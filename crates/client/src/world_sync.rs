@@ -154,6 +154,10 @@ pub struct RenderTelemetry {
     pub render_ack_edit_seq: AtomicU64,
     /// 对应 `render_ack_edit_seq` 在 `PostCleanup` 阶段记录的时钟纳秒戳。
     pub render_ack_edit_ns: AtomicU64,
+    /// 最近一次完成 `collect_render_metrics` 写入批次/网格统计的主世界帧序号（供基准防跨阶段串台）。
+    pub metrics_frame_seq: AtomicU64,
+    /// 最近一次完成 `collect_render_metrics` 写入批次/网格统计对应的 `WorldSyncState::world_epoch`。
+    pub metrics_world_epoch: AtomicU64,
 }
 
 impl RenderTelemetry {
@@ -239,6 +243,8 @@ impl RenderTelemetry {
     }
 
     pub fn snapshot(&self) -> RenderSnapshot {
+        let metrics_frame_seq = self.metrics_frame_seq.load(Ordering::Acquire);
+        let metrics_world_epoch = self.metrics_world_epoch.load(Ordering::Acquire);
         RenderSnapshot {
             gpu_ready_meshes: self.gpu_ready_meshes.load(Ordering::Relaxed),
             gpu_geom_bytes: self.gpu_geom_bytes.load(Ordering::Relaxed),
@@ -250,6 +256,8 @@ impl RenderTelemetry {
             multi_draw_indirect_count: self.multi_draw_indirect_count.load(Ordering::Relaxed),
             timestamp_query_supported: self.timestamp_query_supported.load(Ordering::Relaxed),
             adapter: self.adapter_info.get().cloned(),
+            metrics_frame_seq,
+            metrics_world_epoch,
         }
     }
 }
@@ -266,6 +274,8 @@ pub struct RenderSnapshot {
     pub multi_draw_indirect_count: bool,
     pub timestamp_query_supported: bool,
     pub adapter: Option<(String, String)>,
+    pub metrics_frame_seq: u64,
+    pub metrics_world_epoch: u64,
 }
 
 #[derive(Resource, Clone)]
@@ -277,6 +287,7 @@ pub(crate) struct ExtractedTerrainMeshes {
     collect_inventory: bool,
     edit_seq: u64,
     pub(crate) frame_seq: u64,
+    pub(crate) world_epoch: u64,
 }
 
 #[derive(Resource, Default)]
@@ -1253,7 +1264,7 @@ impl WorldSyncState {
             meshes.remove(&old.mesh);
         }
         for entity in terrain_entities {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
         }
 
         self.installed_by_level = [0; LOD_LEVEL_COUNT];
@@ -2702,6 +2713,7 @@ pub(crate) fn record_render_cpu_end(
 fn extract_terrain_meshes(
     query: Extract<Query<&Mesh3d, With<TerrainChunk>>>,
     main_timer: Extract<Option<Res<MainCpuFrameTimer>>>,
+    sync: Extract<Option<Res<WorldSyncState>>>,
     telemetry: Res<SharedRenderTelemetry>,
     mut extracted: ResMut<ExtractedTerrainMeshes>,
 ) {
@@ -2720,6 +2732,7 @@ fn extract_terrain_meshes(
     extracted.frame_seq = main_timer
         .as_deref()
         .map_or(0, MainCpuFrameTimer::current_seq);
+    extracted.world_epoch = sync.as_deref().map_or(0, WorldSyncState::world_epoch);
 }
 
 fn record_render_done(
@@ -2872,6 +2885,15 @@ fn collect_render_metrics(
             .store(shadow_phases.len(), Ordering::Relaxed);
         telemetry.0.shadow_batches.store(batches, Ordering::Relaxed);
     }
+
+    telemetry
+        .0
+        .metrics_world_epoch
+        .store(extracted.world_epoch, Ordering::Release);
+    telemetry
+        .0
+        .metrics_frame_seq
+        .store(extracted.frame_seq, Ordering::Release);
 }
 
 #[cfg(test)]

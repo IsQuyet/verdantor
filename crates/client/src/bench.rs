@@ -55,9 +55,10 @@ pub(crate) const IN_PROCESS_PERSIST_REOPEN_SCOPE: &str =
 pub(crate) const IN_PROCESS_PERSIST_REOPEN_NOTE: &str = "In-process persist reopen hits OS page cache; measures persistence integrity, flush/close, and warm-cache read latency, not cold-boot disk IO.";
 const ACK_ENDPOINT_DESCRIPTION: &str = "RenderSystems::PostCleanup (global extract seq; uncoupled from mesh version / swapchain present)";
 
-const WARMUP_DEFAULT_SECS: f64 = 3.0;
+pub(crate) const WARMUP_DEFAULT_SECS: f64 = 3.0;
 const WARMUP_DEFAULT_MIN_FRAMES: usize = 30;
-const STEADY_DEFAULT_SECS: f64 = 10.0;
+pub(crate) const STEADY_DEFAULT_SECS: f64 = 10.0;
+const MIN_STEADY_SAMPLES: usize = 60;
 const MIN_MOVING_SAMPLES: usize = 100;
 const MAX_MOVING_LAPS: usize = 4;
 const MOVING_TARGET_DISTANCE_L0_M: f32 = 64.0;
@@ -253,7 +254,7 @@ impl BenchSuite {
     }
 }
 
-/// 解析 `--bench-stages <s1,s2,...>` 有序阶段列表：拒绝空项、未知阶段、重复阶段及非首位的 `warmup`。
+/// 解析 `--bench-stages <s1,s2,...>` 有序阶段列表：拒绝空项、未知阶段、重复阶段、仅 `warmup` 及非首位的 `warmup`。
 pub fn parse_bench_stages_cli(raw: &str) -> Result<Vec<BenchStage>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -278,16 +279,41 @@ pub fn parse_bench_stages_cli(raw: &str) -> Result<Vec<BenchStage>, String> {
         }
         stages.push(stage);
     }
+    if !stages.iter().copied().any(BenchStage::is_measured) {
+        return Err("--bench-stages 至少必须包含一个正式测量阶段（禁止仅运行 warmup）".to_owned());
+    }
     Ok(stages)
 }
 
 #[inline]
 #[must_use]
 pub fn default_timeout_for_stages(stages: &[BenchStage]) -> f64 {
-    stages
+    default_timeout_for_stages_with_durations(stages, WARMUP_DEFAULT_SECS, STEADY_DEFAULT_SECS)
+}
+
+#[inline]
+#[must_use]
+pub fn default_timeout_for_stages_with_durations(
+    stages: &[BenchStage],
+    warmup_secs: f64,
+    steady_secs: f64,
+) -> f64 {
+    let extra_warmup = if stages.contains(&BenchStage::Warmup) {
+        (warmup_secs - WARMUP_DEFAULT_SECS).max(0.0)
+    } else {
+        0.0
+    };
+    let extra_steady = if stages.contains(&BenchStage::Steady) {
+        (steady_secs - STEADY_DEFAULT_SECS).max(0.0)
+    } else {
+        0.0
+    };
+    (stages
         .iter()
         .map(|s| s.default_timeout_budget_secs())
         .sum::<f64>()
+        + extra_warmup
+        + extra_steady)
         .max(60.0)
 }
 
@@ -381,7 +407,10 @@ pub struct BenchConfig {
     pub start_pitch: f32,
     pub warmup_secs: f64,
     pub warmup_min_frames: usize,
+    pub min_warmup_secs_floor: f64,
     pub steady_secs: f64,
+    pub min_steady_secs_floor: f64,
+    pub min_steady_samples: usize,
     pub timeout_secs: f64,
     pub min_moving_samples: usize,
     pub edit_interval_frames: usize,
@@ -434,7 +463,10 @@ impl BenchConfig {
             start_pitch: CameraState::DEFAULT_PITCH,
             warmup_secs: WARMUP_DEFAULT_SECS,
             warmup_min_frames: WARMUP_DEFAULT_MIN_FRAMES,
+            min_warmup_secs_floor: WARMUP_DEFAULT_SECS,
             steady_secs: STEADY_DEFAULT_SECS,
+            min_steady_secs_floor: STEADY_DEFAULT_SECS,
+            min_steady_samples: MIN_STEADY_SAMPLES,
             timeout_secs,
             min_moving_samples: MIN_MOVING_SAMPLES,
             edit_interval_frames: EDIT_BENCH_INTERVAL_FRAMES,
@@ -1536,6 +1568,20 @@ impl GpuPhaseAccum {
     }
 }
 
+#[inline]
+fn render_snapshot_matches(
+    render: &RenderSnapshot,
+    has_render_app: bool,
+    min_frame_seq: u64,
+    expected_world_epoch: u64,
+) -> bool {
+    // 无头测试未挂载 RenderApp 且未显式标注帧号/世界代际时，允许沿用模拟快照。
+    if !has_render_app && render.metrics_frame_seq == 0 && render.metrics_world_epoch == 0 {
+        return true;
+    }
+    render.metrics_world_epoch == expected_world_epoch && render.metrics_frame_seq >= min_frame_seq
+}
+
 #[derive(Default)]
 struct PhaseAccum {
     sample_count: usize,
@@ -1543,6 +1589,8 @@ struct PhaseAccum {
     end_ns: Option<u64>,
     start_seq: Option<u64>,
     end_seq: Option<u64>,
+    min_render_frame_seq: u64,
+    expected_world_epoch: u64,
     install_start: u64,
     unload_start: u64,
     last_move_installed_total: u64,
@@ -1569,9 +1617,11 @@ struct PhaseFinalizeCtx<'a> {
 }
 
 impl PhaseAccum {
-    fn begin_window(&mut self, now_ns: u64, sync: &WorldSyncState) {
+    fn begin_window(&mut self, min_render_frame_seq: u64, now_ns: u64, sync: &WorldSyncState) {
         self.start_ns.get_or_insert(now_ns);
         self.end_ns = Some(now_ns);
+        self.min_render_frame_seq = min_render_frame_seq;
+        self.expected_world_epoch = sync.world_epoch();
         self.install_start = sync.chunks_installed_total;
         self.unload_start = sync.chunks_unloaded_total;
         self.last_move_installed_total = sync.chunks_installed_total;
@@ -1636,7 +1686,15 @@ impl PhaseAccum {
         }
     }
 
-    fn record_render_stats(&mut self, render: &RenderSnapshot) {
+    fn record_render_stats(&mut self, render: &RenderSnapshot, has_render_app: bool) {
+        if !render_snapshot_matches(
+            render,
+            has_render_app,
+            self.min_render_frame_seq,
+            self.expected_world_epoch,
+        ) {
+            return;
+        }
         self.main_batches_max = self.main_batches_max.max(render.main_opaque_batches);
         self.shadow_batches_max = self.shadow_batches_max.max(render.shadow_batches);
         self.end_render = Some(render.clone());
@@ -1816,6 +1874,7 @@ struct EditExecState {
 
 struct BenchPersistDir {
     path: PathBuf,
+    cleaned: bool,
 }
 
 impl BenchPersistDir {
@@ -1831,7 +1890,12 @@ impl BenchPersistDir {
             id
         ));
         if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
+            fs::remove_dir_all(&dir).map_err(|e| {
+                format!(
+                    "Failed to remove stale bench persist directory '{}': {e}",
+                    dir.display()
+                )
+            })?;
         }
         fs::create_dir_all(&dir).map_err(|e| {
             format!(
@@ -1839,17 +1903,41 @@ impl BenchPersistDir {
                 dir.display()
             )
         })?;
-        Ok(Self { path: dir })
+        Ok(Self {
+            path: dir,
+            cleaned: false,
+        })
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
+
+    fn cleanup(mut self) -> Result<(), String> {
+        self.cleaned = true;
+        if self.path.exists() {
+            fs::remove_dir_all(&self.path).map_err(|e| {
+                format!(
+                    "Failed to clean up isolated bench persist directory '{}': {e}",
+                    self.path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for BenchPersistDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if !self.cleaned
+            && self.path.exists()
+            && let Err(e) = fs::remove_dir_all(&self.path)
+        {
+            eprintln!(
+                "[Verdantor] Warning: failed to remove isolated bench persist directory '{}': {e}",
+                self.path.display()
+            );
+        }
     }
 }
 
@@ -1894,6 +1982,8 @@ struct BenchRunner {
     world_resets_performed: usize,
     phase_last_sample_ns: Option<u64>,
     tick_seq: u64,
+    current_frame_seq: u64,
+    stage_min_render_frame_seq: u64,
     current_diag_seq: u64,
     diag_seq_source: &'static str,
     settled_ticks: usize,
@@ -1904,6 +1994,7 @@ struct BenchRunner {
     return_closed_this_frame: bool,
     catch_up_closed_this_frame: bool,
     stage_ready_to_advance: bool,
+    stage_failed_this_frame: bool,
     dest_target_render_seq: u64,
     dest_wait_started_ns: Option<u64>,
     dest_acked_opaque_batches: Option<usize>,
@@ -1938,6 +2029,8 @@ struct BenchRunner {
     test_require_render_ack: bool,
     #[cfg(test)]
     test_gpu_timing_enabled: Option<bool>,
+    #[cfg(test)]
+    test_fail_persist_dir: bool,
 }
 
 impl BenchRunner {
@@ -1968,6 +2061,8 @@ impl BenchRunner {
             world_resets_performed: 0,
             phase_last_sample_ns: None,
             tick_seq: 0,
+            current_frame_seq: 0,
+            stage_min_render_frame_seq: 0,
             current_diag_seq: 0,
             diag_seq_source: "bench_tick_fallback (tick-1)",
             settled_ticks: 0,
@@ -1978,6 +2073,7 @@ impl BenchRunner {
             return_closed_this_frame: false,
             catch_up_closed_this_frame: false,
             stage_ready_to_advance: false,
+            stage_failed_this_frame: false,
             dest_target_render_seq: 0,
             dest_wait_started_ns: None,
             dest_acked_opaque_batches: None,
@@ -2012,6 +2108,8 @@ impl BenchRunner {
             test_require_render_ack: false,
             #[cfg(test)]
             test_gpu_timing_enabled: None,
+            #[cfg(test)]
+            test_fail_persist_dir: false,
         }
     }
 
@@ -2031,6 +2129,7 @@ impl BenchRunner {
         self.return_closed_this_frame = false;
         self.catch_up_closed_this_frame = false;
         self.stage_ready_to_advance = false;
+        self.stage_failed_this_frame = false;
         self.dest_target_render_seq = 0;
         self.dest_wait_started_ns = None;
         self.dest_acked_opaque_batches = None;
@@ -2244,6 +2343,15 @@ impl BenchRunner {
         Instant::now().saturating_duration_since(*epoch).as_nanos() as u64
     }
 
+    fn advance_clock_after_blocking(&mut self, blocking_elapsed_ns: u64) {
+        #[cfg(test)]
+        if let Some(ns) = self.test_clock_ns.as_mut() {
+            *ns = ns.saturating_add(blocking_elapsed_ns);
+        }
+        #[cfg(not(test))]
+        let _ = blocking_elapsed_ns;
+    }
+
     fn reset_camera_for_stage(
         &self,
         stage: BenchStage,
@@ -2328,7 +2436,8 @@ impl BenchRunner {
         self.probe.coverage_recovery_ms = None;
         self.probe.global_settle_ms = None;
         self.probe.catch_up_settled_ticks = 0;
-        self.catch_up_accum.begin_window(now_ns, sync);
+        let min_seq = self.current_frame_seq.saturating_add(1);
+        self.catch_up_accum.begin_window(min_seq, now_ns, sync);
         self.phase = BenchPhase::CatchUpMeasure;
     }
 
@@ -2566,6 +2675,11 @@ fn step_benchmark_move(
     }
     runner.tick_seq += 1;
 
+    let frame_seq = main_timer
+        .as_deref()
+        .map_or(runner.tick_seq, MainCpuFrameTimer::current_seq);
+    runner.current_frame_seq = frame_seq;
+
     let (diag_seq, seq_src) = match main_timer.as_deref() {
         Some(t) => (
             t.last_completed_seq()
@@ -2591,7 +2705,7 @@ fn step_benchmark_move(
         BenchPhase::WarmupAnchor => {
             #[cfg(any(feature = "gpu-timing", test))]
             runner.flush_gpu_pass_baseline(diag_store.as_deref());
-            runner.warmup_accum.begin_window(now_ns, &sync);
+            runner.warmup_accum.begin_window(frame_seq, now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
             runner.phase = BenchPhase::WarmupMeasure;
         }
@@ -2628,7 +2742,7 @@ fn step_benchmark_move(
         BenchPhase::StableAnchor => {
             #[cfg(any(feature = "gpu-timing", test))]
             runner.flush_gpu_pass_baseline(diag_store.as_deref());
-            runner.steady_accum.begin_window(now_ns, &sync);
+            runner.steady_accum.begin_window(frame_seq, now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
             runner.phase = BenchPhase::StableMeasure;
         }
@@ -2666,7 +2780,7 @@ fn step_benchmark_move(
             #[cfg(any(feature = "gpu-timing", test))]
             runner.flush_gpu_pass_baseline(diag_store.as_deref());
             runner.mv.start_pose = Some(cam_state.world_meters(camera.translation));
-            runner.moving_accum.begin_window(now_ns, &sync);
+            runner.moving_accum.begin_window(frame_seq, now_ns, &sync);
             runner.phase_last_sample_ns = Some(now_ns);
             runner.mv.current_lap = runner.mv.laps_completed + 1;
             runner.mv.lap_distance_m = 0.0;
@@ -2677,7 +2791,7 @@ fn step_benchmark_move(
                     runner.phase = BenchPhase::MovingMeasure;
                 }
                 BenchStage::Turnaround => {
-                    runner.outbound_accum.begin_window(now_ns, &sync);
+                    runner.outbound_accum.begin_window(frame_seq, now_ns, &sync);
                     runner.outbound_mv = MovingTracker {
                         current_lap: 1,
                         start_pose: runner.mv.start_pose,
@@ -2817,7 +2931,9 @@ fn step_benchmark_move(
                     runner.config.start_pitch,
                     0.0,
                 );
-                runner.return_accum.begin_window(now_ns, &sync);
+                runner
+                    .return_accum
+                    .begin_window(frame_seq.saturating_add(1), now_ns, &sync);
                 runner.return_mv = MovingTracker {
                     current_lap: 1,
                     start_pose: Some(pos_m),
@@ -2996,7 +3112,8 @@ fn step_benchmark_edit(
                 }
                 Err(err) => {
                     runner.edit_exec.error = Some(err);
-                    runner.stage_ready_to_advance = true;
+                    runner.stage_failed_this_frame = true;
+                    runner.phase = BenchPhase::Done;
                 }
             }
         }
@@ -3046,7 +3163,8 @@ fn step_benchmark_edit(
                     }
                     Err(err) => {
                         runner.edit_exec.error = Some(err);
-                        runner.stage_ready_to_advance = true;
+                        runner.stage_failed_this_frame = true;
+                        runner.phase = BenchPhase::Done;
                     }
                 }
             } else {
@@ -3105,7 +3223,8 @@ fn step_benchmark_edit(
                     }
                     Err(err) => {
                         runner.edit_exec.error = Some(err);
-                        runner.stage_ready_to_advance = true;
+                        runner.stage_failed_this_frame = true;
+                        runner.phase = BenchPhase::Done;
                     }
                 }
             } else {
@@ -3140,7 +3259,8 @@ fn step_benchmark_edit(
                 }
                 Err(err) => {
                     runner.persist_exec.error = Some(err);
-                    runner.stage_ready_to_advance = true;
+                    runner.stage_failed_this_frame = true;
+                    runner.phase = BenchPhase::Done;
                 }
             }
         }
@@ -3200,7 +3320,8 @@ fn step_benchmark_edit(
                     }
                     Err(err) => {
                         runner.persist_exec.error = Some(err);
-                        runner.stage_ready_to_advance = true;
+                        runner.stage_failed_this_frame = true;
+                        runner.phase = BenchPhase::Done;
                     }
                 }
             } else {
@@ -3254,7 +3375,8 @@ fn step_benchmark_edit(
                 }
                 Err(err) => {
                     runner.persist_exec.error = Some(err);
-                    runner.stage_ready_to_advance = true;
+                    runner.stage_failed_this_frame = true;
+                    runner.phase = BenchPhase::Done;
                 }
             }
         }
@@ -3511,11 +3633,29 @@ fn step_benchmark(
     close_requests: MessageReader<WindowCloseRequested>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    if runner.phase == BenchPhase::Done || runner.finalized {
+    if runner.finalized {
         return;
     }
 
     let now_ns = runner.current_monotonic_ns(&audit_env.telemetry);
+    if runner.stage_failed_this_frame {
+        runner.stage_failed_this_frame = false;
+        runner.phase = BenchPhase::Done;
+        finalize_and_emit(
+            &mut runner,
+            &mut world_env,
+            &audit_env,
+            TerminationStatus::CorrectnessFailed,
+            now_ns,
+            Some(&mut exit),
+        );
+        update_bench_diag_activity(&runner, audit_env.diag.as_deref_mut());
+        return;
+    }
+    if runner.phase == BenchPhase::Done {
+        return;
+    }
+
     if runner.needs_initial_persist_init {
         runner.needs_initial_persist_init = false;
         if let Err(err) = reset_world_for_stage(
@@ -3526,10 +3666,21 @@ fn step_benchmark(
             now_ns,
         ) {
             runner.persist_exec.error = Some(err);
-            runner.stage_ready_to_advance = true;
+            runner.phase = BenchPhase::Done;
+            finalize_and_emit(
+                &mut runner,
+                &mut world_env,
+                &audit_env,
+                TerminationStatus::CorrectnessFailed,
+                now_ns,
+                Some(&mut exit),
+            );
+            update_bench_diag_activity(&runner, audit_env.diag.as_deref_mut());
+            return;
         }
     }
 
+    let has_render_app = audit_env.adapter_details.has_render_app();
     let render = audit_env.telemetry.0.snapshot();
     runner.last_render = Some(render.clone());
     let win_pair = audit_env.windows.single().ok();
@@ -3578,11 +3729,15 @@ fn step_benchmark(
     }
 
     if runner.phase == BenchPhase::WarmupMeasure || runner.warmup_closed_this_frame {
-        runner.warmup_accum.record_render_stats(&render);
+        runner
+            .warmup_accum
+            .record_render_stats(&render, has_render_app);
         runner.warmup_closed_this_frame = false;
     }
     if runner.phase == BenchPhase::StableMeasure || runner.steady_closed_this_frame {
-        runner.steady_accum.record_render_stats(&render);
+        runner
+            .steady_accum
+            .record_render_stats(&render, has_render_app);
         runner.steady_closed_this_frame = false;
     }
     let record_peaks = |mv: &mut MovingTracker, render: &RenderSnapshot, sync: &WorldSyncState| {
@@ -3592,12 +3747,16 @@ fn step_benchmark(
         mv.pending_despawn_max = mv.pending_despawn_max.max(sync.pending_despawn_count());
     };
     if runner.phase == BenchPhase::OutboundMeasure || runner.outbound_closed_this_frame {
-        runner.outbound_accum.record_render_stats(&render);
+        runner
+            .outbound_accum
+            .record_render_stats(&render, has_render_app);
         record_peaks(&mut runner.outbound_mv, &render, &world_env.sync);
         runner.outbound_closed_this_frame = false;
     }
     if runner.phase == BenchPhase::ReturnMeasure || runner.return_closed_this_frame {
-        runner.return_accum.record_render_stats(&render);
+        runner
+            .return_accum
+            .record_render_stats(&render, has_render_app);
         record_peaks(&mut runner.return_mv, &render, &world_env.sync);
         runner.return_closed_this_frame = false;
     }
@@ -3606,21 +3765,33 @@ fn step_benchmark(
         BenchPhase::MovingMeasure | BenchPhase::OutboundMeasure | BenchPhase::ReturnMeasure
     ) || runner.moving_closed_this_frame
     {
-        runner.moving_accum.record_render_stats(&render);
+        runner
+            .moving_accum
+            .record_render_stats(&render, has_render_app);
         record_peaks(&mut runner.mv, &render, &world_env.sync);
         runner.moving_closed_this_frame = false;
     }
     if runner.phase == BenchPhase::CatchUpMeasure || runner.catch_up_closed_this_frame {
-        runner.catch_up_accum.record_render_stats(&render);
+        runner
+            .catch_up_accum
+            .record_render_stats(&render, has_render_app);
         runner.catch_up_closed_this_frame = false;
     }
-    if matches!(
-        runner.phase,
-        BenchPhase::EditBlockOps
-            | BenchPhase::EditWaitBlockBatches
-            | BenchPhase::EditSculptOps
-            | BenchPhase::EditWaitFinish
-    ) {
+    let stage_render_fresh = render_snapshot_matches(
+        &render,
+        has_render_app,
+        runner.stage_min_render_frame_seq,
+        world_env.sync.world_epoch(),
+    );
+    if stage_render_fresh
+        && matches!(
+            runner.phase,
+            BenchPhase::EditBlockOps
+                | BenchPhase::EditWaitBlockBatches
+                | BenchPhase::EditSculptOps
+                | BenchPhase::EditWaitFinish
+        )
+    {
         runner.edit_exec.main_batches_max = runner
             .edit_exec
             .main_batches_max
@@ -3630,10 +3801,14 @@ fn step_benchmark(
             .shadow_batches_max
             .max(render.shadow_batches);
     }
-    if matches!(
-        runner.phase,
-        BenchPhase::PersistBlockOps | BenchPhase::PersistSculptOp | BenchPhase::PersistWaitFinish
-    ) {
+    if stage_render_fresh
+        && matches!(
+            runner.phase,
+            BenchPhase::PersistBlockOps
+                | BenchPhase::PersistSculptOp
+                | BenchPhase::PersistWaitFinish
+        )
+    {
         runner.persist_exec.main_batches_max = runner
             .persist_exec
             .main_batches_max
@@ -3646,7 +3821,7 @@ fn step_benchmark(
 
     let total_elapsed_secs = now_ns.saturating_sub(runner.started_ns) as f64 / 1_000_000_000.0;
     if total_elapsed_secs >= runner.config.timeout_secs {
-        settle_active_phase_tail(&mut runner, &render, now_ns);
+        settle_active_phase_tail(&mut runner, &render, has_render_app, now_ns);
         finalize_and_emit(
             &mut runner,
             &mut world_env,
@@ -3659,7 +3834,7 @@ fn step_benchmark(
     }
 
     if !close_requests.is_empty() {
-        settle_active_phase_tail(&mut runner, &render, now_ns);
+        settle_active_phase_tail(&mut runner, &render, has_render_app, now_ns);
         finalize_and_emit(
             &mut runner,
             &mut world_env,
@@ -3796,6 +3971,7 @@ fn step_benchmark(
             runner.stage_cold_ticks += 1;
             let visible = world_env.sync.visible_mesh_count();
             if runner.stage_cold_ticks >= 1
+                && stage_render_fresh
                 && runner.is_world_settled(&world_env.sync)
                 && visible > 0
                 && render.gpu_ready_meshes >= visible
@@ -4012,16 +4188,42 @@ fn finish_current_stage_and_advance(
         return;
     };
 
-    finalize_stage_into_report(runner, world_env, audit_env, stage, now_ns, true);
+    let has_next_stage = runner.stage_index + 1 < runner.config.stages.len();
+    finalize_stage_into_report(
+        runner,
+        world_env,
+        audit_env,
+        stage,
+        now_ns,
+        true,
+        has_next_stage,
+    );
     runner.stages_completed.push(stage);
 
-    if runner.stage_index + 1 >= runner.config.stages.len() {
+    // 阶段收口（尤其是 persist 阻塞刷盘与原地重开）可能持续数百毫秒甚至数秒，
+    // 必须重新采样单调时钟，避免阻塞耗时泄漏到下一阶段的 cold_load.wall_ms，并诚实执行总超时检查。
+    let post_stage_ns = runner.current_monotonic_ns(&audit_env.telemetry);
+    let post_elapsed_secs =
+        post_stage_ns.saturating_sub(runner.started_ns) as f64 / 1_000_000_000.0;
+    if post_elapsed_secs >= runner.config.timeout_secs {
+        finalize_and_emit(
+            runner,
+            world_env,
+            audit_env,
+            TerminationStatus::ControlledTimeout,
+            post_stage_ns,
+            Some(exit),
+        );
+        return;
+    }
+
+    if !has_next_stage {
         let close_ns = runner
             .catch_up_accum
             .end_ns
             .or(runner.moving_accum.end_ns)
             .or(runner.steady_accum.end_ns)
-            .unwrap_or(now_ns);
+            .unwrap_or(post_stage_ns);
         finalize_and_emit(
             runner,
             world_env,
@@ -4040,16 +4242,26 @@ fn finish_current_stage_and_advance(
     runner.reset_per_stage_trackers();
 
     if needs_reset {
-        if let Err(err) = reset_world_for_stage(next_stage, runner, world_env, audit_env, now_ns) {
+        if let Err(err) =
+            reset_world_for_stage(next_stage, runner, world_env, audit_env, post_stage_ns)
+        {
             if next_stage == BenchStage::Persist {
                 runner.persist_exec.error = Some(err);
-                runner.stage_ready_to_advance = true;
             } else {
                 runner.edit_exec.error = Some(err);
-                runner.stage_ready_to_advance = true;
             }
+            runner.phase = BenchPhase::Done;
+            finalize_and_emit(
+                runner,
+                world_env,
+                audit_env,
+                TerminationStatus::CorrectnessFailed,
+                post_stage_ns,
+                Some(exit),
+            );
         }
     } else {
+        runner.stage_min_render_frame_seq = runner.current_frame_seq.saturating_add(1);
         runner.stage_world_reset = false;
         runner.stage_cold_load_kind = "reused_from_warmup";
         runner.phase = match next_stage {
@@ -4067,6 +4279,11 @@ fn reset_world_for_stage(
     audit_env: &mut BenchAuditEnv,
     now_ns: u64,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if next_stage == BenchStage::Persist && runner.test_fail_persist_dir {
+        return Err("simulated persist temp dir creation failure".to_owned());
+    }
+
     if let Some(host) = world_env.streamer_host.as_deref_mut()
         && let Some(prev_streamer) = host.take_and_reset_channel()
     {
@@ -4160,6 +4377,7 @@ fn reset_world_for_stage(
     runner.world_dirty = false;
     runner.stage_world_reset = true;
     runner.stage_cold_load_kind = "in_process_engine_reset_cold_load";
+    runner.stage_min_render_frame_seq = runner.current_frame_seq.saturating_add(1);
     runner.stage_cold_start_ns = now_ns;
     runner.stage_cold_ticks = 0;
     runner.settled_ticks = 0;
@@ -4174,6 +4392,7 @@ fn finalize_stage_into_report(
     stage: BenchStage,
     now_ns: u64,
     completed_normally: bool,
+    has_next_stage: bool,
 ) {
     let finalize_ctx = PhaseFinalizeCtx {
         raw_samples: &runner.raw_samples,
@@ -4406,6 +4625,8 @@ fn finalize_stage_into_report(
                 preprocessing_mode: 0,
                 multi_draw_indirect_count: false,
                 timestamp_query_supported: false,
+                metrics_frame_seq: 0,
+                metrics_world_epoch: 0,
                 adapter: None,
             });
             let wall_ms = if runner.edit_exec.stage_start_ns > 0 {
@@ -4463,8 +4684,8 @@ fn finalize_stage_into_report(
                 runner,
                 world_env,
                 audit_env,
-                now_ns,
                 completed_normally,
+                has_next_stage,
                 cold_scope_note,
             );
             runner.stages_report.persist = Some(report);
@@ -4485,8 +4706,8 @@ fn finalize_persist_stage(
     runner: &mut BenchRunner,
     world_env: &mut BenchWorldEnv,
     audit_env: &BenchAuditEnv,
-    now_ns: u64,
     completed_normally: bool,
+    has_next_stage: bool,
     cold_scope_note: Option<&'static str>,
 ) -> PersistStageReport {
     let mut flush_close_ms = None;
@@ -4527,7 +4748,9 @@ fn finalize_persist_stage(
                     ));
                 }
 
-                // 阶段 B：同进程排空落盘关闭 -> 清空 ECS 网格 -> 原地重开 WorldStorage -> L1 校验 + 384m 卸载重载校验。
+                // 阶段 B：同进程排空落盘关闭 -> 原地重开 WorldStorage -> L1 校验 + 384m 卸载重载校验。
+                // 仅当后续没有下一阶段时在此清理 ECS 实体；有下一阶段时由 reset_world_for_stage 执行唯一一次 clear_all，避免同帧重复入队 despawn。
+                let t_stage_b = Instant::now();
                 let streamer = world_env
                     .streamer_host
                     .as_deref_mut()
@@ -4547,13 +4770,15 @@ fn finalize_persist_stage(
                 };
                 flush_close_ms = Some(t_flush.elapsed().as_secs_f64() * 1000.0);
 
-                world_env.sync.clear_all(
-                    &mut world_env.commands,
-                    &mut world_env.meshes,
-                    &world_env.terrain_entities,
-                );
-                if let Some(lv) = world_env.light_volume.as_deref_mut() {
-                    lv.reset_for_world_change();
+                if !has_next_stage {
+                    world_env.sync.clear_all(
+                        &mut world_env.commands,
+                        &mut world_env.meshes,
+                        &world_env.terrain_entities,
+                    );
+                    if let Some(lv) = world_env.light_volume.as_deref_mut() {
+                        lv.reset_for_world_change();
+                    }
                 }
 
                 if let Err(e) = shutdown_res {
@@ -4584,6 +4809,7 @@ fn finalize_persist_stage(
                         err = Some("persist 阶段缺少隔离临时存档目录".to_owned());
                     }
                 }
+                runner.advance_clock_after_blocking(t_stage_b.elapsed().as_nanos() as u64);
             }
             Err(e) => {
                 err = Some(e);
@@ -4591,16 +4817,25 @@ fn finalize_persist_stage(
         }
     }
 
-    // 确保无论成功或失败均先释放可能存活的 storage-backed streamer，再删除临时目录。
+    // 确保无论成功或失败均先释放可能存活的 storage-backed streamer，再显式清理临时目录并报告清理错误。
     if let Some(host) = world_env.streamer_host.as_deref_mut()
         && let Some(leftover) = host.take_and_reset_channel()
     {
         leftover.shutdown_discard();
     }
-    runner.persist_exec.temp_dir = None;
+    if let Some(temp_dir) = runner.persist_exec.temp_dir.take()
+        && let Err(cleanup_err) = temp_dir.cleanup()
+    {
+        eprintln!("[Verdantor] {cleanup_err}");
+        if err.is_none() {
+            err = Some(cleanup_err);
+        }
+    }
 
+    // 阻塞 Stage B 与目录清理完成后重新采样单调时钟，将阶段 B 耗时准确归入 persist.wall_ms。
+    let after_stage_b_ns = runner.current_monotonic_ns(&audit_env.telemetry);
     let wall_ms = if runner.persist_exec.stage_start_ns > 0 {
-        now_ns.saturating_sub(runner.persist_exec.stage_start_ns) as f64 / 1_000_000.0
+        after_stage_b_ns.saturating_sub(runner.persist_exec.stage_start_ns) as f64 / 1_000_000.0
     } else {
         0.0
     };
@@ -5009,7 +5244,8 @@ fn handle_bench_early_exit(
     }
     let now_ns = runner.current_monotonic_ns(&audit_env.telemetry);
     let render = audit_env.telemetry.0.snapshot();
-    settle_active_phase_tail(&mut runner, &render, now_ns);
+    let has_render_app = audit_env.adapter_details.has_render_app();
+    settle_active_phase_tail(&mut runner, &render, has_render_app, now_ns);
     finalize_and_emit(
         &mut runner,
         &mut world_env,
@@ -5021,13 +5257,18 @@ fn handle_bench_early_exit(
 }
 
 /// 超时或提前退出时，严格保持已完成帧序号单调不重复、不推进未呈现位移，并将帧内残余时长单独记入 `tail_partial_ms`。
-fn settle_active_phase_tail(runner: &mut BenchRunner, render: &RenderSnapshot, now_ns: u64) {
+fn settle_active_phase_tail(
+    runner: &mut BenchRunner,
+    render: &RenderSnapshot,
+    has_render_app: bool,
+    now_ns: u64,
+) {
     let diag_seq = runner.current_diag_seq;
     let close_ns = runner.phase_last_sample_ns.unwrap_or(now_ns);
     let tail_ms = now_ns.saturating_sub(close_ns) as f64 / 1_000_000.0;
     let close_one = |accum: &mut PhaseAccum| {
         accum.record_tail_partial(tail_ms);
-        accum.record_render_stats(render);
+        accum.record_render_stats(render, has_render_app);
         accum.close_window_at_last_move(close_ns, diag_seq);
     };
     match runner.phase {
@@ -5059,7 +5300,8 @@ fn finalize_and_emit(
         return;
     }
 
-    // 若因超时或提前退出中断在某阶段内，先收口该未完成阶段以便保留部分产物供排障。
+    // 若因超时、失败或提前退出中断在某阶段内，先收口该未完成阶段以便保留部分产物供排障。
+    let has_render_app = audit_env.adapter_details.has_render_app();
     if termination != TerminationStatus::Completed
         && let Some(active_stage) = runner.current_stage()
         && !runner.stages_completed.contains(&active_stage)
@@ -5068,7 +5310,7 @@ fn finalize_and_emit(
         let last_render = runner.last_render.clone();
         let close_open = |accum: &mut PhaseAccum| {
             if let Some(last) = &last_render {
-                accum.record_render_stats(last);
+                accum.record_render_stats(last, has_render_app);
             }
             accum.close_window_at_last_move(close_ns, runner.current_diag_seq);
         };
@@ -5087,17 +5329,29 @@ fn finalize_and_emit(
             BenchPhase::CatchUpMeasure => close_open(&mut runner.catch_up_accum),
             _ => {}
         }
-        finalize_stage_into_report(runner, world_env, audit_env, active_stage, now_ns, false);
+        finalize_stage_into_report(
+            runner,
+            world_env,
+            audit_env,
+            active_stage,
+            now_ns,
+            false,
+            false,
+        );
     }
 
-    // 确保临时持久化目录在进程退出前不留未关闭句柄。
+    // 确保临时持久化目录在进程退出前不留未关闭句柄，并汇报清理异常。
     if runner.persist_exec.temp_dir.is_some() {
         if let Some(host) = world_env.streamer_host.as_deref_mut()
             && let Some(leftover) = host.take_and_reset_channel()
         {
             leftover.shutdown_discard();
         }
-        runner.persist_exec.temp_dir = None;
+        if let Some(temp_dir) = runner.persist_exec.temp_dir.take()
+            && let Err(cleanup_err) = temp_dir.cleanup()
+        {
+            eprintln!("[Verdantor] {cleanup_err}");
+        }
     }
 
     let mut report = build_report(runner, world_env, audit_env, termination);
@@ -5403,6 +5657,13 @@ fn evaluate_validity(
         .iter()
         .copied()
         .any(BenchStage::is_measured);
+    if !has_measured_stage {
+        push(
+            "no_measured_stages",
+            "stage sequence contains no measured stage (warmup-only runs cannot pass acceptance)"
+                .to_owned(),
+        );
+    }
 
     let mut terrain_loaded = true;
     let mut render_batches_observed = true;
@@ -5439,6 +5700,21 @@ fn evaluate_validity(
                     }
                     if w.metrics.frames == 0 {
                         push("empty_samples", "warmup recorded 0 frames".to_owned());
+                    } else if w.metrics.frames < runner.config.warmup_min_frames
+                        || (runner.config.min_warmup_secs_floor > 0.0
+                            && w.metrics.wall_ms + 1.0
+                                < runner.config.min_warmup_secs_floor * 1000.0)
+                    {
+                        push(
+                            "insufficient_samples",
+                            format!(
+                                "warmup recorded {} frames / {:.1}ms below single_strict floor ({} frames, {:.1}s)",
+                                w.metrics.frames,
+                                w.metrics.wall_ms,
+                                runner.config.warmup_min_frames,
+                                runner.config.min_warmup_secs_floor
+                            ),
+                        );
                     }
                 }
                 None => {
@@ -5470,6 +5746,21 @@ fn evaluate_validity(
                     }
                     if s.metrics.frames == 0 {
                         push("empty_samples", "steady recorded 0 frames".to_owned());
+                    } else if s.metrics.frames < runner.config.min_steady_samples
+                        || (runner.config.min_steady_secs_floor > 0.0
+                            && s.metrics.wall_ms + 1.0
+                                < runner.config.min_steady_secs_floor * 1000.0)
+                    {
+                        push(
+                            "insufficient_samples",
+                            format!(
+                                "steady recorded {} frames / {:.1}ms below single_strict floor ({} frames, {:.1}s)",
+                                s.metrics.frames,
+                                s.metrics.wall_ms,
+                                runner.config.min_steady_samples,
+                                runner.config.min_steady_secs_floor
+                            ),
+                        );
                     }
                 }
                 None => {
@@ -6556,34 +6847,6 @@ fn unix_secs_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-pub(crate) fn print_edit_group(name: &str, samples: &[EditBenchSample]) {
-    let cpu: Vec<f64> = samples.iter().map(|s| s.cpu_edit_ms).collect();
-    let swap: Vec<f64> = samples.iter().map(|s| s.gpu_pack_swap_cpu_ms).collect();
-    let ack: Vec<f64> = samples.iter().map(|s| s.render_schedule_ack_ms).collect();
-    println!("[{name}] (ops={})", samples.len());
-    match (summarize(&cpu), summarize(&swap), summarize(&ack)) {
-        (Some(cpu_s), Some(swap_s), Some(ack_s)) => {
-            println!(
-                "cpu_edit_ms            : median={:.3} | p95={:.3} | max={:.3}",
-                cpu_s.p50_ms, cpu_s.p95_ms, cpu_s.max_ms
-            );
-            println!(
-                "gpu_pack_swap_cpu_ms   : median={:.3} | p95={:.3} | max={:.3}",
-                swap_s.p50_ms, swap_s.p95_ms, swap_s.max_ms
-            );
-            println!(
-                "render_schedule_ack_ms : median={:.3} | p95={:.3} | max={:.3}",
-                ack_s.p50_ms, ack_s.p95_ms, ack_s.max_ms
-            );
-        }
-        _ => {
-            println!("cpu_edit_ms            : MISSING (0 samples)");
-            println!("gpu_pack_swap_cpu_ms   : MISSING (0 samples)");
-            println!("render_schedule_ack_ms : MISSING (0 samples)");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -6594,6 +6857,13 @@ mod tests {
     use crate::world_sync::RenderTelemetry;
 
     const DT_60: u64 = 16_666_667;
+
+    /// 仅限无头快速单元测试放宽合成时长/样本下限，生产 `BenchConfig` 始终强制 `single_strict` 下限。
+    fn relax_test_duration_floors(cfg: &mut BenchConfig) {
+        cfg.min_warmup_secs_floor = 0.0;
+        cfg.min_steady_secs_floor = 0.0;
+        cfg.min_steady_samples = 1;
+    }
 
     struct TempBenchDir(PathBuf);
 
@@ -6640,6 +6910,7 @@ mod tests {
             cfg.warmup_secs = 0.05;
             cfg.warmup_min_frames = 3;
             cfg.steady_secs = 0.2;
+            relax_test_duration_floors(&mut cfg);
             cfg.min_moving_samples = 10;
             cfg.edit_interval_frames = 1;
             cfg.expected_resolution = Some((1280, 720));
@@ -6992,16 +7263,19 @@ mod tests {
             vec![BenchStage::Turnaround, BenchStage::RootJitter]
         );
 
-        // 拒绝空串、空项、未知阶段、重复阶段及非首位的 warmup。
+        // 拒绝空串、空项、未知阶段、重复阶段、仅 warmup 无测量阶段及非首位的 warmup。
         for bad in [
             "",
             "   ",
+            "warmup",
             "warmup,,steady",
             "warmup,steady,",
             "warmup,unknown",
             "warmup,steady,steady",
             "steady,warmup",
             "straight,turnaround,straight",
+            "Steady",
+            "WARMUP,steady",
         ] {
             assert!(
                 parse_bench_stages_cli(bad).is_err(),
@@ -7087,6 +7361,7 @@ mod tests {
         opts.config.warmup_secs = 0.25;
         opts.config.warmup_min_frames = 5;
         opts.config.steady_secs = 0.25;
+        relax_test_duration_floors(&mut opts.config);
         opts.config.expected_resolution = Some((1280, 720));
         opts.config.write_artifacts = true;
         opts.config.output_path = Some(report_path.clone());
@@ -7192,6 +7467,7 @@ mod tests {
         };
         opts.config.warmup_secs = 0.05;
         opts.config.warmup_min_frames = 3;
+        relax_test_duration_floors(&mut opts.config);
         opts.config.min_moving_samples = 20;
         opts.config.expected_resolution = Some((1280, 720));
         opts.config.write_artifacts = true;
@@ -7286,6 +7562,7 @@ mod tests {
         opts.config.warmup_secs = 0.03;
         opts.config.warmup_min_frames = 2;
         opts.config.steady_secs = 0.05;
+        relax_test_duration_floors(&mut opts.config);
         opts.config.edit_interval_frames = 1;
         opts.config.expected_resolution = Some((1280, 720));
         opts.config.write_artifacts = true;
@@ -7313,6 +7590,7 @@ mod tests {
         let mut steady_world_epoch = None;
         let mut verified_edit_did_not_leak_to_steady = false;
         let mut edited_brick_voxel: Option<[i64; 3]> = None;
+        let mut observed_persist_temp_dir: Option<PathBuf> = None;
 
         for _ in 0..2_000 {
             let (stage, phase) = {
@@ -7321,6 +7599,17 @@ mod tests {
             };
             if phase == BenchPhase::Done {
                 break;
+            }
+            if stage == Some(BenchStage::Persist) && observed_persist_temp_dir.is_none() {
+                let r = app.world().resource::<BenchRunner>();
+                if let Some(dir) = r.persist_exec.temp_dir.as_ref() {
+                    let path = dir.path().to_path_buf();
+                    assert!(
+                        path.exists(),
+                        "persist 阶段运行期间隔离临时存档目录必须真实存在于磁盘"
+                    );
+                    observed_persist_temp_dir = Some(path);
+                }
             }
             if stage == Some(BenchStage::Edit)
                 && phase == BenchPhase::EditWaitFinish
@@ -7446,6 +7735,13 @@ mod tests {
                 .persist_exec
                 .temp_dir
                 .is_none()
+        );
+        let persist_dir_path =
+            observed_persist_temp_dir.expect("must have observed persist temp dir during run");
+        assert!(
+            !persist_dir_path.exists(),
+            "persist 阶段收口后隔离临时存档目录必须已在磁盘彻底删除: {}",
+            persist_dir_path.display()
         );
     }
 
@@ -8059,6 +8355,7 @@ mod tests {
             c.warmup_secs = 0.03;
             c.warmup_min_frames = 2;
             c.steady_secs = 0.1;
+            relax_test_duration_floors(&mut c);
             c.expected_resolution = Some((1280, 720));
             c.write_artifacts = false;
             c
@@ -8578,17 +8875,61 @@ mod tests {
             ..DeliveryProbeTracker::default()
         };
 
+        // 1. 步长为 0 不产生跨界；分步 0.1m -> 1、0.3m -> 2、0.4m -> 2。
+        let mut tf = start_tf();
+        let mut p = fresh_probe();
+        assert_eq!(
+            advance_root_jitter(&mut tf, &cam_state, 1.0, None, &mut p),
+            0.0
+        );
+        assert_eq!(
+            advance_root_jitter(&mut tf, &cam_state, 1.0, Some(0.0), &mut p),
+            0.0
+        );
+        assert_eq!(p.jitter_crossings, 0);
+        advance_root_jitter(&mut tf, &cam_state, 1.0, Some(100.0), &mut p);
+        assert_eq!(p.jitter_crossings, 1);
+        advance_root_jitter(&mut tf, &cam_state, 1.0, Some(200.0), &mut p);
+        assert_eq!(p.jitter_crossings, 2);
+        advance_root_jitter(&mut tf, &cam_state, 1.0, Some(100.0), &mut p);
+        assert_eq!(p.jitter_crossings, 2);
+
+        // 2. 单帧 400ms 卡顿 @ 1 m/s（往返 0.4m 回到起始同侧）必须精确计为 2 次跨界而非 0。
         let mut tf_stall = start_tf();
         let mut p_stall = fresh_probe();
         let dist = advance_root_jitter(&mut tf_stall, &cam_state, 1.0, Some(400.0), &mut p_stall);
         assert!((dist - 0.4).abs() < 1e-6);
         assert_eq!(p_stall.jitter_crossings, 2);
         assert_eq!(p_stall.jitter_last_side, 1);
+        assert!(p_stall.jitter_max_excursion_m >= ROOT_JITTER_SPAN_M - 1e-6);
 
+        // 3. 单帧 1000ms @ 1 m/s（1.0m）精确跨界 5 次。
         let mut tf_long = start_tf();
         let mut p_long = fresh_probe();
         advance_root_jitter(&mut tf_long, &cam_state, 1.0, Some(1000.0), &mut p_long);
         assert_eq!(p_long.jitter_crossings, 5);
+
+        // 4. 精确边界落点（0.10）、折返拐点（0.20）与拐点邻域步进（0.19 -> 0.21 零误计；0.29 -> 0.31 精确 +1）。
+        let mut tf_rev = start_tf();
+        let mut p_rev = fresh_probe();
+        advance_root_jitter(&mut tf_rev, &cam_state, 1.0, Some(100.0), &mut p_rev);
+        assert_eq!(p_rev.jitter_crossings, 1);
+        advance_root_jitter(&mut tf_rev, &cam_state, 1.0, Some(100.0), &mut p_rev);
+        assert_eq!(p_rev.jitter_crossings, 1);
+        assert!((cam_state.world_meters_f32(tf_rev.translation)[2] - (-0.10)).abs() < 1e-5);
+
+        let mut tf_adj = start_tf();
+        let mut p_adj = fresh_probe();
+        advance_root_jitter(&mut tf_adj, &cam_state, 1.0, Some(190.0), &mut p_adj);
+        assert_eq!(p_adj.jitter_crossings, 1);
+        advance_root_jitter(&mut tf_adj, &cam_state, 1.0, Some(20.0), &mut p_adj);
+        assert_eq!(p_adj.jitter_crossings, 1);
+        assert_eq!(p_adj.jitter_last_side, -1);
+        advance_root_jitter(&mut tf_adj, &cam_state, 1.0, Some(80.0), &mut p_adj);
+        assert_eq!(p_adj.jitter_crossings, 1);
+        advance_root_jitter(&mut tf_adj, &cam_state, 1.0, Some(20.0), &mut p_adj);
+        assert_eq!(p_adj.jitter_crossings, 2);
+        assert_eq!(p_adj.jitter_last_side, 1);
     }
 
     #[test]
@@ -8639,6 +8980,7 @@ mod tests {
         opts.config.warmup_secs = 0.05;
         opts.config.warmup_min_frames = 2;
         opts.config.steady_secs = 0.1;
+        relax_test_duration_floors(&mut opts.config);
         opts.config.expected_resolution = Some((1920, 1080));
         opts.config.view_config = ViewConfig {
             radius_chunks: 6,
@@ -8721,6 +9063,7 @@ mod tests {
             opts.config.warmup_secs = 0.03;
             opts.config.warmup_min_frames = 2;
             opts.config.steady_secs = 0.1;
+            relax_test_duration_floors(&mut opts.config);
             opts.config.expected_resolution = Some((1280, 720));
             opts.config.write_artifacts = true;
             opts.config.output_path = Some(path);
@@ -8847,5 +9190,1142 @@ mod tests {
         let embedded_dirty = embedded_dirty_raw == "true";
         assert_eq!(identity.git_commit, embedded_commit);
         assert_eq!(identity.git_dirty, embedded_dirty);
+    }
+
+    #[test]
+    fn mid_run_resolution_drift_moving_zero_batches_and_u64_max_seed_are_handled_honestly() {
+        let dir = TempBenchDir::new("res_seed");
+
+        // 1. 中段改分辨率再恢复 -> resolution_mismatch。
+        let outcome = Arc::new(Mutex::new(None));
+        let mut app = build_headless_bench_app(BenchHarnessOpts::default(), Arc::clone(&outcome));
+        let (mut drifted, mut restored) = (false, false);
+        for _ in 0..1_200 {
+            let phase = app.world().resource::<BenchRunner>().phase;
+            if phase == BenchPhase::Done {
+                break;
+            }
+            if phase == BenchPhase::MovingMeasure && !drifted {
+                app.world_mut()
+                    .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                    .single_mut(app.world_mut())
+                    .unwrap()
+                    .resolution = WindowResolution::new(800, 600).with_scale_factor_override(1.0);
+                drifted = true;
+            } else if drifted && !restored {
+                app.world_mut()
+                    .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                    .single_mut(app.world_mut())
+                    .unwrap()
+                    .resolution = WindowResolution::new(1280, 720).with_scale_factor_override(1.0);
+                restored = true;
+            }
+            step_dt(&mut app, DT_60);
+        }
+        assert!(drifted && restored);
+        let out = outcome.lock().unwrap().take().unwrap();
+        assert!(
+            !out.is_valid
+                && !out.exit_success
+                && out
+                    .failure_codes
+                    .contains(&"resolution_mismatch".to_owned())
+        );
+
+        // 2. 移动阶段批次跌为 0 -> correctness_failure。
+        let outcome2 = Arc::new(Mutex::new(None));
+        let mut app2 = build_headless_bench_app(BenchHarnessOpts::default(), Arc::clone(&outcome2));
+        let mut zeroed = false;
+        for _ in 0..1_200 {
+            let phase = app2.world().resource::<BenchRunner>().phase;
+            if phase == BenchPhase::Done {
+                break;
+            }
+            if phase == BenchPhase::MovingMeasure && !zeroed {
+                app2.world()
+                    .resource::<SharedRenderTelemetry>()
+                    .0
+                    .main_opaque_batches
+                    .store(0, Ordering::Relaxed);
+                zeroed = true;
+            }
+            step_dt(&mut app2, DT_60);
+        }
+        let out2 = outcome2.lock().unwrap().take().unwrap();
+        assert!(
+            !out2.is_valid
+                && !out2.exit_success
+                && out2
+                    .failure_codes
+                    .contains(&"correctness_failure".to_owned())
+        );
+
+        // 3. u64::MAX 种子与非默认起始朝向（yaw/pitch）TOML v3 往返解析且 AutoNoVsync 不伪装为 proven。
+        let report_path = dir.0.join("u64_max_seed.toml");
+        let mut opts3 = BenchHarnessOpts::default();
+        opts3.config.world_seed_requested = u64::MAX;
+        opts3.config.start_yaw = -2.15;
+        opts3.config.start_pitch = -0.37;
+        opts3.config.write_artifacts = true;
+        opts3.config.output_path = Some(report_path.clone());
+        let (_, out3) = run_opts(opts3, DT_60, 1_200);
+        assert!(out3.is_valid, "{:?}", out3.failure_codes);
+        let parsed = parse_toml(&report_path);
+        assert_eq!(parsed["schema_version"].as_integer(), Some(3));
+        assert_eq!(
+            parsed["meta"]["seed_effective"].as_str(),
+            Some("18446744073709551615")
+        );
+        assert_eq!(
+            parsed["meta"]["seed_hex"].as_str(),
+            Some("0xffffffffffffffff")
+        );
+        assert!((parsed["meta"]["start_yaw"].as_float().unwrap() - (-2.15)).abs() < 1e-4);
+        assert!((parsed["meta"]["start_pitch"].as_float().unwrap() - (-0.37)).abs() < 1e-4);
+        assert!(parsed["meta"].get("vsync_proven").is_none());
+    }
+
+    #[test]
+    fn controlled_delayed_delivery_exposes_backlog_degraded_probes_and_catch_up_latency() {
+        use world::{LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator};
+
+        #[derive(Resource)]
+        struct ControlledStreamDriver {
+            delayed_mode: bool,
+            stage: u8,
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "受控流式测试驱动系统需同步访问相机、视距、流式宿主与同步队列"
+        )]
+        fn drive_controlled_stream(
+            runner: Res<BenchRunner>,
+            cam_state: Res<CameraState>,
+            view_config: Res<ViewConfig>,
+            camera: Single<&Transform, With<FlyCamera>>,
+            telemetry: Res<SharedRenderTelemetry>,
+            mut driver: ResMut<ControlledStreamDriver>,
+            mut host: NonSendMut<StreamerHost>,
+            mut sync: ResMut<WorldSyncState>,
+        ) {
+            let Some(streamer) = host.streamer.as_mut() else {
+                return;
+            };
+            let apply_view = |streamer: &mut WorldStreamer,
+                              sync: &mut WorldSyncState,
+                              pos: [f32; 3],
+                              defer: bool| {
+                let view = LodViewParams {
+                    camera_pos: pos,
+                    camera_forward: [0.0, 0.0, -1.0],
+                    fov_y_rad: std::f32::consts::FRAC_PI_4,
+                    viewport_height_px: 720.0,
+                    max_lod: view_config.lod_max,
+                    quality: view_config.lod_quality,
+                    root_radius: view_config.radius_chunks,
+                };
+                streamer.update_view(view);
+                let mut events = Vec::new();
+                streamer.wait_until_idle(&mut events);
+                for ev in events {
+                    sync.test_apply_mesh_event(ev, defer);
+                }
+                sync.test_sync_from_streamer(streamer);
+            };
+
+            let cam_pos = cam_state.world_meters_f32(camera.translation);
+            match runner.phase {
+                BenchPhase::ColdLoad if driver.stage == 0 => {
+                    apply_view(streamer, &mut sync, cam_pos, false);
+                    driver.stage = 1;
+                }
+                BenchPhase::OutboundMeasure
+                    if driver.stage == 1 && runner.outbound_mv.lap_distance_m >= 360.0 =>
+                {
+                    apply_view(streamer, &mut sync, cam_pos, driver.delayed_mode);
+                    driver.stage = 2;
+                }
+                BenchPhase::ReturnMeasure
+                    if driver.stage == 2 && runner.return_mv.lap_distance_m >= 270.0 =>
+                {
+                    if driver.delayed_mode {
+                        sync.test_drain_pending_installs(usize::MAX);
+                    }
+                    apply_view(streamer, &mut sync, cam_pos, false);
+                    driver.stage = 3;
+                }
+                BenchPhase::ReturnMeasure
+                    if driver.stage == 3 && runner.return_mv.lap_distance_m >= 360.0 =>
+                {
+                    apply_view(streamer, &mut sync, cam_pos, driver.delayed_mode);
+                    driver.stage = 4;
+                }
+                BenchPhase::CatchUpMeasure if driver.delayed_mode => {
+                    sync.test_drain_pending_installs(2);
+                    sync.test_sync_from_streamer(streamer);
+                }
+                _ => {}
+            }
+            telemetry
+                .0
+                .gpu_ready_meshes
+                .store(sync.visible_mesh_count(), Ordering::Relaxed);
+        }
+
+        let dir = TempBenchDir::new("delayed_vs_normal");
+        let run_case = |tag: &str, delayed_mode: bool, move_dt_ns: u64| -> toml::Value {
+            let report_path = dir.0.join(format!("{tag}.toml"));
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts {
+                config: BenchConfig::for_stages(
+                    "custom".to_owned(),
+                    vec![BenchStage::Turnaround],
+                    1,
+                    Some(48.0),
+                ),
+                ..Default::default()
+            };
+            opts.config.view_config = ViewConfig {
+                radius_chunks: 4,
+                lod_max: 1,
+                lod_quality: LodQuality::Low,
+            };
+            relax_test_duration_floors(&mut opts.config);
+            opts.config.min_moving_samples = 100;
+            opts.config.expected_resolution = Some((1280, 720));
+            opts.config.write_artifacts = true;
+            opts.config.output_path = Some(report_path.clone());
+
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            let generator = TerrainGenerator::new(TerrainConfig {
+                caves: false,
+                ..TerrainConfig::default()
+            });
+            let streamer = WorldStreamer::new(
+                generator,
+                StreamerConfig {
+                    max_lod: 1,
+                    ..StreamerConfig::default()
+                },
+            );
+            app.insert_non_send(StreamerHost::from_streamer(streamer))
+                .insert_resource(ControlledStreamDriver {
+                    delayed_mode,
+                    stage: 0,
+                })
+                .add_systems(Update, drive_controlled_stream.in_set(ClientStep::Stream));
+            app.world_mut()
+                .resource_mut::<WorldSyncState>()
+                .test_apply_mesh_event(
+                    world::WorldEvent::MeshUnloaded(LodCoord::new(0, ChunkCoord::new(0, 0, 0))),
+                    false,
+                );
+            app.world_mut()
+                .resource_mut::<BenchRunner>()
+                .test_assume_settled = false;
+
+            for _ in 0..4_000 {
+                let phase = app.world().resource::<BenchRunner>().phase;
+                if phase == BenchPhase::Done {
+                    break;
+                }
+                let dt = match phase {
+                    BenchPhase::OutboundMeasure | BenchPhase::ReturnMeasure => move_dt_ns,
+                    _ => 12_000_000,
+                };
+                step_dt(&mut app, dt);
+            }
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(
+                out.is_valid && out.exit_success,
+                "{tag} failed: {:?}",
+                out.failure_codes
+            );
+            parse_toml(&report_path)
+        };
+
+        let normal = run_case("normal", false, 12_000_000);
+        let delayed = run_case("delayed", true, 6_000_000);
+
+        let normal_p50 = normal["stages"]["turnaround"]["moving"]["frame_time_ms"]["p50_ms"]
+            .as_float()
+            .unwrap();
+        let delayed_p50 = delayed["stages"]["turnaround"]["moving"]["frame_time_ms"]["p50_ms"]
+            .as_float()
+            .unwrap();
+        assert!(
+            delayed_p50 < normal_p50,
+            "delayed must appear faster in frame time ({delayed_p50} vs {normal_p50})"
+        );
+
+        let n_dp = &normal["stages"]["turnaround"]["delivery_probe"];
+        let d_dp = &delayed["stages"]["turnaround"]["delivery_probe"];
+        assert_eq!(
+            n_dp["outbound_end"]["unfinished_work_total"].as_integer(),
+            Some(0)
+        );
+        assert_eq!(
+            n_dp["return_end"]["unfinished_work_total"].as_integer(),
+            Some(0)
+        );
+        assert_eq!(
+            n_dp["return_end"]["spatial_demand"]["undelivered_target_chunks"].as_integer(),
+            Some(0)
+        );
+        assert_eq!(
+            n_dp["return_end"]["spatial_probes"]["missing_or_overlapping"].as_integer(),
+            Some(0)
+        );
+        assert_eq!(
+            n_dp["return_end"]["spatial_probes"]["valid_parent_fallback"].as_integer(),
+            Some(0)
+        );
+        assert!(
+            n_dp["return_end"]["spatial_probes"]["target_precision_ready"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            n_dp["return_end"]["spatial_probes"]["valid_empty_air"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+
+        assert!(
+            d_dp["outbound_end"]["unfinished_work_total"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            d_dp["outbound_end"]["pipeline"]["pending_install"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            d_dp["outbound_end"]["spatial_probes"]["missing_or_overlapping"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            d_dp["return_end"]["unfinished_work_total"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            d_dp["return_end"]["pipeline"]["pending_install"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            d_dp["return_end"]["pipeline"]["superseded"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            d_dp["return_end"]["spatial_demand"]["undelivered_target_chunks"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            d_dp["return_end"]["spatial_probes"]["valid_parent_fallback"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+
+        let n_cov = n_dp["coverage_recovery_ms"].as_float().unwrap();
+        let n_settle = n_dp["global_settle_ms"].as_float().unwrap();
+        let d_cov = d_dp["coverage_recovery_ms"].as_float().unwrap();
+        let d_settle = d_dp["global_settle_ms"].as_float().unwrap();
+        assert!(d_cov > n_cov, "d_cov={d_cov} must exceed n_cov={n_cov}");
+        assert!(
+            d_settle > n_settle,
+            "d_settle={d_settle} must exceed n_settle={n_settle}"
+        );
+        assert!(d_settle >= d_cov, "d_settle={d_settle} < d_cov={d_cov}");
+
+        assert_eq!(
+            d_dp["catch_up_end"]["unfinished_work_total"].as_integer(),
+            Some(0)
+        );
+        assert_eq!(
+            d_dp["catch_up_end"]["spatial_probes"]["valid_parent_fallback"].as_integer(),
+            Some(0)
+        );
+        assert_eq!(
+            d_dp["catch_up_end"]["spatial_probes"]["missing_or_overlapping"].as_integer(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn spatial_probe_rejects_dropped_non_empty_chunk_and_distinguishes_air_from_solid() {
+        use world::{LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator};
+
+        let generator = TerrainGenerator::new(TerrainConfig {
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+        );
+        let mut sync = WorldSyncState::new(false);
+        let view = LodViewParams {
+            camera_pos: [8.0, 15.5, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 1,
+            quality: LodQuality::Low,
+            root_radius: 3,
+        };
+        streamer.update_view(view);
+        let mut events = Vec::new();
+        streamer.wait_until_idle(&mut events);
+        let mut surface_l0 = None;
+        for ev in events.drain(..) {
+            if let world::WorldEvent::MeshReady { coord, geometry } = &ev
+                && coord.level == 0
+                && !geometry.is_empty()
+                && surface_l0.is_none()
+            {
+                surface_l0 = Some(coord.coord);
+            }
+            sync.test_apply_mesh_event(ev, false);
+        }
+        sync.test_sync_from_streamer(&streamer);
+        let l0_c = surface_l0.expect("real streamer must yield a non-empty L0 surface chunk");
+        let surface_pt = [
+            (l0_c.x as f32 + 0.5) * crate::mesh_pack::CHUNK_SIZE_METERS,
+            (l0_c.y as f32 + 0.5) * crate::mesh_pack::CHUNK_SIZE_METERS,
+            (l0_c.z as f32 + 0.5) * crate::mesh_pack::CHUNK_SIZE_METERS,
+        ];
+
+        assert_eq!(
+            sync.probe_spatial_point(surface_pt, Some(&streamer)),
+            SpatialProbeStatus::TargetPrecisionReady
+        );
+        sync.test_apply_mesh_event(world::WorldEvent::MeshUnloaded(LodCoord::l0(l0_c)), false);
+        assert!(sync.is_settled());
+        assert_eq!(
+            sync.probe_spatial_point(surface_pt, Some(&streamer)),
+            SpatialProbeStatus::MissingOrOverlapping
+        );
+
+        assert_eq!(
+            sync.probe_spatial_point([8.0, 84.0, 8.0], Some(&streamer)),
+            SpatialProbeStatus::ValidEmptyAir
+        );
+        assert_eq!(
+            sync.probe_spatial_point([8.0, -40.0, 8.0], Some(&streamer)),
+            SpatialProbeStatus::TargetPrecisionReady
+        );
+
+        let empty_sync = WorldSyncState::new(false);
+        assert_eq!(
+            empty_sync.probe_spatial_point([8.0, 80.0, 8.0], None),
+            SpatialProbeStatus::MissingOrOverlapping
+        );
+        assert_eq!(
+            empty_sync.probe_spatial_point([8.0, 4.0, 8.0], None),
+            SpatialProbeStatus::MissingOrOverlapping
+        );
+    }
+
+    #[test]
+    fn spatial_probe_respects_persisted_edit_in_uniform_sky_chunk_outside_desired() {
+        use voxel::BlockId;
+        use world::{
+            LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator,
+            WorldStorage,
+        };
+
+        let dir = TempBenchDir::new("persisted_sky_probe");
+        let generator = TerrainGenerator::new(TerrainConfig {
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let sky_coord = ChunkCoord::new(0, 20, 0);
+        assert!(generator.is_chunk_uniform_sky(sky_coord));
+
+        let storage = Arc::new(
+            WorldStorage::create_new(
+                &dir.0,
+                world::WorldMeta::with_seed(TerrainConfig::default().seed),
+            )
+            .unwrap(),
+        );
+        let mut editor = generator.generate_chunk(sky_coord).edit();
+        let local = LocalPos::new(4, 4, 4).unwrap();
+        editor.set_block(local.index(), BlockId(1));
+        storage.mark_dirty(sky_coord, Arc::new(editor.finish()));
+        storage.flush().unwrap();
+
+        let mut streamer = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+            Arc::clone(&storage),
+        );
+        streamer.update_view(LodViewParams {
+            camera_pos: [8.0, 15.5, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 1,
+            quality: LodQuality::Low,
+            root_radius: 3,
+        });
+        let mut events = Vec::new();
+        streamer.wait_until_idle(&mut events);
+        let sync = WorldSyncState::new(false);
+
+        assert!(streamer.chunk(sky_coord).is_none());
+        let edited_pt = [2.25_f32, 322.25_f32, 2.25_f32];
+        let (desired, _, _, _, is_point_air) = streamer.probe_point_coverage(edited_pt);
+        assert!(desired.is_none());
+        assert!(!is_point_air);
+        assert_eq!(
+            sync.probe_spatial_point(edited_pt, Some(&streamer)),
+            SpatialProbeStatus::MissingOrOverlapping
+        );
+
+        let clean_sky_pt = [2.25_f32, 338.25_f32, 2.25_f32];
+        let (clean_desired, _, _, _, clean_air) = streamer.probe_point_coverage(clean_sky_pt);
+        assert!(clean_desired.is_none());
+        assert!(clean_air);
+        assert_eq!(
+            sync.probe_spatial_point(clean_sky_pt, Some(&streamer)),
+            SpatialProbeStatus::ValidEmptyAir
+        );
+
+        streamer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn settled_but_never_recovered_catch_up_keeps_recovery_none_and_fails_validity() {
+        use world::{LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator};
+
+        #[derive(Resource, Default)]
+        struct DropSurfaceDriver {
+            stage: u8,
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "测试驱动系统需同步访问相机、视距、流式宿主与同步队列"
+        )]
+        fn drive_dropped_surface(
+            runner: Res<BenchRunner>,
+            cam_state: Res<CameraState>,
+            view_config: Res<ViewConfig>,
+            camera: Single<&Transform, With<FlyCamera>>,
+            telemetry: Res<SharedRenderTelemetry>,
+            mut driver: ResMut<DropSurfaceDriver>,
+            mut host: NonSendMut<StreamerHost>,
+            mut sync: ResMut<WorldSyncState>,
+        ) {
+            let Some(streamer) = host.streamer.as_mut() else {
+                return;
+            };
+            let cam_pos = cam_state.world_meters_f32(camera.translation);
+            let update_all = |streamer: &mut WorldStreamer, sync: &mut WorldSyncState| {
+                let view = LodViewParams {
+                    camera_pos: cam_pos,
+                    camera_forward: [0.0, 0.0, -1.0],
+                    fov_y_rad: std::f32::consts::FRAC_PI_4,
+                    viewport_height_px: 720.0,
+                    max_lod: view_config.lod_max,
+                    quality: view_config.lod_quality,
+                    root_radius: view_config.radius_chunks,
+                };
+                streamer.update_view(view);
+                let mut events = Vec::new();
+                streamer.wait_until_idle(&mut events);
+                for ev in events {
+                    sync.test_apply_mesh_event(ev, false);
+                }
+                sync.test_sync_from_streamer(streamer);
+            };
+            if runner.phase == BenchPhase::ColdLoad && driver.stage == 0 {
+                update_all(streamer, &mut sync);
+                driver.stage = 1;
+            } else if runner.phase == BenchPhase::ReturnMeasure
+                && driver.stage == 1
+                && runner.return_mv.lap_distance_m >= 360.0
+            {
+                update_all(streamer, &mut sync);
+                for pt in build_spatial_probe_points(cam_pos, *view_config) {
+                    if pt[1] >= 48.0 {
+                        continue;
+                    }
+                    let c = ChunkCoord::new(
+                        (pt[0] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                        (pt[1] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                        (pt[2] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                    );
+                    sync.test_apply_mesh_event(
+                        world::WorldEvent::MeshUnloaded(LodCoord::l0(c)),
+                        false,
+                    );
+                }
+                driver.stage = 2;
+            }
+            telemetry
+                .0
+                .gpu_ready_meshes
+                .store(sync.visible_mesh_count(), Ordering::Relaxed);
+        }
+
+        let dir = TempBenchDir::new("settled_unrecovered");
+        let report_path = dir.0.join("unrecovered.toml");
+        let outcome = Arc::new(Mutex::new(None));
+        let mut opts = BenchHarnessOpts {
+            config: BenchConfig::for_stages(
+                "custom".to_owned(),
+                vec![BenchStage::Turnaround],
+                1,
+                Some(48.0),
+            ),
+            ..Default::default()
+        };
+        opts.config.view_config = ViewConfig {
+            radius_chunks: 4,
+            lod_max: 1,
+            lod_quality: LodQuality::Low,
+        };
+        relax_test_duration_floors(&mut opts.config);
+        opts.config.min_moving_samples = 100;
+        opts.config.expected_resolution = Some((1280, 720));
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        let generator = TerrainGenerator::new(TerrainConfig {
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+        );
+        app.insert_non_send(StreamerHost::from_streamer(streamer))
+            .init_resource::<DropSurfaceDriver>()
+            .add_systems(Update, drive_dropped_surface.in_set(ClientStep::Stream));
+        app.world_mut()
+            .resource_mut::<WorldSyncState>()
+            .test_apply_mesh_event(
+                world::WorldEvent::MeshUnloaded(LodCoord::new(0, ChunkCoord::new(0, 0, 0))),
+                false,
+            );
+        app.world_mut()
+            .resource_mut::<BenchRunner>()
+            .test_assume_settled = false;
+
+        run_until_done(&mut app, DT_60, 3_000);
+        let out = outcome.lock().unwrap().take().unwrap();
+        assert!(!out.is_valid && !out.exit_success);
+        assert_eq!(out.termination, TerminationStatus::CorrectnessFailed);
+        assert!(
+            out.failure_codes
+                .contains(&"unrecovered_coverage".to_owned()),
+            "expected unrecovered_coverage in {:?}",
+            out.failure_codes
+        );
+
+        let parsed = parse_toml(&report_path);
+        let dp = &parsed["stages"]["turnaround"]["delivery_probe"];
+        assert!(
+            dp.get("coverage_recovery_ms").is_none(),
+            "coverage_recovery_ms must stay None when probes never recover"
+        );
+        assert_eq!(dp["coverage_recovered"].as_bool(), Some(false));
+        assert_eq!(dp["global_settled"].as_bool(), Some(true));
+        assert!(
+            dp["catch_up_end"]["spatial_probes"]["missing_or_overlapping"]
+                .as_integer()
+                .unwrap()
+                >= 1
+        );
+    }
+
+    #[test]
+    fn gpu_timing_feature_decouples_build_features_and_default_runner_state_from_tracy() {
+        let identity = RunnerIdentity::from_process_env();
+        let has_gpu_timing = identity.build_features.iter().any(|f| f == "gpu-timing");
+        let has_profile_tracy = identity.build_features.iter().any(|f| f == "profile-tracy");
+        const {
+            assert!(
+                !cfg!(feature = "profile-tracy") || cfg!(feature = "gpu-timing"),
+                "profile-tracy must transitively enable gpu-timing"
+            );
+        }
+        assert_eq!(has_gpu_timing, cfg!(feature = "gpu-timing"));
+        assert_eq!(has_profile_tracy, cfg!(feature = "profile-tracy"));
+        if has_profile_tracy {
+            assert!(has_gpu_timing);
+        }
+
+        let dir = TempBenchDir::new("gpu_timing_default_cfg");
+        let report_path = dir.0.join("default_cfg.toml");
+        let mut opts = BenchHarnessOpts::default();
+        opts.config.steady_secs = 0.1;
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+        let outcome = Arc::new(Mutex::new(None));
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        assert_eq!(
+            app.world()
+                .resource::<BenchRunner>()
+                .is_gpu_timing_enabled(),
+            cfg!(feature = "gpu-timing")
+        );
+        run_until_done(&mut app, DT_60, 1_000);
+        let parsed = parse_toml(&report_path);
+        assert_eq!(
+            parsed["stages"]["steady"]["metrics"]["gpu_pass_ms"]["available"].as_bool(),
+            Some(false)
+        );
+        let expected_reason = if cfg!(feature = "gpu-timing") {
+            "timestamp_query_unsupported"
+        } else {
+            "gpu_timing_feature_disabled"
+        };
+        assert_eq!(
+            parsed["stages"]["steady"]["metrics"]["gpu_pass_ms"]["missing_reason"].as_str(),
+            Some(expected_reason)
+        );
+
+        #[cfg(feature = "gpu-timing")]
+        {
+            use bevy::app::SubApp;
+
+            let mut render_probe_app = App::new();
+            render_probe_app.insert_sub_app(RenderApp, SubApp::new());
+            render_probe_app.add_plugins(BenchPlugin {
+                config: BenchConfig::for_suite(BenchSuite::Render, 0, None),
+                content: ContentRegistry::builtin_core_arc(),
+                outcome: Arc::new(Mutex::new(None)),
+            });
+            let render_app = render_probe_app
+                .get_sub_app(RenderApp)
+                .expect("RenderApp present");
+            assert!(
+                render_app
+                    .world()
+                    .contains_resource::<ExtractedBenchGpuPhaseTag>()
+            );
+        }
+    }
+
+    #[test]
+    fn single_strict_gate_rejects_shortened_steady_warmup_only_and_marks_max_throughput_non_acceptance()
+     {
+        let dir = TempBenchDir::new("strict_gate_bypasses");
+
+        // 1. 强行缩短 steady_secs=0.001（绕过 CLI）：single_strict 运行时下限必须判 insufficient_samples。
+        let mut short_opts = BenchHarnessOpts {
+            config: BenchConfig::for_stages("custom".to_owned(), vec![BenchStage::Steady], 4, None),
+            ..Default::default()
+        };
+        short_opts.config.steady_secs = 0.001;
+        short_opts.config.expected_resolution = Some((1280, 720));
+        short_opts.config.write_artifacts = false;
+        let (_, short_out) = run_opts(short_opts, DT_60, 200);
+        assert!(!short_out.is_valid && !short_out.exit_success);
+        assert!(
+            short_out
+                .failure_codes
+                .contains(&"insufficient_samples".to_owned()),
+            "shortened steady must fail with insufficient_samples: {:?}",
+            short_out.failure_codes
+        );
+
+        // 2. 强行构造仅含 warmup 的配置（绕过 CLI）：运行时必须判 no_measured_stages 拒绝放行。
+        let mut wu_opts = BenchHarnessOpts {
+            config: BenchConfig::for_stages("custom".to_owned(), vec![BenchStage::Warmup], 4, None),
+            ..Default::default()
+        };
+        wu_opts.config.warmup_secs = 0.03;
+        wu_opts.config.warmup_min_frames = 2;
+        relax_test_duration_floors(&mut wu_opts.config);
+        wu_opts.config.expected_resolution = Some((1280, 720));
+        wu_opts.config.write_artifacts = false;
+        let (_, wu_out) = run_opts(wu_opts, DT_60, 200);
+        assert!(!wu_out.is_valid && !wu_out.exit_success);
+        assert!(
+            wu_out
+                .failure_codes
+                .contains(&"no_measured_stages".to_owned()),
+            "warmup-only must fail with no_measured_stages: {:?}",
+            wu_out.failure_codes
+        );
+
+        // 3. max_throughput=true 时技术指标有效但 acceptance_eligible 必须为 false（供外层 runner 默认拦截）。
+        let mt_path = dir.0.join("max_throughput.toml");
+        let mut mt_opts = BenchHarnessOpts {
+            config: BenchConfig::for_suite(BenchSuite::Render, 4, None),
+            ..Default::default()
+        };
+        mt_opts.config.warmup_secs = 0.03;
+        mt_opts.config.warmup_min_frames = 2;
+        mt_opts.config.steady_secs = 0.1;
+        relax_test_duration_floors(&mut mt_opts.config);
+        mt_opts.config.max_throughput = true;
+        mt_opts.config.expected_resolution = Some((1280, 720));
+        mt_opts.config.write_artifacts = true;
+        mt_opts.config.output_path = Some(mt_path.clone());
+        let (_, mt_out) = run_opts(mt_opts, DT_60, 400);
+        assert!(mt_out.is_valid && mt_out.exit_success);
+        let parsed = parse_toml(&mt_path);
+        assert_eq!(parsed["meta"]["burst_load_budget"].as_bool(), Some(true));
+        assert_eq!(parsed["validity"]["is_valid"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["validity"]["acceptance_eligible"].as_bool(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn persist_stage_b_blocking_clock_does_not_leak_into_next_stage_cold_load_and_enforces_timeout()
+    {
+        let dir = TempBenchDir::new("persist_clock_and_despawn");
+
+        // 1. persist -> steady 跨阶段衔接：
+        //    - 无同帧重复 despawn；
+        //    - Stage B 阻塞时间准确计入 persist.wall_ms（>= Stage B 各子段之和），不泄漏到 steady.in_process_cold_load.wall_ms。
+        let report_path = dir.0.join("persist_then_steady.toml");
+        let outcome = Arc::new(Mutex::new(None));
+        let mut opts = BenchHarnessOpts {
+            config: BenchConfig::for_stages(
+                "custom".to_owned(),
+                vec![BenchStage::Persist, BenchStage::Steady],
+                1,
+                None,
+            ),
+            visible_mesh: false,
+            ..Default::default()
+        };
+        opts.config.view_config = ViewConfig {
+            radius_chunks: 2,
+            lod_max: 1,
+            lod_quality: world::LodQuality::Low,
+        };
+        opts.config.steady_secs = 0.05;
+        relax_test_duration_floors(&mut opts.config);
+        opts.config.edit_interval_frames = 1;
+        opts.config.expected_resolution = Some((1280, 720));
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        let content = ContentRegistry::builtin_core_arc();
+        let generator =
+            TerrainGenerator::from_registry(TerrainConfig::default(), &content).unwrap();
+        let streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+        )
+        .with_content(Arc::clone(&content));
+        app.insert_non_send(StreamerHost::from_streamer(streamer))
+            .add_systems(
+                Update,
+                drive_real_streamer_sync_test.in_set(ClientStep::Stream),
+            );
+
+        run_until_done(&mut app, DT_60, 2_000);
+        let out = outcome.lock().unwrap().take().unwrap();
+        assert!(
+            out.is_valid && out.exit_success,
+            "persist -> steady must succeed cleanly: {:?}",
+            out.failure_codes
+        );
+        let parsed = parse_toml(&report_path);
+        let pe = &parsed["stages"]["persist"];
+        let stage_b_sum = pe["flush_close_ms"].as_float().unwrap()
+            + pe["reopen_ms"].as_float().unwrap()
+            + pe["reboot_reload_ms"].as_float().unwrap()
+            + pe["evict_384m_reload_ms"].as_float().unwrap();
+        let persist_wall = pe["wall_ms"].as_float().unwrap();
+        assert!(
+            persist_wall + 1.0 >= stage_b_sum,
+            "persist.wall_ms ({persist_wall:.2}) must include blocking Stage B ({stage_b_sum:.2})"
+        );
+        let steady_cold_wall = parsed["stages"]["steady"]["in_process_cold_load"]["wall_ms"]
+            .as_float()
+            .unwrap();
+        // steady 在无头 3 帧 settle 下 cold_load 应为 ~50ms（3 * 16.67ms），绝不应吸收 persist Stage B 的阻塞时长。
+        assert!(
+            steady_cold_wall < 120.0,
+            "steady in_process_cold_load.wall_ms ({steady_cold_wall:.2}) leaked persist Stage B blocking time ({stage_b_sum:.2})"
+        );
+
+        // 2. persist Stage B 阻塞后超出 timeout_secs 时，必须立即在切换前触发 controlled_timeout（不继续启动 steady）。
+        let to_path = dir.0.join("persist_post_stage_b_timeout.toml");
+        let outcome_to = Arc::new(Mutex::new(None));
+        let mut opts_to = BenchHarnessOpts {
+            config: BenchConfig::for_stages(
+                "custom".to_owned(),
+                vec![BenchStage::Persist, BenchStage::Steady],
+                1,
+                None,
+            ),
+            visible_mesh: false,
+            ..Default::default()
+        };
+        opts_to.config.view_config = ViewConfig {
+            radius_chunks: 2,
+            lod_max: 1,
+            lod_quality: world::LodQuality::Low,
+        };
+        opts_to.config.steady_secs = 0.05;
+        relax_test_duration_floors(&mut opts_to.config);
+        opts_to.config.edit_interval_frames = 1;
+        opts_to.config.expected_resolution = Some((1280, 720));
+        opts_to.config.write_artifacts = true;
+        opts_to.config.output_path = Some(to_path.clone());
+
+        let mut app_to = build_headless_bench_app(opts_to, Arc::clone(&outcome_to));
+        let generator2 =
+            TerrainGenerator::from_registry(TerrainConfig::default(), &content).unwrap();
+        let streamer2 = WorldStreamer::new(
+            generator2,
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+        )
+        .with_content(Arc::clone(&content));
+        app_to
+            .insert_non_send(StreamerHost::from_streamer(streamer2))
+            .add_systems(
+                Update,
+                drive_real_streamer_sync_test.in_set(ClientStep::Stream),
+            );
+        let mut tightened_timeout = false;
+        for _ in 0..2_000 {
+            let (phase, cooldown, pending_none, clock_ns) = {
+                let r = app_to.world().resource::<BenchRunner>();
+                (
+                    r.phase,
+                    r.persist_exec.cooldown_left,
+                    r.persist_exec.pending.is_none(),
+                    r.test_clock_ns.unwrap_or(0),
+                )
+            };
+            if phase == BenchPhase::Done {
+                break;
+            }
+            if phase == BenchPhase::PersistWaitFinish
+                && cooldown <= 1
+                && pending_none
+                && !tightened_timeout
+            {
+                // 把总超时收紧到比当前虚拟时钟高 20ms：进入收口帧时尚未超时，但真实 Stage B 阻塞后必然超时。
+                let mut r = app_to.world_mut().resource_mut::<BenchRunner>();
+                r.config.timeout_secs = (clock_ns as f64 / 1_000_000_000.0) + 0.020;
+                tightened_timeout = true;
+            }
+            step_dt(&mut app_to, DT_60);
+        }
+        assert!(tightened_timeout);
+        let out_to = outcome_to.lock().unwrap().take().unwrap();
+        assert_eq!(out_to.termination, TerminationStatus::ControlledTimeout);
+        assert!(
+            out_to
+                .failure_codes
+                .contains(&"controlled_timeout".to_owned())
+        );
+        let parsed_to = parse_toml(&to_path);
+        assert!(parsed_to["stages"].get("steady").is_none());
+    }
+
+    #[test]
+    fn stage_init_failure_aborts_immediately_without_stale_phase_contamination() {
+        let dir = TempBenchDir::new("stage_init_fail");
+        let report_path = dir.0.join("persist_init_fail.toml");
+        let outcome = Arc::new(Mutex::new(None));
+        let mut opts = BenchHarnessOpts {
+            config: BenchConfig::for_stages(
+                "custom".to_owned(),
+                vec![BenchStage::Warmup, BenchStage::Persist],
+                4,
+                None,
+            ),
+            ..Default::default()
+        };
+        opts.config.warmup_secs = 0.03;
+        opts.config.warmup_min_frames = 2;
+        relax_test_duration_floors(&mut opts.config);
+        opts.config.expected_resolution = Some((1280, 720));
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        app.world_mut()
+            .resource_mut::<BenchRunner>()
+            .test_fail_persist_dir = true;
+        run_until_done(&mut app, DT_60, 400);
+
+        let out = outcome.lock().unwrap().take().unwrap();
+        assert!(!out.is_valid && !out.exit_success);
+        assert_eq!(out.termination, TerminationStatus::CorrectnessFailed);
+        assert!(
+            out.failure_codes.contains(&"incomplete_stages".to_owned())
+                && out
+                    .failure_codes
+                    .contains(&"persist_integrity_failed".to_owned()),
+            "unexpected failure codes: {:?}",
+            out.failure_codes
+        );
+
+        let parsed = parse_toml(&report_path);
+        assert_eq!(
+            parsed["validity"]["all_stages_completed"].as_bool(),
+            Some(false)
+        );
+        let completed: Vec<&str> = parsed["stages_completed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            completed,
+            vec!["warmup"],
+            "failed persist stage must NOT be marked completed"
+        );
+        assert_eq!(
+            parsed["stages"]["persist"]["integrity_passed"].as_bool(),
+            Some(false)
+        );
+        assert!(
+            parsed["stages"]["persist"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("simulated persist temp dir creation failure")
+        );
+
+        // 严禁残留旧 WarmupMeasure 状态在下一帧写出 stage=persist,phase=warmup 污染行！
+        let csv_text = fs::read_to_string(out.raw_samples_path.unwrap()).unwrap();
+        assert!(
+            !csv_text.lines().skip(1).any(|l| l.starts_with("persist,")),
+            "failed persist stage must emit zero contaminated CSV rows:\n{csv_text}"
+        );
+    }
+
+    #[test]
+    fn render_batch_telemetry_epoch_and_frame_seq_gating_prevents_cross_stage_leakage() {
+        let dir = TempBenchDir::new("render_batch_epoch_gating");
+        let report_path = dir.0.join("epoch_gating.toml");
+        let outcome = Arc::new(Mutex::new(None));
+        let mut opts = BenchHarnessOpts {
+            config: BenchConfig::for_stages(
+                "custom".to_owned(),
+                vec![BenchStage::Warmup, BenchStage::Steady, BenchStage::Straight],
+                4,
+                Some(48.0),
+            ),
+            ..Default::default()
+        };
+        opts.config.warmup_secs = 0.05;
+        opts.config.warmup_min_frames = 3;
+        opts.config.steady_secs = 0.15;
+        opts.config.min_moving_samples = 10;
+        relax_test_duration_floors(&mut opts.config);
+        opts.config.expected_resolution = Some((1280, 720));
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        // 模拟真实 RenderApp 激活状态（开启严格的 metrics_frame_seq 与 metrics_world_epoch 门禁）。
+        app.world()
+            .resource::<SharedGpuAdapterDetails>()
+            .0
+            .has_render_app
+            .store(true, Ordering::Release);
+
+        // 模拟流水线渲染线程 1 帧延迟回写：(last_frame_seq, last_world_epoch, last_batches)。
+        let mut pipelined_last: Option<(u64, u64, usize)> = None;
+        let mut warmup_spike_injected = false;
+
+        for _ in 0..1_200 {
+            let (stage, phase, sync_epoch) = {
+                let r = app.world().resource::<BenchRunner>();
+                let sync = app.world().resource::<WorldSyncState>();
+                (r.current_stage(), r.phase, sync.world_epoch())
+            };
+            if phase == BenchPhase::Done {
+                break;
+            }
+
+            // 本帧主世界执行前，RenderApp 刚完成“上一帧”的 collect_render_metrics 与 render_cpu 回签。
+            if let Some((prev_seq, prev_epoch, prev_batches)) = pipelined_last {
+                let t = &app.world().resource::<SharedRenderTelemetry>().0;
+                t.main_opaque_batches.store(prev_batches, Ordering::Relaxed);
+                t.metrics_world_epoch.store(prev_epoch, Ordering::Release);
+                t.metrics_frame_seq.store(prev_seq, Ordering::Release);
+                if prev_seq > 0 {
+                    t.push_render_cpu_sample(prev_seq, 2_000_000);
+                }
+            }
+
+            // 在 Warmup 的测量帧注入 99 批次极端尖刺；由于 1 帧流水线延迟，该尖刺会在进入 Steady 的第一帧才出现在 telemetry 中。
+            let current_batches =
+                if stage == Some(BenchStage::Warmup) && phase == BenchPhase::WarmupMeasure {
+                    warmup_spike_injected = true;
+                    99
+                } else {
+                    1
+                };
+
+            step_dt(&mut app, DT_60);
+
+            let current_seq = app.world().resource::<BenchRunner>().current_frame_seq;
+            pipelined_last = Some((current_seq, sync_epoch, current_batches));
+        }
+
+        assert!(warmup_spike_injected);
+        let out = outcome.lock().unwrap().take().unwrap();
+        assert!(out.is_valid && out.exit_success, "{:?}", out.failure_codes);
+
+        let parsed = parse_toml(&report_path);
+        assert_eq!(
+            parsed["stages"]["warmup"]["metrics"]["main_opaque_batches_max"].as_integer(),
+            Some(99),
+            "warmup must observe its own 99-batch spike"
+        );
+        assert_eq!(
+            parsed["stages"]["steady"]["metrics"]["main_opaque_batches_max"].as_integer(),
+            Some(1),
+            "steady must reject pipelined stale warmup 99-batch spike via metrics_frame_seq"
+        );
+        assert_eq!(
+            parsed["stages"]["straight"]["moving"]["main_opaque_batches_max"].as_integer(),
+            Some(1),
+            "straight must reject stale previous-epoch batches via metrics_world_epoch"
+        );
     }
 }

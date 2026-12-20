@@ -11,10 +11,6 @@ mod material;
 mod menu;
 mod mesh_pack;
 mod pbr_atlas;
-#[expect(
-    dead_code,
-    reason = "persist.rs owned by parallel worker; legacy PersistBenchPlugin/verify_persist_stage_b superseded by bench::BenchStage::Persist"
-)]
 mod persist;
 mod player;
 mod radial_ui;
@@ -41,6 +37,7 @@ use world::{
 
 use crate::bench::{
     BenchConfig, BenchOutcome, BenchPlugin, BenchStage, BenchSuite, RunnerIdentity,
+    STEADY_DEFAULT_SECS, WARMUP_DEFAULT_SECS, default_timeout_for_stages_with_durations,
     parse_bench_stages_cli,
 };
 use crate::camera::{
@@ -297,8 +294,10 @@ where
                 let parsed: f64 = val.as_ref().parse().map_err(|e| {
                     format!("--bench-warmup-secs 参数 '{}' 无效: {e}", val.as_ref())
                 })?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return Err("--bench-warmup-secs 必须为正数".to_owned());
+                if !parsed.is_finite() || parsed < WARMUP_DEFAULT_SECS {
+                    return Err(format!(
+                        "--bench-warmup-secs 必须 >= {WARMUP_DEFAULT_SECS:.1}s（single_strict 仅允许延长预热时长，禁止低于质量下限）"
+                    ));
                 }
                 bench_warmup_secs = Some(parsed);
             }
@@ -309,8 +308,10 @@ where
                 let parsed: f64 = val.as_ref().parse().map_err(|e| {
                     format!("--bench-steady-secs 参数 '{}' 无效: {e}", val.as_ref())
                 })?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return Err("--bench-steady-secs 必须为正数".to_owned());
+                if !parsed.is_finite() || parsed < STEADY_DEFAULT_SECS {
+                    return Err(format!(
+                        "--bench-steady-secs 必须 >= {STEADY_DEFAULT_SECS:.1}s（single_strict 仅允许延长稳态时长，禁止低于质量下限）"
+                    ));
                 }
                 bench_steady_secs = Some(parsed);
             }
@@ -983,6 +984,12 @@ fn main() -> ExitCode {
         }
         if let Some(t) = opts.bench_timeout_secs {
             cfg.timeout_secs = t;
+        } else {
+            cfg.timeout_secs = default_timeout_for_stages_with_durations(
+                &cfg.stages,
+                cfg.warmup_secs,
+                cfg.steady_secs,
+            );
         }
         cfg.output_path = opts.bench_out.clone();
         cfg.runner_identity = runner_identity;
@@ -1517,12 +1524,18 @@ mod tests {
         );
         assert!(parse_args_from(["--bench-edit", "--bench-suite", "render"]).is_err());
         assert!(parse_args_from(["--bench-persist", "--bench-stages", "persist"]).is_err());
+        assert!(parse_args_from(["--bench-stages", "warmup"]).is_err());
         assert!(parse_args_from(["--bench-stages", "steady,warmup"]).is_err());
         assert!(parse_args_from(["--bench-stages", "warmup,steady,steady"]).is_err());
         assert!(parse_args_from(["--bench-scene", "--bench-git-commit", "deadbeef"]).is_err());
         assert!(parse_args_from(["--bench-scene", "--bench-git-dirty", "false"]).is_err());
         assert!(parse_args_from(["--bench-scene", "--bench-warmup-secs", "0"]).is_err());
+        assert!(parse_args_from(["--bench-scene", "--bench-warmup-secs", "2.9"]).is_err());
         assert!(parse_args_from(["--bench-scene", "--bench-steady-secs", "0"]).is_err());
+        assert!(
+            parse_args_from(["--bench-stages", "steady", "--bench-steady-secs", "0.001"]).is_err()
+        );
+        assert!(parse_args_from(["--bench-scene", "--bench-steady-secs", "9.9"]).is_err());
         assert!(parse_args_from(["--bench-scene", "--bench-timeout-secs", "-1"]).is_err());
         assert!(parse_args_from(["--bench-out", "a.toml"]).is_err());
 
