@@ -22,7 +22,7 @@ use crate::inventory_ui::PlayerInventory;
 use crate::light_volume::LightVolumeState;
 use crate::material::{SharedTerrainMaterial, TerrainGlobals};
 use crate::menu::sanitize_ascii_ui;
-use crate::player::{MoveMode, PlayerState};
+use crate::player::{ColliderHoldState, MoveMode, PlayerState};
 use crate::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
 const PERSIST_WARMUP_FRAMES: usize = 30;
@@ -478,7 +478,7 @@ fn step_persist_bench_update(
                 cam_state.yaw = 0.28;
                 cam_state.pitch = -0.24;
                 player.mode = MoveMode::Walk;
-                player.waiting_collider = false;
+                player.collider_hold = ColliderHoldState::Active;
                 player.character = CharacterState::new([
                     eye_pos[0],
                     eye_pos[1] - CHARACTER_EYE_HEIGHT,

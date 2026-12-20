@@ -18,7 +18,7 @@ use crate::menu::{
     PauseMenuState, ROW_BG, TEXT_MUTED, TEXT_PRIMARY, UiPage, apply_button_style, set_flex_vis,
     set_text,
 };
-use crate::player::{MoveMode, PlayerState};
+use crate::player::{ColliderHoldState, MoveMode, PlayerState};
 
 const GRID_COLS: u8 = DEFAULT_INVENTORY_WIDTH;
 const GRID_ROWS: u8 = DEFAULT_INVENTORY_HEIGHT;
@@ -83,7 +83,7 @@ pub(crate) fn set_play_mode(
             player.character = CharacterState::new([eye[0], eye[1] - CHARACTER_EYE_HEIGHT, eye[2]]);
         }
         player.mode = MoveMode::Walk;
-        player.waiting_collider = false;
+        player.collider_hold = ColliderHoldState::Active;
     }
 }
 

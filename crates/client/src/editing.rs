@@ -887,7 +887,7 @@ mod tests {
     use super::*;
     use crate::camera::{CameraPlugin, CameraState, ViewConfig};
     use crate::material::{TerrainExtension, TerrainMaterial};
-    use crate::player::{PlayerPlugin, PlayerState};
+    use crate::player::{ColliderHoldState, PlayerPlugin, PlayerState};
 
     struct TempPackDir(PathBuf);
 
@@ -1087,7 +1087,7 @@ mod tests {
             let world = app.world_mut();
             let mut p = world.resource_mut::<PlayerState>();
             p.mode = MoveMode::Walk;
-            p.waiting_collider = false;
+            p.collider_hold = ColliderHoldState::Active;
             p.character = CharacterState::new([
                 8.25,
                 ground_point[1] + 4.0 - world::CHARACTER_EYE_HEIGHT,

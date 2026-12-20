@@ -208,6 +208,25 @@ pub struct MeshSwapBatch {
     pub unload: Vec<LodCoord>,
 }
 
+/// 局部包围盒（含跨块悬挑余量）的碰撞就绪状态，供角色运动控制按状态驱动决策。
+///
+/// - `Ready`：覆盖的全部区块碰撞几何均已就绪，可正常步进；
+/// - `Loading`：存在正常流式加载/构网中的未就绪区块且不含故障块，应冻结位置并完整保留速度矢量等待就绪；
+/// - `Faulted`：至少覆盖一个磁盘读取故障块（优先级高于 `Loading`），应立刻触发故障拦截与安全悬停。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AabbCollisionReadiness {
+    Ready,
+    Loading,
+    Faulted,
+}
+
+impl AabbCollisionReadiness {
+    #[must_use]
+    pub const fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
 /// 面向客户端/渲染层的增量世界事件（几何与光照完全解耦）。
 #[derive(Debug, Clone)]
 pub enum WorldEvent {
@@ -990,14 +1009,17 @@ impl WorldStreamer {
         }
     }
 
-    /// 判断单个 `L0` 区块（或由生成器确证的纯空天覆盖区域）的局部碰撞几何是否已就绪。
+    /// 判断单个 `L0` 区块（或由生成器确证的纯空天覆盖区域）的局部碰撞就绪状态。
     ///
     /// - 仅检查该局部坐标自身（含已完成构网暂存等待远处兄弟节点的 L0 共享碰撞体），不依赖全局 `is_idle()`；
-    /// - 不可读故障块恒定返回 `false`，防止把故障块误判为可安全穿越的空气。
+    /// - 不可读故障块恒定返回 `AabbCollisionReadiness::Faulted`，防止把故障块误判为可穿越空气或无限加载。
     #[must_use]
-    pub fn is_chunk_collision_ready(&self, coord: ChunkCoord) -> bool {
-        if self.view.is_none() || self.is_chunk_faulted(coord) {
-            return false;
+    pub fn chunk_collision_readiness(&self, coord: ChunkCoord) -> AabbCollisionReadiness {
+        if self.is_chunk_faulted(coord) {
+            return AabbCollisionReadiness::Faulted;
+        }
+        if self.view.is_none() {
+            return AabbCollisionReadiness::Loading;
         }
         let l0 = LodCoord::l0(coord);
         if (self.delivered[0].contains(&coord) || self.staged_meshes.contains_key(&l0))
@@ -1006,21 +1028,36 @@ impl WorldStreamer {
             && !self.in_flight_mesh.contains_key(&coord)
             && !self.dirty_in_flight_mesh.contains(&coord)
         {
-            return true;
+            return AabbCollisionReadiness::Ready;
         }
         if self.generator.is_chunk_uniform_sky(coord)
             && let Some(anc) = self.find_desired_ancestor(l0)
+            && self.is_delivered(anc)
+            && !self.lod_overlay.has_dirty_in_node(anc)
         {
-            return self.is_delivered(anc) && !self.lod_overlay.has_dirty_in_node(anc);
+            return AabbCollisionReadiness::Ready;
         }
-        false
+        AabbCollisionReadiness::Loading
     }
 
-    /// 仅针对给定世界坐标轴对齐包围盒（含跨块悬挑余量）覆盖的空间区块集合判定局部碰撞是否全部就绪。
+    /// 判断单个 `L0` 区块（或由生成器确证的纯空天覆盖区域）的局部碰撞几何是否已就绪。
     #[must_use]
-    pub fn is_aabb_collision_ready(&self, min_m: [f32; 3], max_m: [f32; 3]) -> bool {
-        if self.view.is_none() || !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
-            return false;
+    pub fn is_chunk_collision_ready(&self, coord: ChunkCoord) -> bool {
+        self.chunk_collision_readiness(coord).is_ready()
+    }
+
+    /// 针对给定世界坐标轴对齐包围盒（含跨块悬挑余量）返回局部碰撞三态就绪结果。
+    ///
+    /// 若有限包围盒同时覆盖正常加载中区块（含 `view.is_none()` 尚未建立视锥）与故障块，
+    /// 故障态具有最高优先级并立即返回 `AabbCollisionReadiness::Faulted`；非有限坐标返回 `Loading`。
+    #[must_use]
+    pub fn aabb_collision_readiness(
+        &self,
+        min_m: [f32; 3],
+        max_m: [f32; 3],
+    ) -> AabbCollisionReadiness {
+        if !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
+            return AabbCollisionReadiness::Loading;
         }
         let lo_m = [
             min_m[0].min(max_m[0]),
@@ -1033,16 +1070,29 @@ impl WorldStreamer {
             min_m[2].max(max_m[2]),
         ];
         let (min_c, max_c) = aabb_overhang_chunk_bounds(lo_m, hi_m);
+        let mut any_loading = self.view.is_none();
         for cz in min_c[2]..=max_c[2] {
             for cy in min_c[1]..=max_c[1] {
                 for cx in min_c[0]..=max_c[0] {
-                    if !self.is_chunk_collision_ready(ChunkCoord::new(cx, cy, cz)) {
-                        return false;
+                    match self.chunk_collision_readiness(ChunkCoord::new(cx, cy, cz)) {
+                        AabbCollisionReadiness::Faulted => return AabbCollisionReadiness::Faulted,
+                        AabbCollisionReadiness::Loading => any_loading = true,
+                        AabbCollisionReadiness::Ready => {}
                     }
                 }
             }
         }
-        true
+        if any_loading {
+            AabbCollisionReadiness::Loading
+        } else {
+            AabbCollisionReadiness::Ready
+        }
+    }
+
+    /// 仅针对给定世界坐标轴对齐包围盒（含跨块悬挑余量）覆盖的空间区块集合判定局部碰撞是否全部就绪。
+    #[must_use]
+    pub fn is_aabb_collision_ready(&self, min_m: [f32; 3], max_m: [f32; 3]) -> bool {
+        self.aabb_collision_readiness(min_m, max_m).is_ready()
     }
 
     #[must_use]
@@ -4923,10 +4973,191 @@ mod tests {
             0.05,
         );
         assert!(smax[0] > 16.0);
+        assert_eq!(
+            streamer.aabb_collision_readiness(smin, smax),
+            AabbCollisionReadiness::Faulted,
+            "高速下落可能切向侧滑进入故障邻块时，局部碰撞就绪必须立即报告 Faulted"
+        );
         assert!(
             !streamer.is_aabb_collision_ready(smin, smax),
             "高速下落可能切向侧滑进入故障邻块时，局部碰撞就绪必须拦截移动"
         );
+    }
+
+    #[test]
+    fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_precedence() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
+        let cross_min = [15.0, 4.0, 7.5];
+        let cross_max = [17.0, 6.0, 8.5];
+        assert_eq!(
+            streamer.aabb_collision_readiness(cross_min, cross_max),
+            AabbCollisionReadiness::Loading,
+            "首次 update_view 前必须处于 Loading"
+        );
+
+        streamer.update_view(LodViewParams {
+            camera_pos: [16.0, 8.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        });
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let left = ChunkCoord::new(0, 0, 0);
+        let right = ChunkCoord::new(1, 0, 0);
+        assert_eq!(
+            streamer.aabb_collision_readiness(cross_min, cross_max),
+            AabbCollisionReadiness::Ready
+        );
+        assert!(streamer.is_aabb_collision_ready(cross_min, cross_max));
+
+        // 仅左块处于构网中：报告 Loading。
+        streamer.in_flight_mesh.insert(left, 11);
+        assert_eq!(
+            streamer.aabb_collision_readiness(cross_min, cross_max),
+            AabbCollisionReadiness::Loading
+        );
+        assert!(!streamer.is_aabb_collision_ready(cross_min, cross_max));
+
+        // 左块仍在 Loading 且右块为 Faulted：故障优先级高于正常加载，绝不被提前的 Loading 掩盖。
+        streamer
+            .faulted_chunks
+            .insert(right, "corrupt right chunk".to_owned());
+        assert_eq!(
+            streamer.aabb_collision_readiness(cross_min, cross_max),
+            AabbCollisionReadiness::Faulted
+        );
+        assert!(!streamer.is_aabb_collision_ready(cross_min, cross_max));
+
+        // 反转顺序（左块 Faulted、右块 Loading）：同样返回 Faulted。
+        streamer.faulted_chunks.remove(&right);
+        streamer.in_flight_mesh.remove(&left);
+        streamer.in_flight_mesh.insert(right, 12);
+        streamer
+            .faulted_chunks
+            .insert(left, "corrupt left chunk".to_owned());
+        assert_eq!(
+            streamer.aabb_collision_readiness(cross_min, cross_max),
+            AabbCollisionReadiness::Faulted
+        );
+    }
+
+    #[test]
+    fn aabb_collision_readiness_reports_storage_fault_before_view_and_over_loading() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_aabb_fault_readiness_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let bad_coord = ChunkCoord::new(1, 0, 0);
+        {
+            let storage = WorldStorage::create_new(
+                &dir.0,
+                crate::WorldMeta::with_seed(generator.config().seed),
+            )
+            .unwrap();
+            let c = Arc::new(generator.generate_chunk(bad_coord));
+            storage.mark_dirty(bad_coord, c);
+            storage.flush_and_shutdown().unwrap();
+        }
+        crate::storage::inject_corrupt_chunk_record_for_test(
+            &dir.0,
+            bad_coord,
+            b"VDCK_CORRUPT_AABB_PRE_VIEW",
+        );
+
+        let storage = Arc::new(WorldStorage::open_existing(&dir.0).unwrap());
+        assert!(
+            storage.load_chunk(bad_coord).is_err(),
+            "损坏区块记录读取必须失败并登记为存储故障块"
+        );
+        assert!(storage.is_chunk_faulted(bad_coord));
+
+        let mut streamer =
+            WorldStreamer::with_storage(generator, StreamerConfig::default(), storage);
+        assert!(streamer.view.is_none());
+
+        // 非有限坐标维持 Loading，不越界扫描。
+        assert_eq!(
+            streamer.aabb_collision_readiness([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            AabbCollisionReadiness::Loading
+        );
+        assert_eq!(
+            streamer.aabb_collision_readiness([0.0, 0.0, 0.0], [f32::INFINITY, 1.0, 1.0]),
+            AabbCollisionReadiness::Loading
+        );
+
+        // view.is_none() 时，仅覆盖健康块的有限包围盒返回 Loading；覆盖已故障块的包围盒必须与单块查询一致返回 Faulted。
+        let clean_min = [4.0, 4.0, 7.5];
+        let clean_max = [6.0, 6.0, 8.5];
+        let cross_min = [15.0, 4.0, 7.5];
+        let cross_max = [17.0, 6.0, 8.5];
+        assert_eq!(
+            streamer.aabb_collision_readiness(clean_min, clean_max),
+            AabbCollisionReadiness::Loading
+        );
+        assert_eq!(
+            streamer.chunk_collision_readiness(bad_coord),
+            AabbCollisionReadiness::Faulted
+        );
+        assert_eq!(
+            streamer.aabb_collision_readiness(cross_min, cross_max),
+            AabbCollisionReadiness::Faulted,
+            "view.is_none() 不得掩盖存储层已标记的故障块"
+        );
+
+        // 建立视锥但尚未就绪（左块处于正常 Loading）：跨界包围盒仍以 Faulted 优先。
+        streamer.set_in_flight_limits(1, 0);
+        streamer.update_view(LodViewParams {
+            camera_pos: [15.2, 8.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        });
+        assert_eq!(
+            streamer.aabb_collision_readiness(clean_min, clean_max),
+            AabbCollisionReadiness::Loading
+        );
+        assert_eq!(
+            streamer.aabb_collision_readiness(cross_min, cross_max),
+            AabbCollisionReadiness::Faulted
+        );
+
+        // 待流式器稳定后：健康区 Ready，涉及故障块仍恒定 Faulted。
+        streamer.set_in_flight_limits(64, 64);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        assert_eq!(
+            streamer.aabb_collision_readiness(clean_min, clean_max),
+            AabbCollisionReadiness::Ready
+        );
+        assert_eq!(
+            streamer.aabb_collision_readiness(cross_min, cross_max),
+            AabbCollisionReadiness::Faulted
+        );
+
+        // 显式释放流式器与存储句柄后再清理临时目录。
+        drop(streamer);
     }
 
     #[test]

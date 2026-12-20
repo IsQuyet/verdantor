@@ -63,8 +63,8 @@ pub use storage::{
     inspect_world_storage,
 };
 pub use streamer::{
-    MeshSwapBatch, StreamerConfig, ThreadBudget, WorldEvent, WorldStats, WorldStreamer,
-    active_thread_budget, compute_thread_budget, world_worker_threads,
+    AabbCollisionReadiness, MeshSwapBatch, StreamerConfig, ThreadBudget, WorldEvent, WorldStats,
+    WorldStreamer, active_thread_budget, compute_thread_budget, world_worker_threads,
 };
 pub use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette, WorldgenScratch};
 

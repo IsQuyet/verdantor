@@ -2,7 +2,8 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use world::{
-    CHARACTER_EYE_HEIGHT, CharacterInput, CharacterState, character_sweep_aabb, step_character,
+    AabbCollisionReadiness, CHARACTER_EYE_HEIGHT, CharacterInput, CharacterState, WorldCollider,
+    character_sweep_aabb, step_character,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
@@ -19,11 +20,23 @@ pub enum MoveMode {
     Walk,
 }
 
+/// 步行模式下的局部碰撞就绪保护状态（完全由 `AabbCollisionReadiness` 状态驱动，无任意超时）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColliderHoldState {
+    /// 局部碰撞就绪（或处于飞行模式），正常推进运动。
+    #[default]
+    Active,
+    /// 局部区块正处于正常流式加载/构网中：冻结位置并完整保留速度矢量，就绪后无缝续跑。
+    WaitingLoading,
+    /// 局部扫掠包围盒触及磁盘读取故障块：立刻拦截并进入安全悬停，防止穿模坠落或静默卡死。
+    FaultHover,
+}
+
 #[derive(Resource)]
 pub struct PlayerState {
     pub mode: MoveMode,
     pub character: CharacterState,
-    pub waiting_collider: bool,
+    pub collider_hold: ColliderHoldState,
 }
 
 impl PlayerState {
@@ -39,8 +52,17 @@ impl PlayerState {
                 eye_pos[1] - CHARACTER_EYE_HEIGHT,
                 eye_pos[2],
             ]),
-            waiting_collider: walk_mode,
+            collider_hold: if walk_mode {
+                ColliderHoldState::WaitingLoading
+            } else {
+                ColliderHoldState::Active
+            },
         }
+    }
+
+    #[must_use]
+    pub const fn is_fault_hover(&self) -> bool {
+        matches!(self.collider_hold, ColliderHoldState::FaultHover)
     }
 }
 
@@ -91,7 +113,7 @@ fn control_player_movement(
         let eye = cam_state.world_meters_f32(camera.translation);
         player.character = CharacterState::new([eye[0], eye[1] - CHARACTER_EYE_HEIGHT, eye[2]]);
         player.mode = MoveMode::Walk;
-        player.waiting_collider = false;
+        player.collider_hold = ColliderHoldState::Active;
     }
 
     if is_creative && keys.just_pressed(KeyCode::KeyF) {
@@ -101,11 +123,11 @@ fn control_player_movement(
                 player.character =
                     CharacterState::new([eye[0], eye[1] - CHARACTER_EYE_HEIGHT, eye[2]]);
                 player.mode = MoveMode::Walk;
-                player.waiting_collider = false;
+                player.collider_hold = ColliderHoldState::Active;
             }
             MoveMode::Walk => {
                 player.mode = MoveMode::Fly;
-                player.waiting_collider = false;
+                player.collider_hold = ColliderHoldState::Active;
             }
         }
     }
@@ -153,16 +175,35 @@ fn control_player_movement(
                 jump: keys.pressed(KeyCode::Space),
             };
             let (sweep_min, sweep_max) = character_sweep_aabb(&player.character, char_input, dt);
-            if !streamer.is_aabb_collision_ready(sweep_min, sweep_max) {
-                player.waiting_collider = true;
-                player.character.velocity = [0.0; 3];
-                camera.translation = cam_state.local_from_world(player.character.eye_pos());
-                return;
-            }
-            player.waiting_collider = false;
-
-            step_character(&mut player.character, char_input, dt, streamer.collider());
+            let readiness = streamer.aabb_collision_readiness(sweep_min, sweep_max);
+            step_walk_with_readiness(&mut player, readiness, char_input, dt, streamer.collider());
             camera.translation = cam_state.local_from_world(player.character.eye_pos());
+        }
+    }
+}
+
+/// 按局部碰撞三态就绪结果驱动步行单步或安全保护（纯状态驱动，不含硬编码超时）。
+fn step_walk_with_readiness(
+    player: &mut PlayerState,
+    readiness: AabbCollisionReadiness,
+    char_input: CharacterInput,
+    dt: f32,
+    collider: &WorldCollider,
+) {
+    match readiness {
+        AabbCollisionReadiness::Ready => {
+            player.collider_hold = ColliderHoldState::Active;
+            step_character(&mut player.character, char_input, dt, collider);
+        }
+        AabbCollisionReadiness::Loading => {
+            // 正常流式加载/构网未就绪：冻结位置并完整保留速度矢量，就绪后无缝续跑。
+            player.collider_hold = ColliderHoldState::WaitingLoading;
+        }
+        AabbCollisionReadiness::Faulted => {
+            // 触及磁盘读取故障块：立刻拦截并进入安全悬停，消除动量并显式上报状态。
+            player.collider_hold = ColliderHoldState::FaultHover;
+            player.character.velocity = [0.0; 3];
+            player.character.grounded = false;
         }
     }
 }
@@ -204,8 +245,8 @@ mod tests {
 
     use voxel::ChunkCoord;
     use world::{
-        LodQuality, LodViewParams, MAX_LOD_LEVEL, StreamerConfig, TerrainConfig, TerrainGenerator,
-        WorldEvent, WorldStreamer,
+        LodQuality, LodViewParams, MAX_LOD_LEVEL, PlayMode, PlayerProfile, StreamerConfig,
+        TerrainConfig, TerrainGenerator, WorldEvent, WorldStreamer,
     };
 
     use super::*;
@@ -220,7 +261,7 @@ mod tests {
             .insert_resource(PlayerState {
                 mode: MoveMode::Walk,
                 character: CharacterState::new(feet_pos),
-                waiting_collider: false,
+                collider_hold: ColliderHoldState::Active,
             })
             .insert_non_send(StreamerHost::from_streamer(streamer))
             .add_plugins(PlayerPlugin);
@@ -308,7 +349,7 @@ mod tests {
         step_walk_app(&mut app, 10);
 
         let player = app.world().resource::<PlayerState>();
-        assert!(!player.waiting_collider);
+        assert_eq!(player.collider_hold, ColliderHoldState::Active);
         assert!(
             player.character.feet_pos[1] < 94.8,
             "空旷高空局部空气就绪时角色必须正常下落，当前 y={}",
@@ -342,7 +383,7 @@ mod tests {
         step_walk_app(&mut app, 25);
 
         let player = app.world().resource::<PlayerState>();
-        assert!(!player.waiting_collider);
+        assert_eq!(player.collider_hold, ColliderHoldState::Active);
         assert!(
             player.character.feet_pos[0] > 16.2,
             "跨块边界步行必须平滑通过，当前 x={}",
@@ -420,7 +461,9 @@ mod tests {
             )
             .expect("编辑后步行脚下必须存在真实支撑面");
         assert!(
-            !walked.waiting_collider && walked.character.grounded && walked_pos[2] < 7.5,
+            walked.collider_hold == ColliderHoldState::Active
+                && walked.character.grounded
+                && walked_pos[2] < 7.5,
             "远处队列积压时局部步行不得阻塞且须保持接地，pos={walked_pos:?}, grounded={}",
             walked.character.grounded
         );
@@ -463,10 +506,12 @@ mod tests {
 
         step_walk_app(&mut app, 4);
         let paused = app.world().resource::<PlayerState>();
-        assert!(
-            paused.waiting_collider,
+        assert_eq!(
+            paused.collider_hold,
+            ColliderHoldState::WaitingLoading,
             "局部碰撞未就绪时必须进入安全暂缓态"
         );
+        assert!(!paused.is_fault_hover());
         assert_eq!(
             paused.character.feet_pos, before_pause,
             "暂缓期间不得穿模或坠落"
@@ -509,7 +554,7 @@ mod tests {
                 6.0,
             )
             .expect("恢复步行后角色脚下必须存在真实碰撞支撑面");
-        assert!(!resumed.waiting_collider);
+        assert_eq!(resumed.collider_hold, ColliderHoldState::Active);
         assert!(
             resumed.character.grounded,
             "恢复步行后必须保持有效接地支撑，pos={resumed_pos:?}"
@@ -525,5 +570,208 @@ mod tests {
             "局部几何就绪后必须立即恢复平滑步行"
         );
         let _ = WorldEvent::MeshUnloaded(world::LodCoord::default());
+    }
+
+    #[test]
+    fn walk_unready_chunk_freezes_position_preserves_high_speed_fall_and_sprint_velocity_then_resumes()
+     {
+        let flat_cfg = TerrainConfig {
+            base_height: 8,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        };
+        // 使用全新流式器并暂停构网，使含地表（y=4m）的局部块 (0, 0, 0) 确定性处于正常加载未就绪态（Loading）。
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(flat_cfg),
+            StreamerConfig {
+                max_in_flight_gen: 1,
+                max_in_flight_mesh: 0,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        );
+        let mut ev = Vec::new();
+        streamer.update_view(LodViewParams {
+            camera_pos: [8.0, 12.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        });
+
+        let start_feet = [8.0, 12.0, 8.0];
+        let initial_vel = [8.5, -28.0, -3.5];
+        let mut app = setup_walk_test_app(streamer, start_feet);
+        {
+            let mut p = app.world_mut().resource_mut::<PlayerState>();
+            p.character.velocity = initial_vel;
+            p.character.grounded = false;
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyD);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ShiftLeft);
+
+        // 连续多帧碰撞未就绪：位置必须冻结，速度矢量必须原样保留（绝不清零），状态为 WaitingLoading。
+        step_walk_app(&mut app, 10);
+        let frozen = app.world().resource::<PlayerState>();
+        assert_eq!(frozen.collider_hold, ColliderHoldState::WaitingLoading);
+        assert!(!frozen.is_fault_hover());
+        assert_eq!(
+            frozen.character.feet_pos, start_feet,
+            "未就绪期间角色位置必须冻结"
+        );
+        assert_eq!(
+            frozen.character.velocity, initial_vel,
+            "正常流式加载未就绪期间必须完整保留高速下落与冲刺速度矢量"
+        );
+
+        // 恢复流式派发直到局部扫掠包围盒就绪。
+        {
+            let char_state = app.world().resource::<PlayerState>().character;
+            let (smin, smax) = character_sweep_aabb(
+                &char_state,
+                CharacterInput {
+                    move_xz: [1.0, 0.0],
+                    sprint: true,
+                    jump: false,
+                },
+                0.016,
+            );
+            let mut host = app.world_mut().non_send_mut::<StreamerHost>();
+            let s = host.streamer.as_mut().unwrap();
+            assert_eq!(
+                s.aabb_collision_readiness(smin, smax),
+                AabbCollisionReadiness::Loading
+            );
+            s.set_in_flight_limits(64, 64);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while s.aabb_collision_readiness(smin, smax) != AabbCollisionReadiness::Ready {
+                assert!(std::time::Instant::now() < deadline);
+                s.poll(&mut ev);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        // 就绪后的首帧（16ms）：必须立刻恢复 Active 并携带保留的高速动量继续下落与冲刺前进。
+        step_walk_app(&mut app, 1);
+        let resumed = app.world().resource::<PlayerState>();
+        assert_eq!(resumed.collider_hold, ColliderHoldState::Active);
+        assert!(
+            resumed.character.feet_pos[1] < start_feet[1] - 0.35,
+            "就绪后首帧必须保留高速下落动量（~0.45m），实际 dy={}",
+            resumed.character.feet_pos[1] - start_feet[1]
+        );
+        assert!(
+            resumed.character.feet_pos[0] > start_feet[0] + 0.10,
+            "就绪后首帧必须保留高速冲刺动量（~0.136m），实际 dx={}",
+            resumed.character.feet_pos[0] - start_feet[0]
+        );
+        assert!(
+            resumed.character.velocity[1] < -27.0,
+            "就绪后垂直动量必须连续衔接，当前 vy={}",
+            resumed.character.velocity[1]
+        );
+    }
+
+    #[test]
+    fn walk_faulted_chunk_triggers_immediate_fault_hover_distinguished_from_loading() {
+        let start_feet = [15.2, 10.0, 8.0];
+        let initial_vel = [8.5, -24.0, 0.0];
+        let collider = WorldCollider::default();
+        let input = CharacterInput {
+            move_xz: [1.0, 0.0],
+            sprint: true,
+            jump: false,
+        };
+        let mut player = PlayerState {
+            mode: MoveMode::Walk,
+            character: CharacterState {
+                feet_pos: start_feet,
+                velocity: initial_vel,
+                grounded: false,
+                ground_normal: [0.0, 1.0, 0.0],
+            },
+            collider_hold: ColliderHoldState::Active,
+        };
+
+        // 1. 正常加载未就绪（Loading）：冻结位置并完整保留速度矢量，状态为 WaitingLoading。
+        step_walk_with_readiness(
+            &mut player,
+            AabbCollisionReadiness::Loading,
+            input,
+            0.016,
+            &collider,
+        );
+        assert_eq!(player.collider_hold, ColliderHoldState::WaitingLoading);
+        assert!(!player.is_fault_hover());
+        assert_eq!(player.character.feet_pos, start_feet);
+        assert_eq!(player.character.velocity, initial_vel);
+
+        // 2. 触及故障块（Faulted）：首帧立即触发故障安全悬停（无任何超时秒数），冻结位置防止坠入空洞。
+        step_walk_with_readiness(
+            &mut player,
+            AabbCollisionReadiness::Faulted,
+            input,
+            0.016,
+            &collider,
+        );
+        assert_eq!(player.collider_hold, ColliderHoldState::FaultHover);
+        assert!(player.is_fault_hover());
+        assert_eq!(
+            player.character.feet_pos, start_feet,
+            "故障悬停必须冻结位置防止坠入空洞"
+        );
+
+        // 持续多帧 Faulted 仍保持稳定安全悬停不坠落。
+        for _ in 0..5 {
+            step_walk_with_readiness(
+                &mut player,
+                AabbCollisionReadiness::Faulted,
+                input,
+                0.016,
+                &collider,
+            );
+            assert_eq!(player.collider_hold, ColliderHoldState::FaultHover);
+            assert_eq!(player.character.feet_pos, start_feet);
+        }
+
+        // 3. 当地恢复 Ready 后立即退出 FaultHover 并恢复运动步进。
+        step_walk_with_readiness(
+            &mut player,
+            AabbCollisionReadiness::Ready,
+            input,
+            0.016,
+            &collider,
+        );
+        assert_eq!(player.collider_hold, ColliderHoldState::Active);
+        assert!(!player.is_fault_hover());
+        assert_ne!(player.character.feet_pos, start_feet);
+
+        // 4. 创造模式下处于 FaultHover 时按 F 切入飞行模式可立即脱离故障悬停。
+        let streamer = ready_streamer(
+            TerrainConfig::default(),
+            [8.0, 24.0, 8.0],
+            [0.0, 0.0, -1.0],
+            2,
+        );
+        let mut app = setup_walk_test_app(streamer, [8.0, 24.0, 8.0]);
+        app.insert_resource(PlayerInventory::from_profile(PlayerProfile {
+            play_mode: PlayMode::Creative,
+            ..PlayerProfile::default()
+        }));
+        app.world_mut().resource_mut::<PlayerState>().collider_hold = ColliderHoldState::FaultHover;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyF);
+        step_walk_app(&mut app, 1);
+        let flying = app.world().resource::<PlayerState>();
+        assert_eq!(flying.mode, MoveMode::Fly);
+        assert_eq!(flying.collider_hold, ColliderHoldState::Active);
     }
 }

@@ -16,7 +16,7 @@ use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
 use crate::menu::{GameMode, PauseMenuState};
 use crate::pbr_atlas::PbrAtlasStats;
-use crate::player::{MoveMode, PlayerState};
+use crate::player::{ColliderHoldState, MoveMode, PlayerState};
 use crate::settings::scaled_3d_size;
 use crate::world_sync::{SharedRenderTelemetry, WorldSyncState};
 
@@ -69,6 +69,7 @@ enum HudTopBanner {
     LodLegend,
     LightLegend,
     Toast,
+    FaultHover,
 }
 
 #[derive(Component)]
@@ -295,6 +296,39 @@ fn spawn_hud(mut commands: Commands, hud: Res<HudState>) {
                     Text::new(""),
                     TextFont::from_font_size(FontSize::Px(11.0)),
                     TextColor(COLOR_TEXT_PRIMARY),
+                ));
+            });
+
+            // 故障块安全悬停警告条（不受 F3 隐藏影响，明确区分故障拦截与正常加载等待）
+            top.spawn((
+                HudTopBanner::FaultHover,
+                Node {
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::axes(Val::Px(11.0), Val::Px(5.0)),
+                    border: UiRect {
+                        left: Val::Px(2.0),
+                        right: Val::Px(1.0),
+                        top: Val::Px(1.0),
+                        bottom: Val::Px(1.0),
+                    },
+                    border_radius: BorderRadius::all(Val::Px(3.0)),
+                    ..default()
+                },
+                BackgroundColor(COLOR_LEGEND_BG),
+                BorderColor {
+                    left: COLOR_BAD,
+                    right: COLOR_BORDER,
+                    top: COLOR_BORDER,
+                    bottom: COLOR_BORDER,
+                },
+            ))
+            .with_children(|bar| {
+                bar.spawn((
+                    Text::new("FAULTED CHUNK: SAFE HOVER"),
+                    TextFont::from_font_size(FontSize::Px(11.0)),
+                    TextColor(COLOR_BAD),
                 ));
             });
         });
@@ -829,6 +863,7 @@ fn update_hud(
     mut hud: ResMut<HudState>,
     mut was_in_title: Local<bool>,
     mut prev_shortage: Local<Option<(u32, u32)>>,
+    mut prev_hold: Local<ColliderHoldState>,
     mut panel_vis: Single<&mut Visibility, (With<HudPanel>, Without<HudTopCenterRoot>)>,
     mut top_vis: Single<&mut Visibility, (With<HudTopCenterRoot>, Without<HudPanel>)>,
     mut top_banners: Query<(&HudTopBanner, &mut Node), Without<HudSparkBar>>,
@@ -886,11 +921,14 @@ fn update_hud(
         .as_deref()
         .and_then(|d| d.active_toast(now_real));
 
+    let fault_hover_active =
+        sources.player.mode == MoveMode::Walk && sources.player.is_fault_hover();
     for (banner, mut node) in &mut top_banners {
         let show = match banner {
             HudTopBanner::LodLegend => cur_debug_view == DebugViewMode::LodMap,
             HudTopBanner::LightLegend => cur_debug_view == DebugViewMode::Lighting,
             HudTopBanner::Toast => active_toast.is_some(),
+            HudTopBanner::FaultHover => fault_hover_active,
         };
         let desired = if show { Display::Flex } else { Display::None };
         if node.display != desired {
@@ -921,6 +959,12 @@ fn update_hud(
 
     if *prev_shortage != sources.edit.preview_shortage {
         *prev_shortage = sources.edit.preview_shortage;
+        if hud.visible {
+            hud.force_refresh = true;
+        }
+    }
+    if *prev_hold != sources.player.collider_hold {
+        *prev_hold = sources.player.collider_hold;
         if hud.visible {
             hud.force_refresh = true;
         }
@@ -1012,11 +1056,16 @@ fn update_hud(
         + queues.pending_install;
     let queue_busy = active_queue_jobs > 0;
 
-    let move_str = match sources.player.mode {
-        MoveMode::Fly => "Fly",
-        MoveMode::Walk if sources.player.waiting_collider => "WaitL0",
-        MoveMode::Walk if sources.player.character.grounded => "Walk",
-        MoveMode::Walk => "Air",
+    let (move_str, move_tag_color) = match sources.player.mode {
+        MoveMode::Fly => ("Fly", COLOR_TEXT_KEY),
+        MoveMode::Walk => match sources.player.collider_hold {
+            ColliderHoldState::WaitingLoading => ("WaitL0", COLOR_WARN),
+            ColliderHoldState::FaultHover => ("FaultHover", COLOR_BAD),
+            ColliderHoldState::Active if sources.player.character.grounded => {
+                ("Walk", COLOR_TEXT_KEY)
+            }
+            ColliderHoldState::Active => ("Air", COLOR_TEXT_KEY),
+        },
     };
     let play_mode_str = if sources
         .inventory
@@ -1135,6 +1184,7 @@ fn update_hud(
             }
             HudField::ModeTag => {
                 let _ = write!(text.0, "{play_mode_str} / {move_str}");
+                color.0 = move_tag_color;
             }
             HudField::PosX => {
                 let _ = write!(text.0, "{:.1}", pos[0]);
@@ -1407,5 +1457,89 @@ mod tests {
         app.update();
         assert!(!telemetry.needs_mesh_inventory());
         assert!(!telemetry.gpu_geom_bytes_is_fresh());
+    }
+
+    #[test]
+    fn hud_distinguishes_wait_loading_and_fault_hover_in_mode_tag_and_top_banner() {
+        use std::sync::Arc;
+        use world::ContentRegistry;
+
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let mut player = PlayerState::from_meta([8.0, 16.0, 8.0], true);
+        player.collider_hold = ColliderHoldState::WaitingLoading;
+
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewConfig>()
+            .insert_resource(CameraState::new(false))
+            .insert_resource(player)
+            .insert_resource(EditState::from_registry(Arc::new(
+                ContentRegistry::builtin_core().clone(),
+            )))
+            .insert_resource(WorldSyncState::new(false))
+            .insert_resource(SharedRenderTelemetry(telemetry))
+            .add_plugins(HudPlugin { enabled: false });
+        app.world_mut().spawn((FlyCamera, Transform::default()));
+        app.update();
+
+        let fault_banner_display = |app: &mut App| -> Display {
+            let world = app.world_mut();
+            let mut q = world.query::<(&HudTopBanner, &Node)>();
+            q.iter(world)
+                .find(|(b, _)| **b == HudTopBanner::FaultHover)
+                .map(|(_, n)| n.display)
+                .unwrap()
+        };
+        let mode_tag = |app: &mut App| -> (String, Color) {
+            let world = app.world_mut();
+            let mut q = world.query::<(&HudField, &Text, &TextColor)>();
+            q.iter(world)
+                .find(|(f, _, _)| **f == HudField::ModeTag)
+                .map(|(_, t, c)| (t.0.clone(), c.0))
+                .unwrap()
+        };
+
+        // 正常加载等待态（F3 隐藏）：不显示故障悬停横幅。
+        assert_eq!(fault_banner_display(&mut app), Display::None);
+
+        // 打开 F3：ModeTag 立即显示 WaitL0 并着警告色。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F3);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        let (wait_text, wait_color) = mode_tag(&mut app);
+        assert!(wait_text.contains("WaitL0"), "got {wait_text}");
+        assert!(wait_text.is_ascii());
+        assert_eq!(wait_color, COLOR_WARN);
+        assert_eq!(fault_banner_display(&mut app), Display::None);
+
+        // 切入故障安全悬停态：ModeTag 立刻切换为 FaultHover（红色），顶部横幅同步显现。
+        app.world_mut().resource_mut::<PlayerState>().collider_hold = ColliderHoldState::FaultHover;
+        app.update();
+        let (fault_text, fault_color) = mode_tag(&mut app);
+        assert!(fault_text.contains("FaultHover"), "got {fault_text}");
+        assert!(fault_text.is_ascii());
+        assert_eq!(fault_color, COLOR_BAD);
+        assert_eq!(fault_banner_display(&mut app), Display::Flex);
+
+        // 关闭 F3 调试面板后，顶部故障安全悬停横幅仍保持可见，防止玩家无提示被卡住。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F3);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        assert_eq!(fault_banner_display(&mut app), Display::Flex);
+
+        // 脱离故障悬停后顶部横幅立刻收起。
+        app.world_mut().resource_mut::<PlayerState>().collider_hold = ColliderHoldState::Active;
+        app.update();
+        assert_eq!(fault_banner_display(&mut app), Display::None);
     }
 }

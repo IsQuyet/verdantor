@@ -668,7 +668,7 @@ mod tests {
     use crate::material::{SharedTerrainMaterial, TerrainMaterial};
     use crate::menu::MenuPlugin;
     use crate::persist::PersistExitPlugin;
-    use crate::player::{MoveMode, PlayerPlugin, PlayerState};
+    use crate::player::{ColliderHoldState, MoveMode, PlayerPlugin, PlayerState};
     use crate::title::{BaseContentRegistry, SavesRoot, TitleAction, TitleButton, TitlePlugin};
     use crate::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
 
@@ -1052,7 +1052,7 @@ mod tests {
             };
             let mut p = world.resource_mut::<PlayerState>();
             p.mode = MoveMode::Walk;
-            p.waiting_collider = false;
+            p.collider_hold = ColliderHoldState::Active;
             p.character = CharacterState::new([8.25, stand_hit.point_m[1], 8.25]);
             p.character.grounded = true;
             let eye = p.character.eye_pos();
