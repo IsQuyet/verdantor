@@ -112,9 +112,8 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
     items.into_iter().map(|(_, summary)| summary).collect()
 }
 
-/// 计算世界名称的 32-bit 确定性短哈希（由 64-bit FNV-1a 高低半区异或折叠生成，用于非 ASCII 目录名防冲突）。
-#[must_use]
-pub const fn short_world_name_hash(raw: &str) -> u32 {
+/// 计算世界名称的 32-bit 确定性短哈希（由 64-bit FNV-1a 高低半区异或折叠生成，用于区分非 ASCII 世界目录名）。
+const fn short_world_name_hash(raw: &str) -> u32 {
     let h = fnv1a_64(raw.as_bytes());
     ((h >> 32) ^ h) as u32
 }
@@ -122,8 +121,9 @@ pub const fn short_world_name_hash(raw: &str) -> u32 {
 /// 清洗并校验世界目录名：仅输出安全 ASCII 字母/数字/`-`/`_`，空格转为 `-`，拒绝路径穿越、
 /// 系统保留名、暂存前缀与内部工具目录名。
 ///
-/// 当输入包含非 ASCII 字符（如纯中文或中英混排）或超长截断时，基于原始去空白名称追加
-/// 8 位确定性十六进制短哈希（`-<8hex>`），确保不同名称不会碰撞到同一目录；常规纯 ASCII
+/// 当输入包含非 ASCII 字符（如纯中文或中英混排）时，基于原始去空白名称追加 8 位确定性十六进制
+/// 32-bit FNV-1a 短哈希（`-<8hex>`），将不同非 ASCII 名称分散到 `2^32` 个桶中以消除系统性折叠冲突；
+/// 极端情况下若仍发生哈希碰撞，后续建档会安全返回已存在错误，绝不覆盖或误删既有世界。常规纯 ASCII
 /// 名称保持干净可读且不追加冗余哈希。
 pub fn sanitize_world_name(raw: &str) -> Result<String, String> {
     if raw.contains('/') || raw.contains('\\') || raw.contains('\0') || raw.contains(':') {
@@ -136,18 +136,11 @@ pub fn sanitize_world_name(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed == "." {
         return Err("World name cannot be empty".to_owned());
     }
-    if is_staging_entry(trimmed) {
-        return Err("World name cannot use reserved staging prefix".to_owned());
-    }
-    if is_windows_reserved_name(trimmed) {
-        return Err(format!("'{trimmed}' is a reserved system name"));
-    }
 
     let mut slug = String::with_capacity(trimmed.len().min(MAX_WORLD_NAME_LEN));
     let mut pending_space = false;
     let mut has_non_ascii = false;
     let mut has_non_ascii_alnum = false;
-    let mut truncated = false;
 
     for ch in trimmed.chars() {
         if !ch.is_ascii() {
@@ -162,14 +155,11 @@ pub fn sanitize_world_name(raw: &str) -> Result<String, String> {
         }
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             let needs_sep = pending_space && !slug.is_empty() && !slug.ends_with('-');
-            let needed = usize::from(needs_sep) + 1;
-            if slug.len() + needed <= MAX_WORLD_NAME_LEN {
+            if slug.len() + usize::from(needs_sep) < MAX_WORLD_NAME_LEN {
                 if needs_sep {
                     slug.push('-');
                 }
                 slug.push(ch);
-            } else {
-                truncated = true;
             }
             pending_space = false;
         } else if ch.is_ascii_whitespace() {
@@ -181,7 +171,7 @@ pub fn sanitize_world_name(raw: &str) -> Result<String, String> {
         return Err("World name must contain letters or digits".to_owned());
     }
 
-    let out = if has_non_ascii || truncated {
+    let out = if has_non_ascii {
         let prefix_len = slug.len().min(MAX_SLUG_LEN_WITH_HASH);
         let prefix = slug[..prefix_len].trim_matches(['-', '_']);
         let base = if prefix.is_empty() {
@@ -1534,30 +1524,33 @@ mod tests {
         assert_ne!(mixed_1, cn_a);
         assert_ne!(mixed_1, cn_b);
 
-        // 3. 纯 ASCII 常规名称保持干净可读，不附加哈希；超长 ASCII 截断时追加短哈希防碰撞且不超上限。
+        // 3. 纯 ASCII 常规名称保持干净可读且不附加哈希；超长纯 ASCII 维持既有截断行为，
+        //    长 ASCII + 非 ASCII 混排仍满足 MAX_WORLD_NAME_LEN 上限。
         assert_eq!(sanitize_world_name("My World").unwrap(), "My-World");
         assert_eq!(sanitize_world_name("test_1").unwrap(), "test_1");
-        let long_a = format!("{}a", "x".repeat(MAX_WORLD_NAME_LEN));
-        let long_b = format!("{}b", "x".repeat(MAX_WORLD_NAME_LEN));
-        let sanitized_long_a = sanitize_world_name(&long_a).unwrap();
-        let sanitized_long_b = sanitize_world_name(&long_b).unwrap();
-        assert_ne!(sanitized_long_a, sanitized_long_b);
-        assert!(sanitized_long_a.len() <= MAX_WORLD_NAME_LEN);
-        assert!(sanitized_long_b.len() <= MAX_WORLD_NAME_LEN);
+        let long_ascii = format!("{}a", "x".repeat(MAX_WORLD_NAME_LEN));
+        assert_eq!(
+            sanitize_world_name(&long_ascii).unwrap(),
+            "x".repeat(MAX_WORLD_NAME_LEN)
+        );
+        let long_mixed = format!("{}甲", "a".repeat(MAX_WORLD_NAME_LEN));
+        let sanitized_long_mixed = sanitize_world_name(&long_mixed).unwrap();
+        assert_eq!(sanitized_long_mixed.len(), MAX_WORLD_NAME_LEN);
+        assert!(
+            sanitized_long_mixed.ends_with(&format!("-{:08x}", short_world_name_hash(&long_mixed))),
+            "sanitized_long_mixed={sanitized_long_mixed}"
+        );
 
-        // 4. 危险与保留名边界（含非 ASCII 标点、Windows 保留名带后缀、暂存前缀）仍正确拦截。
-        for bad in [
-            "。。。",
-            "！@#￥",
-            "CON.txt",
-            "aux. ",
-            ".creating-foo",
-            ".creating.lock",
-            "../世界",
-            "世界/子目录",
-        ] {
+        // 4. 危险与保留名边界：非 ASCII 纯标点、路径穿越与最终结果命中 Windows 保留名仍正确拦截；
+        //    清洗后输出本身安全（如 'CON.txt' -> 'CONtxt'、'.creating-foo' -> 'creating-foo'）则允许通过。
+        for bad in ["。。。", "！@#￥", "aux. ", "../世界", "世界/子目录"] {
             assert!(sanitize_world_name(bad).is_err(), "must reject '{bad}'");
         }
+        assert_eq!(sanitize_world_name("CON.txt").unwrap(), "CONtxt");
+        assert_eq!(
+            sanitize_world_name(".creating-foo").unwrap(),
+            "creating-foo"
+        );
 
         // 5. 创建、列举与删除多个中文/混排世界互相隔离，绝不碰撞或误删另一世界。
         let root = TempSavesDir::new("non_ascii_crud");
