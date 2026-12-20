@@ -1,19 +1,22 @@
 ﻿<#
 .SYNOPSIS
-    Verdantor 固定路线基准外层运行器：注入产物/运行机身份、强制墙钟超时检测并回读校验产物。
+    Verdantor 单进程多阶段基准外层运行器：按套件或显式阶段列表单次拉起进程、注入运行机身份、强制墙钟超时并按单一高质量门槛回读校验产物。
 #>
 param(
-    [ValidateSet("quick", "formal")]
-    [string]$Profile = "quick",
+    [ValidateSet("render", "streaming", "edit", "persist", "full")]
+    [string]$Suite = "render",
 
-    [ValidateSet("straight", "turnaround", "root_jitter")]
-    [string]$Route = "straight",
+    [string]$Stages = "",
 
     [string]$Binary = "",
 
     [string]$OutDir = "",
 
     [double]$TimeoutSecs = 0,
+
+    [double]$WarmupSecs = 0,
+
+    [double]$SteadySecs = 0,
 
     [string]$Resolution = "",
 
@@ -33,6 +36,23 @@ function Write-ErrLine([string]$Msg) {
     [Console]::Error.WriteLine("[bench_runner] ERROR: $Msg")
 }
 
+function Get-StageBudgetSecs([string]$StageName) {
+    switch ($StageName) {
+        "warmup" { return 45.0 }
+        "steady" { return 45.0 }
+        "edit" { return 45.0 }
+        "straight" { return 60.0 }
+        "ground_steady_straight_flight" { return 60.0 }
+        "root_jitter" { return 60.0 }
+        "root-jitter" { return 60.0 }
+        "root_cell_jitter" { return 60.0 }
+        "persist" { return 60.0 }
+        "turnaround" { return 90.0 }
+        "turnaround_384m" { return 90.0 }
+        default { return -1.0 }
+    }
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $callerLocation = (Get-Location).ProviderPath
 
@@ -44,12 +64,16 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 
 $forbiddenExtra = @(
     "--bench-scene",
+    "--bench-suite",
+    "--bench-stages",
     "--bench-edit",
     "--bench-persist",
     "--bench-profile",
     "--bench-route",
     "--bench-out",
     "--bench-output",
+    "--bench-warmup-secs",
+    "--bench-steady-secs",
     "--bench-expected-res",
     "--bench-artifact-id",
     "--bench-runner-id",
@@ -66,8 +90,47 @@ foreach ($arg in $ExtraArgs) {
     }
 }
 
+$useCustomStages = -not [string]::IsNullOrWhiteSpace($Stages)
+$suiteLabel = if ($useCustomStages) { "custom" } else { $Suite }
+
+$resolvedStages = @()
+if ($useCustomStages) {
+    foreach ($rawPart in ($Stages -split ",")) {
+        $tok = $rawPart.Trim()
+        if ([string]::IsNullOrWhiteSpace($tok)) {
+            Write-ErrLine "-Stages contains an empty stage token: '$Stages'"
+            exit 2
+        }
+        $budget = Get-StageBudgetSecs $tok
+        if ($budget -lt 0) {
+            Write-ErrLine "Unknown stage '$tok' in -Stages (valid: warmup, steady, straight, turnaround, root_jitter, edit, persist)"
+            exit 2
+        }
+        $resolvedStages += $tok
+    }
+    if ($resolvedStages.Count -eq 0) {
+        Write-ErrLine "-Stages cannot be empty"
+        exit 2
+    }
+} else {
+    switch ($Suite) {
+        "render" { $resolvedStages = @("warmup", "steady") }
+        "streaming" { $resolvedStages = @("warmup", "straight", "turnaround", "root_jitter") }
+        "edit" { $resolvedStages = @("warmup", "edit") }
+        "persist" { $resolvedStages = @("warmup", "persist") }
+        "full" { $resolvedStages = @("warmup", "steady", "straight", "turnaround", "root_jitter", "edit", "persist") }
+    }
+}
+
 if ($TimeoutSecs -le 0) {
-    $TimeoutSecs = if ($Profile -eq "formal") { 150.0 } else { 75.0 }
+    $innerBudget = 0.0
+    foreach ($st in $resolvedStages) {
+        $innerBudget += (Get-StageBudgetSecs $st)
+    }
+    if ($innerBudget -lt 60.0) {
+        $innerBudget = 60.0
+    }
+    $TimeoutSecs = $innerBudget + 30.0
 }
 
 if ([string]::IsNullOrWhiteSpace($Binary)) {
@@ -95,20 +158,27 @@ $artifactId = "sha256:${artifactHash}:bytes=$($binInfo.Length)"
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-$reportPath = Join-Path $OutDir "bench-$Profile-$stamp.toml"
-$csvPath = Join-Path $OutDir "bench-$Profile-$stamp.frames.csv"
+$reportPath = Join-Path $OutDir "bench-$suiteLabel-$stamp.toml"
+$csvPath = Join-Path $OutDir "bench-$suiteLabel-$stamp.frames.csv"
 
-$argList = @(
-    "--bench-scene",
-    "--bench-profile", $Profile,
+$argList = @("--bench-scene")
+if ($useCustomStages) {
+    $argList += @("--bench-stages", ($resolvedStages -join ","))
+} else {
+    $argList += @("--bench-suite", $Suite)
+}
+$argList += @(
     "--bench-out", $reportPath,
     "--bench-artifact-id", $artifactId,
     "--bench-runner-id", "$env:COMPUTERNAME"
 )
-if ($Route -ne "straight") {
-    $argList += @("--bench-route", $Route)
-}
 
+if ($WarmupSecs -gt 0) {
+    $argList += @("--bench-warmup-secs", "$WarmupSecs")
+}
+if ($SteadySecs -gt 0) {
+    $argList += @("--bench-steady-secs", "$SteadySecs")
+}
 if (-not [string]::IsNullOrWhiteSpace($Resolution)) {
     $argList += @("--resolution", $Resolution)
 }
@@ -166,10 +236,20 @@ if (-not (Test-Path $csvPath) -or (Get-Item $csvPath).Length -eq 0) {
 }
 
 $tomlContent = Get-Content -Path $reportPath -Raw
-if ($tomlContent -notmatch "(?m)^profile\s*=\s*""$Profile""\s*$") {
-    Write-ErrLine "Artifact profile mismatch in $reportPath (expected profile=""$Profile"")"
+if ($tomlContent -notmatch '(?m)^schema_version\s*=\s*3\s*$') {
+    Write-ErrLine "Artifact schema_version mismatch in $reportPath (expected schema_version = 3)"
     exit $(if ($childExit -ne 0) { $childExit } else { 6 })
 }
+$escapedSuiteLabel = [regex]::Escape($suiteLabel)
+if ($tomlContent -notmatch "(?m)^suite\s*=\s*""$escapedSuiteLabel""\s*$") {
+    Write-ErrLine "Artifact suite mismatch in $reportPath (expected suite=""$suiteLabel"")"
+    exit $(if ($childExit -ne 0) { $childExit } else { 6 })
+}
+if ($tomlContent -notmatch '(?m)^quality_standard\s*=\s*"single_strict"\s*$') {
+    Write-ErrLine "Artifact quality_standard mismatch in $reportPath (expected quality_standard=""single_strict"")"
+    exit $(if ($childExit -ne 0) { $childExit } else { 6 })
+}
+
 $expectedFeatures = @()
 if (-not [string]::IsNullOrWhiteSpace($ProfileFeatures)) {
     foreach ($part in ($ProfileFeatures -split ",")) {
@@ -188,14 +268,14 @@ if ($expectedFeatures.Count -gt 0 -and $childExit -eq 0) {
         }
     }
 }
-if ($Profile -eq "formal" -and $childExit -eq 0) {
-    if ($tomlContent -notmatch "(?m)^is_valid\s*=\s*true\s*$" -or
-        $tomlContent -notmatch "(?m)^formal_acceptance_eligible\s*=\s*true\s*$") {
-        Write-ErrLine "Formal artifact $reportPath failed validity/acceptance check despite child_exit=0"
+if ($childExit -eq 0) {
+    if ($tomlContent -notmatch '(?m)^is_valid\s*=\s*true\s*$' -or
+        $tomlContent -notmatch '(?m)^all_stages_completed\s*=\s*true\s*$') {
+        Write-ErrLine "Artifact $reportPath failed single strict validity/completion check despite child_exit=0"
         exit 7
     }
 }
 
 $featTag = if ($expectedFeatures.Count -gt 0) { " features=" + ($expectedFeatures -join ",") } else { "" }
-Write-Output "[bench_runner] exit=$childExit report=$reportPath raw_csv=$csvPath$featTag"
+Write-Output "[bench_runner] suite=$suiteLabel stages=$($resolvedStages -join ',') exit=$childExit report=$reportPath raw_csv=$csvPath$featTag"
 exit $childExit

@@ -632,11 +632,26 @@ impl StreamerHost {
         storage: Option<Arc<WorldStorage>>,
         content: &ContentRegistry,
     ) {
+        self.install_new_with_seed(lod_max, storage, None, content);
+    }
+
+    pub(crate) fn install_new_with_seed(
+        &mut self,
+        lod_max: u8,
+        storage: Option<Arc<WorldStorage>>,
+        seed_override: Option<u64>,
+        content: &ContentRegistry,
+    ) {
         let (pack_tx, pack_rx) = mpsc::channel();
         let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
         self.pack_tx = pack_tx;
         while old_rx.try_recv().is_ok() {}
-        self.streamer = Some(build_world_streamer(lod_max, storage, None, content));
+        self.streamer = Some(build_world_streamer(
+            lod_max,
+            storage,
+            seed_override,
+            content,
+        ));
     }
 
     pub(crate) fn take_and_reset_channel(&mut self) -> Option<WorldStreamer> {
@@ -780,6 +795,11 @@ impl WorldSyncState {
     #[must_use]
     pub fn resident_gpu_bytes(&self) -> usize {
         self.resident_gpu_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gpu_lru_len(&self) -> usize {
+        self.gpu_lru.entries.len()
     }
 
     #[cfg(test)]
