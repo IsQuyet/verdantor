@@ -293,6 +293,25 @@ $evalMixedWeak = Evaluate-AbMetric "moving_p99_ms" $false $r5 ([double[]]@(-0.1,
 Assert-Equal $evalMixedWeak.verdict "undecided_within_noise" "n=5 mixed-sign whose 95% CI does not clear floor 0.8 stays undecided_within_noise"
 Assert-Equal $evalMixedWeak.direction_mixed $true "weak mixed-sign still records direction_mixed=true"
 
+# Bimodal n = 11 where entire 95% CI clears floor 0.8 despite |median| = 0.7 <= 0.8 (positive & negated mirror)
+$r11 = Make-DummyRounds 11
+$base11 = [double[]]@(12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0)
+$deltasBimodalPos = [double[]]@(-0.1, 0.7, 0.7, 0.7, 0.7, 0.7, 4.0, 4.0, 4.0, 4.0, 4.0)
+$candBimodalPos = [double[]]@($deltasBimodalPos | ForEach-Object { 12.0 + $_ })
+$evalBimodalPos = Evaluate-AbMetric "moving_p99_ms" $false $r11 $deltasBimodalPos 0.80 $false $false $base11 $candBimodalPos "aa_calibrated"
+Assert-Equal $evalBimodalPos.verdict "regressed" "n=11 bimodal [-0.1,0.7*5,4*5] with 95% CI > 0.8 reports regressed despite median=0.7"
+Assert-Equal $evalBimodalPos.direction_mixed $true "n=11 bimodal regression sets direction_mixed=true"
+Assert-Approx $evalBimodalPos.median_delta_ms 0.70 0.0001 "n=11 bimodal regression median_delta_ms == 0.70"
+Assert-True ($null -ne $evalBimodalPos.ci95_low_ms -and $evalBimodalPos.ci95_low_ms -gt 0.80) "n=11 bimodal regression 95% CI low > 0.80"
+
+$deltasBimodalNeg = [double[]]@(0.1, -0.7, -0.7, -0.7, -0.7, -0.7, -4.0, -4.0, -4.0, -4.0, -4.0)
+$candBimodalNeg = [double[]]@($deltasBimodalNeg | ForEach-Object { 12.0 + $_ })
+$evalBimodalNeg = Evaluate-AbMetric "moving_p99_ms" $false $r11 $deltasBimodalNeg 0.80 $false $false $base11 $candBimodalNeg "aa_calibrated"
+Assert-Equal $evalBimodalNeg.verdict "improved" "n=11 bimodal [0.1,-0.7*5,-4*5] with 95% CI < -0.8 reports improved despite median=-0.7"
+Assert-Equal $evalBimodalNeg.direction_mixed $true "n=11 bimodal improvement sets direction_mixed=true"
+Assert-Approx $evalBimodalNeg.median_delta_ms -0.70 0.0001 "n=11 bimodal improvement median_delta_ms == -0.70"
+Assert-True ($null -ne $evalBimodalNeg.ci95_high_ms -and $evalBimodalNeg.ci95_high_ms -lt -0.80) "n=11 bimodal improvement 95% CI high < -0.80"
+
 # (c) IEEE-754 floating-point boundary: 12.8 - 12.0 = 0.8000000000000007 against floor 0.8000 -> undecided_within_noise
 $ieeeDelta = [double](12.8 - 12.0)
 Assert-True ($ieeeDelta -gt 0.8) "sanity: IEEE-754 12.8 - 12.0 exceeds 0.8 in raw double"
@@ -323,6 +342,9 @@ Write-Host ""
 Write-Host "=== 4. Unit Tests: Zero-Diff & Fail-Closed Invariants ==="
 $evalZero3 = Evaluate-AbMetric "moving_p99_ms" $false $r3 ([double[]]@(0.0, 0.0, 0.0)) 0.80 $false $false ([double[]]@(12.0, 12.0, 12.0)) ([double[]]@(12.0, 12.0, 12.0)) "aa_calibrated"
 Assert-Equal $evalZero3.verdict "undecided_within_noise" "zero-diff 3-pair moving_p99_ms reports undecided_within_noise"
+Assert-True ($null -ne $evalZero3.mean_delta_ms) "zero-diff mean_delta_ms is non-null"
+Assert-True ($null -ne $evalZero3.median_delta_ms) "zero-diff median_delta_ms is non-null"
+Assert-True ($null -ne $evalZero3.sample_noise_scale_ms) "zero-diff sample_noise_scale_ms is non-null"
 Assert-Approx $evalZero3.mean_delta_ms 0.0 0.0001 "zero-diff mean_delta_ms == 0"
 Assert-Approx $evalZero3.median_delta_ms 0.0 0.0001 "zero-diff median_delta_ms == 0"
 Assert-Approx $evalZero3.sample_noise_scale_ms 0.0 0.0001 "zero-diff sample_noise_scale_ms == 0"
@@ -423,6 +445,10 @@ try {
     }
     foreach ($m in @("steady_p50_ms", "steady_p99_ms", "moving_p50_ms", "moving_p99_ms", "main_opaque_pass_ms", "moving_main_opaque_pass_ms")) {
         Assert-Equal $zeroMap["verdict.$m.verdict"] "undecided_within_noise" "E2E zero-diff $m reports undecided_within_noise"
+        Assert-True ($zeroMap.ContainsKey("verdict.$m.baseline_median_ms") -and $null -ne $zeroMap["verdict.$m.baseline_median_ms"]) "E2E zero-diff $m baseline_median_ms key present and non-null"
+        Assert-True ($zeroMap.ContainsKey("verdict.$m.candidate_median_ms") -and $null -ne $zeroMap["verdict.$m.candidate_median_ms"]) "E2E zero-diff $m candidate_median_ms key present and non-null"
+        Assert-True ($zeroMap.ContainsKey("verdict.$m.mean_delta_ms") -and $null -ne $zeroMap["verdict.$m.mean_delta_ms"]) "E2E zero-diff $m mean_delta_ms key present and non-null"
+        Assert-True ($zeroMap.ContainsKey("verdict.$m.sample_noise_scale_ms") -and $null -ne $zeroMap["verdict.$m.sample_noise_scale_ms"]) "E2E zero-diff $m sample_noise_scale_ms key present and non-null"
         Assert-Approx ([double]$zeroMap["verdict.$m.baseline_median_ms"]) $expectedBaselines[$m] 0.001 "E2E zero-diff $m parsed real non-zero baseline_median_ms"
         Assert-Approx ([double]$zeroMap["verdict.$m.candidate_median_ms"]) $expectedBaselines[$m] 0.001 "E2E zero-diff $m parsed real non-zero candidate_median_ms"
         Assert-Approx ([double]$zeroMap["verdict.$m.mean_delta_ms"]) 0.0 0.0001 "E2E zero-diff $m mean_delta_ms == 0"

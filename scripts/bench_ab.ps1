@@ -632,6 +632,12 @@ function Evaluate-AbMetric(
         if ($absMean -le $eps -and $stats.spread_ms -le $eps) {
             $verdict = "undecided_within_noise"
             $reason = "zero delta across all pairs (identical baseline and candidate)"
+        } elseif ($ciLow -gt ($effectiveNoiseFloorMs + $eps)) {
+            $verdict = "regressed"
+            $reason = "B slower than A with 95% CI strictly above $floorLabel$mixedNote"
+        } elseif ($ciHigh -lt (-$effectiveNoiseFloorMs - $eps)) {
+            $verdict = "improved"
+            $reason = "B faster than A with 95% CI strictly below negative $floorLabel$mixedNote"
         } elseif ($absMean -le ($effectiveNoiseFloorMs + $eps) -or $absMedian -le ($effectiveNoiseFloorMs + $eps)) {
             $verdict = "undecided_within_noise"
             $reason = "delta (mean=$(Fmt-Num $stats.mean_ms 3), med=$(Fmt-Num $stats.median_ms 3) ms) within $floorLabel$mixedNote"
@@ -643,12 +649,6 @@ function Evaluate-AbMetric(
                 $verdict = "regressed"
                 $reason = "B slower than A beyond $floorLabel and 95% CI"
             }
-        } elseif ($directionMixed -and $stats.count -ge 3 -and $stats.mean_ms -gt 0.0 -and $ciLow -gt ($effectiveNoiseFloorMs + $eps)) {
-            $verdict = "regressed"
-            $reason = "B slower than A with 95% CI strictly above $floorLabel (direction_mixed=true)"
-        } elseif ($directionMixed -and $stats.count -ge 3 -and $stats.mean_ms -lt 0.0 -and $ciHigh -lt (-$effectiveNoiseFloorMs - $eps)) {
-            $verdict = "improved"
-            $reason = "B faster than A with 95% CI strictly below negative $floorLabel (direction_mixed=true)"
         } elseif ((-not $directionMixed) -and $ciCrossesZero -and $stats.mean_ms -gt 0.0 -and $stats.min_ms -gt ($effectiveNoiseFloorMs + $eps) -and $tStat -gt $tCrit90) {
             $verdict = "warning_regressed"
             $reason = "B slower than A in every pair (min=$(Fmt-Num $stats.min_ms 3) ms > $floorLabel, t > t90), but 95% CI crosses zero (n=$($stats.count))"
