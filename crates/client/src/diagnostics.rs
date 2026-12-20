@@ -46,6 +46,7 @@ const AUTO_COALESCED_MAX_EVENTS: usize = 16;
 const AUTO_WRITE_QUEUE_CAP: usize = 2;
 const AUTO_DISK_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 const AUTO_DISK_MAX_FILES: usize = 32;
+const AUTO_FREEZE_SUBDIR: &str = "auto-freeze";
 const AUTO_BURST_WINDOW_MS: f64 = 60_000.0;
 const AUTO_BURST_MAX_AUTO_PRESERVE: usize = 4;
 const AUTO_BURST_MAX_PRIORITY: usize = 8;
@@ -103,9 +104,9 @@ pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
 /// 3. 提供 `F10` 一键导出纯文本 `diag-<ts>.toml` 诊断包与 `ring-<ts>.csv` 事后回溯波形，以及 Panic Hook 崩溃留档。
 ///
 /// # Requires / Pitfalls
-/// - 依赖 `WorldSyncState`、`SharedRenderTelemetry`、`CameraState` 与 `ViewConfig`；未挂 `SavesRoot` 时退回 `./saves`。
+/// - 依赖 `WorldSyncState`、`SharedRenderTelemetry`、`CameraState` 与 `ViewConfig`；手动 `F9`/`F10` 未挂 `SavesRoot` 时退回 `./saves`，无人值守自动冻结仅在已挂载 `SavesRoot` 时写入 `<diagnostics_dir>/auto-freeze/`。
 /// - `LodMap` / `Lighting` 复用 `TerrainUniform.world_offset.w` 空闲通道，仅在模式切换瞬间写入材质，正常游玩零脏标。
-/// - 尖刺录制仅在 `Playing` 态且通过 60 帧冷启动预热后生效，避免标题页/暂停态 33ms 响应式休眠污染卡顿日志。
+/// - HUD 尖刺黑匣子录制仅在 `Playing` 态且通过 60 帧冷启动预热后生效，避免标题页/暂停态 33ms 响应式休眠污染卡顿日志；自动冻结与之解耦，仅跳过状态切换的 1 帧边界帧。
 ///
 /// # Performance Overhead / Tradeoffs
 /// - 热路径每帧仅向预分配定容环形数组写入 1 条 `TraceRow` 并通过一次短暂 `Mutex` 排空定容 16 槽位 `RenderCpuRing`（零运行期堆分配、零磁盘 I/O）；
@@ -895,8 +896,18 @@ enum FreezeWriteOutcome {
     Failed(String),
 }
 
+#[inline]
+fn diagnostics_dir(saves_root: &Path) -> PathBuf {
+    saves_root.join("diagnostics")
+}
+
+#[inline]
+fn auto_freeze_dir(saves_root: &Path) -> PathBuf {
+    diagnostics_dir(saves_root).join(AUTO_FREEZE_SUBDIR)
+}
+
 fn execute_freeze_write_job(job: FreezeWriteJob) -> FreezeWriteOutcome {
-    let dir = job.saves_root.join("diagnostics");
+    let dir = auto_freeze_dir(&job.saves_root);
     if let Err(err) = fs::create_dir_all(&dir) {
         return FreezeWriteOutcome::Failed(format!("create_dir_all failed: {err}"));
     }
@@ -937,22 +948,74 @@ fn execute_freeze_write_job(job: FreezeWriteJob) -> FreezeWriteOutcome {
     FreezeWriteOutcome::Written
 }
 
-/// 仅管理 `diagnostics/` 中 `freeze-*` 自动留证文件的磁盘与数量硬上限，绝不触碰 `diag-*`/`ring-*`/`trace-*`/`crash-*` 或世界存档。
+struct FreezeBundleEntry {
+    is_priority: bool,
+    files: Vec<(PathBuf, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FreezeBudgetReport {
+    admitted: bool,
+    #[cfg(test)]
+    remaining_bytes: u64,
+    #[cfg(test)]
+    remaining_files: usize,
+    #[cfg(test)]
+    evicted_files: usize,
+    #[cfg(test)]
+    failed_removals: usize,
+}
+
+/// 仅管理 `diagnostics/auto-freeze/` 专属子目录中 `freeze-*` 自动留证文件的磁盘与数量硬上限，
+/// 绝不扫描、迁移或删除父目录中的手动 `diag-*`/`ring-*`/`trace-*`/`crash-*`、历史旧文件或世界存档；
+/// 淘汰时仅在 `fs::remove_file` 实际返回 `Ok(())` 后扣减字节与文件计数，删除失败的文件不重复重试以免死循环。
 fn enforce_freeze_disk_budget(
     dir: &Path,
     incoming_severity: FreezeSeverity,
     needed_bytes: u64,
     limits: AutoFreezeLimits,
 ) -> bool {
+    enforce_freeze_disk_budget_with(dir, incoming_severity, needed_bytes, limits, |p| {
+        fs::remove_file(p)
+    })
+    .admitted
+}
+
+fn enforce_freeze_disk_budget_with(
+    dir: &Path,
+    incoming_severity: FreezeSeverity,
+    needed_bytes: u64,
+    limits: AutoFreezeLimits,
+    mut remove_file: impl FnMut(&Path) -> std::io::Result<()>,
+) -> FreezeBudgetReport {
     if needed_bytes > limits.disk_budget_bytes || limits.disk_max_files < 2 {
-        return false;
+        return FreezeBudgetReport {
+            admitted: false,
+            #[cfg(test)]
+            remaining_bytes: 0,
+            #[cfg(test)]
+            remaining_files: 0,
+            #[cfg(test)]
+            evicted_files: 0,
+            #[cfg(test)]
+            failed_removals: 0,
+        };
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return true;
+        return FreezeBudgetReport {
+            admitted: true,
+            #[cfg(test)]
+            remaining_bytes: 0,
+            #[cfg(test)]
+            remaining_files: 0,
+            #[cfg(test)]
+            evicted_files: 0,
+            #[cfg(test)]
+            failed_removals: 0,
+        };
     };
 
-    // stem -> (bytes, file_count, is_priority, paths)
-    let mut bundles: BTreeMap<String, (u64, usize, bool, Vec<PathBuf>)> = BTreeMap::new();
+    let mut bundles: BTreeMap<String, FreezeBundleEntry> = BTreeMap::new();
     let mut total_bytes = 0_u64;
     let mut total_files = 0_usize;
 
@@ -970,24 +1033,36 @@ fn enforce_freeze_disk_budget(
         if !stem.starts_with("freeze-") {
             continue;
         }
-        let size = entry.metadata().map_or(0, |m| m.len());
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
         let is_priority = stem.ends_with("-p");
         let slot = bundles
             .entry(stem.to_owned())
-            .or_insert_with(|| (0, 0, is_priority, Vec::new()));
-        slot.0 = slot.0.saturating_add(size);
-        slot.1 += 1;
-        slot.3.push(path);
+            .or_insert_with(|| FreezeBundleEntry {
+                is_priority,
+                files: Vec::new(),
+            });
+        slot.files.push((path, size));
         total_bytes = total_bytes.saturating_add(size);
         total_files += 1;
     }
 
+    #[cfg(test)]
+    let mut evicted_files = 0_usize;
+    #[cfg(test)]
+    let mut failed_removals = 0_usize;
+
     while total_bytes.saturating_add(needed_bytes) > limits.disk_budget_bytes
-        || total_files + 2 > limits.disk_max_files
+        || total_files.saturating_add(2) > limits.disk_max_files
     {
         let victim_key = bundles
             .iter()
-            .find(|(_, (_, _, is_priority, _))| !*is_priority)
+            .find(|(_, b)| !b.is_priority)
             .map(|(k, _)| k.clone())
             .or_else(|| {
                 (incoming_severity == FreezeSeverity::PriorityFreeze)
@@ -995,17 +1070,54 @@ fn enforce_freeze_disk_budget(
                     .flatten()
             });
         let Some(key) = victim_key else {
-            return false;
+            return FreezeBudgetReport {
+                admitted: false,
+                #[cfg(test)]
+                remaining_bytes: total_bytes,
+                #[cfg(test)]
+                remaining_files: total_files,
+                #[cfg(test)]
+                evicted_files,
+                #[cfg(test)]
+                failed_removals,
+            };
         };
-        if let Some((bytes, count, _, paths)) = bundles.remove(&key) {
-            for p in paths {
-                let _ = fs::remove_file(p);
+        if let Some(bundle) = bundles.remove(&key) {
+            for (path, size) in bundle.files {
+                match remove_file(&path) {
+                    Ok(()) => {
+                        total_bytes = total_bytes.saturating_sub(size);
+                        total_files = total_files.saturating_sub(1);
+                        #[cfg(test)]
+                        {
+                            evicted_files += 1;
+                        }
+                    }
+                    Err(err) => {
+                        #[cfg(test)]
+                        {
+                            failed_removals += 1;
+                        }
+                        eprintln!(
+                            "[Verdantor] Auto-freeze quota eviction failed to remove {}: {err}",
+                            path.display()
+                        );
+                    }
+                }
             }
-            total_bytes = total_bytes.saturating_sub(bytes);
-            total_files = total_files.saturating_sub(count);
         }
     }
-    true
+    FreezeBudgetReport {
+        admitted: true,
+        #[cfg(test)]
+        remaining_bytes: total_bytes,
+        #[cfg(test)]
+        remaining_files: total_files,
+        #[cfg(test)]
+        evicted_files,
+        #[cfg(test)]
+        failed_removals,
+    }
 }
 
 /// 零堆分配热路径的帧耗环形缓冲、平滑 EMA、尖刺黑匣子、`F9` 连续录制与 `F10` 保存提示状态。
@@ -1860,7 +1972,7 @@ pub(crate) fn format_repro_command(
 
 /// 安装进程级 Panic 诊断钩子：发生崩溃时自动在 `<saves_root>/diagnostics/crash-<ts>.toml` 留档。
 pub(crate) fn install_panic_diagnostic_hook(saves_root: &Path) {
-    let diag_dir = saves_root.join("diagnostics");
+    let diag_dir = diagnostics_dir(saves_root);
     let ctx = CRASH_CONTEXT.get_or_init(|| Arc::new(Mutex::new(CrashContext::default())));
     if let Ok(mut guard) = ctx.lock() {
         guard.diagnostics_dir = diag_dir.to_string_lossy().into_owned();
@@ -2455,11 +2567,10 @@ fn resolve_interval_context(
             FrameContextTag::Warmup
         };
     }
-    if playing_frames_after_step > SPIKE_WARMUP_FRAMES {
-        FrameContextTag::Active
-    } else {
-        FrameContextTag::Warmup
-    }
+    // 自动冻结与 HUD 60 帧尖刺预热（SPIKE_WARMUP_FRAMES）解耦：
+    // 失焦/暂停/标题页/切世界等切换的 1 帧边界帧已由上方 `prev || cur` 精确过滤，
+    // 恢复后的第 2 帧即进入 `Active` 态恢复卡顿检测，不让 60 帧 HUD 预热掩盖真实卡顿。
+    FrameContextTag::Active
 }
 
 fn sample_frame_diagnostics(
@@ -2727,17 +2838,17 @@ fn step_auto_freeze_capture(
     let Some(severity) = FreezeSeverity::from_frame_ms(event_row.frame_ms) else {
         return;
     };
+    let Some(saves_root) = sources.saves_root.as_deref().map(|r| r.0.clone()) else {
+        return;
+    };
     if !diag.admit_burst_window(event_row.mono_ms, severity) {
         return;
     }
 
-    let saves_root = sources
-        .saves_root
-        .as_deref()
-        .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
     let (pre_rows, pre_covered_ms, pre_gap_reason) = diag.snapshot_pre_history_for_event(event_row);
     let suffix = format!("-{}.toml", severity.file_code());
-    let stamp = allocate_unique_export_stamp(&saves_root, "freeze", &suffix);
+    let freeze_dir = auto_freeze_dir(&saves_root);
+    let stamp = allocate_unique_export_stamp(&freeze_dir, "freeze", &suffix);
     let stem = format!("freeze-{}-{}", stamp.tag(), severity.file_code());
     let event_id = format!("freeze-{}", stamp.tag());
     let capture = CaptureSection {
@@ -2854,7 +2965,8 @@ fn handle_debug_hotkeys(
             .as_deref()
             .map_or(0, MainCpuFrameTimer::current_seq);
         diag.suppress_export_frame_seq = Some(cur_seq);
-        let stamp = allocate_unique_export_stamp(&saves_root, "diag", ".toml");
+        let diag_dir = diagnostics_dir(&saves_root);
+        let stamp = allocate_unique_export_stamp(&diag_dir, "diag", ".toml");
         let stamp_tag = stamp.tag();
         let toml_name = format!("diag-{stamp_tag}.toml");
         let ring_name = format!("ring-{stamp_tag}.csv");
@@ -2941,8 +3053,7 @@ fn handle_debug_hotkeys(
     }
 }
 
-fn allocate_unique_export_stamp(saves_root: &Path, prefix: &str, ext: &str) -> ExportStamp {
-    let dir = saves_root.join("diagnostics");
+fn allocate_unique_export_stamp(dir: &Path, prefix: &str, ext: &str) -> ExportStamp {
     for _ in 0..64 {
         let stamp = ExportStamp::next();
         let candidate = dir.join(format!("{prefix}-{}{ext}", stamp.tag()));
@@ -3177,7 +3288,8 @@ fn flush_trace_to_disk(diag: &mut FrameDiagnostics, saves_root: &Path, now: Dura
 }
 
 fn write_frame_trace_csv(saves_root: &Path, rows: &[TraceRow]) -> Result<PathBuf, String> {
-    let stamp = allocate_unique_export_stamp(saves_root, "trace", ".csv");
+    let diag_dir = diagnostics_dir(saves_root);
+    let stamp = allocate_unique_export_stamp(&diag_dir, "trace", ".csv");
     write_csv_rows(
         saves_root,
         &format!("trace-{}.csv", stamp.tag()),
@@ -3261,7 +3373,7 @@ fn write_csv_rows<'a>(
     row_count_hint: usize,
     rows: impl Iterator<Item = (&'a TraceRow, &'static str)>,
 ) -> Result<PathBuf, String> {
-    let dir = saves_root.join("diagnostics");
+    let dir = diagnostics_dir(saves_root);
     fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
     let path = dir.join(file_name);
     let csv = format_csv_rows(row_count_hint, rows);
@@ -3274,7 +3386,7 @@ fn write_diagnostic_snapshot(
     file_name: &str,
     snapshot: &DiagnosticSnapshot,
 ) -> Result<PathBuf, String> {
-    let dir = saves_root.join("diagnostics");
+    let dir = diagnostics_dir(saves_root);
     fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
     let body =
         toml::to_string_pretty(snapshot).map_err(|e| format!("toml serialize failed: {e}"))?;
@@ -4459,9 +4571,8 @@ mod tests {
         app.update();
     }
 
-    fn list_diag_files(dir: &Path, prefix: &str, ext: &str) -> Vec<PathBuf> {
-        let diag_dir = dir.join("diagnostics");
-        let Ok(rd) = fs::read_dir(&diag_dir) else {
+    fn list_files_in(dir: &Path, prefix: &str, ext: &str) -> Vec<PathBuf> {
+        let Ok(rd) = fs::read_dir(dir) else {
             return Vec::new();
         };
         let mut out: Vec<PathBuf> = rd
@@ -4475,6 +4586,14 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    fn list_diag_files(dir: &Path, prefix: &str, ext: &str) -> Vec<PathBuf> {
+        list_files_in(&diagnostics_dir(dir), prefix, ext)
+    }
+
+    fn list_auto_freeze_files(dir: &Path, prefix: &str, ext: &str) -> Vec<PathBuf> {
+        list_files_in(&auto_freeze_dir(dir), prefix, ext)
     }
 
     fn unique_test_dir(tag: &str) -> PathBuf {
@@ -4559,7 +4678,8 @@ mod tests {
                 .wait_auto_freeze_writes(Duration::from_secs(5))
         );
 
-        let tomls = list_diag_files(&dir, "freeze-", ".toml");
+        let tomls = list_auto_freeze_files(&dir, "freeze-", ".toml");
+        assert!(list_diag_files(&dir, "freeze-", ".toml").is_empty());
         assert_eq!(
             tomls.len(),
             2,
@@ -4626,7 +4746,7 @@ mod tests {
         );
 
         let csv_name = prio_val["capture"]["timeline_csv"].as_str().unwrap();
-        let csv_text = fs::read_to_string(dir.join("diagnostics").join(csv_name)).unwrap();
+        let csv_text = fs::read_to_string(auto_freeze_dir(&dir).join(csv_name)).unwrap();
         let lines: Vec<&str> = csv_text.lines().collect();
         assert!(lines[0].ends_with(",mono_ms,context,segment"));
         let mut pre_count = 0_usize;
@@ -4695,7 +4815,7 @@ mod tests {
                 .resource::<FrameDiagnostics>()
                 .wait_auto_freeze_writes(Duration::from_secs(5))
         );
-        let gap_tomls = list_diag_files(&dir_short, "freeze-", ".toml");
+        let gap_tomls = list_auto_freeze_files(&dir_short, "freeze-", ".toml");
         assert_eq!(gap_tomls.len(), 1);
         let gap_val: toml::Value =
             toml::from_str(&fs::read_to_string(&gap_tomls[0]).unwrap()).unwrap();
@@ -4769,6 +4889,7 @@ mod tests {
                 .resource::<FrameDiagnostics>()
                 .has_active_freeze_capture()
         );
+        assert!(list_auto_freeze_files(&dir, "freeze-", ".toml").is_empty());
         assert!(list_diag_files(&dir, "freeze-", ".toml").is_empty());
 
         // 5. 基准 ColdLoad 阶段 400ms 必须排除，进入 BenchActive 后 300ms 必须捕获并标记 context = "bench"。
@@ -4824,7 +4945,7 @@ mod tests {
                 .resource::<FrameDiagnostics>()
                 .wait_auto_freeze_writes(Duration::from_secs(5))
         );
-        let bench_tomls = list_diag_files(&dir_bench, "freeze-", ".toml");
+        let bench_tomls = list_auto_freeze_files(&dir_bench, "freeze-", ".toml");
         assert_eq!(bench_tomls.len(), 1);
         let bench_val: toml::Value =
             toml::from_str(&fs::read_to_string(&bench_tomls[0]).unwrap()).unwrap();
@@ -4900,7 +5021,7 @@ mod tests {
                 .has_active_freeze_capture()
         );
 
-        let tomls = list_diag_files(&dir, "freeze-", ".toml");
+        let tomls = list_auto_freeze_files(&dir, "freeze-", ".toml");
         assert_eq!(tomls.len(), 2);
         let v0: toml::Value = toml::from_str(&fs::read_to_string(&tomls[0]).unwrap()).unwrap();
         let v1: toml::Value = toml::from_str(&fs::read_to_string(&tomls[1]).unwrap()).unwrap();
@@ -4963,7 +5084,8 @@ mod tests {
 
         let diag_tomls = list_diag_files(&dir, "diag-", ".toml");
         let ring_csvs = list_diag_files(&dir, "ring-", ".csv");
-        let freeze_tomls = list_diag_files(&dir, "freeze-", ".toml");
+        let freeze_tomls = list_auto_freeze_files(&dir, "freeze-", ".toml");
+        assert!(list_diag_files(&dir, "freeze-", ".toml").is_empty());
         assert_eq!(diag_tomls.len(), 2, "rapid F10 presses must not overwrite");
         assert_eq!(ring_csvs.len(), 2, "rapid F10 ring CSVs must not overwrite");
         assert_eq!(freeze_tomls.len(), 1);
@@ -5037,7 +5159,7 @@ mod tests {
                 .resource::<FrameDiagnostics>()
                 .wait_auto_freeze_writes(Duration::from_secs(5))
         );
-        let burst_tomls = list_diag_files(&dir_burst, "freeze-", ".toml");
+        let burst_tomls = list_auto_freeze_files(&dir_burst, "freeze-", ".toml");
         assert_eq!(burst_tomls.len(), 1);
         assert!(burst_tomls[0].to_string_lossy().ends_with("-p.toml"));
         let burst_val: toml::Value =
@@ -5111,7 +5233,7 @@ mod tests {
             diag.auto_writer.set_worker_paused(false);
             assert!(diag.wait_auto_freeze_writes(Duration::from_secs(5)));
         }
-        let after_queue = list_diag_files(&dir_cap, "freeze-", ".toml");
+        let after_queue = list_auto_freeze_files(&dir_cap, "freeze-", ".toml");
         assert_eq!(after_queue.len(), 2);
         assert!(
             after_queue
@@ -5133,8 +5255,9 @@ mod tests {
                 .resource::<FrameDiagnostics>()
                 .wait_auto_freeze_writes(Duration::from_secs(5))
         );
-        let final_freeze_tomls = list_diag_files(&dir_cap, "freeze-", ".toml");
-        let final_freeze_csvs = list_diag_files(&dir_cap, "freeze-", ".csv");
+        let final_freeze_tomls = list_auto_freeze_files(&dir_cap, "freeze-", ".toml");
+        let final_freeze_csvs = list_auto_freeze_files(&dir_cap, "freeze-", ".csv");
+        assert!(list_diag_files(&dir_cap, "freeze-", ".toml").is_empty());
         assert!(final_freeze_tomls.len() + final_freeze_csvs.len() <= 4);
         assert_eq!(
             list_diag_files(&dir_cap, "diag-", ".toml").len(),
@@ -5396,7 +5519,7 @@ mod tests {
                 .wait_auto_freeze_writes(Duration::from_secs(5))
         );
 
-        let tomls = list_diag_files(&dir, "freeze-", ".toml");
+        let tomls = list_auto_freeze_files(&dir, "freeze-", ".toml");
         assert_eq!(tomls.len(), 1);
         let toml_text = fs::read_to_string(&tomls[0]).unwrap();
         let val: toml::Value = toml::from_str(&toml_text).unwrap();
@@ -5419,7 +5542,7 @@ mod tests {
         assert!((spike_gpu - 14.75).abs() < 1e-2);
 
         let csv_name = val["capture"]["timeline_csv"].as_str().unwrap();
-        let csv_text = fs::read_to_string(dir.join("diagnostics").join(csv_name)).unwrap();
+        let csv_text = fs::read_to_string(auto_freeze_dir(&dir).join(csv_name)).unwrap();
         let mut saw_pre_old = false;
         let mut saw_event = false;
         let mut saw_post = false;
@@ -5485,5 +5608,415 @@ mod tests {
                     .contains_resource::<ExtractedDiagGpuFrameSeq>()
             );
         }
+    }
+
+    #[test]
+    fn auto_freeze_skips_only_one_boundary_frame_after_unpause_and_focus_regain_while_preserving_hud_warmup()
+     {
+        let dir = unique_test_dir("auto_freeze_1f_boundary");
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let mut app = make_auto_freeze_test_app(&dir, Arc::clone(&telemetry), true);
+        app.world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_auto_freeze_limits(AutoFreezeLimits {
+                pre_target_secs: 0.2,
+                post_target_secs: 0.05,
+                post_max_rows: 16,
+                ..AutoFreezeLimits::default()
+            });
+
+        // 仅运行 5 帧基线（远低于 60 帧 HUD 尖刺预热阈值）。
+        for _ in 0..5 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+
+        // 1. 暂停 -> 恢复：第 1 帧（边界帧）跳过，第 2 帧卡顿立即触发自动冻结，无需等待 60 帧预热。
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Paused;
+        step_synthetic_frame(&mut app, 400_000);
+        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Playing;
+
+        // 恢复后第 1 帧（边界帧）：即使出现 300ms 停顿也应记为 Paused 而非触发自动冻结。
+        step_synthetic_frame(&mut app, 300_000);
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            assert!(
+                !diag.has_active_freeze_capture(),
+                "frame 1 after unpause must be skipped as the single boundary frame"
+            );
+            assert_eq!(diag.expected_pauses().paused, 2);
+            assert_eq!(diag.total_spikes(), 0);
+        }
+
+        // 恢复后第 2 帧：真实 280ms 卡顿必须立即触发自动冻结，同时 HUD 60 帧尖刺预热仍保持隔离。
+        step_synthetic_frame(&mut app, 280_000);
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            assert!(
+                diag.has_active_freeze_capture(),
+                "frame 2 after unpause must trigger auto-freeze without waiting 60 frames"
+            );
+            assert_eq!(
+                diag.total_spikes(),
+                0,
+                "HUD 60-frame spike warmup must remain decoupled from auto-freeze"
+            );
+        }
+        for _ in 0..15 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+        let after_unpause = list_auto_freeze_files(&dir, "freeze-", ".toml");
+        assert_eq!(after_unpause.len(), 1);
+        let unpause_val: toml::Value =
+            toml::from_str(&fs::read_to_string(&after_unpause[0]).unwrap()).unwrap();
+        assert_eq!(
+            unpause_val["capture"]["event_context"].as_str(),
+            Some("active")
+        );
+
+        // 2. 失焦 -> 复焦：同样仅跳过 1 帧边界帧，第 2 帧真实 310ms 卡顿立即触发自动冻结。
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .window_unfocused = true;
+        step_synthetic_frame(&mut app, 450_000);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .window_unfocused = false;
+
+        // 复焦后第 1 帧（边界帧）：跳过并归入 unfocused。
+        step_synthetic_frame(&mut app, 320_000);
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            assert!(
+                !diag.has_active_freeze_capture(),
+                "frame 1 after focus-regain must be skipped as the single boundary frame"
+            );
+            assert_eq!(diag.expected_pauses().unfocused, 2);
+        }
+
+        // 复焦后第 2 帧：立即触发自动冻结，HUD 60 帧尖刺预热仍不受影响。
+        step_synthetic_frame(&mut app, 310_000);
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            assert!(
+                diag.has_active_freeze_capture(),
+                "frame 2 after focus-regain must trigger auto-freeze without waiting 60 frames"
+            );
+            assert_eq!(diag.total_spikes(), 0);
+        }
+        for _ in 0..15 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+        assert_eq!(list_auto_freeze_files(&dir, "freeze-", ".toml").len(), 2);
+        assert!(list_diag_files(&dir, "freeze-", ".toml").is_empty());
+
+        // 3. 跑满 60 帧 HUD 预热后，25ms 尖刺正常计入 HUD 尖刺黑匣子（验证 HUD 预热行为完好）。
+        for _ in 0..SPIKE_WARMUP_FRAMES {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        step_synthetic_frame(&mut app, 25_000);
+        assert_eq!(app.world().resource::<FrameDiagnostics>().total_spikes(), 1);
+
+        // 4. 未挂载 SavesRoot 的无头测试环境（如 bench 单元测试）遇 >=100ms 停顿时不得触发落盘或污染 ./saves。
+        let mut headless_app = App::new();
+        headless_app
+            .insert_resource(Time::<Real>::default())
+            .insert_resource(Time::<Virtual>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewConfig>()
+            .insert_resource(CameraState::new(false))
+            .insert_resource(WorldSyncState::new(false))
+            .insert_resource(SharedRenderTelemetry(Arc::new(
+                crate::world_sync::RenderTelemetry::default(),
+            )))
+            .add_plugins(DiagnosticsPlugin);
+        for _ in 0..5 {
+            step_synthetic_frame(&mut headless_app, 5_000);
+        }
+        step_synthetic_frame(&mut headless_app, 350_000);
+        assert!(
+            !headless_app
+                .world()
+                .resource::<FrameDiagnostics>()
+                .has_active_freeze_capture(),
+            "auto-freeze must stay disabled when SavesRoot is not mounted"
+        );
+
+        drop(headless_app);
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_freeze_isolates_subdir_and_quota_never_touches_parent_manual_or_legacy_files() {
+        let dir = unique_test_dir("auto_freeze_subdir_iso");
+        let mut app = make_auto_freeze_test_app(
+            &dir,
+            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            true,
+        );
+        app.world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_auto_freeze_limits(AutoFreezeLimits {
+                pre_target_secs: 0.1,
+                post_target_secs: 0.04,
+                post_max_rows: 12,
+                write_queue_cap: 8,
+                disk_budget_bytes: 512 * 1024,
+                disk_max_files: 4, // auto-freeze/ 至多保留 2 组（4 个文件）
+                burst_window_ms: 60_000.0,
+                burst_max_auto_preserve: 10,
+                burst_max_priority: 10,
+            });
+
+        for _ in 0..5 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+
+        // 在父目录 diagnostics/ 写入手动 F10（diag-*.toml + ring-*.csv）与 F9（trace-*.csv）。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F10);
+        step_synthetic_frame(&mut app, 5_000);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        step_synthetic_frame(&mut app, 5_000);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F9);
+        step_synthetic_frame(&mut app, 5_000);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        for _ in 0..3 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F9);
+        step_synthetic_frame(&mut app, 5_000);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        step_synthetic_frame(&mut app, 5_000);
+
+        // 在父目录 diagnostics/ 额外放置历史遗留 freeze-* 文件：配额逻辑绝不得迁移或删除子目录外文件。
+        let legacy_toml = diagnostics_dir(&dir).join("freeze-1700000000000-s0000-a.toml");
+        let legacy_csv = diagnostics_dir(&dir).join("freeze-1700000000000-s0000-a.csv");
+        fs::write(&legacy_toml, b"legacy_freeze_toml = true\n").unwrap();
+        fs::write(&legacy_csv, b"frame,frame_ms\n").unwrap();
+
+        // 连续触发 4 次自动冻结（超出 disk_max_files = 4 触发多次淘汰）。
+        for _ in 0..4 {
+            step_synthetic_frame(&mut app, 320_000);
+            for _ in 0..12 {
+                step_synthetic_frame(&mut app, 5_000);
+            }
+            assert!(
+                app.world()
+                    .resource::<FrameDiagnostics>()
+                    .wait_auto_freeze_writes(Duration::from_secs(5))
+            );
+        }
+
+        // 所有新自动冻结产物均严格隔离在 diagnostics/auto-freeze/ 内且受配额约束。
+        let af_tomls = list_auto_freeze_files(&dir, "freeze-", ".toml");
+        let af_csvs = list_auto_freeze_files(&dir, "freeze-", ".csv");
+        assert_eq!(af_tomls.len(), 2);
+        assert_eq!(af_csvs.len(), 2);
+        assert!(
+            af_tomls
+                .iter()
+                .all(|p| p.parent() == Some(auto_freeze_dir(&dir).as_path()))
+        );
+
+        // 父目录中的手动 F9/F10 诊断包与历史遗留 freeze-* 文件全部原封不动。
+        assert_eq!(list_diag_files(&dir, "diag-", ".toml").len(), 1);
+        assert_eq!(list_diag_files(&dir, "ring-", ".csv").len(), 1);
+        assert_eq!(list_diag_files(&dir, "trace-", ".csv").len(), 1);
+        assert_eq!(list_diag_files(&dir, "freeze-", ".toml"), vec![legacy_toml]);
+        assert_eq!(list_diag_files(&dir, "freeze-", ".csv"), vec![legacy_csv]);
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_freeze_quota_accounting_preserves_usage_on_delete_failure_without_infinite_loop() {
+        let dir = unique_test_dir("auto_freeze_delete_fail");
+        let freeze_dir = auto_freeze_dir(&dir);
+        fs::create_dir_all(&freeze_dir).unwrap();
+
+        // 构造 3 组旧到新的 freeze-* 产物（每组 300B toml + 700B csv = 1,000B，共 3,000B / 6 文件）。
+        for (idx, ts) in [(1_u32, 1000_u64), (2, 2000), (3, 3000)] {
+            let stem = format!("freeze-{ts}-s{idx:04}-a");
+            fs::write(freeze_dir.join(format!("{stem}.toml")), vec![b't'; 300]).unwrap();
+            fs::write(freeze_dir.join(format!("{stem}.csv")), vec![b'c'; 700]).unwrap();
+        }
+        let locked_csv = freeze_dir.join("freeze-1000-s0001-a.csv");
+
+        // 1. 部分删除失败：第 1 组 .csv 无法删除（700B 不得被虚扣），算法自动推进至第 2 组且不重复重试失败文件。
+        let mut attempts_partial: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let limits_partial = AutoFreezeLimits {
+            disk_budget_bytes: 2_500,
+            disk_max_files: 6,
+            ..AutoFreezeLimits::default()
+        };
+        let report_partial = enforce_freeze_disk_budget_with(
+            &freeze_dir,
+            FreezeSeverity::AutoPreserve,
+            500,
+            limits_partial,
+            |path| {
+                *attempts_partial.entry(path.to_path_buf()).or_insert(0) += 1;
+                if path == locked_csv.as_path() {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated locked file",
+                    ))
+                } else {
+                    fs::remove_file(path)
+                }
+            },
+        );
+        assert!(report_partial.admitted);
+        // 剩余：locked_csv (700B) + 第 3 组 (300B + 700B) = 1,700B / 3 文件。
+        assert_eq!(report_partial.remaining_bytes, 1_700);
+        assert_eq!(report_partial.remaining_files, 3);
+        assert_eq!(report_partial.evicted_files, 3);
+        assert_eq!(report_partial.failed_removals, 1);
+        assert!(locked_csv.exists());
+        assert!(
+            attempts_partial.values().all(|&n| n == 1),
+            "every candidate file must be attempted at most once (no infinite retry): {attempts_partial:?}"
+        );
+
+        // 2. 全部删除失败：剩余字节/文件数保持原值（零虚扣），安全返回 admitted = false 且不死循环。
+        let mut attempts_all_fail: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let limits_tight = AutoFreezeLimits {
+            disk_budget_bytes: 1_800,
+            disk_max_files: 4,
+            ..AutoFreezeLimits::default()
+        };
+        let report_denied = enforce_freeze_disk_budget_with(
+            &freeze_dir,
+            FreezeSeverity::PriorityFreeze,
+            500,
+            limits_tight,
+            |path| {
+                *attempts_all_fail.entry(path.to_path_buf()).or_insert(0) += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated undeletable file",
+                ))
+            },
+        );
+        assert!(!report_denied.admitted);
+        assert_eq!(report_denied.remaining_bytes, 1_700);
+        assert_eq!(report_denied.remaining_files, 3);
+        assert_eq!(report_denied.evicted_files, 0);
+        assert_eq!(report_denied.failed_removals, 3);
+        assert!(
+            attempts_all_fail.values().all(|&n| n == 1),
+            "undeletable files must never cause infinite retry loops: {attempts_all_fail:?}"
+        );
+
+        // 3. 端到端真实文件锁验证（Windows 下 share_mode(0) 使真实 fs::remove_file 失败）：
+        //    配额不得因删除失败而被虚扣超写，主循环与后台写盘线程均无 panic / 卡死。
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let dir_os = unique_test_dir("auto_freeze_os_lock");
+            let mut app = make_auto_freeze_test_app(
+                &dir_os,
+                Arc::new(crate::world_sync::RenderTelemetry::default()),
+                true,
+            );
+            app.world_mut()
+                .resource_mut::<FrameDiagnostics>()
+                .set_auto_freeze_limits(AutoFreezeLimits {
+                    pre_target_secs: 0.1,
+                    post_target_secs: 0.04,
+                    post_max_rows: 12,
+                    write_queue_cap: 4,
+                    disk_budget_bytes: 512 * 1024,
+                    disk_max_files: 4, // 最多保留 2 组（4 个文件）
+                    burst_window_ms: 60_000.0,
+                    burst_max_auto_preserve: 10,
+                    burst_max_priority: 10,
+                });
+            for _ in 0..5 {
+                step_synthetic_frame(&mut app, 5_000);
+            }
+            for _ in 0..2 {
+                step_synthetic_frame(&mut app, 300_000);
+                for _ in 0..12 {
+                    step_synthetic_frame(&mut app, 5_000);
+                }
+                assert!(
+                    app.world()
+                        .resource::<FrameDiagnostics>()
+                        .wait_auto_freeze_writes(Duration::from_secs(5))
+                );
+            }
+            let existing: Vec<PathBuf> = list_auto_freeze_files(&dir_os, "freeze-", ".toml")
+                .into_iter()
+                .chain(list_auto_freeze_files(&dir_os, "freeze-", ".csv"))
+                .collect();
+            assert_eq!(existing.len(), 4);
+
+            // 独占锁定全部 4 个自动冻结文件，使真实 fs::remove_file 返回共享冲突错误。
+            let locks: Vec<fs::File> = existing
+                .iter()
+                .map(|p| {
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(p)
+                        .expect("open locked auto-freeze file")
+                })
+                .collect();
+
+            // 触发第 3 次 PriorityFreeze：淘汰全部失败后必须准确计为 dropped_disk_cap，不超额写入也不阻塞主循环。
+            step_synthetic_frame(&mut app, 350_000);
+            for _ in 0..12 {
+                step_synthetic_frame(&mut app, 5_000);
+            }
+            assert!(
+                app.world()
+                    .resource::<FrameDiagnostics>()
+                    .wait_auto_freeze_writes(Duration::from_secs(5))
+            );
+            let stats = app
+                .world()
+                .resource::<FrameDiagnostics>()
+                .auto_writer_stats();
+            assert_eq!(stats.dropped_disk_cap, 1);
+            assert_eq!(stats.completed_writes, 2);
+            assert_eq!(
+                list_auto_freeze_files(&dir_os, "freeze-", ".toml").len()
+                    + list_auto_freeze_files(&dir_os, "freeze-", ".csv").len(),
+                4
+            );
+
+            drop(locks);
+            drop(app);
+            let _ = fs::remove_dir_all(&dir_os);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
