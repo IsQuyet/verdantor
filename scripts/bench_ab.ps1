@@ -57,6 +57,8 @@ param(
     [Alias("NoiseFloor")]
     [double]$NoiseFloorMs = 0.0,
 
+    [hashtable]$MetricRopeDeltas = @{},
+
     [double]$AaRopeMultiplier = 2.0,
 
     [string]$AaBaselineToml = "",
@@ -82,6 +84,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# Normalize case-insensitive ValidateSet parameters immediately so all downstream -ceq branches are exact.
+$Mode = $Mode.ToLowerInvariant()
+$ThermalMode = $ThermalMode.ToLowerInvariant()
 
 $Inv = [System.Globalization.CultureInfo]::InvariantCulture
 $script:BoundaryEps = 1e-6
@@ -298,7 +304,7 @@ function Unescape-TomlBasicString([string]$RawInside) {
                 't'  { [void]$sb.Append("`t"); $i += 2 }
                 'b'  { [void]$sb.Append([char]8);  $i += 2 }
                 'f'  { [void]$sb.Append([char]12); $i += 2 }
-                default { [void]$sb.Append($next); $i += 2 }
+                default { return $null }
             }
         } elseif ($ch -eq '"') {
             # Unescaped quote inside basic string -> malformed
@@ -430,11 +436,12 @@ function Parse-StrictTomlContent([string]$Content) {
             if ($tblName.Length -eq 0) {
                 return [pscustomobject]@{ ok = $false; error = "empty_table_header"; sections = $null; array_tables = $null }
             }
+            if ($sections.ContainsKey($tblName)) {
+                return [pscustomobject]@{ ok = $false; error = "duplicate_toml_table:$tblName"; sections = $null; array_tables = $null }
+            }
             $currentSection = $tblName
             $inArrayTable = $false
-            if (-not $sections.ContainsKey($currentSection)) {
-                $sections[$currentSection] = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
-            }
+            $sections[$currentSection] = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
             continue
         }
 
@@ -473,6 +480,9 @@ function Parse-StrictTomlContent([string]$Content) {
         $parsed = Parse-TomlValue $valBuf
         if ($parsed.kind -ceq "invalid") {
             return [pscustomobject]@{ ok = $false; error = "invalid_toml_value:$currentSection.$key"; sections = $null; array_tables = $null }
+        }
+        if ($parsed.kind -ceq "nonfinite") {
+            return [pscustomobject]@{ ok = $false; error = "nonfinite_toml_value:$currentSection.$key"; sections = $null; array_tables = $null }
         }
 
         $secDict = $sections[$currentSection]
@@ -686,33 +696,20 @@ function Extract-StageMetricsFromDoc($Doc, [string]$StageName) {
             $readings.Add((New-MetricReading "wall_ms" "ms" $false $false (Get-TomlEntry $Doc $prefix "wall_ms")))
             $readings.Add((New-MetricReading "db_bytes" "bytes" $false $false (Get-TomlEntry $Doc $prefix "db_bytes")))
         }
+        "explore" {
+            $ftSec = "$prefix.moving.frame_time_ms"
+            $readings.Add((New-MetricReading "frame_p50_ms" "ms" $true $false (Get-TomlEntry $Doc $ftSec "p50_ms")))
+            $readings.Add((New-MetricReading "frame_p99_ms" "ms" $true $false (Get-TomlEntry $Doc $ftSec "p99_ms")))
+            $readings.Add((New-MetricReading "catch_up_p99_ms" "ms" $false $false (Get-TomlEntry $Doc "$prefix.catch_up.frame_time_ms" "p99_ms")))
+            $readings.Add((New-MetricReading "coverage_recovery_ms" "ms" $false $false (Get-TomlEntry $Doc "$prefix.delivery_probe" "coverage_recovery_ms")))
+            $readings.Add((New-MetricReading "global_settle_ms" "ms" $false $false (Get-TomlEntry $Doc "$prefix.delivery_probe" "global_settle_ms")))
+            $readings.Add((New-MetricReading "gpu_geom_peak_mib" "mib" $false $false (Get-TomlEntry $Doc "$prefix.moving.route" "gpu_geom_peak_mib")))
+            if (Test-TomlSection $Doc "$prefix.moving.gpu_pass_ms") {
+                Add-GpuPassReadings $readings $Doc "$prefix.moving.gpu_pass_ms"
+            }
+        }
         default {
-            # Supports "explore" and future moving/steady custom stages uniformly.
-            $ftSec = $null
-            $gpuSec = $null
-            if (Test-TomlSection $Doc "$prefix.moving.frame_time_ms") {
-                $ftSec = "$prefix.moving.frame_time_ms"
-                if (Test-TomlSection $Doc "$prefix.moving.gpu_pass_ms") { $gpuSec = "$prefix.moving.gpu_pass_ms" }
-            } elseif (Test-TomlSection $Doc "$prefix.metrics.frame_time_ms") {
-                $ftSec = "$prefix.metrics.frame_time_ms"
-                if (Test-TomlSection $Doc "$prefix.metrics.gpu_pass_ms") { $gpuSec = "$prefix.metrics.gpu_pass_ms" }
-            } elseif (Test-TomlSection $Doc "$prefix.frame_time_ms") {
-                $ftSec = "$prefix.frame_time_ms"
-                if (Test-TomlSection $Doc "$prefix.gpu_pass_ms") { $gpuSec = "$prefix.gpu_pass_ms" }
-            }
-
-            if ($null -ne $ftSec) {
-                $readings.Add((New-MetricReading "frame_p50_ms" "ms" $true $false (Get-TomlEntry $Doc $ftSec "p50_ms")))
-                $readings.Add((New-MetricReading "frame_p99_ms" "ms" $true $false (Get-TomlEntry $Doc $ftSec "p99_ms")))
-                $readings.Add((New-MetricReading "gpu_geom_peak_mib" "mib" $false $false (Get-TomlEntry $Doc "$prefix.moving.route" "gpu_geom_peak_mib")))
-                $readings.Add((New-MetricReading "coverage_recovery_ms" "ms" $false $false (Get-TomlEntry $Doc "$prefix.delivery_probe" "coverage_recovery_ms")))
-                $readings.Add((New-MetricReading "global_settle_ms" "ms" $false $false (Get-TomlEntry $Doc "$prefix.delivery_probe" "global_settle_ms")))
-                if ($null -ne $gpuSec) {
-                    Add-GpuPassReadings $readings $Doc $gpuSec
-                }
-            } else {
-                $readings.Add((New-MetricReading "wall_ms" "ms" $true $false (Get-TomlEntry $Doc $prefix "wall_ms")))
-            }
+            throw "Unsupported canonical stage '$StageName'"
         }
     }
 
@@ -750,6 +747,29 @@ function Resolve-CsvPathForToml([string]$TomlPath, $Doc) {
     return [pscustomobject]@{ path = ""; explicit = $false; found = $false }
 }
 
+function Compute-NearestRankPercentile([double[]]$Values, [double]$Fraction) {
+    if ($null -eq $Values -or $Values.Count -eq 0) { return $null }
+    $n = $Values.Count
+    $sorted = New-Object double[] $n
+    [Array]::Copy($Values, $sorted, $n)
+    [Array]::Sort($sorted)
+    $idx = [int][Math]::Ceiling($n * $Fraction) - 1
+    if ($idx -lt 0) { $idx = 0 }
+    if ($idx -ge $n) { $idx = $n - 1 }
+    return $sorted[$idx]
+}
+
+function Test-StageUsesFrameCsv([string]$StageName) {
+    switch -CaseSensitive ($StageName) {
+        "steady"      { return $true }
+        "straight"    { return $true }
+        "turnaround"  { return $true }
+        "root_jitter" { return $true }
+        "explore"     { return $true }
+        default       { return $false }
+    }
+}
+
 function Validate-RawFramesCsv([string]$CsvPath, $Doc, [string[]]$MeasuredStages) {
     $rawLines = [System.IO.File]::ReadAllLines($CsvPath, [System.Text.Encoding]::UTF8)
     if ($rawLines.Count -lt 1) {
@@ -763,7 +783,7 @@ function Validate-RawFramesCsv([string]$CsvPath, $Doc, [string[]]$MeasuredStages
         return "corrupt_raw_csv_header"
     }
 
-    $counts = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::Ordinal)
+    $samplesByKey = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
     for ($li = 1; $li -lt $rawLines.Count; $li++) {
         $line = $rawLines[$li]
         if ([string]::IsNullOrWhiteSpace($line)) {
@@ -780,60 +800,92 @@ function Validate-RawFramesCsv([string]$CsvPath, $Doc, [string[]]$MeasuredStages
             return "corrupt_raw_csv_dt"
         }
         $k = "$st|$ph"
-        if ($counts.ContainsKey($k)) {
-            $counts[$k] = $counts[$k] + 1
-        } else {
-            $counts[$k] = 1
+        if (-not $samplesByKey.ContainsKey($k)) {
+            $samplesByKey[$k] = New-Object System.Collections.Generic.List[double]
         }
+        $samplesByKey[$k].Add($dt)
     }
 
-    $getCount = {
-        param([string]$s, [string]$p)
-        $key = "$s|$p"
-        if ($counts.ContainsKey($key)) { return $counts[$key] }
-        return 0
+    $getList = {
+        param([string]$s, [string[]]$phases)
+        $merged = New-Object System.Collections.Generic.List[double]
+        foreach ($p in $phases) {
+            $key = "$s|$p"
+            if ($samplesByKey.ContainsKey($key)) {
+                foreach ($v in $samplesByKey[$key]) { $merged.Add($v) }
+            }
+        }
+        return ,($merged.ToArray())
+    }
+
+    $pctTolMs = 0.015
+    $verifyGroup = {
+        param([string]$Tag, [string]$FramesSec, [string]$PctSec, [double[]]$CsvVals, [bool]$CheckP50, [bool]$CheckP99)
+        $framesEntry = Get-TomlEntry $Doc $FramesSec "frames"
+        if ($null -eq $framesEntry -or $framesEntry.kind -cne "int") {
+            return "missing_or_invalid_frames_count:$Tag"
+        }
+        $expectedFrames = [long]$framesEntry.value
+        if ($expectedFrames -le 0 -or $CsvVals.Count -ne $expectedFrames) {
+            return "csv_frame_count_mismatch:$Tag"
+        }
+        if ($CheckP50) {
+            $tomlP50 = Get-TomlNumber $Doc $PctSec "p50_ms"
+            if ($null -eq $tomlP50) { return "missing_toml_p50:$Tag" }
+            $csvP50 = Compute-NearestRankPercentile $CsvVals 0.50
+            if ([Math]::Abs($csvP50 - $tomlP50) -gt $pctTolMs) {
+                return "csv_toml_p50_mismatch:$Tag"
+            }
+        }
+        if ($CheckP99) {
+            $tomlP99 = Get-TomlNumber $Doc $PctSec "p99_ms"
+            if ($null -eq $tomlP99) { return "missing_toml_p99:$Tag" }
+            $csvP99 = Compute-NearestRankPercentile $CsvVals 0.99
+            if ([Math]::Abs($csvP99 - $tomlP99) -gt $pctTolMs) {
+                return "csv_toml_p99_mismatch:$Tag"
+            }
+        }
+        return ""
     }
 
     foreach ($st in $MeasuredStages) {
+        $err = ""
         switch -CaseSensitive ($st) {
             "steady" {
-                $expected = Get-TomlInt $Doc "stages.steady.metrics" "frames"
-                if ($null -ne $expected) {
-                    $got = & $getCount "steady" "steady"
-                    if ($got -ne $expected) { return "csv_frame_count_mismatch:steady" }
-                }
+                $vals = & $getList "steady" @("steady")
+                $err = & $verifyGroup "steady" "stages.steady.metrics" "stages.steady.metrics.frame_time_ms" $vals $true $true
             }
             "straight" {
-                $expected = Get-TomlInt $Doc "stages.straight.moving" "frames"
-                if ($null -ne $expected) {
-                    $got = & $getCount "straight" "moving"
-                    if ($got -ne $expected) { return "csv_frame_count_mismatch:straight" }
-                }
+                $vals = & $getList "straight" @("moving")
+                $err = & $verifyGroup "straight" "stages.straight.moving" "stages.straight.moving.frame_time_ms" $vals $true $true
             }
             "turnaround" {
-                $expectedMv = Get-TomlInt $Doc "stages.turnaround.moving" "frames"
-                if ($null -ne $expectedMv) {
-                    $gotMv = (& $getCount "turnaround" "outbound") + (& $getCount "turnaround" "return")
-                    if ($gotMv -ne $expectedMv) { return "csv_frame_count_mismatch:turnaround.moving" }
-                }
-                $expectedCu = Get-TomlInt $Doc "stages.turnaround.catch_up" "frames"
-                if ($null -ne $expectedCu) {
-                    $gotCu = & $getCount "turnaround" "catch_up"
-                    if ($gotCu -ne $expectedCu) { return "csv_frame_count_mismatch:turnaround.catch_up" }
+                $mv = & $getList "turnaround" @("outbound", "return")
+                $err = & $verifyGroup "turnaround.moving" "stages.turnaround.moving" "stages.turnaround.moving.frame_time_ms" $mv $true $true
+                if ($err -eq "" -and (Test-TomlSection $Doc "stages.turnaround.catch_up")) {
+                    $cu = & $getList "turnaround" @("catch_up")
+                    $err = & $verifyGroup "turnaround.catch_up" "stages.turnaround.catch_up" "stages.turnaround.catch_up.frame_time_ms" $cu $false $true
                 }
             }
             "root_jitter" {
-                $expectedMv = Get-TomlInt $Doc "stages.root_jitter.moving" "frames"
-                if ($null -ne $expectedMv) {
-                    $gotMv = & $getCount "root_jitter" "moving"
-                    if ($gotMv -ne $expectedMv) { return "csv_frame_count_mismatch:root_jitter.moving" }
-                }
-                $expectedCu = Get-TomlInt $Doc "stages.root_jitter.catch_up" "frames"
-                if ($null -ne $expectedCu) {
-                    $gotCu = & $getCount "root_jitter" "catch_up"
-                    if ($gotCu -ne $expectedCu) { return "csv_frame_count_mismatch:root_jitter.catch_up" }
+                $mv = & $getList "root_jitter" @("moving")
+                $err = & $verifyGroup "root_jitter.moving" "stages.root_jitter.moving" "stages.root_jitter.moving.frame_time_ms" $mv $true $true
+                if ($err -eq "" -and (Test-TomlSection $Doc "stages.root_jitter.catch_up")) {
+                    $cu = & $getList "root_jitter" @("catch_up")
+                    $err = & $verifyGroup "root_jitter.catch_up" "stages.root_jitter.catch_up" "stages.root_jitter.catch_up.frame_time_ms" $cu $false $true
                 }
             }
+            "explore" {
+                $mv = & $getList "explore" @("moving")
+                $err = & $verifyGroup "explore.moving" "stages.explore.moving" "stages.explore.moving.frame_time_ms" $mv $true $true
+                if ($err -eq "" -and (Test-TomlSection $Doc "stages.explore.catch_up")) {
+                    $cu = & $getList "explore" @("catch_up")
+                    $err = & $verifyGroup "explore.catch_up" "stages.explore.catch_up" "stages.explore.catch_up.frame_time_ms" $cu $false $true
+                }
+            }
+        }
+        if ($err -ne "") {
+            return $err
         }
     }
     return ""
@@ -948,10 +1000,20 @@ function Load-RoundReport(
         $reasons.Add("stages_completed_ne_requested")
     }
 
+    $canonicalStagesWhitelist = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($cs in @("warmup", "steady", "straight", "turnaround", "root_jitter", "edit", "persist", "explore")) {
+        [void]$canonicalStagesWhitelist.Add($cs)
+    }
+
     $measured = New-Object System.Collections.Generic.List[string]
     $seenStages = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     if ($null -ne $compStages) {
         foreach ($st in $compStages) {
+            if (-not $canonicalStagesWhitelist.Contains($st)) {
+                $valid = $false
+                $reasons.Add("unknown_stage:$st")
+                continue
+            }
             if (-not $seenStages.Add($st)) {
                 $valid = $false
                 $reasons.Add("duplicate_stage:$st")
@@ -985,6 +1047,13 @@ function Load-RoundReport(
         $reasons.Add("no_measured_stages")
     }
 
+    $needsFrameCsv = $RequireCsv
+    foreach ($mst in $record.measured_stages) {
+        if (Test-StageUsesFrameCsv $mst) {
+            $needsFrameCsv = $true
+            break
+        }
+    }
     $csvRes = Resolve-CsvPathForToml $TomlPath $doc
     if ($csvRes.found) {
         $record.csv_path = $csvRes.path
@@ -993,7 +1062,7 @@ function Load-RoundReport(
             $valid = $false
             $reasons.Add($csvErr)
         }
-    } elseif ($csvRes.explicit -or $RequireCsv) {
+    } elseif ($csvRes.explicit -or $needsFrameCsv) {
         $valid = $false
         $reasons.Add("missing_raw_csv")
     }
@@ -1007,24 +1076,21 @@ function Align-MeasuredStages([object[]]$RoundRecords) {
     if ($null -eq $RoundRecords -or $RoundRecords.Count -eq 0) {
         return [pscustomobject]@{ ok = $false; stages = @(); reason = "no_rounds" }
     }
+    $refFull = @($RoundRecords[0].stages_completed)
     $refStages = @($RoundRecords[0].measured_stages)
     if ($refStages.Count -eq 0) {
         return [pscustomobject]@{ ok = $false; stages = @(); reason = "no_measured_stages" }
     }
-    $refSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-    foreach ($s in $refStages) { [void]$refSet.Add($s) }
 
     for ($i = 1; $i -lt $RoundRecords.Count; $i++) {
-        $curStages = @($RoundRecords[$i].measured_stages)
-        $curSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-        foreach ($s in $curStages) { [void]$curSet.Add($s) }
-        if (-not $refSet.SetEquals($curSet)) {
-            $expStr = ($refStages -join ",")
-            $gotStr = ($curStages -join ",")
+        $curFull = @($RoundRecords[$i].stages_completed)
+        if (-not (Test-StringArrayEqualOrdinal $refFull $curFull)) {
+            $expStr = ($refFull -join ",")
+            $gotStr = ($curFull -join ",")
             return [pscustomobject]@{
                 ok     = $false
                 stages = @()
-                reason = "stage_set_mismatch:round1=[$expStr],round$($RoundRecords[$i].round)=[$gotStr]"
+                reason = "stage_sequence_mismatch:round1=[$expStr],round$($RoundRecords[$i].round)=[$gotStr]"
             }
         }
     }
@@ -1616,6 +1682,18 @@ if ($hasRopeDeltaParam) {
     $manualOverrideBound = ($manualRopeDelta -gt 0.0)
 }
 
+$validatedMetricRopeDeltas = New-Object 'System.Collections.Generic.Dictionary[string,double]' ([System.StringComparer]::Ordinal)
+if ($null -ne $MetricRopeDeltas -and $MetricRopeDeltas.Count -gt 0) {
+    foreach ($mk in $MetricRopeDeltas.Keys) {
+        $mv = $MetricRopeDeltas[$mk]
+        if (-not (Test-FiniteDouble $mv) -or ([double]$mv) -lt 0.0) {
+            Write-ErrLine "-MetricRopeDeltas entry '$mk' must be a finite number >= 0 (got '$mv')"
+            exit 2
+        }
+        $validatedMetricRopeDeltas[[string]$mk] = [double]$mv
+    }
+}
+
 $ReplayTomls = @($ReplayTomls | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
 $ReplayLabels = @($ReplayLabels | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
 $isReplayMode = ($ReplayTomls.Count -gt 0)
@@ -1677,15 +1755,18 @@ if (-not [string]::IsNullOrWhiteSpace($AaBaselineToml)) {
     foreach ($secKey in $aaDoc.sections.Keys) {
         if ($secKey.StartsWith("aa.", [System.StringComparison]::Ordinal)) {
             $metricKey = $secKey.Substring(3)
+            $aaStatus = Get-TomlString $aaDoc $secKey "status"
             $aaSdVal = Get-TomlNumber $aaDoc $secKey "aa_sd"
-            if ($null -ne $aaSdVal -and $aaSdVal -ge 0.0) {
-                $derivedDelta = $AaRopeMultiplier * $aaSdVal
-                $aaCalibratedMap[$metricKey] = [pscustomobject]@{
-                    aa_sd        = $aaSdVal
-                    rope_delta   = $derivedDelta
-                    rope_source  = "aa_calibrated"
-                    rope_formula = "rope_delta = k * aa_sd, aa_sd = sqrt(2) * sd(aa_rounds), k = $($AaRopeMultiplier.ToString('F4', $Inv))"
-                }
+            if (($null -ne $aaStatus -and $aaStatus -ceq "missing_or_invalid_samples") -or ($null -eq $aaSdVal) -or ($aaSdVal -lt 0.0)) {
+                Write-ErrLine "AaBaselineToml has invalid or missing aa_sd in [$secKey]: $AaBaselineToml"
+                exit 2
+            }
+            $derivedDelta = $AaRopeMultiplier * $aaSdVal
+            $aaCalibratedMap[$metricKey] = [pscustomobject]@{
+                aa_sd        = $aaSdVal
+                rope_delta   = $derivedDelta
+                rope_source  = "aa_calibrated"
+                rope_formula = "rope_delta = k * aa_sd, aa_sd = sqrt(2) * sd(aa_rounds), k = $($AaRopeMultiplier.ToString('F4', $Inv))"
             }
         }
     }
@@ -1887,6 +1968,33 @@ if ($Mode -ceq "ab") {
     }
 }
 
+# Enforce optional non-GPU metric presence parity across all rounds BEFORE writing all_rounds_valid.
+if ($alignment.ok) {
+    foreach ($stName in $alignedStages) {
+        $specsCheck = @(Get-AlignedStageMetricSpecs $allRounds $stName)
+        foreach ($sp in $specsCheck) {
+            if ($sp.is_gpu) { continue }
+            foreach ($g in $allRounds) {
+                $hasVal = $false
+                if ($g.stage_metrics.ContainsKey($stName)) {
+                    $sm = $g.stage_metrics[$stName]
+                    if ($sm.metrics.ContainsKey($sp.metric)) {
+                        $rd = $sm.metrics[$sp.metric]
+                        if ($rd.present -and (Test-FiniteDouble $rd.value)) {
+                            $hasVal = $true
+                        }
+                    }
+                }
+                if (-not $hasVal) {
+                    $g.is_valid = $false
+                    $missTag = "inconsistent_optional_metric:$stName.$($sp.metric)"
+                    $g.invalid_reason = if ([string]::IsNullOrWhiteSpace($g.invalid_reason)) { $missTag } else { "$($g.invalid_reason);$missTag" }
+                }
+            }
+        }
+    }
+}
+
 $invalidRounds = @($allRounds | Where-Object { -not $_.is_valid })
 $anyInvalid = ($invalidRounds.Count -gt 0) -or (-not $alignment.ok) -or ($Mode -ceq "ab" -and $preBuiltPairRuns.Count -eq 0)
 
@@ -2036,10 +2144,16 @@ if ($Mode -ceq "aa") {
             $aaSdVal = $null
             $ropeFormulaStr = "none (delta=0; equivalence unprovable)"
 
-            if ($manualOverrideBound) {
+            if ($validatedMetricRopeDeltas.ContainsKey($metricFullKey)) {
+                $ovVal = $validatedMetricRopeDeltas[$metricFullKey]
+                $ropeDeltaVal = $ovVal
+                $ropeSrc = if ($ovVal -gt $script:BoundaryEps) { "manual_override" } else { "none" }
+                $ropeFormulaStr = if ($ovVal -gt $script:BoundaryEps) { "manual_override (metric=$metricFullKey, delta=$($ovVal.ToString('F6', $Inv)) $($sp.unit))" } else { "none (delta=0; equivalence unprovable)" }
+            } elseif ($manualOverrideBound -and $sp.unit -ceq "ms") {
+                # Scalar -RopeDelta / -NoiseFloorMs is strictly scoped to millisecond ("ms") metrics to prevent unit mixing with MiB/bytes.
                 $ropeDeltaVal = $manualRopeDelta
                 $ropeSrc = "manual_override"
-                $ropeFormulaStr = "manual_override (delta=$($manualRopeDelta.ToString('F6', $Inv)))"
+                $ropeFormulaStr = "manual_override (delta=$($manualRopeDelta.ToString('F6', $Inv)) ms)"
             } elseif ($aaCalibratedMap.ContainsKey($metricFullKey)) {
                 $calEntry = $aaCalibratedMap[$metricFullKey]
                 $ropeDeltaVal = [double]$calEntry.rope_delta
@@ -2086,6 +2200,9 @@ if ($Mode -ceq "aa") {
     $tomlLines.Add("rope_formula = $(Fmt-TomlStr $topRopeFormula)")
 
     $overall = Resolve-OverallAbVerdict $allEvals.ToArray() $anyInvalid
+    if ($overall.verdict -ceq "invalid") {
+        $anyInvalid = $true
+    }
     $tomlLines.Add("")
     $tomlLines.Add("[overall]")
     $tomlLines.Add("verdict = $(Fmt-TomlStr $overall.verdict)")

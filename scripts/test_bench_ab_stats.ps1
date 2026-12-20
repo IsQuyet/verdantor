@@ -131,27 +131,39 @@ function Write-MultiStageFixture(
                     for ($i = 1; $i -le 5; $i++) { $f++; $csvLines.Add("$f,warmup,warmup,6.0000") }
                 }
                 "steady" {
-                    $v = (& $getM "steady.frame_p50_ms" 5.0).ToString("F4", $Inv)
-                    for ($i = 1; $i -le 10; $i++) { $f++; $csvLines.Add("$f,steady,steady,$v") }
+                    $v50 = (& $getM "steady.frame_p50_ms" 5.0).ToString("F4", $Inv)
+                    $v99 = (& $getM "steady.frame_p99_ms" 7.2).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 98; $i++) { $f++; $csvLines.Add("$f,steady,steady,$v50") }
+                    for ($i = 99; $i -le 100; $i++) { $f++; $csvLines.Add("$f,steady,steady,$v99") }
                 }
                 "straight" {
-                    $v = (& $getM "straight.frame_p50_ms" 6.0).ToString("F4", $Inv)
-                    for ($i = 1; $i -le 10; $i++) { $f++; $csvLines.Add("$f,straight,moving,$v") }
+                    $v50 = (& $getM "straight.frame_p50_ms" 6.0).ToString("F4", $Inv)
+                    $v99 = (& $getM "straight.frame_p99_ms" 9.5).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 98; $i++) { $f++; $csvLines.Add("$f,straight,moving,$v50") }
+                    for ($i = 99; $i -le 100; $i++) { $f++; $csvLines.Add("$f,straight,moving,$v99") }
                 }
                 "turnaround" {
-                    $v = (& $getM "turnaround.frame_p50_ms" 7.0).ToString("F4", $Inv)
-                    for ($i = 1; $i -le 5; $i++) { $f++; $csvLines.Add("$f,turnaround,outbound,$v") }
-                    for ($i = 1; $i -le 5; $i++) { $f++; $csvLines.Add("$f,turnaround,return,$v") }
-                    for ($i = 1; $i -le 4; $i++) { $f++; $csvLines.Add("$f,turnaround,catch_up,$v") }
+                    $v50 = (& $getM "turnaround.frame_p50_ms" 7.0).ToString("F4", $Inv)
+                    $v99 = (& $getM "turnaround.frame_p99_ms" 11.0).ToString("F4", $Inv)
+                    $vCu = (& $getM "turnaround.catch_up_p99_ms" 8.5).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 50; $i++) { $f++; $csvLines.Add("$f,turnaround,outbound,$v50") }
+                    for ($i = 1; $i -le 48; $i++) { $f++; $csvLines.Add("$f,turnaround,return,$v50") }
+                    for ($i = 49; $i -le 50; $i++) { $f++; $csvLines.Add("$f,turnaround,return,$v99") }
+                    for ($i = 1; $i -le 10; $i++) { $f++; $csvLines.Add("$f,turnaround,catch_up,$vCu") }
                 }
                 "root_jitter" {
-                    $v = (& $getM "root_jitter.frame_p50_ms" 6.5).ToString("F4", $Inv)
-                    for ($i = 1; $i -le 8; $i++) { $f++; $csvLines.Add("$f,root_jitter,moving,$v") }
-                    for ($i = 1; $i -le 4; $i++) { $f++; $csvLines.Add("$f,root_jitter,catch_up,$v") }
+                    $v50 = (& $getM "root_jitter.frame_p50_ms" 6.5).ToString("F4", $Inv)
+                    $v99 = (& $getM "root_jitter.frame_p99_ms" 10.2).ToString("F4", $Inv)
+                    $vCu = (& $getM "root_jitter.catch_up_p99_ms" 7.8).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 98; $i++) { $f++; $csvLines.Add("$f,root_jitter,moving,$v50") }
+                    for ($i = 99; $i -le 100; $i++) { $f++; $csvLines.Add("$f,root_jitter,moving,$v99") }
+                    for ($i = 1; $i -le 10; $i++) { $f++; $csvLines.Add("$f,root_jitter,catch_up,$vCu") }
                 }
                 "explore" {
-                    $v = (& $getM "explore.frame_p50_ms" 7.5).ToString("F4", $Inv)
-                    for ($i = 1; $i -le 12; $i++) { $f++; $csvLines.Add("$f,explore,moving,$v") }
+                    $v50 = (& $getM "explore.frame_p50_ms" 7.5).ToString("F4", $Inv)
+                    $v99 = (& $getM "explore.frame_p99_ms" 12.0).ToString("F4", $Inv)
+                    for ($i = 1; $i -le 98; $i++) { $f++; $csvLines.Add("$f,explore,moving,$v50") }
+                    for ($i = 99; $i -le 100; $i++) { $f++; $csvLines.Add("$f,explore,moving,$v99") }
                 }
             }
         }
@@ -190,7 +202,7 @@ function Write-MultiStageFixture(
                 $lines.Add("wall_ms = 10050.0")
                 $lines.Add("")
                 $lines.Add("[stages.steady.metrics]")
-                $lines.Add("frames = 10")
+                $lines.Add("frames = 100")
                 $lines.Add("")
                 $lines.Add("[stages.steady.metrics.frame_time_ms]")
                 $lines.Add("p50_ms = $((& $getM 'steady.frame_p50_ms' 5.0).ToString('F4', $Inv))")
@@ -210,7 +222,7 @@ function Write-MultiStageFixture(
                 $lines.Add("wall_ms = 3200.0")
                 $lines.Add("")
                 $lines.Add("[stages.straight.moving]")
-                $lines.Add("frames = 10")
+                $lines.Add("frames = 100")
                 $lines.Add("")
                 $lines.Add("[stages.straight.moving.frame_time_ms]")
                 $lines.Add("p50_ms = $((& $getM 'straight.frame_p50_ms' 6.0).ToString('F4', $Inv))")
@@ -223,14 +235,14 @@ function Write-MultiStageFixture(
                 $lines.Add("wall_ms = 8500.0")
                 $lines.Add("")
                 $lines.Add("[stages.turnaround.moving]")
-                $lines.Add("frames = 10")
+                $lines.Add("frames = 100")
                 $lines.Add("")
                 $lines.Add("[stages.turnaround.moving.frame_time_ms]")
                 $lines.Add("p50_ms = $((& $getM 'turnaround.frame_p50_ms' 7.0).ToString('F4', $Inv))")
                 $lines.Add("p99_ms = $((& $getM 'turnaround.frame_p99_ms' 11.0).ToString('F4', $Inv))")
                 $lines.Add("")
                 $lines.Add("[stages.turnaround.catch_up]")
-                $lines.Add("frames = 4")
+                $lines.Add("frames = 10")
                 $lines.Add("")
                 $lines.Add("[stages.turnaround.catch_up.frame_time_ms]")
                 $lines.Add("p99_ms = $((& $getM 'turnaround.catch_up_p99_ms' 8.5).ToString('F4', $Inv))")
@@ -243,14 +255,14 @@ function Write-MultiStageFixture(
                 $lines.Add("wall_ms = 5100.0")
                 $lines.Add("")
                 $lines.Add("[stages.root_jitter.moving]")
-                $lines.Add("frames = 8")
+                $lines.Add("frames = 100")
                 $lines.Add("")
                 $lines.Add("[stages.root_jitter.moving.frame_time_ms]")
                 $lines.Add("p50_ms = $((& $getM 'root_jitter.frame_p50_ms' 6.5).ToString('F4', $Inv))")
                 $lines.Add("p99_ms = $((& $getM 'root_jitter.frame_p99_ms' 10.2).ToString('F4', $Inv))")
                 $lines.Add("")
                 $lines.Add("[stages.root_jitter.catch_up]")
-                $lines.Add("frames = 4")
+                $lines.Add("frames = 10")
                 $lines.Add("")
                 $lines.Add("[stages.root_jitter.catch_up.frame_time_ms]")
                 $lines.Add("p99_ms = $((& $getM 'root_jitter.catch_up_p99_ms' 7.8).ToString('F4', $Inv))")
@@ -281,7 +293,7 @@ function Write-MultiStageFixture(
                 $lines.Add("wall_ms = 24000.0")
                 $lines.Add("")
                 $lines.Add("[stages.explore.moving]")
-                $lines.Add("frames = 12")
+                $lines.Add("frames = 100")
                 $lines.Add("")
                 $lines.Add("[stages.explore.moving.frame_time_ms]")
                 $lines.Add("p50_ms = $((& $getM 'explore.frame_p50_ms' 7.5).ToString('F4', $Inv))")
@@ -527,7 +539,31 @@ p99_ms = 7.0
     $nanText = (Get-Content -Path $nanMetricPath -Raw -Encoding UTF8) -replace 'p50_ms = 5\.0000', 'p50_ms = nan'
     [System.IO.File]::WriteAllText($nanMetricPath, $nanText, [System.Text.Encoding]::UTF8)
     $recNanMetric = Load-RoundReport 1 1 "A" $nanMetricPath 0 $false
-    Assert-True (-not $recNanMetric.is_valid -and $recNanMetric.invalid_reason -match "nonfinite_or_invalid_metric") "non-finite metric value rejected"
+    Assert-True (-not $recNanMetric.is_valid -and $recNanMetric.invalid_reason -match "nonfinite_toml_value") "non-finite metric value rejected at strict TOML parse"
+
+    # 6e. Strict TOML rejects invalid escape, duplicate table, duplicate key, non-finite frames, unknown stage, missing CSV, and tampered P99
+    $badEscRes = Parse-StrictTomlContent 'a = "bad\qescape"'
+    Assert-True (-not $badEscRes.ok -and $badEscRes.error -match "invalid_toml_value") "invalid escape sequence rejected"
+    $dupTblRes = Parse-StrictTomlContent "[validity]`nis_valid = true`n[validity]`nis_valid = false"
+    Assert-True (-not $dupTblRes.ok -and $dupTblRes.error -match "duplicate_toml_table") "duplicate TOML [table] header rejected"
+    $dupKeyRes = Parse-StrictTomlContent "[validity]`nis_valid = true`nis_valid = false"
+    Assert-True (-not $dupKeyRes.ok -and $dupKeyRes.error -match "duplicate_toml_key") "duplicate TOML key rejected"
+
+    $unkStagePath = Write-MultiStageFixture -Dir $tmpDir -Stem "unkstage" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{}
+    $unkText = (Get-Content -Path $unkStagePath -Raw -Encoding UTF8).Replace('"steady"', '"Steady"').Replace('[stages.steady', '[stages.Steady')
+    [System.IO.File]::WriteAllText($unkStagePath, $unkText, [System.Text.Encoding]::UTF8)
+    $recUnkStage = Load-RoundReport 1 1 "A" $unkStagePath 0 $false
+    Assert-True (-not $recUnkStage.is_valid -and $recUnkStage.invalid_reason -match "unknown_stage:Steady") "unknown/misspelled stage 'Steady' rejected instead of wall_ms fallback"
+
+    $noCsvPath = Write-MultiStageFixture -Dir $tmpDir -Stem "nocsv" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{} -IncludeCsv $false
+    $recNoCsv = Load-RoundReport 1 1 "A" $noCsvPath 0 $false
+    Assert-True (-not $recNoCsv.is_valid -and $recNoCsv.invalid_reason -match "missing_raw_csv") "replay steady round without raw CSV rejected"
+
+    $tamperedP99Path = Write-MultiStageFixture -Dir $tmpDir -Stem "tamperp99" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{ "steady.frame_p50_ms" = 5.0; "steady.frame_p99_ms" = 7.2 }
+    $tamperedText = (Get-Content -Path $tamperedP99Path -Raw -Encoding UTF8) -replace 'p99_ms = 7\.2000', 'p99_ms = 5.1000'
+    [System.IO.File]::WriteAllText($tamperedP99Path, $tamperedText, [System.Text.Encoding]::UTF8)
+    $recTampered = Load-RoundReport 1 1 "A" $tamperedP99Path 0 $false
+    Assert-True (-not $recTampered.is_valid -and $recTampered.invalid_reason -match "csv_toml_p99_mismatch") "tampered TOML p99 inconsistent with raw CSV rejected"
 
     Write-Host "=== 7. End-to-End Multi-Stage A/A Calibration -> A/B Four-State Alignment ==="
     $allStages = @("warmup", "steady", "straight", "turnaround", "root_jitter", "edit", "persist", "explore")
@@ -675,6 +711,68 @@ p99_ms = 7.0
     $cli5 = Invoke-BenchAbSubprocess @("-Suite", "Render")
     Assert-Equal $cli5.exit_code 2 "wrong-case -Suite Render rejected (exit 2)"
 
+    # 8e. Warmup presence mismatch (render [warmup,steady] vs custom [steady]) rejected
+    $warmMisOut = Join-Path $tmpDir "warm-mis-out"
+    $wmA = Write-MultiStageFixture -Dir $misDir -Stem "wmA" -ArtifactId "a1" -GitCommit "111" -Stages @("warmup", "steady") -Metrics @{}
+    $wmB = Write-MultiStageFixture -Dir $misDir -Stem "wmB" -ArtifactId "b1" -GitCommit "222" -Stages @("steady") -Metrics @{}
+    $wmRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-OutDir", $warmMisOut, "-ReplayTomls", "$wmA,$wmB", "-ReplayLabels", "A,B")
+    Assert-Equal $wmRun.exit_code 1 "render [warmup,steady] vs custom [steady] sequence mismatch rejected (exit 1)"
+
+    # 8f. One-sided missing optional non-GPU metric (straight.gpu_geom_peak_mib) invalidates all_rounds_valid + overall + exit 1 consistently
+    $optDir = Join-Path $tmpDir "opt"
+    $optOut = Join-Path $tmpDir "opt-out"
+    New-Item -ItemType Directory -Path $optDir -Force | Out-Null
+    $o1 = Write-MultiStageFixture -Dir $optDir -Stem "o1" -ArtifactId "a1" -GitCommit "111" -Stages @("straight") -Metrics @{}
+    $o2 = Write-MultiStageFixture -Dir $optDir -Stem "o2" -ArtifactId "b1" -GitCommit "222" -Stages @("straight") -Metrics @{}
+    $o2Txt = (Get-Content -Path $o2 -Raw -Encoding UTF8) -replace 'gpu_geom_peak_mib = 128\.0000', ''
+    [System.IO.File]::WriteAllText($o2, $o2Txt, [System.Text.Encoding]::UTF8)
+    $optRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-OutDir", $optOut, "-ReplayTomls", "$o1,$o2", "-ReplayLabels", "A,B")
+    Assert-Equal $optRun.exit_code 1 "one-sided missing optional non-GPU metric exits 1"
+    $optDoc = Parse-StrictToml (Get-ChildItem -Path $optOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
+    Assert-Equal (Get-TomlBool $optDoc "" "all_rounds_valid") $false "one-sided missing optional non-GPU metric marks all_rounds_valid=false"
+    Assert-Equal (Get-TomlString $optDoc "overall" "verdict") "invalid" "one-sided missing optional non-GPU metric marks overall=invalid"
+
+    # 8g. Duplicate raw CSV path & build identity mismatch rejected
+    $dupCsvOut = Join-Path $tmpDir "dupcsv-out"
+    $dc1 = Write-MultiStageFixture -Dir $optDir -Stem "dc1" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{}
+    $dc2 = Write-MultiStageFixture -Dir $optDir -Stem "dc2" -ArtifactId "b1" -GitCommit "222" -Stages @("steady") -Metrics @{}
+    $dc2Txt = (Get-Content -Path $dc2 -Raw -Encoding UTF8).Replace("dc2.frames.csv", "dc1.frames.csv")
+    [System.IO.File]::WriteAllText($dc2, $dc2Txt, [System.Text.Encoding]::UTF8)
+    $dcRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-OutDir", $dupCsvOut, "-ReplayTomls", "$dc1,$dc2", "-ReplayLabels", "A,B")
+    Assert-Equal $dcRun.exit_code 1 "duplicate raw CSV path across rounds exits 1"
+
+    $idOut = Join-Path $tmpDir "id-out"
+    $id1 = Write-MultiStageFixture -Dir $optDir -Stem "id1" -ArtifactId "a1" -GitCommit "111" -Stages @("steady") -Metrics @{}
+    $id2 = Write-MultiStageFixture -Dir $optDir -Stem "id2" -ArtifactId "b1" -GitCommit "222" -Stages @("steady") -Metrics @{}
+    $id3 = Write-MultiStageFixture -Dir $optDir -Stem "id3" -ArtifactId "b1" -GitCommit "222" -Stages @("steady") -Metrics @{}
+    $id4 = Write-MultiStageFixture -Dir $optDir -Stem "id4" -ArtifactId "a-DIFFERENT" -GitCommit "111" -Stages @("steady") -Metrics @{}
+    $idRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-OutDir", $idOut, "-ReplayTomls", "$id1,$id2,$id3,$id4", "-ReplayLabels", "A,B,B,A")
+    Assert-Equal $idRun.exit_code 1 "build_identity_mismatch within group A exits 1"
+
+    # 8h. Bad/missing aa_sd in -AaBaselineToml fails closed (exit 2)
+    $badAaPath = Join-Path $tmpDir "bad-aa.toml"
+    $badAaTxt = (Get-Content -Path $aaSummaryPath -Raw -Encoding UTF8) -replace 'aa_sd = [0-9.]+', 'status = "missing_or_invalid_samples"'
+    [System.IO.File]::WriteAllText($badAaPath, $badAaTxt, [System.Text.Encoding]::UTF8)
+    $badAaRun = Invoke-BenchAbSubprocess @("-Mode", "ab", "-OutDir", (Join-Path $tmpDir "badaa-out"), "-AaBaselineToml", $badAaPath, "-ReplayTomls", ($abFiles -join ","), "-ReplayLabels", ($abLabels -join ","))
+    Assert-Equal $badAaRun.exit_code 2 "AaBaselineToml with missing/invalid aa_sd fails closed (exit 2)"
+
+    # 8i. Uppercase -Mode AB / -ThermalMode Cold normalization + unit safety (-NoiseFloorMs applies ONLY to ms, NOT mib!)
+    $unitDir = Join-Path $tmpDir "unit"
+    $unitOut = Join-Path $tmpDir "unit-out"
+    New-Item -ItemType Directory -Path $unitDir -Force | Out-Null
+    $u1 = Write-MultiStageFixture -Dir $unitDir -Stem "u1" -ArtifactId "a1" -GitCommit "111" -Stages @("straight") -Metrics @{ "straight.frame_p50_ms" = 6.0; "straight.frame_p99_ms" = 9.0; "straight.gpu_geom_peak_mib" = 128.0 }
+    $u2 = Write-MultiStageFixture -Dir $unitDir -Stem "u2" -ArtifactId "b1" -GitCommit "222" -Stages @("straight") -Metrics @{ "straight.frame_p50_ms" = 6.05; "straight.frame_p99_ms" = 9.05; "straight.gpu_geom_peak_mib" = 128.1 }
+    $u3 = Write-MultiStageFixture -Dir $unitDir -Stem "u3" -ArtifactId "b1" -GitCommit "222" -Stages @("straight") -Metrics @{ "straight.frame_p50_ms" = 6.06; "straight.frame_p99_ms" = 9.04; "straight.gpu_geom_peak_mib" = 128.1 }
+    $u4 = Write-MultiStageFixture -Dir $unitDir -Stem "u4" -ArtifactId "a1" -GitCommit "111" -Stages @("straight") -Metrics @{ "straight.frame_p50_ms" = 6.01; "straight.frame_p99_ms" = 9.01; "straight.gpu_geom_peak_mib" = 128.0 }
+    $unitRun = Invoke-BenchAbSubprocess @("-Mode", "AB", "-ThermalMode", "Cold", "-NoiseFloorMs", "0.30", "-OutDir", $unitOut, "-ReplayTomls", "$u1,$u2,$u3,$u4", "-ReplayLabels", "A,B,B,A")
+    Assert-Equal $unitRun.exit_code 0 "uppercase -Mode AB -ThermalMode Cold normalizes and runs cleanly"
+    $unitDoc = Parse-StrictToml (Get-ChildItem -Path $unitOut -Filter "ab-summary-ab-*.toml" | Select-Object -First 1).FullName
+    Assert-Equal (Get-TomlString $unitDoc "" "mode") "ab" "normalized mode written as lowercase 'ab'"
+    Assert-Equal (Get-TomlString $unitDoc "" "thermal_mode") "cold" "normalized thermal_mode written as lowercase 'cold'"
+    Assert-Equal (Get-TomlString $unitDoc "verdict.straight.frame_p50_ms" "rope_source") "manual_override" "-NoiseFloorMs applies to ms metric"
+    Assert-Equal (Get-TomlString $unitDoc "verdict.straight.frame_p50_ms" "verdict") "equivalent" "ms metric within +/-0.30ms -> equivalent"
+    Assert-Equal (Get-TomlString $unitDoc "verdict.straight.gpu_geom_peak_mib" "rope_source") "none" "-NoiseFloorMs does NOT apply to mib metric (unit safety)"
+
     Write-Host "=== 9. Live AB/BA Alternation via Real scripts/bench_runner.ps1 ==="
     $liveDir = Join-Path $tmpDir "live"
     $liveOut = Join-Path $tmpDir "live-out"
@@ -706,7 +804,8 @@ public static class StubBin$Tag {
         var csv = new StringBuilder();
         csv.AppendLine("frame,stage,phase,dt_ms");
         for (int k = 1; k <= 5; k++) csv.AppendLine(k + ",warmup,warmup,6.0000");
-        for (int k = 6; k <= 15; k++) csv.AppendLine(k + ",steady,steady,$P50");
+        for (int k = 6; k <= 103; k++) csv.AppendLine(k + ",steady,steady,$P50");
+        for (int k = 104; k <= 105; k++) csv.AppendLine(k + ",steady,steady,$P99");
         File.WriteAllText(csvPath, csv.ToString(), Encoding.UTF8);
         string escCsv = csvPath.Replace("\\", "\\\\");
         string toml =
@@ -726,7 +825,7 @@ public static class StubBin$Tag {
             "git_commit = \"$Commit\"\n\n" +
             "[stages.warmup]\nframes = 5\nwall_ms = 3100.0\n\n" +
             "[stages.steady]\nwall_ms = 10050.0\n\n" +
-            "[stages.steady.metrics]\nframes = 10\n\n" +
+            "[stages.steady.metrics]\nframes = 100\n\n" +
             "[stages.steady.metrics.frame_time_ms]\n" +
             "p50_ms = $P50\n" +
             "p99_ms = $P99\n";
