@@ -221,9 +221,10 @@ where
     let target = saves_root.join(&dir_name);
     ensure_target_absent(saves_root, &dir_name, &target)?;
 
-    // 按小写折叠名独占创建 `.creating-<lower>.lock`（RAII 守卫在退出时自动删除），
-    // 保证跨平台（含大小写敏感文件系统）同名及大小写折叠（如 `Foo` 与 `foo`）并发创建严格互斥。
-    let _creation_lock = CreationLockGuard::acquire(saves_root, &dir_name)?;
+    // 按小写折叠名对 `.creating-<lower>.lock` 获取 OS 内核排他文件锁（崩溃或退出时由内核自动释放，
+    // RAII 守卫在解锁后尽力清理锁文件），保证跨平台（含大小写敏感文件系统）同名及大小写折叠
+    // （如 `Foo` 与 `foo`）并发创建严格互斥且绝不被遗留空锁文件永久阻塞。
+    let _creation_lock = CreationLockGuard::acquire(saves_root, &dir_name, &target)?;
     ensure_target_absent(saves_root, &dir_name, &target)?;
 
     let staging = create_staging_dir(saves_root, &dir_name)
@@ -247,11 +248,17 @@ where
         let primary = if err.kind() == io::ErrorKind::AlreadyExists
             || err.kind() == io::ErrorKind::DirectoryNotEmpty
             || fs::symlink_metadata(&target).is_ok()
-            || has_case_insensitive_entry(saves_root, &dir_name)
         {
             format!("World '{dir_name}' already exists")
         } else {
-            format!("Failed to publish world directory '{dir_name}': {err}")
+            match has_case_insensitive_entry(saves_root, &dir_name) {
+                Ok(true) => format!("World '{dir_name}' already exists"),
+                Ok(false) => format!("Failed to publish world directory '{dir_name}': {err}"),
+                Err(scan_err) => format!(
+                    "Failed to publish world directory '{dir_name}': {err} (and failed to inspect saves directory '{}': {scan_err})",
+                    saves_root.display()
+                ),
+            }
         };
         return Err(format_with_staging_cleanup(primary, &staging));
     }
@@ -261,24 +268,48 @@ where
 
 struct CreationLockGuard {
     path: PathBuf,
+    file: Option<fs::File>,
 }
 
 impl CreationLockGuard {
-    fn acquire(saves_root: &Path, dir_name: &str) -> Result<Self, String> {
+    fn acquire(saves_root: &Path, dir_name: &str, target: &Path) -> Result<Self, String> {
         let path = creation_lock_path(saves_root, dir_name);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => {
-                drop(file);
-                Ok(Self { path })
+        let file = {
+            let mut attempt = 0_u8;
+            loop {
+                match fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+                {
+                    Ok(file) => break file,
+                    Err(err)
+                        if cfg!(windows)
+                            && err.kind() == io::ErrorKind::PermissionDenied
+                            && attempt < 8 =>
+                    {
+                        ensure_target_absent(saves_root, dir_name, target)?;
+                        attempt += 1;
+                        std::thread::yield_now();
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "Failed to acquire creation lock for '{dir_name}': {err}"
+                        ));
+                    }
+                }
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                Err(format!("World '{dir_name}' already exists"))
-            }
-            Err(err) => Err(format!(
+        };
+
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                path,
+                file: Some(file),
+            }),
+            Err(fs::TryLockError::WouldBlock) => Err(format!("World '{dir_name}' already exists")),
+            Err(fs::TryLockError::Error(err)) => Err(format!(
                 "Failed to acquire creation lock for '{dir_name}': {err}"
             )),
         }
@@ -287,6 +318,10 @@ impl CreationLockGuard {
 
 impl Drop for CreationLockGuard {
     fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -299,7 +334,12 @@ fn creation_lock_path(saves_root: &Path, dir_name: &str) -> PathBuf {
 }
 
 fn ensure_target_absent(saves_root: &Path, dir_name: &str, target: &Path) -> Result<(), String> {
-    if has_case_insensitive_entry(saves_root, dir_name) {
+    if has_case_insensitive_entry(saves_root, dir_name).map_err(|err| {
+        format!(
+            "Failed to inspect saves directory '{}' for '{dir_name}': {err}",
+            saves_root.display()
+        )
+    })? {
         return Err(format!("World '{dir_name}' already exists"));
     }
     match fs::symlink_metadata(target) {
@@ -431,16 +471,19 @@ fn is_windows_reserved_name(name: &str) -> bool {
         .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
-fn has_case_insensitive_entry(root: &Path, dir_name: &str) -> bool {
-    let Ok(entries) = fs::read_dir(root) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        entry
+fn has_case_insensitive_entry(root: &Path, dir_name: &str) -> io::Result<bool> {
+    let entries = fs::read_dir(root)?;
+    for entry in entries {
+        let entry = entry?;
+        if entry
             .file_name()
             .to_str()
             .is_some_and(|n| n.eq_ignore_ascii_case(dir_name))
-    })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
@@ -1327,5 +1370,33 @@ mod tests {
             WorldStorage::open_existing(case_winner_path).expect("open case-folded winner");
         assert_eq!(case_storage.meta().seed, *case_winner_seed);
         case_storage.flush_and_shutdown().unwrap();
+
+        // 6. 模拟崩溃/异常退出的遗留空锁文件 `.creating-alpha.lock`：
+        //    OS 文件锁在进程退出时自动释放，遗留锁文件绝不可永久阻塞后续创建同名世界，且完成后自动清理。
+        let stale_lock_root = TempSavesDir::new("stale_lock_recovery");
+        let stale_lock = stale_lock_root.0.join(".creating-alpha.lock");
+        fs::write(&stale_lock, b"").unwrap();
+        assert!(stale_lock.is_file());
+        let alpha_dir = create_world_dir(&stale_lock_root.0, "Alpha", 4242, reg)
+            .expect("stale unlocked .creating-alpha.lock must never block creating Alpha");
+        assert_eq!(alpha_dir, stale_lock_root.0.join("Alpha"));
+        assert!(!stale_lock.exists(), "lock file should be cleaned on drop");
+        let alpha_storage = WorldStorage::open_existing(&alpha_dir).expect("open Alpha");
+        assert_eq!(alpha_storage.meta().seed, 4242);
+        alpha_storage.flush_and_shutdown().unwrap();
+
+        // 7. 目录枚举 I/O 错误不得被吞成“无冲突”，必须向调用方传播。
+        let not_a_dir = stale_lock_root.0.join("plain_file");
+        fs::write(&not_a_dir, b"x").unwrap();
+        assert!(
+            has_case_insensitive_entry(&not_a_dir, "Alpha").is_err(),
+            "read_dir error must propagate rather than returning Ok(false)"
+        );
+        let inspect_err = ensure_target_absent(&not_a_dir, "Alpha", &not_a_dir.join("Alpha"))
+            .expect_err("ensure_target_absent must fail when saves_root cannot be enumerated");
+        assert!(
+            inspect_err.contains("Failed to inspect saves directory"),
+            "inspect_err={inspect_err}"
+        );
     }
 }

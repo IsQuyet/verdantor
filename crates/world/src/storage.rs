@@ -2033,21 +2033,7 @@ pub(crate) fn write_atomic_bytes(
 ) -> io::Result<()> {
     let tmp_path = write_synced_temp_file(dir, tmp_name, bytes)?;
     let dst_path = dir.join(dst_name);
-    if let Err(err) = replace_file(&tmp_path, &dst_path) {
-        if let Err(rm_err) = fs::remove_file(&tmp_path)
-            && rm_err.kind() != io::ErrorKind::NotFound
-        {
-            return Err(io::Error::new(
-                err.kind(),
-                format!(
-                    "{err} (failed to remove temp file '{}': {rm_err})",
-                    tmp_path.display()
-                ),
-            ));
-        }
-        return Err(err);
-    }
-    Ok(())
+    replace_file(&tmp_path, &dst_path)
 }
 
 fn write_meta_atomic(dir: &Path, meta: &WorldMeta) -> io::Result<()> {
