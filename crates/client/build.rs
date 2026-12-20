@@ -55,6 +55,9 @@ fn emit_rerun_directives(manifest_dir: &Path) {
         "crates/mesher/src",
         "crates/voxel/Cargo.toml",
         "crates/voxel/src",
+        "packs/core/pack.toml",
+        "packs/core/materials.toml",
+        "packs/core/recipes.toml",
         "scripts",
     ] {
         watch_if_exists(workspace_root.join(rel));
