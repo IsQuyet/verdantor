@@ -1387,7 +1387,7 @@ fn drive_world_streaming(
 impl WorldSyncState {
     #[expect(
         clippy::too_many_arguments,
-        reason = "单帧内统一对齐八叉树视图参数与防抖刷新阈值"
+        reason = "单帧内统一对齐八叉树视图参数并驱动增量刷新"
     )]
     pub(crate) fn sync_streamer_view(
         &mut self,
@@ -1406,13 +1406,15 @@ impl WorldSyncState {
             || self.last_lod_quality != Some(quality)
             || self.last_focus.is_none();
 
+        // 移除 N4（8m 全局视图防抖）：相机发生任何真实平移（> 1mm）即增量同步至 LodTree，
+        // 原地 360° 转向仍零开销跳过，由下游增量 diff 与 CPU/GPU LRU 缓存承接平滑换挡。
         let should_update = if let Some(prev) = self.last_view {
             config_changed
                 || (lod_max == 0 && self.last_focus != Some(focus))
                 || prev.root_radius != radius_chunks
                 || (prev.fov_y_rad - fov_y_rad).abs() > 1e-3
                 || (prev.viewport_height_px - viewport_height_px).abs() > 4.0
-                || pos_dist_sq(prev.camera_pos, camera_pos) >= 64.0
+                || pos_dist_sq(prev.camera_pos, camera_pos) > 1e-6
         } else {
             true
         };
@@ -2895,7 +2897,7 @@ mod tests {
         assert_eq!(streamer.lod_quality(), LodQuality::Low);
         assert_eq!(sync.last_lod_max, Some(2));
 
-        // 原地 360° 转向与 8m 死区内微移不得触发 update_view。
+        // 原地 360° 转向不得触发 update_view。
         let before_rot = sync.last_view;
         for fwd in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]] {
             sync.sync_streamer_view(
@@ -2905,14 +2907,31 @@ mod tests {
                     lod_max: 2,
                     lod_quality: LodQuality::Low,
                 },
-                ChunkCoord::new(1, 0, 0),
-                [cam_pos[0] + 7.5, cam_pos[1], cam_pos[2]],
+                focus,
+                cam_pos,
                 fwd,
                 fov,
                 720.0,
             );
             assert_eq!(sync.last_view, before_rot);
         }
+
+        // 移除 N4（8m 全局防抖）后，即便仅平移 1.5m 也必须即时触发增量视图同步。
+        let shifted_pos = [cam_pos[0] + 1.5, cam_pos[1], cam_pos[2]];
+        sync.sync_streamer_view(
+            &mut streamer,
+            ViewConfig {
+                radius_chunks: 2,
+                lod_max: 2,
+                lod_quality: LodQuality::Low,
+            },
+            focus,
+            shifted_pos,
+            cam_fwd,
+            fov,
+            720.0,
+        );
+        assert_eq!(sync.last_view.map(|v| v.camera_pos), Some(shifted_pos));
     }
 
     #[test]
