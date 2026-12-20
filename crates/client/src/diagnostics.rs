@@ -2725,6 +2725,7 @@ fn capture_frame_telemetry(
         game_mode: menu.map(|m| m.mode),
         window_unfocused,
     };
+    let metrics = raw.published_metrics_snapshot();
     PrevFrameTelemetry {
         runtime,
         stream_view_ms: queues.stream_view_ms,
@@ -2733,9 +2734,9 @@ fn capture_frame_telemetry(
         last_edit_ms,
         pos,
         yaw_pitch,
-        main_batches: raw.main_opaque_batches.load(Ordering::Relaxed),
-        main_bins: raw.main_opaque_bins.load(Ordering::Relaxed),
-        shadow_batches: raw.shadow_batches.load(Ordering::Relaxed),
+        main_batches: metrics.main_opaque_batches,
+        main_bins: metrics.main_opaque_bins,
+        shadow_batches: metrics.shadow_batches,
         loaded_chunks: stats.loaded_chunks,
         visible_meshes: sources.sync.visible_mesh_count(),
         lod_meshes: sources.sync.lod_mesh_counts(),
@@ -4677,7 +4678,7 @@ mod tests {
         ));
         let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
         // 预设过期旧值（未置位 gpu_geom_bytes_fresh），验证不会泄漏进环形缓冲或 F10 快照。
-        telemetry.gpu_geom_bytes.store(123_456, Ordering::Relaxed);
+        telemetry.update_published_metrics(|m| m.gpu_geom_bytes = 123_456);
 
         let mut sync = WorldSyncState::new(false);
         let bytes_4mib = 4 * 1024 * 1024;

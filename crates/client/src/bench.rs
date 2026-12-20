@@ -1409,8 +1409,8 @@ pub(crate) struct RawFrameSample {
     pub(crate) installed_total: u64,
     pub(crate) unloaded_total: u64,
     pub(crate) visible_meshes: usize,
-    pub(crate) main_batches: usize,
-    pub(crate) shadow_batches: usize,
+    pub(crate) main_batches: Option<usize>,
+    pub(crate) shadow_batches: Option<usize>,
 }
 
 #[cfg(any(feature = "gpu-timing", test))]
@@ -1580,6 +1580,21 @@ fn render_snapshot_matches(
         return true;
     }
     render.metrics_world_epoch == expected_world_epoch && render.metrics_frame_seq >= min_frame_seq
+}
+
+/// 逐帧 CSV 批次字段严格匹配当前记录帧序号与世界纪元；若渲染线程滞后或处于旧纪元则留空，绝不将上一帧/上一阶段批次误贴到本行。
+#[inline]
+fn render_snapshot_matches_exact_frame(
+    render: &RenderSnapshot,
+    has_render_app: bool,
+    expected_frame_seq: u64,
+    expected_world_epoch: u64,
+) -> bool {
+    if !has_render_app && render.metrics_frame_seq == 0 && render.metrics_world_epoch == 0 {
+        return true;
+    }
+    render.metrics_world_epoch == expected_world_epoch
+        && render.metrics_frame_seq == expected_frame_seq
 }
 
 #[derive(Default)]
@@ -1915,28 +1930,30 @@ impl BenchPersistDir {
 
     fn cleanup(mut self) -> Result<(), String> {
         self.cleaned = true;
-        if self.path.exists() {
-            fs::remove_dir_all(&self.path).map_err(|e| {
-                format!(
-                    "Failed to clean up isolated bench persist directory '{}': {e}",
-                    self.path.display()
-                )
-            })?;
+        match fs::remove_dir_all(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!(
+                "Failed to clean up isolated bench persist directory '{}': {e}",
+                self.path.display()
+            )),
         }
-        Ok(())
     }
 }
 
 impl Drop for BenchPersistDir {
     fn drop(&mut self) {
-        if !self.cleaned
-            && self.path.exists()
-            && let Err(e) = fs::remove_dir_all(&self.path)
-        {
-            eprintln!(
-                "[Verdantor] Warning: failed to remove isolated bench persist directory '{}': {e}",
-                self.path.display()
-            );
+        if !self.cleaned {
+            match fs::remove_dir_all(&self.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!(
+                        "[Verdantor] Warning: failed to remove isolated bench persist directory '{}': {e}",
+                        self.path.display()
+                    );
+                }
+            }
         }
     }
 }
@@ -2119,6 +2136,8 @@ impl BenchRunner {
     }
 
     fn reset_per_stage_trackers(&mut self) {
+        self.stage_world_reset = false;
+        self.stage_cold_load_kind = "uninitialized";
         self.phase_last_sample_ns = None;
         self.settled_ticks = 0;
         self.stage_cold_ticks = 0;
@@ -2405,6 +2424,12 @@ impl BenchRunner {
                 0.0
             }
         };
+        let exact_render_match = render_snapshot_matches_exact_frame(
+            ctx.render,
+            ctx.has_render_app,
+            frame_seq,
+            ctx.sync.world_epoch(),
+        );
         self.raw_samples.push(RawFrameSample {
             stage,
             phase,
@@ -2425,8 +2450,8 @@ impl BenchRunner {
             installed_total: ctx.sync.chunks_installed_total,
             unloaded_total: ctx.sync.chunks_unloaded_total,
             visible_meshes: ctx.sync.visible_mesh_count(),
-            main_batches: ctx.render.main_opaque_batches,
-            shadow_batches: ctx.render.shadow_batches,
+            main_batches: exact_render_match.then_some(ctx.render.main_opaque_batches),
+            shadow_batches: exact_render_match.then_some(ctx.render.shadow_batches),
         });
     }
 
@@ -2458,6 +2483,7 @@ struct MoveSampleCtx<'a> {
     main_timer: Option<&'a MainCpuFrameTimer>,
     sync: &'a WorldSyncState,
     render: &'a RenderSnapshot,
+    has_render_app: bool,
 }
 
 pub struct BenchPlugin {
@@ -2657,6 +2683,7 @@ fn step_benchmark_move(
     sync: Res<WorldSyncState>,
     streamer_host: Option<NonSend<StreamerHost>>,
     telemetry: Res<SharedRenderTelemetry>,
+    adapter_details: Res<SharedGpuAdapterDetails>,
     cam_state: Res<CameraState>,
     view_config: Res<ViewConfig>,
     main_timer: Option<Res<MainCpuFrameTimer>>,
@@ -2697,6 +2724,7 @@ fn step_benchmark_move(
     let Some(stage) = runner.current_stage() else {
         return;
     };
+    let has_render_app = adapter_details.has_render_app();
     let render = telemetry.0.snapshot();
     let focused = windows.single().ok().map(|w| w.focused);
     let streamer_ref = streamer_host.as_deref().and_then(|h| h.streamer.as_ref());
@@ -2725,6 +2753,7 @@ fn step_benchmark_move(
                 main_timer: main_timer.as_deref(),
                 sync: &sync,
                 render: &render,
+                has_render_app,
             };
             runner.push_sample(stage, SamplePhase::Warmup, 0, 0.0, &ctx);
             let warmup_elapsed_ms = runner
@@ -2762,6 +2791,7 @@ fn step_benchmark_move(
                 main_timer: main_timer.as_deref(),
                 sync: &sync,
                 render: &render,
+                has_render_app,
             };
             runner.push_sample(stage, SamplePhase::Steady, 0, 0.0, &ctx);
             let steady_elapsed_ms = runner
@@ -2859,6 +2889,7 @@ fn step_benchmark_move(
                 main_timer: main_timer.as_deref(),
                 sync: &sync,
                 render: &render,
+                has_render_app,
             };
             runner.push_sample(stage, SamplePhase::Moving, lap, overshoot, &ctx);
             if runner.mv.lap_distance_m >= target_dist {
@@ -2910,6 +2941,7 @@ fn step_benchmark_move(
                 main_timer: main_timer.as_deref(),
                 sync: &sync,
                 render: &render,
+                has_render_app,
             };
             runner.push_sample(stage, SamplePhase::Outbound, 1, overshoot, &ctx);
             if runner.outbound_mv.lap_distance_m >= TURNAROUND_LEG_DISTANCE_M {
@@ -2971,6 +3003,7 @@ fn step_benchmark_move(
                 main_timer: main_timer.as_deref(),
                 sync: &sync,
                 render: &render,
+                has_render_app,
             };
             runner.push_sample(stage, SamplePhase::Return, 1, overshoot, &ctx);
             if runner.return_mv.lap_distance_m >= TURNAROUND_LEG_DISTANCE_M {
@@ -3016,6 +3049,7 @@ fn step_benchmark_move(
                 main_timer: main_timer.as_deref(),
                 sync: &sync,
                 render: &render,
+                has_render_app,
             };
             runner.push_sample(stage, SamplePhase::CatchUp, 0, 0.0, &ctx);
 
@@ -3658,6 +3692,8 @@ fn step_benchmark(
 
     if runner.needs_initial_persist_init {
         runner.needs_initial_persist_init = false;
+        runner.stage_world_reset = false;
+        runner.stage_cold_load_kind = "uninitialized";
         if let Err(err) = reset_world_for_stage(
             BenchStage::Persist,
             &mut runner,
@@ -3665,6 +3701,8 @@ fn step_benchmark(
             &mut audit_env,
             now_ns,
         ) {
+            runner.stage_world_reset = false;
+            runner.stage_cold_load_kind = "init_failed";
             runner.persist_exec.error = Some(err);
             runner.phase = BenchPhase::Done;
             finalize_and_emit(
@@ -4245,6 +4283,8 @@ fn finish_current_stage_and_advance(
         if let Err(err) =
             reset_world_for_stage(next_stage, runner, world_env, audit_env, post_stage_ns)
         {
+            runner.stage_world_reset = false;
+            runner.stage_cold_load_kind = "init_failed";
             if next_stage == BenchStage::Persist {
                 runner.persist_exec.error = Some(err);
             } else {
@@ -4298,16 +4338,7 @@ fn reset_world_for_stage(
     if let Some(lv) = world_env.light_volume.as_deref_mut() {
         lv.reset_for_world_change();
     }
-    audit_env
-        .telemetry
-        .0
-        .gpu_ready_meshes
-        .store(0, Ordering::Relaxed);
-    audit_env
-        .telemetry
-        .0
-        .gpu_geom_bytes
-        .store(0, Ordering::Relaxed);
+    audit_env.telemetry.0.reset_gpu_mesh_counters();
 
     let start_pos = runner.config.start_pos_for_stage(next_stage);
     *world_env.cam_state = CameraState::from_pose(
@@ -4360,16 +4391,10 @@ fn reset_world_for_stage(
             world_env
                 .sync
                 .seed_test_installed_bytes(LodCoord::new(0, ChunkCoord::new(0, 0, 0)), 4096);
-            audit_env
-                .telemetry
-                .0
-                .gpu_ready_meshes
-                .store(1, Ordering::Relaxed);
-            audit_env
-                .telemetry
-                .0
-                .gpu_geom_bytes
-                .store(4096, Ordering::Relaxed);
+            audit_env.telemetry.0.update_published_metrics(|m| {
+                m.gpu_ready_meshes = 1;
+                m.gpu_geom_bytes = 4096;
+            });
         }
     }
 
@@ -6303,6 +6328,8 @@ fn write_bench_artifacts(
             .diag_main_cpu_ms
             .map_or_else(String::new, |v| format!("{v:.4}"));
         let focused_s = s.focused.map_or("", |b| if b { "true" } else { "false" });
+        let main_batches_s = s.main_batches.map_or_else(String::new, |v| v.to_string());
+        let shadow_batches_s = s.shadow_batches.map_or_else(String::new, |v| v.to_string());
         let _ = writeln!(
             csv,
             "{},{},{},{},{},{},{:.6},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{},{},{}",
@@ -6325,8 +6352,8 @@ fn write_bench_artifacts(
             s.installed_total,
             s.unloaded_total,
             s.visible_meshes,
-            s.main_batches,
-            s.shadow_batches,
+            main_batches_s,
+            shadow_batches_s,
         );
     }
     fs::write(csv_path, csv)
@@ -6962,16 +6989,12 @@ mod tests {
         let mut app = App::new();
         let telemetry = Arc::new(RenderTelemetry::default());
         telemetry.clock_epoch.get_or_init(Instant::now);
-        telemetry
-            .main_opaque_batches
-            .store(opts.main_batches, Ordering::Relaxed);
-        telemetry.shadow_batches.store(4, Ordering::Relaxed);
-        telemetry
-            .gpu_ready_meshes
-            .store(usize::from(opts.visible_mesh), Ordering::Relaxed);
-        telemetry
-            .gpu_geom_bytes
-            .store(if opts.visible_mesh { 4096 } else { 0 }, Ordering::Relaxed);
+        telemetry.update_published_metrics(|m| {
+            m.main_opaque_batches = opts.main_batches;
+            m.shadow_batches = 4;
+            m.gpu_ready_meshes = usize::from(opts.visible_mesh);
+            m.gpu_geom_bytes = if opts.visible_mesh { 4096 } else { 0 };
+        });
 
         let mut sync = WorldSyncState::new(opts.config.max_throughput);
         if opts.visible_mesh {
@@ -7146,8 +7169,7 @@ mod tests {
         app.world()
             .resource::<SharedRenderTelemetry>()
             .0
-            .gpu_ready_meshes
-            .store(visible, Ordering::Relaxed);
+            .update_published_metrics(|m| m.gpu_ready_meshes = visible);
     }
 
     /// 驱动真实 `WorldStreamer` 在无头单测中同步完成视图更新与真实 ECS 网格实体安装（无 GPU 渲染线程时）。
@@ -7210,8 +7232,7 @@ mod tests {
         sync.test_sync_from_streamer(streamer);
         telemetry
             .0
-            .gpu_ready_meshes
-            .store(sync.visible_mesh_count(), Ordering::Relaxed);
+            .update_published_metrics(|m| m.gpu_ready_meshes = sync.visible_mesh_count());
     }
 
     #[test]
@@ -8254,7 +8275,7 @@ mod tests {
                     .resource::<BenchRunner>()
                     .dest_target_render_seq;
                 let t = &app_zero.world().resource::<SharedRenderTelemetry>().0;
-                t.main_opaque_batches.store(0, Ordering::Release);
+                t.update_published_metrics(|m| m.main_opaque_batches = 0);
                 t.push_render_cpu_sample(seq, 3_500_000);
             }
             step_dt(&mut app_zero, DT_60);
@@ -9245,8 +9266,7 @@ mod tests {
                 app2.world()
                     .resource::<SharedRenderTelemetry>()
                     .0
-                    .main_opaque_batches
-                    .store(0, Ordering::Relaxed);
+                    .update_published_metrics(|m| m.main_opaque_batches = 0);
                 zeroed = true;
             }
             step_dt(&mut app2, DT_60);
@@ -9369,8 +9389,7 @@ mod tests {
             }
             telemetry
                 .0
-                .gpu_ready_meshes
-                .store(sync.visible_mesh_count(), Ordering::Relaxed);
+                .update_published_metrics(|m| m.gpu_ready_meshes = sync.visible_mesh_count());
         }
 
         let dir = TempBenchDir::new("delayed_vs_normal");
@@ -9566,6 +9585,8 @@ mod tests {
             d_dp["catch_up_end"]["spatial_probes"]["missing_or_overlapping"].as_integer(),
             Some(0)
         );
+        assert_eq!(d_dp["coverage_recovered"].as_bool(), Some(true));
+        assert_eq!(d_dp["global_settled"].as_bool(), Some(true));
     }
 
     #[test]
@@ -9789,8 +9810,7 @@ mod tests {
             }
             telemetry
                 .0
-                .gpu_ready_meshes
-                .store(sync.visible_mesh_count(), Ordering::Relaxed);
+                .update_published_metrics(|m| m.gpu_ready_meshes = sync.visible_mesh_count());
         }
 
         let dir = TempBenchDir::new("settled_unrecovered");
@@ -10170,7 +10190,7 @@ mod tests {
         let mut opts = BenchHarnessOpts {
             config: BenchConfig::for_stages(
                 "custom".to_owned(),
-                vec![BenchStage::Warmup, BenchStage::Persist],
+                vec![BenchStage::Warmup, BenchStage::Steady, BenchStage::Persist],
                 4,
                 None,
             ),
@@ -10178,6 +10198,7 @@ mod tests {
         };
         opts.config.warmup_secs = 0.03;
         opts.config.warmup_min_frames = 2;
+        opts.config.steady_secs = 0.05;
         relax_test_duration_floors(&mut opts.config);
         opts.config.expected_resolution = Some((1280, 720));
         opts.config.write_artifacts = true;
@@ -10214,8 +10235,21 @@ mod tests {
             .collect();
         assert_eq!(
             completed,
-            vec!["warmup"],
+            vec!["warmup", "steady"],
             "failed persist stage must NOT be marked completed"
+        );
+        assert_eq!(
+            parsed["stages"]["steady"]["cold_load_kind"].as_str(),
+            Some("reused_from_warmup")
+        );
+        assert_eq!(
+            parsed["stages"]["persist"]["world_reset_before_stage"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed["stages"]["persist"]["cold_load_kind"].as_str(),
+            Some("init_failed"),
+            "failed persist init after warmup->steady must NOT retain stale reused_from_warmup label"
         );
         assert_eq!(
             parsed["stages"]["persist"]["integrity_passed"].as_bool(),
@@ -10228,7 +10262,7 @@ mod tests {
                 .contains("simulated persist temp dir creation failure")
         );
 
-        // 严禁残留旧 WarmupMeasure 状态在下一帧写出 stage=persist,phase=warmup 污染行！
+        // 严禁残留旧状态在下一帧写出 stage=persist 的污染 CSV 行！
         let csv_text = fs::read_to_string(out.raw_samples_path.unwrap()).unwrap();
         assert!(
             !csv_text.lines().skip(1).any(|l| l.starts_with("persist,")),
@@ -10284,9 +10318,11 @@ mod tests {
             // 本帧主世界执行前，RenderApp 刚完成“上一帧”的 collect_render_metrics 与 render_cpu 回签。
             if let Some((prev_seq, prev_epoch, prev_batches)) = pipelined_last {
                 let t = &app.world().resource::<SharedRenderTelemetry>().0;
-                t.main_opaque_batches.store(prev_batches, Ordering::Relaxed);
-                t.metrics_world_epoch.store(prev_epoch, Ordering::Release);
-                t.metrics_frame_seq.store(prev_seq, Ordering::Release);
+                t.update_published_metrics(|m| {
+                    m.main_opaque_batches = prev_batches;
+                    m.metrics_world_epoch = prev_epoch;
+                    m.metrics_frame_seq = prev_seq;
+                });
                 if prev_seq > 0 {
                     t.push_render_cpu_sample(prev_seq, 2_000_000);
                 }
@@ -10326,6 +10362,125 @@ mod tests {
             parsed["stages"]["straight"]["moving"]["main_opaque_batches_max"].as_integer(),
             Some(1),
             "straight must reject stale previous-epoch batches via metrics_world_epoch"
+        );
+    }
+
+    #[test]
+    fn delayed_render_telemetry_leaves_mismatched_steady_csv_batches_empty_instead_of_copying_warmup()
+     {
+        let dir = TempBenchDir::new("delayed_render_csv");
+        let report_path = dir.0.join("delayed_csv.toml");
+        let outcome = Arc::new(Mutex::new(None));
+        let mut opts = BenchHarnessOpts {
+            config: BenchConfig::for_suite(BenchSuite::Render, 4, None),
+            ..Default::default()
+        };
+        opts.config.warmup_secs = 0.05;
+        opts.config.warmup_min_frames = 3;
+        opts.config.steady_secs = 0.15;
+        relax_test_duration_floors(&mut opts.config);
+        opts.config.expected_resolution = Some((1280, 720));
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        app.world()
+            .resource::<SharedGpuAdapterDetails>()
+            .0
+            .has_render_app
+            .store(true, Ordering::Release);
+
+        // 构造一个 2 帧深度渲染管线延迟队列：当 Steady 首行（frame_seq = A）落盘时，
+        // telemetry 中仍是 Warmup 末帧（frame_seq = A - 1，99/77 批次），随后恢复到严格对齐（frame_seq == A+k）。
+        let mut pipelined_last: Option<(u64, u64, usize, usize)> = None;
+        let mut delayed_first_steady_row = false;
+        let mut held_steady_frame_seq: Option<u64> = None;
+
+        for _ in 0..800 {
+            let (stage, phase, sync_epoch) = {
+                let r = app.world().resource::<BenchRunner>();
+                let sync = app.world().resource::<WorldSyncState>();
+                (r.current_stage(), r.phase, sync.world_epoch())
+            };
+            if phase == BenchPhase::Done {
+                break;
+            }
+
+            // 在 Steady 首条测量帧（StableMeasure 第一帧）故意滞后 1 帧，不覆盖上一帧 Warmup 的 99/77 批次快照。
+            let hold_render_update = stage == Some(BenchStage::Steady)
+                && phase == BenchPhase::StableMeasure
+                && !delayed_first_steady_row;
+            if hold_render_update {
+                delayed_first_steady_row = true;
+                // 此时 runner.current_frame_seq 正好等于即将写入 Steady 首行的 diag_seq (= A)。
+                held_steady_frame_seq =
+                    Some(app.world().resource::<BenchRunner>().current_frame_seq);
+            } else if let Some((prev_seq, prev_epoch, prev_main, prev_shadow)) = pipelined_last {
+                let t = &app.world().resource::<SharedRenderTelemetry>().0;
+                t.update_published_metrics(|m| {
+                    m.main_opaque_batches = prev_main;
+                    m.shadow_batches = prev_shadow;
+                    m.metrics_world_epoch = prev_epoch;
+                    m.metrics_frame_seq = prev_seq;
+                });
+                if prev_seq > 0 {
+                    t.push_render_cpu_sample(prev_seq, 2_000_000);
+                }
+            }
+
+            let (cur_main, cur_shadow) =
+                if stage == Some(BenchStage::Warmup) && phase == BenchPhase::WarmupMeasure {
+                    (99, 77)
+                } else {
+                    (1, 4)
+                };
+
+            step_dt(&mut app, DT_60);
+
+            let current_seq = app.world().resource::<BenchRunner>().current_frame_seq;
+            pipelined_last = Some((current_seq, sync_epoch, cur_main, cur_shadow));
+        }
+
+        assert!(delayed_first_steady_row);
+        let held_seq = held_steady_frame_seq.expect("captured delayed steady frame_seq");
+        let out = outcome.lock().unwrap().take().unwrap();
+        assert!(out.is_valid && out.exit_success, "{:?}", out.failure_codes);
+
+        let csv_text = fs::read_to_string(out.raw_samples_path.unwrap()).unwrap();
+        let mut saw_empty_delayed_row = false;
+        let mut saw_matched_steady_row = false;
+        for line in csv_text.lines().skip(1) {
+            let cols: Vec<&str> = line.split(',').collect();
+            if cols[0] == "steady" {
+                let row_seq: u64 = cols[3].parse().unwrap();
+                let main_col = cols[19];
+                let shadow_col = cols[20];
+                assert_ne!(
+                    main_col, "99",
+                    "steady CSV row must NEVER inherit warmup 99-batch spike: {line}"
+                );
+                assert_ne!(
+                    shadow_col, "77",
+                    "steady CSV row must NEVER inherit warmup 77-shadow-batch spike: {line}"
+                );
+                if row_seq == held_seq {
+                    assert!(
+                        main_col.is_empty() && shadow_col.is_empty(),
+                        "delayed steady row seq={row_seq} must leave main/shadow batches empty, got ({main_col:?}, {shadow_col:?})"
+                    );
+                    saw_empty_delayed_row = true;
+                } else if main_col == "1" && shadow_col == "4" {
+                    saw_matched_steady_row = true;
+                }
+            }
+        }
+        assert!(
+            saw_empty_delayed_row,
+            "must observe empty batch columns on delayed steady row seq={held_seq}"
+        );
+        assert!(
+            saw_matched_steady_row,
+            "must observe matched (1, 4) batch columns once render telemetry catches up"
         );
     }
 }

@@ -1389,9 +1389,7 @@ mod tests {
 
         let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
         // 模拟隐藏前遗留的旧正值（1 MiB），但当前已过时（fresh=false）。
-        telemetry
-            .gpu_geom_bytes
-            .store(1024 * 1024, Ordering::Relaxed);
+        telemetry.update_published_metrics(|m| m.gpu_geom_bytes = 1024 * 1024);
 
         let mut sync = WorldSyncState::new(false);
         sync.seed_test_installed_bytes(
@@ -1438,9 +1436,7 @@ mod tests {
         assert_eq!(vram_text(&mut app), "4 + 0 MiB");
 
         // 渲染线程完成新盘点并置位 gpu_geom_bytes_fresh=true 后，后续刷新切回渲染实测值 6 MiB。
-        telemetry
-            .gpu_geom_bytes
-            .store(6 * 1024 * 1024, Ordering::Relaxed);
+        telemetry.update_published_metrics(|m| m.gpu_geom_bytes = 6 * 1024 * 1024);
         telemetry
             .gpu_geom_bytes_fresh
             .store(true, Ordering::Release);

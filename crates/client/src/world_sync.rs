@@ -129,14 +129,22 @@ impl RenderCpuRing {
 }
 
 /// 渲染线程与主线程共享的真实 GPU 批次、几何缓冲字节、`RenderApp` 耗时与就绪统计。
+/// 渲染线程单帧发布的批次与几何统计快照（由同一把互斥锁保护，防止跨字段撕裂读取）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PublishedRenderMetrics {
+    pub gpu_ready_meshes: usize,
+    pub gpu_geom_bytes: usize,
+    pub main_opaque_batches: usize,
+    pub main_opaque_bins: usize,
+    pub shadow_batches: usize,
+    pub shadow_views: usize,
+    pub metrics_frame_seq: u64,
+    pub metrics_world_epoch: u64,
+}
+
 #[derive(Default)]
 pub struct RenderTelemetry {
-    pub gpu_ready_meshes: AtomicUsize,
-    pub gpu_geom_bytes: AtomicUsize,
-    pub main_opaque_batches: AtomicUsize,
-    pub main_opaque_bins: AtomicUsize,
-    pub shadow_batches: AtomicUsize,
-    pub shadow_views: AtomicUsize,
+    published_metrics: Mutex<PublishedRenderMetrics>,
     pub preprocessing_mode: AtomicU8,
     pub multi_draw_indirect_count: AtomicBool,
     pub adapter_info: OnceLock<(String, String)>,
@@ -154,13 +162,32 @@ pub struct RenderTelemetry {
     pub render_ack_edit_seq: AtomicU64,
     /// 对应 `render_ack_edit_seq` 在 `PostCleanup` 阶段记录的时钟纳秒戳。
     pub render_ack_edit_ns: AtomicU64,
-    /// 最近一次完成 `collect_render_metrics` 写入批次/网格统计的主世界帧序号（供基准防跨阶段串台）。
-    pub metrics_frame_seq: AtomicU64,
-    /// 最近一次完成 `collect_render_metrics` 写入批次/网格统计对应的 `WorldSyncState::world_epoch`。
-    pub metrics_world_epoch: AtomicU64,
 }
 
 impl RenderTelemetry {
+    #[inline]
+    pub fn published_metrics_snapshot(&self) -> PublishedRenderMetrics {
+        self.published_metrics
+            .lock()
+            .map_or_else(|e| *e.into_inner(), |g| *g)
+    }
+
+    #[inline]
+    pub fn update_published_metrics(&self, f: impl FnOnce(&mut PublishedRenderMetrics)) {
+        match self.published_metrics.lock() {
+            Ok(mut guard) => f(&mut guard),
+            Err(poisoned) => f(&mut poisoned.into_inner()),
+        }
+    }
+
+    #[inline]
+    pub fn reset_gpu_mesh_counters(&self) {
+        self.update_published_metrics(|m| {
+            m.gpu_ready_meshes = 0;
+            m.gpu_geom_bytes = 0;
+        });
+    }
+
     pub fn elapsed_ns(&self) -> u64 {
         self.clock_epoch
             .get()
@@ -210,7 +237,7 @@ impl RenderTelemetry {
     #[must_use]
     pub fn effective_gpu_geom_bytes(&self, sync: &WorldSyncState) -> usize {
         if self.gpu_geom_bytes_is_fresh() {
-            self.gpu_geom_bytes.load(Ordering::Relaxed)
+            self.published_metrics_snapshot().gpu_geom_bytes
         } else {
             sync.resident_gpu_bytes()
         }
@@ -243,21 +270,20 @@ impl RenderTelemetry {
     }
 
     pub fn snapshot(&self) -> RenderSnapshot {
-        let metrics_frame_seq = self.metrics_frame_seq.load(Ordering::Acquire);
-        let metrics_world_epoch = self.metrics_world_epoch.load(Ordering::Acquire);
+        let m = self.published_metrics_snapshot();
         RenderSnapshot {
-            gpu_ready_meshes: self.gpu_ready_meshes.load(Ordering::Relaxed),
-            gpu_geom_bytes: self.gpu_geom_bytes.load(Ordering::Relaxed),
-            main_opaque_batches: self.main_opaque_batches.load(Ordering::Relaxed),
-            main_opaque_bins: self.main_opaque_bins.load(Ordering::Relaxed),
-            shadow_batches: self.shadow_batches.load(Ordering::Relaxed),
-            shadow_views: self.shadow_views.load(Ordering::Relaxed),
+            gpu_ready_meshes: m.gpu_ready_meshes,
+            gpu_geom_bytes: m.gpu_geom_bytes,
+            main_opaque_batches: m.main_opaque_batches,
+            main_opaque_bins: m.main_opaque_bins,
+            shadow_batches: m.shadow_batches,
+            shadow_views: m.shadow_views,
             preprocessing_mode: self.preprocessing_mode.load(Ordering::Relaxed),
             multi_draw_indirect_count: self.multi_draw_indirect_count.load(Ordering::Relaxed),
             timestamp_query_supported: self.timestamp_query_supported.load(Ordering::Relaxed),
             adapter: self.adapter_info.get().cloned(),
-            metrics_frame_seq,
-            metrics_world_epoch,
+            metrics_frame_seq: m.metrics_frame_seq,
+            metrics_world_epoch: m.metrics_world_epoch,
         }
     }
 }
@@ -1264,7 +1290,7 @@ impl WorldSyncState {
             meshes.remove(&old.mesh);
         }
         for entity in terrain_entities {
-            commands.entity(entity).try_despawn();
+            commands.entity(entity).despawn();
         }
 
         self.installed_by_level = [0; LOD_LEVEL_COUNT];
@@ -2798,7 +2824,7 @@ fn collect_render_metrics(
         );
     }
 
-    if extracted.collect_inventory {
+    let inventory_sample = if extracted.collect_inventory {
         let mut ready = 0_usize;
         let mut geom_bytes = 0_usize;
         for id in &extracted.meshes {
@@ -2822,27 +2848,20 @@ fn collect_render_metrics(
                 geom_bytes += vertex_bytes + index_bytes;
             }
         }
-        telemetry.0.gpu_ready_meshes.store(ready, Ordering::Relaxed);
-        telemetry
-            .0
-            .gpu_geom_bytes
-            .store(geom_bytes, Ordering::Relaxed);
-        telemetry
-            .0
-            .gpu_geom_bytes_fresh
-            .store(true, Ordering::Release);
         telemetry
             .0
             .mesh_inventory_passes
             .fetch_add(1, Ordering::Relaxed);
+        Some((ready, geom_bytes))
     } else {
         telemetry
             .0
             .gpu_geom_bytes_fresh
             .store(false, Ordering::Release);
-    }
+        None
+    };
 
-    if let Some(opaque_phases) = phases.opaque_phases {
+    let main_opaque_batches = phases.opaque_phases.map(|opaque_phases| {
         let mut batches = 0_usize;
         for phase in opaque_phases.values() {
             batches += phase.multidrawable_meshes.len()
@@ -2853,22 +2872,16 @@ fn collect_render_metrics(
                     .map(|u| u.entities.len())
                     .sum::<usize>();
         }
-        telemetry
-            .0
-            .main_opaque_batches
-            .store(batches, Ordering::Relaxed);
-    }
+        batches
+    });
 
-    if let Some(indirect) = phases.indirect_buffers
-        && let Some(opaque) = indirect.get(&TypeId::of::<Opaque3d>())
-    {
-        telemetry
-            .0
-            .main_opaque_bins
-            .store(opaque.indexed.batch_count(), Ordering::Relaxed);
-    }
+    let main_opaque_bins = phases.indirect_buffers.and_then(|indirect| {
+        indirect
+            .get(&TypeId::of::<Opaque3d>())
+            .map(|opaque| opaque.indexed.batch_count())
+    });
 
-    if let Some(shadow_phases) = phases.shadow_phases {
+    let shadow_sample = phases.shadow_phases.map(|shadow_phases| {
         let mut batches = 0_usize;
         for phase in shadow_phases.values() {
             batches += phase.multidrawable_meshes.len()
@@ -2879,21 +2892,34 @@ fn collect_render_metrics(
                     .map(|u| u.entities.len())
                     .sum::<usize>();
         }
+        (shadow_phases.len(), batches)
+    });
+
+    // 单锁整体发布同一提取帧的全部批次、网格与纪元/帧序号字段，消除跨线程撕裂快照。
+    telemetry.0.update_published_metrics(|m| {
+        if let Some((ready, geom_bytes)) = inventory_sample {
+            m.gpu_ready_meshes = ready;
+            m.gpu_geom_bytes = geom_bytes;
+        }
+        if let Some(batches) = main_opaque_batches {
+            m.main_opaque_batches = batches;
+        }
+        if let Some(bins) = main_opaque_bins {
+            m.main_opaque_bins = bins;
+        }
+        if let Some((views, batches)) = shadow_sample {
+            m.shadow_views = views;
+            m.shadow_batches = batches;
+        }
+        m.metrics_world_epoch = extracted.world_epoch;
+        m.metrics_frame_seq = extracted.frame_seq;
+    });
+    if inventory_sample.is_some() {
         telemetry
             .0
-            .shadow_views
-            .store(shadow_phases.len(), Ordering::Relaxed);
-        telemetry.0.shadow_batches.store(batches, Ordering::Relaxed);
+            .gpu_geom_bytes_fresh
+            .store(true, Ordering::Release);
     }
-
-    telemetry
-        .0
-        .metrics_world_epoch
-        .store(extracted.world_epoch, Ordering::Release);
-    telemetry
-        .0
-        .metrics_frame_seq
-        .store(extracted.frame_seq, Ordering::Release);
 }
 
 #[cfg(test)]

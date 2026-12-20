@@ -1230,16 +1230,7 @@ fn teardown_session_state(lifecycle: &mut WorldLifecycleParams) {
     if let Some(lv) = lifecycle.light_volume.as_deref_mut() {
         lv.reset_for_world_change();
     }
-    lifecycle
-        .telemetry
-        .0
-        .gpu_ready_meshes
-        .store(0, std::sync::atomic::Ordering::Relaxed);
-    lifecycle
-        .telemetry
-        .0
-        .gpu_geom_bytes
-        .store(0, std::sync::atomic::Ordering::Relaxed);
+    lifecycle.telemetry.0.reset_gpu_mesh_counters();
 
     let interactive = lifecycle.cam_state.interactive;
     let look_sensitivity = lifecycle.cam_state.look_sensitivity;

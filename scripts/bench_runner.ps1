@@ -79,15 +79,61 @@ function Get-StageBudgetSecs([string]$CanonicalStage, [double]$EffectiveWarmup, 
     }
 }
 
-function Get-TomlStringArray([string]$Content, [string]$KeyName) {
+function Split-TomlSections([string]$Content) {
+    $sections = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
+    $currentName = ""
+    $buf = New-Object System.Collections.Generic.List[string]
+    foreach ($rawLine in ($Content -split "`r?`n")) {
+        if ($rawLine -cmatch '^\s*\[([^\[\]]+)\]\s*(#.*)?$') {
+            $header = $Matches[1].Trim()
+            $chunk = ($buf -join "`n")
+            if ($sections.ContainsKey($currentName)) {
+                if ($chunk.Length -gt 0) {
+                    $sections[$currentName] = if ($sections[$currentName].Length -gt 0) { $sections[$currentName] + "`n" + $chunk } else { $chunk }
+                }
+            } else {
+                $sections[$currentName] = $chunk
+            }
+            $currentName = $header
+            $buf = New-Object System.Collections.Generic.List[string]
+            if (-not $sections.ContainsKey($currentName)) {
+                $sections[$currentName] = ""
+            }
+        } else {
+            $buf.Add($rawLine)
+        }
+    }
+    $tail = ($buf -join "`n")
+    if ($sections.ContainsKey($currentName)) {
+        if ($tail.Length -gt 0) {
+            $sections[$currentName] = if ($sections[$currentName].Length -gt 0) { $sections[$currentName] + "`n" + $tail } else { $tail }
+        }
+    } else {
+        $sections[$currentName] = $tail
+    }
+    return $sections
+}
+
+function Get-TomlStrictStringArray([string]$SectionContent, [string]$KeyName) {
+    if ($null -eq $SectionContent) {
+        return $null
+    }
     $escapedKey = [regex]::Escape($KeyName)
-    $m = [regex]::Match($Content, "(?ms)^\s*$escapedKey\s*=\s*\[(.*?)\]")
+    $m = [regex]::Match(
+        $SectionContent,
+        "(?ms)^\s*$escapedKey\s*=\s*\[(.*?)\]\s*(#[^\r\n]*)?$",
+        [System.Text.RegularExpressions.RegexOptions]::None
+    )
     if (-not $m.Success) {
         return $null
     }
     $inner = $m.Groups[1].Value
+    # Strict string-only array syntax (supports single-line, multi-line, and optional trailing comma).
+    if ($inner -cnotmatch '^\s*(?:"(?:[^"\\]|\\.)*"(?:\s*,\s*"(?:[^"\\]|\\.)*")*\s*,?)?\s*$') {
+        return $null
+    }
     $items = New-Object System.Collections.Generic.List[string]
-    foreach ($im in [regex]::Matches($inner, '"([^"]*)"')) {
+    foreach ($im in [regex]::Matches($inner, '"((?:[^"\\]|\\.)*)"', [System.Text.RegularExpressions.RegexOptions]::None)) {
         $items.Add($im.Groups[1].Value)
     }
     return ,($items.ToArray())
@@ -163,17 +209,21 @@ $forbiddenExtra = @(
     "--lod-max"
 )
 $explicitInnerTimeoutSecs = 0.0
+$normalizedExtraArgs = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
-    $trimmed = "$($ExtraArgs[$i])".Trim()
+    $rawArg = "$($ExtraArgs[$i])"
+    $trimmed = $rawArg.Trim()
     foreach ($forbid in $forbiddenExtra) {
-        if ($trimmed -eq $forbid -or $trimmed.StartsWith("$forbid=")) {
+        if ([string]::Equals($trimmed, $forbid, [System.StringComparison]::Ordinal) -or
+            $trimmed.StartsWith("$forbid=", [System.StringComparison]::Ordinal)) {
             Write-ErrLine "Conflicting flag '$trimmed' is not allowed in -ExtraArgs; use runner parameters instead."
             exit 2
         }
     }
-    if ($trimmed -eq "--bench-timeout-secs" -or $trimmed.StartsWith("--bench-timeout-secs=")) {
+    if ([string]::Equals($trimmed, "--bench-timeout-secs", [System.StringComparison]::Ordinal) -or
+        $trimmed.StartsWith("--bench-timeout-secs=", [System.StringComparison]::Ordinal)) {
         $rawVal = ""
-        if ($trimmed.StartsWith("--bench-timeout-secs=")) {
+        if ($trimmed.StartsWith("--bench-timeout-secs=", [System.StringComparison]::Ordinal)) {
             $rawVal = $trimmed.Substring("--bench-timeout-secs=".Length)
         } else {
             if ($i + 1 -ge $ExtraArgs.Count) {
@@ -192,6 +242,11 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
         if ($parsedVal -gt $explicitInnerTimeoutSecs) {
             $explicitInnerTimeoutSecs = $parsedVal
         }
+        # Normalize both --bench-timeout-secs=<val> and --bench-timeout-secs <val> into two tokens matching main.rs parser.
+        $normalizedExtraArgs.Add("--bench-timeout-secs")
+        $normalizedExtraArgs.Add($rawVal)
+    } else {
+        $normalizedExtraArgs.Add($rawArg)
     }
 }
 
@@ -322,8 +377,8 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedRes)) {
 if ($LodMax -ge 0) {
     $argList += @("--lod-max", "$LodMax")
 }
-if ($ExtraArgs.Count -gt 0) {
-    $argList += $ExtraArgs
+if ($normalizedExtraArgs.Count -gt 0) {
+    $argList += $normalizedExtraArgs.ToArray()
 }
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -370,23 +425,26 @@ if (-not (Test-Path $csvPath) -or (Get-Item $csvPath).Length -eq 0) {
 }
 
 $tomlContent = Get-Content -Path $reportPath -Raw
-if ($tomlContent -notmatch '(?m)^schema_version\s*=\s*3\s*$') {
-    Write-ErrLine "Artifact schema_version mismatch in $reportPath (expected schema_version = 3)"
+$sections = Split-TomlSections $tomlContent
+$rootSection = if ($sections.ContainsKey("")) { $sections[""] } else { "" }
+
+if ($rootSection -cnotmatch '(?m)^\s*schema_version\s*=\s*3\s*(#.*)?$') {
+    Write-ErrLine "Artifact schema_version mismatch in $reportPath (expected top-level schema_version = 3)"
     exit $(if ($childExit -ne 0) { $childExit } else { 6 })
 }
 $escapedSuiteLabel = [regex]::Escape($suiteLabel)
-if ($tomlContent -notmatch "(?m)^suite\s*=\s*""$escapedSuiteLabel""\s*$") {
-    Write-ErrLine "Artifact suite mismatch in $reportPath (expected suite=""$suiteLabel"")"
+if ($rootSection -cnotmatch "(?m)^\s*suite\s*=\s*""$escapedSuiteLabel""\s*(#.*)?$") {
+    Write-ErrLine "Artifact suite mismatch in $reportPath (expected top-level suite=""$suiteLabel"")"
     exit $(if ($childExit -ne 0) { $childExit } else { 6 })
 }
-if ($tomlContent -notmatch '(?m)^quality_standard\s*=\s*"single_strict"\s*$') {
-    Write-ErrLine "Artifact quality_standard mismatch in $reportPath (expected quality_standard=""single_strict"")"
+if ($rootSection -cnotmatch '(?m)^\s*quality_standard\s*=\s*"single_strict"\s*(#.*)?$') {
+    Write-ErrLine "Artifact quality_standard mismatch in $reportPath (expected top-level quality_standard=""single_strict"")"
     exit $(if ($childExit -ne 0) { $childExit } else { 6 })
 }
 
-$tomlRequested = Get-TomlStringArray $tomlContent "stages_requested"
+$tomlRequested = Get-TomlStrictStringArray $rootSection "stages_requested"
 if (-not (Test-StringArrayEqual $tomlRequested $canonicalStages)) {
-    $gotReq = if ($null -eq $tomlRequested) { "<missing>" } else { ($tomlRequested -join ",") }
+    $gotReq = if ($null -eq $tomlRequested) { "<missing/invalid>" } else { ($tomlRequested -join ",") }
     Write-ErrLine "Artifact stages_requested mismatch in $reportPath (expected '$($canonicalStages -join ',')', got '$gotReq')"
     exit $(if ($childExit -ne 0) { $childExit } else { 6 })
 }
@@ -401,32 +459,58 @@ if (-not [string]::IsNullOrWhiteSpace($ProfileFeatures)) {
     }
 }
 if ($expectedFeatures.Count -gt 0 -and $childExit -eq 0) {
+    if (-not $sections.ContainsKey("meta.runner")) {
+        Write-ErrLine "Artifact $reportPath missing [meta.runner] table for build_features check"
+        exit 8
+    }
+    $tomlFeatures = Get-TomlStrictStringArray $sections["meta.runner"] "build_features"
+    if ($null -eq $tomlFeatures) {
+        Write-ErrLine "Artifact $reportPath missing or invalid build_features array in [meta.runner]"
+        exit 8
+    }
     foreach ($feat in $expectedFeatures) {
-        $escapedFeat = [regex]::Escape($feat)
-        if ($tomlContent -notmatch "(?m)^build_features\s*=\s*\[[^\]]*""$escapedFeat""") {
-            Write-ErrLine "Expected profile feature '$feat' missing in $reportPath build_features"
+        $foundFeat = $false
+        foreach ($tf in $tomlFeatures) {
+            if ([string]::Equals($tf, $feat, [System.StringComparison]::Ordinal)) {
+                $foundFeat = $true
+                break
+            }
+        }
+        if (-not $foundFeat) {
+            Write-ErrLine "Expected profile feature '$feat' missing in $reportPath [meta.runner].build_features"
             exit 8
         }
     }
 }
 
-$acceptanceEligible = ($tomlContent -match '(?m)^acceptance_eligible\s*=\s*true\s*$')
+$validitySection = if ($sections.ContainsKey("validity")) { $sections["validity"] } else { $null }
+$hasAcceptTrue = ($null -ne $validitySection -and $validitySection -cmatch '(?m)^\s*acceptance_eligible\s*=\s*true\s*(#.*)?$')
+$hasAcceptFalse = ($null -ne $validitySection -and $validitySection -cmatch '(?m)^\s*acceptance_eligible\s*=\s*false\s*(#.*)?$')
+$acceptanceEligible = $hasAcceptTrue
+
 if ($childExit -eq 0) {
-    if ($tomlContent -notmatch '(?m)^is_valid\s*=\s*true\s*$' -or
-        $tomlContent -notmatch '(?m)^all_stages_completed\s*=\s*true\s*$') {
-        Write-ErrLine "Artifact $reportPath failed single strict validity/completion check despite child_exit=0"
+    if ($null -eq $validitySection) {
+        Write-ErrLine "Artifact $reportPath missing [validity] table despite child_exit=0"
         exit 7
     }
-    $tomlCompleted = Get-TomlStringArray $tomlContent "stages_completed"
+    if ($validitySection -cnotmatch '(?m)^\s*is_valid\s*=\s*true\s*(#.*)?$' -or
+        $validitySection -cnotmatch '(?m)^\s*all_stages_completed\s*=\s*true\s*(#.*)?$') {
+        Write-ErrLine "Artifact $reportPath failed single strict validity/completion check in [validity] despite child_exit=0"
+        exit 7
+    }
+    if ($hasAcceptTrue -eq $hasAcceptFalse) {
+        Write-ErrLine "Artifact $reportPath missing or invalid boolean acceptance_eligible in [validity]"
+        exit 7
+    }
+    $tomlCompleted = Get-TomlStrictStringArray $rootSection "stages_completed"
     if (-not (Test-StringArrayEqual $tomlCompleted $canonicalStages)) {
-        $gotComp = if ($null -eq $tomlCompleted) { "<missing>" } else { ($tomlCompleted -join ",") }
+        $gotComp = if ($null -eq $tomlCompleted) { "<missing/invalid>" } else { ($tomlCompleted -join ",") }
         Write-ErrLine "Artifact stages_completed mismatch in $reportPath (expected '$($canonicalStages -join ',')', got '$gotComp')"
         exit 7
     }
     foreach ($st in $canonicalStages) {
-        $escapedSt = [regex]::Escape($st)
-        if ($tomlContent -notmatch "(?m)^\[stages\.$escapedSt\]\s*$") {
-            Write-ErrLine "Artifact $reportPath missing required [stages.$st] table"
+        if (-not $sections.ContainsKey("stages.$st")) {
+            Write-ErrLine "Artifact $reportPath missing required [stages.$st] table (case-sensitive)"
             exit 7
         }
     }

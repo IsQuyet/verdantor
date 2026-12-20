@@ -2,7 +2,8 @@
 .SYNOPSIS
     PowerShell 5.1 regression tests for scripts/bench_runner.ps1:
     verifies CLI conflict rejection, case-sensitive stage/suite parsing, duration/timeout scaling,
-    acceptance_eligible fail-closed vs -AllowNonAcceptance, and TOML v3 readout validation.
+    normalized CLI flag forwarding, acceptance_eligible fail-closed vs -AllowNonAcceptance,
+    and strict section-scoped case-sensitive TOML v3 readout validation.
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -30,12 +31,43 @@ using System.Threading;
 
 public static class StubBench {
     public static int Main(string[] args) {
+        string argsLog = Environment.GetEnvironmentVariable("STUB_ARGS_LOG");
+        if (!string.IsNullOrEmpty(argsLog)) {
+            File.WriteAllLines(argsLog, args);
+        }
+
         string outPath = null;
+        bool sawBenchScene = false;
         for (int i = 0; i < args.Length; i++) {
-            if (args[i] == "--bench-out" && i + 1 < args.Length) {
-                outPath = args[i + 1];
+            string a = args[i];
+            if (a == "--bench-scene") {
+                sawBenchScene = true;
+            } else if (a == "--bench-suite" || a == "--bench-stages" || a == "--bench-out" ||
+                       a == "--bench-artifact-id" || a == "--bench-runner-id" ||
+                       a == "--bench-warmup-secs" || a == "--bench-steady-secs" ||
+                       a == "--bench-timeout-secs" || a == "--resolution" ||
+                       a == "--bench-expected-res" || a == "--lod-max") {
+                if (i + 1 >= args.Length) {
+                    Console.Error.WriteLine("stub missing value for " + a);
+                    return 12;
+                }
+                string v = args[++i];
+                if (a == "--bench-out") {
+                    outPath = v;
+                }
+            } else if (a == "--bench-max-throughput") {
+                // valid boolean flag
+            } else {
+                // Reject any combined --flag=value or unknown flag (mirrors main.rs space-separated CLI parser).
+                Console.Error.WriteLine("stub rejected malformed or unexpected arg: " + a);
+                return 12;
             }
         }
+        if (!sawBenchScene) {
+            Console.Error.WriteLine("stub missing --bench-scene");
+            return 12;
+        }
+
         string mode = Environment.GetEnvironmentVariable("STUB_MODE") ?? "ok";
         if (mode == "hang") {
             Thread.Sleep(15000);
@@ -118,11 +150,17 @@ function New-StubToml(
     [string[]]$StageTables = @("warmup", "steady"),
     [bool]$IsValid = $true,
     [bool]$AllCompleted = $true,
-    [bool]$AcceptanceEligible = $true,
-    [string[]]$BuildFeatures = @()
+    [Nullable[bool]]$AcceptanceEligible = $true,
+    [string[]]$BuildFeatures = @(),
+    [bool]$MultiLineArrays = $false
 ) {
-    $reqFmt = ($Requested | ForEach-Object { '"' + $_ + '"' }) -join ", "
-    $compFmt = ($Completed | ForEach-Object { '"' + $_ + '"' }) -join ", "
+    if ($MultiLineArrays) {
+        $reqFmt = "`n" + (($Requested | ForEach-Object { '    "' + $_ + '",' }) -join "`n") + "`n"
+        $compFmt = "`n" + (($Completed | ForEach-Object { '    "' + $_ + '",' }) -join "`n") + "`n"
+    } else {
+        $reqFmt = ($Requested | ForEach-Object { '"' + $_ + '"' }) -join ", "
+        $compFmt = ($Completed | ForEach-Object { '"' + $_ + '"' }) -join ", "
+    }
     $featFmt = ($BuildFeatures | ForEach-Object { '"' + $_ + '"' }) -join ", "
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add("schema_version = $SchemaVersion")
@@ -136,7 +174,9 @@ function New-StubToml(
     $lines.Add("")
     $lines.Add("[validity]")
     $lines.Add("is_valid = $($IsValid.ToString().ToLowerInvariant())")
-    $lines.Add("acceptance_eligible = $($AcceptanceEligible.ToString().ToLowerInvariant())")
+    if ($null -ne $AcceptanceEligible) {
+        $lines.Add("acceptance_eligible = $($AcceptanceEligible.ToString().ToLowerInvariant())")
+    }
     $lines.Add("all_stages_completed = $($AllCompleted.ToString().ToLowerInvariant())")
     foreach ($st in $StageTables) {
         $lines.Add("")
@@ -149,6 +189,7 @@ function New-StubToml(
 try {
     Add-Type -TypeDefinition $stubSource -OutputType ConsoleApplication -OutputAssembly $stubExe
     $outDir = Join-Path $tempRoot "artifacts"
+    $argsLogPath = Join-Path $tempRoot "forwarded_args.txt"
 
     # --- Group A: CLI conflict & validation rejections (must exit 2 before running binary) ---
     $r = Invoke-Runner @("-Suite", "render", "-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir)
@@ -184,17 +225,22 @@ try {
     $r = Invoke-Runner @("-Suite", "render", "-ExtraArgs", "--bench-suite", "-Binary", $stubExe, "-OutDir", $outDir)
     Assert-Case "rejects conflicting -ExtraArgs flag" ($r.ExitCode -eq 2 -and $r.StdErr -match "Conflicting") "exit=$($r.ExitCode) err=$($r.StdErr)"
 
-    # --- Group B: Duration & timeout budget scaling ---
+    # --- Group B: Duration, timeout budget scaling & exact normalized CLI forwarding ---
     $steadyToml = New-StubToml -Suite "custom" -Requested @("steady") -Completed @("steady") -StageTables @("steady")
-    $r = Invoke-Runner @("-Stages", "steady", "-SteadySecs", "60", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $steadyToml }
-    Assert-Case "scales outer timeout for extended -SteadySecs=60 (125s)" ($r.ExitCode -eq 0 -and $r.StdOut -match "timeout_s=125\b") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+    $r = Invoke-Runner @("-Stages", "steady", "-SteadySecs", "60", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $steadyToml; STUB_ARGS_LOG = $argsLogPath }
+    $fwdArgs = @(Get-Content -Path $argsLogPath)
+    $hasSteadyFlag = ($fwdArgs -contains "--bench-steady-secs") -and ($fwdArgs -contains "60")
+    Assert-Case "scales outer timeout for extended -SteadySecs=60 (125s) and forwards split args" ($r.ExitCode -eq 0 -and $r.StdOut -match "timeout_s=125\b" -and $hasSteadyFlag) "exit=$($r.ExitCode) out=$($r.StdOut) args=$($fwdArgs -join '|')"
 
-    $r = Invoke-Runner @("-Stages", "steady", "-ExtraArgs", "--bench-timeout-secs=200", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $steadyToml }
-    Assert-Case "scales outer timeout for --bench-timeout-secs=200 in -ExtraArgs (230s)" ($r.ExitCode -eq 0 -and $r.StdOut -match "timeout_s=230\b") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+    $r = Invoke-Runner @("-Stages", "steady", "-ExtraArgs", "--bench-timeout-secs=200", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $steadyToml; STUB_ARGS_LOG = $argsLogPath }
+    $fwdArgs = @(Get-Content -Path $argsLogPath)
+    $timeoutIdx = [Array]::IndexOf($fwdArgs, "--bench-timeout-secs")
+    $normalizedPairOk = ($timeoutIdx -ge 0) -and ($timeoutIdx + 1 -lt $fwdArgs.Length) -and ($fwdArgs[$timeoutIdx + 1] -eq "200") -and (-not ($fwdArgs -contains "--bench-timeout-secs=200"))
+    Assert-Case "normalizes --bench-timeout-secs=200 into two separate CLI tokens and scales timeout (230s)" ($r.ExitCode -eq 0 -and $r.StdOut -match "timeout_s=230\b" -and $normalizedPairOk) "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr) args=$($fwdArgs -join '|')"
 
-    $renderToml = New-StubToml -Suite "render" -Requested @("warmup", "steady") -Completed @("warmup", "steady") -StageTables @("warmup", "steady")
+    $renderToml = New-StubToml -Suite "render" -Requested @("warmup", "steady") -Completed @("warmup", "steady") -StageTables @("warmup", "steady") -MultiLineArrays $true
     $r = Invoke-Runner @("-Suite", "render", "-WarmupSecs", "20", "-SteadySecs", "30", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $renderToml }
-    Assert-Case "scales outer timeout for combined -WarmupSecs=20 -SteadySecs=30 (157s)" ($r.ExitCode -eq 0 -and $r.StdOut -match "timeout_s=157\b") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+    Assert-Case "scales outer timeout for combined -WarmupSecs=20 -SteadySecs=30 (157s) and parses multi-line TOML arrays" ($r.ExitCode -eq 0 -and $r.StdOut -match "timeout_s=157\b") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
 
     # --- Group C: acceptance_eligible fail-closed vs -AllowNonAcceptance ---
     $nonAcceptToml = New-StubToml -Suite "render" -Requested @("warmup", "steady") -Completed @("warmup", "steady") -StageTables @("warmup", "steady") -AcceptanceEligible $false
@@ -204,10 +250,73 @@ try {
     $r = Invoke-Runner @("-Suite", "render", "-AllowNonAcceptance", "-ExtraArgs", "--bench-max-throughput", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $nonAcceptToml }
     Assert-Case "allows diagnostic exit 0 when -AllowNonAcceptance is explicitly passed" ($r.ExitCode -eq 0 -and $r.StdOut -match "acceptance=false\(diagnostic-allowed\)") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
 
-    # --- Group D: TOML v3 readout integrity ---
+    $missingAcceptToml = New-StubToml -Suite "render" -Requested @("warmup", "steady") -Completed @("warmup", "steady") -StageTables @("warmup", "steady") -AcceptanceEligible $null
+    $r = Invoke-Runner @("-Suite", "render", "-AllowNonAcceptance", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $missingAcceptToml }
+    Assert-Case "rejects missing acceptance_eligible even when -AllowNonAcceptance is passed (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "missing or invalid boolean acceptance_eligible") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+
+    # --- Group D: Strict case-sensitive & section-scoped TOML v3 readout integrity ---
     $aliasToml = New-StubToml -Suite "custom" -Requested @("turnaround", "root_jitter") -Completed @("turnaround", "root_jitter") -StageTables @("turnaround", "root_jitter")
-    $r = Invoke-Runner @("-Stages", "turnaround_384m,root-jitter", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $aliasToml }
-    Assert-Case "accepts canonicalized custom stage aliases and verifies [stages.*]" ($r.ExitCode -eq 0 -and $r.StdOut -match "stages=turnaround,root_jitter" -and $r.StdOut -match "acceptance=true") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+    $r = Invoke-Runner @("-Stages", "turnaround_384m,root-jitter", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $aliasToml; STUB_ARGS_LOG = $argsLogPath }
+    $fwdArgs = @(Get-Content -Path $argsLogPath)
+    $stagesIdx = [Array]::IndexOf($fwdArgs, "--bench-stages")
+    $canonForwarded = ($stagesIdx -ge 0) -and ($fwdArgs[$stagesIdx + 1] -eq "turnaround,root_jitter")
+    Assert-Case "accepts canonicalized custom stage aliases and verifies [stages.*]" ($r.ExitCode -eq 0 -and $canonForwarded -and $r.StdOut -match "stages=turnaround,root_jitter" -and $r.StdOut -match "acceptance=true") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+
+    $wrongCaseTableToml = New-StubToml -Suite "custom" -Requested @("steady") -Completed @("steady") -StageTables @("Steady")
+    $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $wrongCaseTableToml }
+    Assert-Case "rejects wrong-case [stages.Steady] table header (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "missing required \[stages\.steady\]") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    $nonStringCompToml = $steadyToml -replace 'stages_completed = \["steady"\]', 'stages_completed = ["steady", 1]'
+    $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $nonStringCompToml }
+    Assert-Case "rejects non-string entry in stages_completed = [""steady"", 1] (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "stages_completed mismatch") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    $unquotedCompToml = $steadyToml -replace 'stages_completed = \["steady"\]', 'stages_completed = [steady, 1]'
+    $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $unquotedCompToml }
+    Assert-Case "rejects unquoted/non-string stages_completed = [steady, 1] (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "stages_completed mismatch") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    $nonStringReqToml = $steadyToml -replace 'stages_requested = \["steady"\]', 'stages_requested = ["steady", 1]'
+    $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $nonStringReqToml }
+    Assert-Case "rejects non-string entry in stages_requested = [""steady"", 1] (exit 6)" ($r.ExitCode -eq 6 -and $r.StdErr -match "stages_requested mismatch") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    $smuggledValidityToml = @"
+schema_version = 3
+suite = "custom"
+stages_requested = ["steady"]
+stages_completed = ["steady"]
+quality_standard = "single_strict"
+
+[validity]
+is_valid = false
+acceptance_eligible = true
+all_stages_completed = true
+
+[stages.steady]
+is_valid = true
+build_features = ["gpu-timing"]
+"@
+    $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $smuggledValidityToml }
+    Assert-Case "rejects is_valid=true smuggled in [stages.steady] when [validity] is false (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "\[validity\]") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    $smuggledFeatToml = @"
+schema_version = 3
+suite = "custom"
+stages_requested = ["steady"]
+stages_completed = ["steady"]
+quality_standard = "single_strict"
+
+[meta.runner]
+build_features = []
+
+[validity]
+is_valid = true
+acceptance_eligible = true
+all_stages_completed = true
+
+[stages.steady]
+build_features = ["gpu-timing"]
+"@
+    $r = Invoke-Runner @("-Stages", "steady", "-ProfileFeatures", "gpu-timing", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $smuggledFeatToml }
+    Assert-Case "rejects build_features smuggled outside [meta.runner] (exit 8)" ($r.ExitCode -eq 8 -and $r.StdErr -match "\[meta\.runner\]\.build_features") "exit=$($r.ExitCode) err=$($r.StdErr)"
 
     $badReqToml = New-StubToml -Suite "render" -Requested @("warmup") -Completed @("warmup") -StageTables @("warmup", "steady")
     $r = Invoke-Runner @("-Suite", "render", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $badReqToml }
