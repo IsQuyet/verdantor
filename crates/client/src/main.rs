@@ -80,8 +80,6 @@ struct CliOptions {
     bench_steady_secs: Option<f64>,
     bench_timeout_secs: Option<f64>,
     bench_expected_res: Option<(u32, u32)>,
-    bench_git_commit: Option<String>,
-    bench_git_dirty: Option<bool>,
     bench_artifact_id: Option<String>,
     bench_runner_id: Option<String>,
     bench_edit: bool,
@@ -120,8 +118,6 @@ where
     let mut bench_steady_secs = None;
     let mut bench_timeout_secs = None;
     let mut bench_expected_res = None;
-    let mut bench_git_commit = None;
-    let mut bench_git_dirty = None;
     let mut bench_artifact_id = None;
     let mut bench_runner_id = None;
     let mut bench_edit = false;
@@ -317,26 +313,6 @@ where
                 };
                 bench_expected_res = Some(parse_resolution_arg(val.as_ref())?);
             }
-            "--bench-git-commit" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-git-commit 缺少提交哈希参数".to_owned());
-                };
-                bench_git_commit = Some(val.as_ref().to_owned());
-            }
-            "--bench-git-dirty" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-git-dirty 缺少布尔参数（true 或 false）".to_owned());
-                };
-                bench_git_dirty = Some(match val.as_ref() {
-                    "true" | "1" => true,
-                    "false" | "0" => false,
-                    other => {
-                        return Err(format!(
-                            "--bench-git-dirty 参数 '{other}' 无效（应为 true 或 false）"
-                        ));
-                    }
-                });
-            }
             "--bench-artifact-id" => {
                 let Some(val) = args.next() else {
                     return Err("--bench-artifact-id 缺少标识参数".to_owned());
@@ -431,8 +407,6 @@ where
         || bench_steady_secs.is_some()
         || bench_timeout_secs.is_some()
         || bench_expected_res.is_some()
-        || bench_git_commit.is_some()
-        || bench_git_dirty.is_some()
         || bench_artifact_id.is_some()
         || bench_runner_id.is_some();
     if has_scene_only_opt && !bench_scene {
@@ -453,8 +427,6 @@ where
         bench_steady_secs,
         bench_timeout_secs,
         bench_expected_res,
-        bench_git_commit,
-        bench_git_dirty,
         bench_artifact_id,
         bench_runner_id,
         bench_edit,
@@ -923,12 +895,6 @@ fn main() -> ExitCode {
             .bench_speed_mps
             .unwrap_or_else(|| route.default_speed_mps(lod_max));
         let mut runner_identity = RunnerIdentity::from_process_env();
-        if let Some(c) = opts.bench_git_commit.clone() {
-            runner_identity.git_commit = Some(c);
-        }
-        if let Some(d) = opts.bench_git_dirty {
-            runner_identity.git_dirty = Some(d);
-        }
         if let Some(a) = opts.bench_artifact_id.clone() {
             runner_identity.artifact_id = Some(a);
         }
@@ -1422,10 +1388,6 @@ mod tests {
             "90",
             "--bench-expected-res",
             "2560x1440",
-            "--bench-git-commit",
-            "deadbeef",
-            "--bench-git-dirty",
-            "false",
             "--bench-artifact-id",
             "sha256:abc",
             "--bench-runner-id",
@@ -1441,10 +1403,13 @@ mod tests {
         assert_eq!(formal.bench_steady_secs, Some(12.5));
         assert_eq!(formal.bench_timeout_secs, Some(90.0));
         assert_eq!(formal.bench_expected_res, Some((2560, 1440)));
-        assert_eq!(formal.bench_git_commit.as_deref(), Some("deadbeef"));
-        assert_eq!(formal.bench_git_dirty, Some(false));
         assert_eq!(formal.bench_artifact_id.as_deref(), Some("sha256:abc"));
         assert_eq!(formal.bench_runner_id.as_deref(), Some("local-win"));
+
+        assert!(parse_args_from(["--bench-scene", "--bench-git-commit", "deadbeef"]).is_err());
+        assert!(parse_args_from(["--bench-scene", "--bench-git-dirty", "false"]).is_err());
+        assert!(parse_args_from(["--bench-git-commit", "deadbeef"]).is_err());
+        assert!(parse_args_from(["--bench-git-dirty", "true"]).is_err());
 
         assert!(parse_args_from(["--bench-profile", "formal"]).is_err());
         assert!(parse_args_from(["--bench-scene", "--bench-profile", "turbo"]).is_err());

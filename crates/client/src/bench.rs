@@ -185,8 +185,8 @@ impl BenchProfile {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(crate = "world::serde")]
 pub struct RunnerIdentity {
-    pub git_commit: Option<String>,
-    pub git_dirty: Option<bool>,
+    pub git_commit: String,
+    pub git_dirty: bool,
     pub artifact_id: Option<String>,
     pub runner_id: Option<String>,
     pub binary_path: String,
@@ -205,11 +205,6 @@ impl RunnerIdentity {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         };
-        let git_dirty = env_opt("VERDANTOR_GIT_DIRTY").and_then(|v| match v.as_str() {
-            "true" | "1" | "yes" => Some(true),
-            "false" | "0" | "no" => Some(false),
-            _ => None,
-        });
         let binary_path = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "verdantor".to_owned());
@@ -221,8 +216,8 @@ impl RunnerIdentity {
             build_features.push("profile-tracy".to_owned());
         }
         Self {
-            git_commit: env_opt("VERDANTOR_GIT_COMMIT"),
-            git_dirty,
+            git_commit: env!("VERDANTOR_GIT_COMMIT").to_owned(),
+            git_dirty: env!("VERDANTOR_GIT_DIRTY") == "true",
             artifact_id: env_opt("VERDANTOR_ARTIFACT_ID"),
             runner_id: env_opt("VERDANTOR_RUNNER_ID"),
             binary_path,
@@ -6704,5 +6699,87 @@ mod tests {
         if !has_repo_ancestor {
             assert_eq!(default_bench_output_dir_from(&standalone), local_rel);
         }
+    }
+
+    #[test]
+    fn runner_identity_embeds_compile_time_git_metadata_independently_of_cwd() {
+        let identity = RunnerIdentity::from_process_env();
+        let embedded_commit = env!("VERDANTOR_GIT_COMMIT");
+        let embedded_dirty_raw = env!("VERDANTOR_GIT_DIRTY");
+        assert!(
+            matches!(embedded_dirty_raw, "true" | "false"),
+            "VERDANTOR_GIT_DIRTY must be \"true\" or \"false\", got {embedded_dirty_raw:?}"
+        );
+        let embedded_dirty = embedded_dirty_raw == "true";
+        assert_eq!(identity.git_commit, embedded_commit);
+        assert_eq!(identity.git_dirty, embedded_dirty);
+
+        if std::env::var_os("VERDANTOR_TEST_IDENTITY_CWD_PROBE").is_some() {
+            return;
+        }
+
+        let in_git_checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .any(|dir| dir.join(".git").exists());
+        if in_git_checkout {
+            assert_eq!(
+                identity.git_commit.len(),
+                40,
+                "git checkout build must embed 40-char hex commit, got {:?}",
+                identity.git_commit
+            );
+            assert!(
+                identity.git_commit.bytes().all(|b| b.is_ascii_hexdigit()),
+                "embedded git_commit must be ASCII hex, got {:?}",
+                identity.git_commit
+            );
+        } else {
+            assert_eq!(identity.git_commit, "unknown");
+            assert!(!identity.git_dirty);
+        }
+
+        // 在仓库外工作目录且进程环境注入伪造 VERDANTOR_GIT_* 时，仍必须只读取编译期内嵌值。
+        let outside = TempBenchDir::new("runner_identity_cwd_probe");
+        let spoofed_dirty = if embedded_dirty { "false" } else { "true" };
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bench::tests::runner_identity_embeds_compile_time_git_metadata_independently_of_cwd",
+            ])
+            .current_dir(&outside.0)
+            .env("VERDANTOR_TEST_IDENTITY_CWD_PROBE", "1")
+            .env(
+                "VERDANTOR_GIT_COMMIT",
+                "0000000000000000000000000000000000000000",
+            )
+            .env("VERDANTOR_GIT_DIRTY", spoofed_dirty)
+            .output()
+            .expect("spawn child probe");
+        assert!(
+            output.status.success(),
+            "child probe outside repo cwd failed with {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // 核对 TOML 报告的 [meta.runner] 直接落盘编译期内嵌的 git_commit / git_dirty。
+        let report_path = outside.0.join("embedded_git_report.toml");
+        let mut opts = BenchHarnessOpts::default();
+        opts.config.steady_secs = 0.05;
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+        let outcome = Arc::new(Mutex::new(None));
+        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+        run_until_done(&mut app, DT_60, 400);
+        let parsed = parse_toml(&report_path);
+        assert_eq!(
+            parsed["meta"]["runner"]["git_commit"].as_str(),
+            Some(embedded_commit)
+        );
+        assert_eq!(
+            parsed["meta"]["runner"]["git_dirty"].as_bool(),
+            Some(embedded_dirty)
+        );
     }
 }

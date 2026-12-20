@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Verdantor 固定路线基准外层运行器：注入 Git/产物身份、强制墙钟超时检测并回读校验产物。
+    Verdantor 固定路线基准外层运行器：注入产物/运行机身份、强制墙钟超时检测并回读校验产物。
 #>
 param(
     [ValidateSet("quick", "formal")]
@@ -51,8 +51,6 @@ $forbiddenExtra = @(
     "--bench-out",
     "--bench-output",
     "--bench-expected-res",
-    "--bench-git-commit",
-    "--bench-git-dirty",
     "--bench-artifact-id",
     "--bench-runner-id",
     "--resolution",
@@ -109,19 +107,6 @@ $argList = @(
 )
 if ($Route -ne "straight") {
     $argList += @("--bench-route", $Route)
-}
-
-$gitCommitRaw = (& git -C $repoRoot rev-parse HEAD 2>$null)
-$gitCommitCode = $LASTEXITCODE
-if ($gitCommitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitCommitRaw)) {
-    $argList += @("--bench-git-commit", $gitCommitRaw.Trim())
-}
-
-$gitStatusRaw = (& git -C $repoRoot status --porcelain 2>$null)
-$gitStatusCode = $LASTEXITCODE
-if ($gitStatusCode -eq 0) {
-    $isDirty = if ([string]::IsNullOrWhiteSpace(($gitStatusRaw -join ""))) { "false" } else { "true" }
-    $argList += @("--bench-git-dirty", $isDirty)
 }
 
 if (-not [string]::IsNullOrWhiteSpace($Resolution)) {
