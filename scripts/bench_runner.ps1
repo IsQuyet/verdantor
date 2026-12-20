@@ -54,6 +54,7 @@ function Get-CanonicalStageName([string]$StageName) {
         "root_jitter" { return "root_jitter" }
         "root-jitter" { return "root_jitter" }
         "root_cell_jitter" { return "root_jitter" }
+        "explore" { return "explore" }
         "edit" { return "edit" }
         "persist" { return "persist" }
         default { return $null }
@@ -75,6 +76,7 @@ function Get-StageBudgetSecs([string]$CanonicalStage, [double]$EffectiveWarmup, 
         "root_jitter" { return 60.0 }
         "persist" { return 60.0 }
         "turnaround" { return 90.0 }
+        "explore" { return 150.0 }
         default { return -1.0 }
     }
 }
@@ -274,7 +276,7 @@ if ($useCustomStages) {
         }
         $canon = Get-CanonicalStageName $tok
         if ($null -eq $canon) {
-            Write-ErrLine "Unknown stage '$tok' in -Stages (case-sensitive; valid: warmup, steady, straight, turnaround, root_jitter, edit, persist)"
+            Write-ErrLine "Unknown stage '$tok' in -Stages (case-sensitive; valid: warmup, steady, straight, turnaround, root_jitter, explore, edit, persist)"
             exit 2
         }
         if ($canon -eq "warmup" -and $stageList.Count -gt 0) {
@@ -302,10 +304,10 @@ if ($useCustomStages) {
 } else {
     switch -CaseSensitive ($Suite) {
         "render"    { $suiteLabel = "render";    $canonicalStages = @("warmup", "steady") }
-        "streaming" { $suiteLabel = "streaming"; $canonicalStages = @("warmup", "straight", "turnaround", "root_jitter") }
+        "streaming" { $suiteLabel = "streaming"; $canonicalStages = @("warmup", "straight", "turnaround", "root_jitter", "explore") }
         "edit"      { $suiteLabel = "edit";      $canonicalStages = @("warmup", "edit") }
         "persist"   { $suiteLabel = "persist";   $canonicalStages = @("warmup", "persist") }
-        "full"      { $suiteLabel = "full";      $canonicalStages = @("warmup", "steady", "straight", "turnaround", "root_jitter", "edit", "persist") }
+        "full"      { $suiteLabel = "full";      $canonicalStages = @("warmup", "steady", "straight", "turnaround", "root_jitter", "explore", "edit", "persist") }
         default {
             Write-ErrLine "Unknown -Suite '$Suite' (case-sensitive; valid: render, streaming, edit, persist, full)"
             exit 2

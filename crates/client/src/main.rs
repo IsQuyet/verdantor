@@ -162,7 +162,7 @@ where
                      --no-hud                  启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
                      --bench-scene             运行单进程多阶段真实 GPU 诚实基准（默认执行 render 套件：warmup,steady）并输出统一结构化报告\n\
                      --bench-suite <suite>     命名基准套件（render | streaming | edit | persist | full；可独立启用基准模式）\n\
-                     --bench-stages <list>     显式有序阶段列表（逗号分隔，可选 warmup,steady,straight,turnaround,root_jitter,edit,persist）\n\
+                     --bench-stages <list>     显式有序阶段列表（逗号分隔，可选 warmup,steady,straight,turnaround,root_jitter,explore,edit,persist）\n\
                      --bench-out <path>        指定结构化 TOML 结果文件路径（默认写入 .local/benchmarks/，同目录自动生成 .frames.csv 原始样本）\n\
                      --bench-warmup-secs <s>   覆盖 warmup 预热阶段墙钟时长（秒，默认 3.0s，与后续测量阶段物理隔离）\n\
                      --bench-steady-secs <s>   覆盖 steady 稳态测量墙钟时长（秒，默认 10.0s）\n\
@@ -171,7 +171,7 @@ where
                      --bench-max-throughput    仅可搭配场景/套件基准：开启极限满吞吐配额（非默认，结果独立标明）\n\
                      --bench-edit              等价于 --bench-suite edit（单进程执行 warmup -> edit 并输出统一 TOML 报告）\n\
                      --bench-persist           等价于 --bench-suite persist（单进程执行 warmup -> persist 并输出统一 TOML 报告）\n\
-                     --speed <mps>             覆盖基准移动阶段飞行速度（m/s，straight/turnaround 默认 48.0，纯 L0 默认 24.0，root_jitter 默认 1.0）"
+                     --speed <mps>             覆盖基准移动阶段飞行速度（m/s，straight/turnaround/explore 默认 48.0，纯 L0 straight 默认 24.0，root_jitter 默认 1.0）"
                 );
                 return Ok(None);
             }
@@ -1466,12 +1466,33 @@ mod tests {
                     BenchStage::Straight,
                     BenchStage::Turnaround,
                     BenchStage::RootJitter,
+                    BenchStage::Explore,
                 ]
             ))
         );
+        let standalone_explore = parse_args_from(["--bench-stages", "explore"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_bench_plan(&standalone_explore),
+            Some(("custom".to_owned(), vec![BenchStage::Explore]))
+        );
+        let warmup_explore = parse_args_from(["--bench-stages", "warmup,explore"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_bench_plan(&warmup_explore),
+            Some((
+                "custom".to_owned(),
+                vec![BenchStage::Warmup, BenchStage::Explore]
+            ))
+        );
+        assert!(parse_args_from(["--bench-stages", "Explore"]).is_err());
+        assert!(parse_args_from(["--bench-stages", "explore", "--max-fps", "60"]).is_err());
+        assert!(parse_args_from(["--bench-stages", "explore", "--vsync", "on"]).is_err());
         let standalone_stages = parse_args_from([
             "--bench-stages",
-            "warmup,steady,turnaround,edit",
+            "warmup,steady,turnaround,explore,edit",
             "--bench-out",
             "custom.toml",
         ])
@@ -1485,6 +1506,7 @@ mod tests {
                     BenchStage::Warmup,
                     BenchStage::Steady,
                     BenchStage::Turnaround,
+                    BenchStage::Explore,
                     BenchStage::Edit,
                 ]
             ))

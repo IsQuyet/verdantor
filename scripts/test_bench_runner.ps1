@@ -207,6 +207,9 @@ try {
     $r = Invoke-Runner @("-Stages", "Steady", "-Binary", $stubExe, "-OutDir", $outDir)
     Assert-Case "rejects wrong-case -Stages" ($r.ExitCode -eq 2 -and $r.StdErr -match "case-sensitive") "exit=$($r.ExitCode) err=$($r.StdErr)"
 
+    $r = Invoke-Runner @("-Stages", "Explore", "-Binary", $stubExe, "-OutDir", $outDir)
+    Assert-Case "rejects wrong-case -Stages Explore" ($r.ExitCode -eq 2 -and $r.StdErr -match "case-sensitive") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
     $r = Invoke-Runner @("-Stages", "warmup", "-Binary", $stubExe, "-OutDir", $outDir)
     Assert-Case "rejects warmup-only -Stages" ($r.ExitCode -eq 2 -and $r.StdErr -match "warmup-only") "exit=$($r.ExitCode) err=$($r.StdErr)"
 
@@ -405,6 +408,69 @@ build_features = ["gpu-timing"]
 
     $r = Invoke-Runner @("-Suite", "render", "-ProfileFeatures", "gpu-timing", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $renderToml }
     Assert-Case "rejects missing requested build feature (exit 8)" ($r.ExitCode -eq 8 -and $r.StdErr -match "build_features") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    # --- Group D2: explore stage, suite expansion, timeout budgets & [stages.explore] TOML v3 checks ---
+    $exploreToml = (New-StubToml -Suite "custom" -Requested @("explore") -Completed @("explore") -StageTables @("explore")) + @"
+
+[stages.explore.decay]
+target_segments = 5
+populated_segments = 5
+frame_p99_slope_ms_per_km = 0.0
+
+[[stages.explore.segments]]
+index = 0
+frames = 375
+frame_ms_p99 = 8.2
+"@
+    $r = Invoke-Runner @("-Stages", "explore", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $exploreToml; STUB_ARGS_LOG = $argsLogPath }
+    $fwdArgs = @(Get-Content -Path $argsLogPath)
+    $stagesIdx = [Array]::IndexOf($fwdArgs, "--bench-stages")
+    $exploreForwarded = ($stagesIdx -ge 0) -and ($fwdArgs[$stagesIdx + 1] -eq "explore")
+    Assert-Case "runs -Stages explore with 180s outer timeout and accepts [stages.explore.decay] + [[stages.explore.segments]]" ($r.ExitCode -eq 0 -and $exploreForwarded -and $r.StdOut -match "stages=explore\b" -and $r.StdOut -match "timeout_s=180\b") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+
+    $warmupExploreToml = New-StubToml -Suite "custom" -Requested @("warmup", "explore") -Completed @("warmup", "explore") -StageTables @("warmup", "explore")
+    $r = Invoke-Runner @("-Stages", "warmup,explore", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $warmupExploreToml }
+    Assert-Case "runs -Stages warmup,explore with 225s outer timeout" ($r.ExitCode -eq 0 -and $r.StdOut -match "stages=warmup,explore\b" -and $r.StdOut -match "timeout_s=225\b") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+
+    $streamingStages = @("warmup", "straight", "turnaround", "root_jitter", "explore")
+    $streamingToml = New-StubToml -Suite "streaming" -Requested $streamingStages -Completed $streamingStages -StageTables $streamingStages
+    $r = Invoke-Runner @("-Suite", "streaming", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $streamingToml }
+    Assert-Case "expands -Suite streaming with explore and 435s outer timeout" ($r.ExitCode -eq 0 -and $r.StdOut -match "stages=warmup,straight,turnaround,root_jitter,explore\b" -and $r.StdOut -match "timeout_s=435\b") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+
+    $fullStages = @("warmup", "steady", "straight", "turnaround", "root_jitter", "explore", "edit", "persist")
+    $fullToml = New-StubToml -Suite "full" -Requested $fullStages -Completed $fullStages -StageTables $fullStages
+    $r = Invoke-Runner @("-Suite", "full", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $fullToml }
+    Assert-Case "expands -Suite full with explore and 585s outer timeout" ($r.ExitCode -eq 0 -and $r.StdOut -match "stages=warmup,steady,straight,turnaround,root_jitter,explore,edit,persist\b" -and $r.StdOut -match "timeout_s=585\b") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+
+    $missingExploreTblToml = New-StubToml -Suite "custom" -Requested @("explore") -Completed @("explore") -StageTables @()
+    $r = Invoke-Runner @("-Stages", "explore", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $missingExploreTblToml }
+    Assert-Case "rejects missing [stages.explore] table (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "missing required \[stages\.explore\]") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    $wrongCaseExploreTblToml = New-StubToml -Suite "custom" -Requested @("explore") -Completed @("explore") -StageTables @("Explore")
+    $r = Invoke-Runner @("-Stages", "explore", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $wrongCaseExploreTblToml }
+    Assert-Case "rejects wrong-case [stages.Explore] table header (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "missing required \[stages\.explore\]") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    $smuggledExploreSegToml = @"
+schema_version = 3
+suite = "custom"
+stages_requested = ["explore"]
+stages_completed = ["explore"]
+quality_standard = "single_strict"
+
+[validity]
+is_valid = false
+acceptance_eligible = true
+all_stages_completed = true
+
+[stages.explore]
+target_distance_m = 1500.0
+
+[[stages.explore.segments]]
+is_valid = true
+index = 0
+"@
+    $r = Invoke-Runner @("-Stages", "explore", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $smuggledExploreSegToml }
+    Assert-Case "rejects is_valid=true smuggled in [[stages.explore.segments]] when [validity] is false (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "\[validity\]") "exit=$($r.ExitCode) err=$($r.StdErr)"
 
     # --- Group E: Outer wall-clock hang killer ---
     $r = Invoke-Runner @("-Suite", "render", "-TimeoutSecs", "1", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_MODE = "hang" }
