@@ -72,8 +72,7 @@ if ($TimeoutSecs -le 0) {
     $TimeoutSecs = if ($Profile -eq "formal") { 150.0 } else { 75.0 }
 }
 
-$usedDefaultBinary = [string]::IsNullOrWhiteSpace($Binary)
-if ($usedDefaultBinary) {
+if ([string]::IsNullOrWhiteSpace($Binary)) {
     $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
     $Binary = Join-Path $targetDir "release/verdantor.exe"
 }
@@ -140,7 +139,7 @@ if ($ExtraArgs.Count -gt 0) {
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $resolvedBin
-$psi.WorkingDirectory = if ($usedDefaultBinary) { $repoRoot } else { $callerLocation }
+$psi.WorkingDirectory = $callerLocation
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $false
 $psi.RedirectStandardError = $false
@@ -213,5 +212,5 @@ if ($Profile -eq "formal" -and $childExit -eq 0) {
 }
 
 $featTag = if ($expectedFeatures.Count -gt 0) { " features=" + ($expectedFeatures -join ",") } else { "" }
-Write-Host "[bench_runner] exit=$childExit report=$reportPath raw_csv=$csvPath$featTag"
+Write-Output "[bench_runner] exit=$childExit report=$reportPath raw_csv=$csvPath$featTag"
 exit $childExit
