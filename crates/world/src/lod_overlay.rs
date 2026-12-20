@@ -16,7 +16,7 @@ use voxel::{
 use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
     storage::WorldStorage,
-    worldgen::{TerrainGenerator, WorldgenScratch, encode_distance_f32},
+    worldgen::{MaterialVoteCounter, TerrainGenerator, WorldgenScratch, filter_natural_27tap},
 };
 
 const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
@@ -266,6 +266,7 @@ impl LodOverlayJob {
             generator.generate_lod_mesh_into(self.coord, gen_scratch, surf_scratch, spec, out);
             return Vec::new();
         }
+        resolved.sort_unstable_by_key(|(c, _)| (c.x, c.y, c.z));
 
         generator.fill_lod_halo_full(self.coord, gen_scratch, surf_scratch);
 
@@ -294,9 +295,9 @@ impl LodOverlayJob {
 
         {
             let (densities, materials) = surf_scratch.halo_buffers_mut();
-            for &(c_coord, ref chunk) in &resolved {
-                apply_natural_chunk(self.coord, lod_origin, c_coord, chunk, densities, materials);
-            }
+            apply_natural_overlay_filtered(
+                self.coord, lod_origin, &resolved, generator, densities, materials,
+            );
         }
 
         if self.coord.level > 0 && spec.faces != 0 {
@@ -306,11 +307,9 @@ impl LodOverlayJob {
                 }
                 generator.fill_transition_slab_for_face(self.coord, face, surf_scratch);
                 let (slab_d, slab_m) = surf_scratch.transition_slab_mut(face);
-                for &(c_coord, ref chunk) in &resolved {
-                    apply_natural_chunk_to_slab(
-                        self.coord, lod_origin, face, c_coord, chunk, slab_d, slab_m,
-                    );
-                }
+                apply_natural_overlay_to_slab_filtered(
+                    self.coord, lod_origin, face, &resolved, generator, slab_d, slab_m,
+                );
             }
         }
 
@@ -377,12 +376,17 @@ fn for_each_affected_lod_range(
     let limit = max_lod.min(MAX_LOD_LEVEL);
     for level in start..=limit {
         let step = 1_i64 << level;
-        let x0 = (coord.x - 1).div_euclid(step);
-        let x1 = (coord.x + 1).div_euclid(step);
-        let y0 = (coord.y - 1).div_euclid(step);
-        let y1 = (coord.y + 1).div_euclid(step);
-        let z0 = (coord.z - 1).div_euclid(step);
-        let z1 = (coord.z + 1).div_euclid(step);
+        let half = step >> 1;
+        // 粗节点 `36³` 边带覆盖 `[P*32*step - 2*step - half, P*32*step + 33*step + half]`，
+        // L4 (`step=16`) 负侧外溢 40 体素跨越 2 个 L0 块，正侧外溢 25 体素跨越 1 个 L0 块。
+        let margin_neg = (2 * step + half + 31) / 32;
+        let margin_pos = (step + half + 31) / 32;
+        let x0 = (coord.x - margin_pos).div_euclid(step);
+        let x1 = (coord.x + margin_neg).div_euclid(step);
+        let y0 = (coord.y - margin_pos).div_euclid(step);
+        let y1 = (coord.y + margin_neg).div_euclid(step);
+        let z0 = (coord.z - margin_pos).div_euclid(step);
+        let z1 = (coord.z + margin_neg).div_euclid(step);
         for pz in z0..=z1 {
             for py in y0..=y1 {
                 for px in x0..=x1 {
@@ -417,149 +421,132 @@ const fn block_threshold_for_level(level: u8) -> u16 {
     }
 }
 
-#[derive(Default)]
-struct MaterialVoteCounter {
-    inline: [(u16, u32); 16],
-    inline_len: usize,
-    overflow: Vec<(u16, u32)>,
-}
-
-impl MaterialVoteCounter {
-    #[inline]
-    fn clear(&mut self) {
-        self.inline_len = 0;
-        self.overflow.clear();
-    }
-
-    #[inline]
-    fn add_weighted(&mut self, id: u16, weight: u32) {
-        if id == 0 || weight == 0 {
-            return;
-        }
-        for entry in &mut self.inline[..self.inline_len] {
-            if entry.0 == id {
-                entry.1 = entry.1.saturating_add(weight);
-                return;
-            }
-        }
-        if self.inline_len < self.inline.len() {
-            self.inline[self.inline_len] = (id, weight);
-            self.inline_len += 1;
-            return;
-        }
-        for entry in &mut self.overflow {
-            if entry.0 == id {
-                entry.1 = entry.1.saturating_add(weight);
-                return;
-            }
-        }
-        self.overflow.push((id, weight));
-    }
-
-    #[inline]
-    fn add(&mut self, id: u16) {
-        self.add_weighted(id, 1);
-    }
-
-    #[inline]
-    fn majority_id(&self) -> u16 {
-        let mut best_id = 0_u16;
-        let mut best_cnt = 0_u32;
-        for &(id, cnt) in self.inline[..self.inline_len]
-            .iter()
-            .chain(self.overflow.iter())
-        {
-            if cnt > best_cnt || (cnt == best_cnt && id < best_id) {
-                best_id = id;
-                best_cnt = cnt;
-            }
-        }
-        best_id
-    }
+#[inline]
+fn find_resolved_chunk(
+    resolved: &[(ChunkCoord, Arc<ChunkData>)],
+    coord: ChunkCoord,
+) -> Option<&ChunkData> {
+    let key = (coord.x, coord.y, coord.z);
+    resolved
+        .binary_search_by_key(&key, |(c, _)| (c.x, c.y, c.z))
+        .ok()
+        .map(|idx| resolved[idx].1.as_ref())
 }
 
 #[inline]
-fn thin_natural_preservation(
-    level: u8,
-    step_f: f32,
-    base_d: u8,
-    min_d: u8,
-    solid_count: u32,
-) -> bool {
-    if base_d < NaturalSample::SURFACE || solid_count == 0 {
-        return false;
-    }
-    match level {
-        1 => {
-            let clearly_air = base_d >= encode_distance_f32(1.15 / step_f);
-            clearly_air || min_d <= 64
-        }
-        2 => {
-            let clearly_air = base_d >= encode_distance_f32(2.6 / step_f);
-            solid_count >= 4 && (clearly_air || min_d <= 32)
-        }
-        _ => false,
+fn sample_l0_natural_with_overlay(
+    resolved: &[(ChunkCoord, Arc<ChunkData>)],
+    generator: &TerrainGenerator,
+    wx: i64,
+    wy: i64,
+    wz: i64,
+) -> NaturalSample {
+    let coord = ChunkCoord::from_world_voxel(wx, wy, wz);
+    if let Some(chunk) = find_resolved_chunk(resolved, coord) {
+        let local = LocalPos::from_world_voxel(wx, wy, wz);
+        chunk.get(local.index()).natural
+    } else {
+        generator.sample_l0_natural_point(wx, wy, wz)
     }
 }
 
-#[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "共享 L1-L4 自然体素角点对齐下采样密度与材质写入助手"
-)]
-fn write_natural_lod_cell(
-    level: u8,
-    step_f: f32,
-    n_voxels: u32,
-    max_sat_solid: u8,
-    min_sat_air: u8,
-    corner_s: NaturalSample,
-    sum_d: u32,
-    min_d: u8,
-    solid_count: u32,
-    counts: &MaterialVoteCounter,
-    dst: usize,
+/// 与 `TerrainGenerator::fill_lod_halo_impl` 共用同一 27 点中心对齐二项式滤波算子
+///（`filter_natural_27tap`），彻底消除程序化与编辑区双轨远景定义（`N1`）与仅编辑保细柱（`L5`）。
+fn apply_natural_overlay_filtered(
+    lod: LodCoord,
+    lod_origin: [i64; 3],
+    resolved: &[(ChunkCoord, Arc<ChunkData>)],
+    generator: &TerrainGenerator,
     densities: &mut [u8],
     materials: &mut [NaturalId],
 ) {
-    if sum_d == 0 {
-        if densities[dst] > max_sat_solid {
-            densities[dst] = max_sat_solid;
-            materials[dst] = NaturalId(counts.majority_id());
-        }
-    } else if sum_d == 255 * n_voxels {
-        if densities[dst] < min_sat_air {
-            densities[dst] = min_sat_air;
-            materials[dst] = NaturalId(0);
-        }
-    } else if thin_natural_preservation(level, step_f, densities[dst], min_d, solid_count) {
-        let min_d_l0 = (f32::from(min_d) - 128.0) / 64.0;
-        let cd = encode_distance_f32(min_d_l0 / step_f).min(NaturalSample::SURFACE - 1);
-        densities[dst] = cd;
-        materials[dst] = NaturalId(counts.majority_id());
-    } else {
-        let cd_raw = corner_s.density();
-        if cd_raw > 0 && cd_raw < u8::MAX {
-            let cd = encode_distance_f32(((f32::from(cd_raw) - 128.0) / 64.0) / step_f);
-            densities[dst] = cd;
-            materials[dst] = if cd < NaturalSample::SURFACE {
-                let m = corner_s.material();
-                if m.0 != 0 {
-                    m
-                } else {
-                    NaturalId(counts.majority_id())
-                }
+    if resolved.is_empty() {
+        return;
+    }
+    let step = 1_i64 << lod.level;
+    let step_f = step as f32;
+    let half = step >> 1;
+    let halo_ox = lod_origin[0] - (HALO as i64) * step;
+    let halo_oy = lod_origin[1] - (HALO as i64) * step;
+    let halo_oz = lod_origin[2] - (HALO as i64) * step;
+
+    let mut touched = vec![false; FIELD_EDGE * FIELD_EDGE * FIELD_EDGE];
+    let mut surface_votes = MaterialVoteCounter::default();
+    let mut solid_votes = MaterialVoteCounter::default();
+
+    for &(chunk_coord, _) in resolved {
+        let Some(c_origin) = chunk_coord.origin_voxel() else {
+            continue;
+        };
+        let axis_range = |c0: i64, h0: i64| -> (usize, usize) {
+            // 粗格点 w = h0 + f * step 的 27 点窗 [w - half, w + half] 与 [c0, c0 + 31] 相交的条件：
+            // h0 + f * step >= c0 - half 且 h0 + f * step <= c0 + 31 + half
+            let min_w = c0 - half;
+            let max_w = c0 + 31 + half;
+            let f_lo = (min_w - h0 + step - 1).div_euclid(step).max(0);
+            let f_hi = (max_w - h0).div_euclid(step).min(FIELD_EDGE as i64 - 1);
+            if f_lo > f_hi {
+                (1, 0)
             } else {
-                NaturalId(0)
-            };
-        } else if cd_raw == 0 {
-            if densities[dst] > max_sat_solid {
-                densities[dst] = max_sat_solid;
-                materials[dst] = NaturalId(counts.majority_id());
+                (f_lo as usize, f_hi as usize)
             }
-        } else if densities[dst] < min_sat_air {
-            densities[dst] = min_sat_air;
-            materials[dst] = NaturalId(0);
+        };
+        let (fx_lo, fx_hi) = axis_range(c_origin[0], halo_ox);
+        let (fy_lo, fy_hi) = axis_range(c_origin[1], halo_oy);
+        let (fz_lo, fz_hi) = axis_range(c_origin[2], halo_oz);
+        if fx_lo > fx_hi || fy_lo > fy_hi || fz_lo > fz_hi {
+            continue;
+        }
+
+        for fz in fz_lo..=fz_hi {
+            let wz = halo_oz + fz as i64 * step;
+            let z_off = fz * FIELD_EDGE * FIELD_EDGE;
+            for fy in fy_lo..=fy_hi {
+                let wy = halo_oy + fy as i64 * step;
+                let row = z_off + fy * FIELD_EDGE;
+                for fx in fx_lo..=fx_hi {
+                    let dst = row + fx;
+                    if touched[dst] {
+                        continue;
+                    }
+                    touched[dst] = true;
+                    let wx = halo_ox + fx as i64 * step;
+
+                    if lod.level == 0 {
+                        let s = sample_l0_natural_with_overlay(resolved, generator, wx, wy, wz);
+                        densities[dst] = s.density();
+                        materials[dst] = if s.is_inside() {
+                            s.material()
+                        } else {
+                            NaturalId(0)
+                        };
+                        continue;
+                    }
+
+                    let mut samples = [NaturalSample::AIR; 27];
+                    let mut idx = 0_usize;
+                    for dz in -1_i64..=1 {
+                        let pz = wz + dz * half;
+                        for dy in -1_i64..=1 {
+                            let py = wy + dy * half;
+                            for dx in -1_i64..=1 {
+                                let px = wx + dx * half;
+                                samples[idx] =
+                                    sample_l0_natural_with_overlay(resolved, generator, px, py, pz);
+                                idx += 1;
+                            }
+                        }
+                    }
+                    let (cd, mat) = filter_natural_27tap(
+                        step_f,
+                        &samples,
+                        &mut surface_votes,
+                        &mut solid_votes,
+                    );
+                    densities[dst] = cd;
+                    materials[dst] = mat;
+                }
+            }
         }
     }
 }
@@ -575,247 +562,6 @@ fn brick_cell_overlap(
     let lo = (0_i64).max(-f0) as usize;
     let hi = (cells_per_brick as i64).min(edge as i64 - f0).max(0) as usize;
     (f0, lo, hi)
-}
-
-fn apply_natural_chunk(
-    lod: LodCoord,
-    lod_origin: [i64; 3],
-    chunk_coord: ChunkCoord,
-    chunk: &ChunkData,
-    densities: &mut [u8],
-    materials: &mut [NaturalId],
-) {
-    let Some(c_origin) = chunk_coord.origin_voxel() else {
-        return;
-    };
-    let step = 1_usize << lod.level;
-    let step_i = step as i64;
-    let step_f = step as f32;
-    let n_voxels = (step * step * step) as u32;
-    let max_sat_solid = encode_distance_f32(-2.0 / step_f);
-    let min_sat_air = encode_distance_f32((127.0 / 64.0) / step_f);
-
-    let base_fx = (c_origin[0] - lod_origin[0]).div_euclid(step_i) + HALO as i64;
-    let base_fy = (c_origin[1] - lod_origin[1]).div_euclid(step_i) + HALO as i64;
-    let base_fz = (c_origin[2] - lod_origin[2]).div_euclid(step_i) + HALO as i64;
-
-    let mut nat_buf = [NaturalSample::AIR; BRICK_VOLUME];
-    let mut counts = MaterialVoteCounter::default();
-
-    if step > BRICK_EDGE_USIZE {
-        let cells_per_chunk = (voxel::CHUNK_EDGE_USIZE / step).max(1);
-        let bricks_per_cell = (step / BRICK_EDGE_USIZE) as u8;
-        for cz in 0..cells_per_chunk {
-            let fz_i = base_fz + cz as i64;
-            if !(0..FIELD_EDGE as i64).contains(&fz_i) {
-                continue;
-            }
-            for cy in 0..cells_per_chunk {
-                let fy_i = base_fy + cy as i64;
-                if !(0..FIELD_EDGE as i64).contains(&fy_i) {
-                    continue;
-                }
-                let row = FIELD_EDGE * (fy_i as usize + FIELD_EDGE * fz_i as usize);
-                for cx in 0..cells_per_chunk {
-                    let fx_i = base_fx + cx as i64;
-                    if !(0..FIELD_EDGE as i64).contains(&fx_i) {
-                        continue;
-                    }
-                    let dst = row + fx_i as usize;
-                    let mut corner_s = NaturalSample::AIR;
-                    let mut sum_d = 0_u32;
-                    let mut min_d = u8::MAX;
-                    let mut solid_count = 0_u32;
-                    counts.clear();
-                    for bz_off in 0..bricks_per_cell {
-                        let bz = (cz as u8) * bricks_per_cell + bz_off;
-                        for by_off in 0..bricks_per_cell {
-                            let by = (cy as u8) * bricks_per_cell + by_off;
-                            for bx_off in 0..bricks_per_cell {
-                                let bx = (cx as u8) * bricks_per_cell + bx_off;
-                                let is_corner_brick = bx_off == 0 && by_off == 0 && bz_off == 0;
-                                let brick = BrickIndex::from_coords(bx, by, bz)
-                                    .expect("Brick 坐标位于 0..4 合法范围内");
-                                match chunk.natural_brick(brick) {
-                                    BrickView::Uniform(s) => {
-                                        if is_corner_brick {
-                                            corner_s = s;
-                                        }
-                                        let d = s.density();
-                                        sum_d += (BRICK_VOLUME as u32) * u32::from(d);
-                                        min_d = min_d.min(d);
-                                        if s.is_inside() {
-                                            solid_count += BRICK_VOLUME as u32;
-                                        }
-                                        let m = s.material().0;
-                                        if m != 0 {
-                                            counts.add_weighted(m, BRICK_VOLUME as u32);
-                                        }
-                                    }
-                                    BrickView::Mixed(mixed) => {
-                                        mixed.decode_into(&mut nat_buf);
-                                        if is_corner_brick {
-                                            corner_s = nat_buf[0];
-                                        }
-                                        for &s in &nat_buf {
-                                            let d = s.density();
-                                            sum_d += u32::from(d);
-                                            min_d = min_d.min(d);
-                                            if s.is_inside() {
-                                                solid_count += 1;
-                                            }
-                                            let m = s.material().0;
-                                            if m != 0 {
-                                                counts.add(m);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    write_natural_lod_cell(
-                        lod.level,
-                        step_f,
-                        n_voxels,
-                        max_sat_solid,
-                        min_sat_air,
-                        corner_s,
-                        sum_d,
-                        min_d,
-                        solid_count,
-                        &counts,
-                        dst,
-                        densities,
-                        materials,
-                    );
-                }
-            }
-        }
-        return;
-    }
-
-    let cells_per_brick = BRICK_EDGE_USIZE / step;
-
-    for bz in 0..BRICKS_PER_AXIS {
-        let (fz0, cz_lo, cz_hi) = brick_cell_overlap(base_fz, bz, cells_per_brick, FIELD_EDGE);
-        if cz_lo >= cz_hi {
-            continue;
-        }
-        for by in 0..BRICKS_PER_AXIS {
-            let (fy0, cy_lo, cy_hi) = brick_cell_overlap(base_fy, by, cells_per_brick, FIELD_EDGE);
-            if cy_lo >= cy_hi {
-                continue;
-            }
-            for bx in 0..BRICKS_PER_AXIS {
-                let (fx0, cx_lo, cx_hi) =
-                    brick_cell_overlap(base_fx, bx, cells_per_brick, FIELD_EDGE);
-                if cx_lo >= cx_hi {
-                    continue;
-                }
-                let brick =
-                    BrickIndex::from_coords(bx, by, bz).expect("Brick 坐标位于 0..4 合法范围内");
-
-                match chunk.natural_brick(brick) {
-                    BrickView::Uniform(sample) => {
-                        let d = sample.density();
-                        let mat = sample.material();
-                        for cz in cz_lo..cz_hi {
-                            let fz = (fz0 + cz as i64) as usize;
-                            for cy in cy_lo..cy_hi {
-                                let fy = (fy0 + cy as i64) as usize;
-                                let row = FIELD_EDGE * (fy + FIELD_EDGE * fz);
-                                for cx in cx_lo..cx_hi {
-                                    let fx = (fx0 + cx as i64) as usize;
-                                    let dst = row + fx;
-                                    if d == 0 {
-                                        if densities[dst] > max_sat_solid {
-                                            densities[dst] = max_sat_solid;
-                                            materials[dst] = mat;
-                                        }
-                                    } else if d == u8::MAX {
-                                        if densities[dst] < min_sat_air {
-                                            densities[dst] = min_sat_air;
-                                            materials[dst] = NaturalId(0);
-                                        }
-                                    } else {
-                                        let cd = encode_distance_f32(
-                                            ((f32::from(d) - 128.0) / 64.0) / step_f,
-                                        );
-                                        densities[dst] = cd;
-                                        materials[dst] = if cd < NaturalSample::SURFACE {
-                                            mat
-                                        } else {
-                                            NaturalId(0)
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    BrickView::Mixed(mixed) => {
-                        mixed.decode_into(&mut nat_buf);
-                        for cz in cz_lo..cz_hi {
-                            let fz = (fz0 + cz as i64) as usize;
-                            let lz0 = cz * step;
-                            for cy in cy_lo..cy_hi {
-                                let fy = (fy0 + cy as i64) as usize;
-                                let ly0 = cy * step;
-                                let row = FIELD_EDGE * (fy + FIELD_EDGE * fz);
-                                for cx in cx_lo..cx_hi {
-                                    let fx = (fx0 + cx as i64) as usize;
-                                    let lx0 = cx * step;
-                                    let dst = row + fx;
-
-                                    let corner_s = nat_buf
-                                        [lx0 + BRICK_EDGE_USIZE * (ly0 + BRICK_EDGE_USIZE * lz0)];
-                                    let mut sum_d = 0_u32;
-                                    let mut min_d = u8::MAX;
-                                    let mut solid_count = 0_u32;
-                                    counts.clear();
-                                    for sz in lz0..lz0 + step {
-                                        let z_off = sz * BRICK_EDGE2_USIZE;
-                                        for sy in ly0..ly0 + step {
-                                            let s_row = z_off + sy * BRICK_EDGE_USIZE;
-                                            for sx in lx0..lx0 + step {
-                                                let s = nat_buf[s_row + sx];
-                                                let d = s.density();
-                                                sum_d += u32::from(d);
-                                                min_d = min_d.min(d);
-                                                if s.is_inside() {
-                                                    solid_count += 1;
-                                                }
-                                                let m = s.material().0;
-                                                if m != 0 {
-                                                    counts.add(m);
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    write_natural_lod_cell(
-                                        lod.level,
-                                        step_f,
-                                        n_voxels,
-                                        max_sat_solid,
-                                        min_sat_air,
-                                        corner_s,
-                                        sum_d,
-                                        min_d,
-                                        solid_count,
-                                        &counts,
-                                        dst,
-                                        densities,
-                                        materials,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn slab_axis_overlap(
@@ -851,28 +597,22 @@ fn slab_axis_overlap(
     }
 }
 
-fn apply_natural_chunk_to_slab(
+fn apply_natural_overlay_to_slab_filtered(
     lod: LodCoord,
     lod_origin: [i64; 3],
     face: TransitionFace,
-    chunk_coord: ChunkCoord,
-    chunk: &ChunkData,
+    resolved: &[(ChunkCoord, Arc<ChunkData>)],
+    generator: &TerrainGenerator,
     slab_d: &mut [u8],
     slab_m: &mut [NaturalId],
 ) {
-    if lod.level == 0 {
+    if lod.level == 0 || resolved.is_empty() {
         return;
     }
-    let Some(c_origin) = chunk_coord.origin_voxel() else {
-        return;
-    };
     let fine_level = lod.level - 1;
     let fine_step = 1_i64 << fine_level;
-    let fine_step_u = fine_step as usize;
     let fine_step_f = fine_step as f32;
-    let n_voxels = (fine_step_u * fine_step_u * fine_step_u) as u32;
-    let max_sat_solid = encode_distance_f32(-2.0 / fine_step_f);
-    let min_sat_air = encode_distance_f32((127.0 / 64.0) / fine_step_f);
+    let fine_half = fine_step >> 1;
 
     let (origin_c, u_dir, v_dir, w_dir) = match face {
         TransitionFace::NegX => ([0_i64, 0, 0], [0_i64, 1, 0], [0_i64, 0, 1], [1_i64, 0, 0]),
@@ -887,122 +627,116 @@ fn apply_natural_chunk_to_slab(
         lod_origin[1] + origin_c[1] * fine_step,
         lod_origin[2] + origin_c[2] * fine_step,
     ];
-    let c_max = [c_origin[0] + 31, c_origin[1] + 31, c_origin[2] + 31];
 
-    let mut u_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
-    let mut v_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
-    let mut w_range = (0_usize, TRANSITION_SLAB_W_LAYERS - 1);
-    for axis in 0..3 {
-        let ur = slab_axis_overlap(
-            slab_o[axis],
-            u_dir[axis],
-            c_origin[axis],
-            c_max[axis],
-            fine_step,
-            2,
-            TRANSITION_SLAB_UV_EDGE,
-        );
-        u_range = (u_range.0.max(ur.0), u_range.1.min(ur.1));
-        let vr = slab_axis_overlap(
-            slab_o[axis],
-            v_dir[axis],
-            c_origin[axis],
-            c_max[axis],
-            fine_step,
-            2,
-            TRANSITION_SLAB_UV_EDGE,
-        );
-        v_range = (v_range.0.max(vr.0), v_range.1.min(vr.1));
-        let wr = slab_axis_overlap(
-            slab_o[axis],
-            w_dir[axis],
-            c_origin[axis],
-            c_max[axis],
-            fine_step,
-            1,
-            TRANSITION_SLAB_W_LAYERS,
-        );
-        w_range = (w_range.0.max(wr.0), w_range.1.min(wr.1));
-    }
-    if u_range.0 > u_range.1 || v_range.0 > v_range.1 || w_range.0 > w_range.1 {
-        return;
-    }
+    let mut touched = vec![false; slab_d.len()];
+    let mut surface_votes = MaterialVoteCounter::default();
+    let mut solid_votes = MaterialVoteCounter::default();
 
-    let mut counts = MaterialVoteCounter::default();
-    for w in w_range.0..=w_range.1 {
-        let dw = w as i64 - 1;
-        for v in v_range.0..=v_range.1 {
-            let dv = v as i64 - 2;
-            for u in u_range.0..=u_range.1 {
-                let du = u as i64 - 2;
-                let wx = slab_o[0] + (du * u_dir[0] + dv * v_dir[0] + dw * w_dir[0]) * fine_step;
-                let wy = slab_o[1] + (du * u_dir[1] + dv * v_dir[1] + dw * w_dir[1]) * fine_step;
-                let wz = slab_o[2] + (du * u_dir[2] + dv * v_dir[2] + dw * w_dir[2]) * fine_step;
-                let lx0 = (wx - c_origin[0]) as usize;
-                let ly0 = (wy - c_origin[1]) as usize;
-                let lz0 = (wz - c_origin[2]) as usize;
-                let idx = transition_slab_index(u, v, w);
+    for &(chunk_coord, _) in resolved {
+        let Some(c_origin) = chunk_coord.origin_voxel() else {
+            continue;
+        };
+        let c_min = [
+            c_origin[0] - fine_half,
+            c_origin[1] - fine_half,
+            c_origin[2] - fine_half,
+        ];
+        let c_max = [
+            c_origin[0] + 31 + fine_half,
+            c_origin[1] + 31 + fine_half,
+            c_origin[2] + 31 + fine_half,
+        ];
 
-                if fine_step_u == 1 {
-                    let s = chunk
-                        .get(
-                            LocalPos::new(lx0 as u8, ly0 as u8, lz0 as u8)
-                                .expect("LocalPos 合法")
-                                .index(),
-                        )
-                        .natural;
-                    slab_d[idx] = s.density();
-                    slab_m[idx] = s.material();
-                } else {
-                    let corner_s = chunk
-                        .get(
-                            LocalPos::new(lx0 as u8, ly0 as u8, lz0 as u8)
-                                .expect("LocalPos 合法")
-                                .index(),
-                        )
-                        .natural;
-                    let mut sum_d = 0_u32;
-                    let mut min_d = u8::MAX;
-                    let mut solid_count = 0_u32;
-                    counts.clear();
-                    for sz in lz0..lz0 + fine_step_u {
-                        for sy in ly0..ly0 + fine_step_u {
-                            for sx in lx0..lx0 + fine_step_u {
-                                let s = chunk
-                                    .get(
-                                        LocalPos::new(sx as u8, sy as u8, sz as u8)
-                                            .expect("LocalPos 合法")
-                                            .index(),
-                                    )
-                                    .natural;
-                                let d = s.density();
-                                sum_d += u32::from(d);
-                                min_d = min_d.min(d);
-                                if s.is_inside() {
-                                    solid_count += 1;
-                                }
-                                let m = s.material().0;
-                                if m != 0 {
-                                    counts.add(m);
+        let mut u_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
+        let mut v_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
+        let mut w_range = (0_usize, TRANSITION_SLAB_W_LAYERS - 1);
+        for axis in 0..3 {
+            let ur = slab_axis_overlap(
+                slab_o[axis],
+                u_dir[axis],
+                c_min[axis],
+                c_max[axis],
+                fine_step,
+                2,
+                TRANSITION_SLAB_UV_EDGE,
+            );
+            u_range = (u_range.0.max(ur.0), u_range.1.min(ur.1));
+            let vr = slab_axis_overlap(
+                slab_o[axis],
+                v_dir[axis],
+                c_min[axis],
+                c_max[axis],
+                fine_step,
+                2,
+                TRANSITION_SLAB_UV_EDGE,
+            );
+            v_range = (v_range.0.max(vr.0), v_range.1.min(vr.1));
+            let wr = slab_axis_overlap(
+                slab_o[axis],
+                w_dir[axis],
+                c_min[axis],
+                c_max[axis],
+                fine_step,
+                1,
+                TRANSITION_SLAB_W_LAYERS,
+            );
+            w_range = (w_range.0.max(wr.0), w_range.1.min(wr.1));
+        }
+        if u_range.0 > u_range.1 || v_range.0 > v_range.1 || w_range.0 > w_range.1 {
+            continue;
+        }
+
+        for w in w_range.0..=w_range.1 {
+            let dw = w as i64 - 1;
+            for v in v_range.0..=v_range.1 {
+                let dv = v as i64 - 2;
+                for u in u_range.0..=u_range.1 {
+                    let idx = transition_slab_index(u, v, w);
+                    if touched[idx] {
+                        continue;
+                    }
+                    touched[idx] = true;
+                    let du = u as i64 - 2;
+                    let wx =
+                        slab_o[0] + (du * u_dir[0] + dv * v_dir[0] + dw * w_dir[0]) * fine_step;
+                    let wy =
+                        slab_o[1] + (du * u_dir[1] + dv * v_dir[1] + dw * w_dir[1]) * fine_step;
+                    let wz =
+                        slab_o[2] + (du * u_dir[2] + dv * v_dir[2] + dw * w_dir[2]) * fine_step;
+
+                    if fine_level == 0 {
+                        let s = sample_l0_natural_with_overlay(resolved, generator, wx, wy, wz);
+                        slab_d[idx] = s.density();
+                        slab_m[idx] = if s.is_inside() {
+                            s.material()
+                        } else {
+                            NaturalId(0)
+                        };
+                    } else {
+                        let mut samples = [NaturalSample::AIR; 27];
+                        let mut k = 0_usize;
+                        for dz in -1_i64..=1 {
+                            let pz = wz + dz * fine_half;
+                            for dy in -1_i64..=1 {
+                                let py = wy + dy * fine_half;
+                                for dx in -1_i64..=1 {
+                                    let px = wx + dx * fine_half;
+                                    samples[k] = sample_l0_natural_with_overlay(
+                                        resolved, generator, px, py, pz,
+                                    );
+                                    k += 1;
                                 }
                             }
                         }
+                        let (cd, mat) = filter_natural_27tap(
+                            fine_step_f,
+                            &samples,
+                            &mut surface_votes,
+                            &mut solid_votes,
+                        );
+                        slab_d[idx] = cd;
+                        slab_m[idx] = mat;
                     }
-                    write_natural_lod_cell(
-                        fine_level,
-                        fine_step_f,
-                        n_voxels,
-                        max_sat_solid,
-                        min_sat_air,
-                        corner_s,
-                        sum_d,
-                        min_d,
-                        solid_count,
-                        &counts,
-                        idx,
-                        slab_d,
-                        slab_m,
-                    );
                 }
             }
         }
@@ -1753,52 +1487,52 @@ mod tests {
     }
 
     #[test]
-    fn thin_natural_trunk_survives_l1_without_bulging_untouched_hillside() {
+    fn procedural_and_edited_chunks_share_bit_exact_filter_pyramid_across_l1_to_l4() {
         let generator = TerrainGenerator::new(TerrainConfig::default());
         let mut gs = WorldgenScratch::default();
         let mut ss = SurfaceScratch::default();
         let rock = core_rock();
 
-        // 1. 未改动的地表/洞穴混合块直接走 LodOverlay 时，与纯程序化 L1 顶点 Y 高度不得出现鼓包偏差。
+        // 1. N1 统一滤波金字塔核心不变量：未改动的程序化 L0 块作为脏块注入 LodOverlay 后，
+        //    L1–L4 输出的表面几何（顶点、法线、材质、索引）必须与纯程序化路径逐位完全一致。
         let hill_coord = ChunkCoord::new(0, 0, 0);
         let hill_chunk = Arc::new(generator.generate_chunk(hill_coord));
         let mut overlay_clean = LodOverlay::default();
         overlay_clean.upsert_dirty_batch(&[(hill_coord, hill_chunk)], 4);
-        let l1_coord = LodCoord::l0(hill_coord).parent();
 
-        let mut base_l1 = SurfaceGeometry::default();
-        generator.generate_lod_mesh_into(
-            l1_coord,
-            &mut gs,
-            &mut ss,
-            TransitionSpec::NONE,
-            &mut base_l1,
-        );
-        let mut dirty_clean_l1 = SurfaceGeometry::default();
-        LodOverlayJob::run_or_procedural(
-            overlay_clean.prepare_lod_job(l1_coord, None),
-            &generator,
-            l1_coord,
-            &mut gs,
-            &mut ss,
-            TransitionSpec::NONE,
-            &mut dirty_clean_l1,
-        );
+        for level in 1..=4_u8 {
+            let mut lod = LodCoord::l0(hill_coord);
+            for _ in 0..level {
+                lod = lod.parent();
+            }
+            let spec = if level == 1 {
+                TransitionSpec::uniform(TransitionFace::PosX.bit())
+            } else {
+                TransitionSpec::NONE
+            };
+            let mut base_geom = SurfaceGeometry::default();
+            generator.generate_lod_mesh_into(lod, &mut gs, &mut ss, spec, &mut base_geom);
+            let mut overlay_geom = SurfaceGeometry::default();
+            LodOverlayJob::run_or_procedural(
+                overlay_clean.prepare_lod_job(lod, None),
+                &generator,
+                lod,
+                &mut gs,
+                &mut ss,
+                spec,
+                &mut overlay_geom,
+            );
+            assert_eq!(
+                overlay_geom.vertices, base_geom.vertices,
+                "L{level} 未改动程序化块经 LodOverlay 滤波后顶点必须与纯程序化路径逐位一致"
+            );
+            assert_eq!(
+                overlay_geom.indices, base_geom.indices,
+                "L{level} 未改动程序化块经 LodOverlay 滤波后索引必须与纯程序化路径逐位一致"
+            );
+        }
 
-        let max_y_for = |geom: &SurfaceGeometry| {
-            geom.vertices
-                .iter()
-                .map(|v| v.position[1])
-                .fold(f32::NEG_INFINITY, f32::max)
-        };
-        assert!(
-            (max_y_for(&dirty_clean_l1) - max_y_for(&base_l1)).abs() < 0.75,
-            "未改动基线山体走脏块聚合不得产生鼓包: overlay_max={}, base_max={}",
-            max_y_for(&dirty_clean_l1),
-            max_y_for(&base_l1)
-        );
-
-        // 2. 在远高出程序化基线的空中（y=20..28 voxel，在 L1 8 格细胞里仅占 1–2 格实体），手搓 1 格宽细自然树干。
+        // 2. 移除 L5 后，真实尺度的 2×2 粗柱在 L1 (step=2) 下仍自然通过统一 27 点滤波保留。
         let mut streamer = WorldStreamer::new(
             generator,
             StreamerConfig {
@@ -1813,23 +1547,25 @@ mod tests {
         streamer.update_focus(base_chunk, 1);
         streamer.wait_until_idle(&mut ev);
 
-        // 在 (lx=8, lz=8) 连续放 1 格宽垂直自然柱（1×10×1 体素 = 0.5m×5m×0.5m），每 2×2×2 L1 细胞最多 2/8 实体。
         let hit = streamer
             .collider()
             .raycast([4.25, 28.0, 4.25], [0.0, -1.0, 0.0], 40.0)
             .expect("地表必命中");
         let picked = streamer
             .pick_voxel_from_hit(hit)
-            .expect("拾取空位用于放置树干");
+            .expect("拾取空位用于放置自然石柱");
         let vx = picked.place_coord[0];
         let vy0 = picked.place_coord[1];
         let vz = picked.place_coord[2];
         for dy in 0..10_i64 {
-            let out = streamer.place_natural_voxel([vx, vy0 + dy, vz], rock);
-            assert!(out.modified_voxels > 0);
+            for dz in 0..2_i64 {
+                for dx in 0..2_i64 {
+                    let out = streamer.place_natural_voxel([vx + dx, vy0 + dy, vz + dz], rock);
+                    assert!(out.modified_voxels > 0);
+                }
+            }
         }
 
-        // 飞远到 L1 距离，确保 L0 已卸载并检查 L1 粗网格保留了细树干顶点。
         ev.clear();
         streamer.update_focus(base_chunk.offset(10, 0, 0).unwrap(), 3);
         streamer.wait_until_idle(&mut ev);
@@ -1837,20 +1573,20 @@ mod tests {
 
         let mut meshes = HashMap::new();
         collect_meshes(ev, &mut meshes);
-        let trunk_l1 = LodCoord::l0(ChunkCoord::from_world_voxel(vx, vy0 + 8, vz)).parent();
-        let geom = meshes.get(&trunk_l1).expect("L1 树干所在块必须存在");
+        let pillar_l1 = LodCoord::l0(ChunkCoord::from_world_voxel(vx, vy0 + 8, vz)).parent();
+        let geom = meshes.get(&pillar_l1).expect("L1 自然石柱所在块必须存在");
         let top_target_y_m = (vy0 + 8) as f32 * 0.5;
-        let trunk_verts = geom
+        let pillar_verts = geom
             .vertices
             .iter()
             .filter(|v| {
-                let wy_m = trunk_l1.origin_voxel().unwrap()[1] as f32 * 0.5 + v.position[1] * 1.0;
+                let wy_m = pillar_l1.origin_voxel().unwrap()[1] as f32 * 0.5 + v.position[1] * 1.0;
                 wy_m >= top_target_y_m - 1.0
             })
             .count();
         assert!(
-            trunk_verts >= 4,
-            "1 格宽细自然树干在 L1 不得被 1/8 平均消隐 (found {trunk_verts} high verts)"
+            pillar_verts >= 4,
+            "2×2 自然石柱在 L1 统一滤波金字塔下必须保留可见顶点 (found {pillar_verts} high verts)"
         );
     }
 
@@ -1932,62 +1668,71 @@ mod tests {
         assert_eq!(tie_a.majority_id(), 18);
         assert_eq!(tie_b.majority_id(), 18);
 
-        // 2. 通过真实 apply_natural_chunk / apply_block_chunk 验证 L2 (step=4, 64 体素) 超过 16 种材质时，
-        //    第 20+ 种多数材质在正序与倒序空间布局下都能胜出。
+        // 2. 通过真实 apply_natural_overlay_filtered (L1 27 点回文对称核) 与 apply_block_chunk (L2 64 体素)
+        //    验证超过 16 种材质时，第 19+/24+ 种多数材质在正序与倒序空间布局下都能胜出。
+        let generator = TerrainGenerator::new(TerrainConfig::default());
         let build_and_eval = |reverse_layout: bool| -> (NaturalId, BlockId) {
             let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
-            let mut nat_ids = Vec::with_capacity(64);
+            let mut nat_ids: Vec<u16> = (1..=18).chain(std::iter::repeat_n(24, 9)).collect();
             let mut blk_ids = Vec::with_capacity(64);
             for i in 0..64_u16 {
-                let nat_mat = if i >= 56 { 24_u16 } else { (i % 23) + 1 };
                 let blk_mat = if i >= 56 { 30_u16 } else { (i % 23) + 1 };
-                nat_ids.push(nat_mat);
                 blk_ids.push(blk_mat);
             }
             if reverse_layout {
                 nat_ids.reverse();
                 blk_ids.reverse();
             }
-            let mut cursor = 0_usize;
+            // 自然体素填在 [1..=3]³，中心为 L1 粗格点 (2, 2, 2)（f = HALO + 1）。
+            let mut nat_cursor = 0_usize;
+            for lz in 1..=3_u8 {
+                for ly in 1..=3_u8 {
+                    for lx in 1..=3_u8 {
+                        let idx = voxel::LocalPos::new(lx, ly, lz).unwrap().index();
+                        editor.set_natural(
+                            idx,
+                            NaturalSample::saturated(NaturalId(nat_ids[nat_cursor])),
+                        );
+                        nat_cursor += 1;
+                    }
+                }
+            }
+            let mut blk_cursor = 0_usize;
             for lz in 0..4_u8 {
                 for ly in 0..4_u8 {
                     for lx in 0..4_u8 {
                         let idx = voxel::LocalPos::new(lx, ly, lz).unwrap().index();
-                        let mat = std::num::NonZeroU16::new(nat_ids[cursor]).unwrap();
-                        editor.set_natural(idx, NaturalSample::saturated(NaturalId(mat.get())));
-                        editor.set_block(idx, BlockId(blk_ids[cursor]));
-                        cursor += 1;
+                        editor.set_block(idx, BlockId(blk_ids[blk_cursor]));
+                        blk_cursor += 1;
                     }
                 }
             }
-            let chunk = editor.finish();
-            let lod = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
-            let lod_origin = lod.origin_voxel().unwrap();
+            let chunk = Arc::new(editor.finish());
             let mut ss = SurfaceScratch::default();
+            let nat_lod = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+            let nat_origin = nat_lod.origin_voxel().unwrap();
+            let resolved = [(ChunkCoord::new(0, 0, 0), Arc::clone(&chunk))];
             {
                 let (densities, materials) = ss.halo_buffers_mut();
                 densities.fill(u8::MAX);
                 materials.fill(NaturalId(0));
-                apply_natural_chunk(
-                    lod,
-                    lod_origin,
-                    ChunkCoord::new(0, 0, 0),
-                    &chunk,
-                    densities,
-                    materials,
+                apply_natural_overlay_filtered(
+                    nat_lod, nat_origin, &resolved, &generator, densities, materials,
                 );
             }
             let nat_winner = {
                 let (_, materials) = ss.halo_buffers_mut();
-                materials[HALO * (1 + FIELD_EDGE + FIELD_EDGE * FIELD_EDGE)]
+                materials[(HALO + 1) * (1 + FIELD_EDGE + FIELD_EDGE * FIELD_EDGE)]
             };
+            let blk_lod = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
+            let blk_origin = blk_lod.origin_voxel().unwrap();
             let blocks = ss.block_halo_buffer_mut();
             blocks.fill(BlockId(0));
             let mut c_blk = false;
             let mut h_blk = false;
             apply_block_chunk(
-                lod,
-                lod_origin,
+                blk_lod,
+                blk_origin,
                 ChunkCoord::new(0, 0, 0),
                 &chunk,
                 blocks,
