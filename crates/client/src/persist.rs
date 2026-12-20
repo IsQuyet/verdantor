@@ -11,14 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::prelude::*;
 use voxel::{BlockId, ChunkCoord, NaturalSample};
-use world::{
-    ContentRegistry, PlayerProfile, WorldMeta, WorldStorage, WorldStreamer, save_player_profile,
-};
+use world::{ContentRegistry, PlayerProfile, WorldMeta, WorldStorage, WorldStreamer};
 
-use crate::camera::{CameraState, FlyCamera};
+use crate::camera::{CameraState, ClientStep, FlyCamera};
 use crate::inventory_ui::PlayerInventory;
 use crate::material::TerrainGlobals;
-use crate::menu::sanitize_ascii_ui;
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::StreamerHost;
 
@@ -105,16 +102,57 @@ impl Drop for TempWorldDir {
 #[derive(Resource, Default)]
 struct PersistExitGuard {
     flushed: bool,
+    last_storage_ptr: Option<usize>,
+    profile_dirty: bool,
 }
 
-/// 持久化生命周期插件：启动时对齐世界锚点材质偏移，退出时保存最新 `world.meta` 并阻塞排空脏块。
+/// 持久化生命周期插件：启动时对齐世界锚点材质偏移，游玩期随地形脏块暂存玩家状态以实现单事务自动落盘，退出时单笔 ACID 提交并安全关闭。
 pub(crate) struct PersistExitPlugin;
 
 impl Plugin for PersistExitPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PersistExitGuard>()
             .add_systems(Startup, sync_initial_world_offset)
+            .add_systems(
+                Update,
+                stage_player_profile_for_pending_chunks.after(ClientStep::Edit),
+            )
             .add_systems(Last, flush_and_save_on_exit.in_set(OnAppExitSystems));
+    }
+}
+
+fn stage_player_profile_for_pending_chunks(
+    inventory: Option<Res<PlayerInventory>>,
+    streamer_host: NonSend<StreamerHost>,
+    mut guard: ResMut<PersistExitGuard>,
+) {
+    let Some(storage) = streamer_host
+        .streamer
+        .as_ref()
+        .and_then(WorldStreamer::storage)
+    else {
+        guard.last_storage_ptr = None;
+        guard.profile_dirty = false;
+        return;
+    };
+    let ptr = Arc::as_ptr(storage) as usize;
+    if guard.last_storage_ptr != Some(ptr) {
+        guard.last_storage_ptr = Some(ptr);
+        guard.profile_dirty = false;
+        return;
+    }
+    let Some(inventory) = inventory else {
+        return;
+    };
+    if inventory.is_changed() {
+        guard.profile_dirty = true;
+    }
+    if guard.profile_dirty && storage.pending_dirty_count() > 0 {
+        if let Err(err) = storage.stage_player_profile(&inventory.profile) {
+            eprintln!("verdantor: failed to stage player profile: {err}");
+        } else {
+            guard.profile_dirty = false;
+        }
     }
 }
 
@@ -157,8 +195,9 @@ fn build_updated_meta(
     }
 }
 
-/// Phase 1 of two-phase Save & Return to Title: non-destructively flush dirty chunks,
-/// save `world.meta`, and save `player.toml` while keeping `WorldStreamer` intact.
+/// Phase 1 of two-phase Save & Return to Title: atomically commit dirty terrain chunks,
+/// `WorldMeta` (player pose/orientation/move mode), and `PlayerProfile` (play mode/inventory/dock)
+/// inside a single `world.redb` ACID transaction while keeping `WorldStreamer` intact.
 pub(crate) fn save_active_world(
     streamer: &WorldStreamer,
     cam_state: &CameraState,
@@ -166,20 +205,13 @@ pub(crate) fn save_active_world(
     camera_tf: Option<&Transform>,
     profile: Option<&PlayerProfile>,
 ) -> Result<(), String> {
-    streamer
-        .flush_storage()
-        .map_err(|err| format_io_save_error("Failed to flush dirty chunks", &err))?;
     let Some(storage) = streamer.storage() else {
         return Ok(());
     };
     let updated_meta = build_updated_meta(storage, cam_state, player, camera_tf);
-    storage
-        .save_meta(updated_meta)
-        .map_err(|err| format_io_save_error("Failed to save world.meta", &err))?;
-    if let Some(profile) = profile {
-        save_player_profile(storage.dir(), profile).map_err(|err| sanitize_ascii_ui(&err))?;
-    }
-    Ok(())
+    streamer
+        .save_snapshot(updated_meta, profile)
+        .map_err(|err| format_io_save_error("Failed to save world state", &err))
 }
 
 pub(crate) fn save_and_shutdown_streamer(
@@ -189,25 +221,27 @@ pub(crate) fn save_and_shutdown_streamer(
     camera_tf: Option<&Transform>,
     profile: Option<&PlayerProfile>,
 ) -> Result<(), String> {
-    let mut meta_err = None;
-    if let Some(storage) = streamer.storage() {
+    let commit_res = if let Some(storage) = streamer.storage() {
         let updated_meta = build_updated_meta(storage, cam_state, player, camera_tf);
-        if let Err(err) = storage.save_meta(updated_meta) {
-            meta_err = Some(format_io_save_error("Failed to save world.meta", &err));
+        streamer
+            .save_snapshot(updated_meta, profile)
+            .map_err(|err| format_io_save_error("Failed to save world state", &err))
+    } else {
+        Ok(())
+    };
+    let shutdown_res = match &commit_res {
+        Ok(()) => streamer
+            .shutdown()
+            .map_err(|err| format_io_save_error("Failed to flush and close world storage", &err)),
+        Err(_) => {
+            // 单笔快照事务失败回滚后，不得在关闭阶段单独刷盘地形脏块，确保地形与玩家状态严格原子一致。
+            streamer.shutdown_discard();
+            Ok(())
         }
-        if let Some(profile) = profile
-            && let Err(err) = save_player_profile(storage.dir(), profile)
-            && meta_err.is_none()
-        {
-            meta_err = Some(sanitize_ascii_ui(&err));
-        }
-    }
-    let shutdown_res = streamer
-        .shutdown()
-        .map_err(|err| format_io_save_error("Failed to flush and close world storage", &err));
-    match (meta_err, shutdown_res) {
-        (Some(e), _) | (None, Err(e)) => Err(e),
-        (None, Ok(())) => Ok(()),
+    };
+    match (commit_res, shutdown_res) {
+        (Err(e), _) | (Ok(()), Err(e)) => Err(e),
+        (Ok(()), Ok(())) => Ok(()),
     }
 }
 
@@ -519,7 +553,7 @@ uv_scale = 1.0
 
     #[test]
     fn save_active_world_preserves_streamer_on_write_failure_and_recovers_on_retry() {
-        use world::{PlayMode, load_player_profile};
+        use world::{MaterialForm, PlacementContext, PlacementShape, PlayMode};
 
         let world_dir = TempWorldDir::prepare().expect("temp world dir");
         let base_reg = ContentRegistry::builtin_core();
@@ -563,6 +597,12 @@ uv_scale = 1.0
             ..PlayerProfile::default()
         };
         assert_eq!(profile.inventory.add_item("core:brick", 3, &bound), 0);
+        assert!(profile.dock.bind_type(
+            2,
+            "core:brick",
+            PlacementContext::new(MaterialForm::Block, PlacementShape::Wall, 2, 1),
+        ));
+        assert!(profile.dock.select(2));
 
         // Inject a real write failure on `world.meta.tmp`.
         let barrier = world_dir.path().join("world.meta.tmp");
@@ -577,7 +617,7 @@ uv_scale = 1.0
         )
         .expect_err("write barrier must cause save_active_world to fail");
         assert!(
-            err.contains("world.meta"),
+            err.contains("Failed to save world state"),
             "unexpected error message: {err}"
         );
 
@@ -598,40 +638,45 @@ uv_scale = 1.0
         .expect("retry save_active_world must succeed");
         streamer.shutdown().expect("shutdown streamer");
 
-        // Reopen storage and verify chunks, world.meta, and player.toml persisted losslessly.
-        let (reopened, saved_meta, _) =
+        assert!(
+            !world_dir.path().join("player.toml").exists(),
+            "world.redb single-file persistence must never create player.toml"
+        );
+
+        // Reopen storage and verify chunks, world_meta, and player_state persisted atomically in world.redb.
+        let (reopened, saved_meta, bound_reopen) =
             open_world_storage(world_dir.path(), base_reg).expect("reopen");
         assert_eq!(saved_meta.player_pos, [12.5, 22.0, -4.5]);
         assert_eq!(saved_meta.player_yaw_pitch, [0.91, -0.22]);
         assert!(saved_meta.walk_mode);
         let loaded_chunk = reopened.load_chunk(cc).unwrap().unwrap();
         assert_eq!(loaded_chunk.get(lp.index()).block, brick);
+        let saved_profile = reopened
+            .load_player_profile(&bound_reopen)
+            .expect("load profile from world.redb");
+        assert_eq!(saved_profile, profile);
         reopened.flush_and_shutdown().expect("shutdown reopened");
-
-        let saved_profile = load_player_profile(world_dir.path(), base_reg).expect("load profile");
-        assert_eq!(saved_profile.play_mode, PlayMode::Creative);
-        assert_eq!(saved_profile.inventory.instances().len(), 1);
-        assert_eq!(saved_profile.inventory.instances()[0].count, 3);
     }
 
     #[test]
-    fn save_and_shutdown_streamer_still_saves_profile_when_world_meta_fails() {
-        use world::{PlayMode, load_player_profile};
+    fn save_and_shutdown_streamer_rolls_back_chunks_meta_and_profile_atomically_on_failure() {
+        use world::PlayMode;
 
         let world_dir = TempWorldDir::prepare().expect("temp world dir");
         let base_reg = ContentRegistry::builtin_core();
-        let (storage, meta, bound) =
+        let brick = base_reg.block_id_by_name("core:brick").unwrap();
+        let (storage, initial_meta, bound) =
             create_world_storage(world_dir.path(), TerrainConfig::default().seed, base_reg)
                 .expect("create");
         let generator = TerrainGenerator::from_registry(
             TerrainConfig {
-                seed: meta.seed,
+                seed: initial_meta.seed,
                 ..TerrainConfig::default()
             },
             &bound,
         )
         .unwrap();
-        let streamer = WorldStreamer::with_storage(
+        let mut streamer = WorldStreamer::with_storage(
             generator,
             StreamerConfig {
                 max_lod: 0,
@@ -639,10 +684,24 @@ uv_scale = 1.0
             },
             storage,
         );
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
 
         let barrier = world_dir.path().join("world.meta.tmp");
         fs::create_dir_all(&barrier).expect("create world.meta.tmp barrier");
 
+        let edited_vox = [2, 20, 2];
+        assert_eq!(streamer.edit_block(edited_vox, brick).modified_voxels, 1);
+
+        let mut cam_state = CameraState::new(true);
+        cam_state.yaw = 1.45;
+        cam_state.pitch = -0.35;
+        let cam_tf = Transform::from_xyz(33.0, 25.0, -14.0);
+        let player = PlayerState {
+            mode: MoveMode::Walk,
+            ..default()
+        };
         let mut profile = PlayerProfile {
             play_mode: PlayMode::Creative,
             ..PlayerProfile::default()
@@ -651,18 +710,32 @@ uv_scale = 1.0
 
         let err = save_and_shutdown_streamer(
             streamer,
-            &CameraState::new(true),
-            &PlayerState::default(),
-            None,
+            &cam_state,
+            &player,
+            Some(&cam_tf),
             Some(&profile),
         )
-        .expect_err("world.meta barrier must report error");
-        assert!(err.contains("world.meta"));
+        .expect_err("world.meta barrier must roll back atomic save and report error");
+        assert!(
+            err.contains("Failed to save world state"),
+            "unexpected error: {err}"
+        );
 
-        let saved_profile = load_player_profile(world_dir.path(), base_reg).expect("load profile");
-        assert_eq!(saved_profile.play_mode, PlayMode::Creative);
-        assert_eq!(saved_profile.inventory.instances().len(), 1);
-        assert_eq!(saved_profile.inventory.instances()[0].count, 2);
+        fs::remove_dir(&barrier).expect("remove barrier");
+        assert!(!world_dir.path().join("player.toml").exists());
+
+        // Verify terrain chunks, player pose/meta, and player inventory ALL stayed at the prior consistent snapshot.
+        let (reopened, restored_meta, bound_reopen) =
+            open_world_storage(world_dir.path(), base_reg).expect("reopen after failed exit");
+        assert_eq!(reopened.saved_chunk_count(), 0);
+        assert_eq!(restored_meta, initial_meta);
+        assert_eq!(
+            reopened
+                .load_player_profile(&bound_reopen)
+                .expect("profile stays default"),
+            PlayerProfile::default()
+        );
+        reopened.flush_and_shutdown().expect("shutdown reopened");
     }
 
     #[test]
@@ -699,11 +772,15 @@ uv_scale = 1.0
             legacy_bytes
         );
 
-        // 3. 完整 world.meta + player.toml 但缺失 world.redb：必须判为 Faulted、拒开报错、且绝不新建空 world.redb。
+        // 3. 完整 world.meta + 遗留 player.toml 但缺失 world.redb：必须判为 Faulted、拒开报错、且绝不新建空 world.redb。
         let missing_dir = TempWorldDir::prepare().expect("temp missing redb dir");
         let missing_world =
             world::create_world_dir(missing_dir.path(), "missing-redb", 88, base_reg).unwrap();
-        save_player_profile(&missing_world, &PlayerProfile::default()).unwrap();
+        fs::write(
+            missing_world.join("player.toml"),
+            b"play_mode = \"survival\"\n",
+        )
+        .unwrap();
         let meta_before = fs::read(missing_world.join("world.meta")).unwrap();
         let player_before = fs::read(missing_world.join("player.toml")).unwrap();
         fs::remove_file(missing_world.join("world.redb")).unwrap();

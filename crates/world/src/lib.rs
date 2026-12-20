@@ -33,7 +33,7 @@ pub use content::{
 pub use edit::{BLOCK_AIR, EditOutcome, MinedVoxel, PickedVoxel, pick_voxel, pick_voxel_from_hit};
 pub use inventory::{
     DEFAULT_INVENTORY_HEIGHT, DEFAULT_INVENTORY_WIDTH, ItemInstance, MoveOutcome, PlayMode,
-    PlayerProfile, SpatialInventory, load_player_profile, rotated_dims, save_player_profile,
+    PlayerProfile, SpatialInventory, rotated_dims,
 };
 pub use lighting::{
     ChunkLight, ChunkLightSummary, LIGHT_EDGE, LightChunkUpdate, LightTileData, LightWorld,

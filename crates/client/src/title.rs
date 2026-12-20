@@ -12,8 +12,7 @@ use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
 use world::{
     ContentRegistry, PlayMode, WorldHealth, WorldSummary, create_world_dir, delete_world_dir,
-    list_worlds, load_player_profile, next_default_world_name, parse_seed_input,
-    sanitize_world_name,
+    list_worlds, next_default_world_name, parse_seed_input, sanitize_world_name,
 };
 
 use crate::camera::{CameraState, FlyCamera, ViewConfig};
@@ -1083,7 +1082,9 @@ fn load_world(
     let (storage, meta, bound_registry) =
         open_world_storage(world_dir, &lifecycle.base_registry.0)?;
     let bound_arc = Arc::new(bound_registry);
-    let profile = load_player_profile(world_dir, &bound_arc)?;
+    let profile = storage.load_player_profile(&bound_arc).map_err(|err| {
+        format_io_save_error("Failed to load player profile from world.redb", &err)
+    })?;
 
     let interactive = lifecycle.cam_state.interactive;
     let look_sensitivity = lifecycle.cam_state.look_sensitivity;
@@ -1971,8 +1972,10 @@ mod tests {
         step_until_world_settled(&mut app);
         {
             let world = app.world_mut();
+            let reg = Arc::clone(&world.resource::<BaseContentRegistry>().0);
             let mut inv = world.resource_mut::<PlayerInventory>();
             inv.profile.play_mode = PlayMode::Creative;
+            assert_eq!(inv.profile.inventory.add_item("core:brick", 14, &reg), 0);
             let _ = inv.profile.dock.bind_type(
                 0,
                 "core:grass",
@@ -1981,6 +1984,16 @@ mod tests {
                     world::PlacementShape::Single,
                     1,
                     0,
+                ),
+            );
+            let _ = inv.profile.dock.bind_type(
+                2,
+                "core:brick",
+                world::PlacementContext::new(
+                    world::MaterialForm::Block,
+                    world::PlacementShape::Wall,
+                    2,
+                    1,
                 ),
             );
             world.resource_mut::<PlayerState>().mode = crate::player::MoveMode::Fly;
@@ -2048,6 +2061,10 @@ mod tests {
             assert_eq!(world.resource::<WorldSyncState>().visible_mesh_count(), 0);
             assert_eq!(world.resource::<TitleState>().worlds[0].dir_name, "world-1");
             assert!(world.resource::<TitleState>().worlds[0].is_healthy());
+            assert!(
+                !guard.0.join("world-1").join("player.toml").exists(),
+                "保存并退回标题后磁盘不得生成 player.toml"
+            );
         }
 
         // 3. 创建并进入世界 B (seed="b")，断言不含世界 A 的砖块。
@@ -2137,6 +2154,19 @@ mod tests {
             BlockId(1)
         );
         assert!((app.world().resource::<CameraState>().yaw - 0.42).abs() < 1e-5);
+        let restored_profile = &app.world().resource::<PlayerInventory>().profile;
+        assert_eq!(restored_profile.play_mode, PlayMode::Creative);
+        assert_eq!(restored_profile.inventory.total_count("core:brick"), 14);
+        assert_eq!(
+            restored_profile.dock.entry(2).unwrap().context,
+            world::PlacementContext::new(
+                world::MaterialForm::Block,
+                world::PlacementShape::Wall,
+                2,
+                1,
+            )
+        );
+        assert!(!guard.0.join("world-1").join("player.toml").exists());
     }
 
     #[test]
@@ -2352,9 +2382,9 @@ mod tests {
             GameMode::Paused
         );
 
-        // Inject real write failure on `player.toml.tmp` so Phase 1 fails.
-        let barrier = world_dir.join("player.toml.tmp");
-        fs::create_dir_all(&barrier).expect("create player.toml.tmp barrier");
+        // Inject real write failure on `world.meta.tmp` so Phase 1 atomic snapshot fails.
+        let barrier = world_dir.join("world.meta.tmp");
+        fs::create_dir_all(&barrier).expect("create world.meta.tmp barrier");
 
         click_menu(&mut app, MenuAction::SaveAndTitle);
 
@@ -2467,6 +2497,7 @@ mod tests {
             assert_eq!(inv.profile.inventory.instances().len(), 1);
             assert_eq!(inv.profile.inventory.instances()[0].count, 5);
             assert!((world.resource::<CameraState>().yaw - 0.63).abs() < 1e-5);
+            assert!(!world_dir.join("player.toml").exists());
         }
     }
 
@@ -2609,12 +2640,12 @@ mod tests {
         let guard = TempSavesGuard::new("missing_redb_ui");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
         let world_dir = world::create_world_dir(&guard.0, "vanished-db", 77, &base_reg).unwrap();
-        world::save_player_profile(&world_dir, &world::PlayerProfile::default()).unwrap();
+        assert!(!world_dir.join("player.toml").exists());
 
         // 1. 选档前已缺失 world.redb：标题列表必须直接标为 Faulted 且禁止游玩。
         let pre_missing =
             world::create_world_dir(&guard.0, "already-missing", 88, &base_reg).unwrap();
-        world::save_player_profile(&pre_missing, &world::PlayerProfile::default()).unwrap();
+        assert!(!pre_missing.join("player.toml").exists());
         fs::remove_file(pre_missing.join("world.redb")).unwrap();
 
         let (mut app, _) = setup_title_test_app(guard.0.clone());

@@ -1,11 +1,10 @@
-use std::{collections::HashSet, fs, io, path::Path};
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     content::{ContentRegistry, ItemDef, RecipeDef},
     placement::QuickAccessBar,
-    storage::write_atomic_bytes,
 };
 
 /// 默认空间背包列数（横向格数）。
@@ -13,11 +12,9 @@ pub const DEFAULT_INVENTORY_WIDTH: u8 = 10;
 /// 默认空间背包行数（纵向格数）。
 pub const DEFAULT_INVENTORY_HEIGHT: u8 = 8;
 
-const PLAYER_FILE: &str = "player.toml";
-const PLAYER_TMP_FILE: &str = "player.toml.tmp";
 const MAX_PERSISTED_DIM: u8 = 32;
 
-/// 单世界游玩模式（持久化至 `player.toml`，切换回 `Survival` 保留原 10×8 背包）。
+/// 单世界游玩模式（持久化至 `world.redb` 的 `player_state` 表，切换回 `Survival` 保留原 10×8 背包）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayMode {
@@ -504,7 +501,7 @@ impl SpatialInventory {
     }
 }
 
-/// 单个世界绑定的玩家状态（`./saves/<world>/player.toml`）。
+/// 单个世界绑定的玩家状态（持久化于 `world.redb` 的 `player_state` 表，与地形脏块单笔 ACID 提交）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlayerProfile {
     pub play_mode: PlayMode,
@@ -525,53 +522,72 @@ struct RawPlayerProfile {
     dock: QuickAccessBar,
 }
 
-impl PlayerProfile {
-    /// 从 TOML 字符串解析并校验背包坐标与非重叠不变量。
-    pub fn from_toml_str(text: &str, content: &ContentRegistry) -> Result<Self, String> {
-        let raw: RawPlayerProfile =
-            toml::from_str(text).map_err(|e| format!("Failed to parse player.toml: {e}"))?;
-        if raw.width == 0
-            || raw.height == 0
-            || raw.width > MAX_PERSISTED_DIM
-            || raw.height > MAX_PERSISTED_DIM
-        {
+fn parse_and_validate_raw(text: &str) -> Result<RawPlayerProfile, String> {
+    let raw: RawPlayerProfile =
+        toml::from_str(text).map_err(|e| format!("Failed to parse player profile: {e}"))?;
+    if raw.width == 0
+        || raw.height == 0
+        || raw.width > MAX_PERSISTED_DIM
+        || raw.height > MAX_PERSISTED_DIM
+    {
+        return Err(format!(
+            "Invalid player profile inventory dimensions {}x{}",
+            raw.width, raw.height
+        ));
+    }
+    if raw.next_instance_id == 0 {
+        return Err("player profile next_instance_id must be non-zero".to_owned());
+    }
+
+    let mut seen_ids = HashSet::with_capacity(raw.instances.len());
+    for inst in &raw.instances {
+        if inst.instance_id == 0 || inst.instance_id >= raw.next_instance_id {
             return Err(format!(
-                "Invalid player.toml inventory dimensions {}x{}",
-                raw.width, raw.height
+                "player profile instance ID {} out of range 1..{}",
+                inst.instance_id, raw.next_instance_id
             ));
         }
-        if raw.next_instance_id == 0 {
-            return Err("player.toml next_instance_id must be non-zero".to_owned());
+        if !seen_ids.insert(inst.instance_id) {
+            return Err(format!(
+                "Duplicate instance ID {} in player profile",
+                inst.instance_id
+            ));
         }
+        if inst.item_id.trim().is_empty() || inst.count == 0 {
+            return Err(format!(
+                "player profile instance {} has empty item_id or zero count",
+                inst.instance_id
+            ));
+        }
+        if inst.x >= raw.width || inst.y >= raw.height {
+            return Err(format!(
+                "player profile instance {} ('{}') origin ({}, {}) out of bounds {}x{}",
+                inst.instance_id, inst.item_id, inst.x, inst.y, raw.width, raw.height
+            ));
+        }
+    }
+    Ok(raw)
+}
+
+impl PlayerProfile {
+    /// 不依赖 `ContentRegistry` 的快速结构校验（供 `world.redb` 开库预检与只读诊断复用）。
+    pub(crate) fn validate_raw_toml_str(text: &str) -> Result<(), String> {
+        parse_and_validate_raw(text).map(|_| ())
+    }
+
+    /// 从 TOML 载荷解析并校验背包坐标、堆叠上限与非重叠不变量。
+    pub fn from_toml_str(text: &str, content: &ContentRegistry) -> Result<Self, String> {
+        let raw = parse_and_validate_raw(text)?;
 
         let mut inv = SpatialInventory::new(raw.width, raw.height);
         inv.next_instance_id = raw.next_instance_id;
-        let mut seen_ids = HashSet::with_capacity(raw.instances.len());
 
         for inst in raw.instances {
-            if inst.instance_id == 0 || inst.instance_id >= raw.next_instance_id {
-                return Err(format!(
-                    "player.toml instance ID {} out of range 1..{}",
-                    inst.instance_id, raw.next_instance_id
-                ));
-            }
-            if !seen_ids.insert(inst.instance_id) {
-                return Err(format!(
-                    "Duplicate instance ID {} in player.toml",
-                    inst.instance_id
-                ));
-            }
-            if inst.item_id.trim().is_empty() || inst.count == 0 {
-                return Err(format!(
-                    "player.toml instance {} has empty item_id or zero count",
-                    inst.instance_id
-                ));
-            }
             let (w, h) = match content.item_by_id(&inst.item_id) {
                 Some(def) => {
                     if inst.count > def.stack_limit {
                         return Err(format!(
-                            "player.toml instance {} ('{}') count {} exceeds limit {}",
+                            "player profile instance {} ('{}') count {} exceeds limit {}",
                             inst.instance_id, inst.item_id, inst.count, def.stack_limit
                         ));
                     }
@@ -581,7 +597,7 @@ impl PlayerProfile {
             };
             if !inv.can_place_rect(inst.x, inst.y, w, h, None, content) {
                 return Err(format!(
-                    "player.toml instance {} ('{}') at ({}, {}) size {}x{} is out of bounds or overlaps",
+                    "player profile instance {} ('{}') at ({}, {}) size {}x{} is out of bounds or overlaps",
                     inst.instance_id, inst.item_id, inst.x, inst.y, w, h
                 ));
             }
@@ -595,8 +611,18 @@ impl PlayerProfile {
         })
     }
 
-    /// 序列化为 `player.toml` 文本。
+    /// 序列化为 `world.redb` 权威玩家状态载荷（TOML 编码文本）。
     pub fn to_toml_string(&self) -> Result<String, String> {
+        if self.inventory.width == 0
+            || self.inventory.height == 0
+            || self.inventory.width > MAX_PERSISTED_DIM
+            || self.inventory.height > MAX_PERSISTED_DIM
+        {
+            return Err(format!(
+                "Invalid player profile inventory dimensions {}x{}",
+                self.inventory.width, self.inventory.height
+            ));
+        }
         let raw = RawPlayerProfile {
             play_mode: self.play_mode,
             width: self.inventory.width,
@@ -605,38 +631,8 @@ impl PlayerProfile {
             instances: self.inventory.instances.clone(),
             dock: self.dock.clone(),
         };
-        toml::to_string_pretty(&raw).map_err(|e| format!("Failed to serialize player.toml: {e}"))
+        toml::to_string_pretty(&raw).map_err(|e| format!("Failed to serialize player profile: {e}"))
     }
-}
-
-/// 读取指定世界目录中的 `player.toml`；老存档缺失该文件时优雅返回默认空 10×8 `Survival` 档案。
-pub fn load_player_profile(
-    world_dir: &Path,
-    content: &ContentRegistry,
-) -> Result<PlayerProfile, String> {
-    let path = world_dir.join(PLAYER_FILE);
-    match fs::read_to_string(&path) {
-        Ok(text) => PlayerProfile::from_toml_str(&text, content),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PlayerProfile::default()),
-        Err(err) => Err(format!("Failed to read '{}': {err}", path.display())),
-    }
-}
-
-/// 原子覆盖写入指定世界目录中的 `player.toml`（`player.toml.tmp` -> `sync_all` -> 替换）。
-pub fn save_player_profile(world_dir: &Path, profile: &PlayerProfile) -> Result<(), String> {
-    fs::create_dir_all(world_dir).map_err(|e| {
-        format!(
-            "Failed to create world directory '{}': {e}",
-            world_dir.display()
-        )
-    })?;
-    let text = profile.to_toml_string()?;
-    write_atomic_bytes(world_dir, PLAYER_TMP_FILE, PLAYER_FILE, text.as_bytes()).map_err(|e| {
-        format!(
-            "Failed to write '{}/{PLAYER_FILE}': {e}",
-            world_dir.display()
-        )
-    })
 }
 
 #[inline]
@@ -676,12 +672,16 @@ const fn rects_overlap(a: [u8; 4], b: [u8; 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{
+        fs,
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
     };
 
     use super::*;
-    use crate::content::MaterialForm;
+    use crate::{
+        content::MaterialForm,
+        storage::{WorldMeta, WorldStorage},
+    };
 
     struct TempDir(PathBuf);
 
@@ -924,18 +924,23 @@ mod tests {
     }
 
     #[test]
-    fn player_toml_roundtrip_missing_file_fallback_and_corruption_rejection() {
+    fn player_profile_redb_roundtrip_initial_default_and_corruption_rejection() {
         let reg = ContentRegistry::builtin_core();
-        let dir = TempDir::new("player_toml");
+        let dir = TempDir::new("player_redb");
 
-        // 1. 老存档无 player.toml 时优雅初始化空 10x8 Survival 档案。
-        let missing = load_player_profile(&dir.0, reg).expect("missing file fallback");
-        assert_eq!(missing.play_mode, PlayMode::Survival);
-        assert_eq!(missing.inventory.width(), 10);
-        assert_eq!(missing.inventory.height(), 8);
-        assert!(missing.inventory.instances().is_empty());
+        // 1. 新建 world.redb 时自动在库内初始化默认空 10x8 Survival 档案，绝不生成独立 player.toml。
+        let storage =
+            WorldStorage::create_new(&dir.0, WorldMeta::with_seed(42)).expect("create storage");
+        assert!(!dir.0.join("player.toml").exists());
+        let initial = storage
+            .load_player_profile(reg)
+            .expect("initial player profile");
+        assert_eq!(initial.play_mode, PlayMode::Survival);
+        assert_eq!(initial.inventory.width(), 10);
+        assert_eq!(initial.inventory.height(), 8);
+        assert!(initial.inventory.instances().is_empty());
 
-        // 2. 写入非默认位置、旋转、数量与 Creative 模式，落盘后重载完全一致。
+        // 2. 写入非默认位置、旋转、数量与 Creative 模式，单笔事务落盘后重载完全一致且零 player.toml。
         let mut profile = PlayerProfile {
             play_mode: PlayMode::Creative,
             inventory: SpatialInventory::default(),
@@ -948,12 +953,17 @@ mod tests {
             MoveOutcome::Moved
         );
         profile.inventory.add_item("core:stone_pick", 1, reg);
-        save_player_profile(&dir.0, &profile).expect("save player.toml");
+        let meta = storage.meta();
+        storage
+            .commit_snapshot(meta, Some(&profile))
+            .expect("commit player profile to world.redb");
+        storage.flush_and_shutdown().expect("shutdown");
+        assert!(!dir.0.join("player.toml").exists());
 
-        let reloaded = load_player_profile(&dir.0, reg).expect("reload player.toml");
+        let reloaded = WorldStorage::read_player_profile(&dir.0, reg).expect("reload profile");
         assert_eq!(reloaded, profile);
 
-        // 3. 损坏/越界/重叠 TOML 必须严格拒绝。
+        // 3. 损坏/越界/重叠载荷必须严格拒绝。
         let bad_overlap = r#"
 play_mode = "survival"
 width = 4

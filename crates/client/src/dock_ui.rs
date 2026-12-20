@@ -1655,7 +1655,7 @@ mod tests {
     use bevy::input::mouse::MouseWheel;
     use bevy::window::{CursorOptions, PresentMode, WindowFocused, WindowResolution};
     use voxel::{BlockId, ChunkCoord, LocalPos};
-    use world::{CharacterState, VOXEL_SIZE_METERS, load_player_profile};
+    use world::{CharacterState, VOXEL_SIZE_METERS, WorldStorage};
 
     use super::*;
     use crate::camera::{CameraPlugin, FlyCamera, ViewConfig};
@@ -2167,7 +2167,8 @@ mod tests {
         press_key(&mut app, KeyCode::Escape);
         click_title_or_menu(&mut app, None, Some(MenuAction::SaveAndTitle));
         let reg = Arc::clone(&app.world().resource::<BaseContentRegistry>().0);
-        let saved = load_player_profile(&saves.0.join("world-1"), &reg).unwrap();
+        assert!(!saves.0.join("world-1").join("player.toml").exists());
+        let saved = WorldStorage::read_player_profile(saves.0.join("world-1"), &reg).unwrap();
         assert_eq!(saved.dock.active_slot(), 1);
         assert_eq!(
             saved.dock.entry(0).unwrap().context,

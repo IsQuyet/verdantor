@@ -178,7 +178,7 @@ pub struct ResolvedDockSlot<'a> {
     pub mining_speed: f32,
 }
 
-/// 纯引用快捷访问栏（默认 8 槽，持久化到 `player.toml`，供底部 Dock 与 M6.3c 轮盘共享）。
+/// 纯引用快捷访问栏（默认 8 槽，持久化至 `world.redb` 的 `player_state` 表，供底部 Dock 与 M6.3c 轮盘共享）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickAccessBar {
     slots: Vec<Option<DockEntry>>,
@@ -516,7 +516,7 @@ impl<'de> Deserialize<'de> for QuickAccessBar {
         let raw = RawQuickAccessBar::deserialize(deserializer)?;
         if raw.active_slot >= DEFAULT_DOCK_SLOTS {
             return Err(de::Error::custom(format!(
-                "player.toml dock active_slot {} out of range 0..{DEFAULT_DOCK_SLOTS}",
+                "player profile dock active_slot {} out of range 0..{DEFAULT_DOCK_SLOTS}",
                 raw.active_slot
             )));
         }
@@ -526,19 +526,19 @@ impl<'de> Deserialize<'de> for QuickAccessBar {
         for entry in raw.slots {
             if entry.slot >= DEFAULT_DOCK_SLOTS {
                 return Err(de::Error::custom(format!(
-                    "player.toml dock slot {} out of range 0..{DEFAULT_DOCK_SLOTS}",
+                    "player profile dock slot {} out of range 0..{DEFAULT_DOCK_SLOTS}",
                     entry.slot
                 )));
             }
             if !seen.insert(entry.slot) {
                 return Err(de::Error::custom(format!(
-                    "Duplicate dock slot {} in player.toml",
+                    "Duplicate dock slot {} in player profile",
                     entry.slot
                 )));
             }
             if entry.item_id.trim().is_empty() {
                 return Err(de::Error::custom(format!(
-                    "player.toml dock slot {} has empty item_id",
+                    "player profile dock slot {} has empty item_id",
                     entry.slot
                 )));
             }
@@ -554,7 +554,7 @@ impl<'de> Deserialize<'de> for QuickAccessBar {
                 DockTargetKind::ItemType => {
                     if entry.instance_id.is_some() {
                         return Err(de::Error::custom(format!(
-                            "player.toml dock slot {} item_type cannot specify instance_id",
+                            "player profile dock slot {} item_type cannot specify instance_id",
                             entry.slot
                         )));
                     }
@@ -563,7 +563,7 @@ impl<'de> Deserialize<'de> for QuickAccessBar {
                 DockTargetKind::Instance => {
                     let Some(inst_id) = entry.instance_id.filter(|&id| id > 0) else {
                         return Err(de::Error::custom(format!(
-                            "player.toml dock slot {} instance requires non-zero instance_id",
+                            "player profile dock slot {} instance requires non-zero instance_id",
                             entry.slot
                         )));
                     };
@@ -1098,8 +1098,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        MoveOutcome, PlayerProfile, StreamerConfig, TerrainConfig, TerrainGenerator,
-        load_player_profile, save_player_profile,
+        MoveOutcome, PlayerProfile, StreamerConfig, TerrainConfig, TerrainGenerator, WorldMeta,
+        WorldStorage,
     };
 
     fn setup_l0_streamer() -> WorldStreamer {
@@ -1515,10 +1515,10 @@ mod tests {
     }
 
     #[test]
-    fn player_toml_persists_dock_presets_and_keeps_m63a_backward_compatibility() {
+    fn player_redb_persists_dock_presets_and_keeps_m63a_backward_compatibility() {
         let reg = ContentRegistry::builtin_core();
 
-        // 1. M6.3a 无 dock 字段的 player.toml 必须优雅初始化 8 空槽 Dock。
+        // 1. M6.3a 无 dock 字段的历史玩家档案载荷必须优雅初始化 8 空槽 Dock。
         let legacy_m63a_toml = r#"
 play_mode = "survival"
 width = 10
@@ -1537,8 +1537,8 @@ rotated = false
         assert_eq!(legacy.dock, QuickAccessBar::default());
         assert_eq!(legacy.inventory.total_count("core:rock"), 15);
 
-        // 2. 完整写入多种 Dock 引用与独立预设后落盘往返完全一致。
-        let dir = std::env::temp_dir().join(format!("verdantor_dock_toml_{}", std::process::id()));
+        // 2. 完整写入多种 Dock 引用与独立预设后经 world.redb 落盘往返完全一致，且绝不生成 player.toml。
+        let dir = std::env::temp_dir().join(format!("verdantor_dock_redb_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut profile = PlayerProfile::default();
         profile.inventory.add_item("core:rock", 40, reg);
@@ -1568,12 +1568,21 @@ rotated = false
         ));
         assert!(profile.dock.select(3));
 
-        save_player_profile(&dir, &profile).expect("save with dock");
-        let reloaded = load_player_profile(&dir, reg).expect("reload with dock");
+        {
+            let storage =
+                WorldStorage::create_new(&dir, WorldMeta::with_seed(11)).expect("create storage");
+            let meta = storage.meta();
+            storage
+                .commit_snapshot(meta, Some(&profile))
+                .expect("save with dock");
+            storage.flush_and_shutdown().expect("shutdown");
+        }
+        assert!(!dir.join("player.toml").exists());
+        let reloaded = WorldStorage::read_player_profile(&dir, reg).expect("reload with dock");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(reloaded, profile);
 
-        // 2b. M6.3b 旧版 dock TOML（无 natural_mode 与 sculpt_* 字段）必须优雅反序列化为默认值；
+        // 2b. M6.3b 旧版 dock 载荷（无 natural_mode 与 sculpt_* 字段）必须优雅反序列化为默认值；
         //     含 Adaptive/Flatten 与 SculptContext 的 M6.3c 档完整往返一致。
         let legacy_m63b_toml = r#"
 play_mode = "survival"
@@ -1633,12 +1642,21 @@ rotation = 1
         ));
         profile_c.dock.entry_mut(4).unwrap().sculpt = SculptContext::new(SculptMode::Sharpen, 2, 2);
         profile_c.dock.select(4);
-        save_player_profile(&dir, &profile_c).expect("save m63c");
-        let reloaded_c = load_player_profile(&dir, reg).expect("reload m63c");
+        {
+            let storage =
+                WorldStorage::create_new(&dir, WorldMeta::with_seed(12)).expect("create m63c");
+            let meta = storage.meta();
+            storage
+                .commit_snapshot(meta, Some(&profile_c))
+                .expect("save m63c");
+            storage.flush_and_shutdown().expect("shutdown m63c");
+        }
+        assert!(!dir.join("player.toml").exists());
+        let reloaded_c = WorldStorage::read_player_profile(&dir, reg).expect("reload m63c");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(reloaded_c, profile_c);
 
-        // 3. 损坏/越界/重复 dock TOML 必须拒绝。
+        // 3. 损坏/越界/重复 dock 载荷必须拒绝。
         let bad_dock = r#"
 play_mode = "survival"
 width = 10

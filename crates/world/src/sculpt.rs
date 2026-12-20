@@ -31,7 +31,7 @@ pub enum SculptMode {
     Sharpen,
 }
 
-/// 绑定到 Dock 条目的塑形工具参数预设（向后兼容 `player.toml` 默认反序列化）。
+/// 绑定到 Dock 条目的塑形工具参数预设（向后兼容旧版玩家档案默认反序列化）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SculptContext {
     #[serde(default)]

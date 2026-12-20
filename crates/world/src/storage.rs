@@ -19,7 +19,7 @@ use redb::{
 };
 use voxel::{ChunkCoord, ChunkData};
 
-use crate::worldgen::TerrainConfig;
+use crate::{content::ContentRegistry, inventory::PlayerProfile, worldgen::TerrainConfig};
 
 pub(crate) const META_FILE: &str = "world.meta";
 const META_TMP_FILE: &str = "world.meta.tmp";
@@ -43,6 +43,10 @@ const META_SIZE: usize = 41;
 const CHUNK_RECORD_MAGIC: &[u8; 4] = b"VDCK";
 const CHUNK_RECORD_HEADER_SIZE: usize = 8;
 
+const PLAYER_RECORD_MAGIC: &[u8; 4] = b"VDPR";
+const PLAYER_FORMAT_VERSION: u32 = 1;
+const PLAYER_RECORD_HEADER_SIZE: usize = 12;
+
 const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const COALESCE_WINDOW: Duration = Duration::from_millis(250);
 const BATCH_FLUSH_CHUNKS: usize = 64;
@@ -51,6 +55,8 @@ const AUTO_COMPACT_MIN_BYTES: u64 = 2 * 1024 * 1024;
 const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("world_meta");
 const META_RECORD_KEY: &str = "world_meta";
 const WORLD_INSTANCE_ID_KEY: &str = "world_instance_id";
+const PLAYER_STATE_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("player_state");
+const PLAYER_STATE_KEY: &str = "local";
 const CHUNK_DIFFS_TABLE: TableDefinition<'_, [u8; 24], &[u8]> = TableDefinition::new("chunk_diffs");
 const COARSE_LOD_CACHE_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("coarse_lod_cache");
@@ -356,6 +362,8 @@ pub struct WorldStorageInspection {
     pub sidecar_meta: Option<WorldMeta>,
     pub db_meta: Option<WorldMeta>,
     pub meta_entries: u64,
+    pub player_state_entries: u64,
+    pub valid_player_state: bool,
     pub chunk_diff_entries: u64,
     pub valid_chunk_diffs: u64,
     pub reserved_coarse_lod_entries: u64,
@@ -378,9 +386,23 @@ struct PendingBatch {
     chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
 }
 
+type StoredIoError = (io::ErrorKind, String);
+type SnapshotOutcome = (u64, Result<(), StoredIoError>);
+
+struct SnapshotRequest {
+    id: u64,
+    encoded_meta: Vec<u8>,
+    encoded_player: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct SharedState {
     pending: VecDeque<PendingBatch>,
+    staged_player: Option<(u64, Vec<u8>)>,
+    next_player_seq: u64,
+    snapshot_req: Option<SnapshotRequest>,
+    next_snapshot_id: u64,
+    snapshot_result: Option<SnapshotOutcome>,
     next_seq: u64,
     flushed_seq: u64,
     flush_requested_seq: u64,
@@ -389,7 +411,7 @@ struct SharedState {
     shutdown: bool,
     discard_pending: bool,
     writer_exited: bool,
-    last_error: Option<(io::ErrorKind, String)>,
+    last_error: Option<StoredIoError>,
 }
 
 /// 零阻塞后台单写者脏区块持久化存储（基于纯 Rust 单文件 ACID `redb`，仅保存净差异 L0 Chunk）。
@@ -662,10 +684,38 @@ impl WorldStorage {
         WorldMeta::decode(&bytes)
     }
 
-    /// 先准备临时旁文件再提交 `world.redb` 权威元数据表，成功后再原子替换旁侧 `world.meta`。
-    pub fn save_meta(&self, meta: WorldMeta) -> io::Result<()> {
-        let _guard = self.meta_write_lock.lock().map_err(|_| lock_poisoned())?;
-        let encoded = meta.encode()?;
+    /// 以只读方式读取指定世界目录 `world.redb` 中的权威玩家状态（绝不修改数据库文件）。
+    pub fn read_player_profile(
+        dir: impl AsRef<Path>,
+        content: &ContentRegistry,
+    ) -> io::Result<PlayerProfile> {
+        let db_path = dir.as_ref().join(REDB_FILE);
+        let fs_meta = fs::symlink_metadata(&db_path)?;
+        if !fs_meta.is_file() || fs_meta.len() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupted or empty world.redb",
+            ));
+        }
+        let db = ReadOnlyDatabase::open(&db_path).map_err(|e| redb_err_to_io(e.into()))?;
+        let res = read_player_profile_from_readable(&db, content);
+        let close_res = db.close().map_err(|e| redb_err_to_io(e.into()));
+        let profile = res?;
+        close_res?;
+        Ok(profile)
+    }
+
+    /// 从当前已打开的 `world.redb` 加载权威玩家状态（优先命中未刷盘暂存快照以保持写后立读一致性；损坏或缺失时明确报错，绝不静默清空）。
+    pub fn load_player_profile(&self, content: &ContentRegistry) -> io::Result<PlayerProfile> {
+        {
+            let state = self.shared.lock().map_err(|_| lock_poisoned())?;
+            if let Some((_, raw)) = state.staged_player.as_ref() {
+                let text = decode_player_record_toml(raw)?;
+                return PlayerProfile::from_toml_str(text, content)
+                    .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg));
+            }
+        }
+
         ensure_db_ready(
             &self.db_path,
             &self.db,
@@ -675,27 +725,138 @@ impl WorldStorage {
             self.authoritative_identity,
         )?;
 
-        let tmp_path = write_synced_temp_file(&self.dir, META_TMP_FILE, &encoded)?;
-        let dst_path = self.dir.join(META_FILE);
-
-        {
-            let db_guard = self.db.read().map_err(|_| lock_poisoned())?;
+        let decoded: Result<PlayerProfile, Result<redb::Error, io::Error>> = (|| {
+            let db_guard = self.db.read().map_err(|_| Err(lock_poisoned()))?;
             let db = db_guard
                 .as_ref()
-                .ok_or_else(|| io::Error::other("world.redb closed"))?;
-            if let Err(err) = write_db_meta(db, &encoded) {
-                drop(db_guard);
-                let _ = fs::remove_file(&tmp_path);
-                if is_redb_io_latch(&err) {
+                .ok_or_else(|| Err(io::Error::other("world.redb closed")))?;
+            read_player_profile_from_db_inner(db, content)
+        })();
+
+        match decoded {
+            Ok(profile) => Ok(profile),
+            Err(Ok(redb_err)) => {
+                if is_redb_io_latch(&redb_err) {
                     self.needs_reopen.store(true, Ordering::Release);
                 }
-                return Err(redb_err_to_io(err));
+                Err(redb_err_to_io(redb_err))
+            }
+            Err(Err(io_err)) => Err(io_err),
+        }
+    }
+
+    /// 零阻塞暂存最新玩家状态快照，与待刷盘地形脏块在下一笔 `redb::WriteTransaction` 中同批原子提交。
+    pub fn stage_player_profile(&self, profile: &PlayerProfile) -> io::Result<()> {
+        let encoded = encode_player_record(profile)?;
+        let mut state = self.shared.lock().map_err(|_| lock_poisoned())?;
+        if state.writer_exited {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "storage writer thread has exited",
+            ));
+        }
+        state.next_player_seq += 1;
+        let seq = state.next_player_seq;
+        state.staged_player = Some((seq, encoded));
+        Ok(())
+    }
+
+    /// 单笔 `redb::WriteTransaction` 原子提交全部待落盘地形脏块、`WorldMeta`（含玩家位姿/朝向/移动模式）与可选 `PlayerProfile`（游玩模式/背包/快捷栏），并同步更新旁侧 `world.meta`。
+    ///
+    /// - 任一环节（准备旁侧临时文件、数据库事务写入或提交、故障块校验）失败时整笔回滚，
+    ///   绝不出现地形与玩家状态分裂导致的物品复制或丢失。
+    pub fn commit_snapshot(
+        &self,
+        meta: WorldMeta,
+        player: Option<&PlayerProfile>,
+    ) -> io::Result<()> {
+        let _guard = self.meta_write_lock.lock().map_err(|_| lock_poisoned())?;
+        let encoded_meta = meta.encode()?;
+        let encoded_player = match player {
+            Some(p) => Some(encode_player_record(p)?),
+            None => None,
+        };
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::other("world.redb closed"));
+        }
+        {
+            let state = self.shared.lock().map_err(|_| lock_poisoned())?;
+            if state.writer_exited {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "storage writer thread has exited",
+                ));
             }
         }
 
-        replace_file(&tmp_path, &dst_path)?;
+        let tmp_path =
+            write_synced_temp_file(&self.dir, META_TMP_FILE, &encoded_meta).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("world.meta sidecar write failed: {err}"),
+                )
+            })?;
+        let dst_path = self.dir.join(META_FILE);
+
+        let req_id = {
+            let mut state = self.shared.lock().map_err(|_| lock_poisoned())?;
+            if state.writer_exited {
+                drop(state);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "storage writer thread has exited",
+                ));
+            }
+            state.next_snapshot_id += 1;
+            let id = state.next_snapshot_id;
+            state.snapshot_req = Some(SnapshotRequest {
+                id,
+                encoded_meta,
+                encoded_player,
+            });
+            state.snapshot_result = None;
+            self.cvar.notify_all();
+            id
+        };
+
+        let commit_res = {
+            let mut state = self.shared.lock().map_err(|_| lock_poisoned())?;
+            while state
+                .snapshot_result
+                .as_ref()
+                .is_none_or(|(id, _)| *id != req_id)
+                && !state.writer_exited
+            {
+                state = self.cvar.wait(state).map_err(|_| lock_poisoned())?;
+            }
+            match state.snapshot_result.take() {
+                Some((id, res)) if id == req_id => res,
+                _ => Err((
+                    io::ErrorKind::BrokenPipe,
+                    "storage writer thread exited before completing snapshot commit".to_owned(),
+                )),
+            }
+        };
+
+        if let Err((kind, msg)) = commit_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(io::Error::new(kind, msg));
+        }
+
         *self.meta.lock().map_err(|_| lock_poisoned())? = meta;
+        replace_file(&tmp_path, &dst_path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("world.meta sidecar replace failed: {err}"),
+            )
+        })?;
         Ok(())
+    }
+
+    /// 先准备临时旁文件再单笔提交 `world.redb` 权威元数据表（与待落盘脏块同事务），成功后再原子替换旁侧 `world.meta`。
+    pub fn save_meta(&self, meta: WorldMeta) -> io::Result<()> {
+        self.commit_snapshot(meta, None)
     }
 
     /// 零阻塞标记 L0 脏区块（主线程仅做内存插入与唤醒后台单写者；若为已知不可读故障块则拒绝覆写）。
@@ -1027,11 +1188,21 @@ impl WorldStorage {
         self.join_writer()
     }
 
-    /// 立即丢弃未刷盘脏块队列并退出后台写者线程（不刷盘、不紧凑重整），供显式“放弃并返回标题”使用。
+    /// 立即丢弃未刷盘脏块队列与暂存玩家状态并退出后台写者线程（不刷盘、不紧凑重整），供显式“放弃并返回标题”使用。
     pub fn shutdown_without_flush(&self) {
         if let Ok(mut state) = self.shared.lock() {
             state.discard_pending = true;
             state.pending.clear();
+            state.staged_player = None;
+            if let Some(snap) = state.snapshot_req.take() {
+                state.snapshot_result = Some((
+                    snap.id,
+                    Err((
+                        io::ErrorKind::BrokenPipe,
+                        "storage writer thread discarded pending writes".to_owned(),
+                    )),
+                ));
+            }
             state.compact_requested = false;
             state.shutdown = true;
             self.cvar.notify_all();
@@ -1134,6 +1305,28 @@ fn inspect_readable_db(
         anomalies.push("sidecar world.meta differs from world_meta table".to_owned());
     }
 
+    let mut player_state_entries = 0_u64;
+    let mut valid_player_state = false;
+    match read_txn.open_table(PLAYER_STATE_TABLE) {
+        Ok(table) => {
+            player_state_entries = table.len().map_err(|e| redb_err_to_io(e.into()))?;
+            match table
+                .get(PLAYER_STATE_KEY)
+                .map_err(|e| redb_err_to_io(e.into()))?
+            {
+                Some(val) => match decode_player_record_toml(val.value()) {
+                    Ok(_) => valid_player_state = true,
+                    Err(err) => anomalies.push(format!("corrupt db player_state record: {err}")),
+                },
+                None => anomalies.push("missing db player_state record".to_owned()),
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            anomalies.push("missing player_state table".to_owned());
+        }
+        Err(err) => return Err(redb_err_to_io(err.into())),
+    }
+
     let mut chunk_diff_entries = 0_u64;
     let mut valid_chunk_diffs = 0_u64;
     let mut corrupt_chunks = Vec::new();
@@ -1170,6 +1363,8 @@ fn inspect_readable_db(
         sidecar_meta,
         db_meta,
         meta_entries,
+        player_state_entries,
+        valid_player_state,
         chunk_diff_entries,
         valid_chunk_diffs,
         reserved_coarse_lod_entries,
@@ -1267,6 +1462,25 @@ fn validate_readable_schema(
             ));
         }
     }
+    let player_table = read_txn
+        .open_table(PLAYER_STATE_TABLE)
+        .map_err(|e| match e {
+            redb::TableError::TableDoesNotExist(_) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                "existing world.redb is missing player_state table",
+            ),
+            other => redb_err_to_io(other.into()),
+        })?;
+    let player_val = player_table
+        .get(PLAYER_STATE_KEY)
+        .map_err(|e| redb_err_to_io(e.into()))?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "existing world.redb is missing player_state record",
+            )
+        })?;
+    let _ = decode_player_record_toml(player_val.value())?;
     read_txn
         .open_table(CHUNK_DIFFS_TABLE)
         .map_err(|e| match e {
@@ -1429,6 +1643,7 @@ fn rollback_created_files(
 
 fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Result<[u8; 16]> {
     let instance_id = generate_world_instance_id();
+    let encoded_player = encode_player_record(&PlayerProfile::default())?;
     let write_txn = db.begin_write().map_err(|e| redb_err_to_io(e.into()))?;
     {
         let mut meta_table = write_txn
@@ -1440,6 +1655,12 @@ fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Result<[u8; 16]
         meta_table
             .insert(WORLD_INSTANCE_ID_KEY, instance_id.as_slice())
             .map_err(|e| redb_err_to_io(e.into()))?;
+        let mut player_table = write_txn
+            .open_table(PLAYER_STATE_TABLE)
+            .map_err(|e| redb_err_to_io(e.into()))?;
+        player_table
+            .insert(PLAYER_STATE_KEY, encoded_player.as_slice())
+            .map_err(|e| redb_err_to_io(e.into()))?;
         let _chunks_table = write_txn
             .open_table(CHUNK_DIFFS_TABLE)
             .map_err(|e| redb_err_to_io(e.into()))?;
@@ -1448,14 +1669,94 @@ fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Result<[u8; 16]
     Ok(instance_id)
 }
 
-fn write_db_meta(db: &Database, encoded: &[u8]) -> Result<(), redb::Error> {
-    let write_txn = db.begin_write()?;
-    {
-        let mut table = write_txn.open_table(META_TABLE)?;
-        table.insert(META_RECORD_KEY, encoded)?;
+fn encode_player_record(profile: &PlayerProfile) -> io::Result<Vec<u8>> {
+    let toml_text = profile
+        .to_toml_string()
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    let payload = toml_text.as_bytes();
+    let mut out = Vec::with_capacity(PLAYER_RECORD_HEADER_SIZE + payload.len());
+    out.extend_from_slice(PLAYER_RECORD_MAGIC);
+    out.extend_from_slice(&PLAYER_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&[0_u8; 4]);
+    out.extend_from_slice(payload);
+    let crc = crc32_update(
+        crc32_update(crc32(PLAYER_STATE_KEY.as_bytes()), &out[0..8]),
+        payload,
+    );
+    out[8..12].copy_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+fn decode_player_record_toml(bytes: &[u8]) -> io::Result<&str> {
+    if bytes.len() < PLAYER_RECORD_HEADER_SIZE || &bytes[0..4] != PLAYER_RECORD_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid player_state record header",
+        ));
     }
-    write_txn.commit()?;
-    Ok(())
+    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    if version != PLAYER_FORMAT_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported player_state record version",
+        ));
+    }
+    let stored_crc = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+    let payload = &bytes[PLAYER_RECORD_HEADER_SIZE..];
+    let expected_crc = crc32_update(
+        crc32_update(crc32(PLAYER_STATE_KEY.as_bytes()), &bytes[0..8]),
+        payload,
+    );
+    if expected_crc != stored_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "player_state record CRC32 mismatch",
+        ));
+    }
+    let text = std::str::from_utf8(payload)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid player_state UTF-8"))?;
+    PlayerProfile::validate_raw_toml_str(text)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+    Ok(text)
+}
+
+fn read_player_profile_from_db_inner(
+    db: &impl ReadableDatabase,
+    content: &ContentRegistry,
+) -> Result<PlayerProfile, Result<redb::Error, io::Error>> {
+    let read_txn = db.begin_read().map_err(|e| Ok(e.into()))?;
+    let table = read_txn
+        .open_table(PLAYER_STATE_TABLE)
+        .map_err(|e| match e {
+            redb::TableError::TableDoesNotExist(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing player_state table in world.redb",
+            )),
+            other => Ok(other.into()),
+        })?;
+    let value = table
+        .get(PLAYER_STATE_KEY)
+        .map_err(|e| Ok(e.into()))?
+        .ok_or_else(|| {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing player_state record in world.redb",
+            ))
+        })?;
+    let text = decode_player_record_toml(value.value()).map_err(Err)?;
+    PlayerProfile::from_toml_str(text, content)
+        .map_err(|msg| Err(io::Error::new(io::ErrorKind::InvalidData, msg)))
+}
+
+fn read_player_profile_from_readable(
+    db: &impl ReadableDatabase,
+    content: &ContentRegistry,
+) -> io::Result<PlayerProfile> {
+    match read_player_profile_from_db_inner(db, content) {
+        Ok(profile) => Ok(profile),
+        Err(Ok(redb_err)) => Err(redb_err_to_io(redb_err)),
+        Err(Err(io_err)) => Err(io_err),
+    }
 }
 
 #[inline]
@@ -1569,9 +1870,44 @@ fn reopen_db_after_io_error(
     Ok(())
 }
 
+fn finish_discard_exit(
+    db: &Arc<RwLock<Option<Database>>>,
+    closed: &AtomicBool,
+    shared: &Arc<Mutex<SharedState>>,
+    cvar: &Arc<Condvar>,
+    in_flight_snapshot_id: Option<u64>,
+) {
+    let close_res = close_db(db, closed);
+    if let Ok(mut state) = shared.lock() {
+        if let Some(id) = in_flight_snapshot_id {
+            state.snapshot_result = Some((
+                id,
+                Err((
+                    io::ErrorKind::BrokenPipe,
+                    "storage writer thread discarded pending writes".to_owned(),
+                )),
+            ));
+        }
+        if let Some(snap) = state.snapshot_req.take() {
+            state.snapshot_result = Some((
+                snap.id,
+                Err((
+                    io::ErrorKind::BrokenPipe,
+                    "storage writer thread discarded pending writes".to_owned(),
+                )),
+            ));
+        }
+        if let Err(err) = close_res {
+            state.last_error = Some((err.kind(), err.to_string()));
+        }
+        state.writer_exited = true;
+        cvar.notify_all();
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "后台写者线程协调批处理落盘、PreviousIo 重开恢复与优雅关闭信号"
+    reason = "后台写者线程协调批处理落盘、玩家与元数据单事务提交、PreviousIo 重开恢复与优雅关闭信号"
 )]
 fn writer_loop(
     db_path: PathBuf,
@@ -1587,12 +1923,13 @@ fn writer_loop(
     let mut encoded_scratch: Vec<([u8; 24], Vec<u8>)> = Vec::new();
 
     loop {
-        let (batches, batch_max_seq, do_compact, do_shutdown) = {
+        let (batches, batch_max_seq, snapshot, staged_player, do_compact, do_shutdown) = {
             let Ok(mut state) = shared.lock() else {
                 return;
             };
 
             while state.pending.is_empty()
+                && state.snapshot_req.is_none()
                 && !state.shutdown
                 && !state.compact_requested
                 && !state.discard_pending
@@ -1605,19 +1942,13 @@ fn writer_loop(
 
             if state.discard_pending {
                 drop(state);
-                let close_res = close_db(&db, &closed);
-                if let Ok(mut state) = shared.lock() {
-                    if let Err(err) = close_res {
-                        state.last_error = Some((err.kind(), err.to_string()));
-                    }
-                    state.writer_exited = true;
-                    cvar.notify_all();
-                }
+                finish_discard_exit(&db, &closed, &shared, &cvar, None);
                 return;
             }
 
             let pending_chunks: usize = state.pending.iter().map(|b| b.chunks.len()).sum();
             if pending_chunks > 0
+                && state.snapshot_req.is_none()
                 && !state.shutdown
                 && !state.compact_requested
                 && !state.discard_pending
@@ -1625,7 +1956,8 @@ fn writer_loop(
                 && pending_chunks < BATCH_FLUSH_CHUNKS
             {
                 let deadline = Instant::now() + COALESCE_WINDOW;
-                while !state.shutdown
+                while state.snapshot_req.is_none()
+                    && !state.shutdown
                     && !state.compact_requested
                     && !state.discard_pending
                     && state.flush_requested_seq <= state.flushed_seq
@@ -1647,24 +1979,28 @@ fn writer_loop(
 
             if state.discard_pending {
                 drop(state);
-                let close_res = close_db(&db, &closed);
-                if let Ok(mut state) = shared.lock() {
-                    if let Err(err) = close_res {
-                        state.last_error = Some((err.kind(), err.to_string()));
-                    }
-                    state.writer_exited = true;
-                    cvar.notify_all();
-                }
+                finish_discard_exit(&db, &closed, &shared, &cvar, None);
                 return;
             }
 
             let batches: Vec<PendingBatch> = state.pending.iter().cloned().collect();
             let max_seq = batches.last().map_or(state.flushed_seq, |b| b.seq);
+            let snapshot = state.snapshot_req.take();
+            let staged_player = state.staged_player.clone();
 
-            (batches, max_seq, state.compact_requested, state.shutdown)
+            (
+                batches,
+                max_seq,
+                snapshot,
+                staged_player,
+                state.compact_requested,
+                state.shutdown,
+            )
         };
 
-        if !batches.is_empty() {
+        if !batches.is_empty() || snapshot.is_some() {
+            let staged_player_seq = staged_player.as_ref().map(|(seq, _)| *seq);
+            let staged_player_bytes = staged_player.as_ref().map(|(_, bytes)| bytes.as_slice());
             let write_res = flush_batch(
                 &db_path,
                 expected_identity,
@@ -1673,6 +2009,8 @@ fn writer_loop(
                 &closed,
                 &disk,
                 &batches,
+                snapshot.as_ref(),
+                staged_player_bytes,
                 &mut encoded_scratch,
             );
             encoded_scratch.clear();
@@ -1683,44 +2021,79 @@ fn writer_loop(
                     if let Ok(mut state) = shared.lock() {
                         if state.discard_pending {
                             drop(state);
-                            let close_res = close_db(&db, &closed);
-                            if let Ok(mut state) = shared.lock() {
-                                if let Err(err) = close_res {
-                                    state.last_error = Some((err.kind(), err.to_string()));
-                                }
-                                state.writer_exited = true;
-                                cvar.notify_all();
-                            }
+                            finish_discard_exit(
+                                &db,
+                                &closed,
+                                &shared,
+                                &cvar,
+                                snapshot.as_ref().map(|s| s.id),
+                            );
                             return;
                         }
-                        while state
-                            .pending
-                            .front()
-                            .is_some_and(|b| b.seq <= batch_max_seq)
-                        {
-                            state.pending.pop_front();
+                        if outcome.snapshot_aborted {
+                            state
+                                .pending
+                                .retain(|b| !outcome.faulted_batch_seqs.contains(&b.seq));
+                            if let Some(snap) = snapshot {
+                                let reason = outcome
+                                    .rejected_reason
+                                    .unwrap_or_else(|| "faulted chunk in snapshot".to_owned());
+                                state.snapshot_result =
+                                    Some((snap.id, Err((io::ErrorKind::InvalidData, reason))));
+                            }
+                            cvar.notify_all();
+                        } else {
+                            while state
+                                .pending
+                                .front()
+                                .is_some_and(|b| b.seq <= batch_max_seq)
+                            {
+                                state.pending.pop_front();
+                            }
+                            if outcome.player_committed
+                                && let Some(committed_seq) = staged_player_seq
+                                && state
+                                    .staged_player
+                                    .as_ref()
+                                    .is_some_and(|(seq, _)| *seq <= committed_seq)
+                            {
+                                state.staged_player = None;
+                            }
+                            state.flushed_seq = state.flushed_seq.max(batch_max_seq);
+                            flushed_seq_atomic.store(state.flushed_seq, Ordering::Release);
+                            if let Some(snap) = snapshot {
+                                state.snapshot_result = Some((snap.id, Ok(())));
+                            } else if let Some(reason) = outcome.rejected_reason {
+                                state.last_error = Some((io::ErrorKind::InvalidData, reason));
+                            }
+                            cvar.notify_all();
                         }
-                        if let Some(reason) = outcome.rejected_reason {
-                            state.last_error = Some((io::ErrorKind::InvalidData, reason));
-                        }
-                        state.flushed_seq = state.flushed_seq.max(batch_max_seq);
-                        flushed_seq_atomic.store(state.flushed_seq, Ordering::Release);
-                        cvar.notify_all();
                     }
                 }
                 Err(err) => {
                     if let Ok(mut state) = shared.lock() {
                         if state.discard_pending {
                             drop(state);
-                            let _ = close_db(&db, &closed);
-                            if let Ok(mut state) = shared.lock() {
-                                state.writer_exited = true;
-                                cvar.notify_all();
-                            }
+                            finish_discard_exit(
+                                &db,
+                                &closed,
+                                &shared,
+                                &cvar,
+                                snapshot.as_ref().map(|s| s.id),
+                            );
                             return;
                         }
-                        state.last_error = Some((err.kind(), err.to_string()));
+                        if let Some(snap) = snapshot {
+                            state.snapshot_result =
+                                Some((snap.id, Err((err.kind(), err.to_string()))));
+                        } else {
+                            state.last_error = Some((err.kind(), err.to_string()));
+                        }
                         if state.shutdown {
+                            if let Some(pending_snap) = state.snapshot_req.take() {
+                                state.snapshot_result =
+                                    Some((pending_snap.id, Err((err.kind(), err.to_string()))));
+                            }
                             drop(state);
                             let _ = close_db(&db, &closed);
                             if let Ok(mut state) = shared.lock() {
@@ -1730,7 +2103,9 @@ fn writer_loop(
                             return;
                         }
                         cvar.notify_all();
-                        let _ = cvar.wait_timeout(state, Duration::from_millis(50));
+                        if !state.pending.is_empty() && state.snapshot_req.is_none() {
+                            let _ = cvar.wait_timeout(state, Duration::from_millis(50));
+                        }
                     }
                     continue;
                 }
@@ -1738,14 +2113,7 @@ fn writer_loop(
         }
 
         if shared.lock().is_ok_and(|s| s.discard_pending) {
-            let close_res = close_db(&db, &closed);
-            if let Ok(mut state) = shared.lock() {
-                if let Err(err) = close_res {
-                    state.last_error = Some((err.kind(), err.to_string()));
-                }
-                state.writer_exited = true;
-                cvar.notify_all();
-            }
+            finish_discard_exit(&db, &closed, &shared, &cvar, None);
             return;
         }
 
@@ -1769,7 +2137,9 @@ fn writer_loop(
         }
 
         if do_shutdown {
-            let can_exit = shared.lock().is_ok_and(|state| state.pending.is_empty());
+            let can_exit = shared
+                .lock()
+                .is_ok_and(|state| state.pending.is_empty() && state.snapshot_req.is_none());
             if can_exit {
                 let need_auto_compact = disk
                     .read()
@@ -1788,7 +2158,10 @@ fn writer_loop(
                 {
                     state.last_error = Some((err.kind(), err.to_string()));
                 }
-                if shared.lock().is_ok_and(|state| state.pending.is_empty()) {
+                if shared
+                    .lock()
+                    .is_ok_and(|state| state.pending.is_empty() && state.snapshot_req.is_none())
+                {
                     let close_res = close_db(&db, &closed);
                     if let Ok(mut state) = shared.lock() {
                         if let Err(err) = close_res {
@@ -1806,11 +2179,14 @@ fn writer_loop(
 
 struct FlushOutcome {
     rejected_reason: Option<String>,
+    faulted_batch_seqs: HashSet<u64>,
+    snapshot_aborted: bool,
+    player_committed: bool,
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "批处理提交需协调事务重开、已验证索引检查、FIFO 同批原子拒绝与指标更新"
+    reason = "单事务提交需协调重开恢复、脏块索引校验、元数据与玩家状态同批原子写入及指标更新"
 )]
 fn flush_batch(
     db_path: &Path,
@@ -1820,6 +2196,8 @@ fn flush_batch(
     closed: &AtomicBool,
     disk: &Arc<RwLock<DiskState>>,
     batches: &[PendingBatch],
+    snapshot: Option<&SnapshotRequest>,
+    staged_player: Option<&[u8]>,
     encoded_scratch: &mut Vec<([u8; 24], Vec<u8>)>,
 ) -> io::Result<FlushOutcome> {
     // 先确保句柄可用并清理重开后的旧验证态，再读取 verified_coords。
@@ -1844,24 +2222,29 @@ fn flush_batch(
     let mut newly_verified = Vec::new();
     let mut newly_faulted: Vec<(ChunkCoord, String)> = Vec::new();
     let mut committed_coords = Vec::new();
+    let mut faulted_batch_seqs = HashSet::new();
     let mut rejected_reason: Option<String> = None;
+    let mut snapshot_aborted = false;
+    let mut player_committed = false;
 
     let txn_res: Result<(), redb::Error> = (|| {
         let db_guard = db.read().map_err(|_| redb::Error::Io(lock_poisoned()))?;
         let db_ref = db_guard.as_ref().ok_or(redb::Error::DatabaseClosed)?;
         let write_txn = db_ref.begin_write()?;
-        {
+
+        if !batches.is_empty() {
             let mut table = write_txn.open_table(CHUNK_DIFFS_TABLE)?;
+            let mut valid_batches = Vec::with_capacity(batches.len());
             for batch in batches {
                 if let Some(reason) = batch
                     .chunks
                     .iter()
                     .find_map(|(coord, _)| local_faulted.get(coord).cloned())
                 {
+                    faulted_batch_seqs.insert(batch.seq);
                     rejected_reason.get_or_insert(reason);
                     continue;
                 }
-
                 let mut batch_failed: Option<String> = None;
                 for (coord, _) in &batch.chunks {
                     if !needs_disk_verify.contains(coord) || verified_or_written.contains(coord) {
@@ -1889,12 +2272,22 @@ fn flush_batch(
                         }
                     }
                 }
-
                 if let Some(reason) = batch_failed {
+                    faulted_batch_seqs.insert(batch.seq);
                     rejected_reason.get_or_insert(reason);
-                    continue;
+                } else {
+                    valid_batches.push(batch);
                 }
+            }
 
+            if snapshot.is_some() && !faulted_batch_seqs.is_empty() {
+                drop(table);
+                snapshot_aborted = true;
+                write_txn.abort()?;
+                return Ok(());
+            }
+
+            for batch in valid_batches {
                 encoded_scratch.clear();
                 encoded_scratch.reserve(batch.chunks.len());
                 for (coord, chunk) in &batch.chunks {
@@ -1911,7 +2304,24 @@ fn flush_batch(
                 }
             }
         }
-        if committed_coords.is_empty() {
+
+        if let Some(snap) = snapshot {
+            let mut meta_table = write_txn.open_table(META_TABLE)?;
+            meta_table.insert(META_RECORD_KEY, snap.encoded_meta.as_slice())?;
+        }
+
+        let player_bytes = match snapshot {
+            Some(snap) => snap.encoded_player.as_deref().or(staged_player),
+            None if rejected_reason.is_none() && !committed_coords.is_empty() => staged_player,
+            None => None,
+        };
+        if let Some(bytes) = player_bytes {
+            let mut player_table = write_txn.open_table(PLAYER_STATE_TABLE)?;
+            player_table.insert(PLAYER_STATE_KEY, bytes)?;
+            player_committed = true;
+        }
+
+        if committed_coords.is_empty() && snapshot.is_none() && !player_committed {
             write_txn.abort()?;
         } else {
             write_txn.commit()?;
@@ -1936,6 +2346,15 @@ fn flush_batch(
         return Err(redb_err_to_io(err));
     }
 
+    if snapshot_aborted {
+        return Ok(FlushOutcome {
+            rejected_reason,
+            faulted_batch_seqs,
+            snapshot_aborted: true,
+            player_committed: false,
+        });
+    }
+
     let db_bytes = fs::metadata(db_path).map_or(0, |m| m.len());
     let mut disk_guard = disk.write().map_err(|_| lock_poisoned())?;
     for coord in committed_coords {
@@ -1943,7 +2362,12 @@ fn flush_batch(
         disk_guard.verified_coords.insert(coord);
     }
     disk_guard.db_bytes = db_bytes;
-    Ok(FlushOutcome { rejected_reason })
+    Ok(FlushOutcome {
+        rejected_reason,
+        faulted_batch_seqs,
+        snapshot_aborted: false,
+        player_committed,
+    })
 }
 
 fn compact_db(
@@ -1996,12 +2420,7 @@ fn write_synced_temp_file(dir: &Path, tmp_name: &str, bytes: &[u8]) -> io::Resul
     Ok(tmp_path)
 }
 
-pub(crate) fn write_atomic_bytes(
-    dir: &Path,
-    tmp_name: &str,
-    dst_name: &str,
-    bytes: &[u8],
-) -> io::Result<()> {
+fn write_atomic_bytes(dir: &Path, tmp_name: &str, dst_name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp_path = write_synced_temp_file(dir, tmp_name, bytes)?;
     let dst_path = dir.join(dst_name);
     replace_file(&tmp_path, &dst_path)
@@ -2475,6 +2894,8 @@ mod tests {
         let inspection = inspect_world_storage(&dir.path).expect("inspect valid redb container");
         assert_eq!(inspection.db_bytes, db_len_before);
         assert_eq!(inspection.meta_entries, 2);
+        assert_eq!(inspection.player_state_entries, 1);
+        assert!(inspection.valid_player_state);
         assert_eq!(inspection.chunk_diff_entries, 2);
         assert_eq!(inspection.valid_chunk_diffs, 1);
         assert_eq!(inspection.corrupt_chunks.len(), 1);
@@ -3555,5 +3976,463 @@ mod tests {
         assert_eq!(verify.meta().seed, winning_seed);
         assert!(verify.load_chunk(coord).unwrap().is_some());
         verify.flush_and_shutdown().unwrap();
+    }
+
+    #[test]
+    fn commit_snapshot_atomically_commits_or_rolls_back_terrain_meta_and_player_on_backend_fault() {
+        use crate::{
+            MaterialForm, MoveOutcome, PlacementContext, PlacementShape, PlayMode, SculptContext,
+            SculptMode,
+        };
+
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct FaultableFileBackend {
+            inner: redb::backends::FileBackend,
+            fail_active: Arc<AtomicBool>,
+            /// 开启故障后允许先行落盘的数据页写入次数（用于模拟“写到一半/提交头前失败”），之后与 header(offset==0) 均返回 I/O 错误。
+            allow_partial_writes: Arc<AtomicUsize>,
+            partial_writes_done: Arc<AtomicUsize>,
+        }
+
+        impl StorageBackend for FaultableFileBackend {
+            fn len(&self) -> Result<u64, redb::BackendError> {
+                self.inner.len()
+            }
+            fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+                self.inner.read(offset, out)
+            }
+            fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+                self.inner.set_len(len)
+            }
+            fn sync_data(&self) -> Result<(), redb::BackendError> {
+                if self.fail_active.load(Ordering::Acquire) {
+                    return Err(redb::BackendError::Io(io::Error::other(
+                        "injected mid-commit sync_data fault",
+                    )));
+                }
+                self.inner.sync_data()
+            }
+            fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+                if self.fail_active.load(Ordering::Acquire) {
+                    if offset < 4096 {
+                        if self.partial_writes_done.load(Ordering::Acquire) > 0 {
+                            return Err(redb::BackendError::Io(io::Error::other(
+                                "injected mid-commit header write fault",
+                            )));
+                        }
+                    } else {
+                        let remaining = self.allow_partial_writes.load(Ordering::Acquire);
+                        if remaining == 0 {
+                            return Err(redb::BackendError::Io(io::Error::other(
+                                "injected mid-commit write fault",
+                            )));
+                        }
+                        self.allow_partial_writes
+                            .store(remaining - 1, Ordering::Release);
+                        self.partial_writes_done.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                self.inner.write(offset, data)
+            }
+        }
+
+        let reg = ContentRegistry::builtin_core();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let coord = ChunkCoord::new(0, 0, 0);
+        let voxel_idx = ChunkIndex::from_coords(4, 16, 4).unwrap();
+        let base_chunk = generator.generate_chunk(coord);
+
+        let chunk_v0 = {
+            let mut e = base_chunk.edit();
+            e.set_block(voxel_idx, brick_id());
+            Arc::new(e.finish())
+        };
+        let chunk_v1 = {
+            let mut e = chunk_v0.edit();
+            e.set_block(voxel_idx, BLOCK_AIR);
+            Arc::new(e.finish())
+        };
+
+        let mut profile_v0 = PlayerProfile::default();
+        assert_eq!(profile_v0.inventory.add_item("core:rock", 10, reg), 0);
+        assert!(profile_v0.dock.bind_type(
+            0,
+            "core:rock",
+            PlacementContext::new(MaterialForm::Block, PlacementShape::Wall, 2, 1),
+        ));
+        assert!(profile_v0.dock.select(0));
+
+        let mut profile_v1 = profile_v0.clone();
+        assert_eq!(profile_v1.inventory.add_item("core:brick", 1, reg), 0);
+        let brick_inst = profile_v1
+            .inventory
+            .instances()
+            .iter()
+            .find(|i| i.item_id == "core:brick")
+            .unwrap()
+            .instance_id;
+        assert_eq!(
+            profile_v1
+                .inventory
+                .move_or_merge(brick_inst, 6, 3, true, reg),
+            MoveOutcome::Moved
+        );
+        assert!(profile_v1.dock.bind_type(
+            2,
+            "core:brick",
+            PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
+        ));
+        profile_v1.dock.entry_mut(2).unwrap().sculpt =
+            SculptContext::new(SculptMode::Sharpen, 2, 2);
+        assert!(profile_v1.dock.select(2));
+        profile_v1.play_mode = PlayMode::Creative;
+
+        let make_meta = |base: WorldMeta, pos: [f32; 3], yp: [f32; 2], walk: bool| WorldMeta {
+            player_pos: pos,
+            player_yaw_pitch: yp,
+            walk_mode: walk,
+            ..base
+        };
+
+        // Case 1: 事务提交写到一半（部分数据页已写入，提交头前发生 I/O 错误）后放弃（模拟掉电/崩盘）-> 地形块、位姿、背包与快捷栏严格回滚到 V0，零复制零丢物。
+        let dir_abort = TempWorldDir::new("acid_rollback_abort");
+        let fail_abort = Arc::new(AtomicBool::new(false));
+        let allow_partial_abort = Arc::new(AtomicUsize::new(1));
+        let partial_done_abort = Arc::new(AtomicUsize::new(0));
+        let file_abort = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir_abort.path.join(REDB_FILE))
+            .unwrap();
+        let storage_abort = WorldStorage::create_with_backend(
+            &dir_abort.path,
+            WorldMeta::with_seed(generator.config().seed),
+            FaultableFileBackend {
+                inner: redb::backends::FileBackend::new(file_abort),
+                fail_active: Arc::clone(&fail_abort),
+                allow_partial_writes: Arc::clone(&allow_partial_abort),
+                partial_writes_done: Arc::clone(&partial_done_abort),
+            },
+        )
+        .unwrap();
+
+        let meta_v0 = make_meta(storage_abort.meta(), [10.0, 20.0, 30.0], [0.5, -0.1], true);
+        let meta_v1 = make_meta(storage_abort.meta(), [50.0, 60.0, 70.0], [1.2, -0.3], false);
+
+        storage_abort.mark_dirty(coord, Arc::clone(&chunk_v0));
+        storage_abort
+            .commit_snapshot(meta_v0.clone(), Some(&profile_v0))
+            .expect("commit V0");
+        assert!(!dir_abort.path.join("player.toml").exists());
+
+        // 触发 V1（挖掉硬砖 + 背包 +1 硬砖 + 位姿变化），并在 redb 事务写入中途注入故障。
+        fail_abort.store(true, Ordering::Release);
+        storage_abort.mark_dirty(coord, Arc::clone(&chunk_v1));
+        let err = storage_abort
+            .commit_snapshot(meta_v1.clone(), Some(&profile_v1))
+            .expect_err("mid-commit write fault must fail commit_snapshot");
+        assert!(err.to_string().contains("mid-commit") || err.kind() == io::ErrorKind::Other);
+        assert!(
+            partial_done_abort.load(Ordering::Acquire) >= 1,
+            "故障应在部分数据页已落盘后触发，证明 CoW 事务真正回滚"
+        );
+        assert_eq!(storage_abort.meta(), meta_v0);
+        assert_eq!(WorldStorage::read_meta(&dir_abort.path).unwrap(), meta_v0);
+        assert!(!dir_abort.path.join(META_TMP_FILE).exists());
+        assert!(!dir_abort.path.join("player.toml").exists());
+
+        // 模拟崩盘丢弃内存未落盘队列，重新打开（执行 redb CoW 崩溃恢复）验证全量回到 V0 一致快照。
+        storage_abort.shutdown_without_flush();
+
+        let reopened_abort = WorldStorage::open_existing(&dir_abort.path).expect("reopen rollback");
+        assert_eq!(reopened_abort.meta(), meta_v0);
+        assert_eq!(
+            reopened_abort.load_player_profile(reg).expect("profile V0"),
+            profile_v0
+        );
+        assert_eq!(
+            reopened_abort
+                .load_chunk(coord)
+                .unwrap()
+                .unwrap()
+                .get(voxel_idx)
+                .block,
+            brick_id(),
+            "回滚后地形硬砖必须保留（与背包 0 硬砖严格一致，绝不复制或丢失）"
+        );
+        assert!(!dir_abort.path.join("player.toml").exists());
+        reopened_abort.flush_and_shutdown().unwrap();
+
+        let inspect = inspect_world_storage(&dir_abort.path).expect("inspect after rollback");
+        assert!(inspect.anomalies.is_empty(), "{:?}", inspect.anomalies);
+        assert!(inspect.valid_player_state);
+
+        // Case 2: 中途故障解除后重试 commit_snapshot -> 重开句柄并在单笔事务内完整提交 V1。
+        let dir_retry = TempWorldDir::new("acid_rollback_retry");
+        let fail_retry = Arc::new(AtomicBool::new(false));
+        let allow_partial_retry = Arc::new(AtomicUsize::new(1));
+        let partial_done_retry = Arc::new(AtomicUsize::new(0));
+        let file_retry = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir_retry.path.join(REDB_FILE))
+            .unwrap();
+        let storage_retry = WorldStorage::create_with_backend(
+            &dir_retry.path,
+            WorldMeta::with_seed(generator.config().seed),
+            FaultableFileBackend {
+                inner: redb::backends::FileBackend::new(file_retry),
+                fail_active: Arc::clone(&fail_retry),
+                allow_partial_writes: Arc::clone(&allow_partial_retry),
+                partial_writes_done: Arc::clone(&partial_done_retry),
+            },
+        )
+        .unwrap();
+
+        let r_meta_v0 = make_meta(storage_retry.meta(), [10.0, 20.0, 30.0], [0.5, -0.1], true);
+        let r_meta_v1 = make_meta(storage_retry.meta(), [50.0, 60.0, 70.0], [1.2, -0.3], false);
+        storage_retry.mark_dirty(coord, Arc::clone(&chunk_v0));
+        storage_retry
+            .commit_snapshot(r_meta_v0.clone(), Some(&profile_v0))
+            .expect("commit retry V0");
+
+        fail_retry.store(true, Ordering::Release);
+        storage_retry.mark_dirty(coord, Arc::clone(&chunk_v1));
+        assert!(
+            storage_retry
+                .commit_snapshot(r_meta_v1.clone(), Some(&profile_v1))
+                .is_err()
+        );
+        assert_eq!(storage_retry.meta(), r_meta_v0);
+
+        fail_retry.store(false, Ordering::Release);
+        storage_retry
+            .commit_snapshot(r_meta_v1.clone(), Some(&profile_v1))
+            .expect("retry commit_snapshot must recover cleanly");
+        assert_eq!(storage_retry.pending_dirty_count(), 0);
+        storage_retry.flush_and_shutdown().unwrap();
+
+        let reopened_retry = WorldStorage::open_existing(&dir_retry.path).expect("reopen retry");
+        assert_eq!(reopened_retry.meta(), r_meta_v1);
+        assert_eq!(
+            reopened_retry.load_player_profile(reg).expect("profile V1"),
+            profile_v1
+        );
+        assert_eq!(
+            reopened_retry
+                .load_chunk(coord)
+                .unwrap()
+                .unwrap()
+                .get(voxel_idx)
+                .block,
+            BLOCK_AIR
+        );
+        assert!(!dir_retry.path.join("player.toml").exists());
+        reopened_retry.flush_and_shutdown().unwrap();
+    }
+
+    #[test]
+    fn corrupt_or_invalid_player_state_fails_loudly_without_wiping_or_corrupting_terrain() {
+        let dir = TempWorldDir::new("corrupt_player_state");
+        let reg = ContentRegistry::builtin_core();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let coord = ChunkCoord::new(0, 0, 0);
+        let voxel_idx = ChunkIndex::from_coords(5, 16, 5).unwrap();
+        let mut edited = generator.generate_chunk(coord);
+        {
+            let mut e = edited.edit();
+            e.set_block(voxel_idx, brick_id());
+            edited = e.finish();
+        }
+        let edited = Arc::new(edited);
+
+        let mut profile = PlayerProfile::default();
+        assert_eq!(profile.inventory.add_item("core:rock", 25, reg), 0);
+        {
+            let storage =
+                WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                    .unwrap();
+            let meta = storage.meta();
+            storage.mark_dirty(coord, Arc::clone(&edited));
+            storage.commit_snapshot(meta, Some(&profile)).unwrap();
+            storage.flush_and_shutdown().unwrap();
+        }
+
+        // 1. 注入损坏的 player_state 字节（坏魔数/CRC）：open_existing 与 read_player_profile 必须明确报错，
+        //    inspect 报告异常但地形记录仍完好，且绝不改写原数据库字节。
+        let corrupt_bytes = b"VDPR_CORRUPT_PAYLOAD".to_vec();
+        {
+            let db = Database::open(dir.path.join(REDB_FILE)).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(PLAYER_STATE_TABLE).unwrap();
+                t.insert(PLAYER_STATE_KEY, corrupt_bytes.as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let db_before = fs::read(dir.path.join(REDB_FILE)).unwrap();
+        let inspect_bad = inspect_world_storage(&dir.path).expect("inspect corrupt player");
+        assert!(!inspect_bad.valid_player_state);
+        assert_eq!(inspect_bad.valid_chunk_diffs, 1);
+        assert!(
+            inspect_bad
+                .anomalies
+                .iter()
+                .any(|a| a.contains("player_state")),
+            "anomalies={:?}",
+            inspect_bad.anomalies
+        );
+        assert_eq!(
+            WorldStorage::open_existing(&dir.path)
+                .err()
+                .expect("corrupt player_state must fail open_existing")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            WorldStorage::read_player_profile(&dir.path, reg)
+                .expect_err("corrupt player_state must fail read_player_profile")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            fs::read(dir.path.join(REDB_FILE)).unwrap(),
+            db_before,
+            "拒开坏玩家状态不得静默抹除或修改 world.redb"
+        );
+
+        // 2. 注入 CRC 合法且结构合法、但违反 ContentRegistry 语义（超 stack_limit）的记录：
+        //    load_player_profile 与 read_player_profile 必须明确报错，绝不静默返回空默认背包，且地形块完全可读。
+        let over_stack_toml = r#"
+play_mode = "survival"
+width = 10
+height = 8
+next_instance_id = 2
+
+[[instances]]
+instance_id = 1
+item_id = "core:rock"
+count = 999999
+x = 0
+y = 0
+rotated = false
+"#;
+        let payload = over_stack_toml.as_bytes();
+        let mut valid_crc_bad_sem = Vec::with_capacity(PLAYER_RECORD_HEADER_SIZE + payload.len());
+        valid_crc_bad_sem.extend_from_slice(PLAYER_RECORD_MAGIC);
+        valid_crc_bad_sem.extend_from_slice(&PLAYER_FORMAT_VERSION.to_le_bytes());
+        valid_crc_bad_sem.extend_from_slice(&[0_u8; 4]);
+        valid_crc_bad_sem.extend_from_slice(payload);
+        let crc = crc32_update(
+            crc32_update(crc32(PLAYER_STATE_KEY.as_bytes()), &valid_crc_bad_sem[0..8]),
+            payload,
+        );
+        valid_crc_bad_sem[8..12].copy_from_slice(&crc.to_le_bytes());
+        {
+            let db = Database::open(dir.path.join(REDB_FILE)).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(PLAYER_STATE_TABLE).unwrap();
+                t.insert(PLAYER_STATE_KEY, valid_crc_bad_sem.as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        {
+            let storage = WorldStorage::open_existing(&dir.path).unwrap();
+            assert_eq!(
+                storage
+                    .load_chunk(coord)
+                    .unwrap()
+                    .unwrap()
+                    .get(voxel_idx)
+                    .block,
+                brick_id(),
+                "玩家语义校验失败不得破坏地形数据"
+            );
+            assert_eq!(
+                storage
+                    .load_player_profile(reg)
+                    .expect_err("over-stack player state must fail loudly")
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            storage.flush_and_shutdown().unwrap();
+        }
+        assert_eq!(
+            WorldStorage::read_player_profile(&dir.path, reg)
+                .expect_err("over-stack player state must fail read_player_profile")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 3. 删除 player_state["local"] 记录：open_existing 必须报错而非静默重建默认档案。
+        {
+            let db = Database::open(dir.path.join(REDB_FILE)).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(PLAYER_STATE_TABLE).unwrap();
+                let _ = t.remove(PLAYER_STATE_KEY).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert_eq!(
+            WorldStorage::open_existing(&dir.path)
+                .err()
+                .expect("missing player_state record must fail open_existing")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn staged_player_profile_commits_atomically_with_background_chunk_flush() {
+        let dir = TempWorldDir::new("staged_player_flush");
+        let reg = ContentRegistry::builtin_core();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let coord = ChunkCoord::new(0, 0, 0);
+        let voxel_idx = ChunkIndex::from_coords(2, 16, 2).unwrap();
+        let mut edited = generator.generate_chunk(coord);
+        {
+            let mut e = edited.edit();
+            e.set_block(voxel_idx, brick_id());
+            edited = e.finish();
+        }
+
+        let mut profile = PlayerProfile::default();
+        assert_eq!(profile.inventory.add_item("core:brick", 7, reg), 0);
+
+        {
+            let storage =
+                WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
+                    .unwrap();
+            storage.mark_dirty(coord, Arc::new(edited));
+            storage.stage_player_profile(&profile).unwrap();
+            // 写后立读一致性：未刷盘前 load_player_profile 即可见最新暂存快照。
+            assert_eq!(storage.load_player_profile(reg).unwrap(), profile);
+            storage.flush().unwrap();
+            storage.flush_and_shutdown().unwrap();
+        }
+
+        assert!(!dir.path.join("player.toml").exists());
+        let reopened = WorldStorage::open_existing(&dir.path).unwrap();
+        assert_eq!(reopened.load_player_profile(reg).unwrap(), profile);
+        assert_eq!(
+            reopened
+                .load_chunk(coord)
+                .unwrap()
+                .unwrap()
+                .get(voxel_idx)
+                .block,
+            brick_id()
+        );
+        reopened.flush_and_shutdown().unwrap();
     }
 }

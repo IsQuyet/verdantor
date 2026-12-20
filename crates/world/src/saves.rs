@@ -970,6 +970,7 @@ mod tests {
         let world_dir = create_world_dir(&root.0, "fresh-world", 0xABCD_1234, reg).unwrap();
         assert!(world_dir.join(WORLD_META_FILE).is_file());
         assert!(world_dir.join(REDB_FILE).is_file());
+        assert!(!world_dir.join("player.toml").exists());
         assert!(fs::metadata(world_dir.join(REDB_FILE)).unwrap().len() > 0);
 
         let (_, health) = inspect_world_dir(&world_dir).expect("fresh world must be inspected");
@@ -993,23 +994,28 @@ mod tests {
             "{:?}",
             inspection.anomalies
         );
+        assert!(inspection.valid_player_state);
         assert_eq!(inspection.db_meta, inspection.sidecar_meta);
 
         let storage = WorldStorage::open_existing(&world_dir).expect("open newly created world");
         assert_eq!(storage.meta().seed, 0xABCD_1234);
         assert_eq!(storage.meta().natural_palette, reg.natural_palette());
         assert_eq!(storage.meta().block_palette, reg.block_palette());
+        assert_eq!(
+            storage.load_player_profile(reg).expect("initial player"),
+            crate::PlayerProfile::default()
+        );
         storage.flush_and_shutdown().unwrap();
     }
 
     #[test]
-    fn missing_redb_with_intact_meta_and_player_is_faulted_and_never_auto_recreated() {
+    fn missing_redb_with_intact_meta_and_legacy_artifact_is_faulted_and_never_auto_recreated() {
         let root = TempSavesDir::new("missing_redb");
         let reg = ContentRegistry::builtin_core();
 
         let world_dir = create_world_dir(&root.0, "lost-redb-world", 4242, reg).unwrap();
-        crate::save_player_profile(&world_dir, &crate::PlayerProfile::default())
-            .expect("write player.toml");
+        fs::write(world_dir.join("player.toml"), b"play_mode = \"survival\"\n")
+            .expect("write legacy player.toml artifact");
         let meta_before = fs::read(world_dir.join(WORLD_META_FILE)).unwrap();
         let player_before = fs::read(world_dir.join("player.toml")).unwrap();
 

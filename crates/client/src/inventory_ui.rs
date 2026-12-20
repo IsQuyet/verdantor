@@ -42,7 +42,7 @@ const CELL_INVALID_BORDER: Color = Color::srgba(0.95, 0.36, 0.36, 0.98);
 const RECIPE_DISABLED_BG: Color = Color::srgba(0.09, 0.12, 0.16, 0.55);
 const RECIPE_DISABLED_BORDER: Color = Color::srgba(0.24, 0.28, 0.35, 0.45);
 
-/// 客户端单世界玩家背包与游玩模式资源（切世界时彻底重置并从 `player.toml` 加载）。
+/// 客户端单世界玩家背包与游玩模式资源（切世界时彻底重置并从 `world.redb` 加载）。
 #[derive(Resource, Debug, Clone, Default)]
 pub struct PlayerInventory {
     pub profile: PlayerProfile,
@@ -1099,7 +1099,7 @@ mod tests {
     use bevy::window::{CursorOptions, PresentMode, WindowFocused, WindowResolution};
     use bevy::winit::UpdateMode;
     use voxel::{BlockId, ChunkCoord, LocalPos};
-    use world::load_player_profile;
+    use world::WorldStorage;
 
     use super::*;
     use crate::camera::{CameraPlugin, ViewConfig};
@@ -1617,7 +1617,8 @@ mod tests {
             0
         );
         let reg = Arc::clone(&app.world().resource::<BaseContentRegistry>().0);
-        let saved_a = load_player_profile(&saves.0.join("world-1"), &reg).unwrap();
+        assert!(!saves.0.join("world-1").join("player.toml").exists());
+        let saved_a = WorldStorage::read_player_profile(saves.0.join("world-1"), &reg).unwrap();
         assert_eq!(saved_a.inventory.instances().len(), 1);
         assert_eq!(
             (

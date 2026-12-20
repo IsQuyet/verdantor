@@ -481,6 +481,19 @@ impl WorldStreamer {
         Ok(())
     }
 
+    /// 单笔 ACID 事务提交全部待落盘地形脏块、`WorldMeta`（含玩家位姿/朝向/移动模式）与可选 `PlayerProfile`（游玩模式/背包/快捷栏）。
+    pub fn save_snapshot(
+        &self,
+        meta: crate::storage::WorldMeta,
+        player: Option<&crate::inventory::PlayerProfile>,
+    ) -> std::io::Result<()> {
+        if let Some(storage) = self.storage.as_deref() {
+            storage.commit_snapshot(meta, player)?;
+            self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn is_chunk_faulted(&self, coord: ChunkCoord) -> bool {
         self.faulted_chunks.contains_key(&coord)
