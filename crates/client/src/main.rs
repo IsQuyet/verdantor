@@ -150,8 +150,8 @@ where
                      --radius <chunks>         基础视距半径（根网格半径，默认 8；L0-L4 有效半径 2048m）\n\
                      --lod-max <0..=4>         最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
                      --lod-quality <tier>      LOD 像素细分质量档位（low | med | high，默认 med）\n\
-                     --vsync <on|off>          垂直同步开关（交互默认 on，--bench-* 默认 off）\n\
-                     --max-fps <limit>         独立最大帧率上限（off/unlimited 或 15..=1000，交互默认 off；--bench-* 默认关闭，除非显式传入）\n\
+                     --vsync <on|off>          垂直同步开关（交互默认 on；--bench-* 强制 off，禁止传入 --vsync on）\n\
+                     --max-fps <limit>         独立最大帧率上限（off/unlimited 或 15..=1000，交互默认 off；--bench-* 强制不限帧，禁止传入限帧上限）\n\
                      --resolution <WxH>        指定窗口物理分辨率并切为 Windowed（例如 1920x1080、1280x720；省略时默认无边框全屏）\n\
                      --render-scale <pct>      覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀；交互与基准均生效）\n\
                      --aa <mode>               覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 smaa；交互与基准均生效）\n\
@@ -398,6 +398,19 @@ where
     let bench_count = u8::from(bench_scene) + u8::from(bench_edit) + u8::from(bench_persist);
     if bench_count > 1 {
         return Err("--bench-scene、--bench-edit 与 --bench-persist 不能同时指定".to_owned());
+    }
+    let is_bench = bench_count > 0;
+    if is_bench && vsync == Some(true) {
+        return Err(
+            "--vsync on 不能与 --bench-* 基准模式同时使用（基准模式统一要求关闭垂直同步以维持唯一不限帧基线）"
+                .to_owned(),
+        );
+    }
+    if is_bench && max_fps.is_some_and(MaxFps::is_capped) {
+        return Err(
+            "--max-fps 限帧参数不能与 --bench-* 基准模式同时使用（基准模式统一要求 off/unlimited 不限帧基线）"
+                .to_owned(),
+        );
     }
     if bench_max_throughput && !bench_scene {
         return Err("--bench-max-throughput 仅可与 --bench-scene 搭配使用".to_owned());
@@ -1047,14 +1060,19 @@ mod tests {
             resolve_present_mode(bench_default.vsync, true),
             PresentMode::AutoNoVsync
         );
-
-        let bench_on = parse_args_from(["--bench-persist", "--vsync", "on"])
+        let bench_explicit_off = parse_args_from(["--bench-persist", "--vsync", "off"])
             .unwrap()
             .unwrap();
         assert_eq!(
-            resolve_present_mode(bench_on.vsync, true),
-            PresentMode::AutoVsync
+            resolve_present_mode(bench_explicit_off.vsync, true),
+            PresentMode::AutoNoVsync
         );
+        for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {
+            assert!(
+                parse_args_from([bench_flag, "--vsync", "on"]).is_err(),
+                "must reject {bench_flag} with --vsync on"
+            );
+        }
 
         assert!(parse_args_from(["--vsync"]).is_err());
         assert!(parse_args_from(["--vsync", "adaptive"]).is_err());
@@ -1538,18 +1556,42 @@ mod tests {
             ));
         }
 
-        // 3. 显式传入 --max-fps 时才允许基准模式 opt-in 限帧。
-        let opted_in = parse_args_from(["--bench-scene", "--max-fps", "90"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolve_bench_max_fps(opted_in.max_fps),
-            MaxFps::from_option(Some(90))
+        // 3. 基准模式统一强制唯一不限帧基线：CLI 入口直接拒绝 --max-fps 限帧值与 --vsync on，
+        //    但允许显式传入 --max-fps off / unlimited（与唯一不限帧基线一致）。
+        for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {
+            for capped in ["60", "90", "120", "165"] {
+                assert!(
+                    parse_args_from([bench_flag, "--max-fps", capped]).is_err(),
+                    "must reject {bench_flag} --max-fps {capped}"
+                );
+            }
+            for uncapped in ["off", "unlimited"] {
+                let parsed = parse_args_from([bench_flag, "--max-fps", uncapped])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(resolve_bench_max_fps(parsed.max_fps), MaxFps::UNLIMITED);
+                assert!(matches!(
+                    resolve_bench_framepace_limiter(parsed.max_fps),
+                    Limiter::Off
+                ));
+            }
+        }
+        assert!(
+            parse_args_from([
+                "--bench-scene",
+                "--bench-profile",
+                "quick",
+                "--max-fps",
+                "60",
+            ])
+            .is_err(),
+            "quick bench profile must also reject --max-fps cap"
         );
-        assert!(limiter_eq(
-            &resolve_bench_framepace_limiter(opted_in.max_fps),
-            &Limiter::from_framerate(90.0)
-        ));
+        assert!(
+            parse_args_from(["--bench-scene", "--bench-profile", "quick", "--vsync", "on",])
+                .is_err(),
+            "quick bench profile must also reject --vsync on"
+        );
     }
 
     #[test]

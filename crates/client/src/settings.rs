@@ -458,6 +458,14 @@ pub fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
     parse_max_fps_str(raw).map_err(|err| format!("--max-fps: {err}"))
 }
 
+/// `settings.toml` 中 `max_fps` 字段的显式解析来源，避免按数值 60 误判合法配置与非法回退。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedMaxFpsField {
+    Omitted,
+    Valid(MaxFps),
+    InvalidFallback,
+}
+
 #[inline]
 pub(crate) fn limiter_eq(a: &Limiter, b: &Limiter) -> bool {
     match (a, b) {
@@ -540,24 +548,27 @@ impl UserSettings {
                 return (Self::default(), warnings);
             }
         };
-        let max_fps_override = if let Some(raw_max_fps) = table.remove("max_fps") {
-            match parse_max_fps_toml_value(&raw_max_fps) {
-                Ok(valid) => Some(valid),
+        let max_fps_field = match table.remove("max_fps") {
+            None => ParsedMaxFpsField::Omitted,
+            Some(raw_max_fps) => match parse_max_fps_toml_value(&raw_max_fps) {
+                Ok(valid) => ParsedMaxFpsField::Valid(valid),
                 Err(reason) => {
                     warnings.push(format!(
                         "{SETTINGS_FILE_NAME} 中的 max_fps 配置无效（{reason}），已安全回退至 {SAFE_INVALID_MAX_FPS_FALLBACK} FPS"
                     ));
-                    Some(MaxFps::SAFE_INVALID_FALLBACK)
+                    ParsedMaxFpsField::InvalidFallback
                 }
-            }
-        } else {
-            None
+            },
         };
         let settings = match toml::Value::Table(table).try_into::<Self>() {
             Ok(parsed) => {
                 let mut normalized = parsed.clamped();
-                if let Some(max_fps) = max_fps_override {
-                    normalized.max_fps = max_fps;
+                match max_fps_field {
+                    ParsedMaxFpsField::Omitted => {}
+                    ParsedMaxFpsField::Valid(max_fps) => normalized.max_fps = max_fps,
+                    ParsedMaxFpsField::InvalidFallback => {
+                        normalized.max_fps = MaxFps::SAFE_INVALID_FALLBACK;
+                    }
                 }
                 normalized
             }
@@ -566,7 +577,7 @@ impl UserSettings {
                     "解析 {SETTINGS_FILE_NAME} 字段失败（{err}），已回退默认设置"
                 ));
                 let mut fallback = Self::default();
-                if matches!(max_fps_override, Some(MaxFps::SAFE_INVALID_FALLBACK)) {
+                if matches!(max_fps_field, ParsedMaxFpsField::InvalidFallback) {
                     fallback.max_fps = MaxFps::SAFE_INVALID_FALLBACK;
                 }
                 fallback
@@ -2404,5 +2415,29 @@ mod tests {
         assert_eq!(disk_cfg.max_fps, MaxFps::SAFE_INVALID_FALLBACK);
         assert!(!disk_cfg.vsync);
         assert_eq!(disk_warnings.len(), 1);
+    }
+
+    #[test]
+    fn valid_max_fps_60_and_90_behave_identically_when_unrelated_toml_field_fails() {
+        // 无关字段解析失败触发整体回退时，合法 max_fps = 60 与合法 max_fps = 90 必须表现完全一致，
+        // 不得因 60 恰好等于 SAFE_INVALID_MAX_FPS_FALLBACK 而走入非法回退分支。
+        let (cfg_60, warn_60) = UserSettings::from_toml_str_with_warnings(
+            "max_fps = 60\ndisplay_mode = \"invalid_mode\"\n",
+        );
+        let (cfg_90, warn_90) = UserSettings::from_toml_str_with_warnings(
+            "max_fps = 90\ndisplay_mode = \"invalid_mode\"\n",
+        );
+        assert_eq!(cfg_60, UserSettings::default());
+        assert_eq!(cfg_90, UserSettings::default());
+        assert_eq!(cfg_60.max_fps, cfg_90.max_fps);
+        assert_eq!(warn_60.len(), 1);
+        assert_eq!(warn_90.len(), 1);
+
+        // 仅当 max_fps 本身非法时，即使无关字段同时损坏也仍保留安全回退 60 FPS 并输出两条告警。
+        let (cfg_bad, warn_bad) = UserSettings::from_toml_str_with_warnings(
+            "max_fps = \"bad\"\ndisplay_mode = \"invalid_mode\"\n",
+        );
+        assert_eq!(cfg_bad.max_fps, MaxFps::SAFE_INVALID_FALLBACK);
+        assert_eq!(warn_bad.len(), 2);
     }
 }

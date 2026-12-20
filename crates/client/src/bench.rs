@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,13 +10,13 @@ use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::core_pipeline::prepass::DepthPrepass;
 #[cfg(any(feature = "gpu-timing", test))]
 use bevy::diagnostic::DiagnosticsStore;
-use bevy::ecs::system::SystemParam;
+use bevy::ecs::system::{NonSendMarker, SystemParam};
 use bevy::prelude::*;
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
-use bevy::render::renderer::RenderAdapterInfo;
+use bevy::render::renderer::{RenderAdapter, RenderAdapterInfo, RenderInstance};
 use bevy::render::view::Msaa;
-use bevy::render::{ExtractSchedule, RenderApp};
+use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use bevy::window::{PresentMode, PrimaryWindow, WindowCloseRequested, WindowMode};
 use bevy_framepace::{FramepaceSettings, Limiter};
 
@@ -356,6 +356,148 @@ pub struct BenchOutcome {
     pub failure_codes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+enum ResolvedPresentMode {
+    #[default]
+    Unknown = 0,
+    Immediate = 1,
+    Mailbox = 2,
+    Fifo = 3,
+    FifoRelaxed = 4,
+}
+
+impl ResolvedPresentMode {
+    #[inline]
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Immediate,
+            2 => Self::Mailbox,
+            3 => Self::Fifo,
+            4 => Self::FifoRelaxed,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn from_debug_name(name: &str) -> Option<Self> {
+        match name {
+            "Immediate" => Some(Self::Immediate),
+            "Mailbox" => Some(Self::Mailbox),
+            "Fifo" => Some(Self::Fifo),
+            "FifoRelaxed" => Some(Self::FifoRelaxed),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Immediate => "Immediate",
+            Self::Mailbox => "Mailbox",
+            Self::Fifo => "Fifo",
+            Self::FifoRelaxed => "FifoRelaxed",
+        }
+    }
+
+    #[inline]
+    const fn is_known(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
+    #[inline]
+    const fn caps_frame_rate(self) -> Option<bool> {
+        match self {
+            Self::Immediate | Self::Mailbox => Some(false),
+            Self::Fifo | Self::FifoRelaxed => Some(true),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[inline]
+const fn encode_requested_present_mode(mode: PresentMode) -> u8 {
+    match mode {
+        PresentMode::AutoVsync => 1,
+        PresentMode::AutoNoVsync => 2,
+        PresentMode::Fifo => 3,
+        PresentMode::FifoRelaxed => 4,
+        PresentMode::Immediate => 5,
+        PresentMode::Mailbox => 6,
+    }
+}
+
+#[inline]
+const fn pack_resolved_present_mode(requested: PresentMode, resolved: ResolvedPresentMode) -> u8 {
+    (encode_requested_present_mode(requested) << 4) | (resolved as u8)
+}
+
+#[inline]
+const fn unpack_resolved_present_mode(packed: u8, requested: PresentMode) -> ResolvedPresentMode {
+    if (packed >> 4) == encode_requested_present_mode(requested) {
+        ResolvedPresentMode::from_u8(packed & 0x0f)
+    } else {
+        ResolvedPresentMode::Unknown
+    }
+}
+
+/// 严格对齐 `bevy_render-0.20.1/src/view/window/mod.rs:472-512` 的回退优先级，
+/// 根据 swapchain 实际支持的 `SurfaceCapabilities.present_modes` 计算生效的呈现模式。
+fn resolve_present_mode_from_supported(
+    requested: PresentMode,
+    supported: &[ResolvedPresentMode],
+) -> ResolvedPresentMode {
+    let fallbacks: &[ResolvedPresentMode] = match requested {
+        PresentMode::AutoVsync => &[ResolvedPresentMode::FifoRelaxed, ResolvedPresentMode::Fifo],
+        PresentMode::AutoNoVsync => &[
+            ResolvedPresentMode::Immediate,
+            ResolvedPresentMode::Mailbox,
+            ResolvedPresentMode::Fifo,
+        ],
+        PresentMode::Mailbox => &[
+            ResolvedPresentMode::Mailbox,
+            ResolvedPresentMode::Immediate,
+            ResolvedPresentMode::Fifo,
+        ],
+        PresentMode::Immediate => &[ResolvedPresentMode::Immediate, ResolvedPresentMode::Fifo],
+        PresentMode::Fifo => &[ResolvedPresentMode::Fifo],
+        PresentMode::FifoRelaxed => &[ResolvedPresentMode::FifoRelaxed, ResolvedPresentMode::Fifo],
+    };
+    fallbacks
+        .iter()
+        .copied()
+        .find(|candidate| supported.contains(candidate))
+        .unwrap_or(ResolvedPresentMode::Unknown)
+}
+
+fn probe_winit_surface_present_mode(
+    window_entity: Entity,
+    requested: PresentMode,
+    instance: &RenderInstance,
+    adapter: &RenderAdapter,
+) -> ResolvedPresentMode {
+    bevy::winit::WINIT_WINDOWS.with(|cell| {
+        let Ok(winit_windows) = cell.try_borrow() else {
+            return ResolvedPresentMode::Unknown;
+        };
+        let Some(winit_window) = winit_windows.get_window(window_entity) else {
+            return ResolvedPresentMode::Unknown;
+        };
+        // 仅查询 SurfaceCapabilities（不调用 configure_surface，零 swapchain 副作用），查询完毕立即释放临时 Surface。
+        let Ok(surface) = instance.create_surface(&**winit_window) else {
+            return ResolvedPresentMode::Unknown;
+        };
+        let caps = surface.get_capabilities(adapter);
+        let supported: Vec<ResolvedPresentMode> = caps
+            .present_modes
+            .iter()
+            .filter_map(|mode| ResolvedPresentMode::from_debug_name(&format!("{mode:?}")))
+            .collect();
+        resolve_present_mode_from_supported(requested, &supported)
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 struct GpuAdapterDetails {
     name: String,
@@ -367,6 +509,8 @@ struct GpuAdapterDetails {
 struct BenchRenderBridgeInner {
     adapter: OnceLock<GpuAdapterDetails>,
     has_render_app: AtomicBool,
+    /// 高 4 位为请求的 `PresentMode` 标签，低 4 位为实测解析后的 `ResolvedPresentMode`（单原子无撕裂）。
+    resolved_present_mode: AtomicU8,
 }
 
 #[derive(Resource, Clone, Default)]
@@ -377,11 +521,34 @@ impl SharedGpuAdapterDetails {
     fn has_render_app(&self) -> bool {
         self.0.has_render_app.load(Ordering::Acquire)
     }
+
+    #[inline]
+    fn set_resolved_present_mode(&self, requested: PresentMode, resolved: ResolvedPresentMode) {
+        self.0.resolved_present_mode.store(
+            pack_resolved_present_mode(requested, resolved),
+            Ordering::Release,
+        );
+    }
+
+    #[inline]
+    fn resolved_present_mode_for(&self, requested: Option<PresentMode>) -> ResolvedPresentMode {
+        let Some(requested) = requested else {
+            return ResolvedPresentMode::Unknown;
+        };
+        unpack_resolved_present_mode(
+            self.0.resolved_present_mode.load(Ordering::Acquire),
+            requested,
+        )
+    }
 }
 
 fn collect_bench_adapter_details(
     info: Option<Res<RenderAdapterInfo>>,
+    render_instance: Option<Res<RenderInstance>>,
+    render_adapter: Option<Res<RenderAdapter>>,
+    primary_windows: Extract<Query<(Entity, &Window), With<PrimaryWindow>>>,
     shared: Res<SharedGpuAdapterDetails>,
+    _main_thread: NonSendMarker,
 ) {
     if let Some(info) = info {
         shared.0.adapter.get_or_init(|| GpuAdapterDetails {
@@ -390,6 +557,20 @@ fn collect_bench_adapter_details(
             driver: info.driver.clone(),
         });
     }
+    let Ok((window_entity, window)) = primary_windows.single() else {
+        return;
+    };
+    let requested = window.present_mode;
+    if shared.resolved_present_mode_for(Some(requested)).is_known() {
+        return;
+    }
+    let (Some(instance), Some(adapter)) = (render_instance.as_deref(), render_adapter.as_deref())
+    else {
+        shared.set_resolved_present_mode(requested, ResolvedPresentMode::Unknown);
+        return;
+    };
+    let resolved = probe_winit_surface_present_mode(window_entity, requested, instance, adapter);
+    shared.set_resolved_present_mode(requested, resolved);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -704,6 +885,7 @@ pub(crate) struct BenchMeta {
     pub(crate) msaa_effective: Option<String>,
     pub(crate) vsync_requested: bool,
     pub(crate) present_mode: Option<String>,
+    pub(crate) present_mode_effective: String,
     pub(crate) vsync_effective: Option<bool>,
     pub(crate) vsync_proven: Option<bool>,
     pub(crate) max_fps_requested: String,
@@ -1211,6 +1393,7 @@ struct EnvAuditTracker {
     first_resolution_mismatch: Option<String>,
     fps_cap_observed_frames: usize,
     vsync_cap_observed_frames: usize,
+    present_mode_unconfirmed_frames: usize,
     first_frame_cap_observed: Option<String>,
 }
 
@@ -1434,25 +1617,31 @@ impl BenchRunner {
         &mut self,
         window: Option<&Window>,
         framepace: Option<&FramepaceSettings>,
+        resolved_present_mode: ResolvedPresentMode,
     ) {
         let fps_capped = framepace.is_some_and(|fp| framepace_limiter_is_capped(&fp.limiter));
-        let vsync_capped = window.is_some_and(|w| present_mode_caps_frame_rate(w.present_mode));
+        let requested_mode = window.map(|w| w.present_mode);
+        let vsync_state = effective_vsync_state(requested_mode, resolved_present_mode);
+        let vsync_capped = vsync_state == Some(true);
         if fps_capped {
             self.audit.fps_cap_observed_frames += 1;
         }
         if vsync_capped {
             self.audit.vsync_cap_observed_frames += 1;
+        } else if vsync_state.is_none() {
+            self.audit.present_mode_unconfirmed_frames += 1;
         }
         if (fps_capped || vsync_capped) && self.audit.first_frame_cap_observed.is_none() {
             self.audit.first_frame_cap_observed = Some(format!(
-                "phase={:?} diag_seq={} max_fps_effective={} present_mode={}",
+                "phase={:?} diag_seq={} max_fps_effective={} present_mode={} present_mode_effective={}",
                 self.phase,
                 self.current_diag_seq,
                 framepace.map_or_else(
                     || "absent".to_owned(),
                     |fp| format_framepace_limiter_effective(&fp.limiter),
                 ),
-                window.map_or_else(|| "absent".to_owned(), |w| format!("{:?}", w.present_mode),),
+                requested_mode.map_or_else(|| "absent".to_owned(), |m| format!("{m:?}")),
+                resolved_present_mode.as_str(),
             ));
         }
     }
@@ -2110,7 +2299,10 @@ fn step_benchmark(
             }
         }
         runner.record_resolution_check(win_ref, env.render_scale.as_deref());
-        runner.record_frame_cap_check(win_ref, env.framepace.as_deref());
+        let resolved_present_mode = env
+            .adapter_details
+            .resolved_present_mode_for(win_ref.map(|w| w.present_mode));
+        runner.record_frame_cap_check(win_ref, env.framepace.as_deref(), resolved_present_mode);
     }
 
     if runner.phase == BenchPhase::StableMeasure || runner.steady_closed_this_frame {
@@ -2485,7 +2677,8 @@ fn finalize_and_emit(
     let exit_success = match runner.config.profile {
         BenchProfile::Formal => report.validity.is_valid && report.validity.correctness_passed,
         BenchProfile::Quick => {
-            report.validity.correctness_passed
+            report.validity.is_valid
+                && report.validity.correctness_passed
                 && matches!(termination, TerminationStatus::Completed)
                 && runner.steady.sample_count > 0
                 && runner.moving.sample_count > 0
@@ -2796,7 +2989,11 @@ fn build_meta(runner: &BenchRunner, env: &BenchEnv) -> BenchMeta {
         .framepace
         .as_deref()
         .map(|fp| format_framepace_limiter_effective(&fp.limiter));
-    let vsync_effective = window.map(|w| present_mode_caps_frame_rate(w.present_mode));
+    let requested_present_mode = window.map(|w| w.present_mode);
+    let resolved_present_mode = env
+        .adapter_details
+        .resolved_present_mode_for(requested_present_mode);
+    let vsync_effective = effective_vsync_state(requested_present_mode, resolved_present_mode);
     let fps_cap_active = cfg.max_fps_requested.is_capped()
         || env
             .framepace
@@ -2844,7 +3041,8 @@ fn build_meta(runner: &BenchRunner, env: &BenchEnv) -> BenchMeta {
             .3
             .map(|m| format_msaa_effective(*m).to_owned()),
         vsync_requested: cfg.vsync_requested,
-        present_mode: window.map(|w| format!("{:?}", w.present_mode)),
+        present_mode: requested_present_mode.map(|m| format!("{m:?}")),
+        present_mode_effective: resolved_present_mode.as_str().to_owned(),
         vsync_effective,
         vsync_proven: None,
         max_fps_requested: cfg.max_fps_requested.config_value_string(),
@@ -3113,9 +3311,10 @@ fn evaluate_validity(
         }
         if meta.vsync_cap_active {
             cap_causes.push(format!(
-                "vsync_requested={}, present_mode={}",
+                "vsync_requested={}, present_mode={}, present_mode_effective={}",
                 meta.vsync_requested,
                 meta.present_mode.as_deref().unwrap_or("absent"),
+                meta.present_mode_effective,
             ));
         }
         if let Some(first) = &runner.audit.first_frame_cap_observed {
@@ -3126,6 +3325,20 @@ fn evaluate_validity(
             format!(
                 "frame rate cap active ({}); not eligible for standard formal performance acceptance",
                 cap_causes.join("; ")
+            ),
+        );
+    }
+    if runner.config.profile == BenchProfile::Formal
+        && !meta.vsync_cap_active
+        && (meta.vsync_effective != Some(false) || runner.audit.present_mode_unconfirmed_frames > 0)
+    {
+        push(
+            "present_mode_unconfirmed",
+            format!(
+                "effective swapchain present_mode could not be confirmed uncapped (requested={}, effective={}, unconfirmed_frames={}); fail-closed for standard formal performance acceptance",
+                meta.present_mode.as_deref().unwrap_or("absent"),
+                meta.present_mode_effective,
+                runner.audit.present_mode_unconfirmed_frames,
             ),
         );
     }
@@ -3154,6 +3367,7 @@ fn evaluate_validity(
                 && correctness_passed
                 && steady.frames > 0
                 && moving.frames > 0
+                && !meta.frame_rate_capped
         }
     };
     let formal_acceptance_eligible = runner.config.profile == BenchProfile::Formal
@@ -3297,7 +3511,7 @@ fn format_human_summary(report: &BenchReport, report_path: Option<&Path>) -> Str
     }
     let _ = writeln!(
         out,
-        "env         : seed={} | lod={} ({:.0}m, {}) | win={:?} internal={:?} ({}%) aa={} | max_fps={:?} vsync={:?} capped={} | budget={} | adapter={:?} | pbr_ok={} | focus={:?}",
+        "env         : seed={} | lod={} ({:.0}m, {}) | win={:?} internal={:?} ({}%) aa={} | max_fps={:?} present={:?}->{} capped={} | budget={} | adapter={:?} | pbr_ok={} | focus={:?}",
         m.seed_hex,
         m.lod_max,
         m.effective_radius_m,
@@ -3310,6 +3524,7 @@ fn format_human_summary(report: &BenchReport, report_path: Option<&Path>) -> Str
             .as_deref()
             .unwrap_or(&m.max_fps_requested),
         m.present_mode,
+        m.present_mode_effective,
         m.frame_rate_capped,
         m.budget_effective,
         m.gpu_adapter,
@@ -3686,11 +3901,25 @@ pub(crate) fn summarize(samples: &[f64]) -> Option<FrameSummary> {
 }
 
 #[inline]
-const fn present_mode_caps_frame_rate(mode: PresentMode) -> bool {
+const fn present_mode_always_caps_frame_rate(mode: PresentMode) -> bool {
     matches!(
         mode,
         PresentMode::AutoVsync | PresentMode::Fifo | PresentMode::FifoRelaxed
     )
+}
+
+#[inline]
+const fn effective_vsync_state(
+    requested: Option<PresentMode>,
+    resolved: ResolvedPresentMode,
+) -> Option<bool> {
+    match resolved.caps_frame_rate() {
+        Some(capped) => Some(capped),
+        None => match requested {
+            Some(mode) if present_mode_always_caps_frame_rate(mode) => Some(true),
+            _ => None,
+        },
+    }
 }
 
 #[inline]
@@ -4314,6 +4543,8 @@ mod tests {
         config: BenchConfig,
         focused: bool,
         window_res: Option<(u32, u32)>,
+        resolved_present_mode: Option<ResolvedPresentMode>,
+        with_camera_plugin: bool,
         pbr_stats: Option<PbrAtlasStats>,
         visible_mesh: bool,
         main_batches: usize,
@@ -4332,6 +4563,8 @@ mod tests {
                 config: cfg,
                 focused: true,
                 window_res: Some((1280, 720)),
+                resolved_present_mode: None,
+                with_camera_plugin: false,
                 pbr_stats: Some(PbrAtlasStats {
                     width: 1024,
                     height: 1024,
@@ -4428,37 +4661,46 @@ mod tests {
             app.add_plugins(crate::diagnostics::DiagnosticsPlugin);
         }
 
-        let local_pos = app
-            .world()
-            .resource::<CameraState>()
-            .local_from_world(opts.config.start_pos);
-        app.world_mut().spawn((
-            FlyCamera,
-            DepthPrepass,
-            opts.config.anti_aliasing.to_bevy_msaa(),
-            Projection::Perspective(PerspectiveProjection {
-                fov: std::f32::consts::FRAC_PI_4,
-                near: 0.25,
-                far: opts.config.view_config.far_clip(),
-                ..default()
-            }),
-            Transform::from_translation(local_pos),
-        ));
+        if opts.with_camera_plugin {
+            app.init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<bevy::input::mouse::AccumulatedMouseMotion>()
+                .init_resource::<Assets<Image>>()
+                .add_plugins(crate::camera::CameraPlugin);
+        } else {
+            let local_pos = app
+                .world()
+                .resource::<CameraState>()
+                .local_from_world(opts.config.start_pos);
+            app.world_mut().spawn((
+                FlyCamera,
+                DepthPrepass,
+                opts.config.anti_aliasing.to_bevy_msaa(),
+                Projection::Perspective(PerspectiveProjection {
+                    fov: std::f32::consts::FRAC_PI_4,
+                    near: 0.25,
+                    far: opts.config.view_config.far_clip(),
+                    ..default()
+                }),
+                Transform::from_translation(local_pos),
+            ));
+        }
 
+        let requested_present_mode = if opts.config.vsync_requested {
+            PresentMode::AutoVsync
+        } else {
+            PresentMode::AutoNoVsync
+        };
         if let Some((w, h)) = opts.window_res {
             app.world_mut().spawn((
                 PrimaryWindow,
                 Window {
                     focused: opts.focused,
                     mode: WindowMode::Windowed,
-                    present_mode: if opts.config.vsync_requested {
-                        PresentMode::AutoVsync
-                    } else {
-                        PresentMode::AutoNoVsync
-                    },
+                    present_mode: requested_present_mode,
                     resolution: WindowResolution::new(w, h).with_scale_factor_override(1.0),
                     ..default()
                 },
+                bevy::window::CursorOptions::default(),
             ));
         }
 
@@ -4467,6 +4709,19 @@ mod tests {
             outcome,
         })
         .add_systems(Update, observe_stream_step.in_set(ClientStep::Stream));
+
+        if opts.window_res.is_some() {
+            let resolved_pm = opts.resolved_present_mode.unwrap_or(
+                if requested_present_mode == PresentMode::AutoVsync {
+                    ResolvedPresentMode::Fifo
+                } else {
+                    ResolvedPresentMode::Immediate
+                },
+            );
+            app.world()
+                .resource::<SharedGpuAdapterDetails>()
+                .set_resolved_present_mode(requested_present_mode, resolved_pm);
+        }
 
         let mut runner = app.world_mut().resource_mut::<BenchRunner>();
         runner.test_clock_ns = Some(0);
@@ -6977,6 +7232,8 @@ mod tests {
 
         let mut opts = BenchHarnessOpts {
             window_res: Some((1920, 1080)),
+            resolved_present_mode: Some(ResolvedPresentMode::Immediate),
+            with_camera_plugin: true,
             ..Default::default()
         };
         opts.config.expected_resolution = Some((1920, 1080));
@@ -7020,9 +7277,11 @@ mod tests {
             vec![1440, 810]
         );
         assert_eq!(meta["anti_aliasing_requested"].as_str(), Some("MSAA 4x"));
+        assert_eq!(meta["anti_aliasing_effective"].as_str(), Some("MSAA 4x"));
         assert_eq!(meta["msaa_effective"].as_str(), Some("4x"));
         assert_eq!(meta["vsync_requested"].as_bool(), Some(false));
         assert_eq!(meta["present_mode"].as_str(), Some("AutoNoVsync"));
+        assert_eq!(meta["present_mode_effective"].as_str(), Some("Immediate"));
         assert_eq!(meta["vsync_effective"].as_bool(), Some(false));
         assert!(meta.get("vsync_proven").is_none());
         assert_eq!(meta["max_fps_requested"].as_str(), Some("unlimited"));
@@ -7038,10 +7297,165 @@ mod tests {
     }
 
     #[test]
-    fn formal_validity_rejects_frame_rate_capped_runs_while_quick_distinguishes_capped_profiling() {
+    fn bench_validity_enforces_real_present_mode_resolution_and_single_uncapped_baseline() {
         let dir = TempBenchDir::new("frame_cap_validity");
 
-        // 1. Formal + 显式 --max-fps 90 -> 拒绝常规性能验收。
+        // 0. 核对与 bevy_render-0.20.1 一致的 swapchain PresentMode 回退解析表。
+        assert_eq!(
+            resolve_present_mode_from_supported(
+                PresentMode::AutoNoVsync,
+                &[
+                    ResolvedPresentMode::Fifo,
+                    ResolvedPresentMode::Mailbox,
+                    ResolvedPresentMode::Immediate,
+                ],
+            ),
+            ResolvedPresentMode::Immediate
+        );
+        assert_eq!(
+            resolve_present_mode_from_supported(
+                PresentMode::AutoNoVsync,
+                &[ResolvedPresentMode::Fifo, ResolvedPresentMode::Mailbox],
+            ),
+            ResolvedPresentMode::Mailbox
+        );
+        assert_eq!(
+            resolve_present_mode_from_supported(
+                PresentMode::AutoNoVsync,
+                &[ResolvedPresentMode::Fifo],
+            ),
+            ResolvedPresentMode::Fifo
+        );
+        assert_eq!(
+            resolve_present_mode_from_supported(
+                PresentMode::Immediate,
+                &[ResolvedPresentMode::Fifo],
+            ),
+            ResolvedPresentMode::Fifo
+        );
+        assert_eq!(
+            resolve_present_mode_from_supported(
+                PresentMode::AutoVsync,
+                &[ResolvedPresentMode::Fifo, ResolvedPresentMode::FifoRelaxed],
+            ),
+            ResolvedPresentMode::FifoRelaxed
+        );
+        assert_eq!(
+            resolve_present_mode_from_supported(PresentMode::AutoNoVsync, &[]),
+            ResolvedPresentMode::Unknown
+        );
+
+        // 1a. Formal + AutoNoVsync 解析为 Immediate / Mailbox -> 不限帧且通过正式验收。
+        for (tag, resolved) in [
+            ("immediate", ResolvedPresentMode::Immediate),
+            ("mailbox", ResolvedPresentMode::Mailbox),
+        ] {
+            let path = dir.0.join(format!("formal_autonovsync_{tag}.toml"));
+            let mut opts = BenchHarnessOpts {
+                resolved_present_mode: Some(resolved),
+                ..Default::default()
+            };
+            opts.config.write_artifacts = true;
+            opts.config.output_path = Some(path.clone());
+            let (_, out) = run_opts(opts, DT_60, 600);
+            assert!(
+                out.is_valid && out.exit_success,
+                "{tag}: {:?}",
+                out.failure_codes
+            );
+            let parsed = parse_toml(&path);
+            assert_eq!(parsed["meta"]["present_mode"].as_str(), Some("AutoNoVsync"));
+            assert_eq!(
+                parsed["meta"]["present_mode_effective"].as_str(),
+                Some(resolved.as_str())
+            );
+            assert_eq!(parsed["meta"]["vsync_effective"].as_bool(), Some(false));
+            assert_eq!(parsed["meta"]["vsync_cap_active"].as_bool(), Some(false));
+            assert_eq!(parsed["meta"]["frame_rate_capped"].as_bool(), Some(false));
+            assert_eq!(
+                parsed["validity"]["formal_acceptance_eligible"].as_bool(),
+                Some(true)
+            );
+        }
+
+        // 1b. Formal + AutoNoVsync 实际 swapchain 回退至 Fifo -> vsync_effective=true, frame_rate_capped=true, 正式验收失败。
+        let fifo_fallback_path = dir.0.join("formal_autonovsync_fifo_fallback.toml");
+        let mut fifo_fb_opts = BenchHarnessOpts {
+            resolved_present_mode: Some(ResolvedPresentMode::Fifo),
+            ..Default::default()
+        };
+        fifo_fb_opts.config.vsync_requested = false;
+        fifo_fb_opts.config.write_artifacts = true;
+        fifo_fb_opts.config.output_path = Some(fifo_fallback_path.clone());
+        let (_, fifo_fb_out) = run_opts(fifo_fb_opts, DT_60, 600);
+        assert!(!fifo_fb_out.is_valid && !fifo_fb_out.exit_success);
+        assert!(
+            fifo_fb_out
+                .failure_codes
+                .contains(&"frame_rate_capped".to_owned()),
+            "expected frame_rate_capped in {:?}",
+            fifo_fb_out.failure_codes
+        );
+        let parsed_fb = parse_toml(&fifo_fallback_path);
+        assert_eq!(parsed_fb["meta"]["vsync_requested"].as_bool(), Some(false));
+        assert_eq!(
+            parsed_fb["meta"]["present_mode"].as_str(),
+            Some("AutoNoVsync")
+        );
+        assert_eq!(
+            parsed_fb["meta"]["present_mode_effective"].as_str(),
+            Some("Fifo")
+        );
+        assert_eq!(parsed_fb["meta"]["vsync_effective"].as_bool(), Some(true));
+        assert_eq!(parsed_fb["meta"]["vsync_cap_active"].as_bool(), Some(true));
+        assert_eq!(parsed_fb["meta"]["frame_rate_capped"].as_bool(), Some(true));
+        assert_eq!(parsed_fb["validity"]["is_valid"].as_bool(), Some(false));
+        assert_eq!(
+            parsed_fb["validity"]["formal_acceptance_eligible"].as_bool(),
+            Some(false)
+        );
+
+        // 1c. Formal + AutoNoVsync 未能确认实际 swapchain PresentMode（Unknown）-> fail-closed 拒绝正式验收。
+        let unknown_path = dir.0.join("formal_autonovsync_unknown.toml");
+        let mut unknown_opts = BenchHarnessOpts {
+            resolved_present_mode: Some(ResolvedPresentMode::Unknown),
+            ..Default::default()
+        };
+        unknown_opts.config.vsync_requested = false;
+        unknown_opts.config.write_artifacts = true;
+        unknown_opts.config.output_path = Some(unknown_path.clone());
+        let (_, unknown_out) = run_opts(unknown_opts, DT_60, 600);
+        assert!(!unknown_out.is_valid && !unknown_out.exit_success);
+        assert!(
+            unknown_out
+                .failure_codes
+                .contains(&"present_mode_unconfirmed".to_owned()),
+            "expected present_mode_unconfirmed in {:?}",
+            unknown_out.failure_codes
+        );
+        let parsed_unknown = parse_toml(&unknown_path);
+        assert_eq!(
+            parsed_unknown["meta"]["present_mode"].as_str(),
+            Some("AutoNoVsync")
+        );
+        assert_eq!(
+            parsed_unknown["meta"]["present_mode_effective"].as_str(),
+            Some("Unknown")
+        );
+        assert!(
+            parsed_unknown["meta"].get("vsync_effective").is_none(),
+            "unconfirmed AutoNoVsync must not fabricate vsync_effective=false"
+        );
+        assert_eq!(
+            parsed_unknown["validity"]["is_valid"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed_unknown["validity"]["formal_acceptance_eligible"].as_bool(),
+            Some(false)
+        );
+
+        // 2. Formal + 限帧 max_fps=90 -> 拒绝常规性能验收。
         let fps_cap_path = dir.0.join("formal_max_fps_90.toml");
         let mut fps_opts = BenchHarnessOpts::default();
         fps_opts.config.max_fps_requested = MaxFps::from_option(Some(90));
@@ -7074,7 +7488,7 @@ mod tests {
             Some(false)
         );
 
-        // 2. Formal + 运行态 FramepaceSettings::Limiter::Auto（即便 requested=unlimited）-> 拒绝。
+        // 3. Formal + 运行态 FramepaceSettings::Limiter::Auto（即便 requested=unlimited）-> 拒绝。
         let auto_cap_path = dir.0.join("formal_limiter_auto.toml");
         let outcome_auto = Arc::new(Mutex::new(None));
         let mut auto_opts = BenchHarnessOpts::default();
@@ -7104,7 +7518,7 @@ mod tests {
             Some(true)
         );
 
-        // 3. Formal + VSync 开启（AutoVsync）-> 拒绝。
+        // 4. Formal + VSync 开启（AutoVsync）-> 拒绝。
         let vsync_path = dir.0.join("formal_vsync_on.toml");
         let mut vsync_opts = BenchHarnessOpts::default();
         vsync_opts.config.vsync_requested = true;
@@ -7127,6 +7541,10 @@ mod tests {
             Some("AutoVsync")
         );
         assert_eq!(
+            parsed_vsync["meta"]["present_mode_effective"].as_str(),
+            Some("Fifo")
+        );
+        assert_eq!(
             parsed_vsync["meta"]["vsync_effective"].as_bool(),
             Some(true)
         );
@@ -7143,7 +7561,7 @@ mod tests {
             Some(false)
         );
 
-        // 4. Formal + 窗口实际为 PresentMode::Fifo（即使 vsync_requested=false）-> 拒绝。
+        // 5. Formal + 窗口改为 PresentMode::Fifo（即使桥接缓存原为 AutoNoVsync->Immediate）-> 拒绝。
         let outcome_fifo = Arc::new(Mutex::new(None));
         let mut app_fifo =
             build_headless_bench_app(BenchHarnessOpts::default(), Arc::clone(&outcome_fifo));
@@ -7162,7 +7580,7 @@ mod tests {
                 .contains(&"frame_rate_capped".to_owned())
         );
 
-        // 5. Formal + 测量中段短暂注入限帧后恢复 Off -> 帧级审计仍必须拦截。
+        // 6. Formal + 测量中段短暂注入限帧后恢复 Off -> 帧级审计仍必须拦截。
         let outcome_mid = Arc::new(Mutex::new(None));
         let mut app_mid =
             build_headless_bench_app(BenchHarnessOpts::default(), Arc::clone(&outcome_mid));
@@ -7196,34 +7614,52 @@ mod tests {
                 .contains(&"frame_rate_capped".to_owned())
         );
 
-        // 6. Quick + 限帧（如本地功耗/温控对比）：允许跑完退出成功，但明确标明非正式验收且已限帧。
-        let quick_cap_path = dir.0.join("quick_eco_cap.toml");
-        let mut quick_opts = BenchHarnessOpts::default();
+        // 7. Quick 模式统一遵循唯一不限帧基线：遇到运行态 Fifo 回退或限帧同样拒绝（无双标）。
+        let quick_cap_path = dir.0.join("quick_fifo_fallback.toml");
+        let mut quick_opts = BenchHarnessOpts {
+            resolved_present_mode: Some(ResolvedPresentMode::Fifo),
+            ..Default::default()
+        };
         quick_opts.config.profile = BenchProfile::Quick;
         quick_opts.config.min_formal_samples = 0;
-        quick_opts.config.max_fps_requested = MaxFps::from_option(Some(60));
-        quick_opts.config.vsync_requested = true;
         quick_opts.config.write_artifacts = true;
         quick_opts.config.output_path = Some(quick_cap_path.clone());
         let (_, quick_out) = run_opts(quick_opts, DT_60, 600);
-        assert!(quick_out.exit_success && quick_out.is_valid);
+        assert!(!quick_out.exit_success && !quick_out.is_valid);
         assert!(
             quick_out
                 .failure_codes
                 .contains(&"frame_rate_capped".to_owned())
         );
         let parsed_quick = parse_toml(&quick_cap_path);
+        assert_eq!(parsed_quick["validity"]["is_valid"].as_bool(), Some(false));
         assert_eq!(
             parsed_quick["validity"]["formal_acceptance_eligible"].as_bool(),
             Some(false)
         );
         assert_eq!(
+            parsed_quick["meta"]["present_mode_effective"].as_str(),
+            Some("Fifo")
+        );
+        assert_eq!(
             parsed_quick["meta"]["frame_rate_capped"].as_bool(),
             Some(true)
         );
+
+        // 8. 核对 RenderApp 桥接原子包/解包在请求模式切换时立即失效旧缓存，不残留过期状态。
+        let bridge = SharedGpuAdapterDetails::default();
         assert_eq!(
-            parsed_quick["meta"]["max_fps_effective"].as_str(),
-            Some("60")
+            bridge.resolved_present_mode_for(Some(PresentMode::AutoNoVsync)),
+            ResolvedPresentMode::Unknown
+        );
+        bridge.set_resolved_present_mode(PresentMode::AutoNoVsync, ResolvedPresentMode::Immediate);
+        assert_eq!(
+            bridge.resolved_present_mode_for(Some(PresentMode::AutoNoVsync)),
+            ResolvedPresentMode::Immediate
+        );
+        assert_eq!(
+            bridge.resolved_present_mode_for(Some(PresentMode::Fifo)),
+            ResolvedPresentMode::Unknown
         );
     }
 }
