@@ -29,7 +29,7 @@ static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
 #[derive(Default)]
 pub(crate) struct LodOverlay {
     dirty_l0: HashSet<ChunkCoord>,
-    dirty_y_coords: BTreeSet<i64>,
+    dirty_axis_coords: [BTreeSet<i64>; 3],
     lod_to_dirty: HashMap<LodCoord, Vec<ChunkCoord>>,
     chunk_cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
     refresh_pending: HashSet<LodCoord>,
@@ -174,34 +174,48 @@ impl LodOverlay {
         })
     }
 
-    /// 查询落在世界垂直窗口 `[min_y_m, max_y_m]` 内的稀疏脏 L0 块垂直包围区间（米），
-    /// 避免地面旧编辑与高空浮岛编辑跨数千米空域相互拉长垂直根栈。
+    /// 查询沿指定轴 `axis`（0=X, 1=Y, 2=Z）的稀疏脏 L0 块在世界半开视窗 `[min_m, max_m)` 内的影响包围区间（米）。
+    ///
+    /// 同时计入 `1..=max_lod` 粗节点构网边带跨越 L0 区块的精确方向余量（与 [`for_each_affected_lod_range`] 一致：
+    /// 单个脏块 `c` 影响低侧至 `c - margin_pos`、高侧至 `c + margin_neg` 的粗节点），确保跨粗根边界的 Halo 依赖永不被提前剪裁。
     #[must_use]
-    pub(crate) fn dirty_y_bounds_in_range_m(
+    pub(crate) fn dirty_axis_bounds_in_range_m(
         &self,
-        min_y_m: f32,
-        max_y_m: f32,
+        axis: usize,
+        min_m: f32,
+        max_m: f32,
+        max_lod: u8,
     ) -> Option<(f32, f32)> {
-        if self.dirty_y_coords.is_empty() {
+        let coords = self.dirty_axis_coords.get(axis)?;
+        if coords.is_empty() || !min_m.is_finite() || !max_m.is_finite() || max_m <= min_m {
             return None;
         }
         let chunk_m = crate::collision::CHUNK_SIZE_METERS;
-        let min_cy = (min_y_m / chunk_m).floor() as i64;
-        let max_cy = (max_y_m / chunk_m).ceil() as i64;
-        if min_cy > max_cy {
+        let win_min_c = (min_m / chunk_m).floor() as i64;
+        let win_max_c = ((max_m / chunk_m).ceil() as i64)
+            .saturating_sub(1)
+            .max(win_min_c);
+        let (margin_pos, margin_neg) = max_lod_halo_chunk_margins(max_lod);
+        let query_min = win_min_c.saturating_sub(margin_neg);
+        let query_max = win_max_c.saturating_add(margin_pos);
+        if query_min > query_max {
             return None;
         }
-        let mut range = self.dirty_y_coords.range(min_cy..=max_cy);
+        let mut range = coords.range(query_min..=query_max);
         let first = *range.next()?;
         let last = range.next_back().copied().unwrap_or(first);
-        Some((first as f32 * chunk_m, (last + 1) as f32 * chunk_m))
+        let lo_c = first.saturating_sub(margin_pos);
+        let hi_c = last.saturating_add(1).saturating_add(margin_neg);
+        Some((lo_c as f32 * chunk_m, hi_c as f32 * chunk_m))
     }
 
     fn register_coord(&mut self, coord: ChunkCoord, max_lod: u8) {
         if !self.dirty_l0.insert(coord) {
             return;
         }
-        self.dirty_y_coords.insert(coord.y);
+        self.dirty_axis_coords[0].insert(coord.x);
+        self.dirty_axis_coords[1].insert(coord.y);
+        self.dirty_axis_coords[2].insert(coord.z);
         for_each_affected_lod(coord, max_lod, |lod| {
             self.lod_to_dirty.entry(lod).or_default().push(coord);
         });
@@ -359,6 +373,26 @@ impl LodOverlayJob {
             }
         }
     }
+}
+
+/// 计算 `1..=max_lod` 粗节点构网边带跨越 L0 区块的最大 `(margin_pos, margin_neg)`。
+///
+/// 单个脏 L0 块 `c` 在低侧影响至 `(c - margin_pos).div_euclid(step)`、高侧影响至 `(c + margin_neg).div_euclid(step)`。
+#[inline]
+const fn max_lod_halo_chunk_margins(max_lod: u8) -> (i64, i64) {
+    let limit = if max_lod < MAX_LOD_LEVEL {
+        max_lod
+    } else {
+        MAX_LOD_LEVEL
+    };
+    if limit == 0 {
+        return (0, 0);
+    }
+    let step = 1_i64 << limit;
+    let half = step >> 1;
+    let margin_neg = (2 * step + half + 31) / 32;
+    let margin_pos = (step + half + 31) / 32;
+    (margin_pos, margin_neg)
 }
 
 /// 枚举 `36³`（自然）与 `34³`（方块）边带可能与指定 L0 块相交的全部 `1..=max_lod` 父级 `LodCoord`。

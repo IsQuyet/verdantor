@@ -86,26 +86,25 @@ impl LodContentBounds {
         }
     }
 
-    /// 将额外有限区间（如视窗内脏块/编辑包围盒）安全合并到指定有限轴上；
-    /// 已无界（`None`）的轴保持无界，非有限输入被忽略。
+    /// 将额外有限半开区间 `[lo, hi)`（如视窗内脏块/编辑包围盒）安全合并到指定有限轴上；
+    /// 已无界（`None`）或含非有限端点的轴保持无界（返回 `None`），空/反向/非有限额外区间被忽略。
     #[must_use]
     pub fn merge_axis(self, axis: usize, extra: Option<(f32, f32)>) -> Self {
-        let Some((a, b)) = extra else {
-            return self;
-        };
-        if !a.is_finite() || !b.is_finite() {
-            return self;
-        }
-        let lo = a.min(b);
-        let hi = a.max(b);
-        let merge = |cur: Option<(f32, f32)>| {
-            cur.map(|(c0, c1)| {
-                if c0.is_finite() && c1.is_finite() {
-                    (c0.min(c1).min(lo), c0.max(c1).max(hi))
-                } else {
-                    (lo, hi)
-                }
-            })
+        let merge = |cur: Option<(f32, f32)>| -> Option<(f32, f32)> {
+            let (c0, c1) = cur?;
+            if !c0.is_finite() || !c1.is_finite() {
+                return None;
+            }
+            let Some((a, b)) = extra else {
+                return Some((c0, c1));
+            };
+            if !a.is_finite() || !b.is_finite() || b <= a {
+                return Some((c0, c1));
+            }
+            if c1 <= c0 {
+                return Some((a, b));
+            }
+            Some((c0.min(a), c1.max(b)))
         };
         match axis {
             0 => Self {
@@ -124,7 +123,7 @@ impl LodContentBounds {
         }
     }
 
-    /// 将 3D 有限包围盒安全并入所有有限轴（无界轴保持 `None`）。
+    /// 将 3D 有限半开包围盒 `[min_m, max_m)` 安全并入所有有限轴（无界轴保持 `None`）。
     #[must_use]
     pub fn merge_box(self, min_m: [f32; 3], max_m: [f32; 3]) -> Self {
         self.merge_axis(0, Some((min_m[0], max_m[0])))
@@ -132,31 +131,23 @@ impl LodContentBounds {
             .merge_axis(2, Some((min_m[2], max_m[2])))
     }
 
-    /// 将多个可选有限区间按相机视图窗口 `[w_lo, w_hi)` 过滤后求并集。
-    /// 落在视窗之外的远方区间会被跳过，避免地面地形与高空浮岛跨数千米空域互相拉长根栈。
+    /// 将多个可选有限半开区间 `[lo, hi)` 按相机视图半开窗口 `[w_lo, w_hi)` 过滤后求并集。
+    /// 任何 `hi <= lo` 或非有限区间视为空集跳过；落在视窗之外的远方区间不会拉长根栈。
     #[must_use]
     pub fn union_intervals_in_window(
         window: (f32, f32),
         intervals: impl IntoIterator<Item = Option<(f32, f32)>>,
     ) -> Option<(f32, f32)> {
-        if !window.0.is_finite() || !window.1.is_finite() {
+        if !window.0.is_finite() || !window.1.is_finite() || window.1 <= window.0 {
             return None;
         }
-        let w_lo = window.0.min(window.1);
-        let w_hi = window.0.max(window.1);
+        let (w_lo, w_hi) = window;
         let mut acc: Option<(f32, f32)> = None;
-        for (a, b) in intervals.into_iter().flatten() {
-            if !a.is_finite() || !b.is_finite() {
+        for (lo, hi) in intervals.into_iter().flatten() {
+            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
                 continue;
             }
-            let lo = a.min(b);
-            let hi = a.max(b);
-            let overlaps = if hi > lo {
-                hi > w_lo && lo < w_hi
-            } else {
-                lo >= w_lo && lo < w_hi
-            };
-            if !overlaps {
+            if hi <= w_lo || lo >= w_hi {
                 continue;
             }
             acc = Some(match acc {
@@ -390,7 +381,7 @@ impl LodTree {
         &mut self,
         view: LodViewParams,
         content: LodContentBounds,
-        classify: impl Fn([f32; 3], [f32; 3]) -> RegionClass,
+        classify: impl Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
     ) -> LodCutDiff {
         let max_lod = view.max_lod.min(MAX_LOD_LEVEL);
 
@@ -551,7 +542,7 @@ impl LodTree {
         diff
     }
 
-    fn update_existing_node<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
+    fn update_existing_node<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         node: LodCoord,
         ctx: &EvalContext<F>,
@@ -597,7 +588,7 @@ impl LodTree {
         }
     }
 
-    fn reconcile_2_to_1_balance<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
+    fn reconcile_2_to_1_balance<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         max_lod: u8,
         ctx: &EvalContext<F>,
@@ -669,7 +660,7 @@ impl LodTree {
         }
     }
 
-    fn insert_fresh_node<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
+    fn insert_fresh_node<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         node: LodCoord,
         ctx: &EvalContext<F>,
@@ -871,16 +862,16 @@ fn node_bounds_m(node: LodCoord) -> ([f32; 3], [f32; 3]) {
 }
 
 #[inline]
-fn is_clean_uniform<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
+fn is_clean_uniform<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
     node: LodCoord,
     ctx: &EvalContext<F>,
 ) -> bool {
     let (min, max) = node_bounds_m(node);
-    !(ctx.classify)(min, max).may_have_surface()
+    !(ctx.classify)(node, min, max).may_have_surface()
 }
 
 #[inline]
-fn node_should_split<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
+fn node_should_split<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
     node: LodCoord,
     ctx: &EvalContext<F>,
 ) -> bool {
@@ -891,7 +882,7 @@ fn node_should_split<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
     if sse_px <= ctx.tau_split {
         return false;
     }
-    (ctx.classify)(min, max).may_have_surface()
+    (ctx.classify)(node, min, max).may_have_surface()
 }
 
 fn compute_root_bounds(
@@ -908,15 +899,14 @@ fn compute_root_bounds(
         let view_min = rc.saturating_sub(r);
         let view_max = rc.saturating_add(r);
         let (ax_min, ax_max) = match content.axis(axis) {
-            Some((a, b)) if a.is_finite() && b.is_finite() => {
-                let lo = a.min(b);
-                let hi = a.max(b);
+            Some((lo, hi)) if lo.is_finite() && hi.is_finite() => {
+                if hi <= lo {
+                    return None;
+                }
                 let b_min = (lo / root_size_m).floor() as i64;
-                let b_max = if hi > lo {
-                    ((hi / root_size_m).ceil() as i64 - 1).max(b_min)
-                } else {
-                    b_min
-                };
+                let b_max = ((hi / root_size_m).ceil() as i64)
+                    .saturating_sub(1)
+                    .max(b_min);
                 let lo_r = b_min.max(view_min);
                 let hi_r = b_max.min(view_max);
                 if lo_r > hi_r {
@@ -1051,7 +1041,7 @@ mod tests {
                         quality,
                         root_radius: r,
                     };
-                    tree.update(view, LodContentBounds::unbounded(), |_, _| {
+                    tree.update(view, LodContentBounds::unbounded(), |_, _, _| {
                         RegionClass::MaybeSurface
                     });
                     assert_strict_partition(&tree);
@@ -1070,7 +1060,7 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        full_tree.update(full_view, LodContentBounds::unbounded(), |_, _| {
+        full_tree.update(full_view, LodContentBounds::unbounded(), |_, _, _| {
             RegionClass::MaybeSurface
         });
         assert_strict_partition(&full_tree);
@@ -1097,9 +1087,11 @@ mod tests {
         };
         let origin = [-9.10, 6.64, -71.00];
         let mut tree = LodTree::default();
-        tree.update(make_view(origin), LodContentBounds::unbounded(), |_, _| {
-            RegionClass::MaybeSurface
-        });
+        tree.update(
+            make_view(origin),
+            LodContentBounds::unbounded(),
+            |_, _, _| RegionClass::MaybeSurface,
+        );
         assert_strict_partition(&tree);
         let baseline_desired = tree.desired().clone();
         let baseline_l0 = tree.desired_l0().clone();
@@ -1112,7 +1104,7 @@ mod tests {
             origin,
         ];
         for pos in loop_path {
-            tree.update(make_view(pos), LodContentBounds::unbounded(), |_, _| {
+            tree.update(make_view(pos), LodContentBounds::unbounded(), |_, _, _| {
                 RegionClass::MaybeSurface
             });
             assert_strict_partition(&tree);
@@ -1148,7 +1140,7 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        let initial = tree.update(view, LodContentBounds::unbounded(), |_, _| {
+        let initial = tree.update(view, LodContentBounds::unbounded(), |_, _, _| {
             RegionClass::MaybeSurface
         });
         assert!(!initial.is_empty());
@@ -1157,7 +1149,7 @@ mod tests {
         // 原地任意 90°/180°/360° 转动朝向，Cut 必须完全零变更。
         for fwd in dirs {
             view.camera_forward = fwd;
-            let diff = tree.update(view, LodContentBounds::unbounded(), |_, _| {
+            let diff = tree.update(view, LodContentBounds::unbounded(), |_, _, _| {
                 RegionClass::MaybeSurface
             });
             assert!(
@@ -1195,7 +1187,7 @@ mod tests {
             quality: LodQuality::Low,
             root_radius: 8,
         };
-        wide_low_tree.update(wide_low_view, LodContentBounds::unbounded(), |_, _| {
+        wide_low_tree.update(wide_low_view, LodContentBounds::unbounded(), |_, _, _| {
             RegionClass::MaybeSurface
         });
         assert_strict_partition(&wide_low_tree);
@@ -1214,7 +1206,7 @@ mod tests {
             quality: LodQuality::Low,
             root_radius: 4,
         };
-        strict_sse_tree.update(strict_view, LodContentBounds::unbounded(), |_, _| {
+        strict_sse_tree.update(strict_view, LodContentBounds::unbounded(), |_, _, _| {
             RegionClass::MaybeSurface
         });
         assert_strict_partition(&strict_sse_tree);
@@ -1262,7 +1254,7 @@ mod tests {
                 quality,
                 root_radius: 4,
             };
-            let diff = tree.update(view, LodContentBounds::unbounded(), |_, _| {
+            let diff = tree.update(view, LodContentBounds::unbounded(), |_, _, _| {
                 RegionClass::MaybeSurface
             });
             assert_strict_partition(&tree);
@@ -1317,29 +1309,32 @@ mod tests {
             root_radius: 8,
         };
         let mut clean_tree = LodTree::default();
-        clean_tree.update(view, content, |min_m, max_m| {
+        clean_tree.update(view, content, |_, min_m, max_m| {
             generator.classify_region(min_m, max_m)
         });
         assert_strict_partition(&clean_tree);
 
-        // 严格位于生成器非均匀带之下且无脏块时，绝不能继续拆出 L0/L1/L2 深岩空块。
+        // 严格位于生成器非均匀带之下（扣除粗块正侧 Halo 后仍深埋纯岩区）且无脏块时，绝不能继续细分。
+        let dirty_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0));
+        assert!(
+            clean_tree.is_desired(dirty_l3),
+            "深岩带外 L3(0,-2,0) (y∈[-256,-128)) 必须停留在 L3 不细分"
+        );
         for &leaf in clean_tree.desired() {
             let max_y = (leaf.coord.y + 1) as f32 * leaf.size_meters();
-            if max_y <= gen_min_y {
+            if max_y <= -128.0 {
                 assert!(
-                    leaf.level >= 2,
-                    "深岩带外节点 {leaf:?} (max_y={max_y} <= gen_min_y={gen_min_y}) 不得细化到 L1 以下"
+                    leaf.level >= 3,
+                    "深岩带外节点 {leaf:?} (max_y={max_y} <= -128.0) 不得细化到 L3 以下"
                 );
             }
         }
 
         // 若该深岩带内存在脏块，则必须允许继续细分以承载玩家编辑。
-        let dirty_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0));
         let dirty_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
-        let (dirty_min, dirty_max) = node_bounds_m(dirty_l2);
         let mut dirty_tree = LodTree::default();
-        dirty_tree.update(view, content, |min_m, max_m| {
-            if boxes_overlap(min_m, max_m, dirty_min, dirty_max) {
+        dirty_tree.update(view, content, |node, min_m, max_m| {
+            if dirty_l2.has_ancestor(node) || node == dirty_l2 {
                 RegionClass::MaybeSurface
             } else {
                 generator.classify_region(min_m, max_m)
@@ -1356,7 +1351,6 @@ mod tests {
         // (a) 生成器非均匀带内：节点 L1(0, 0, -7) 在 z ∈ [-224, -192]，距相机 z=8 为 d=200m；
         // 无论干净还是含脏块均按统一 1.0x SSE (≈ 4.35 < 7.0) 保持 L1；近距节点也遵循同一 1.0x 阈值。
         let far_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -7));
-        let (far_min, far_max) = node_bounds_m(far_l1);
         let view = LodViewParams {
             camera_pos: [8.0, 16.0, 8.0],
             camera_forward: [0.0, 0.0, -1.0],
@@ -1368,14 +1362,14 @@ mod tests {
         };
 
         let mut clean_tree = LodTree::default();
-        clean_tree.update(view, content, |min_m, max_m| {
+        clean_tree.update(view, content, |_, min_m, max_m| {
             generator.classify_region(min_m, max_m)
         });
         assert!(clean_tree.is_desired(far_l1), "200m 处干净节点应停留在 L1");
 
         let mut dirty_tree = LodTree::default();
-        dirty_tree.update(view, content, |min_m, max_m| {
-            if boxes_overlap(min_m, max_m, far_min, far_max) {
+        dirty_tree.update(view, content, |node, min_m, max_m| {
+            if far_l1.has_ancestor(node) || node == far_l1 {
                 RegionClass::MaybeSurface
             } else {
                 generator.classify_region(min_m, max_m)
@@ -1401,10 +1395,9 @@ mod tests {
         };
         let sky_l4 = LodCoord::new(4, ChunkCoord::new(0, 1, 0)); // y ∈ [256, 512)
         let sky_l3 = LodCoord::new(3, ChunkCoord::new(0, 2, 0)); // y ∈ [256, 384)
-        let (sky_l3_min, sky_l3_max) = node_bounds_m(sky_l3);
 
         let mut strict_sky = LodTree::default();
-        strict_sky.update(sky_view, content, |min_m, max_m| {
+        strict_sky.update(sky_view, content, |_, min_m, max_m| {
             generator.classify_region(min_m, max_m)
         });
         assert_strict_partition(&strict_sky);
@@ -1415,7 +1408,7 @@ mod tests {
 
         let expanded_sky_content = content.merge_axis(1, Some((256.0, 384.0)));
         let mut clean_sky = LodTree::default();
-        clean_sky.update(sky_view, expanded_sky_content, |min_m, max_m| {
+        clean_sky.update(sky_view, expanded_sky_content, |_, min_m, max_m| {
             generator.classify_region(min_m, max_m)
         });
         assert_strict_partition(&clean_sky);
@@ -1425,8 +1418,8 @@ mod tests {
         );
 
         let mut dirty_sky = LodTree::default();
-        dirty_sky.update(sky_view, expanded_sky_content, |min_m, max_m| {
-            if boxes_overlap(min_m, max_m, sky_l3_min, sky_l3_max) {
+        dirty_sky.update(sky_view, expanded_sky_content, |node, min_m, max_m| {
+            if sky_l3.has_ancestor(node) || node == sky_l3 {
                 RegionClass::MaybeSurface
             } else {
                 generator.classify_region(min_m, max_m)
@@ -1440,9 +1433,8 @@ mod tests {
 
         let deep_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0)); // y ∈ [-256, -128)
         let deep_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
-        let (deep_l2_min, deep_l2_max) = node_bounds_m(deep_l2);
         let mut clean_deep = LodTree::default();
-        clean_deep.update(view, content, |min_m, max_m| {
+        clean_deep.update(view, content, |_, min_m, max_m| {
             generator.classify_region(min_m, max_m)
         });
         assert!(clean_deep.is_desired(deep_l3));
@@ -1451,8 +1443,8 @@ mod tests {
         dirty_deep.update(
             view,
             content.merge_axis(1, Some((-256.0, -128.0))),
-            |min_m, max_m| {
-                if boxes_overlap(min_m, max_m, deep_l2_min, deep_l2_max) {
+            |node, min_m, max_m| {
+                if deep_l2.has_ancestor(node) || node == deep_l2 {
                     RegionClass::MaybeSurface
                 } else {
                     generator.classify_region(min_m, max_m)
@@ -1506,7 +1498,7 @@ mod tests {
             quality: LodQuality::Low,
             root_radius: 4,
         };
-        tree.update(view, content, |min_m, max_m| {
+        tree.update(view, content, |_, min_m, max_m| {
             generator.classify_region(min_m, max_m)
         });
         assert_strict_partition(&tree);
@@ -1609,7 +1601,7 @@ mod tests {
             );
             let content = LodContentBounds::from_axes(None, active_y, None);
             let mut tree = LodTree::default();
-            tree.update(view, content, |min_m, max_m| {
+            tree.update(view, content, |_, min_m, max_m| {
                 if edited_boxes
                     .iter()
                     .any(|&(bmin, bmax)| boxes_overlap(min_m, max_m, bmin, bmax))
@@ -1668,7 +1660,7 @@ mod tests {
             tree.update(
                 view,
                 LodContentBounds::from_axes(None, active_y, None),
-                |min_m, max_m| {
+                |_, min_m, max_m| {
                     if boxes_overlap(min_m, max_m, ed_min, ed_max) {
                         RegionClass::MaybeSurface
                     } else {
@@ -1710,7 +1702,7 @@ mod tests {
                 quality: LodQuality::Medium,
                 root_radius: r,
             };
-            tree.update(view, content, |_, _| RegionClass::MaybeSurface);
+            tree.update(view, content, |_, _, _| RegionClass::MaybeSurface);
             assert_strict_partition(&tree);
 
             let rcy = (cam_y / 256.0).floor() as i64;
@@ -1756,7 +1748,7 @@ mod tests {
             root_radius: r,
         };
         let prev_len = tree.desired().len();
-        let diff = tree.update(far_view, content, |_, _| RegionClass::MaybeSurface);
+        let diff = tree.update(far_view, content, |_, _, _| RegionClass::MaybeSurface);
         assert_eq!(tree.root_count(), 0);
         assert!(tree.desired().is_empty());
         assert!(tree.desired_l0().is_empty());
@@ -1769,14 +1761,15 @@ mod tests {
         // 单轴无尽列车：X = None 沿铁轨无界滑动，Y ∈ [0, 64)、Z ∈ [-64, 64) 严格有限。
         let base_content =
             LodContentBounds::from_axes(None, Some((0.0, 64.0)), Some((-64.0, 64.0)));
-        // merge_box 应保留 X = None 无界，同时将有限轴扩展至额外编辑盒。
-        let merged = base_content.merge_box([-500.0, 0.0, -32.0], [500.0, 96.0, 32.0]);
+        // merge_box 应保留 X = None 无界，同时将有限轴扩展至额外编辑盒（跨越 ry=0..=1 两层 L4 根）。
+        let merged = base_content.merge_box([-500.0, 0.0, -32.0], [500.0, 300.0, 32.0]);
         assert_eq!(merged.x, None);
-        assert_eq!(merged.y, Some((0.0, 96.0)));
+        assert_eq!(merged.y, Some((0.0, 300.0)));
         assert_eq!(merged.z, Some((-64.0, 64.0)));
 
         let r = 4_i64;
-        let mut tree = LodTree::default();
+        let mut base_tree = LodTree::default();
+        let mut merged_tree = LodTree::default();
         for &cam_x in &[16.0_f32, 3_072.0_f32, -2_560.0_f32] {
             let view = LodViewParams {
                 camera_pos: [cam_x, 16.0, 8.0],
@@ -1787,15 +1780,23 @@ mod tests {
                 quality: LodQuality::Medium,
                 root_radius: r,
             };
-            tree.update(view, base_content, |_, _| RegionClass::MaybeSurface);
-            assert_strict_partition(&tree);
-
             let rcx = (cam_x / 256.0).floor() as i64;
-            assert_eq!(tree.root_axis_span(0), Some((rcx - r, rcx + r)));
-            assert_eq!(tree.root_axis_span(1), Some((0, 0)));
-            assert_eq!(tree.root_axis_span(2), Some((-1, 0)));
-            assert_eq!(tree.root_count(), (2 * r + 1) as usize * 2);
-            assert!(tree.contains_l0(view.focus_chunk()));
+
+            base_tree.update(view, base_content, |_, _, _| RegionClass::MaybeSurface);
+            assert_strict_partition(&base_tree);
+            assert_eq!(base_tree.root_axis_span(0), Some((rcx - r, rcx + r)));
+            assert_eq!(base_tree.root_axis_span(1), Some((0, 0)));
+            assert_eq!(base_tree.root_axis_span(2), Some((-1, 0)));
+            assert_eq!(base_tree.root_count(), (2 * r + 1) as usize * 2);
+            assert!(base_tree.contains_l0(view.focus_chunk()));
+
+            merged_tree.update(view, merged, |_, _, _| RegionClass::MaybeSurface);
+            assert_strict_partition(&merged_tree);
+            assert_eq!(merged_tree.root_axis_span(0), Some((rcx - r, rcx + r)));
+            assert_eq!(merged_tree.root_axis_span(1), Some((0, 1)));
+            assert_eq!(merged_tree.root_axis_span(2), Some((-1, 0)));
+            assert_eq!(merged_tree.root_count(), (2 * r + 1) as usize * 4);
+            assert!(merged_tree.contains_l0(view.focus_chunk()));
         }
     }
 
@@ -1813,7 +1814,7 @@ mod tests {
 
         let outer_bounds =
             LodContentBounds::from_axes(Some((0.0, 448.0)), Some((0.0, 128.0)), Some((0.0, 64.0)));
-        let classify = |min_m: [f32; 3], max_m: [f32; 3]| -> RegionClass {
+        let classify = |_node: LodCoord, min_m: [f32; 3], max_m: [f32; 3]| -> RegionClass {
             // 严格位于实心核内部的节点返回 AlwaysSolid（不细分）。
             if min_m[0] >= solid_core_min[0]
                 && max_m[0] <= solid_core_max[0]
@@ -1891,6 +1892,121 @@ mod tests {
                     "近浮空岛视角下平台块 (20,4,2) 必须正常细分至 L0"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn large_coordinate_dirty_lookup_preserves_exact_lod_coord_without_f32_collapse() {
+        // 在 X = 536_870_912.0m (2^29) 处，f32 ULP 为 64m，相邻两个 L1 节点 (宽 32m)
+        // L1(16_777_216, 0, 0) 与 L1(16_777_217, 0, 0) 的 min_m[0] 浮点值完全坍缩为同一个 f32。
+        // LodTree::update 直接向分类回调透传精确整数 LodCoord，确保脏块查询零精度损失。
+        let l1_clean = LodCoord::new(1, ChunkCoord::new(16_777_216, 0, 0));
+        let l1_dirty = LodCoord::new(1, ChunkCoord::new(16_777_217, 0, 0));
+        let dirty_l0 = LodCoord::l0(ChunkCoord::new(33_554_434, 0, 0));
+        assert_eq!(dirty_l0.parent(), l1_dirty);
+        assert_ne!(dirty_l0.parent(), l1_clean);
+        assert_eq!(
+            node_bounds_m(l1_clean).0[0],
+            node_bounds_m(l1_dirty).0[0],
+            "前置条件：两相邻 L1 节点在 f32 下必须共享同一 min_m[0] 以覆盖浮点坍缩回归"
+        );
+
+        let view = LodViewParams {
+            camera_pos: [536_870_912.0, 16.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: DEFAULT_FOV_Y_RAD,
+            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+            max_lod: 2,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        };
+        let mut tree = LodTree::default();
+        tree.update(view, LodContentBounds::unbounded(), |node, _, _| {
+            if dirty_l0.has_ancestor(node) {
+                RegionClass::MaybeSurface
+            } else {
+                RegionClass::AlwaysAir
+            }
+        });
+        assert_strict_partition(&tree);
+        assert!(
+            tree.contains_l0(dirty_l0.coord),
+            "精确整数 LodCoord 必须命中脏 L1(16_777_217,0,0) 并细分出 L0(33_554_434,0,0)"
+        );
+        assert!(
+            tree.is_desired(l1_clean),
+            "相邻干净节点 L1(16_777_216,0,0) 不得因 f32 坐标坍缩被误标为脏块而拆分"
+        );
+    }
+
+    #[test]
+    fn interval_algebra_enforces_half_open_monotonicity_non_finite_unbounded_and_extreme_bounds() {
+        let view = LodViewParams {
+            camera_pos: [8.0, 15.5, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: DEFAULT_FOV_Y_RAD,
+            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+            max_lod: 4,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+
+        // 1. 极端负有限区间 (-2e30, -1e30)：saturating_sub(1) 绝不在 debug 下溢出或在 release 回绕为 i64::MAX。
+        let extreme = LodContentBounds::from_axes(
+            Some((-2.0e30_f32, -1.0e30_f32)),
+            Some((0.0, 256.0)),
+            Some((0.0, 256.0)),
+        );
+        let mut tree = LodTree::default();
+        tree.update(view, extreme, |_, _, _| RegionClass::MaybeSurface);
+        assert_eq!(tree.root_count(), 0);
+        assert!(tree.desired().is_empty());
+
+        // 2. 非有限基线轴经 merge_axis 后保持无界（None），与 compute_root_bounds 语义严格一致，绝不静默收窄。
+        let non_finite = LodContentBounds::from_axes(
+            Some((f32::NEG_INFINITY, 100.0)),
+            Some((0.0, f32::INFINITY)),
+            Some((f32::NAN, 10.0)),
+        );
+        let merged_nf = non_finite.merge_box([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]);
+        assert_eq!(merged_nf, LodContentBounds::unbounded());
+        let mut nf_tree = LodTree::default();
+        let mut merged_nf_tree = LodTree::default();
+        nf_tree.update(view, non_finite, |_, _, _| RegionClass::MaybeSurface);
+        merged_nf_tree.update(view, merged_nf, |_, _, _| RegionClass::MaybeSurface);
+        assert_eq!(nf_tree.root_count(), merged_nf_tree.root_count());
+        assert_eq!(nf_tree.desired(), merged_nf_tree.desired());
+
+        // 3. 严格半开区间 [lo, hi) 与并集单调性：hi <= lo 视为空集，合并 [256, 256) 与 [0, 256) 永不丢根。
+        for empty_interval in [(256.0_f32, 256.0_f32), (100.0, 50.0)] {
+            let empty_bounds = LodContentBounds::from_axes(
+                Some(empty_interval),
+                Some((0.0, 256.0)),
+                Some((0.0, 256.0)),
+            );
+            let mut empty_tree = LodTree::default();
+            empty_tree.update(view, empty_bounds, |_, _, _| RegionClass::MaybeSurface);
+            assert_eq!(
+                empty_tree.root_count(),
+                0,
+                "空/反向半开区间 {empty_interval:?} 必须产出 0 根"
+            );
+
+            assert_eq!(
+                LodContentBounds::union_intervals_in_window((0.0, 512.0), [Some(empty_interval)]),
+                None,
+                "union_intervals_in_window 必须跳过空/反向半开区间 {empty_interval:?}"
+            );
+
+            let ab = LodContentBounds::from_axes(Some(empty_interval), None, None)
+                .merge_axis(0, Some((0.0, 256.0)));
+            let ba = LodContentBounds::from_axes(Some((0.0, 256.0)), None, None)
+                .merge_axis(0, Some(empty_interval));
+            assert_eq!(ab.x, Some((0.0, 256.0)));
+            assert_eq!(ba.x, Some((0.0, 256.0)));
+            let mut mono_tree = LodTree::default();
+            mono_tree.update(view, ab, |_, _, _| RegionClass::MaybeSurface);
+            assert_eq!(mono_tree.root_axis_span(0), Some((0, 0)));
         }
     }
 }

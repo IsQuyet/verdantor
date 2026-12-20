@@ -61,25 +61,6 @@ fn aabb_within_camera_local_radius(
     dx * dx + dy * dy + dz * dz <= radius_m * radius_m
 }
 
-#[inline]
-fn lod_coord_from_box_m(min_m: [f32; 3], max_m: [f32; 3]) -> LodCoord {
-    let chunk_m = crate::collision::CHUNK_SIZE_METERS;
-    let size = (max_m[0] - min_m[0]).max(chunk_m);
-    let chunks_per_side = (size / chunk_m).round().max(1.0) as u32;
-    let level = chunks_per_side
-        .trailing_zeros()
-        .min(u32::from(MAX_LOD_LEVEL)) as u8;
-    let exact_size = chunk_m * (1_u32 << level) as f32;
-    LodCoord::new(
-        level,
-        ChunkCoord::new(
-            (min_m[0] / exact_size).round() as i64,
-            (min_m[1] / exact_size).round() as i64,
-            (min_m[2] / exact_size).round() as i64,
-        ),
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TransitionAction {
     Refine(LodCoord),
@@ -1366,31 +1347,45 @@ impl WorldStreamer {
             LodContentBounds::unbounded()
         } else {
             let root_size_m = crate::collision::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
-            let rcy = (view.camera_pos[1] / root_size_m).floor() as i64;
-            let view_min_y_m = rcy.saturating_sub(view.root_radius) as f32 * root_size_m;
-            let view_max_y_m =
-                (rcy.saturating_add(view.root_radius).saturating_add(1)) as f32 * root_size_m;
-            let camera_root_y_m = (
-                view.camera_pos[1] - CAMERA_ROOT_VERT_MARGIN_M,
-                view.camera_pos[1] + CAMERA_ROOT_VERT_MARGIN_M,
-            );
-            let active_y = LodContentBounds::union_intervals_in_window(
-                (view_min_y_m, view_max_y_m),
-                [
-                    Some(self.generator.non_uniform_y_bounds_m()),
-                    self.lod_overlay
-                        .dirty_y_bounds_in_range_m(view_min_y_m, view_max_y_m),
-                    Some(camera_root_y_m),
-                ],
-            );
-            LodContentBounds::from_axes(None, active_y, None)
+            let gen_bounds = self.generator.content_bounds();
+            let mut active = [None; 3];
+            for (axis, slot) in active.iter_mut().enumerate() {
+                let Some(gen_interval) = gen_bounds.axis(axis) else {
+                    continue;
+                };
+                if !gen_interval.0.is_finite() || !gen_interval.1.is_finite() {
+                    continue;
+                }
+                let rc = (view.camera_pos[axis] / root_size_m).floor() as i64;
+                let view_min_m = rc.saturating_sub(view.root_radius) as f32 * root_size_m;
+                let view_max_m =
+                    (rc.saturating_add(view.root_radius).saturating_add(1)) as f32 * root_size_m;
+                let camera_margin = (axis == 1).then_some((
+                    view.camera_pos[1] - CAMERA_ROOT_VERT_MARGIN_M,
+                    view.camera_pos[1] + CAMERA_ROOT_VERT_MARGIN_M,
+                ));
+                let dirty_interval = self.lod_overlay.dirty_axis_bounds_in_range_m(
+                    axis,
+                    view_min_m,
+                    view_max_m,
+                    view.max_lod,
+                );
+                // 有限轴在当前视窗内无内容时保留空有限区间 `(0.0, 0.0)`，避免退化为 `None`（无界）。
+                let merged = LodContentBounds::union_intervals_in_window(
+                    (view_min_m, view_max_m),
+                    [Some(gen_interval), dirty_interval, camera_margin],
+                )
+                .unwrap_or((0.0, 0.0));
+                *slot = Some(merged);
+            }
+            LodContentBounds::from_axes(active[0], active[1], active[2])
         };
         let overlay = &self.lod_overlay;
         let generator = &self.generator;
         let cam = view.camera_pos;
-        let diff = self.lod_tree.update(view, content, |min_m, max_m| {
+        let diff = self.lod_tree.update(view, content, |node, min_m, max_m| {
             if aabb_within_camera_local_radius(min_m, max_m, cam, CAMERA_LOCAL_EDIT_RADIUS_M)
-                || overlay.has_dirty_in_node(lod_coord_from_box_m(min_m, max_m))
+                || overlay.has_dirty_in_node(node)
             {
                 RegionClass::MaybeSurface
             } else {
@@ -5903,7 +5898,7 @@ mod tests {
         let content = streamer.generator.content_bounds();
         let _ = streamer
             .lod_tree
-            .update(coarse_view, content, |min_m, max_m| {
+            .update(coarse_view, content, |_, min_m, max_m| {
                 streamer.generator.classify_region(min_m, max_m)
             });
         streamer.view = Some(coarse_view);
@@ -5924,7 +5919,7 @@ mod tests {
         };
         let diff = streamer
             .lod_tree
-            .update(fine_view, content, |min_m, max_m| {
+            .update(fine_view, content, |_, min_m, max_m| {
                 streamer.generator.classify_region(min_m, max_m)
             });
         streamer.view = Some(fine_view);
@@ -5999,5 +5994,61 @@ mod tests {
         assert!(streamer.staged_meshes.is_empty());
         assert!(streamer.stale_delivered.is_empty());
         assert!(streamer.is_delivered(held_back));
+    }
+
+    #[test]
+    fn dirty_chunk_at_4096m_keeps_halo_affected_l4_root_ry15_when_camera_rises_to_4196m() {
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_in_flight_gen: 1,
+                max_in_flight_mesh: 1,
+                unload_hysteresis: 0,
+                max_lod: 4,
+            },
+        );
+
+        // 先将相机置于 y=4100m 使 L0(0,256,0) 进入 desired_l0，再编辑该 L4(0,16,0) 底层自然块
+        // cy=256 (y∈[4096, 4112)m，最底体素 wy=256*32)：
+        // 该脏块落入相邻下层粗根 L4(0,15,0) (y∈[3840, 4096)m) 的 +1 块正侧构网 Halo 中。
+        let edit_view = LodViewParams {
+            camera_pos: [8.0, 4_100.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 4,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        streamer.update_view(edit_view);
+        let outcome = streamer.place_natural_voxel([16, 256 * 32, 16], NaturalId(1));
+        assert_eq!(outcome.modified_voxels, 1);
+        let affected_root = LodCoord::new(4, ChunkCoord::new(0, 15, 0));
+        assert!(
+            streamer.lod_overlay.has_dirty_in_node(affected_root),
+            "前置条件：cy=256 脏块必须命中下层粗根 L4(0,15,0) 的正侧 Halo"
+        );
+
+        // 相机升至 y=4196m（camera_root_y_m=[4132, 4260] 仅落在 ry=16 内，默认地表带远在视窗外），
+        // 含 Halo 余量的 dirty_axis_bounds_in_range_m 必须将 cy=256 扩展至 [4080, 4144) 从而保留 ry=15 粗根。
+        let view = LodViewParams {
+            camera_pos: [8.0, 4_196.0, 8.0],
+            ..edit_view
+        };
+        streamer.update_view(view);
+
+        assert_eq!(
+            streamer.lod_tree.root_y_span(),
+            Some((15, 16)),
+            "y=4196m (r=4) 下必须保留受 cy=256 构网 Halo 影响的 ry=15 粗根，不得仅剩 ry=16"
+        );
+        assert!(
+            streamer
+                .lod_tree
+                .desired()
+                .iter()
+                .any(|&n| n.has_ancestor(affected_root)),
+            "L4(0,15,0) 及其细化后代必须存在于 Render Cut 中以承载 cy=256 的正侧 Halo 表面"
+        );
     }
 }

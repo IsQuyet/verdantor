@@ -1225,14 +1225,6 @@ impl TerrainGenerator {
             min_m[2].max(max_m[2]),
         ];
 
-        let (min_band, max_band) = self.non_uniform_y_bounds_m();
-        if lo_m[1] >= max_band {
-            return RegionClass::AlwaysAir;
-        }
-        if hi_m[1] <= min_band {
-            return RegionClass::AlwaysSolid;
-        }
-
         let inv_voxel = 1.0_f32 / crate::collision::VOXEL_SIZE_METERS;
         let vx0_f = (lo_m[0] * inv_voxel).floor();
         let vx1_f = (hi_m[0] * inv_voxel).ceil();
@@ -1255,13 +1247,33 @@ impl TerrainGenerator {
         let span_y = (vy1_f as i64).saturating_sub(oy).max(0);
         let span_z = (vz1_f as i64).saturating_sub(oz).max(0);
 
-        // 与 LOD 节点步长 1:1 对齐的保守构网 Halo 边带（L0=1..L4=16 体素）。
+        // 与 `fill_l0_halo_impl` / `fill_lod_halo_impl` 实际采样范围严格对齐的构网 Halo 边带（体素）：
+        // - L0 (`step == 1`)：`oy - 2 ..= oy + 33`（中心 `+0.5`），覆盖 `(-2, +2)`；
+        // - L1..=L4 (`step > 1`)：`half = step >> 1`，采样 `[oy - 2*step - half, oy + 32*step + step + half]`
+        //   （体素中心 `+0.5`），覆盖 `(-(2*step + half), +(step + half + 1))`。
         let max_span = span_x.max(span_y).max(span_z);
-        let halo = (max_span / i64::from(CHUNK_EDGE)).max(1);
-        let halo_min_y = oy.saturating_sub(halo);
-        let halo_max_y = oy.saturating_add(span_y).saturating_add(halo);
+        let step = (max_span / i64::from(CHUNK_EDGE)).max(1);
+        let (halo_neg, halo_pos) = if step == 1 {
+            (2_i64, 2_i64)
+        } else {
+            let half = step >> 1;
+            (2 * step + half, step + half + 1)
+        };
+        let halo_min_y = oy.saturating_sub(halo_neg);
+        let halo_max_y = oy.saturating_add(span_y).saturating_add(halo_pos);
         let node_min_y_v = halo_min_y as f32;
         let node_max_y_v = halo_max_y as f32;
+
+        // O(1) 全局高度早退仅在 Halo 扩充之后执行，确保低估 Halo 不会误剪真实含表面粗块。
+        let halo_min_y_m = node_min_y_v * crate::collision::VOXEL_SIZE_METERS;
+        let halo_max_y_m = node_max_y_v * crate::collision::VOXEL_SIZE_METERS;
+        let (min_band, max_band) = self.non_uniform_y_bounds_m();
+        if halo_min_y_m >= max_band {
+            return RegionClass::AlwaysAir;
+        }
+        if halo_max_y_m <= min_band {
+            return RegionClass::AlwaysSolid;
+        }
 
         // 宏观倍频（Octave 0，占总起伏 16/21）在 5×5 均匀格点上采样，高频倍频（Octave 1..）直接用解析幅值包络（<= 0.75 * amp）界定，
         // 避免高频倍频双向加倍；单层 2D 五次平滑梯度噪声在全部 8×8 单位梯度对上满足 |noise| < 0.75 且 |d(noise)/du| < 3.8（单测穷举验证）。
@@ -1275,8 +1287,8 @@ impl TerrainGenerator {
             .sum();
 
         const GRID_STEPS: i64 = 4; // 5x5 采样点，覆盖含 Halo 的 X/Z 包围范围
-        let total_span_x = span_x.saturating_add(2 * halo);
-        let total_span_z = span_z.saturating_add(2 * halo);
+        let total_span_x = span_x.saturating_add(halo_neg).saturating_add(halo_pos);
+        let total_span_z = span_z.saturating_add(halo_neg).saturating_add(halo_pos);
         let hw_x = total_span_x as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
         let hw_z = total_span_z as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
         let macro_lip = macro_amp * (3.8 * (hw_x + hw_z) / macro_cell).min(1.5);
@@ -1284,8 +1296,8 @@ impl TerrainGenerator {
 
         let base_f = self.config.base_height as f32;
         let (local_min_h, local_max_h) = if local_half_band < self.max_relief {
-            let x0 = ox.saturating_sub(halo);
-            let z0 = oz.saturating_sub(halo);
+            let x0 = ox.saturating_sub(halo_neg);
+            let z0 = oz.saturating_sub(halo_neg);
             let mut s_min = f32::INFINITY;
             let mut s_max = f32::NEG_INFINITY;
             for iz in 0..=GRID_STEPS {
@@ -2391,11 +2403,13 @@ mod tests {
                             "非均匀块 {coord:?} 不得被 classify_region 漏剪"
                         );
                     }
-                    if generator.is_chunk_uniform_sky(coord) {
+                    // is_chunk_uniform_sky 仅检查 32³ 本体，classify_region 需额外覆盖 L0 -2 体素（1.0m）构网 Halo；
+                    // 当本体下沿扣去 1.0m Halo 后仍高于全局非均匀带上沿时，必须归类为 AlwaysAir。
+                    if generator.is_chunk_uniform_sky(coord) && min_m[1] - 1.0 >= max_band_m {
                         assert_eq!(
                             class,
                             RegionClass::AlwaysAir,
-                            "is_chunk_uniform_sky 确证的纯空天块 {coord:?} 应归类为 AlwaysAir"
+                            "连同 L0 Halo 均位于纯空天的块 {coord:?} 应归类为 AlwaysAir"
                         );
                     }
                 }
@@ -2421,6 +2435,109 @@ mod tests {
             generator.classify_region([0.0, -300.0, 0.0], [128.0, -200.0, 32.0]),
             RegionClass::AlwaysSolid
         );
+    }
+
+    #[test]
+    fn classify_region_covers_l1_to_l4_halo_footprint_and_counterexample() {
+        let mut gs = WorldgenScratch::default();
+        let mut ss = SurfaceScratch::default();
+
+        // 审计反例：base_height=-4, relief=0, sea_level=-64, caves=false 下，
+        // L4(0,0,0) ([0, 256)³) 本体虽在 max_band (-0.75m) 之上，但其 -40 体素 (-20m) 负侧 Halo 穿过地表。
+        let counter_gen = TerrainGenerator::new(TerrainConfig {
+            seed: 42,
+            base_height: -4,
+            relief: 0.0,
+            sea_level: -64,
+            caves: false,
+        });
+        let l4_zero = LodCoord::new(4, ChunkCoord::new(0, 0, 0));
+        assert!(
+            counter_gen.fill_lod_halo(l4_zero, &mut gs, &mut ss),
+            "前置条件：反例配置下 L4(0,0,0) 的构网 Halo 确实穿过地表表面"
+        );
+        assert_eq!(
+            counter_gen.classify_region([0.0, 0.0, 0.0], [256.0, 256.0, 256.0]),
+            RegionClass::MaybeSurface,
+            "Halo 扩充后执行早退，反例 L4(0,0,0) 必须保守返回 MaybeSurface"
+        );
+
+        // 覆盖 L1..=L4 负侧 (-2.5*step) 与正侧 (+1.5*step) Halo 边界：
+        // 只要 fill_lod_halo 存在表面，classify_region 绝不可返回 AlwaysAir / AlwaysSolid；
+        // 安全退离 Halo 范围外则正确剪枝为 AlwaysAir / AlwaysSolid。
+        for level in 1..=4_u8 {
+            let step = 1_i64 << level;
+            let half = step >> 1;
+            let size_m = crate::collision::CHUNK_SIZE_METERS * step as f32;
+
+            // (a) 负侧 Halo：节点 [0, size_m)³ 下沿位于 y=0，经 27-tap 滤波后最低格中心位于 -2*step，
+            // 半步采样下探至 -(2*step + half)。
+            let neg_inside_gen = TerrainGenerator::new(TerrainConfig {
+                seed: 7,
+                base_height: -(2 * step) + 1,
+                relief: 0.0,
+                sea_level: -2048,
+                caves: false,
+            });
+            let node_above = LodCoord::new(level, ChunkCoord::new(0, 0, 0));
+            assert!(
+                neg_inside_gen.fill_lod_halo(node_above, &mut gs, &mut ss),
+                "L{level} 负侧 Halo 内地表必须产生表面"
+            );
+            assert_eq!(
+                neg_inside_gen.classify_region([0.0, 0.0, 0.0], [size_m, size_m, size_m]),
+                RegionClass::MaybeSurface,
+                "L{level} 负侧 Halo 触及地表时不得误判为 AlwaysAir"
+            );
+
+            let neg_outside_gen = TerrainGenerator::new(TerrainConfig {
+                seed: 7,
+                base_height: -(2 * step + half) - 8,
+                relief: 0.0,
+                sea_level: -2048,
+                caves: false,
+            });
+            assert!(!neg_outside_gen.fill_lod_halo(node_above, &mut gs, &mut ss));
+            assert_eq!(
+                neg_outside_gen.classify_region([0.0, 0.0, 0.0], [size_m, size_m, size_m]),
+                RegionClass::AlwaysAir,
+                "L{level} 负侧 Halo 安全脱离地表上方后应正确判为 AlwaysAir"
+            );
+
+            // (b) 正侧 Halo：节点 [-size_m, 0) 上沿位于 y=0，经 27-tap 滤波后最高格中心位于 +step，
+            // 半步采样上探至 +(step + half)。
+            let pos_inside_gen = TerrainGenerator::new(TerrainConfig {
+                seed: 7,
+                base_height: step,
+                relief: 0.0,
+                sea_level: -2048,
+                caves: false,
+            });
+            let node_below = LodCoord::new(level, ChunkCoord::new(0, -1, 0));
+            assert!(
+                pos_inside_gen.fill_lod_halo(node_below, &mut gs, &mut ss),
+                "L{level} 正侧 Halo 内地表必须产生表面"
+            );
+            assert_eq!(
+                pos_inside_gen.classify_region([0.0, -size_m, 0.0], [size_m, 0.0, size_m]),
+                RegionClass::MaybeSurface,
+                "L{level} 正侧 Halo 触及地表时不得误判为 AlwaysSolid"
+            );
+
+            let pos_outside_gen = TerrainGenerator::new(TerrainConfig {
+                seed: 7,
+                base_height: (step + half) + 12,
+                relief: 0.0,
+                sea_level: -2048,
+                caves: false,
+            });
+            assert!(!pos_outside_gen.fill_lod_halo(node_below, &mut gs, &mut ss));
+            assert_eq!(
+                pos_outside_gen.classify_region([0.0, -size_m, 0.0], [size_m, 0.0, size_m]),
+                RegionClass::AlwaysSolid,
+                "L{level} 正侧 Halo 安全位于地表下方深岩时应正确判为 AlwaysSolid"
+            );
+        }
     }
 
     #[test]
