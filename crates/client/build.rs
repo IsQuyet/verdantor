@@ -1,61 +1,104 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    emit_git_rerun_directives(&manifest_dir);
+    emit_rerun_directives(&manifest_dir);
 
-    let git_commit = run_git_trimmed(&manifest_dir, &["rev-parse", "HEAD"])
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned());
-
-    let git_dirty = if git_commit == "unknown" {
-        false
-    } else {
-        run_git_raw(&manifest_dir, &["status", "--porcelain"])
-            .is_some_and(|stdout| !stdout.trim().is_empty())
-    };
-
+    let (git_commit, git_dirty) = detect_git_identity(&manifest_dir);
     println!("cargo:rustc-env=VERDANTOR_GIT_COMMIT={git_commit}");
     println!("cargo:rustc-env=VERDANTOR_GIT_DIRTY={git_dirty}");
 }
 
-fn emit_git_rerun_directives(manifest_dir: &Path) {
-    let Some(head_path) = resolve_git_path(manifest_dir, "HEAD") else {
-        return;
+fn detect_git_identity(manifest_dir: &Path) -> (String, bool) {
+    let Some(commit) =
+        run_git_trimmed(manifest_dir, &["rev-parse", "HEAD"]).filter(|s| !s.is_empty())
+    else {
+        return ("unknown".to_owned(), false);
     };
-    if head_path.exists() {
-        println!("cargo:rerun-if-changed={}", head_path.display());
+    let Some(status_stdout) = run_git_raw(manifest_dir, &["status", "--porcelain"]) else {
+        return ("unknown".to_owned(), false);
+    };
+    let dirty = !status_stdout.trim().is_empty();
+    (commit, dirty)
+}
 
+fn emit_rerun_directives(manifest_dir: &Path) {
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let mut watched = BTreeSet::new();
+    let mut watch_if_exists = |path: PathBuf| {
+        if path.exists() {
+            watched.insert(normalize_path(&path));
+        }
+    };
+
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(manifest_dir);
+
+    for rel in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/client/Cargo.toml",
+        "crates/client/src",
+        "crates/world/Cargo.toml",
+        "crates/world/src",
+        "crates/mesher/Cargo.toml",
+        "crates/mesher/src",
+        "crates/voxel/Cargo.toml",
+        "crates/voxel/src",
+        "scripts",
+    ] {
+        watch_if_exists(workspace_root.join(rel));
+    }
+
+    let dot_git = workspace_root.join(".git");
+    if dot_git.exists() {
+        watch_if_exists(dot_git);
+    } else {
+        watch_if_exists(workspace_root.to_path_buf());
+    }
+
+    if let Some(head_path) = resolve_git_path(manifest_dir, "HEAD")
+        && head_path.exists()
+    {
         if let Ok(head_contents) = fs::read_to_string(&head_path)
             && let Some(sym_ref) = head_contents.trim().strip_prefix("ref:")
         {
             let sym_ref = sym_ref.trim();
             if !sym_ref.is_empty()
                 && let Some(ref_path) = resolve_git_path(manifest_dir, sym_ref)
-                && ref_path.exists()
             {
-                println!("cargo:rerun-if-changed={}", ref_path.display());
+                if ref_path.exists() {
+                    watch_if_exists(ref_path.clone());
+                }
+                if let Some(parent) = ref_path.parent()
+                    && let Some(existing_dir) = parent.ancestors().find(|p| p.exists())
+                {
+                    watch_if_exists(existing_dir.to_path_buf());
+                }
             }
-            if let Some(packed_refs) = resolve_git_path(manifest_dir, "packed-refs")
-                && packed_refs.exists()
-            {
-                println!("cargo:rerun-if-changed={}", packed_refs.display());
+            if let Some(packed_refs) = resolve_git_path(manifest_dir, "packed-refs") {
+                watch_if_exists(packed_refs);
             }
         }
+        watch_if_exists(head_path);
     }
 
-    if let Some(index_path) = resolve_git_path(manifest_dir, "index")
-        && index_path.exists()
-    {
-        println!("cargo:rerun-if-changed={}", index_path.display());
+    if let Some(index_path) = resolve_git_path(manifest_dir, "index") {
+        watch_if_exists(index_path);
+    }
+
+    for path in watched {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 }
 
@@ -96,6 +139,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 fn run_git_raw(cwd: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
+        .arg("--no-optional-locks")
         .args(args)
         .current_dir(cwd)
         .output()

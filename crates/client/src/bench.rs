@@ -6715,17 +6715,55 @@ mod tests {
         assert_eq!(identity.git_dirty, embedded_dirty);
 
         if std::env::var_os("VERDANTOR_TEST_IDENTITY_CWD_PROBE").is_some() {
+            let cwd = std::env::current_dir().expect("child current_dir");
+            assert!(
+                !cwd.ancestors().any(|dir| dir.join(".git").exists()),
+                "child probe must run outside any git checkout, got {}",
+                cwd.display()
+            );
+
+            // 在仓库外工作目录直接构造 BenchReport 并落盘 TOML，核对 [meta.runner] 仍写入编译期内嵌身份。
+            let report_path = cwd.join("embedded_git_report.toml");
+            let mut opts = BenchHarnessOpts::default();
+            opts.config.steady_secs = 0.05;
+            opts.config.write_artifacts = true;
+            opts.config.output_path = Some(report_path.clone());
+            let outcome = Arc::new(Mutex::new(None));
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            run_until_done(&mut app, DT_60, 400);
+            let parsed = parse_toml(&report_path);
+            assert_eq!(
+                parsed["meta"]["runner"]["git_commit"].as_str(),
+                Some(embedded_commit)
+            );
+            assert_eq!(
+                parsed["meta"]["runner"]["git_dirty"].as_bool(),
+                Some(embedded_dirty)
+            );
             return;
         }
 
-        let in_git_checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .any(|dir| dir.join(".git").exists());
-        if in_git_checkout {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let git_head = std::process::Command::new("git")
+            .args(["--no-optional-locks", "rev-parse", "HEAD"])
+            .current_dir(manifest_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let git_status_ok = std::process::Command::new("git")
+            .args(["--no-optional-locks", "status", "--porcelain"])
+            .current_dir(manifest_dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+        if let Some(expected_head) = git_head.filter(|_| git_status_ok) {
             assert_eq!(
                 identity.git_commit.len(),
                 40,
-                "git checkout build must embed 40-char hex commit, got {:?}",
+                "git checkout build with working git must embed 40-char hex commit, got {:?}",
                 identity.git_commit
             );
             assert!(
@@ -6733,12 +6771,13 @@ mod tests {
                 "embedded git_commit must be ASCII hex, got {:?}",
                 identity.git_commit
             );
+            assert_eq!(identity.git_commit, expected_head);
         } else {
             assert_eq!(identity.git_commit, "unknown");
             assert!(!identity.git_dirty);
         }
 
-        // 在仓库外工作目录且进程环境注入伪造 VERDANTOR_GIT_* 时，仍必须只读取编译期内嵌值。
+        // 在仓库外工作目录且进程环境注入伪造 VERDANTOR_GIT_* 时，仍必须只读取编译期内嵌值并写入 TOML。
         let outside = TempBenchDir::new("runner_identity_cwd_probe");
         let spoofed_dirty = if embedded_dirty { "false" } else { "true" };
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -6763,16 +6802,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        // 核对 TOML 报告的 [meta.runner] 直接落盘编译期内嵌的 git_commit / git_dirty。
-        let report_path = outside.0.join("embedded_git_report.toml");
-        let mut opts = BenchHarnessOpts::default();
-        opts.config.steady_secs = 0.05;
-        opts.config.write_artifacts = true;
-        opts.config.output_path = Some(report_path.clone());
-        let outcome = Arc::new(Mutex::new(None));
-        let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
-        run_until_done(&mut app, DT_60, 400);
-        let parsed = parse_toml(&report_path);
+        let parsed = parse_toml(&outside.0.join("embedded_git_report.toml"));
         assert_eq!(
             parsed["meta"]["runner"]["git_commit"].as_str(),
             Some(embedded_commit)
