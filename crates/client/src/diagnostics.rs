@@ -906,10 +906,69 @@ fn auto_freeze_dir(saves_root: &Path) -> PathBuf {
     diagnostics_dir(saves_root).join(AUTO_FREEZE_SUBDIR)
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn validate_existing_auto_freeze_dir(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|err| format!("auto-freeze symlink_metadata failed: {err}"))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "auto-freeze directory {} is a symlink or reparse point",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "auto-freeze path {} is not a directory",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_safe_auto_freeze_dir(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "auto-freeze directory {} is a symlink or reparse point",
+                    dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "auto-freeze path {} is not a directory",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+            validate_existing_auto_freeze_dir(dir)
+        }
+        Err(err) => Err(format!("auto-freeze symlink_metadata failed: {err}")),
+    }
+}
+
 fn execute_freeze_write_job(job: FreezeWriteJob) -> FreezeWriteOutcome {
     let dir = auto_freeze_dir(&job.saves_root);
-    if let Err(err) = fs::create_dir_all(&dir) {
-        return FreezeWriteOutcome::Failed(format!("create_dir_all failed: {err}"));
+    if let Err(err) = ensure_safe_auto_freeze_dir(&dir) {
+        return FreezeWriteOutcome::Failed(err);
     }
     let toml_body = match toml::to_string_pretty(&job.snapshot) {
         Ok(body) => body,
@@ -925,8 +984,12 @@ fn execute_freeze_write_job(job: FreezeWriteJob) -> FreezeWriteOutcome {
             .chain(job.post_rows.iter().map(|r| (r, "post"))),
     );
     let needed_bytes = (toml_body.len() + csv_body.len()) as u64;
-    if !enforce_freeze_disk_budget(&dir, job.severity, needed_bytes, job.limits) {
-        return FreezeWriteOutcome::DroppedDiskCap;
+    match enforce_freeze_disk_budget(&dir, job.severity, needed_bytes, job.limits) {
+        FreezeBudgetOutcome::Admitted => {}
+        FreezeBudgetOutcome::QuotaExceeded => return FreezeWriteOutcome::DroppedDiskCap,
+        FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(err) => {
+            return FreezeWriteOutcome::Failed(err);
+        }
     }
 
     let csv_path = dir.join(&job.csv_name);
@@ -953,9 +1016,27 @@ struct FreezeBundleEntry {
     files: Vec<(PathBuf, u64)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScannedEntryMeta {
+    is_file: bool,
+    len: u64,
+}
+
+struct ScannedFreezeEntry {
+    path: PathBuf,
+    file_name: String,
+    metadata: std::io::Result<ScannedEntryMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FreezeBudgetOutcome {
+    Admitted,
+    QuotaExceeded,
+    RejectedUnsafeOrIncomplete(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FreezeBudgetReport {
-    admitted: bool,
+    outcome: FreezeBudgetOutcome,
     #[cfg(test)]
     remaining_bytes: u64,
     #[cfg(test)]
@@ -966,19 +1047,42 @@ struct FreezeBudgetReport {
     failed_removals: usize,
 }
 
+impl FreezeBudgetReport {
+    fn new(
+        outcome: FreezeBudgetOutcome,
+        #[cfg(test)] remaining_bytes: u64,
+        #[cfg(test)] remaining_files: usize,
+        #[cfg(test)] evicted_files: usize,
+        #[cfg(test)] failed_removals: usize,
+    ) -> Self {
+        Self {
+            outcome,
+            #[cfg(test)]
+            remaining_bytes,
+            #[cfg(test)]
+            remaining_files,
+            #[cfg(test)]
+            evicted_files,
+            #[cfg(test)]
+            failed_removals,
+        }
+    }
+}
+
 /// 仅管理 `diagnostics/auto-freeze/` 专属子目录中 `freeze-*` 自动留证文件的磁盘与数量硬上限，
 /// 绝不扫描、迁移或删除父目录中的手动 `diag-*`/`ring-*`/`trace-*`/`crash-*`、历史旧文件或世界存档；
+/// 对符号链接/重解析点目录与不完整目录扫描均采用 fail-closed 拒绝，单文件 `metadata()` 失败保守计为 1 个文件；
 /// 淘汰时仅在 `fs::remove_file` 实际返回 `Ok(())` 后扣减字节与文件计数，删除失败的文件不重复重试以免死循环。
 fn enforce_freeze_disk_budget(
     dir: &Path,
     incoming_severity: FreezeSeverity,
     needed_bytes: u64,
     limits: AutoFreezeLimits,
-) -> bool {
+) -> FreezeBudgetOutcome {
     enforce_freeze_disk_budget_with(dir, incoming_severity, needed_bytes, limits, |p| {
         fs::remove_file(p)
     })
-    .admitted
+    .outcome
 }
 
 fn enforce_freeze_disk_budget_with(
@@ -986,60 +1090,144 @@ fn enforce_freeze_disk_budget_with(
     incoming_severity: FreezeSeverity,
     needed_bytes: u64,
     limits: AutoFreezeLimits,
+    remove_file: impl FnMut(&Path) -> std::io::Result<()>,
+) -> FreezeBudgetReport {
+    if needed_bytes > limits.disk_budget_bytes || limits.disk_max_files < 2 {
+        return FreezeBudgetReport::new(
+            FreezeBudgetOutcome::QuotaExceeded,
+            #[cfg(test)]
+            0,
+            #[cfg(test)]
+            0,
+            #[cfg(test)]
+            0,
+            #[cfg(test)]
+            0,
+        );
+    }
+    if let Err(err) = validate_existing_auto_freeze_dir(dir) {
+        return FreezeBudgetReport::new(
+            FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(err),
+            #[cfg(test)]
+            0,
+            #[cfg(test)]
+            0,
+            #[cfg(test)]
+            0,
+            #[cfg(test)]
+            0,
+        );
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return FreezeBudgetReport::new(
+                FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(format!(
+                    "read_dir failed on {}: {err}",
+                    dir.display()
+                )),
+                #[cfg(test)]
+                0,
+                #[cfg(test)]
+                0,
+                #[cfg(test)]
+                0,
+                #[cfg(test)]
+                0,
+            );
+        }
+    };
+
+    let scanned = entries.map(|entry_res| {
+        let entry = entry_res?;
+        let path = entry.path();
+        let file_name = entry.file_name().to_str().unwrap_or_default().to_owned();
+        let metadata = fs::symlink_metadata(&path).map(|meta| ScannedEntryMeta {
+            is_file: meta.is_file() && !is_symlink_or_reparse(&meta),
+            len: meta.len(),
+        });
+        Ok(ScannedFreezeEntry {
+            path,
+            file_name,
+            metadata,
+        })
+    });
+
+    enforce_freeze_disk_budget_from_entries(
+        scanned,
+        incoming_severity,
+        needed_bytes,
+        limits,
+        remove_file,
+    )
+}
+
+fn enforce_freeze_disk_budget_from_entries(
+    entries: impl IntoIterator<Item = std::io::Result<ScannedFreezeEntry>>,
+    incoming_severity: FreezeSeverity,
+    needed_bytes: u64,
+    limits: AutoFreezeLimits,
     mut remove_file: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> FreezeBudgetReport {
     if needed_bytes > limits.disk_budget_bytes || limits.disk_max_files < 2 {
-        return FreezeBudgetReport {
-            admitted: false,
+        return FreezeBudgetReport::new(
+            FreezeBudgetOutcome::QuotaExceeded,
             #[cfg(test)]
-            remaining_bytes: 0,
+            0,
             #[cfg(test)]
-            remaining_files: 0,
+            0,
             #[cfg(test)]
-            evicted_files: 0,
+            0,
             #[cfg(test)]
-            failed_removals: 0,
-        };
+            0,
+        );
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return FreezeBudgetReport {
-            admitted: true,
-            #[cfg(test)]
-            remaining_bytes: 0,
-            #[cfg(test)]
-            remaining_files: 0,
-            #[cfg(test)]
-            evicted_files: 0,
-            #[cfg(test)]
-            failed_removals: 0,
-        };
-    };
 
     let mut bundles: BTreeMap<String, FreezeBundleEntry> = BTreeMap::new();
     let mut total_bytes = 0_u64;
     let mut total_files = 0_usize;
 
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                return FreezeBudgetReport::new(
+                    FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(format!(
+                        "read_dir entry error during quota scan: {err}"
+                    )),
+                    #[cfg(test)]
+                    total_bytes,
+                    #[cfg(test)]
+                    total_files,
+                    #[cfg(test)]
+                    0,
+                    #[cfg(test)]
+                    0,
+                );
+            }
         };
-        let Some(stem) = name
+        let Some(stem) = entry
+            .file_name
             .strip_suffix(".toml")
-            .or_else(|| name.strip_suffix(".csv"))
+            .or_else(|| entry.file_name.strip_suffix(".csv"))
         else {
             continue;
         };
         if !stem.starts_with("freeze-") {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
+        let size = match entry.metadata {
+            Ok(meta) => {
+                if !meta.is_file {
+                    continue;
+                }
+                meta.len
+            }
+            Err(_) => {
+                // 单文件 metadata() 失败时保守计为至少 1 个受管文件，绝不按 0 丢弃。
+                0
+            }
         };
-        if !meta.is_file() {
-            continue;
-        }
-        let size = meta.len();
         let is_priority = stem.ends_with("-p");
         let slot = bundles
             .entry(stem.to_owned())
@@ -1047,9 +1235,9 @@ fn enforce_freeze_disk_budget_with(
                 is_priority,
                 files: Vec::new(),
             });
-        slot.files.push((path, size));
+        slot.files.push((entry.path, size));
         total_bytes = total_bytes.saturating_add(size);
-        total_files += 1;
+        total_files = total_files.saturating_add(1);
     }
 
     #[cfg(test)]
@@ -1070,17 +1258,17 @@ fn enforce_freeze_disk_budget_with(
                     .flatten()
             });
         let Some(key) = victim_key else {
-            return FreezeBudgetReport {
-                admitted: false,
+            return FreezeBudgetReport::new(
+                FreezeBudgetOutcome::QuotaExceeded,
                 #[cfg(test)]
-                remaining_bytes: total_bytes,
+                total_bytes,
                 #[cfg(test)]
-                remaining_files: total_files,
+                total_files,
                 #[cfg(test)]
                 evicted_files,
                 #[cfg(test)]
                 failed_removals,
-            };
+            );
         };
         if let Some(bundle) = bundles.remove(&key) {
             for (path, size) in bundle.files {
@@ -1107,17 +1295,17 @@ fn enforce_freeze_disk_budget_with(
             }
         }
     }
-    FreezeBudgetReport {
-        admitted: true,
+    FreezeBudgetReport::new(
+        FreezeBudgetOutcome::Admitted,
         #[cfg(test)]
-        remaining_bytes: total_bytes,
+        total_bytes,
         #[cfg(test)]
-        remaining_files: total_files,
+        total_files,
         #[cfg(test)]
         evicted_files,
         #[cfg(test)]
         failed_removals,
-    }
+    )
 }
 
 /// 零堆分配热路径的帧耗环形缓冲、平滑 EMA、尖刺黑匣子、`F9` 连续录制与 `F10` 保存提示状态。
@@ -1141,6 +1329,7 @@ pub struct FrameDiagnostics {
     ema_ms: f64,
     total_frames: u64,
     playing_frames: u64,
+    bench_active_frames: u64,
     bench_activity: BenchActivity,
     expected_pauses: ExpectedPauseCounts,
     suppress_export_frame_seq: Option<u64>,
@@ -1173,6 +1362,7 @@ impl Default for FrameDiagnostics {
             ema_ms: 8.0,
             total_frames: 0,
             playing_frames: 0,
+            bench_active_frames: 0,
             bench_activity: BenchActivity::None,
             expected_pauses: ExpectedPauseCounts::default(),
             suppress_export_frame_seq: None,
@@ -1528,6 +1718,9 @@ impl FrameDiagnostics {
 
     #[inline]
     pub(crate) fn set_bench_activity(&mut self, activity: BenchActivity) {
+        if activity != BenchActivity::Active {
+            self.bench_active_frames = 0;
+        }
         self.bench_activity = activity;
     }
 
@@ -2538,7 +2731,7 @@ fn resolve_interval_context(
     prev: FrameRuntimeState,
     cur: FrameRuntimeState,
     is_export_frame: bool,
-    playing_frames_after_step: u64,
+    bench_active_frames_after_step: u64,
 ) -> FrameContextTag {
     if is_export_frame {
         return FrameContextTag::DiagnosticExport;
@@ -2561,7 +2754,7 @@ fn resolve_interval_context(
         return FrameContextTag::ColdLoad;
     }
     if cur.bench_activity == BenchActivity::Active && prev.bench_activity == BenchActivity::Active {
-        return if playing_frames_after_step > BENCH_FREEZE_WARMUP_FRAMES {
+        return if bench_active_frames_after_step > BENCH_FREEZE_WARMUP_FRAMES {
             FrameContextTag::Bench
         } else {
             FrameContextTag::Warmup
@@ -2622,16 +2815,25 @@ fn sample_frame_diagnostics(
         && cur.runtime.game_mode.is_none_or(|m| m == GameMode::Playing)
         && aligned.runtime.bench_activity != BenchActivity::ColdLoad
         && cur.runtime.bench_activity != BenchActivity::ColdLoad;
-    let next_playing_frames = if is_raw_active {
-        diag.playing_frames + 1
-    } else {
+    let in_bench_session = aligned.runtime.bench_activity == BenchActivity::Active
+        && cur.runtime.bench_activity == BenchActivity::Active
+        && aligned.runtime.world_epoch == cur.runtime.world_epoch
+        && aligned.runtime.game_mode != Some(GameMode::Title)
+        && cur.runtime.game_mode != Some(GameMode::Title);
+    // 基准冷载/初启预热与失焦/暂停恢复解耦：同一活跃基准会话内仅在失焦/暂停边界跳过 1 帧，
+    // 不重置已完成的冷载预热进度，避免复焦后第 2、3 帧继续被 Warmup 吞掉。
+    let next_bench_active_frames = if !in_bench_session {
         0
+    } else if is_raw_active {
+        diag.bench_active_frames.saturating_add(1)
+    } else {
+        diag.bench_active_frames
     };
     let context = resolve_interval_context(
         aligned.runtime,
         cur.runtime,
         is_export_frame,
-        next_playing_frames,
+        next_bench_active_frames,
     );
     let timing = FrameTimingSample {
         frame: completed_seq,
@@ -2647,6 +2849,11 @@ fn sample_frame_diagnostics(
     let recorded = diag.record_frame(row, is_raw_active, |frame_index| {
         aligned.to_spike_event(frame_index, timing)
     });
+    if !in_bench_session {
+        diag.bench_active_frames = 0;
+    } else if recorded.is_some() {
+        diag.bench_active_frames = next_bench_active_frames;
+    }
     if let Some(recorded_row) = recorded
         && recorded_row.frame_ms >= AUTO_PRESERVE_THRESHOLD_MS
         && !recorded_row.context.is_active_play_or_bench()
@@ -5891,7 +6098,7 @@ mod tests {
                 }
             },
         );
-        assert!(report_partial.admitted);
+        assert_eq!(report_partial.outcome, FreezeBudgetOutcome::Admitted);
         // 剩余：locked_csv (700B) + 第 3 组 (300B + 700B) = 1,700B / 3 文件。
         assert_eq!(report_partial.remaining_bytes, 1_700);
         assert_eq!(report_partial.remaining_files, 3);
@@ -5923,7 +6130,7 @@ mod tests {
                 ))
             },
         );
-        assert!(!report_denied.admitted);
+        assert_eq!(report_denied.outcome, FreezeBudgetOutcome::QuotaExceeded);
         assert_eq!(report_denied.remaining_bytes, 1_700);
         assert_eq!(report_denied.remaining_files, 3);
         assert_eq!(report_denied.evicted_files, 0);
@@ -6018,5 +6225,389 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_active_focus_regain_skips_only_one_boundary_frame_while_preserving_cold_load_warmup() {
+        let dir = unique_test_dir("auto_freeze_bench_focus");
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let mut app = make_auto_freeze_test_app(&dir, Arc::clone(&telemetry), false);
+        app.world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_auto_freeze_limits(AutoFreezeLimits {
+                pre_target_secs: 0.1,
+                post_target_secs: 0.04,
+                post_max_rows: 12,
+                ..AutoFreezeLimits::default()
+            });
+        // 挂载真实 PrimaryWindow，覆盖 sources.window.single().is_ok_and(|w| !w.focused) 失焦/复焦路径。
+        let win_entity = app
+            .world_mut()
+            .spawn((
+                bevy::window::PrimaryWindow,
+                Window {
+                    focused: true,
+                    ..default()
+                },
+            ))
+            .id();
+
+        // 1. ColdLoad -> Active 仍保留 2 帧初始冷载预热（第 1 帧边界为 ColdLoad，第 2、3 帧为 Warmup）。
+        app.world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_bench_activity(BenchActivity::ColdLoad);
+        for _ in 0..3 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        step_synthetic_frame(&mut app, 400_000);
+        assert_eq!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .expected_pauses()
+                .cold_load,
+            1
+        );
+
+        app.world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_bench_activity(BenchActivity::Active);
+        // 边界帧（ColdLoad -> Active）跳过。
+        step_synthetic_frame(&mut app, 300_000);
+        assert_eq!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .expected_pauses()
+                .cold_load,
+            2
+        );
+        // 冷载后初始 BENCH_FREEZE_WARMUP_FRAMES（2 帧）仍归入 Warmup。
+        for expected_warmup in 1..=BENCH_FREEZE_WARMUP_FRAMES {
+            step_synthetic_frame(&mut app, 300_000);
+            let diag = app.world().resource::<FrameDiagnostics>();
+            assert!(!diag.has_active_freeze_capture());
+            assert_eq!(diag.expected_pauses().warmup, expected_warmup);
+        }
+        // 第 3 帧进入正式 Bench 态。
+        step_synthetic_frame(&mut app, 5_000);
+
+        // 2. 活跃基准期间窗口失焦 -> 复焦：仅跳过 1 帧边界帧，第 2 帧卡顿立即触发捕获并标记为 bench！
+        app.world_mut()
+            .entity_mut(win_entity)
+            .get_mut::<Window>()
+            .unwrap()
+            .focused = false;
+        step_synthetic_frame(&mut app, 400_000);
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            assert!(!diag.has_active_freeze_capture());
+            assert_eq!(diag.expected_pauses().unfocused, 1);
+        }
+
+        app.world_mut()
+            .entity_mut(win_entity)
+            .get_mut::<Window>()
+            .unwrap()
+            .focused = true;
+        // 复焦后第 1 帧（边界帧）：跳过并归入 unfocused，不得增加 warmup。
+        step_synthetic_frame(&mut app, 310_000);
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            assert!(
+                !diag.has_active_freeze_capture(),
+                "frame 1 after benchmark focus-regain must be skipped as the single boundary frame"
+            );
+            assert_eq!(diag.expected_pauses().unfocused, 2);
+            assert_eq!(diag.expected_pauses().warmup, BENCH_FREEZE_WARMUP_FRAMES);
+        }
+
+        // 复焦后第 2 帧：必须立即触发自动冻结，不再被第 2/3 帧 Warmup 吞掉！
+        step_synthetic_frame(&mut app, 290_000);
+        {
+            let diag = app.world().resource::<FrameDiagnostics>();
+            assert!(
+                diag.has_active_freeze_capture(),
+                "frame 2 after active benchmark focus-regain must trigger auto-freeze immediately"
+            );
+            assert_eq!(diag.expected_pauses().warmup, BENCH_FREEZE_WARMUP_FRAMES);
+        }
+
+        for _ in 0..15 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+        let tomls = list_auto_freeze_files(&dir, "freeze-", ".toml");
+        assert_eq!(tomls.len(), 1);
+        let val: toml::Value = toml::from_str(&fs::read_to_string(&tomls[0]).unwrap()).unwrap();
+        assert_eq!(val["capture"]["event_context"].as_str(), Some("bench"));
+
+        drop(app);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_freeze_rejects_symlink_or_junction_subdir_without_touching_parent_diagnostics() {
+        let dir = unique_test_dir("auto_freeze_symlink_reject");
+        let diag_dir = diagnostics_dir(&dir);
+        let freeze_dir = auto_freeze_dir(&dir);
+        fs::create_dir_all(&diag_dir).unwrap();
+
+        // 父目录 diagnostics/ 预置手动 F10/F9 诊断包与历史遗留 freeze-* 文件。
+        let manual_diag = diag_dir.join("diag-1700000000000-s0001.toml");
+        let manual_ring = diag_dir.join("ring-1700000000000-s0001.csv");
+        let manual_trace = diag_dir.join("trace-1700000000000-s0002.csv");
+        let legacy_toml = diag_dir.join("freeze-1700000000000-s0000-a.toml");
+        let legacy_csv = diag_dir.join("freeze-1700000000000-s0000-a.csv");
+        fs::write(&manual_diag, b"manual_diag = true\n").unwrap();
+        fs::write(&manual_ring, b"frame,frame_ms\n").unwrap();
+        fs::write(&manual_trace, b"frame,frame_ms\n").unwrap();
+        fs::write(&legacy_toml, b"legacy_freeze = true\n").unwrap();
+        fs::write(&legacy_csv, b"frame,frame_ms\n").unwrap();
+
+        // 将 diagnostics/auto-freeze 构造成指向父目录 diagnostics/ 的重解析点（Windows Junction / POSIX Symlink）。
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    freeze_dir.to_str().unwrap(),
+                    diag_dir.to_str().unwrap(),
+                ])
+                .output()
+                .expect("spawn cmd mklink /J");
+            assert!(
+                status.status.success(),
+                "mklink /J failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&diag_dir, &freeze_dir).expect("create symlink");
+        }
+
+        // 1. 直接目录校验与配额扫描均必须 fail-closed 拒绝，绝不扫描或淘汰父目录文件。
+        assert!(ensure_safe_auto_freeze_dir(&freeze_dir).is_err());
+        let tight = AutoFreezeLimits {
+            disk_budget_bytes: 16 * 1024,
+            disk_max_files: 2,
+            ..AutoFreezeLimits::default()
+        };
+        assert!(matches!(
+            enforce_freeze_disk_budget(&freeze_dir, FreezeSeverity::PriorityFreeze, 500, tight),
+            FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(_)
+        ));
+
+        // 2. 端到端异步落盘路径同样拒绝写入与淘汰，计入 failed_writes，且父目录所有文件原封不动。
+        let mut app = make_auto_freeze_test_app(
+            &dir,
+            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            true,
+        );
+        app.world_mut()
+            .resource_mut::<FrameDiagnostics>()
+            .set_auto_freeze_limits(AutoFreezeLimits {
+                pre_target_secs: 0.1,
+                post_target_secs: 0.04,
+                post_max_rows: 12,
+                disk_budget_bytes: 16 * 1024,
+                disk_max_files: 2,
+                ..AutoFreezeLimits::default()
+            });
+        for _ in 0..5 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        step_synthetic_frame(&mut app, 320_000);
+        for _ in 0..12 {
+            step_synthetic_frame(&mut app, 5_000);
+        }
+        assert!(
+            app.world()
+                .resource::<FrameDiagnostics>()
+                .wait_auto_freeze_writes(Duration::from_secs(5))
+        );
+        let stats = app
+            .world()
+            .resource::<FrameDiagnostics>()
+            .auto_writer_stats();
+        assert_eq!(stats.failed_writes, 1);
+        assert_eq!(stats.completed_writes, 0);
+        assert_eq!(stats.dropped_disk_cap, 0);
+
+        // 父目录内所有 F9/F10 与历史文件完整存在，且没有新增任何 freeze-* 文件。
+        assert_eq!(list_diag_files(&dir, "diag-", ".toml"), vec![manual_diag]);
+        assert_eq!(list_diag_files(&dir, "ring-", ".csv"), vec![manual_ring]);
+        assert_eq!(list_diag_files(&dir, "trace-", ".csv"), vec![manual_trace]);
+        assert_eq!(list_diag_files(&dir, "freeze-", ".toml"), vec![legacy_toml]);
+        assert_eq!(list_diag_files(&dir, "freeze-", ".csv"), vec![legacy_csv]);
+
+        drop(app);
+        // 先解除重解析点/符号链接本身再清理临时目录，避免递归穿透。
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&freeze_dir);
+        #[cfg(unix)]
+        let _ = fs::remove_file(&freeze_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_freeze_quota_fails_closed_on_incomplete_scan_and_counts_metadata_failure_conservatively()
+     {
+        let dir = unique_test_dir("auto_freeze_incomplete_scan");
+        let missing_dir = auto_freeze_dir(&dir);
+        let limits = AutoFreezeLimits {
+            disk_budget_bytes: 64 * 1024,
+            disk_max_files: 4,
+            ..AutoFreezeLimits::default()
+        };
+
+        // 1. 不存在/不可读目录：必须 fail-closed（不得当作 0 占用盲目放行）。
+        assert!(matches!(
+            enforce_freeze_disk_budget(&missing_dir, FreezeSeverity::PriorityFreeze, 500, limits),
+            FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(_)
+        ));
+
+        // 2. read_dir 枚举中途返回 Err：必须 fail-closed 且绝不执行任何盲目淘汰！
+        let mut evicted_on_err = Vec::new();
+        let incomplete_entries: Vec<std::io::Result<ScannedFreezeEntry>> = vec![
+            Ok(ScannedFreezeEntry {
+                path: PathBuf::from("freeze-1000-s0001-a.toml"),
+                file_name: "freeze-1000-s0001-a.toml".to_owned(),
+                metadata: Ok(ScannedEntryMeta {
+                    is_file: true,
+                    len: 300,
+                }),
+            }),
+            Ok(ScannedFreezeEntry {
+                path: PathBuf::from("freeze-1000-s0001-a.csv"),
+                file_name: "freeze-1000-s0001-a.csv".to_owned(),
+                metadata: Ok(ScannedEntryMeta {
+                    is_file: true,
+                    len: 700,
+                }),
+            }),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated mid-scan directory entry error",
+            )),
+        ];
+        let tight_for_evict = AutoFreezeLimits {
+            disk_budget_bytes: 1_200,
+            disk_max_files: 2,
+            ..AutoFreezeLimits::default()
+        };
+        let report_incomplete = enforce_freeze_disk_budget_from_entries(
+            incomplete_entries,
+            FreezeSeverity::PriorityFreeze,
+            500,
+            tight_for_evict,
+            |path| {
+                evicted_on_err.push(path.to_path_buf());
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            report_incomplete.outcome,
+            FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(_)
+        ));
+        assert!(
+            evicted_on_err.is_empty(),
+            "incomplete directory scan must fail closed without running blind eviction: {evicted_on_err:?}"
+        );
+
+        // 3. 单文件 metadata() 失败：必须保守计为至少 1 个受管文件（不得按 0 丢弃导致超配额放行）。
+        let entries_meta_fail: Vec<std::io::Result<ScannedFreezeEntry>> = vec![
+            Ok(ScannedFreezeEntry {
+                path: PathBuf::from("freeze-1000-s0001-p.toml"),
+                file_name: "freeze-1000-s0001-p.toml".to_owned(),
+                metadata: Ok(ScannedEntryMeta {
+                    is_file: true,
+                    len: 300,
+                }),
+            }),
+            Ok(ScannedFreezeEntry {
+                path: PathBuf::from("freeze-1000-s0001-p.csv"),
+                file_name: "freeze-1000-s0001-p.csv".to_owned(),
+                metadata: Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated metadata() failure",
+                )),
+            }),
+            Ok(ScannedFreezeEntry {
+                path: PathBuf::from("freeze-2000-s0002-p.toml"),
+                file_name: "freeze-2000-s0002-p.toml".to_owned(),
+                metadata: Ok(ScannedEntryMeta {
+                    is_file: true,
+                    len: 300,
+                }),
+            }),
+        ];
+        // disk_max_files = 4，共 3 个 -p 文件（含 1 个 metadata 失败文件）-> 3 + 2 = 5 > 4，AutoPreserve 不可淘汰 -p -> 必须拒绝！
+        let report_meta_fail = enforce_freeze_disk_budget_from_entries(
+            entries_meta_fail,
+            FreezeSeverity::AutoPreserve,
+            500,
+            limits,
+            |_| Ok(()),
+        );
+        assert_eq!(report_meta_fail.outcome, FreezeBudgetOutcome::QuotaExceeded);
+        assert_eq!(report_meta_fail.remaining_files, 3);
+        assert_eq!(report_meta_fail.remaining_bytes, 600);
+        assert_eq!(report_meta_fail.evicted_files, 0);
+
+        // 4. metadata() 失败的可淘汰文件若同时 remove_file 失败：文件计数不虚扣且只尝试一次（无死循环）。
+        let entries_unstat_undeletable: Vec<std::io::Result<ScannedFreezeEntry>> = vec![
+            Ok(ScannedFreezeEntry {
+                path: PathBuf::from("freeze-1000-s0001-a.toml"),
+                file_name: "freeze-1000-s0001-a.toml".to_owned(),
+                metadata: Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "stat denied",
+                )),
+            }),
+            Ok(ScannedFreezeEntry {
+                path: PathBuf::from("freeze-2000-s0002-p.toml"),
+                file_name: "freeze-2000-s0002-p.toml".to_owned(),
+                metadata: Ok(ScannedEntryMeta {
+                    is_file: true,
+                    len: 300,
+                }),
+            }),
+            Ok(ScannedFreezeEntry {
+                path: PathBuf::from("freeze-2000-s0002-p.csv"),
+                file_name: "freeze-2000-s0002-p.csv".to_owned(),
+                metadata: Ok(ScannedEntryMeta {
+                    is_file: true,
+                    len: 400,
+                }),
+            }),
+        ];
+        let mut attempts = 0_usize;
+        let report_undeletable = enforce_freeze_disk_budget_from_entries(
+            entries_unstat_undeletable,
+            FreezeSeverity::AutoPreserve,
+            500,
+            limits,
+            |_| {
+                attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "remove denied",
+                ))
+            },
+        );
+        assert_eq!(
+            report_undeletable.outcome,
+            FreezeBudgetOutcome::QuotaExceeded
+        );
+        assert_eq!(attempts, 1);
+        assert_eq!(report_undeletable.remaining_files, 3);
+        assert_eq!(report_undeletable.failed_removals, 1);
     }
 }
