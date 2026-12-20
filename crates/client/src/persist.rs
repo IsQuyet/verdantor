@@ -122,6 +122,9 @@ impl Plugin for PersistExitPlugin {
 }
 
 fn stage_player_profile_for_pending_chunks(
+    cam_state: Option<Res<CameraState>>,
+    player: Option<Res<PlayerState>>,
+    camera: Query<&Transform, With<FlyCamera>>,
     inventory: Option<Res<PlayerInventory>>,
     streamer_host: NonSend<StreamerHost>,
     mut guard: ResMut<PersistExitGuard>,
@@ -148,7 +151,11 @@ fn stage_player_profile_for_pending_chunks(
         guard.profile_dirty = true;
     }
     if guard.profile_dirty && storage.pending_dirty_count() > 0 {
-        if let Err(err) = storage.stage_player_profile(&inventory.profile) {
+        let updated_meta = cam_state
+            .as_deref()
+            .zip(player.as_deref())
+            .map(|(cs, pl)| build_updated_meta(storage, cs, pl, camera.single().ok()));
+        if let Err(err) = storage.stage_player_state(updated_meta, Some(&inventory.profile)) {
             eprintln!("verdantor: failed to stage player profile: {err}");
         } else {
             guard.profile_dirty = false;
@@ -177,7 +184,7 @@ pub(crate) fn format_io_save_error(context: &str, err: &std::io::Error) -> Strin
     }
 }
 
-fn build_updated_meta(
+pub(crate) fn build_updated_meta(
     storage: &WorldStorage,
     cam_state: &CameraState,
     player: &PlayerState,

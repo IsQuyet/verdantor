@@ -59,7 +59,7 @@ pub use sculpt::{
     SculptMode, SculptOutcome, execute_sdf_sculpt,
 };
 pub use storage::{
-    ChunkRecordAnomaly, StorageStats, WorldMeta, WorldStorage, WorldStorageInspection,
+    ChunkRecordAnomaly, EditTxGuard, StorageStats, WorldMeta, WorldStorage, WorldStorageInspection,
     inspect_world_storage,
 };
 pub use streamer::{

@@ -9,8 +9,8 @@ use voxel::{CHUNK_EDGE, ChunkCoord, LocalPos};
 use world::{
     ContentRegistry, DockSlotStatus, MaterialForm, MinedVoxel, PickedVoxel, PlacementContext,
     PlacementOutcome, PlacementPreview, PlacementRequest, PlayerAabb, SculptContext, SculptMode,
-    VOXEL_SIZE_METERS, WorldStreamer, execute_placement_transaction, execute_sdf_sculpt,
-    preview_placement,
+    VOXEL_SIZE_METERS, WorldStorage, WorldStreamer, execute_placement_transaction,
+    execute_sdf_sculpt, preview_placement,
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
@@ -18,6 +18,7 @@ use crate::inventory_ui::PlayerInventory;
 use crate::light_volume::LightVolumeState;
 use crate::material::SharedTerrainMaterial;
 use crate::menu::PauseMenuState;
+use crate::persist::build_updated_meta;
 use crate::player::{MoveMode, PlayerState};
 use crate::world_sync::{StreamerHost, WorldSyncState};
 
@@ -585,6 +586,8 @@ fn handle_editing(
     );
 
     if should_break {
+        let storage_arc = streamer.storage().cloned();
+        let edit_tx = storage_arc.as_deref().map(WorldStorage::begin_edit_tx);
         let reg = Arc::clone(&edit_state.registry);
         let (outcome, mined) = if target.is_block {
             streamer.break_voxel(target.break_coord, &reg)
@@ -602,6 +605,19 @@ fn handle_editing(
                     .profile
                     .dock
                     .auto_bind_default(&mat.id, None, &reg);
+            }
+            if let Some(tx) = edit_tx
+                && let Some(storage) = storage_arc.as_deref()
+            {
+                let updated_meta = build_updated_meta(
+                    storage,
+                    &input.cam_state,
+                    &input.player,
+                    Some(*input.camera),
+                );
+                if let Err(err) = tx.commit(Some(updated_meta), Some(&input.inventory.profile)) {
+                    eprintln!("verdantor: failed to publish player edit snapshot: {err}");
+                }
             }
             sync.apply_edit_lights_immediately(
                 &outcome.updated_lights,
@@ -627,6 +643,8 @@ fn handle_editing(
             || (input.mouse_buttons.pressed(MouseButton::Right)
                 && edit_state.sculpt_cooldown_secs <= 0.0))
     {
+        let storage_arc = streamer.storage().cloned();
+        let edit_tx = storage_arc.as_deref().map(WorldStorage::begin_edit_tx);
         let outcome = execute_sdf_sculpt(
             streamer,
             target.break_coord,
@@ -636,6 +654,19 @@ fn handle_editing(
         );
         edit_state.sculpt_cooldown_secs = SCULPT_COOLDOWN_SECS;
         if outcome.modified_voxels > 0 {
+            if let Some(tx) = edit_tx
+                && let Some(storage) = storage_arc.as_deref()
+            {
+                let updated_meta = build_updated_meta(
+                    storage,
+                    &input.cam_state,
+                    &input.player,
+                    Some(*input.camera),
+                );
+                if let Err(err) = tx.commit(Some(updated_meta), Some(&input.inventory.profile)) {
+                    eprintln!("verdantor: failed to publish player edit snapshot: {err}");
+                }
+            }
             sync.apply_edit_lights_immediately(
                 &outcome.edit_outcome.updated_lights,
                 &mut commands,
@@ -658,6 +689,8 @@ fn handle_editing(
         && let Some((context, _, _, _)) = place_state
         && let Some(entry) = input.inventory.profile.dock.active_entry()
     {
+        let storage_arc = streamer.storage().cloned();
+        let edit_tx = storage_arc.as_deref().map(WorldStorage::begin_edit_tx);
         let req = PlacementRequest {
             item_id: entry.target.item_id().to_owned(),
             anchor: target.place_coord,
@@ -678,6 +711,20 @@ fn handle_editing(
                 edit_outcome,
                 ..
             } => {
+                if let Some(tx) = edit_tx
+                    && let Some(storage) = storage_arc.as_deref()
+                {
+                    let updated_meta = build_updated_meta(
+                        storage,
+                        &input.cam_state,
+                        &input.player,
+                        Some(*input.camera),
+                    );
+                    if let Err(err) = tx.commit(Some(updated_meta), Some(&input.inventory.profile))
+                    {
+                        eprintln!("verdantor: failed to publish player edit snapshot: {err}");
+                    }
+                }
                 sync.apply_edit_lights_immediately(
                     &edit_outcome.updated_lights,
                     &mut commands,
