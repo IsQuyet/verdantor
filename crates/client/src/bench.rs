@@ -3366,14 +3366,17 @@ fn step_benchmark_move(
                 ]);
                 let final_snap =
                     capture_delivery_leg_snapshot(&sync, streamer_ref, anchor, *view_config);
-                if runner.probe.coverage_recovery_ms.is_none()
-                    && final_snap.spatial_probes.all_target_or_valid_empty()
-                {
-                    let elapsed_ms = runner
-                        .probe
-                        .catch_up_start_ns
-                        .map_or(0.0, |s| now_ns.saturating_sub(s) as f64 / 1_000_000.0);
-                    runner.probe.coverage_recovery_ms = Some(elapsed_ms);
+                if final_snap.spatial_probes.all_target_or_valid_empty() {
+                    if runner.probe.coverage_recovery_ms.is_none() {
+                        let elapsed_ms = runner
+                            .probe
+                            .catch_up_start_ns
+                            .map_or(0.0, |s| now_ns.saturating_sub(s) as f64 / 1_000_000.0);
+                        runner.probe.coverage_recovery_ms = Some(elapsed_ms);
+                    }
+                } else if stage == BenchStage::Explore {
+                    // 最终收敛快照未达全覆盖时，禁止沿用早期瞬态首次恢复时间戳掩盖退化。
+                    runner.probe.coverage_recovery_ms = None;
                 }
                 runner.probe.catch_up_end = Some(final_snap);
                 runner.catch_up_accum.close_window(now_ns, diag_seq, &sync);
@@ -4968,10 +4971,17 @@ fn finalize_stage_into_report(
                 None,
                 &finalize_ctx,
             );
+            let final_probes_ok = runner
+                .probe
+                .catch_up_end
+                .as_ref()
+                .is_some_and(|s| s.spatial_probes.all_target_or_valid_empty());
             let delivery_probe = StreamingDeliveryProbeReport {
                 stage_kind: BenchStage::Explore,
-                coverage_recovery_ms: runner.probe.coverage_recovery_ms,
-                coverage_recovered: runner.probe.coverage_recovery_ms.is_some(),
+                coverage_recovery_ms: final_probes_ok
+                    .then_some(runner.probe.coverage_recovery_ms)
+                    .flatten(),
+                coverage_recovered: runner.probe.coverage_recovery_ms.is_some() && final_probes_ok,
                 global_settle_ms: runner.probe.global_settle_ms,
                 global_settled: runner.probe.global_settle_ms.is_some(),
                 gpu_lru_restores_during_move: runner.probe.gpu_lru_restores_during_move,
@@ -6452,6 +6462,24 @@ fn evaluate_validity(
                         routes_completed = false;
                         issues.push("explore missing route metrics".to_owned());
                     }
+                    let severe_moving = ex.moving.severe_long_frames.len();
+                    let severe_catch_up = ex.catch_up.severe_long_frames.len();
+                    if severe_moving > 0 || severe_catch_up > 0 {
+                        let worst_ms = ex
+                            .moving
+                            .severe_long_frames
+                            .iter()
+                            .chain(ex.catch_up.severe_long_frames.iter())
+                            .map(|f| f.frame_ms)
+                            .fold(0.0_f64, f64::max);
+                        push(
+                            "severe_frame_drop",
+                            format!(
+                                "explore observed {} severe frame(s) >= {SEVERE_FRAME_THRESHOLD_MS:.1}ms (moving={severe_moving}, catch_up={severe_catch_up}, max={worst_ms:.2}ms)",
+                                severe_moving + severe_catch_up
+                            ),
+                        );
+                    }
                     let dp = &ex.delivery_probe;
                     if termination == TerminationStatus::Completed && !dp.global_settled {
                         push(
@@ -6460,9 +6488,18 @@ fn evaluate_validity(
                         );
                         issues.push("explore catch-up never reached global settle".to_owned());
                     }
+                    let final_probes_ok = dp
+                        .catch_up_end
+                        .as_ref()
+                        .is_some_and(|s| s.spatial_probes.all_target_or_valid_empty());
                     if (dp.global_settled || termination == TerminationStatus::Completed)
-                        && !dp.coverage_recovered
+                        && (!dp.coverage_recovered || !final_probes_ok)
                     {
+                        let missing_snap = dp.catch_up_end.is_none();
+                        let total = dp
+                            .catch_up_end
+                            .as_ref()
+                            .map_or(0, |s| s.spatial_probes.total_points);
                         let bad = dp
                             .catch_up_end
                             .as_ref()
@@ -6474,12 +6511,12 @@ fn evaluate_validity(
                         push(
                             "unrecovered_coverage",
                             format!(
-                                "explore catch-up settled without recovering spatial probes (global_settled={}, missing_or_overlapping={bad}, valid_parent_fallback={parent})",
-                                dp.global_settled
+                                "explore catch-up final spatial probes not recovered (global_settled={}, coverage_recovered={}, catch_up_end_missing={missing_snap}, total_points={total}, missing_or_overlapping={bad}, valid_parent_fallback={parent})",
+                                dp.global_settled, dp.coverage_recovered
                             ),
                         );
                         issues.push(format!(
-                            "explore spatial probe coverage never recovered (missing_or_overlapping={bad}, valid_parent_fallback={parent})"
+                            "explore spatial probe coverage not recovered at catch_up_end (catch_up_end_missing={missing_snap}, total_points={total}, missing_or_overlapping={bad}, valid_parent_fallback={parent})"
                         ));
                     }
                 }
@@ -11632,5 +11669,249 @@ mod tests {
             "missing resolution_mismatch in {:?}",
             drift_out.failure_codes
         );
+    }
+
+    #[test]
+    fn explore_strict_gate_rejects_severe_frame_drop_in_moving_and_catch_up() {
+        for inject_in_catch_up in [false, true] {
+            let tag = if inject_in_catch_up {
+                "explore_severe_catch_up"
+            } else {
+                "explore_severe_moving"
+            };
+            let dir = TempBenchDir::new(tag);
+            let report_path = dir.0.join(format!("{tag}.toml"));
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts {
+                config: BenchConfig::for_stages(
+                    "custom".to_owned(),
+                    vec![BenchStage::Explore],
+                    4,
+                    Some(48.0),
+                ),
+                ..Default::default()
+            };
+            relax_test_duration_floors(&mut opts.config);
+            opts.config.min_moving_samples = 100;
+            opts.config.write_artifacts = true;
+            opts.config.output_path = Some(report_path.clone());
+            let view_cfg = opts.config.view_config;
+
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            let mut injected = false;
+            let mut seeded_catch_up = false;
+            for _ in 0..2_500 {
+                let (phase, lap_dist, catch_anchor) = {
+                    let r = app.world().resource::<BenchRunner>();
+                    (r.phase, r.mv.lap_distance_m, r.probe.catch_up_anchor_pos_m)
+                };
+                if phase == BenchPhase::Done {
+                    break;
+                }
+                if phase == BenchPhase::CatchUpMeasure
+                    && !seeded_catch_up
+                    && let Some(anchor) = catch_anchor
+                {
+                    seed_mock_probe_coverage(&mut app, anchor, view_cfg);
+                    seeded_catch_up = true;
+                }
+                let should_inject = if inject_in_catch_up {
+                    phase == BenchPhase::CatchUpMeasure && !injected
+                } else {
+                    phase == BenchPhase::MovingMeasure && !injected && lap_dist >= 600.0
+                };
+                if should_inject {
+                    injected = true;
+                    // 注入单帧 65ms 严重掉帧（>= 50ms），必须使 explore 门禁失败且不可验收。
+                    step_dt(&mut app, 65_000_000);
+                } else {
+                    step_dt(&mut app, DT_60);
+                }
+            }
+            assert!(injected && seeded_catch_up, "case={tag}");
+
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(
+                !out.is_valid && !out.exit_success,
+                "case={tag} must fail strict gate on 65ms severe frame"
+            );
+            assert!(
+                out.failure_codes.iter().any(|c| c == "severe_frame_drop"),
+                "case={tag} missing severe_frame_drop in {:?}",
+                out.failure_codes
+            );
+
+            let parsed = parse_toml(&report_path);
+            assert_eq!(parsed["validity"]["is_valid"].as_bool(), Some(false));
+            assert_eq!(
+                parsed["validity"]["acceptance_eligible"].as_bool(),
+                Some(false)
+            );
+            let mv_severe = parsed["stages"]["explore"]["moving"]["severe_long_frames"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let cu_severe = parsed["stages"]["explore"]["catch_up"]["severe_long_frames"]
+                .as_array()
+                .map_or(0, Vec::len);
+            if inject_in_catch_up {
+                assert_eq!(mv_severe, 0);
+                assert_eq!(cu_severe, 1);
+            } else {
+                assert_eq!(mv_severe, 1);
+                assert_eq!(cu_severe, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn explore_strict_gate_rejects_transient_recovery_degraded_at_catch_up_end() {
+        for degrade_to_parent_fallback in [false, true] {
+            let tag = if degrade_to_parent_fallback {
+                "explore_transient_parent_fallback"
+            } else {
+                "explore_transient_missing_probe"
+            };
+            let dir = TempBenchDir::new(tag);
+            let report_path = dir.0.join(format!("{tag}.toml"));
+            let outcome = Arc::new(Mutex::new(None));
+            let mut opts = BenchHarnessOpts {
+                config: BenchConfig::for_stages(
+                    "custom".to_owned(),
+                    vec![BenchStage::Explore],
+                    4,
+                    Some(48.0),
+                ),
+                ..Default::default()
+            };
+            relax_test_duration_floors(&mut opts.config);
+            opts.config.min_moving_samples = 100;
+            opts.config.write_artifacts = true;
+            opts.config.output_path = Some(report_path.clone());
+            let view_cfg = opts.config.view_config;
+
+            let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+            let mut paused_for_transient = false;
+            let mut seeded_first_recovery = false;
+            let mut degraded_after_recovery = false;
+
+            for _ in 0..2_500 {
+                let (phase, lap_dist, catch_anchor, cov_ms) = {
+                    let r = app.world().resource::<BenchRunner>();
+                    (
+                        r.phase,
+                        r.mv.lap_distance_m,
+                        r.probe.catch_up_anchor_pos_m,
+                        r.probe.coverage_recovery_ms,
+                    )
+                };
+                if phase == BenchPhase::Done {
+                    break;
+                }
+                if phase == BenchPhase::MovingMeasure
+                    && !paused_for_transient
+                    && lap_dist >= EXPLORE_TARGET_DISTANCE_M - 2.0
+                {
+                    // 临近终点暂缓 global settle，使 CatchUpMeasure 先锁存一次瞬态全覆盖。
+                    app.world_mut()
+                        .resource_mut::<BenchRunner>()
+                        .test_assume_settled = false;
+                    paused_for_transient = true;
+                }
+                if phase == BenchPhase::CatchUpMeasure
+                    && !seeded_first_recovery
+                    && let Some(anchor) = catch_anchor
+                {
+                    seed_mock_probe_coverage(&mut app, anchor, view_cfg);
+                    seeded_first_recovery = true;
+                } else if phase == BenchPhase::CatchUpMeasure
+                    && seeded_first_recovery
+                    && !degraded_after_recovery
+                    && cov_ms.is_some()
+                    && let Some(anchor) = catch_anchor
+                {
+                    let first_pt = build_spatial_probe_points(anchor, view_cfg)[0];
+                    let first_l0 = LodCoord::l0(ChunkCoord::new(
+                        (first_pt[0] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                        (first_pt[1] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                        (first_pt[2] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                    ));
+                    if degrade_to_parent_fallback {
+                        let non_empty_geom = Arc::new(mesher::SurfaceGeometry {
+                            vertices: vec![mesher::SurfaceVertex {
+                                position: [0.0, 0.0, 0.0],
+                                normal: [0.0, 1.0, 0.0],
+                                materials: [NaturalId(1); 4],
+                                weights: [1.0, 0.0, 0.0, 0.0],
+                            }],
+                            indices: vec![0, 0, 0],
+                            enclosed_underground: false,
+                        });
+                        app.world_mut()
+                            .resource_mut::<WorldSyncState>()
+                            .test_apply_mesh_event(
+                                WorldEvent::MeshReady {
+                                    coord: first_l0,
+                                    geometry: non_empty_geom,
+                                },
+                                true,
+                            );
+                    } else {
+                        app.world_mut()
+                            .resource_mut::<WorldSyncState>()
+                            .test_apply_mesh_event(WorldEvent::MeshUnloaded(first_l0), false);
+                    }
+                    app.world_mut()
+                        .resource_mut::<BenchRunner>()
+                        .test_assume_settled = true;
+                    degraded_after_recovery = true;
+                }
+                step_dt(&mut app, DT_60);
+            }
+            assert!(
+                paused_for_transient && seeded_first_recovery && degraded_after_recovery,
+                "case={tag} must execute transient recovery followed by degradation before settle"
+            );
+
+            let out = outcome.lock().unwrap().take().unwrap();
+            assert!(
+                !out.is_valid && !out.exit_success,
+                "case={tag} must fail when catch_up_end spatial probes degrade after earlier recovery"
+            );
+            assert_eq!(out.termination, TerminationStatus::CorrectnessFailed);
+            assert!(
+                out.failure_codes
+                    .iter()
+                    .any(|c| c == "unrecovered_coverage"),
+                "case={tag} missing unrecovered_coverage in {:?}",
+                out.failure_codes
+            );
+            assert!(out.failure_codes.iter().any(|c| c == "correctness_failure"));
+
+            let parsed = parse_toml(&report_path);
+            assert_eq!(parsed["validity"]["is_valid"].as_bool(), Some(false));
+            assert_eq!(
+                parsed["validity"]["acceptance_eligible"].as_bool(),
+                Some(false)
+            );
+            let dp = &parsed["stages"]["explore"]["delivery_probe"];
+            assert_eq!(dp["coverage_recovered"].as_bool(), Some(false));
+            assert!(
+                dp.get("coverage_recovery_ms").is_none(),
+                "case={tag} must not keep stale transient coverage_recovery_ms when catch_up_end degraded"
+            );
+            let end_probes = &dp["catch_up_end"]["spatial_probes"];
+            if degrade_to_parent_fallback {
+                assert!(
+                    end_probes["valid_parent_fallback"].as_integer().unwrap() > 0,
+                    "case={tag} expected valid_parent_fallback > 0"
+                );
+                assert_eq!(end_probes["missing_or_overlapping"].as_integer(), Some(0));
+            } else {
+                assert!(
+                    end_probes["missing_or_overlapping"].as_integer().unwrap() > 0,
+                    "case={tag} expected missing_or_overlapping > 0"
+                );
+            }
+        }
     }
 }
