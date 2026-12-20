@@ -36,6 +36,8 @@ pub const DEFAULT_WINDOW_HEIGHT: u32 = 900;
 
 pub const MIN_MAX_FPS: u32 = 15;
 pub const MAX_MAX_FPS: u32 = 1000;
+/// `settings.toml` 显式写入非法 `max_fps` 时的确定性安全回退上限（避免误配静默解限帧）。
+pub const SAFE_INVALID_MAX_FPS_FALLBACK: u32 = 60;
 
 const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const UI_SCALE_REF_LOGICAL_HEIGHT: f32 = 680.0;
@@ -314,6 +316,7 @@ pub struct MaxFps(Option<u32>);
 
 impl MaxFps {
     pub const UNLIMITED: Self = Self(None);
+    pub const SAFE_INVALID_FALLBACK: Self = Self(Some(SAFE_INVALID_MAX_FPS_FALLBACK));
 
     #[inline]
     #[must_use]
@@ -321,6 +324,20 @@ impl MaxFps {
         match fps {
             None => Self(None),
             Some(v) => Self(Some(clamp_max_fps(v))),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_capped(self) -> bool {
+        self.0.is_some()
+    }
+
+    #[must_use]
+    pub fn config_value_string(self) -> String {
+        match self.0 {
+            None => "unlimited".to_owned(),
+            Some(fps) => clamp_max_fps(fps).to_string(),
         }
     }
 
@@ -377,63 +394,18 @@ impl Serialize for MaxFps {
     }
 }
 
-impl<'de> Deserialize<'de> for MaxFps {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MaxFpsVisitor;
-
-        impl de::Visitor<'_> for MaxFpsVisitor {
-            type Value = MaxFps;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a max FPS limit ('unlimited', 'off', or an integer frame rate)")
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                if v == 0 {
-                    return Ok(MaxFps::UNLIMITED);
-                }
-                let capped = u32::try_from(v).unwrap_or(MAX_MAX_FPS);
-                Ok(MaxFps::from_option(Some(capped)))
-            }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                if v <= 0 {
-                    return Ok(MaxFps::UNLIMITED);
-                }
-                let capped = u32::try_from(v).unwrap_or(MAX_MAX_FPS);
-                Ok(MaxFps::from_option(Some(capped)))
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                if !v.is_finite() {
-                    return Ok(MaxFps::UNLIMITED);
-                }
-                if v <= 0.0 {
-                    return Ok(MaxFps::UNLIMITED);
-                }
-                let rounded = v.round();
-                if (v - rounded).abs() > 1e-4 {
-                    return Ok(MaxFps::UNLIMITED);
-                }
-                let capped = if rounded >= f64::from(MAX_MAX_FPS) {
-                    MAX_MAX_FPS
-                } else {
-                    rounded as u32
-                };
-                Ok(MaxFps::from_option(Some(capped)))
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(parse_max_fps_arg(v).unwrap_or_default())
-            }
-        }
-
-        deserializer.deserialize_any(MaxFpsVisitor)
+/// 唯一权威的整数帧率上限校验函数（CLI 与 `settings.toml` 共用）。
+pub fn validate_max_fps_u32(fps: u32) -> Result<MaxFps, String> {
+    if !(MIN_MAX_FPS..=MAX_MAX_FPS).contains(&fps) {
+        return Err(format!(
+            "max_fps 值 '{fps}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
+        ));
     }
+    Ok(MaxFps(Some(fps)))
 }
 
-/// 解析 CLI `--max-fps <off|60|90|120|165|N>` 参数（支持 `off` / `unlimited` 与 `15..=1000`）。
-pub fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
+/// 唯一权威的字符串 `max_fps` 解析与校验函数（支持 `off`/`unlimited`/`none` 与 `15..=1000`）。
+pub fn parse_max_fps_str(raw: &str) -> Result<MaxFps, String> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("off")
         || trimmed.eq_ignore_ascii_case("unlimited")
@@ -443,20 +415,47 @@ pub fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
     }
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!(
-            "--max-fps 参数 '{raw}' 无效（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
+            "max_fps 参数 '{raw}' 无效（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
         ));
     }
     let fps: u32 = trimmed.parse().map_err(|_| {
         format!(
-            "--max-fps 参数 '{raw}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
+            "max_fps 参数 '{raw}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
         )
     })?;
-    if !(MIN_MAX_FPS..=MAX_MAX_FPS).contains(&fps) {
-        return Err(format!(
-            "--max-fps 参数 '{raw}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
-        ));
+    validate_max_fps_u32(fps)
+}
+
+/// 唯一权威的 TOML `max_fps` 值解析与校验函数（复用 [`validate_max_fps_u32`] 与 [`parse_max_fps_str`]）。
+///
+/// 拒绝 `0`、负数、越界整数、浮点数、非法字符串及布尔/数组/表等错误类型，彻底消除静默夹紧与静默解限帧。
+pub fn parse_max_fps_toml_value(value: &toml::Value) -> Result<MaxFps, String> {
+    match value {
+        toml::Value::Integer(v) => {
+            let fps = u32::try_from(*v).map_err(|_| {
+                format!(
+                    "max_fps 值 '{v}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
+                )
+            })?;
+            validate_max_fps_u32(fps)
+        }
+        toml::Value::String(s) => parse_max_fps_str(s),
+        other => Err(format!(
+            "max_fps 值 '{other}' 类型无效（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS} 整数）"
+        )),
     }
-    Ok(MaxFps::from_option(Some(fps)))
+}
+
+impl<'de> Deserialize<'de> for MaxFps {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = toml::Value::deserialize(deserializer)?;
+        parse_max_fps_toml_value(&raw).map_err(de::Error::custom)
+    }
+}
+
+/// 解析 CLI `--max-fps <off|60|90|120|165|N>` 参数（与 `settings.toml` 复用同一校验口径）。
+pub fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
+    parse_max_fps_str(raw).map_err(|err| format!("--max-fps: {err}"))
 }
 
 #[inline]
@@ -527,22 +526,94 @@ impl UserSettings {
         self
     }
 
-    /// 从 TOML 文本解析；若格式损坏则返回默认设置且永不 panic。
+    /// 从 TOML 文本解析并返回所有配置告警；`max_fps` 与 CLI 复用同一校验口径：
+    /// 省略 `max_fps` 键沿用默认 `Unlimited`，显式写入非法值时确定性回退至安全上限 `60 FPS` 且保留其余合法字段。
+    #[must_use]
+    pub fn from_toml_str_with_warnings(text: &str) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut table = match toml::from_str::<toml::Table>(text) {
+            Ok(table) => table,
+            Err(err) => {
+                warnings.push(format!(
+                    "解析 {SETTINGS_FILE_NAME} 失败（{err}），已回退默认设置"
+                ));
+                return (Self::default(), warnings);
+            }
+        };
+        let max_fps_override = if let Some(raw_max_fps) = table.remove("max_fps") {
+            match parse_max_fps_toml_value(&raw_max_fps) {
+                Ok(valid) => Some(valid),
+                Err(reason) => {
+                    warnings.push(format!(
+                        "{SETTINGS_FILE_NAME} 中的 max_fps 配置无效（{reason}），已安全回退至 {SAFE_INVALID_MAX_FPS_FALLBACK} FPS"
+                    ));
+                    Some(MaxFps::SAFE_INVALID_FALLBACK)
+                }
+            }
+        } else {
+            None
+        };
+        let settings = match toml::Value::Table(table).try_into::<Self>() {
+            Ok(parsed) => {
+                let mut normalized = parsed.clamped();
+                if let Some(max_fps) = max_fps_override {
+                    normalized.max_fps = max_fps;
+                }
+                normalized
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "解析 {SETTINGS_FILE_NAME} 字段失败（{err}），已回退默认设置"
+                ));
+                let mut fallback = Self::default();
+                if matches!(max_fps_override, Some(MaxFps::SAFE_INVALID_FALLBACK)) {
+                    fallback.max_fps = MaxFps::SAFE_INVALID_FALLBACK;
+                }
+                fallback
+            }
+        };
+        (settings, warnings)
+    }
+
+    /// 从 TOML 文本解析；若存在非法 `max_fps` 或格式损坏则记录明确告警并安全回退且永不 panic。
+    #[cfg(test)]
     #[must_use]
     pub fn from_toml_str_or_default(text: &str) -> Self {
-        toml::from_str::<Self>(text)
-            .map(Self::clamped)
-            .unwrap_or_default()
+        let (settings, warnings) = Self::from_toml_str_with_warnings(text);
+        for msg in &warnings {
+            warn!("{msg}");
+            eprintln!("verdantor: warning: {msg}");
+        }
+        settings
+    }
+
+    /// 从 `<saves_root>/settings.toml` 读取设置并返回告警列表（文件缺失视为首次启动，不产生告警）。
+    #[must_use]
+    pub fn load_or_default_with_warnings(saves_root: &Path) -> (Self, Vec<String>) {
+        let path = saves_root.join(SETTINGS_FILE_NAME);
+        match fs::read_to_string(&path) {
+            Ok(text) => Self::from_toml_str_with_warnings(&text),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (Self::default(), Vec::new()),
+            Err(err) => (
+                Self::default(),
+                vec![format!(
+                    "读取 '{}' 失败（{err}），已回退默认设置",
+                    path.display()
+                )],
+            ),
+        }
     }
 
     /// 从 `<saves_root>/settings.toml` 读取设置；文件缺失或损坏时安全回退默认。
+    #[cfg(test)]
     #[must_use]
     pub fn load_or_default(saves_root: &Path) -> Self {
-        let path = saves_root.join(SETTINGS_FILE_NAME);
-        match fs::read_to_string(&path) {
-            Ok(text) => Self::from_toml_str_or_default(&text),
-            Err(_) => Self::default(),
+        let (settings, warnings) = Self::load_or_default_with_warnings(saves_root);
+        for msg in &warnings {
+            warn!("{msg}");
+            eprintln!("verdantor: warning: {msg}");
         }
+        settings
     }
 
     /// 原子写入 `<saves_root>/settings.toml`（必要时自动创建父目录）。
@@ -1911,26 +1982,35 @@ mod tests {
             MaxFps::UNLIMITED
         );
 
-        assert_eq!(
-            UserSettings::from_toml_str_or_default("max_fps = \"off\"\n").max_fps,
-            MaxFps::UNLIMITED
-        );
-        assert_eq!(
-            UserSettings::from_toml_str_or_default("max_fps = 0\n").max_fps,
-            MaxFps::UNLIMITED
-        );
-        assert_eq!(
-            UserSettings::from_toml_str_or_default("max_fps = 5\n").max_fps,
-            MaxFps::from_option(Some(MIN_MAX_FPS))
-        );
-        assert_eq!(
-            UserSettings::from_toml_str_or_default("max_fps = 9999\n").max_fps,
-            MaxFps::from_option(Some(MAX_MAX_FPS))
-        );
-        assert_eq!(
-            UserSettings::from_toml_str_or_default("max_fps = \"bad\"\n").max_fps,
-            MaxFps::UNLIMITED
-        );
+        let (off_parsed, off_warnings) =
+            UserSettings::from_toml_str_with_warnings("max_fps = \"off\"\n");
+        assert_eq!(off_parsed.max_fps, MaxFps::UNLIMITED);
+        assert!(off_warnings.is_empty());
+
+        // 非法 max_fps 必须与 CLI 统一拒绝并确定性回退至安全上限 60 FPS（绝不静默解限帧或静默夹紧）。
+        for raw_toml in [
+            "max_fps = 0\n",
+            "max_fps = -60\n",
+            "max_fps = 5\n",
+            "max_fps = 9999\n",
+            "max_fps = 59.94\n",
+            "max_fps = \"bad\"\n",
+            "max_fps = \"5\"\n",
+            "max_fps = true\n",
+            "max_fps = [60]\n",
+        ] {
+            let (parsed, warnings) = UserSettings::from_toml_str_with_warnings(raw_toml);
+            assert_eq!(
+                parsed.max_fps,
+                MaxFps::SAFE_INVALID_FALLBACK,
+                "invalid {raw_toml:?} must fall back to 60 FPS instead of silently uncapping/clamping"
+            );
+            assert_ne!(parsed.max_fps, MaxFps::UNLIMITED);
+            assert!(
+                !warnings.is_empty(),
+                "invalid {raw_toml:?} must emit explicit warning"
+            );
+        }
 
         // 2. 预设循环与 Framepace Limiter 映射。
         let mut step = MaxFps::UNLIMITED;
@@ -2205,5 +2285,124 @@ mod tests {
             app.world().resource::<ObservedFramepaceChanged>().0,
             "FramepaceSettings 应保持变更通知以便 update_proxy_resources 在瞬态竞争后自愈"
         );
+    }
+
+    #[test]
+    fn max_fps_unified_validation_across_settings_toml_and_cli_never_silently_uncaps() {
+        // 1. 省略 max_fps 键保持默认 Unlimited 且无告警（向后兼容旧 settings.toml）。
+        let (omitted, omitted_warnings) =
+            UserSettings::from_toml_str_with_warnings("vsync = false\nwindow_width = 1920\n");
+        assert_eq!(omitted.max_fps, MaxFps::UNLIMITED);
+        assert!(!omitted.vsync);
+        assert_eq!(omitted.window_width, 1920);
+        assert!(omitted_warnings.is_empty());
+
+        // 2. 所有合法值在 CLI 与 settings.toml 解析结果完全一致且无告警。
+        for (cli_raw, toml_literal, expected) in [
+            ("off", "\"off\"", MaxFps::UNLIMITED),
+            ("OFF", "\"OFF\"", MaxFps::UNLIMITED),
+            ("unlimited", "\"unlimited\"", MaxFps::UNLIMITED),
+            ("none", "\"none\"", MaxFps::UNLIMITED),
+            ("15", "15", MaxFps::from_option(Some(15))),
+            ("60", "60", MaxFps::from_option(Some(60))),
+            ("60", "\"60\"", MaxFps::from_option(Some(60))),
+            ("90", "90", MaxFps::from_option(Some(90))),
+            ("120", "120", MaxFps::from_option(Some(120))),
+            ("144", "144", MaxFps::from_option(Some(144))),
+            ("165", "165", MaxFps::from_option(Some(165))),
+            ("1000", "1000", MaxFps::from_option(Some(1000))),
+        ] {
+            let cli_val = parse_max_fps_arg(cli_raw).expect("CLI should accept valid max_fps");
+            assert_eq!(cli_val, expected);
+            let toml_text = format!("max_fps = {toml_literal}\nvsync = false\n");
+            let (cfg, warnings) = UserSettings::from_toml_str_with_warnings(&toml_text);
+            assert_eq!(cfg.max_fps, cli_val);
+            assert!(!cfg.vsync);
+            assert!(
+                warnings.is_empty(),
+                "valid {toml_literal} must not warn: {warnings:?}"
+            );
+            let strict: UserSettings =
+                toml::from_str(&toml_text).expect("strict serde deserialize must accept valid");
+            assert_eq!(strict.max_fps, cli_val);
+        }
+
+        // 3. 所有非法值在 CLI 与直接 serde 反序列化均被拒绝；settings.toml 加载则确定性回退 60 FPS、
+        //    发出明确告警，且不得抹掉同文件内其余合法配置项。
+        for (cli_raw, toml_literal) in [
+            ("0", "0"),
+            ("-1", "-1"),
+            ("-60", "-60"),
+            ("5", "5"),
+            ("14", "14"),
+            ("1001", "1001"),
+            ("9999", "9999"),
+            ("59.94", "59.94"),
+            ("60.0", "60.0"),
+            ("nan", "nan"),
+            ("inf", "inf"),
+            ("", "\"\""),
+            ("0", "\"0\""),
+            ("5", "\"5\""),
+            ("-60", "\"-60\""),
+            ("9999", "\"9999\""),
+            ("bad", "\"bad\""),
+            ("60hz", "\"60hz\""),
+            ("true", "true"),
+            ("[60]", "[60]"),
+            ("{ fps = 60 }", "{ fps = 60 }"),
+        ] {
+            assert!(
+                parse_max_fps_arg(cli_raw).is_err(),
+                "CLI must reject invalid --max-fps '{cli_raw}'"
+            );
+            let toml_text = format!(
+                "display_mode = \"windowed\"\nwindow_width = 1920\nrender_scale = 75\nvsync = false\nmax_fps = {toml_literal}\n"
+            );
+            assert!(
+                toml::from_str::<UserSettings>(&toml_text).is_err(),
+                "strict UserSettings deserialize must reject invalid max_fps = {toml_literal}"
+            );
+            let (cfg, warnings) = UserSettings::from_toml_str_with_warnings(&toml_text);
+            assert_eq!(
+                cfg.max_fps,
+                MaxFps::SAFE_INVALID_FALLBACK,
+                "settings.toml max_fps = {toml_literal} must fall back to 60 FPS, never Unlimited"
+            );
+            assert_eq!(
+                cfg.max_fps,
+                MaxFps::from_option(Some(SAFE_INVALID_MAX_FPS_FALLBACK))
+            );
+            assert_eq!(cfg.display_mode, DisplayMode::Windowed);
+            assert_eq!(cfg.window_width, 1920);
+            assert_eq!(cfg.render_scale, RenderScale::Scale75);
+            assert!(!cfg.vsync);
+            assert_eq!(
+                warnings.len(),
+                1,
+                "invalid max_fps = {toml_literal} should emit exactly one warning: {warnings:?}"
+            );
+            assert!(
+                warnings[0].contains("max_fps") && warnings[0].contains("60 FPS"),
+                "warning should explain max_fps fallback: {}",
+                warnings[0]
+            );
+        }
+
+        // 4. 磁盘文件加载路径同样触发确定性回退与告警，且缺失文件不告警。
+        let dir = TempSettingsDir::new("max_fps_invalid_disk");
+        let (missing_cfg, missing_warnings) = UserSettings::load_or_default_with_warnings(&dir.0);
+        assert_eq!(missing_cfg.max_fps, MaxFps::UNLIMITED);
+        assert!(missing_warnings.is_empty());
+
+        fs::write(
+            dir.0.join(SETTINGS_FILE_NAME),
+            "vsync = false\nmax_fps = 59.94\n",
+        )
+        .unwrap();
+        let (disk_cfg, disk_warnings) = UserSettings::load_or_default_with_warnings(&dir.0);
+        assert_eq!(disk_cfg.max_fps, MaxFps::SAFE_INVALID_FALLBACK);
+        assert!(!disk_cfg.vsync);
+        assert_eq!(disk_warnings.len(), 1);
     }
 }

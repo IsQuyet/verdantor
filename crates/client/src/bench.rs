@@ -15,8 +15,10 @@ use bevy::prelude::*;
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::renderer::RenderAdapterInfo;
+use bevy::render::view::Msaa;
 use bevy::render::{ExtractSchedule, RenderApp};
-use bevy::window::{PrimaryWindow, WindowCloseRequested, WindowMode};
+use bevy::window::{PresentMode, PrimaryWindow, WindowCloseRequested, WindowMode};
+use bevy_framepace::{FramepaceSettings, Limiter};
 
 use voxel::{BlockId, NaturalId};
 use world::serde::Serialize;
@@ -29,7 +31,7 @@ use crate::diagnostics::{GpuPassBatch, collect_fresh_gpu_pass_batch, latest_gpu_
 use crate::light_volume::LightVolumeState;
 use crate::material::SharedTerrainMaterial;
 use crate::pbr_atlas::PbrAtlasStats;
-use crate::settings::{AntiAliasing, RenderScale, scaled_3d_size};
+use crate::settings::{AntiAliasing, MaxFps, RenderScale, scaled_3d_size};
 use crate::world_sync::{
     RenderSnapshot, SharedRenderTelemetry, SpatialDemandSnapshot, SpatialProbeStatus, StreamerHost,
     SyncQueueSnapshot, WorldSyncState,
@@ -247,6 +249,7 @@ pub struct BenchConfig {
     pub render_scale: RenderScale,
     pub anti_aliasing: AntiAliasing,
     pub vsync_requested: bool,
+    pub max_fps_requested: MaxFps,
     pub pack_dir_requested: Option<String>,
     pub world_seed_requested: u64,
     pub start_pos: [f32; 3],
@@ -291,6 +294,7 @@ impl BenchConfig {
             render_scale: RenderScale::default(),
             anti_aliasing: AntiAliasing::default(),
             vsync_requested: false,
+            max_fps_requested: MaxFps::UNLIMITED,
             pack_dir_requested: None,
             world_seed_requested: world::TerrainConfig::default().seed,
             start_pos: route.default_start_pos(),
@@ -697,9 +701,16 @@ pub(crate) struct BenchMeta {
     pub(crate) render_scale_percent: u8,
     pub(crate) anti_aliasing_requested: String,
     pub(crate) anti_aliasing_effective: Option<String>,
+    pub(crate) msaa_effective: Option<String>,
     pub(crate) vsync_requested: bool,
     pub(crate) present_mode: Option<String>,
+    pub(crate) vsync_effective: Option<bool>,
     pub(crate) vsync_proven: Option<bool>,
+    pub(crate) max_fps_requested: String,
+    pub(crate) max_fps_effective: Option<String>,
+    pub(crate) fps_cap_active: bool,
+    pub(crate) vsync_cap_active: bool,
+    pub(crate) frame_rate_capped: bool,
     pub(crate) pipelined_rendering: bool,
     pub(crate) depth_prepass: Option<bool>,
     pub(crate) occlusion_culling: Option<bool>,
@@ -1198,6 +1209,9 @@ struct EnvAuditTracker {
     resolution_observed_frames: usize,
     resolution_mismatch_frames: usize,
     first_resolution_mismatch: Option<String>,
+    fps_cap_observed_frames: usize,
+    vsync_cap_observed_frames: usize,
+    first_frame_cap_observed: Option<String>,
 }
 
 #[derive(Resource)]
@@ -1413,6 +1427,33 @@ impl BenchRunner {
                     expected_internal.1
                 ));
             }
+        }
+    }
+
+    fn record_frame_cap_check(
+        &mut self,
+        window: Option<&Window>,
+        framepace: Option<&FramepaceSettings>,
+    ) {
+        let fps_capped = framepace.is_some_and(|fp| framepace_limiter_is_capped(&fp.limiter));
+        let vsync_capped = window.is_some_and(|w| present_mode_caps_frame_rate(w.present_mode));
+        if fps_capped {
+            self.audit.fps_cap_observed_frames += 1;
+        }
+        if vsync_capped {
+            self.audit.vsync_cap_observed_frames += 1;
+        }
+        if (fps_capped || vsync_capped) && self.audit.first_frame_cap_observed.is_none() {
+            self.audit.first_frame_cap_observed = Some(format!(
+                "phase={:?} diag_seq={} max_fps_effective={} present_mode={}",
+                self.phase,
+                self.current_diag_seq,
+                framepace.map_or_else(
+                    || "absent".to_owned(),
+                    |fp| format_framepace_limiter_effective(&fp.limiter),
+                ),
+                window.map_or_else(|| "absent".to_owned(), |w| format!("{:?}", w.present_mode),),
+            ));
         }
     }
 
@@ -1655,6 +1696,7 @@ type CameraMetaQuery<'w, 's> = Single<
         Option<&'static Projection>,
         Has<DepthPrepass>,
         Has<OcclusionCulling>,
+        Option<&'static Msaa>,
     ),
     With<FlyCamera>,
 >;
@@ -1669,6 +1711,7 @@ struct BenchEnv<'w, 's> {
     view_config: Res<'w, ViewConfig>,
     pbr_stats: Option<Res<'w, PbrAtlasStats>>,
     render_scale: Option<Res<'w, RenderScalePresenter>>,
+    framepace: Option<Res<'w, FramepaceSettings>>,
     diag: Option<ResMut<'w, FrameDiagnostics>>,
     camera_meta: CameraMetaQuery<'w, 's>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
@@ -2067,6 +2110,7 @@ fn step_benchmark(
             }
         }
         runner.record_resolution_check(win_ref, env.render_scale.as_deref());
+        runner.record_frame_cap_check(win_ref, env.framepace.as_deref());
     }
 
     if runner.phase == BenchPhase::StableMeasure || runner.steady_closed_this_frame {
@@ -2748,6 +2792,21 @@ fn build_meta(runner: &BenchRunner, env: &BenchEnv) -> BenchMeta {
         ),
     };
     let active_seed = env.sync.active_seed();
+    let max_fps_effective = env
+        .framepace
+        .as_deref()
+        .map(|fp| format_framepace_limiter_effective(&fp.limiter));
+    let vsync_effective = window.map(|w| present_mode_caps_frame_rate(w.present_mode));
+    let fps_cap_active = cfg.max_fps_requested.is_capped()
+        || env
+            .framepace
+            .as_deref()
+            .is_some_and(|fp| framepace_limiter_is_capped(&fp.limiter))
+        || runner.audit.fps_cap_observed_frames > 0;
+    let vsync_cap_active = cfg.vsync_requested
+        || vsync_effective == Some(true)
+        || runner.audit.vsync_cap_observed_frames > 0;
+    let frame_rate_capped = fps_cap_active || vsync_cap_active;
     BenchMeta {
         seed_requested: cfg.world_seed_requested.to_string(),
         seed_effective: active_seed.to_string(),
@@ -2780,9 +2839,19 @@ fn build_meta(runner: &BenchRunner, env: &BenchEnv) -> BenchMeta {
         render_scale_percent: scale.percent(),
         anti_aliasing_requested: cfg.anti_aliasing.label().to_owned(),
         anti_aliasing_effective: applied_aa,
+        msaa_effective: env
+            .camera_meta
+            .3
+            .map(|m| format_msaa_effective(*m).to_owned()),
         vsync_requested: cfg.vsync_requested,
         present_mode: window.map(|w| format!("{:?}", w.present_mode)),
+        vsync_effective,
         vsync_proven: None,
+        max_fps_requested: cfg.max_fps_requested.config_value_string(),
+        max_fps_effective,
+        fps_cap_active,
+        vsync_cap_active,
+        frame_rate_capped,
         pipelined_rendering: cfg.pipelined_rendering,
         depth_prepass: Some(env.camera_meta.1),
         occlusion_culling: Some(env.camera_meta.2),
@@ -3033,6 +3102,34 @@ fn evaluate_validity(
         );
     }
 
+    if meta.frame_rate_capped {
+        let mut cap_causes = Vec::new();
+        if meta.fps_cap_active {
+            cap_causes.push(format!(
+                "max_fps_requested={}, max_fps_effective={}",
+                meta.max_fps_requested,
+                meta.max_fps_effective.as_deref().unwrap_or("absent"),
+            ));
+        }
+        if meta.vsync_cap_active {
+            cap_causes.push(format!(
+                "vsync_requested={}, present_mode={}",
+                meta.vsync_requested,
+                meta.present_mode.as_deref().unwrap_or("absent"),
+            ));
+        }
+        if let Some(first) = &runner.audit.first_frame_cap_observed {
+            cap_causes.push(format!("first_observed=({first})"));
+        }
+        push(
+            "frame_rate_capped",
+            format!(
+                "frame rate cap active ({}); not eligible for standard formal performance acceptance",
+                cap_causes.join("; ")
+            ),
+        );
+    }
+
     if runner.config.profile == BenchProfile::Formal && !route.sufficient_samples {
         push(
             "insufficient_samples",
@@ -3061,7 +3158,8 @@ fn evaluate_validity(
     };
     let formal_acceptance_eligible = runner.config.profile == BenchProfile::Formal
         && codes.is_empty()
-        && !meta.burst_load_budget;
+        && !meta.burst_load_budget
+        && !meta.frame_rate_capped;
 
     ValidityReport {
         is_valid,
@@ -3199,7 +3297,7 @@ fn format_human_summary(report: &BenchReport, report_path: Option<&Path>) -> Str
     }
     let _ = writeln!(
         out,
-        "env         : seed={} | lod={} ({:.0}m, {}) | win={:?} internal={:?} ({}%) aa={} | budget={} | adapter={:?} | pbr_ok={} | focus={:?}",
+        "env         : seed={} | lod={} ({:.0}m, {}) | win={:?} internal={:?} ({}%) aa={} | max_fps={:?} vsync={:?} capped={} | budget={} | adapter={:?} | pbr_ok={} | focus={:?}",
         m.seed_hex,
         m.lod_max,
         m.effective_radius_m,
@@ -3208,6 +3306,11 @@ fn format_human_summary(report: &BenchReport, report_path: Option<&Path>) -> Str
         m.internal_3d_resolution,
         m.render_scale_percent,
         m.anti_aliasing_requested,
+        m.max_fps_effective
+            .as_deref()
+            .unwrap_or(&m.max_fps_requested),
+        m.present_mode,
+        m.frame_rate_capped,
         m.budget_effective,
         m.gpu_adapter,
         !m.pbr_fallback_1x1 && m.pbr_loaded_maps >= m.pbr_expected_maps,
@@ -3580,6 +3683,50 @@ pub(crate) fn summarize(samples: &[f64]) -> Option<FrameSummary> {
         fps_p50: if p50_ms > 0.0 { 1000.0 / p50_ms } else { 0.0 },
         fps_mean: if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 },
     })
+}
+
+#[inline]
+const fn present_mode_caps_frame_rate(mode: PresentMode) -> bool {
+    matches!(
+        mode,
+        PresentMode::AutoVsync | PresentMode::Fifo | PresentMode::FifoRelaxed
+    )
+}
+
+#[inline]
+fn framepace_limiter_is_capped(limiter: &Limiter) -> bool {
+    match limiter {
+        Limiter::Off => false,
+        Limiter::Auto => true,
+        Limiter::Manual(duration) => !duration.is_zero(),
+    }
+}
+
+fn format_framepace_limiter_effective(limiter: &Limiter) -> String {
+    match limiter {
+        Limiter::Off => "unlimited".to_owned(),
+        Limiter::Auto => "auto".to_owned(),
+        Limiter::Manual(duration) if duration.is_zero() => "unlimited".to_owned(),
+        Limiter::Manual(duration) => {
+            let fps = 1.0 / duration.as_secs_f64();
+            let rounded = fps.round();
+            if (fps - rounded).abs() < 1e-3 && rounded >= 1.0 {
+                format!("{}", rounded as u32)
+            } else {
+                format!("{fps:.2}")
+            }
+        }
+    }
+}
+
+#[inline]
+const fn format_msaa_effective(msaa: Msaa) -> &'static str {
+    match msaa {
+        Msaa::Off => "Off",
+        Msaa::Sample2 => "2x",
+        Msaa::Sample4 => "4x",
+        Msaa::Sample8 => "8x",
+    }
 }
 
 fn window_mode_label(mode: WindowMode) -> &'static str {
@@ -4133,7 +4280,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
-    use bevy::window::{PresentMode, WindowResolution};
+    use bevy::window::WindowResolution;
     use world::LodCoord;
 
     use super::*;
@@ -4269,6 +4416,9 @@ mod tests {
                 RenderScalePresenter::new(opts.config.render_scale)
                     .with_anti_aliasing(opts.config.anti_aliasing),
             )
+            .insert_resource(FramepaceSettings {
+                limiter: opts.config.max_fps_requested.to_framepace_limiter(),
+            })
             .insert_resource(StreamObserved::default());
 
         if let Some(pbr) = opts.pbr_stats {
@@ -4285,6 +4435,7 @@ mod tests {
         app.world_mut().spawn((
             FlyCamera,
             DepthPrepass,
+            opts.config.anti_aliasing.to_bevy_msaa(),
             Projection::Perspective(PerspectiveProjection {
                 fov: std::f32::consts::FRAC_PI_4,
                 near: 0.25,
@@ -6816,6 +6967,263 @@ mod tests {
         assert_eq!(
             parsed["meta"]["runner"]["git_dirty"].as_bool(),
             Some(embedded_dirty)
+        );
+    }
+
+    #[test]
+    fn bench_meta_records_complete_effective_settings_snapshot_in_toml_roundtrip() {
+        let dir = TempBenchDir::new("effective_settings_snapshot");
+        let report_path = dir.0.join("snapshot.toml");
+
+        let mut opts = BenchHarnessOpts {
+            window_res: Some((1920, 1080)),
+            ..Default::default()
+        };
+        opts.config.expected_resolution = Some((1920, 1080));
+        opts.config.view_config = ViewConfig {
+            radius_chunks: 6,
+            lod_max: 3,
+            lod_quality: world::LodQuality::High,
+        };
+        opts.config.render_scale = RenderScale::Scale75;
+        opts.config.anti_aliasing = AntiAliasing::Msaa4x;
+        opts.config.vsync_requested = false;
+        opts.config.max_fps_requested = MaxFps::UNLIMITED;
+        opts.config.write_artifacts = true;
+        opts.config.output_path = Some(report_path.clone());
+
+        let (_, out) = run_opts(opts, DT_60, 600);
+        assert!(out.is_valid && out.exit_success, "{:?}", out.failure_codes);
+
+        let parsed = parse_toml(&report_path);
+        let meta = &parsed["meta"];
+        assert_eq!(meta["radius_chunks"].as_integer(), Some(6));
+        assert_eq!(meta["lod_max"].as_integer(), Some(3));
+        assert_eq!(meta["lod_quality"].as_str(), Some("High"));
+        assert_eq!(meta["render_scale_percent"].as_integer(), Some(75));
+        assert_eq!(
+            meta["window_physical"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_integer().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1920, 1080]
+        );
+        assert_eq!(
+            meta["internal_3d_resolution"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_integer().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1440, 810]
+        );
+        assert_eq!(meta["anti_aliasing_requested"].as_str(), Some("MSAA 4x"));
+        assert_eq!(meta["msaa_effective"].as_str(), Some("4x"));
+        assert_eq!(meta["vsync_requested"].as_bool(), Some(false));
+        assert_eq!(meta["present_mode"].as_str(), Some("AutoNoVsync"));
+        assert_eq!(meta["vsync_effective"].as_bool(), Some(false));
+        assert!(meta.get("vsync_proven").is_none());
+        assert_eq!(meta["max_fps_requested"].as_str(), Some("unlimited"));
+        assert_eq!(meta["max_fps_effective"].as_str(), Some("unlimited"));
+        assert_eq!(meta["fps_cap_active"].as_bool(), Some(false));
+        assert_eq!(meta["vsync_cap_active"].as_bool(), Some(false));
+        assert_eq!(meta["frame_rate_capped"].as_bool(), Some(false));
+        assert_eq!(parsed["validity"]["is_valid"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["validity"]["formal_acceptance_eligible"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn formal_validity_rejects_frame_rate_capped_runs_while_quick_distinguishes_capped_profiling() {
+        let dir = TempBenchDir::new("frame_cap_validity");
+
+        // 1. Formal + 显式 --max-fps 90 -> 拒绝常规性能验收。
+        let fps_cap_path = dir.0.join("formal_max_fps_90.toml");
+        let mut fps_opts = BenchHarnessOpts::default();
+        fps_opts.config.max_fps_requested = MaxFps::from_option(Some(90));
+        fps_opts.config.write_artifacts = true;
+        fps_opts.config.output_path = Some(fps_cap_path.clone());
+        let (_, fps_out) = run_opts(fps_opts, DT_60, 600);
+        assert!(!fps_out.is_valid && !fps_out.exit_success);
+        assert!(
+            fps_out
+                .failure_codes
+                .contains(&"frame_rate_capped".to_owned()),
+            "expected frame_rate_capped in {:?}",
+            fps_out.failure_codes
+        );
+        let parsed_fps = parse_toml(&fps_cap_path);
+        assert_eq!(parsed_fps["meta"]["max_fps_requested"].as_str(), Some("90"));
+        assert_eq!(parsed_fps["meta"]["max_fps_effective"].as_str(), Some("90"));
+        assert_eq!(parsed_fps["meta"]["fps_cap_active"].as_bool(), Some(true));
+        assert_eq!(
+            parsed_fps["meta"]["vsync_cap_active"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed_fps["meta"]["frame_rate_capped"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(parsed_fps["validity"]["is_valid"].as_bool(), Some(false));
+        assert_eq!(
+            parsed_fps["validity"]["formal_acceptance_eligible"].as_bool(),
+            Some(false)
+        );
+
+        // 2. Formal + 运行态 FramepaceSettings::Limiter::Auto（即便 requested=unlimited）-> 拒绝。
+        let auto_cap_path = dir.0.join("formal_limiter_auto.toml");
+        let outcome_auto = Arc::new(Mutex::new(None));
+        let mut auto_opts = BenchHarnessOpts::default();
+        auto_opts.config.write_artifacts = true;
+        auto_opts.config.output_path = Some(auto_cap_path.clone());
+        let mut app_auto = build_headless_bench_app(auto_opts, Arc::clone(&outcome_auto));
+        app_auto
+            .world_mut()
+            .resource_mut::<FramepaceSettings>()
+            .limiter = Limiter::Auto;
+        run_until_done(&mut app_auto, DT_60, 600);
+        let auto_out = outcome_auto.lock().unwrap().take().unwrap();
+        assert!(!auto_out.is_valid && !auto_out.exit_success);
+        assert!(
+            auto_out
+                .failure_codes
+                .contains(&"frame_rate_capped".to_owned())
+        );
+        let parsed_auto = parse_toml(&auto_cap_path);
+        assert_eq!(
+            parsed_auto["meta"]["max_fps_effective"].as_str(),
+            Some("auto")
+        );
+        assert_eq!(parsed_auto["meta"]["fps_cap_active"].as_bool(), Some(true));
+        assert_eq!(
+            parsed_auto["meta"]["frame_rate_capped"].as_bool(),
+            Some(true)
+        );
+
+        // 3. Formal + VSync 开启（AutoVsync）-> 拒绝。
+        let vsync_path = dir.0.join("formal_vsync_on.toml");
+        let mut vsync_opts = BenchHarnessOpts::default();
+        vsync_opts.config.vsync_requested = true;
+        vsync_opts.config.write_artifacts = true;
+        vsync_opts.config.output_path = Some(vsync_path.clone());
+        let (_, vsync_out) = run_opts(vsync_opts, DT_60, 600);
+        assert!(!vsync_out.is_valid && !vsync_out.exit_success);
+        assert!(
+            vsync_out
+                .failure_codes
+                .contains(&"frame_rate_capped".to_owned())
+        );
+        let parsed_vsync = parse_toml(&vsync_path);
+        assert_eq!(
+            parsed_vsync["meta"]["vsync_requested"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parsed_vsync["meta"]["present_mode"].as_str(),
+            Some("AutoVsync")
+        );
+        assert_eq!(
+            parsed_vsync["meta"]["vsync_effective"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parsed_vsync["meta"]["vsync_cap_active"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parsed_vsync["meta"]["frame_rate_capped"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parsed_vsync["validity"]["formal_acceptance_eligible"].as_bool(),
+            Some(false)
+        );
+
+        // 4. Formal + 窗口实际为 PresentMode::Fifo（即使 vsync_requested=false）-> 拒绝。
+        let outcome_fifo = Arc::new(Mutex::new(None));
+        let mut app_fifo =
+            build_headless_bench_app(BenchHarnessOpts::default(), Arc::clone(&outcome_fifo));
+        app_fifo
+            .world_mut()
+            .query_filtered::<&mut Window, With<PrimaryWindow>>()
+            .single_mut(app_fifo.world_mut())
+            .unwrap()
+            .present_mode = PresentMode::Fifo;
+        run_until_done(&mut app_fifo, DT_60, 600);
+        let fifo_out = outcome_fifo.lock().unwrap().take().unwrap();
+        assert!(!fifo_out.is_valid && !fifo_out.exit_success);
+        assert!(
+            fifo_out
+                .failure_codes
+                .contains(&"frame_rate_capped".to_owned())
+        );
+
+        // 5. Formal + 测量中段短暂注入限帧后恢复 Off -> 帧级审计仍必须拦截。
+        let outcome_mid = Arc::new(Mutex::new(None));
+        let mut app_mid =
+            build_headless_bench_app(BenchHarnessOpts::default(), Arc::clone(&outcome_mid));
+        let (mut capped_mid, mut restored_mid) = (false, false);
+        for _ in 0..600 {
+            let phase = app_mid.world().resource::<BenchRunner>().phase;
+            if phase == BenchPhase::Done {
+                break;
+            }
+            if phase == BenchPhase::MovingMeasure && !capped_mid {
+                app_mid
+                    .world_mut()
+                    .resource_mut::<FramepaceSettings>()
+                    .limiter = Limiter::from_framerate(60.0);
+                capped_mid = true;
+            } else if capped_mid && !restored_mid {
+                app_mid
+                    .world_mut()
+                    .resource_mut::<FramepaceSettings>()
+                    .limiter = Limiter::Off;
+                restored_mid = true;
+            }
+            step_dt(&mut app_mid, DT_60);
+        }
+        assert!(capped_mid && restored_mid);
+        let mid_out = outcome_mid.lock().unwrap().take().unwrap();
+        assert!(!mid_out.is_valid && !mid_out.exit_success);
+        assert!(
+            mid_out
+                .failure_codes
+                .contains(&"frame_rate_capped".to_owned())
+        );
+
+        // 6. Quick + 限帧（如本地功耗/温控对比）：允许跑完退出成功，但明确标明非正式验收且已限帧。
+        let quick_cap_path = dir.0.join("quick_eco_cap.toml");
+        let mut quick_opts = BenchHarnessOpts::default();
+        quick_opts.config.profile = BenchProfile::Quick;
+        quick_opts.config.min_formal_samples = 0;
+        quick_opts.config.max_fps_requested = MaxFps::from_option(Some(60));
+        quick_opts.config.vsync_requested = true;
+        quick_opts.config.write_artifacts = true;
+        quick_opts.config.output_path = Some(quick_cap_path.clone());
+        let (_, quick_out) = run_opts(quick_opts, DT_60, 600);
+        assert!(quick_out.exit_success && quick_out.is_valid);
+        assert!(
+            quick_out
+                .failure_codes
+                .contains(&"frame_rate_capped".to_owned())
+        );
+        let parsed_quick = parse_toml(&quick_cap_path);
+        assert_eq!(
+            parsed_quick["validity"]["formal_acceptance_eligible"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed_quick["meta"]["frame_rate_capped"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parsed_quick["meta"]["max_fps_effective"].as_str(),
+            Some("60")
         );
     }
 }

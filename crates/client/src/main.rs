@@ -675,6 +675,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| PathBuf::from("saves"));
     install_panic_diagnostic_hook(&saves_root);
 
+    let mut settings_warnings = Vec::new();
     let (
         interactive_settings,
         lod_max,
@@ -729,7 +730,11 @@ fn main() -> ExitCode {
         )
     } else {
         // --bench-* 分支绝不触碰 settings.toml；仅交互模式按 CLI > settings.toml > 默认 优先级加载。
-        let disk = UserSettings::load_or_default(&saves_root);
+        let (disk, warnings) = UserSettings::load_or_default_with_warnings(&saves_root);
+        for msg in &warnings {
+            eprintln!("verdantor: warning: {msg}");
+        }
+        settings_warnings = warnings;
         let resolved = resolve_interactive_startup(&opts, &disk);
         let mut cam_state = if let Some(pose) = opts.repro_pose {
             CameraState::from_pose(true, pose.pos, pose.yaw, pose.pitch)
@@ -807,6 +812,10 @@ fn main() -> ExitCode {
     .insert_resource(winit_settings)
     .insert_resource(RenderScalePresenter::new(render_scale).with_anti_aliasing(anti_aliasing))
     .insert_resource(initial_time);
+    // LogPlugin 在 DefaultPlugins::build 中完成全局 tracing 订阅者初始化，此处同步写入日志系统。
+    for msg in &settings_warnings {
+        warn!("{msg}");
+    }
     let initial_player = if let Some(pose) = opts.repro_pose {
         PlayerState::from_meta(pose.pos, false)
     } else {
@@ -921,6 +930,7 @@ fn main() -> ExitCode {
         cfg.render_scale = render_scale;
         cfg.anti_aliasing = anti_aliasing;
         cfg.vsync_requested = opts.vsync.unwrap_or(false);
+        cfg.max_fps_requested = resolve_bench_max_fps(opts.max_fps);
         cfg.pack_dir_requested = opts.pack_dir.as_ref().map(|p| p.display().to_string());
         cfg.world_seed_requested = active_seed;
         cfg.start_pos = cam_initial_pos;
@@ -1492,7 +1502,9 @@ mod tests {
             assert_eq!(parsed.max_fps, Some(MaxFps::from_option(expected)));
         }
         assert!(parse_args_from(["--max-fps"]).is_err());
-        for bad in ["", "0", "10", "1001", "-60", "abc", "60hz"] {
+        for bad in [
+            "", "0", "5", "10", "1001", "9999", "-60", "59.94", "60.0", "abc", "60hz",
+        ] {
             assert!(
                 parse_args_from(["--max-fps", bad]).is_err(),
                 "must reject --max-fps '{bad}'"
@@ -1530,6 +1542,10 @@ mod tests {
         let opted_in = parse_args_from(["--bench-scene", "--max-fps", "90"])
             .unwrap()
             .unwrap();
+        assert_eq!(
+            resolve_bench_max_fps(opted_in.max_fps),
+            MaxFps::from_option(Some(90))
+        );
         assert!(limiter_eq(
             &resolve_bench_framepace_limiter(opted_in.max_fps),
             &Limiter::from_framerate(90.0)
