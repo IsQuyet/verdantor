@@ -14,6 +14,7 @@ use crate::storage::{
 const MAX_WORLD_NAME_LEN: usize = 64;
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+const STAGING_DIR_PREFIX: &str = ".creating-";
 
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -79,7 +80,10 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
         let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !is_single_child_dir_name(&dir_name) || is_reserved_utility_dir(&dir_name) {
+        if !is_single_child_dir_name(&dir_name)
+            || is_hidden_dir(&dir_name)
+            || is_reserved_utility_dir(&dir_name)
+        {
             continue;
         }
         let path = entry.path();
@@ -182,13 +186,29 @@ pub fn parse_seed_input(raw: &str) -> u64 {
     fnv1a_64(trimmed.as_bytes())
 }
 
-/// 安全创建世界目录并立即初始化落盘含当前内容包调色板的 `world.meta` 与空 `world.redb`（禁止重名覆盖；失败时原子删除整个目录）。
+/// 安全创建世界目录：先在同卷隐藏暂存目录（`.creating-...`）内初始化并刷盘关闭 `world.redb` 与 `world.meta`，
+/// 再以不覆盖目标的方式原子重命名发布到最终目录；任一步失败均清理暂存目录并将清理错误一并上报。
 pub fn create_world_dir(
     saves_root: &Path,
     name: &str,
     seed: u64,
     content: &ContentRegistry,
 ) -> Result<PathBuf, String> {
+    create_world_dir_with_initializer(saves_root, name, seed, content, |staging, meta| {
+        WorldStorage::create_new(staging, meta).and_then(|storage| storage.flush_and_shutdown())
+    })
+}
+
+fn create_world_dir_with_initializer<F>(
+    saves_root: &Path,
+    name: &str,
+    seed: u64,
+    content: &ContentRegistry,
+    init_staging: F,
+) -> Result<PathBuf, String>
+where
+    F: FnOnce(&Path, WorldMeta) -> io::Result<()>,
+{
     let dir_name = sanitize_world_name(name)?;
     fs::create_dir_all(saves_root).map_err(|e| {
         format!(
@@ -197,36 +217,91 @@ pub fn create_world_dir(
         )
     })?;
 
-    if has_case_insensitive_entry(saves_root, &dir_name) {
-        return Err(format!("World '{dir_name}' already exists"));
-    }
-
     let target = saves_root.join(&dir_name);
-    fs::create_dir(&target).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            format!("World '{dir_name}' already exists")
-        } else {
-            format!("Failed to create world directory '{dir_name}': {e}")
-        }
-    })?;
+    ensure_target_absent(saves_root, &dir_name, &target)?;
+
+    let staging = create_staging_dir(saves_root, &dir_name)
+        .map_err(|e| format!("Failed to create staging directory for '{dir_name}': {e}"))?;
 
     let mut meta = WorldMeta::with_seed(seed);
     meta.natural_palette = content.natural_palette().to_vec();
     meta.block_palette = content.block_palette().to_vec();
-    let init_res =
-        WorldStorage::create_new(&target, meta).and_then(|storage| storage.flush_and_shutdown());
-    if let Err(err) = init_res {
-        let _ = fs::remove_dir_all(&target);
-        return Err(format!(
-            "Failed to initialize world storage for '{dir_name}': {err}"
+    if let Err(err) = init_staging(&staging, meta) {
+        return Err(format_with_staging_cleanup(
+            format!("Failed to initialize world storage for '{dir_name}': {err}"),
+            &staging,
         ));
     }
+
+    if let Err(primary) = ensure_target_absent(saves_root, &dir_name, &target) {
+        return Err(format_with_staging_cleanup(primary, &staging));
+    }
+
+    if let Err(err) = fs::rename(&staging, &target) {
+        let primary = if err.kind() == io::ErrorKind::AlreadyExists
+            || err.kind() == io::ErrorKind::DirectoryNotEmpty
+            || fs::symlink_metadata(&target).is_ok()
+            || has_case_insensitive_entry(saves_root, &dir_name)
+        {
+            format!("World '{dir_name}' already exists")
+        } else {
+            format!("Failed to publish world directory '{dir_name}': {err}")
+        };
+        return Err(format_with_staging_cleanup(primary, &staging));
+    }
+
     Ok(target)
+}
+
+fn ensure_target_absent(saves_root: &Path, dir_name: &str, target: &Path) -> Result<(), String> {
+    if has_case_insensitive_entry(saves_root, dir_name) {
+        return Err(format!("World '{dir_name}' already exists"));
+    }
+    match fs::symlink_metadata(target) {
+        Ok(_) => Err(format!("World '{dir_name}' already exists")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "Failed to inspect target world directory '{dir_name}': {err}"
+        )),
+    }
+}
+
+fn create_staging_dir(saves_root: &Path, dir_name: &str) -> io::Result<PathBuf> {
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let staging_name = format!("{STAGING_DIR_PREFIX}{dir_name}-{pid}-{seq}-{nanos:x}");
+        let staging = saves_root.join(staging_name);
+        match fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique world staging directory",
+    ))
+}
+
+fn format_with_staging_cleanup(primary: String, staging: &Path) -> String {
+    match fs::remove_dir_all(staging) {
+        Ok(()) => primary,
+        Err(cleanup_err) if cleanup_err.kind() == io::ErrorKind::NotFound => primary,
+        Err(cleanup_err) => format!(
+            "{primary} (failed to clean up staging directory '{}': {cleanup_err})",
+            staging.display()
+        ),
+    }
 }
 
 /// 安全删除位于 `saves_root` 直接子目录的世界目录（含损坏世界目录，严防路径穿越与误删非世界目录）。
 pub fn delete_world_dir(saves_root: &Path, dir_name: &str) -> Result<(), String> {
-    if !is_single_child_dir_name(dir_name) {
+    if !is_single_child_dir_name(dir_name) || is_hidden_dir(dir_name) {
         return Err(format!("Invalid world directory name '{dir_name}'"));
     }
     if is_reserved_utility_dir(dir_name) {
@@ -286,6 +361,10 @@ fn is_single_child_dir_name(name: &str) -> bool {
     }
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn is_hidden_dir(dir_name: &str) -> bool {
+    dir_name.starts_with('.')
 }
 
 fn is_reserved_utility_dir(dir_name: &str) -> bool {
@@ -884,5 +963,177 @@ mod tests {
                 reason: "Missing world.redb".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn create_world_dir_stages_in_hidden_dir_and_cleans_up_on_failure() {
+        let root = TempSavesDir::new("staging_hidden");
+        let reg = ContentRegistry::builtin_core();
+
+        // 1. 初始化期间目标目录不可见，隐藏暂存目录在 list_worlds 中不可见；初始化失败后零残留。
+        let target_path = root.0.join("staged-fail");
+        let err = create_world_dir_with_initializer(
+            &root.0,
+            "staged-fail",
+            1234,
+            reg,
+            |staging, meta| {
+                assert_eq!(staging.parent(), Some(root.0.as_path()));
+                let staging_name = staging.file_name().and_then(|n| n.to_str()).unwrap();
+                assert!(
+                    staging_name.starts_with(STAGING_DIR_PREFIX),
+                    "staging_name={staging_name}"
+                );
+                assert!(
+                    !target_path.exists(),
+                    "final target dir must not exist before publish"
+                );
+                // 即使暂存目录内已有半成品文件，list_worlds 也必须完全忽略它。
+                fs::write(staging.join(WORLD_META_FILE), b"PARTIAL_META")?;
+                assert!(list_worlds(&root.0).is_empty());
+                let _ = meta;
+                Err(io::Error::other("injected staging init failure"))
+            },
+        )
+        .expect_err("injected staging failure must return Err");
+        assert!(err.contains("injected staging init failure"), "err={err}");
+        assert!(!target_path.exists());
+        assert!(
+            fs::read_dir(&root.0).unwrap().next().is_none(),
+            "failed staging dir must be removed cleanly"
+        );
+
+        // 2. 模拟进程崩溃遗留的 .creating-* 目录：list_worlds 忽略，delete_world_dir 拒绝。
+        let crash_leftover = root.0.join(".creating-crashed-999-1");
+        fs::create_dir_all(&crash_leftover).unwrap();
+        fs::write(crash_leftover.join(WORLD_META_FILE), b"PARTIAL").unwrap();
+        assert!(list_worlds(&root.0).is_empty());
+        assert!(delete_world_dir(&root.0, ".creating-crashed-999-1").is_err());
+        assert!(crash_leftover.exists());
+
+        // 3. 暂存目录清理自身失败时，必须把清理错误串联进返回错误而非静默吞错。
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let locked_staging = root.0.join(".creating-locked-cleanup");
+            fs::create_dir_all(&locked_staging).unwrap();
+            let locked_file = locked_staging.join("lock.tmp");
+            fs::write(&locked_file, b"lock").unwrap();
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked_file)
+                .unwrap();
+            let msg = format_with_staging_cleanup("primary error".to_owned(), &locked_staging);
+            assert!(msg.contains("primary error"), "msg={msg}");
+            assert!(
+                msg.contains("failed to clean up staging directory"),
+                "msg={msg}"
+            );
+            drop(_lock);
+            fs::remove_dir_all(&locked_staging).unwrap();
+        }
+    }
+
+    #[test]
+    fn create_world_dir_publish_is_non_overwriting_and_concurrent_safe() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let root = TempSavesDir::new("staging_publish");
+        let reg = ContentRegistry::builtin_core();
+
+        // 1. 已存在的空目录与普通文件均禁止覆盖，且不得残留 .creating-* 目录。
+        let existing_empty = root.0.join("existing-empty");
+        fs::create_dir(&existing_empty).unwrap();
+        let err_empty = create_world_dir(&root.0, "existing-empty", 1, reg).unwrap_err();
+        assert!(err_empty.contains("already exists"), "err={err_empty}");
+        assert!(fs::read_dir(&existing_empty).unwrap().next().is_none());
+
+        let existing_file = root.0.join("existing-file");
+        fs::write(&existing_file, b"KEEP_FILE").unwrap();
+        let err_file = create_world_dir(&root.0, "existing-file", 2, reg).unwrap_err();
+        assert!(err_file.contains("already exists"), "err={err_file}");
+        assert_eq!(fs::read(&existing_file).unwrap(), b"KEEP_FILE");
+
+        // 2. 模拟发布窗口竞争：目标目录在暂存初始化完成后、重命名发布前突然出现 -> 不覆盖并清理暂存目录。
+        let race_target = root.0.join("raced-target");
+        let race_err =
+            create_world_dir_with_initializer(&root.0, "raced-target", 3, reg, |staging, meta| {
+                WorldStorage::create_new(staging, meta)
+                    .and_then(|storage| storage.flush_and_shutdown())?;
+                fs::create_dir(&race_target)?;
+                fs::write(race_target.join("sentinel.txt"), b"WINNER")?;
+                Ok(())
+            })
+            .expect_err("publish must refuse to overwrite newly-appeared target");
+        assert!(race_err.contains("already exists"), "race_err={race_err}");
+        assert_eq!(
+            fs::read(race_target.join("sentinel.txt")).unwrap(),
+            b"WINNER"
+        );
+        assert!(
+            !race_target.join(REDB_FILE).exists(),
+            "raced publish must not overwrite destination directory"
+        );
+
+        // 3. 6 线程并发创建同名世界：严格仅 1 路发布成功，其余报 already exists，且无暂存目录残留。
+        let race_root = TempSavesDir::new("staging_concurrent");
+        let workers = 6_usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let handles: Vec<_> = (0..workers)
+            .map(|i| {
+                let saves_root = race_root.0.clone();
+                let b = Arc::clone(&barrier);
+                let seed = 50_000_u64 + i as u64;
+                thread::spawn(move || {
+                    b.wait();
+                    create_world_dir(
+                        &saves_root,
+                        "same-world",
+                        seed,
+                        ContentRegistry::builtin_core(),
+                    )
+                    .map(|path| (path, seed))
+                })
+            })
+            .collect();
+
+        let mut winners = Vec::new();
+        let mut errors = Vec::new();
+        for h in handles {
+            match h.join().expect("thread must not panic") {
+                Ok(w) => winners.push(w),
+                Err(e) => errors.push(e),
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one concurrent creator must publish"
+        );
+        assert_eq!(errors.len(), workers - 1);
+        for err in &errors {
+            assert!(err.contains("already exists"), "err={err}");
+        }
+
+        // 校验根目录内仅剩最终世界目录，零 .creating-* 暂存残留。
+        let entries: Vec<String> = fs::read_dir(&race_root.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["same-world".to_owned()]);
+
+        let (winner_path, winner_seed) = &winners[0];
+        let listed = list_worlds(&race_root.0);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_healthy());
+        assert_eq!(listed[0].seed(), Some(*winner_seed));
+
+        let storage = WorldStorage::open_existing(winner_path).expect("open published world");
+        assert_eq!(storage.meta().seed, *winner_seed);
+        storage.flush_and_shutdown().unwrap();
     }
 }
