@@ -572,13 +572,16 @@ impl TerrainGenerator {
         let half_oy = halo_oy - half;
         let half_oz = halo_oz - half;
 
-        let base_f = self.config.base_height as f32;
-        let min_y_f = half_oy as f32 + half_voxel;
-        let max_y_f = (half_oy + (HALF_EDGE as i64 - 1) * half) as f32 + half_voxel;
+        let base_i = self.config.base_height;
+        let base_f = base_i as f32;
+        let min_y_i = half_oy;
+        let max_y_i = half_oy + (HALF_EDGE as i64 - 1) * half;
+        let min_y_f = min_y_i as f32 + half_voxel;
+        let max_y_f = max_y_i as f32 + half_voxel;
 
         // 彻底移除 L3（粗层按级禁洞）：L1..L4 统一保留原生洞穴场，小细洞由统一 27 点低通滤波自然消隐，大溶洞与石拱自然保留。
-        let rel_min_y = min_y_f - base_f;
-        let rel_max_y = max_y_f - base_f;
+        let rel_min_y = (min_y_i - base_i) as f32 + half_voxel;
+        let rel_max_y = (max_y_i - base_i) as f32 + half_voxel;
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
@@ -625,26 +628,24 @@ impl TerrainGenerator {
         let mut cave_active = false;
         let mut cave_grid_info = (0_i64, 0_i64, 0_i64, 0_usize, 0_usize);
         if in_cave_band {
-            let cave_y_lo = (base_f + CAVE_MIN_REL_Y - 1.0).floor() as i64;
-            let cave_y_hi = (base_f + CAVE_MAX_REL_Y + 1.0).ceil() as i64;
-            let eff_y_lo = half_oy.max(cave_y_lo);
-            let eff_y_hi = (half_oy + (HALF_EDGE as i64 - 1) * half).min(cave_y_hi);
+            let cave_y_lo = base_i + CAVE_MIN_REL_Y.floor() as i64 - 1;
+            let cave_y_hi = base_i + CAVE_MAX_REL_Y.ceil() as i64 + 1;
+            let eff_y_lo = min_y_i.max(cave_y_lo);
+            let eff_y_hi = max_y_i.min(cave_y_hi);
             if eff_y_lo <= eff_y_hi {
                 if half < COARSE_STEP as i64 {
-                    let cx0 = half_ox.div_euclid(COARSE_STEP as i64) * COARSE_STEP as i64;
-                    let cx1 = (half_ox + (HALF_EDGE as i64 - 1) * half + (COARSE_STEP as i64 - 1))
-                        .div_euclid(COARSE_STEP as i64)
-                        * COARSE_STEP as i64;
-                    let cy0 = eff_y_lo.div_euclid(COARSE_STEP as i64) * COARSE_STEP as i64;
-                    let cy1 = (eff_y_hi + (COARSE_STEP as i64 - 1)).div_euclid(COARSE_STEP as i64)
-                        * COARSE_STEP as i64;
-                    let cz0 = half_oz.div_euclid(COARSE_STEP as i64) * COARSE_STEP as i64;
-                    let cz1 = (half_oz + (HALF_EDGE as i64 - 1) * half + (COARSE_STEP as i64 - 1))
-                        .div_euclid(COARSE_STEP as i64)
-                        * COARSE_STEP as i64;
-                    let nx = ((cx1 - cx0) / COARSE_STEP as i64 + 1) as usize;
-                    let ny = ((cy1 - cy0) / COARSE_STEP as i64 + 1) as usize;
-                    let nz = ((cz1 - cz0) / COARSE_STEP as i64 + 1) as usize;
+                    let gs = COARSE_STEP as i64;
+                    let max_x_i = half_ox + (HALF_EDGE as i64 - 1) * half;
+                    let max_z_i = half_oz + (HALF_EDGE as i64 - 1) * half;
+                    let cx0 = half_ox.div_euclid(gs) * gs;
+                    let cx1 = max_x_i.div_euclid(gs) * gs + gs;
+                    let cy0 = eff_y_lo.div_euclid(gs) * gs;
+                    let cy1 = eff_y_hi.div_euclid(gs) * gs + gs;
+                    let cz0 = half_oz.div_euclid(gs) * gs;
+                    let cz1 = max_z_i.div_euclid(gs) * gs + gs;
+                    let nx = ((cx1 - cx0) / gs + 1) as usize;
+                    let ny = ((cy1 - cy0) / gs + 1) as usize;
+                    let nz = ((cz1 - cz0) / gs + 1) as usize;
                     let needed = nx * ny * nz;
                     if scratch.cave_l0_grid.len() < needed {
                         scratch.cave_l0_grid.resize(needed, -16.0);
@@ -699,7 +700,7 @@ impl TerrainGenerator {
             for hy in 0..HALF_EDGE {
                 let wy = half_oy + hy as i64 * half;
                 let wy_f = wy as f32 + half_voxel;
-                let rel_y = wy_f - base_f;
+                let rel_y = (wy - base_i) as f32 + half_voxel;
                 let in_cave_y = cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
                 let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
                 let row_off = hy * HALF_EDGE;
@@ -1021,12 +1022,11 @@ impl TerrainGenerator {
     #[must_use]
     pub(crate) fn sample_l0_natural_point(&self, wx: i64, wy: i64, wz: i64) -> NaturalSample {
         let wy_f = wy as f32 + 0.5;
-        let base_f = self.config.base_height as f32;
         let (h, inv_norm) = self.eval_height_at(wx, wz);
         let terrain_dist = (wy_f - h) * inv_norm;
         let mut dist = terrain_dist;
 
-        let rel_y = wy_f - base_f;
+        let rel_y = (wy - self.config.base_height) as f32 + 0.5;
         let in_cave_y = self.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
         if in_cave_y {
             let cave_dist = self.eval_cave_at_l0(wx, wy, wz);
@@ -2261,5 +2261,26 @@ mod tests {
             pruned_inside_global_band > 0,
             "高起伏山脉场景中，谷地上空与山峰深底位于全局垂直带内的纯空/纯岩块应被 3D 局部 Lipschitz 界成功剪除"
         );
+    }
+
+    #[test]
+    fn extreme_base_height_lod_cave_grid_never_panics_out_of_bounds() {
+        let generator = TerrainGenerator::new(TerrainConfig {
+            base_height: 100_663_296,
+            relief: 0.0,
+            caves: true,
+            ..TerrainConfig::default()
+        });
+        let mut gs = WorldgenScratch::default();
+        let mut ss = SurfaceScratch::default();
+        let mut geom = SurfaceGeometry::default();
+        generator.generate_lod_mesh_into(
+            LodCoord::new(1, ChunkCoord::new(0, 1_572_863, 0)),
+            &mut gs,
+            &mut ss,
+            TransitionSpec::NONE,
+            &mut geom,
+        );
+        let _ = generator.sample_lod_natural_point(1, -5, 100_663_288, 64);
     }
 }

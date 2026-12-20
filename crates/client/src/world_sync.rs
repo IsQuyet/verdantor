@@ -819,7 +819,7 @@ impl WorldSyncState {
         };
         match ev {
             WorldEvent::MeshReady { coord, geometry } => {
-                if self.coord_to_swap.contains_key(&coord) {
+                if self.has_overlapping_pending_swap(coord) {
                     self.test_apply_mesh_event(
                         WorldEvent::MeshSwap(MeshSwapBatch {
                             install: vec![(coord, geometry)],
@@ -846,7 +846,7 @@ impl WorldSyncState {
                 }
             }
             WorldEvent::MeshUnloaded(coord) => {
-                if self.coord_to_swap.contains_key(&coord) {
+                if self.has_overlapping_pending_swap(coord) {
                     self.test_apply_mesh_event(
                         WorldEvent::MeshSwap(MeshSwapBatch {
                             install: Vec::new(),
@@ -1002,8 +1002,16 @@ impl WorldSyncState {
         streamer: Option<&WorldStreamer>,
     ) -> SpatialDemandSnapshot {
         let Some(streamer) = streamer else {
-            let queued =
-                self.pending_pack.len() + self.in_flight_pack.len() + self.pending_install.len();
+            let queued_empty_swaps = self
+                .pending_swaps
+                .values()
+                .flat_map(|b| b.installs.values())
+                .filter(|slot| matches!(slot, SwapInstallSlot::Empty))
+                .count();
+            let queued = self.pending_pack.len()
+                + self.in_flight_pack.len()
+                + self.pending_install.len()
+                + queued_empty_swaps;
             let installed = self.installed.len();
             let desired = installed + queued;
             return SpatialDemandSnapshot {
@@ -1020,6 +1028,11 @@ impl WorldSyncState {
             .keys()
             .chain(self.in_flight_pack.keys())
             .chain(self.pending_install.keys())
+            .chain(self.pending_swaps.values().flat_map(|b| {
+                b.installs
+                    .iter()
+                    .filter_map(|(c, slot)| matches!(slot, SwapInstallSlot::Empty).then_some(c))
+            }))
             .filter(|&&coord| streamer.is_target_delivered_desired(coord))
             .count();
         let delivered_target_chunks =
@@ -1068,6 +1081,11 @@ impl WorldSyncState {
             self.pending_pack.contains_key(&node)
                 || self.in_flight_pack.contains_key(&node)
                 || self.pending_install.contains_key(&node)
+                || self
+                    .coord_to_swap
+                    .get(&node)
+                    .and_then(|id| self.pending_swaps.get(id))
+                    .is_some_and(|batch| batch.installs.contains_key(&node))
         };
 
         let Some(streamer) = streamer else {
@@ -1575,7 +1593,7 @@ impl WorldSyncState {
     fn apply_world_event(&mut self, ev: WorldEvent) {
         match ev {
             WorldEvent::MeshReady { coord, geometry } => {
-                if self.coord_to_swap.contains_key(&coord) {
+                if self.has_overlapping_pending_swap(coord) {
                     self.apply_swap_batch(MeshSwapBatch {
                         install: vec![(coord, geometry)],
                         unload: Vec::new(),
@@ -1602,7 +1620,7 @@ impl WorldSyncState {
                 }
             }
             WorldEvent::MeshUnloaded(coord) => {
-                if self.coord_to_swap.contains_key(&coord) {
+                if self.has_overlapping_pending_swap(coord) {
                     self.apply_swap_batch(MeshSwapBatch {
                         install: Vec::new(),
                         unload: vec![coord],
@@ -1694,6 +1712,72 @@ impl WorldSyncState {
         }
     }
 
+    fn collect_overlapping_swap_ids(&self, coord: LodCoord, out: &mut Vec<u64>) {
+        if self.pending_swaps.is_empty() {
+            return;
+        }
+        let mut cur = coord;
+        loop {
+            if let Some(&id) = self.coord_to_swap.get(&cur)
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+        if coord.level > 0 {
+            for (&other, &id) in &self.coord_to_swap {
+                if other.level < coord.level && other.has_ancestor(coord) && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+
+    fn has_overlapping_pending_swap(&self, coord: LodCoord) -> bool {
+        if self.pending_swaps.is_empty() {
+            return false;
+        }
+        let mut cur = coord;
+        loop {
+            if self.coord_to_swap.contains_key(&cur) {
+                return true;
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+        if coord.level > 0 {
+            for &other in self.coord_to_swap.keys() {
+                if other.level < coord.level && other.has_ancestor(coord) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn find_overlapping_ancestor_swap(&self, coord: LodCoord) -> Option<u64> {
+        if self.pending_swaps.is_empty() {
+            return None;
+        }
+        let mut cur = coord;
+        loop {
+            if let Some(&id) = self.coord_to_swap.get(&cur) {
+                return Some(id);
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+        None
+    }
+
     fn take_overlapping_swaps(
         &mut self,
         install: &[(LodCoord, Arc<SurfaceGeometry>)],
@@ -1701,18 +1785,10 @@ impl WorldSyncState {
     ) -> PendingSwapBatch {
         let mut touched_ids = Vec::new();
         for &(coord, _) in install {
-            if let Some(&id) = self.coord_to_swap.get(&coord)
-                && !touched_ids.contains(&id)
-            {
-                touched_ids.push(id);
-            }
+            self.collect_overlapping_swap_ids(coord, &mut touched_ids);
         }
         for &coord in unload {
-            if let Some(&id) = self.coord_to_swap.get(&coord)
-                && !touched_ids.contains(&id)
-            {
-                touched_ids.push(id);
-            }
+            self.collect_overlapping_swap_ids(coord, &mut touched_ids);
         }
         let mut merged = PendingSwapBatch::default();
         for id in touched_ids {
@@ -2281,10 +2357,11 @@ impl WorldSyncState {
         for (coord, geometry) in updated_meshes {
             self.cancel_pending_pack(*coord);
             self.despawn_gpu_lru_immediately(commands, meshes, *coord);
-            if let Some(&swap_id) = self.coord_to_swap.get(coord) {
+            if let Some(swap_id) = self.find_overlapping_ancestor_swap(*coord) {
                 if !touched_swaps.contains(&swap_id) {
                     touched_swaps.push(swap_id);
                 }
+                self.coord_to_swap.insert(*coord, swap_id);
                 if let Some(batch) = self.pending_swaps.get_mut(&swap_id) {
                     if let Some(SwapInstallSlot::Packing) = batch.installs.get(coord) {
                         batch.remaining_packs -= 1;
@@ -4088,6 +4165,140 @@ mod tests {
         assert!(sync.installed.contains_key(&c1));
         assert!(sync.pending_swaps.is_empty());
         assert_eq!(sync.superseded_count(), 0);
+    }
+
+    #[test]
+    fn independent_child_mesh_ready_and_edit_inherit_pending_ancestor_unload_swap() {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(false);
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_lod: 1,
+                ..StreamerConfig::default()
+            },
+        );
+
+        // 1. 安装 L1 父块 P。
+        let parent = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+        sync.insert_in_flight_pack(parent, 1);
+        sync.apply_pack_done(PackDone {
+            coord: parent,
+            ticket: 1,
+            packed: Some(sample_packed()),
+            source_geom: Weak::new(),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(sync.installed.contains_key(&parent));
+
+        // 2. 局部细化：仅 C0 替换 P（P 留在待退役批次，等待 C0 打包）。
+        let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
+        let c1 = LodCoord::l0(ChunkCoord::new(1, 0, 0));
+        let c2 = LodCoord::l0(ChunkCoord::new(0, 0, 1));
+        sync.apply_world_event(WorldEvent::MeshSwap(MeshSwapBatch {
+            install: vec![(c0, sample_geometry())],
+            unload: vec![parent],
+        }));
+
+        // 3. 视野扩展后世界层对已退役 P 下的另一子块 C1 发独立 MeshReady：
+        //    必须自动并入 P 的未提交换挡批次，即使 C1 先打包完也不得与 P 同屏重叠。
+        sync.apply_world_event(WorldEvent::MeshReady {
+            coord: c1,
+            geometry: sample_geometry(),
+        });
+        sync.remove_pending_pack(c1);
+        sync.insert_in_flight_pack(c1, 2);
+        sync.apply_pack_done(PackDone {
+            coord: c1,
+            ticket: 2,
+            packed: Some(sample_packed()),
+            source_geom: Weak::new(),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(
+            sync.installed.contains_key(&parent) && !sync.installed.contains_key(&c1),
+            "C1 必须等待所属父块 P 换挡批次一起提交，不得与 P 同屏重叠"
+        );
+
+        // 4. 在 P 仍未退役时，另一子块 C2 经即时编辑直达 apply_edit_meshes_immediately：
+        //    不得被 has_installed_ancestor 吞掉，而应并入 P 的换挡批次，随 C0 就绪后同帧原子上屏。
+        {
+            let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+                SystemState::new(&mut world);
+            let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+            sync.apply_edit_meshes_immediately(
+                &mut streamer,
+                &[(c2, sample_geometry())],
+                &mut commands,
+                &mut meshes,
+                &mat,
+                ChunkCoord::default(),
+            );
+            state.apply(&mut world);
+        }
+        assert!(
+            sync.installed.contains_key(&parent) && !sync.installed.contains_key(&c2),
+            "C0 未打包前 C2 必须挂在 P 的换挡批次内等待，不得提前安装也不得被静默丢弃"
+        );
+
+        // 5. C0 完成打包：单帧原子安装 C0/C1/C2 并退役 P（零重叠、零永久缺失）。
+        sync.remove_pending_pack(c0);
+        sync.insert_in_flight_pack(c0, 3);
+        sync.apply_pack_done(PackDone {
+            coord: c0,
+            ticket: 3,
+            packed: Some(sample_packed()),
+            source_geom: Weak::new(),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(!sync.installed.contains_key(&parent));
+        assert!(sync.installed.contains_key(&c0));
+        assert!(sync.installed.contains_key(&c1));
+        assert!(sync.installed.contains_key(&c2));
+        assert!(sync.pending_swaps.is_empty());
+        assert_eq!(sync.superseded_count(), 0);
+    }
+
+    #[test]
+    fn empty_swap_install_slot_counts_as_queued_in_probe_and_demand_snapshot() {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(false);
+
+        let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
+        let anc = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+        let nb = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
+        sync.insert_in_flight_pack(c0, 1);
+        sync.apply_pack_done(PackDone {
+            coord: c0,
+            ticket: 1,
+            packed: Some(sample_packed()),
+            source_geom: Weak::new(),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+
+        // 粗化批次：anc 为空几何（SwapInstallSlot::Empty），但同批邻块 nb 仍在等待打包，故 c0 暂留屏幕。
+        sync.apply_world_event(WorldEvent::MeshSwap(MeshSwapBatch {
+            install: vec![
+                (anc, Arc::new(SurfaceGeometry::default())),
+                (nb, sample_geometry()),
+            ],
+            unload: vec![c0],
+        }));
+
+        assert_eq!(
+            sync.probe_spatial_point([8.0, 8.0, 8.0], None),
+            SpatialProbeStatus::ValidParentFallback,
+            "空几何粗化槽等待同批邻块打包期间，旧细块合法在屏，必须分类为 ValidParentFallback"
+        );
+        let snap = sync.spatial_demand_snapshot(None);
+        assert_eq!(
+            snap.undelivered_target_chunks, 2,
+            "pending_pack(nb) + SwapInstallSlot::Empty(anc) 必须均计入未交付排队数"
+        );
     }
 
     #[test]

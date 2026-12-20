@@ -573,12 +573,7 @@ fn slab_axis_overlap(
     bias: i64,
     limit: usize,
 ) -> (usize, usize) {
-    if dir_axis == 0 {
-        if (c_min..=c_max).contains(&slab_origin_axis) {
-            return (0, limit - 1);
-        }
-        return (1, 0);
-    }
+    debug_assert_ne!(dir_axis, 0);
     let rel_lo = c_min - slab_origin_axis;
     let rel_hi = c_max - slab_origin_axis;
     let (num_lo, num_hi) = if dir_axis > 0 {
@@ -651,36 +646,40 @@ fn apply_natural_overlay_to_slab_filtered(
         let mut v_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
         let mut w_range = (0_usize, TRANSITION_SLAB_W_LAYERS - 1);
         for axis in 0..3 {
-            let ur = slab_axis_overlap(
-                slab_o[axis],
-                u_dir[axis],
-                c_min[axis],
-                c_max[axis],
-                fine_step,
-                2,
-                TRANSITION_SLAB_UV_EDGE,
-            );
-            u_range = (u_range.0.max(ur.0), u_range.1.min(ur.1));
-            let vr = slab_axis_overlap(
-                slab_o[axis],
-                v_dir[axis],
-                c_min[axis],
-                c_max[axis],
-                fine_step,
-                2,
-                TRANSITION_SLAB_UV_EDGE,
-            );
-            v_range = (v_range.0.max(vr.0), v_range.1.min(vr.1));
-            let wr = slab_axis_overlap(
-                slab_o[axis],
-                w_dir[axis],
-                c_min[axis],
-                c_max[axis],
-                fine_step,
-                1,
-                TRANSITION_SLAB_W_LAYERS,
-            );
-            w_range = (w_range.0.max(wr.0), w_range.1.min(wr.1));
+            if u_dir[axis] != 0 {
+                let ur = slab_axis_overlap(
+                    slab_o[axis],
+                    u_dir[axis],
+                    c_min[axis],
+                    c_max[axis],
+                    fine_step,
+                    2,
+                    TRANSITION_SLAB_UV_EDGE,
+                );
+                u_range = (u_range.0.max(ur.0), u_range.1.min(ur.1));
+            } else if v_dir[axis] != 0 {
+                let vr = slab_axis_overlap(
+                    slab_o[axis],
+                    v_dir[axis],
+                    c_min[axis],
+                    c_max[axis],
+                    fine_step,
+                    2,
+                    TRANSITION_SLAB_UV_EDGE,
+                );
+                v_range = (v_range.0.max(vr.0), v_range.1.min(vr.1));
+            } else if w_dir[axis] != 0 {
+                let wr = slab_axis_overlap(
+                    slab_o[axis],
+                    w_dir[axis],
+                    c_min[axis],
+                    c_max[axis],
+                    fine_step,
+                    1,
+                    TRANSITION_SLAB_W_LAYERS,
+                );
+                w_range = (w_range.0.max(wr.0), w_range.1.min(wr.1));
+            }
         }
         if u_range.0 > u_range.1 || v_range.0 > v_range.1 || w_range.0 > w_range.1 {
             continue;
@@ -1760,5 +1759,97 @@ mod tests {
         assert_eq!(nat_rev, NaturalId(24));
         assert_eq!(blk_fwd, BlockId(30));
         assert_eq!(blk_rev, BlockId(30));
+    }
+
+    #[test]
+    fn transition_slab_overlay_applies_non_origin_edits_on_all_six_faces() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let lod = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+        let lod_origin = lod.origin_voxel().unwrap();
+        let rock = core_rock();
+
+        // 在 L1(0,0,0) 的六个过渡面各自的“非原点远端象限”放置 1 格实心岩（不触碰 slab_o），
+        // 验证 apply_natural_overlay_to_slab_filtered 精确映射非零轴并写入细过渡板条。
+        let cases: [(TransitionFace, ChunkCoord, [u8; 3], usize, usize, usize); 6] = [
+            // NegX: x=0, u=Y(0..64), v=Z(0..64), w=+X -> 非原点块 (0,0,1) 内 (0, 8, 40) => u=10, v=42, w=1
+            (
+                TransitionFace::NegX,
+                ChunkCoord::new(0, 0, 1),
+                [0, 8, 8],
+                10,
+                42,
+                1,
+            ),
+            // PosX: x=64, u=Z(0..64), v=Y(0..64), w=-X -> 邻块 (2,1,1) 内 (0, 8, 8) => (64, 40, 40) => u=42, v=42, w=1
+            (
+                TransitionFace::PosX,
+                ChunkCoord::new(2, 1, 1),
+                [0, 8, 8],
+                42,
+                42,
+                1,
+            ),
+            // NegY: y=0, u=Z(0..64), v=X(0..64), w=+Y -> 块 (1,0,1) 内 (8, 0, 8) => (40, 0, 40) => u=42, v=42, w=1
+            (
+                TransitionFace::NegY,
+                ChunkCoord::new(1, 0, 1),
+                [8, 0, 8],
+                42,
+                42,
+                1,
+            ),
+            // PosY: y=64, u=X(0..64), v=Z(0..64), w=-Y -> 邻块 (1,2,1) 内 (8, 0, 8) => (40, 64, 40) => u=42, v=42, w=1
+            (
+                TransitionFace::PosY,
+                ChunkCoord::new(1, 2, 1),
+                [8, 0, 8],
+                42,
+                42,
+                1,
+            ),
+            // NegZ: z=0, u=X(0..64), v=Y(0..64), w=+Z -> 块 (1,1,0) 内 (8, 8, 0) => (40, 40, 0) => u=42, v=42, w=1
+            (
+                TransitionFace::NegZ,
+                ChunkCoord::new(1, 1, 0),
+                [8, 8, 0],
+                42,
+                42,
+                1,
+            ),
+            // PosZ: z=64, u=Y(0..64), v=X(0..64), w=-Z -> 邻块 (1,1,2) 内 (8, 8, 0) => (40, 40, 64) => u=42, v=42, w=1
+            (
+                TransitionFace::PosZ,
+                ChunkCoord::new(1, 1, 2),
+                [8, 8, 0],
+                42,
+                42,
+                1,
+            ),
+        ];
+
+        for (face, dirty_coord, [lx, ly, lz], u, v, w) in cases {
+            let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
+            let idx = voxel::LocalPos::new(lx, ly, lz).unwrap().index();
+            editor.set_natural(idx, NaturalSample::saturated(rock));
+            let dirty_chunk = Arc::new(editor.finish());
+            let resolved = [(dirty_coord, dirty_chunk)];
+
+            let mut ss = SurfaceScratch::default();
+            let (slab_d, slab_m) = ss.transition_slab_mut(face);
+            slab_d.fill(u8::MAX);
+            slab_m.fill(NaturalId(0));
+            apply_natural_overlay_to_slab_filtered(
+                lod, lod_origin, face, &resolved, &generator, slab_d, slab_m,
+            );
+            let s_idx = transition_slab_index(u, v, w);
+            assert_eq!(
+                slab_d[s_idx], 0,
+                "{face:?} 非原点象限脏块 {dirty_coord:?} 必须覆写过渡板条密度"
+            );
+            assert_eq!(
+                slab_m[s_idx], rock,
+                "{face:?} 非原点象限脏块 {dirty_coord:?} 必须覆写过渡板条材质"
+            );
+        }
     }
 }
