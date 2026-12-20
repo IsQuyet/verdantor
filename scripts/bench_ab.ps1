@@ -30,7 +30,7 @@ param(
 
     [double]$TargetDeltaMs = 0.3,
 
-    [string]$OutDir = ".local/benchmarks/ab",
+    [string]$OutDir = "",
 
     [double]$TimeoutSecs = 0,
 
@@ -56,6 +56,14 @@ $Inv = [System.Globalization.CultureInfo]::InvariantCulture
 
 function Write-ErrLine([string]$Msg) {
     [Console]::Error.WriteLine("[bench_ab] ERROR: $Msg")
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = [System.IO.Path]::GetFullPath((Join-Path $repoRoot '.local\benchmarks\ab'))
+} else {
+    $OutDir = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir))
 }
 
 function Parse-InvDouble([string]$Text) {
@@ -382,8 +390,8 @@ function Invoke-SingleRunner([string]$BinaryPath, [string]$RoundOutDir) {
     foreach ($line in $outputLines) {
         $txt = "$line"
         Write-Host "  $txt"
-        if ($txt -match 'report=([^\s]+)') {
-            $reportPath = $Matches[1]
+        if ($txt -match 'report=(.+?)(?:\s+raw_csv=|$)') {
+            $reportPath = $Matches[1].Trim()
         }
     }
     if ([string]::IsNullOrWhiteSpace($reportPath)) {
@@ -624,7 +632,7 @@ if ($ReplayTomls.Count -gt 0) {
 } else {
     # Live execution mode via scripts/bench_runner.ps1
     if ([string]::IsNullOrWhiteSpace($BinaryA)) {
-        $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+        $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
         $BinaryA = Join-Path $targetDir "release/verdantor.exe"
     }
     if (-not (Test-Path $BinaryA)) {

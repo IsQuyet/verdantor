@@ -1586,9 +1586,14 @@ mod tests {
             resolved.parent(),
             Some(crate::bench::default_bench_output_dir().as_path())
         );
-        assert_eq!(
-            resolved.parent(),
-            Some(Path::new(".local").join("benchmarks").as_path())
+        assert!(
+            resolved
+                .parent()
+                .is_some_and(|p| p.ends_with(Path::new(".local").join("benchmarks")))
         );
+        assert!(!resolved.components().any(|c| {
+            c.as_os_str() == std::ffi::OsStr::new("custom_saves_root")
+                || c.as_os_str() == std::ffi::OsStr::new("saves")
+        }));
     }
 }

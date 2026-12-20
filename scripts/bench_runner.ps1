@@ -11,7 +11,7 @@ param(
 
     [string]$Binary = "",
 
-    [string]$OutDir = ".local/benchmarks",
+    [string]$OutDir = "",
 
     [double]$TimeoutSecs = 0,
 
@@ -31,6 +31,15 @@ $ErrorActionPreference = "Stop"
 
 function Write-ErrLine([string]$Msg) {
     [Console]::Error.WriteLine("[bench_runner] ERROR: $Msg")
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$callerLocation = (Get-Location).ProviderPath
+
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = [System.IO.Path]::GetFullPath((Join-Path $repoRoot '.local\benchmarks'))
+} else {
+    $OutDir = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir))
 }
 
 $forbiddenExtra = @(
@@ -63,8 +72,9 @@ if ($TimeoutSecs -le 0) {
     $TimeoutSecs = if ($Profile -eq "formal") { 150.0 } else { 75.0 }
 }
 
-if ([string]::IsNullOrWhiteSpace($Binary)) {
-    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+$usedDefaultBinary = [string]::IsNullOrWhiteSpace($Binary)
+if ($usedDefaultBinary) {
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
     $Binary = Join-Path $targetDir "release/verdantor.exe"
 }
 
@@ -102,13 +112,13 @@ if ($Route -ne "straight") {
     $argList += @("--bench-route", $Route)
 }
 
-$gitCommitRaw = (& git rev-parse HEAD 2>$null)
+$gitCommitRaw = (& git -C $repoRoot rev-parse HEAD 2>$null)
 $gitCommitCode = $LASTEXITCODE
 if ($gitCommitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitCommitRaw)) {
     $argList += @("--bench-git-commit", $gitCommitRaw.Trim())
 }
 
-$gitStatusRaw = (& git status --porcelain 2>$null)
+$gitStatusRaw = (& git -C $repoRoot status --porcelain 2>$null)
 $gitStatusCode = $LASTEXITCODE
 if ($gitStatusCode -eq 0) {
     $isDirty = if ([string]::IsNullOrWhiteSpace(($gitStatusRaw -join ""))) { "false" } else { "true" }
@@ -130,6 +140,7 @@ if ($ExtraArgs.Count -gt 0) {
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $resolvedBin
+$psi.WorkingDirectory = if ($usedDefaultBinary) { $repoRoot } else { $callerLocation }
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $false
 $psi.RedirectStandardError = $false
