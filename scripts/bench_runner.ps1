@@ -80,12 +80,20 @@ function Get-StageBudgetSecs([string]$CanonicalStage, [double]$EffectiveWarmup, 
 }
 
 function Split-TomlSections([string]$Content) {
+    if ($Content -cmatch '("""|'''''')') {
+        return $null
+    }
     $sections = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::Ordinal)
     $currentName = ""
     $buf = New-Object System.Collections.Generic.List[string]
     foreach ($rawLine in ($Content -split "`r?`n")) {
-        if ($rawLine -cmatch '^\s*\[([^\[\]]+)\]\s*(#.*)?$') {
-            $header = $Matches[1].Trim()
+        $nextHeader = $null
+        if ($rawLine -cmatch '^\s*\[\[([^\[\]]+)\]\]\s*(#.*)?$') {
+            $nextHeader = "[[$($Matches[1].Trim())]]"
+        } elseif ($rawLine -cmatch '^\s*\[([^\[\]]+)\]\s*(#.*)?$') {
+            $nextHeader = $Matches[1].Trim()
+        }
+        if ($null -ne $nextHeader) {
             $chunk = ($buf -join "`n")
             if ($sections.ContainsKey($currentName)) {
                 if ($chunk.Length -gt 0) {
@@ -94,7 +102,7 @@ function Split-TomlSections([string]$Content) {
             } else {
                 $sections[$currentName] = $chunk
             }
-            $currentName = $header
+            $currentName = $nextHeader
             $buf = New-Object System.Collections.Generic.List[string]
             if (-not $sections.ContainsKey($currentName)) {
                 $sections[$currentName] = ""
@@ -426,6 +434,10 @@ if (-not (Test-Path $csvPath) -or (Get-Item $csvPath).Length -eq 0) {
 
 $tomlContent = Get-Content -Path $reportPath -Raw
 $sections = Split-TomlSections $tomlContent
+if ($null -eq $sections) {
+    Write-ErrLine "Artifact $reportPath contains unsupported multi-line TOML string syntax"
+    exit $(if ($childExit -ne 0) { $childExit } else { 6 })
+}
 $rootSection = if ($sections.ContainsKey("")) { $sections[""] } else { "" }
 
 if ($rootSection -cnotmatch '(?m)^\s*schema_version\s*=\s*3\s*(#.*)?$') {

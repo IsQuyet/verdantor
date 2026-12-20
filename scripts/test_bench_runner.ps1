@@ -297,6 +297,71 @@ build_features = ["gpu-timing"]
     $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $smuggledValidityToml }
     Assert-Case "rejects is_valid=true smuggled in [stages.steady] when [validity] is false (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "\[validity\]") "exit=$($r.ExitCode) err=$($r.StdErr)"
 
+    $smuggledArrayTableValidToml = @"
+schema_version = 3
+suite = "custom"
+stages_requested = ["steady"]
+stages_completed = ["steady"]
+quality_standard = "single_strict"
+
+[validity]
+is_valid = false
+acceptance_eligible = true
+all_stages_completed = true
+
+[[validity.details]]
+is_valid = true
+
+[stages.steady]
+build_features = ["gpu-timing"]
+"@
+    $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $smuggledArrayTableValidToml }
+    Assert-Case "rejects is_valid=true smuggled in [[validity.details]] array-of-tables (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "\[validity\]") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    $smuggledArrayTableAcceptToml = @"
+schema_version = 3
+suite = "custom"
+stages_requested = ["steady"]
+stages_completed = ["steady"]
+quality_standard = "single_strict"
+
+[validity]
+is_valid = true
+all_stages_completed = true
+
+[[validity.details]]
+acceptance_eligible = true
+
+[stages.steady]
+build_features = ["gpu-timing"]
+"@
+    $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $smuggledArrayTableAcceptToml }
+    Assert-Case "rejects acceptance_eligible=true smuggled in [[validity.details]] when missing in [validity] (exit 7)" ($r.ExitCode -eq 7 -and $r.StdErr -match "acceptance_eligible") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    $multilineStringToml = @"
+schema_version = 3
+suite = "custom"
+stages_requested = ["steady"]
+stages_completed = ["steady"]
+quality_standard = "single_strict"
+note = """
+[validity]
+is_valid = true
+acceptance_eligible = true
+all_stages_completed = true
+"""
+
+[validity]
+is_valid = false
+acceptance_eligible = true
+all_stages_completed = true
+
+[stages.steady]
+build_features = []
+"@
+    $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $multilineStringToml }
+    Assert-Case "rejects unsupported multi-line triple-quoted TOML strings (exit 6)" ($r.ExitCode -eq 6 -and $r.StdErr -match "unsupported multi-line TOML string") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
     $smuggledFeatToml = @"
 schema_version = 3
 suite = "custom"
