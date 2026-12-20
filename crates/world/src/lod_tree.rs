@@ -12,15 +12,160 @@ use crate::{
 pub const DEFAULT_FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_4;
 pub const DEFAULT_SSE_VIEWPORT_HEIGHT_PX: f32 = 720.0;
 
-const CAMERA_ROOT_VERT_MARGIN_M: f32 = 64.0;
+/// 3D 轴对齐盒 `[min_m, max_m)` 的保守单态/表面分类结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegionClass {
+    /// 区域内（含构网边带）保证全为均匀空气，绝无表面几何。
+    AlwaysAir,
+    /// 区域内（含构网边带）保证全为均匀实体（如深岩或纯水体内部），绝无表面几何。
+    AlwaysSolid,
+    /// 区域内可能包含等值面、材质边界、液体表面、洞穴或玩家编辑。
+    MaybeSurface,
+}
 
-/// 驱动 `LodTree` 动态垂直根范围的内容/生成器汇总边界（零硬编码海拔带）。
+impl RegionClass {
+    #[inline]
+    #[must_use]
+    pub const fn may_have_surface(self) -> bool {
+        matches!(self, Self::MaybeSurface)
+    }
+}
+
+/// 驱动 `LodTree` 3D 对称根范围的每轴可选内容边界（零硬编码海拔带与轴向特权）。
+///
+/// 每个轴相互独立：
+/// - `Some((min_m, max_m))`：将根网格沿该轴严格裁剪到该有限区间与相机视窗的交集，区外零粗根；
+/// - `None`：该轴无界，根网格沿该轴随相机视窗滑动。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LodContentBounds {
-    /// 程序化地形生成器解析非均匀垂直区间 `[min_y_m, max_y_m)`（米）；`None` 表示纯均匀程序化背景。
-    pub generator_y_m: Option<(f32, f32)>,
-    /// 相机垂直视窗内稀疏编辑内容覆盖的垂直区间 `[min_y_m, max_y_m)`（米）；`None` 表示无编辑。
-    pub edited_y_m: Option<(f32, f32)>,
+    pub x: Option<(f32, f32)>,
+    pub y: Option<(f32, f32)>,
+    pub z: Option<(f32, f32)>,
+}
+
+impl LodContentBounds {
+    /// 构造三轴全无界内容边界（所有轴均随相机视窗滑动）。
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            x: None,
+            y: None,
+            z: None,
+        }
+    }
+
+    /// 构造经典水平无限、垂直有限内容带（`x = None, y = Some((min_y, max_y)), z = None`）。
+    #[must_use]
+    pub const fn y_band(min_y_m: f32, max_y_m: f32) -> Self {
+        Self {
+            x: None,
+            y: Some((min_y_m, max_y_m)),
+            z: None,
+        }
+    }
+
+    /// 显式按三轴可选有限区间构造内容边界。
+    #[must_use]
+    pub const fn from_axes(
+        x: Option<(f32, f32)>,
+        y: Option<(f32, f32)>,
+        z: Option<(f32, f32)>,
+    ) -> Self {
+        Self { x, y, z }
+    }
+
+    /// 按轴索引返回对应可选边界（`0 = X, 1 = Y, 2 = Z`）。
+    #[inline]
+    #[must_use]
+    pub const fn axis(self, axis: usize) -> Option<(f32, f32)> {
+        match axis {
+            0 => self.x,
+            1 => self.y,
+            2 => self.z,
+            _ => None,
+        }
+    }
+
+    /// 将额外有限区间（如视窗内脏块/编辑包围盒）安全合并到指定有限轴上；
+    /// 已无界（`None`）的轴保持无界，非有限输入被忽略。
+    #[must_use]
+    pub fn merge_axis(self, axis: usize, extra: Option<(f32, f32)>) -> Self {
+        let Some((a, b)) = extra else {
+            return self;
+        };
+        if !a.is_finite() || !b.is_finite() {
+            return self;
+        }
+        let lo = a.min(b);
+        let hi = a.max(b);
+        let merge = |cur: Option<(f32, f32)>| {
+            cur.map(|(c0, c1)| {
+                if c0.is_finite() && c1.is_finite() {
+                    (c0.min(c1).min(lo), c0.max(c1).max(hi))
+                } else {
+                    (lo, hi)
+                }
+            })
+        };
+        match axis {
+            0 => Self {
+                x: merge(self.x),
+                ..self
+            },
+            1 => Self {
+                y: merge(self.y),
+                ..self
+            },
+            2 => Self {
+                z: merge(self.z),
+                ..self
+            },
+            _ => self,
+        }
+    }
+
+    /// 将 3D 有限包围盒安全并入所有有限轴（无界轴保持 `None`）。
+    #[must_use]
+    pub fn merge_box(self, min_m: [f32; 3], max_m: [f32; 3]) -> Self {
+        self.merge_axis(0, Some((min_m[0], max_m[0])))
+            .merge_axis(1, Some((min_m[1], max_m[1])))
+            .merge_axis(2, Some((min_m[2], max_m[2])))
+    }
+
+    /// 将多个可选有限区间按相机视图窗口 `[w_lo, w_hi)` 过滤后求并集。
+    /// 落在视窗之外的远方区间会被跳过，避免地面地形与高空浮岛跨数千米空域互相拉长根栈。
+    #[must_use]
+    pub fn union_intervals_in_window(
+        window: (f32, f32),
+        intervals: impl IntoIterator<Item = Option<(f32, f32)>>,
+    ) -> Option<(f32, f32)> {
+        if !window.0.is_finite() || !window.1.is_finite() {
+            return None;
+        }
+        let w_lo = window.0.min(window.1);
+        let w_hi = window.0.max(window.1);
+        let mut acc: Option<(f32, f32)> = None;
+        for (a, b) in intervals.into_iter().flatten() {
+            if !a.is_finite() || !b.is_finite() {
+                continue;
+            }
+            let lo = a.min(b);
+            let hi = a.max(b);
+            let overlaps = if hi > lo {
+                hi > w_lo && lo < w_hi
+            } else {
+                lo >= w_lo && lo < w_hi
+            };
+            if !overlaps {
+                continue;
+            }
+            acc = Some(match acc {
+                Some((c_lo, c_hi)) => (c_lo.min(lo), c_hi.max(hi)),
+                None => (lo, hi),
+            });
+        }
+        acc
+    }
 }
 
 /// LOD 屏幕空间细分质量档位。
@@ -206,7 +351,7 @@ struct EvalContext<F> {
     camera_pos: [f32; 3],
     focal_px: f32,
     tau_split: f32,
-    is_non_uniform: F,
+    classify: F,
 }
 
 /// `LodTree::update` 产出的精确增量叶子变化集。
@@ -239,19 +384,28 @@ pub struct LodTree {
 }
 
 impl LodTree {
-    /// 基于生成器解析汇总与稀疏编辑内容汇总增量更新 360° 旋转不变规范 Render Cut，
-    /// 消除硬编码海拔带限制与高空/深地垂直根栈膨胀，并返回精确增量变化集。
+    /// 基于 3D 每轴可选内容边界与纯 3D 盒子保守分类器增量更新 360° 旋转不变规范 Render Cut，
+    /// 支持任意轴有限裁剪与任意方向空气/实体夹层裁剪，并返回精确增量变化集。
     pub fn update(
         &mut self,
         view: LodViewParams,
         content: LodContentBounds,
-        is_non_uniform: impl Fn(LodCoord) -> bool,
+        classify: impl Fn([f32; 3], [f32; 3]) -> RegionClass,
     ) -> LodCutDiff {
         let max_lod = view.max_lod.min(MAX_LOD_LEVEL);
 
         let bounds = compute_root_bounds(view, max_lod, content);
         let prev_roots = self.roots;
-        self.roots = Some(bounds);
+        self.roots = bounds;
+
+        let Some(bounds) = bounds else {
+            let mut diff = LodCutDiff::default();
+            diff.removed.extend(self.desired.drain());
+            self.desired_l0.clear();
+            self.split_nodes.clear();
+            self.balance_forced.clear();
+            return diff;
+        };
 
         if max_lod == 0 {
             return self.update_l0_only(prev_roots, bounds);
@@ -264,7 +418,7 @@ impl LodTree {
             camera_pos: view.camera_pos,
             focal_px,
             tau_split: view.quality.tau_split_px(),
-            is_non_uniform,
+            classify,
         };
 
         let mut diff = LodCutDiff::default();
@@ -397,7 +551,7 @@ impl LodTree {
         diff
     }
 
-    fn update_existing_node<F: Fn(LodCoord) -> bool>(
+    fn update_existing_node<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         node: LodCoord,
         ctx: &EvalContext<F>,
@@ -443,7 +597,7 @@ impl LodTree {
         }
     }
 
-    fn reconcile_2_to_1_balance<F: Fn(LodCoord) -> bool>(
+    fn reconcile_2_to_1_balance<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         max_lod: u8,
         ctx: &EvalContext<F>,
@@ -515,7 +669,7 @@ impl LodTree {
         }
     }
 
-    fn insert_fresh_node<F: Fn(LodCoord) -> bool>(
+    fn insert_fresh_node<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         node: LodCoord,
         ctx: &EvalContext<F>,
@@ -662,10 +816,19 @@ impl LodTree {
         sx * sy * sz
     }
 
+    /// 返回当前根网格沿指定轴（`0 = X, 1 = Y, 2 = Z`）的根坐标闭区间 `(min_r, max_r)`。
+    #[must_use]
+    pub fn root_axis_span(&self, axis: usize) -> Option<(i64, i64)> {
+        let roots = self.roots?;
+        let min = *roots.min.get(axis)?;
+        let max = *roots.max.get(axis)?;
+        Some((min, max))
+    }
+
     /// 返回当前根网格的垂直根坐标闭区间 `(min_ry, max_ry)`。
     #[must_use]
     pub fn root_y_span(&self) -> Option<(i64, i64)> {
-        self.roots.map(|r| (r.min[1], r.max[1]))
+        self.root_axis_span(1)
     }
 }
 
@@ -697,74 +860,80 @@ fn diff_record_removed(diff: &mut LodCutDiff, node: LodCoord) {
 }
 
 #[inline]
-fn is_clean_uniform<F: Fn(LodCoord) -> bool>(node: LodCoord, ctx: &EvalContext<F>) -> bool {
-    !(ctx.is_non_uniform)(node)
-}
-
-#[inline]
-fn node_should_split<F: Fn(LodCoord) -> bool>(node: LodCoord, ctx: &EvalContext<F>) -> bool {
-    if !(ctx.is_non_uniform)(node) {
-        return false;
-    }
+fn node_bounds_m(node: LodCoord) -> ([f32; 3], [f32; 3]) {
     let size = node.size_meters();
     let min = [
         node.coord.x as f32 * size,
         node.coord.y as f32 * size,
         node.coord.z as f32 * size,
     ];
-    let max = [min[0] + size, min[1] + size, min[2] + size];
+    (min, [min[0] + size, min[1] + size, min[2] + size])
+}
+
+#[inline]
+fn is_clean_uniform<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
+    node: LodCoord,
+    ctx: &EvalContext<F>,
+) -> bool {
+    let (min, max) = node_bounds_m(node);
+    !(ctx.classify)(min, max).may_have_surface()
+}
+
+#[inline]
+fn node_should_split<F: Fn([f32; 3], [f32; 3]) -> RegionClass>(
+    node: LodCoord,
+    ctx: &EvalContext<F>,
+) -> bool {
+    let (min, max) = node_bounds_m(node);
     let d_min = distance_point_to_aabb(ctx.camera_pos, min, max).max(0.5);
     let step_m = VOXEL_SIZE_METERS * (1_u32 << node.level) as f32;
     let sse_px = (step_m * ctx.focal_px) / d_min;
-    sse_px > ctx.tau_split
+    if sse_px <= ctx.tau_split {
+        return false;
+    }
+    (ctx.classify)(min, max).may_have_surface()
 }
 
 fn compute_root_bounds(
     view: LodViewParams,
     max_lod: u8,
     content: LodContentBounds,
-) -> RootGridBounds {
+) -> Option<RootGridBounds> {
     let root_size_m = CHUNK_SIZE_METERS * (1_u32 << max_lod) as f32;
     let r = view.root_radius.max(0);
-    let rcx = (view.camera_pos[0] / root_size_m).floor() as i64;
-    let rcy = (view.camera_pos[1] / root_size_m).floor() as i64;
-    let rcz = (view.camera_pos[2] / root_size_m).floor() as i64;
-    let view_ry_min = rcy.saturating_sub(r);
-    let view_ry_max = rcy.saturating_add(r);
-    let (ry_min, ry_max) = if max_lod == 0 {
-        (view_ry_min, view_ry_max)
-    } else {
-        let mut ry_min =
-            ((view.camera_pos[1] - CAMERA_ROOT_VERT_MARGIN_M) / root_size_m).floor() as i64;
-        let mut ry_max =
-            (((view.camera_pos[1] + CAMERA_ROOT_VERT_MARGIN_M) / root_size_m).ceil() as i64 - 1)
-                .max(ry_min);
-        for (band_min_m, band_max_m) in [content.generator_y_m, content.edited_y_m]
-            .into_iter()
-            .flatten()
-        {
-            if !band_min_m.is_finite() || !band_max_m.is_finite() {
-                continue;
+    let mut min = [0_i64; 3];
+    let mut max = [0_i64; 3];
+    for axis in 0..3 {
+        let rc = (view.camera_pos[axis] / root_size_m).floor() as i64;
+        let view_min = rc.saturating_sub(r);
+        let view_max = rc.saturating_add(r);
+        let (ax_min, ax_max) = match content.axis(axis) {
+            Some((a, b)) if a.is_finite() && b.is_finite() => {
+                let lo = a.min(b);
+                let hi = a.max(b);
+                let b_min = (lo / root_size_m).floor() as i64;
+                let b_max = if hi > lo {
+                    ((hi / root_size_m).ceil() as i64 - 1).max(b_min)
+                } else {
+                    b_min
+                };
+                let lo_r = b_min.max(view_min);
+                let hi_r = b_max.min(view_max);
+                if lo_r > hi_r {
+                    return None;
+                }
+                (lo_r, hi_r)
             }
-            let lo = band_min_m.min(band_max_m);
-            let hi = band_min_m.max(band_max_m);
-            let b_min = (lo / root_size_m).floor() as i64;
-            let b_max = ((hi / root_size_m).ceil() as i64 - 1).max(b_min);
-            if b_max >= view_ry_min && b_min <= view_ry_max {
-                ry_min = ry_min.min(b_min.max(view_ry_min));
-                ry_max = ry_max.max(b_max.min(view_ry_max));
-            }
-        }
-        (
-            ry_min.clamp(view_ry_min, view_ry_max),
-            ry_max.clamp(view_ry_min, view_ry_max),
-        )
-    };
-    RootGridBounds {
-        min: [rcx.saturating_sub(r), ry_min, rcz.saturating_sub(r)],
-        max: [rcx.saturating_add(r), ry_max, rcz.saturating_add(r)],
-        level: max_lod,
+            _ => (view_min, view_max),
+        };
+        min[axis] = ax_min;
+        max[axis] = ax_max;
     }
+    Some(RootGridBounds {
+        min,
+        max,
+        level: max_lod,
+    })
 }
 
 #[inline]
@@ -853,6 +1022,15 @@ mod tests {
         }
     }
 
+    fn boxes_overlap(a_min: [f32; 3], a_max: [f32; 3], b_min: [f32; 3], b_max: [f32; 3]) -> bool {
+        a_min[0] < b_max[0]
+            && a_max[0] > b_min[0]
+            && a_min[1] < b_max[1]
+            && a_max[1] > b_min[1]
+            && a_min[2] < b_max[2]
+            && a_max[2] > b_min[2]
+    }
+
     #[test]
     fn octree_cut_partitions_root_grid_with_zero_overlaps_and_zero_holes() {
         let mut tree = LodTree::default();
@@ -873,7 +1051,9 @@ mod tests {
                         quality,
                         root_radius: r,
                     };
-                    tree.update(view, LodContentBounds::default(), |_| true);
+                    tree.update(view, LodContentBounds::unbounded(), |_, _| {
+                        RegionClass::MaybeSurface
+                    });
                     assert_strict_partition(&tree);
                 }
             }
@@ -890,7 +1070,9 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        full_tree.update(full_view, LodContentBounds::default(), |_| true);
+        full_tree.update(full_view, LodContentBounds::unbounded(), |_, _| {
+            RegionClass::MaybeSurface
+        });
         assert_strict_partition(&full_tree);
         for lvl in 0..=4 {
             assert!(
@@ -915,7 +1097,9 @@ mod tests {
         };
         let origin = [-9.10, 6.64, -71.00];
         let mut tree = LodTree::default();
-        tree.update(make_view(origin), LodContentBounds::default(), |_| true);
+        tree.update(make_view(origin), LodContentBounds::unbounded(), |_, _| {
+            RegionClass::MaybeSurface
+        });
         assert_strict_partition(&tree);
         let baseline_desired = tree.desired().clone();
         let baseline_l0 = tree.desired_l0().clone();
@@ -928,7 +1112,9 @@ mod tests {
             origin,
         ];
         for pos in loop_path {
-            tree.update(make_view(pos), LodContentBounds::default(), |_| true);
+            tree.update(make_view(pos), LodContentBounds::unbounded(), |_, _| {
+                RegionClass::MaybeSurface
+            });
             assert_strict_partition(&tree);
         }
 
@@ -962,14 +1148,18 @@ mod tests {
             quality: LodQuality::Medium,
             root_radius: 8,
         };
-        let initial = tree.update(view, LodContentBounds::default(), |_| true);
+        let initial = tree.update(view, LodContentBounds::unbounded(), |_, _| {
+            RegionClass::MaybeSurface
+        });
         assert!(!initial.is_empty());
         assert_strict_partition(&tree);
 
         // 原地任意 90°/180°/360° 转动朝向，Cut 必须完全零变更。
         for fwd in dirs {
             view.camera_forward = fwd;
-            let diff = tree.update(view, LodContentBounds::default(), |_| true);
+            let diff = tree.update(view, LodContentBounds::unbounded(), |_, _| {
+                RegionClass::MaybeSurface
+            });
             assert!(
                 diff.is_empty(),
                 "原地转向 {fwd:?} 不得产生 added/removed: {diff:?}"
@@ -1005,7 +1195,9 @@ mod tests {
             quality: LodQuality::Low,
             root_radius: 8,
         };
-        wide_low_tree.update(wide_low_view, LodContentBounds::default(), |_| true);
+        wide_low_tree.update(wide_low_view, LodContentBounds::unbounded(), |_, _| {
+            RegionClass::MaybeSurface
+        });
         assert_strict_partition(&wide_low_tree);
         assert!(wide_low_tree.contains_l0(ChunkCoord::new(0, 0, 0)));
         assert!(wide_low_tree.contains_l0(ChunkCoord::new(0, 0, 1)));
@@ -1022,7 +1214,9 @@ mod tests {
             quality: LodQuality::Low,
             root_radius: 4,
         };
-        strict_sse_tree.update(strict_view, LodContentBounds::default(), |_| true);
+        strict_sse_tree.update(strict_view, LodContentBounds::unbounded(), |_, _| {
+            RegionClass::MaybeSurface
+        });
         assert_strict_partition(&strict_sse_tree);
         assert!(
             strict_sse_tree.contains_l0(ChunkCoord::new(0, 0, 0)),
@@ -1068,7 +1262,9 @@ mod tests {
                 quality,
                 root_radius: 4,
             };
-            let diff = tree.update(view, LodContentBounds::default(), |_| true);
+            let diff = tree.update(view, LodContentBounds::unbounded(), |_, _| {
+                RegionClass::MaybeSurface
+            });
             assert_strict_partition(&tree);
 
             let added_set: HashSet<LodCoord> = diff.added.iter().copied().collect();
@@ -1110,10 +1306,7 @@ mod tests {
         let generator =
             crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
         let (gen_min_y, gen_max_y) = generator.non_uniform_y_bounds_m();
-        let content = LodContentBounds {
-            generator_y_m: Some((gen_min_y, gen_max_y)),
-            edited_y_m: None,
-        };
+        let content = LodContentBounds::y_band(gen_min_y, gen_max_y);
         let view = LodViewParams {
             camera_pos: [8.0, 15.5, 8.0],
             camera_forward: [0.0, 0.0, -1.0],
@@ -1124,7 +1317,9 @@ mod tests {
             root_radius: 8,
         };
         let mut clean_tree = LodTree::default();
-        clean_tree.update(view, content, |c| generator.lod_may_be_non_uniform(c));
+        clean_tree.update(view, content, |min_m, max_m| {
+            generator.classify_region(min_m, max_m)
+        });
         assert_strict_partition(&clean_tree);
 
         // 严格位于生成器非均匀带之下且无脏块时，绝不能继续拆出 L0/L1/L2 深岩空块。
@@ -1141,12 +1336,14 @@ mod tests {
         // 若该深岩带内存在脏块，则必须允许继续细分以承载玩家编辑。
         let dirty_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0));
         let dirty_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
+        let (dirty_min, dirty_max) = node_bounds_m(dirty_l2);
         let mut dirty_tree = LodTree::default();
-        dirty_tree.update(view, content, |c| {
-            generator.lod_may_be_non_uniform(c)
-                || c == dirty_l3
-                || c == dirty_l2
-                || dirty_l2.has_ancestor(c)
+        dirty_tree.update(view, content, |min_m, max_m| {
+            if boxes_overlap(min_m, max_m, dirty_min, dirty_max) {
+                RegionClass::MaybeSurface
+            } else {
+                generator.classify_region(min_m, max_m)
+            }
         });
         assert!(!dirty_tree.is_desired(dirty_l3));
     }
@@ -1155,13 +1352,11 @@ mod tests {
     fn dirty_chunks_use_uniform_1x_sse_and_bypass_terrain_band_pruning() {
         let generator =
             crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
-        let content = LodContentBounds {
-            generator_y_m: Some(generator.non_uniform_y_bounds_m()),
-            edited_y_m: None,
-        };
+        let content = generator.content_bounds();
         // (a) 生成器非均匀带内：节点 L1(0, 0, -7) 在 z ∈ [-224, -192]，距相机 z=8 为 d=200m；
         // 无论干净还是含脏块均按统一 1.0x SSE (≈ 4.35 < 7.0) 保持 L1；近距节点也遵循同一 1.0x 阈值。
         let far_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -7));
+        let (far_min, far_max) = node_bounds_m(far_l1);
         let view = LodViewParams {
             camera_pos: [8.0, 16.0, 8.0],
             camera_forward: [0.0, 0.0, -1.0],
@@ -1173,12 +1368,18 @@ mod tests {
         };
 
         let mut clean_tree = LodTree::default();
-        clean_tree.update(view, content, |c| generator.lod_may_be_non_uniform(c));
+        clean_tree.update(view, content, |min_m, max_m| {
+            generator.classify_region(min_m, max_m)
+        });
         assert!(clean_tree.is_desired(far_l1), "200m 处干净节点应停留在 L1");
 
         let mut dirty_tree = LodTree::default();
-        dirty_tree.update(view, content, |coord| {
-            generator.lod_may_be_non_uniform(coord) || far_l1.has_ancestor(coord) || coord == far_l1
+        dirty_tree.update(view, content, |min_m, max_m| {
+            if boxes_overlap(min_m, max_m, far_min, far_max) {
+                RegionClass::MaybeSurface
+            } else {
+                generator.classify_region(min_m, max_m)
+            }
         });
         assert_strict_partition(&dirty_tree);
         assert!(
@@ -1187,7 +1388,8 @@ mod tests {
         );
         assert_eq!(clean_tree.desired(), dirty_tree.desired());
 
-        // (b) 生成器带外（高空塔楼 & 深岩矿井）含脏块时必须绕过带外裁剪并继续细分。
+        // (b) 生成器带外（高空塔楼 & 深岩矿井）：纯有限边界下区外零 L4 粗根；
+        // 边界扩展纳入高空区时，干净高空节点由 AlwaysAir 停留在 L4，含脏块时绕过裁剪继续细分。
         let sky_view = LodViewParams {
             camera_pos: [8.0, 220.0, 8.0],
             camera_forward: [0.0, 1.0, 0.0],
@@ -1199,58 +1401,68 @@ mod tests {
         };
         let sky_l4 = LodCoord::new(4, ChunkCoord::new(0, 1, 0)); // y ∈ [256, 512)
         let sky_l3 = LodCoord::new(3, ChunkCoord::new(0, 2, 0)); // y ∈ [256, 384)
+        let (sky_l3_min, sky_l3_max) = node_bounds_m(sky_l3);
+
+        let mut strict_sky = LodTree::default();
+        strict_sky.update(sky_view, content, |min_m, max_m| {
+            generator.classify_region(min_m, max_m)
+        });
+        assert_strict_partition(&strict_sky);
+        assert!(
+            !strict_sky.is_desired(sky_l4),
+            "严格有限 Y 边界外的高空 L4(0,1,0) 不得生成多余区外粗根"
+        );
+
+        let expanded_sky_content = content.merge_axis(1, Some((256.0, 384.0)));
         let mut clean_sky = LodTree::default();
-        clean_sky.update(sky_view, content, |c| generator.lod_may_be_non_uniform(c));
+        clean_sky.update(sky_view, expanded_sky_content, |min_m, max_m| {
+            generator.classify_region(min_m, max_m)
+        });
         assert_strict_partition(&clean_sky);
         assert!(
             clean_sky.is_desired(sky_l4),
-            "高空带外无脏块 L4(0,1,0) 应被均匀汇总裁剪停留在 L4"
+            "已纳入边界的干净高空 L4(0,1,0) 应由 AlwaysAir 裁剪停留在 L4"
         );
 
         let mut dirty_sky = LodTree::default();
-        dirty_sky.update(
-            sky_view,
-            LodContentBounds {
-                generator_y_m: content.generator_y_m,
-                edited_y_m: Some((256.0, 384.0)),
-            },
-            |c| {
-                generator.lod_may_be_non_uniform(c)
-                    || c == sky_l4
-                    || c == sky_l3
-                    || sky_l3.has_ancestor(c)
-            },
-        );
+        dirty_sky.update(sky_view, expanded_sky_content, |min_m, max_m| {
+            if boxes_overlap(min_m, max_m, sky_l3_min, sky_l3_max) {
+                RegionClass::MaybeSurface
+            } else {
+                generator.classify_region(min_m, max_m)
+            }
+        });
         assert_strict_partition(&dirty_sky);
         assert!(
             !dirty_sky.is_desired(sky_l4) && !dirty_sky.is_desired(sky_l3),
-            "高空带外含脏块节点必须绕过均匀汇总裁剪并继续细分"
+            "高空带外含脏块节点必须绕过 AlwaysAir 裁剪并继续细分"
         );
 
         let deep_l3 = LodCoord::new(3, ChunkCoord::new(0, -2, 0)); // y ∈ [-256, -128)
         let deep_l2 = LodCoord::new(2, ChunkCoord::new(0, -3, 0));
+        let (deep_l2_min, deep_l2_max) = node_bounds_m(deep_l2);
         let mut clean_deep = LodTree::default();
-        clean_deep.update(view, content, |c| generator.lod_may_be_non_uniform(c));
+        clean_deep.update(view, content, |min_m, max_m| {
+            generator.classify_region(min_m, max_m)
+        });
         assert!(clean_deep.is_desired(deep_l3));
 
         let mut dirty_deep = LodTree::default();
         dirty_deep.update(
             view,
-            LodContentBounds {
-                generator_y_m: content.generator_y_m,
-                edited_y_m: Some((-256.0, -128.0)),
-            },
-            |c| {
-                generator.lod_may_be_non_uniform(c)
-                    || c == deep_l3
-                    || c == deep_l2
-                    || deep_l2.has_ancestor(c)
+            content.merge_axis(1, Some((-256.0, -128.0))),
+            |min_m, max_m| {
+                if boxes_overlap(min_m, max_m, deep_l2_min, deep_l2_max) {
+                    RegionClass::MaybeSurface
+                } else {
+                    generator.classify_region(min_m, max_m)
+                }
             },
         );
         assert_strict_partition(&dirty_deep);
         assert!(
             !dirty_deep.is_desired(deep_l3),
-            "深岩带外含脏块节点必须绕过均匀汇总裁剪并继续细分"
+            "深岩带外含脏块节点必须绕过 AlwaysSolid 裁剪并继续细分"
         );
     }
 
@@ -1283,10 +1495,7 @@ mod tests {
     fn wide_fov_maintains_2_to_1_balance_and_transition_spec_matches_finer_neighbors() {
         let generator =
             crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
-        let content = LodContentBounds {
-            generator_y_m: Some(generator.non_uniform_y_bounds_m()),
-            edited_y_m: None,
-        };
+        let content = generator.content_bounds();
         let mut tree = LodTree::default();
         let view = LodViewParams {
             camera_pos: [8.0, 15.5, 8.0],
@@ -1297,12 +1506,15 @@ mod tests {
             quality: LodQuality::Low,
             root_radius: 4,
         };
-        tree.update(view, content, |c| generator.lod_may_be_non_uniform(c));
+        tree.update(view, content, |min_m, max_m| {
+            generator.classify_region(min_m, max_m)
+        });
         assert_strict_partition(&tree);
 
         // 所有非均匀节点与同级/父级邻接面均满足 2:1 平衡且 transition_spec 一致。
         for &leaf in tree.desired() {
-            if leaf.level == 0 || !generator.lod_may_be_non_uniform(leaf) {
+            let (min_m, max_m) = node_bounds_m(leaf);
+            if leaf.level == 0 || !generator.classify_region(min_m, max_m).may_have_surface() {
                 continue;
             }
             let spec = tree.transition_spec(leaf);
@@ -1373,9 +1585,9 @@ mod tests {
         let build_island_tree = |root_shift_y: i64, gen_band: Option<(f32, f32)>| {
             let y_shift_m = root_shift_y as f32 * 256.0;
             let l0_shift_y = root_shift_y * 16;
-            let edited_chunks: Vec<LodCoord> = island_l0_base
+            let edited_boxes: Vec<([f32; 3], [f32; 3])> = island_l0_base
                 .iter()
-                .map(|c| LodCoord::l0(ChunkCoord::new(c.x, c.y + l0_shift_y, c.z)))
+                .map(|c| node_bounds_m(LodCoord::l0(ChunkCoord::new(c.x, c.y + l0_shift_y, c.z))))
                 .collect();
             let view = LodViewParams {
                 camera_pos: [
@@ -1385,27 +1597,41 @@ mod tests {
                 ],
                 ..base_view
             };
-            let content = LodContentBounds {
-                generator_y_m: gen_band,
-                edited_y_m: Some((0.0 + y_shift_m, 32.0 + y_shift_m)),
-            };
+            let root_size_m = CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
+            let rcy = (view.camera_pos[1] / root_size_m).floor() as i64;
+            let win = (
+                rcy.saturating_sub(view.root_radius) as f32 * root_size_m,
+                (rcy.saturating_add(view.root_radius) + 1) as f32 * root_size_m,
+            );
+            let active_y = LodContentBounds::union_intervals_in_window(
+                win,
+                [gen_band, Some((0.0 + y_shift_m, 32.0 + y_shift_m))],
+            );
+            let content = LodContentBounds::from_axes(None, active_y, None);
             let mut tree = LodTree::default();
-            tree.update(view, content, |node| {
-                edited_chunks.iter().any(|l0| l0.has_ancestor(node))
+            tree.update(view, content, |min_m, max_m| {
+                if edited_boxes
+                    .iter()
+                    .any(|&(bmin, bmax)| boxes_overlap(min_m, max_m, bmin, bmax))
+                {
+                    RegionClass::MaybeSurface
+                } else {
+                    RegionClass::AlwaysAir
+                }
             });
             assert_strict_partition(&tree);
             tree
         };
 
         let ground_island = build_island_tree(0, None);
-        // 高空 +4111.5m 即使同时带有默认地表 generator_y_m([-63m, +16.3m])，由于超出 2048m 垂直视窗，
-        // 也绝不膨胀成 18 层根栈，而是与地面基准完全一致的 2 层根栈（578 根 vs 旧版 5202 根）。
+        // 高空 +4111.5m 即使同时带有默认地表 generator_y([-63m, +16.3m])，由于超出 2048m 垂直视窗，
+        // 也绝不膨胀成 18 层根栈，而是与地面基准完全一致的 1 层根栈（289 根 vs 旧版 5202 根）。
         let sky_island = build_island_tree(16, Some(default_gen.non_uniform_y_bounds_m()));
         let deep_bunker = build_island_tree(-4, None);
 
-        assert_eq!(ground_island.root_y_span(), Some((-1, 0)));
-        assert_eq!(sky_island.root_y_span(), Some((15, 16)));
-        assert_eq!(deep_bunker.root_y_span(), Some((-5, -4)));
+        assert_eq!(ground_island.root_y_span(), Some((0, 0)));
+        assert_eq!(sky_island.root_y_span(), Some((16, 16)));
+        assert_eq!(deep_bunker.root_y_span(), Some((-4, -4)));
         assert_eq!(ground_island.root_count(), sky_island.root_count());
         assert_eq!(ground_island.root_count(), deep_bunker.root_count());
         assert_eq!(
@@ -1420,19 +1646,35 @@ mod tests {
         // 2. 精确非对齐坐标 y=+4,000.0m 与 y=-1,000.0m 同样满足严格 3D 划分且垂直根栈紧致（<= 2 层）。
         for exact_y in [4_000.0_f32, -1_000.0_f32] {
             let cy = (exact_y / 16.0).floor() as i64;
-            let edited = LodCoord::l0(ChunkCoord::new(0, cy, 0));
+            let (ed_min, ed_max) = node_bounds_m(LodCoord::l0(ChunkCoord::new(0, cy, 0)));
             let view = LodViewParams {
                 camera_pos: [8.0, exact_y, 8.0],
                 ..base_view
             };
+            let root_size_m = CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
+            let rcy = (view.camera_pos[1] / root_size_m).floor() as i64;
+            let win = (
+                rcy.saturating_sub(view.root_radius) as f32 * root_size_m,
+                (rcy.saturating_add(view.root_radius) + 1) as f32 * root_size_m,
+            );
+            let active_y = LodContentBounds::union_intervals_in_window(
+                win,
+                [
+                    (exact_y > 0.0).then(|| default_gen.non_uniform_y_bounds_m()),
+                    Some((cy as f32 * 16.0, (cy + 1) as f32 * 16.0)),
+                ],
+            );
             let mut tree = LodTree::default();
             tree.update(
                 view,
-                LodContentBounds {
-                    generator_y_m: (exact_y > 0.0).then(|| default_gen.non_uniform_y_bounds_m()),
-                    edited_y_m: Some((cy as f32 * 16.0, (cy + 1) as f32 * 16.0)),
+                LodContentBounds::from_axes(None, active_y, None),
+                |min_m, max_m| {
+                    if boxes_overlap(min_m, max_m, ed_min, ed_max) {
+                        RegionClass::MaybeSurface
+                    } else {
+                        RegionClass::AlwaysAir
+                    }
                 },
-                |node| edited.has_ancestor(node),
             );
             assert_strict_partition(&tree);
             let (ry_min, ry_max) = tree.root_y_span().unwrap();
@@ -1444,6 +1686,211 @@ mod tests {
                 tree.contains_l0(ChunkCoord::new(0, cy, 0)),
                 "y={exact_y}m 相机处编辑块必须正常细分至 L0"
             );
+        }
+    }
+
+    #[test]
+    fn vertical_infinite_tower_clamps_xz_roots_and_slides_vertically() {
+        // 无尽垂直高塔：X ∈ [0, 256), Z ∈ [0, 256) 严格有界，Y = None 垂直无界随相机滑动。
+        let content = LodContentBounds::from_axes(Some((0.0, 256.0)), None, Some((0.0, 256.0)));
+        let r = 4_i64;
+        let mut tree = LodTree::default();
+
+        for &(cam_x, cam_y, cam_z) in &[
+            (2.0_f32, 16.0_f32, 2.0_f32),
+            (128.0, 2_048.0, 128.0),
+            (250.0, -1_536.0, 250.0),
+        ] {
+            let view = LodViewParams {
+                camera_pos: [cam_x, cam_y, cam_z],
+                camera_forward: [0.0, 1.0, 0.0],
+                fov_y_rad: DEFAULT_FOV_Y_RAD,
+                viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+                max_lod: 4,
+                quality: LodQuality::Medium,
+                root_radius: r,
+            };
+            tree.update(view, content, |_, _| RegionClass::MaybeSurface);
+            assert_strict_partition(&tree);
+
+            let rcy = (cam_y / 256.0).floor() as i64;
+            assert_eq!(
+                tree.root_axis_span(0),
+                Some((0, 0)),
+                "X 有限边界 [0, 256) 外不得生成任何 L4 粗根"
+            );
+            assert_eq!(
+                tree.root_axis_span(2),
+                Some((0, 0)),
+                "Z 有限边界 [0, 256) 外不得生成任何 L4 粗根"
+            );
+            assert_eq!(
+                tree.root_axis_span(1),
+                Some((rcy - r, rcy + r)),
+                "Y 无界轴必须随相机垂直视窗滑动"
+            );
+            assert_eq!(tree.root_count(), (2 * r + 1) as usize);
+
+            for &leaf in tree.desired() {
+                let (min_m, max_m) = node_bounds_m(leaf);
+                assert!(
+                    min_m[0] >= 0.0 && max_m[0] <= 256.0 && min_m[2] >= 0.0 && max_m[2] <= 256.0,
+                    "叶子 {leaf:?} 越出塔身 X/Z 有限边界: min={min_m:?}, max={max_m:?}"
+                );
+            }
+            let cam_chunk = view.focus_chunk();
+            assert!(
+                tree.contains_l0(cam_chunk),
+                "相机所在塔身区块 {cam_chunk:?} 必须正常细分至 L0"
+            );
+        }
+
+        // 相机飞离塔身水平视窗之外后，根网格清空且增量 diff 精确移除全部旧叶。
+        let far_view = LodViewParams {
+            camera_pos: [10_000.0, 16.0, 10_000.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: DEFAULT_FOV_Y_RAD,
+            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+            max_lod: 4,
+            quality: LodQuality::Medium,
+            root_radius: r,
+        };
+        let prev_len = tree.desired().len();
+        let diff = tree.update(far_view, content, |_, _| RegionClass::MaybeSurface);
+        assert_eq!(tree.root_count(), 0);
+        assert!(tree.desired().is_empty());
+        assert!(tree.desired_l0().is_empty());
+        assert!(diff.added.is_empty());
+        assert_eq!(diff.removed.len(), prev_len);
+    }
+
+    #[test]
+    fn single_axis_infinite_train_clamps_yz_and_slides_along_x() {
+        // 单轴无尽列车：X = None 沿铁轨无界滑动，Y ∈ [0, 64)、Z ∈ [-64, 64) 严格有限。
+        let base_content =
+            LodContentBounds::from_axes(None, Some((0.0, 64.0)), Some((-64.0, 64.0)));
+        // merge_box 应保留 X = None 无界，同时将有限轴扩展至额外编辑盒。
+        let merged = base_content.merge_box([-500.0, 0.0, -32.0], [500.0, 96.0, 32.0]);
+        assert_eq!(merged.x, None);
+        assert_eq!(merged.y, Some((0.0, 96.0)));
+        assert_eq!(merged.z, Some((-64.0, 64.0)));
+
+        let r = 4_i64;
+        let mut tree = LodTree::default();
+        for &cam_x in &[16.0_f32, 3_072.0_f32, -2_560.0_f32] {
+            let view = LodViewParams {
+                camera_pos: [cam_x, 16.0, 8.0],
+                camera_forward: [1.0, 0.0, 0.0],
+                fov_y_rad: DEFAULT_FOV_Y_RAD,
+                viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+                max_lod: 4,
+                quality: LodQuality::Medium,
+                root_radius: r,
+            };
+            tree.update(view, base_content, |_, _| RegionClass::MaybeSurface);
+            assert_strict_partition(&tree);
+
+            let rcx = (cam_x / 256.0).floor() as i64;
+            assert_eq!(tree.root_axis_span(0), Some((rcx - r, rcx + r)));
+            assert_eq!(tree.root_axis_span(1), Some((0, 0)));
+            assert_eq!(tree.root_axis_span(2), Some((-1, 0)));
+            assert_eq!(tree.root_count(), (2 * r + 1) as usize * 2);
+            assert!(tree.contains_l0(view.focus_chunk()));
+        }
+    }
+
+    #[test]
+    fn horizontal_gap_pruning_eliminates_exterior_roots_and_gap_subdivision() {
+        // 场景：有限水平塔楼 x ∈ [0, 64), y ∈ [0, 128), z ∈ [0, 64)
+        // + 外侧浮空岛平台 x ∈ [320, 448), y ∈ [32, 96), z ∈ [0, 64)，
+        // 两者之间存在宽达 256m 的水平空气夹层 x ∈ [64, 320)，另设实心内核验证 AlwaysSolid 同样剪枝。
+        let tower_min = [0.0_f32, 0.0, 0.0];
+        let tower_max = [64.0_f32, 128.0, 64.0];
+        let solid_core_min = [0.0_f32, 0.0, 0.0];
+        let solid_core_max = [32.0_f32, 32.0, 32.0];
+        let island_min = [320.0_f32, 32.0, 0.0];
+        let island_max = [448.0_f32, 96.0, 64.0];
+
+        let outer_bounds =
+            LodContentBounds::from_axes(Some((0.0, 448.0)), Some((0.0, 128.0)), Some((0.0, 64.0)));
+        let classify = |min_m: [f32; 3], max_m: [f32; 3]| -> RegionClass {
+            // 严格位于实心核内部的节点返回 AlwaysSolid（不细分）。
+            if min_m[0] >= solid_core_min[0]
+                && max_m[0] <= solid_core_max[0]
+                && min_m[1] >= solid_core_min[1]
+                && max_m[1] <= solid_core_max[1]
+                && min_m[2] >= solid_core_min[2]
+                && max_m[2] <= solid_core_max[2]
+            {
+                return RegionClass::AlwaysSolid;
+            }
+            if boxes_overlap(min_m, max_m, tower_min, tower_max)
+                || boxes_overlap(min_m, max_m, island_min, island_max)
+            {
+                RegionClass::MaybeSurface
+            } else {
+                RegionClass::AlwaysAir
+            }
+        };
+
+        for &(cam_pos, expect_tower_l0, expect_island_l0) in &[
+            ([56.0_f32, 64.0, 32.0], true, false),
+            ([192.0_f32, 64.0, 32.0], false, false),
+            ([328.0_f32, 64.0, 32.0], false, true),
+        ] {
+            let view = LodViewParams {
+                camera_pos: cam_pos,
+                camera_forward: [1.0, 0.0, 0.0],
+                fov_y_rad: DEFAULT_FOV_Y_RAD,
+                viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+                max_lod: 4,
+                quality: LodQuality::Medium,
+                root_radius: 8,
+            };
+            let mut tree = LodTree::default();
+            tree.update(view, outer_bounds, classify);
+            assert_strict_partition(&tree);
+
+            // 1. 外边界外零多余 L4 粗根（外包围盒 [0, 448)×[0, 128)×[0, 64) 严格只占 rx=0..=1, ry=0, rz=0 共 2 根）。
+            assert_eq!(tree.root_axis_span(0), Some((0, 1)));
+            assert_eq!(tree.root_axis_span(1), Some((0, 0)));
+            assert_eq!(tree.root_axis_span(2), Some((0, 0)));
+            assert_eq!(tree.root_count(), 2);
+
+            // 2. 塔楼与浮空岛之间的水平空气夹层 x ∈ [64, 320) 内绝不得出现任何 L0 细分！
+            for &l0 in tree.desired_l0() {
+                let min_x = l0.x as f32 * CHUNK_SIZE_METERS;
+                let max_x = min_x + CHUNK_SIZE_METERS;
+                assert!(
+                    !(min_x >= 64.0 && max_x <= 320.0),
+                    "相机 {cam_pos:?} 下水平空气夹层 [64, 320) 内不得细分出 L0 块 {l0:?} (x=[{min_x}, {max_x}))"
+                );
+            }
+
+            // 3. 实心核 L1(0, 0, 0) ([0, 32)³) 由 AlwaysSolid 剪枝，即使近距满足 SSE 也不得细分为 L0。
+            assert!(
+                !tree.contains_l0(ChunkCoord::new(0, 0, 0)),
+                "AlwaysSolid 实心核 L1(0,0,0) 内部不得细分为 L0"
+            );
+            if expect_tower_l0 {
+                assert!(
+                    tree.is_desired(LodCoord::new(1, ChunkCoord::new(0, 0, 0))),
+                    "近塔楼视角下 AlwaysSolid 实心核应停留在 L1(0,0,0) 不再下分"
+                );
+            }
+
+            if expect_tower_l0 {
+                assert!(
+                    tree.contains_l0(ChunkCoord::new(3, 4, 2)),
+                    "近塔楼视角下塔身边界块 (3,4,2) 必须正常细分至 L0"
+                );
+            }
+            if expect_island_l0 {
+                assert!(
+                    tree.contains_l0(ChunkCoord::new(20, 4, 2)),
+                    "近浮空岛视角下平台块 (20,4,2) 必须正常细分至 L0"
+                );
+            }
         }
     }
 }

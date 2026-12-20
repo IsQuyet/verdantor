@@ -8,7 +8,11 @@ use voxel::{
     VoxelSample,
 };
 
-use crate::{content::ContentRegistry, lod::LodCoord};
+use crate::{
+    content::ContentRegistry,
+    lod::LodCoord,
+    lod_tree::{LodContentBounds, RegionClass},
+};
 
 /// 地形生成阶段从 `ContentRegistry` 一次性解析出的紧凑自然材质编号表（热路径零查找开销）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1191,33 +1195,71 @@ impl TerrainGenerator {
         )
     }
 
-    /// 基于 3D 局部保守单态汇总（全局 Y 早退 + 宏观倍频 5×5 局部采样 ± 解析 Lipschitz 界 + 高频倍频幅值包络 + 洞穴/海面带）
-    /// 判断指定 LOD 节点是否可能包含程序化非均匀地形（地表、海面或洞穴）。
-    ///
-    /// 即使世界存在高海拔山峰，低洼平原/谷地上方的纯空天节点与山峰深处的纯岩节点也能基于局部高度界提前返回 `false` 避免无意义细分。
+    /// 返回当前程序化地形生成器的 3D 每轴内容边界（水平 X/Z 无界，垂直 Y 收缩到解析非均匀带）。
     #[must_use]
-    pub fn lod_may_be_non_uniform(&self, lod: LodCoord) -> bool {
+    pub fn content_bounds(&self) -> LodContentBounds {
+        let (min_y, max_y) = self.non_uniform_y_bounds_m();
+        LodContentBounds::y_band(min_y, max_y)
+    }
+
+    /// 对任意 3D 世界空间包围盒 `[min_m, max_m)`（米）执行保守单态/表面分类。
+    ///
+    /// 复用 O(1) 全局高度早退 + 宏观倍频 5×5 局部采样 ± 解析 Lipschitz 斜率界 +
+    /// 高频倍频幅值包络 + 洞穴/海面带判定：
+    /// - [`RegionClass::AlwaysAir`]：区域内（含构网边带）保证全为均匀空气；
+    /// - [`RegionClass::AlwaysSolid`]：区域内（含构网边带）保证全为均匀实心岩石或均匀纯水体；
+    /// - [`RegionClass::MaybeSurface`]：可能包含地表、海面、洞穴等非均匀几何。
+    #[must_use]
+    pub fn classify_region(&self, min_m: [f32; 3], max_m: [f32; 3]) -> RegionClass {
+        if !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
+            return RegionClass::MaybeSurface;
+        }
+        let lo_m = [
+            min_m[0].min(max_m[0]),
+            min_m[1].min(max_m[1]),
+            min_m[2].min(max_m[2]),
+        ];
+        let hi_m = [
+            min_m[0].max(max_m[0]),
+            min_m[1].max(max_m[1]),
+            min_m[2].max(max_m[2]),
+        ];
+
         let (min_band, max_band) = self.non_uniform_y_bounds_m();
-        let size = lod.size_meters();
-        let min_y = lod.coord.y as f32 * size;
-        let max_y = min_y + size;
-        if !(max_y > min_band && min_y < max_band) {
-            return false;
+        if lo_m[1] >= max_band {
+            return RegionClass::AlwaysAir;
+        }
+        if hi_m[1] <= min_band {
+            return RegionClass::AlwaysSolid;
         }
 
-        let step = 1_i64 << lod.level;
-        let span = i64::from(CHUNK_EDGE) * step;
-        let (Some(ox), Some(oy), Some(oz)) = (
-            lod.coord.x.checked_mul(span),
-            lod.coord.y.checked_mul(span),
-            lod.coord.z.checked_mul(span),
-        ) else {
-            return true;
-        };
+        let inv_voxel = 1.0_f32 / crate::collision::VOXEL_SIZE_METERS;
+        let vx0_f = (lo_m[0] * inv_voxel).floor();
+        let vx1_f = (hi_m[0] * inv_voxel).ceil();
+        let vy0_f = (lo_m[1] * inv_voxel).floor();
+        let vy1_f = (hi_m[1] * inv_voxel).ceil();
+        let vz0_f = (lo_m[2] * inv_voxel).floor();
+        let vz1_f = (hi_m[2] * inv_voxel).ceil();
+        const MAX_SAFE_VOXEL_F: f32 = 1.0e15;
+        if [vx0_f, vx1_f, vy0_f, vy1_f, vz0_f, vz1_f]
+            .iter()
+            .any(|v| v.abs() > MAX_SAFE_VOXEL_F)
+        {
+            return RegionClass::MaybeSurface;
+        }
 
-        // 节点体素垂直包围盒（含 ±step 构网 Halo 边带）
-        let halo_min_y = oy.saturating_sub(step);
-        let halo_max_y = oy.saturating_add(span).saturating_add(step);
+        let ox = vx0_f as i64;
+        let oy = vy0_f as i64;
+        let oz = vz0_f as i64;
+        let span_x = (vx1_f as i64).saturating_sub(ox).max(0);
+        let span_y = (vy1_f as i64).saturating_sub(oy).max(0);
+        let span_z = (vz1_f as i64).saturating_sub(oz).max(0);
+
+        // 与 LOD 节点步长 1:1 对齐的保守构网 Halo 边带（L0=1..L4=16 体素）。
+        let max_span = span_x.max(span_y).max(span_z);
+        let halo = (max_span / i64::from(CHUNK_EDGE)).max(1);
+        let halo_min_y = oy.saturating_sub(halo);
+        let halo_max_y = oy.saturating_add(span_y).saturating_add(halo);
         let node_min_y_v = halo_min_y as f32;
         let node_max_y_v = halo_max_y as f32;
 
@@ -1232,20 +1274,22 @@ impl TerrainGenerator {
             .map(|o| relief_abs * o.weight * 1.4 * 0.75)
             .sum();
 
-        const GRID_STEPS: i64 = 4; // 5x5 采样点，覆盖 [ox - step, ox + span + step]
-        let total_span_x = span.saturating_add(2 * step);
-        let hw = total_span_x as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
-        let macro_lip = macro_amp * (3.8 * 2.0 * hw / macro_cell).min(1.5);
+        const GRID_STEPS: i64 = 4; // 5x5 采样点，覆盖含 Halo 的 X/Z 包围范围
+        let total_span_x = span_x.saturating_add(2 * halo);
+        let total_span_z = span_z.saturating_add(2 * halo);
+        let hw_x = total_span_x as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
+        let hw_z = total_span_z as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
+        let macro_lip = macro_amp * (3.8 * (hw_x + hw_z) / macro_cell).min(1.5);
         let local_half_band = macro_lip + detail_amp_bound;
 
         let base_f = self.config.base_height as f32;
         let (local_min_h, local_max_h) = if local_half_band < self.max_relief {
-            let x0 = ox.saturating_sub(step);
-            let z0 = oz.saturating_sub(step);
+            let x0 = ox.saturating_sub(halo);
+            let z0 = oz.saturating_sub(halo);
             let mut s_min = f32::INFINITY;
             let mut s_max = f32::NEG_INFINITY;
             for iz in 0..=GRID_STEPS {
-                let wz = z0.saturating_add((total_span_x * iz) / GRID_STEPS);
+                let wz = z0.saturating_add((total_span_z * iz) / GRID_STEPS);
                 for ix in 0..=GRID_STEPS {
                     let wx = x0.saturating_add((total_span_x * ix) / GRID_STEPS);
                     let h0 = base_f + self.eval_height_octave_at(0, wx, wz);
@@ -1262,10 +1306,13 @@ impl TerrainGenerator {
         };
 
         // 1. 严格高于局部地表：全在海平面以上为纯空天，全在海平面以下为均匀纯水体（均无表面）。
-        if node_min_y_v >= local_max_h + 2.5 * self.max_normalizer
-            && (halo_min_y >= self.config.sea_level || halo_max_y <= self.config.sea_level)
-        {
-            return false;
+        if node_min_y_v >= local_max_h + 2.5 * self.max_normalizer {
+            if halo_min_y >= self.config.sea_level {
+                return RegionClass::AlwaysAir;
+            }
+            if halo_max_y <= self.config.sea_level {
+                return RegionClass::AlwaysSolid;
+            }
         }
 
         // 2. 严格低于局部地表且不触及洞穴带：保证为均匀纯实心岩石。
@@ -1273,10 +1320,10 @@ impl TerrainGenerator {
             && (node_max_y_v - base_f) >= CAVE_MIN_REL_Y - 4.0
             && (node_min_y_v - base_f) <= CAVE_MAX_REL_Y + 4.0;
         if !in_cave_band && node_max_y_v <= local_min_h - 4.0 * self.max_normalizer {
-            return false;
+            return RegionClass::AlwaysSolid;
         }
 
-        true
+        RegionClass::MaybeSurface
     }
 
     #[inline]
@@ -2232,34 +2279,147 @@ mod tests {
             "高起伏山脉全局垂直带应超过 ±180m，实得 [{min_band_m}, {max_band_m}]"
         );
 
-        let mut pruned_inside_global_band = 0_usize;
+        let mut pruned_air_inside_global = 0_usize;
+        let mut pruned_solid_inside_global = 0_usize;
         let mut non_uniform_checked = 0_usize;
         for cz in -3..=3_i64 {
             for cx in -3..=3_i64 {
                 for cy in -10..=10_i64 {
                     let coord = ChunkCoord::new(cx, cy, cz);
-                    let lod = LodCoord::l0(coord);
-                    let min_y_m = cy as f32 * 16.0;
-                    let max_y_m = min_y_m + 16.0;
-                    let in_global = max_y_m > min_band_m && min_y_m < max_band_m;
-                    let predicted = generator.lod_may_be_non_uniform(lod);
+                    let min_m = [cx as f32 * 16.0, cy as f32 * 16.0, cz as f32 * 16.0];
+                    let max_m = [min_m[0] + 16.0, min_m[1] + 16.0, min_m[2] + 16.0];
+                    let in_global = max_m[1] > min_band_m && min_m[1] < max_band_m;
+                    let class = generator.classify_region(min_m, max_m);
                     let chunk = generator.generate_chunk_with(coord, &mut scratch);
-                    if chunk.uniform_value().is_none() {
-                        non_uniform_checked += 1;
-                        assert!(
-                            predicted,
-                            "零漏剪不变量违反：非均匀高起伏块 {coord:?} 被 lod_may_be_non_uniform 误判为均匀"
-                        );
-                    } else if in_global && !predicted {
-                        pruned_inside_global_band += 1;
+                    match chunk.uniform_value() {
+                        None => {
+                            non_uniform_checked += 1;
+                            assert_eq!(
+                                class,
+                                RegionClass::MaybeSurface,
+                                "零漏剪不变量违反：非均匀高起伏块 {coord:?} 被 classify_region 误判为 {class:?}"
+                            );
+                        }
+                        Some(uniform) => {
+                            if uniform == VoxelSample::AIR {
+                                assert_ne!(
+                                    class,
+                                    RegionClass::AlwaysSolid,
+                                    "纯空块 {coord:?} 不得被误判为 AlwaysSolid"
+                                );
+                                if in_global && class == RegionClass::AlwaysAir {
+                                    pruned_air_inside_global += 1;
+                                }
+                            } else {
+                                assert_ne!(
+                                    class,
+                                    RegionClass::AlwaysAir,
+                                    "实心块 {coord:?} 不得被误判为 AlwaysAir"
+                                );
+                                if in_global && class == RegionClass::AlwaysSolid {
+                                    pruned_solid_inside_global += 1;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         assert!(non_uniform_checked > 0);
         assert!(
-            pruned_inside_global_band > 0,
-            "高起伏山脉场景中，谷地上空与山峰深底位于全局垂直带内的纯空/纯岩块应被 3D 局部 Lipschitz 界成功剪除"
+            pruned_air_inside_global > 0,
+            "高起伏山脉场景中，谷地上空位于全局垂直带内的纯空块应被 classify_region 判为 AlwaysAir"
+        );
+        assert!(
+            pruned_solid_inside_global > 0,
+            "高起伏山脉场景中，山峰深底位于全局垂直带内的纯岩块应被 classify_region 判为 AlwaysSolid"
+        );
+    }
+
+    #[test]
+    fn default_classify_region_matches_uniform_sky_and_rock_with_zero_false_negatives() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let (min_band_m, max_band_m) = generator.non_uniform_y_bounds_m();
+        assert_eq!(
+            generator.content_bounds(),
+            LodContentBounds::y_band(min_band_m, max_band_m)
+        );
+
+        let mut scratch = WorldgenScratch::default();
+        let mut saw_air = 0_usize;
+        let mut saw_solid = 0_usize;
+        let mut saw_surface = 0_usize;
+
+        for cz in -3..=3_i64 {
+            for cx in -3..=3_i64 {
+                for cy in -8..=4_i64 {
+                    let coord = ChunkCoord::new(cx, cy, cz);
+                    let min_m = [cx as f32 * 16.0, cy as f32 * 16.0, cz as f32 * 16.0];
+                    let max_m = [min_m[0] + 16.0, min_m[1] + 16.0, min_m[2] + 16.0];
+                    let class = generator.classify_region(min_m, max_m);
+                    let chunk = generator.generate_chunk_with(coord, &mut scratch);
+
+                    match class {
+                        RegionClass::AlwaysAir => {
+                            saw_air += 1;
+                            assert_eq!(
+                                chunk.uniform_value(),
+                                Some(VoxelSample::AIR),
+                                "AlwaysAir 块 {coord:?} 实际生成必须严格为均匀空气"
+                            );
+                        }
+                        RegionClass::AlwaysSolid => {
+                            saw_solid += 1;
+                            let uniform = chunk.uniform_value().unwrap_or_else(|| {
+                                panic!("AlwaysSolid 块 {coord:?} 实际生成不得包含表面")
+                            });
+                            assert_ne!(
+                                uniform,
+                                VoxelSample::AIR,
+                                "AlwaysSolid 块 {coord:?} 不得为空气"
+                            );
+                        }
+                        RegionClass::MaybeSurface => {
+                            saw_surface += 1;
+                        }
+                    }
+
+                    if chunk.uniform_value().is_none() {
+                        assert_eq!(
+                            class,
+                            RegionClass::MaybeSurface,
+                            "非均匀块 {coord:?} 不得被 classify_region 漏剪"
+                        );
+                    }
+                    if generator.is_chunk_uniform_sky(coord) {
+                        assert_eq!(
+                            class,
+                            RegionClass::AlwaysAir,
+                            "is_chunk_uniform_sky 确证的纯空天块 {coord:?} 应归类为 AlwaysAir"
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(saw_air > 0 && saw_solid > 0 && saw_surface > 0);
+        // 极端/非有限输入必须保守返回 MaybeSurface，绝不误剪。
+        assert_eq!(
+            generator.classify_region([f32::NAN, 100.0, 0.0], [16.0, 116.0, 16.0]),
+            RegionClass::MaybeSurface
+        );
+        assert_eq!(
+            generator.classify_region([0.0, f32::NEG_INFINITY, 0.0], [16.0, 16.0, 16.0]),
+            RegionClass::MaybeSurface
+        );
+        // 反向传参 (max < min) 与非立方长条盒同样保持正确分类。
+        assert_eq!(
+            generator.classify_region([128.0, 200.0, 64.0], [0.0, 100.0, 0.0]),
+            RegionClass::AlwaysAir
+        );
+        assert_eq!(
+            generator.classify_region([0.0, -300.0, 0.0], [128.0, -200.0, 32.0]),
+            RegionClass::AlwaysSolid
         );
     }
 

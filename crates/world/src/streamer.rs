@@ -19,7 +19,9 @@ use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::{LodOverlay, LodOverlayJob},
-    lod_tree::{LodContentBounds, LodQuality, LodTree, LodViewParams, TRANSITION_FACE_DIRS},
+    lod_tree::{
+        LodContentBounds, LodQuality, LodTree, LodViewParams, RegionClass, TRANSITION_FACE_DIRS,
+    },
     mesh_cache::{DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, MeshLruCache},
     storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
@@ -36,24 +38,46 @@ const MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH: usize = 256;
 /// 仅保活玩家脚下/手边紧邻 L0 块，确保在纯空天（如 +4000m 浮空岛）或深岩（如 -1000m 矿洞）随时可就地放置/挖掘首格，
 /// 避免扩大至 48m 造成纯空域强制细分 200+ 冗余 L0 块。
 const CAMERA_LOCAL_EDIT_RADIUS_M: f32 = crate::collision::CHUNK_SIZE_METERS;
+/// 经典垂直有限世界沿 Y 轴在相机上下保留的最小根网格覆盖余量（米），保持既有地面/高空/深地垂直覆盖一致。
+const CAMERA_ROOT_VERT_MARGIN_M: f32 = 64.0;
 const MAX_WORLD_WORKER_THREADS: usize = 32;
 
 #[inline]
-fn node_within_camera_local_radius(node: LodCoord, camera_pos: [f32; 3], radius_m: f32) -> bool {
-    let size = node.size_meters();
-    let min_x = node.coord.x as f32 * size;
-    let min_y = node.coord.y as f32 * size;
-    let min_z = node.coord.z as f32 * size;
-    let dx = (min_x - camera_pos[0])
+fn aabb_within_camera_local_radius(
+    min_m: [f32; 3],
+    max_m: [f32; 3],
+    camera_pos: [f32; 3],
+    radius_m: f32,
+) -> bool {
+    let dx = (min_m[0] - camera_pos[0])
         .max(0.0)
-        .max(camera_pos[0] - (min_x + size));
-    let dy = (min_y - camera_pos[1])
+        .max(camera_pos[0] - max_m[0]);
+    let dy = (min_m[1] - camera_pos[1])
         .max(0.0)
-        .max(camera_pos[1] - (min_y + size));
-    let dz = (min_z - camera_pos[2])
+        .max(camera_pos[1] - max_m[1]);
+    let dz = (min_m[2] - camera_pos[2])
         .max(0.0)
-        .max(camera_pos[2] - (min_z + size));
+        .max(camera_pos[2] - max_m[2]);
     dx * dx + dy * dy + dz * dz <= radius_m * radius_m
+}
+
+#[inline]
+fn lod_coord_from_box_m(min_m: [f32; 3], max_m: [f32; 3]) -> LodCoord {
+    let chunk_m = crate::collision::CHUNK_SIZE_METERS;
+    let size = (max_m[0] - min_m[0]).max(chunk_m);
+    let chunks_per_side = (size / chunk_m).round().max(1.0) as u32;
+    let level = chunks_per_side
+        .trailing_zeros()
+        .min(u32::from(MAX_LOD_LEVEL)) as u8;
+    let exact_size = chunk_m * (1_u32 << level) as f32;
+    LodCoord::new(
+        level,
+        ChunkCoord::new(
+            (min_m[0] / exact_size).round() as i64,
+            (min_m[1] / exact_size).round() as i64,
+            (min_m[2] / exact_size).round() as i64,
+        ),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1338,24 +1362,40 @@ impl WorldStreamer {
         self.view = Some(view);
         self.focus_chunk = focus_chunk;
 
-        let root_size_m = crate::collision::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
-        let rcy = (view.camera_pos[1] / root_size_m).floor() as i64;
-        let view_min_y_m = rcy.saturating_sub(view.root_radius) as f32 * root_size_m;
-        let view_max_y_m =
-            (rcy.saturating_add(view.root_radius).saturating_add(1)) as f32 * root_size_m;
-        let content = LodContentBounds {
-            generator_y_m: Some(self.generator.non_uniform_y_bounds_m()),
-            edited_y_m: self
-                .lod_overlay
-                .dirty_y_bounds_in_range_m(view_min_y_m, view_max_y_m),
+        let content = if view.max_lod == 0 {
+            LodContentBounds::unbounded()
+        } else {
+            let root_size_m = crate::collision::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
+            let rcy = (view.camera_pos[1] / root_size_m).floor() as i64;
+            let view_min_y_m = rcy.saturating_sub(view.root_radius) as f32 * root_size_m;
+            let view_max_y_m =
+                (rcy.saturating_add(view.root_radius).saturating_add(1)) as f32 * root_size_m;
+            let camera_root_y_m = (
+                view.camera_pos[1] - CAMERA_ROOT_VERT_MARGIN_M,
+                view.camera_pos[1] + CAMERA_ROOT_VERT_MARGIN_M,
+            );
+            let active_y = LodContentBounds::union_intervals_in_window(
+                (view_min_y_m, view_max_y_m),
+                [
+                    Some(self.generator.non_uniform_y_bounds_m()),
+                    self.lod_overlay
+                        .dirty_y_bounds_in_range_m(view_min_y_m, view_max_y_m),
+                    Some(camera_root_y_m),
+                ],
+            );
+            LodContentBounds::from_axes(None, active_y, None)
         };
         let overlay = &self.lod_overlay;
         let generator = &self.generator;
         let cam = view.camera_pos;
-        let diff = self.lod_tree.update(view, content, |coord| {
-            overlay.has_dirty_in_node(coord)
-                || generator.lod_may_be_non_uniform(coord)
-                || node_within_camera_local_radius(coord, cam, CAMERA_LOCAL_EDIT_RADIUS_M)
+        let diff = self.lod_tree.update(view, content, |min_m, max_m| {
+            if aabb_within_camera_local_radius(min_m, max_m, cam, CAMERA_LOCAL_EDIT_RADIUS_M)
+                || overlay.has_dirty_in_node(lod_coord_from_box_m(min_m, max_m))
+            {
+                RegionClass::MaybeSurface
+            } else {
+                generator.classify_region(min_m, max_m)
+            }
         });
         let cut_changed = !diff.is_empty();
         if !cut_changed && !force && prev_view.is_some() && prev_focus_chunk == focus_chunk {
@@ -5860,14 +5900,12 @@ mod tests {
             root_radius: 4,
         };
         // 直接把粗视距 Cut 标为已交付，省去测试内昂贵的后台生成。
-        let _ = streamer.lod_tree.update(
-            coarse_view,
-            LodContentBounds {
-                generator_y_m: Some(streamer.generator.non_uniform_y_bounds_m()),
-                edited_y_m: None,
-            },
-            |c| streamer.generator.lod_may_be_non_uniform(c),
-        );
+        let content = streamer.generator.content_bounds();
+        let _ = streamer
+            .lod_tree
+            .update(coarse_view, content, |min_m, max_m| {
+                streamer.generator.classify_region(min_m, max_m)
+            });
         streamer.view = Some(coarse_view);
         let coarse_desired: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
         for lod in coarse_desired {
@@ -5884,14 +5922,11 @@ mod tests {
             quality: LodQuality::Medium,
             ..coarse_view
         };
-        let diff = streamer.lod_tree.update(
-            fine_view,
-            LodContentBounds {
-                generator_y_m: Some(streamer.generator.non_uniform_y_bounds_m()),
-                edited_y_m: None,
-            },
-            |c| streamer.generator.lod_may_be_non_uniform(c),
-        );
+        let diff = streamer
+            .lod_tree
+            .update(fine_view, content, |min_m, max_m| {
+                streamer.generator.classify_region(min_m, max_m)
+            });
         streamer.view = Some(fine_view);
         for lod in diff.removed {
             if streamer.is_delivered(lod) {
