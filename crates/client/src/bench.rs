@@ -310,6 +310,14 @@ impl BenchConfig {
             runner_identity: RunnerIdentity::from_process_env(),
         }
     }
+
+    /// 解析最终基准报告输出路径：显式指定 `--bench-out` 时原样使用，否则回退至 `.local/benchmarks/`。
+    #[must_use]
+    pub(crate) fn resolve_output_path(&self) -> PathBuf {
+        self.output_path
+            .clone()
+            .unwrap_or_else(|| default_bench_report_path(self.profile))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -2403,11 +2411,7 @@ fn finalize_and_emit(
     let mut report = build_report(runner, env, camera_translation, termination);
 
     let (report_path, raw_path) = if runner.config.write_artifacts {
-        let target_path = runner
-            .config
-            .output_path
-            .clone()
-            .unwrap_or_else(|| default_bench_report_path(runner.config.profile));
+        let target_path = runner.config.resolve_output_path();
         let csv_path = derive_raw_csv_path(&target_path);
         report.raw_samples_path = Some(csv_path.display().to_string());
         if let Err(err) =
@@ -3073,13 +3077,17 @@ fn evaluate_validity(
     }
 }
 
-fn default_bench_report_path(profile: BenchProfile) -> PathBuf {
+/// 场景基准产物的默认输出根目录（与 `./saves` 玩家存档目录完全解耦）。
+pub(crate) fn default_bench_output_dir() -> PathBuf {
+    PathBuf::from(".local").join("benchmarks")
+}
+
+/// 生成默认场景基准报告路径：`.local/benchmarks/bench-<profile>-<epoch_ms>.toml`。
+pub(crate) fn default_bench_report_path(profile: BenchProfile) -> PathBuf {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    PathBuf::from("saves")
-        .join("benchmarks")
-        .join(format!("bench-{}-{ms}.toml", profile.as_str()))
+    default_bench_output_dir().join(format!("bench-{}-{ms}.toml", profile.as_str()))
 }
 
 fn derive_raw_csv_path(report_path: &Path) -> PathBuf {
@@ -6574,5 +6582,52 @@ mod tests {
                     .contains_resource::<ExtractedBenchGpuPhaseTag>()
             );
         }
+    }
+
+    #[test]
+    fn default_bench_output_path_uses_local_benchmarks_decoupled_from_saves() {
+        let expected_dir = PathBuf::from(".local").join("benchmarks");
+        assert_eq!(default_bench_output_dir(), expected_dir);
+
+        for profile in [BenchProfile::Quick, BenchProfile::Formal] {
+            let cfg = BenchConfig::for_profile(profile, 4, 48.0);
+            assert_eq!(cfg.output_path, None);
+
+            let report_path = cfg.resolve_output_path();
+            assert_eq!(report_path.parent(), Some(expected_dir.as_path()));
+            let file_name = report_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .expect("utf-8 bench report file name");
+            assert!(
+                file_name.starts_with(&format!("bench-{}-", profile.as_str())),
+                "unexpected default report name: {file_name}"
+            );
+            assert!(
+                file_name.ends_with(".toml"),
+                "unexpected default report ext: {file_name}"
+            );
+            assert!(
+                !report_path
+                    .components()
+                    .any(|c| c.as_os_str() == std::ffi::OsStr::new("saves")),
+                "default bench path must stay decoupled from saves/: {}",
+                report_path.display()
+            );
+
+            let csv_path = derive_raw_csv_path(&report_path);
+            assert_eq!(csv_path.parent(), Some(expected_dir.as_path()));
+            assert!(
+                csv_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.ends_with(".frames.csv"))
+            );
+        }
+
+        let mut custom = BenchConfig::for_profile(BenchProfile::Formal, 4, 48.0);
+        let explicit = PathBuf::from(".local/benchmarks/custom/run.toml");
+        custom.output_path = Some(explicit.clone());
+        assert_eq!(custom.resolve_output_path(), explicit);
     }
 }

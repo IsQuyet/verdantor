@@ -11,7 +11,7 @@ param(
 
     [string]$Binary = "",
 
-    [string]$OutDir = "saves/benchmarks",
+    [string]$OutDir = ".local/benchmarks",
 
     [double]$TimeoutSecs = 0,
 

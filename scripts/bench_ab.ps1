@@ -30,7 +30,7 @@ param(
 
     [double]$TargetDeltaMs = 0.3,
 
-    [string]$OutDir = "saves/benchmarks/ab",
+    [string]$OutDir = ".local/benchmarks/ab",
 
     [double]$TimeoutSecs = 0,
 

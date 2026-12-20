@@ -164,7 +164,7 @@ where
                      --bench-scene             运行固定路线真实 GPU 诚实基准（与交互游玩共用资源配额）并输出结构化报告\n\
                      --bench-profile <mode>    固定路线基准档位（quick 默认快速反馈 | formal 正式验收，默认 quick）\n\
                      --bench-route <route>     场景基准路线（straight 默认直线 | turnaround 384m 往返折返+追赶 | root_jitter ~0.2m 跨根格微震）\n\
-                     --bench-out <path>        指定结构化 TOML 结果文件路径（同目录自动生成 .frames.csv 原始样本）\n\
+                     --bench-out <path>        指定结构化 TOML 结果文件路径（默认写入 .local/benchmarks/，同目录自动生成 .frames.csv 原始样本）\n\
                      --bench-steady-secs <s>   覆盖稳态测量墙钟时长（秒，formal 默认 10.0s，quick 默认 2.0s）\n\
                      --bench-timeout-secs <s>  覆盖受控超时上限（秒，formal 默认 120.0s，quick 默认 45.0s）\n\
                      --bench-expected-res <WxH> 校验实际物理分辨率（Borderless 模式下也可强制核对期望分辨率）\n\
@@ -843,7 +843,6 @@ fn main() -> ExitCode {
     let cam_initial_pos = cam_state.initial_pos;
     let cam_initial_yaw = cam_state.yaw;
     let cam_initial_pitch = cam_state.pitch;
-    let saves_root_for_bench = saves_root.clone();
 
     app.insert_resource(ClearColor(sample_lighting(initial_time.phase).sky_color))
         .insert_resource(GlobalAmbientLight {
@@ -937,13 +936,6 @@ fn main() -> ExitCode {
             runner_identity.runner_id = Some(r);
         }
         let active_seed = app.world().resource::<WorldSyncState>().active_seed();
-        let default_out_dir = saves_root_for_bench.join("benchmarks");
-        let output_path = opts.bench_out.clone().or_else(|| {
-            let ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis());
-            Some(default_out_dir.join(format!("bench-{}-{ms}.toml", profile.as_str())))
-        });
         let mut cfg = BenchConfig::for_profile_and_route(profile, route, lod_max, speed_mps);
         cfg.pipelined_rendering = true;
         cfg.max_throughput = opts.bench_max_throughput;
@@ -969,7 +961,7 @@ fn main() -> ExitCode {
         if let Some(t) = opts.bench_timeout_secs {
             cfg.timeout_secs = t;
         }
-        cfg.output_path = output_path;
+        cfg.output_path = opts.bench_out.clone();
         cfg.runner_identity = runner_identity;
 
         app.add_plugins(BenchPlugin {
@@ -1423,7 +1415,7 @@ mod tests {
             "--bench-profile",
             "formal",
             "--bench-out",
-            "saves/benchmarks/formal.toml",
+            ".local/benchmarks/formal.toml",
             "--bench-steady-secs",
             "12.5",
             "--bench-timeout-secs",
@@ -1444,7 +1436,7 @@ mod tests {
         assert_eq!(formal.bench_profile, Some(BenchProfile::Formal));
         assert_eq!(
             formal.bench_out,
-            Some(PathBuf::from("saves/benchmarks/formal.toml"))
+            Some(PathBuf::from(".local/benchmarks/formal.toml"))
         );
         assert_eq!(formal.bench_steady_secs, Some(12.5));
         assert_eq!(formal.bench_timeout_secs, Some(90.0));
@@ -1572,5 +1564,31 @@ mod tests {
             &resolve_bench_framepace_limiter(opted_in.max_fps),
             &Limiter::from_framerate(90.0)
         ));
+    }
+
+    #[test]
+    fn scene_bench_default_output_is_decoupled_from_saves_dir() {
+        let opts = parse_args_from(["--bench-scene", "--saves-dir", "custom_saves_root"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.saves_dir, Some(PathBuf::from("custom_saves_root")));
+        assert_eq!(opts.bench_out, None);
+
+        let mut cfg = BenchConfig::for_profile_and_route(
+            opts.bench_profile.unwrap_or(BenchProfile::Quick),
+            opts.bench_route.unwrap_or_default(),
+            4,
+            48.0,
+        );
+        cfg.output_path = opts.bench_out.clone();
+        let resolved = cfg.resolve_output_path();
+        assert_eq!(
+            resolved.parent(),
+            Some(crate::bench::default_bench_output_dir().as_path())
+        );
+        assert_eq!(
+            resolved.parent(),
+            Some(Path::new(".local").join("benchmarks").as_path())
+        );
     }
 }
