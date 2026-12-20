@@ -52,7 +52,7 @@ pub use placement::{
 };
 pub use saves::{
     WorldHealth, WorldSummary, create_world_dir, delete_world_dir, list_worlds,
-    next_default_world_name, parse_seed_input, sanitize_world_name,
+    next_default_world_name, parse_seed_input, sanitize_world_name, short_world_name_hash,
 };
 pub use sculpt::{
     MAX_SCULPT_RADIUS, MAX_SCULPT_STRENGTH_LEVEL, SCULPT_STRENGTH_VALUES, SculptContext,

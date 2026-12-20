@@ -13,7 +13,7 @@ use voxel::ChunkCoord;
 use world::{
     ContentRegistry, PlayMode, WorldHealth, WorldSummary, create_world_dir, delete_world_dir,
     list_worlds, load_player_profile, next_default_world_name, parse_seed_input,
-    sanitize_world_name,
+    sanitize_world_name, short_world_name_hash,
 };
 
 use crate::camera::{CameraState, FlyCamera, ViewConfig};
@@ -973,7 +973,7 @@ fn apply_title_action(
                     WorldHealth::Faulted { reason } => {
                         title.error = Some(format!(
                             "Cannot open faulted world '{}': {}",
-                            sanitize_ascii_display(&summary.dir_name),
+                            format_world_dir_display(&summary.dir_name),
                             sanitize_ascii_display(reason),
                         ));
                     }
@@ -1355,7 +1355,7 @@ fn sync_title_ui(
                 }
                 TitleTextSlot::RowName(idx) => {
                     if let Some(w) = title.row_world(idx) {
-                        let clean_name = sanitize_ascii_display(&w.dir_name);
+                        let clean_name = format_world_dir_display(&w.dir_name);
                         if w.is_healthy() {
                             set_text(&mut text, &clean_name);
                             color.0 = TEXT_PRIMARY;
@@ -1395,7 +1395,7 @@ fn sync_title_ui(
                 }
                 TitleTextSlot::DeletePrompt => {
                     if let Some(ref name) = title.pending_delete {
-                        let clean_name = sanitize_ascii_display(name);
+                        let clean_name = format_world_dir_display(name);
                         set_text(&mut text, &format!("Delete \"{clean_name}\"?"));
                     }
                 }
@@ -1475,6 +1475,17 @@ fn sync_title_ui(
         };
         apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
     }
+}
+
+fn format_world_dir_display(dir_name: &str) -> String {
+    if dir_name
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_control())
+    {
+        return dir_name.to_owned();
+    }
+    let clean = sanitize_ascii_display(dir_name);
+    format!("{clean} #{:08x}", short_world_name_hash(dir_name))
 }
 
 fn sanitize_ascii_display(raw: &str) -> String {
@@ -2680,5 +2691,80 @@ mod tests {
             .unwrap();
         assert!(!refreshed.is_healthy());
         assert_eq!(refreshed.fault_reason(), Some("Missing world.redb"));
+    }
+
+    #[test]
+    fn non_ascii_external_world_dirs_display_distinct_hash_in_list_and_delete_prompt() {
+        let label_a = format_world_dir_display("世界甲");
+        let label_b = format_world_dir_display("世界乙");
+        assert!(label_a.is_ascii(), "label_a={label_a}");
+        assert!(label_b.is_ascii(), "label_b={label_b}");
+        assert_ne!(label_a, label_b);
+        assert!(
+            label_a.ends_with(&format!("#{:08x}", short_world_name_hash("世界甲"))),
+            "label_a={label_a}"
+        );
+        assert!(
+            label_b.ends_with(&format!("#{:08x}", short_world_name_hash("世界乙"))),
+            "label_b={label_b}"
+        );
+        assert_eq!(format_world_dir_display("plain-world_1"), "plain-world_1");
+
+        let guard = TempSavesGuard::new("non_ascii_display");
+        let base_reg = ContentRegistry::builtin_core().clone();
+        for (raw_dir, seed) in [("世界甲", 111_u64), ("世界乙", 222_u64)] {
+            let dir = guard.0.join(raw_dir);
+            let mut meta = world::WorldMeta::with_seed(seed);
+            meta.natural_palette = base_reg.natural_palette().to_vec();
+            meta.block_palette = base_reg.block_palette().to_vec();
+            world::WorldStorage::create_new(&dir, meta)
+                .unwrap()
+                .flush_and_shutdown()
+                .unwrap();
+        }
+
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+        let world_count = app.world().resource::<TitleState>().worlds.len();
+        assert_eq!(world_count, 2);
+
+        // 列表渲染出的两行名称均为纯 ASCII 且因确定性短哈希而互不相同。
+        let mut row_names = Vec::new();
+        {
+            let world = app.world_mut();
+            let mut q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in q.iter(world) {
+                assert!(text.0.is_ascii(), "Non-ASCII UI text: {:?}", text.0);
+                if matches!(slot, TitleTextSlot::RowName(0 | 1)) {
+                    row_names.push(text.0.clone());
+                }
+            }
+        }
+        assert_eq!(row_names.len(), 2);
+        assert_ne!(row_names[0], row_names[1]);
+        assert!(row_names.contains(&label_a), "row_names={row_names:?}");
+        assert!(row_names.contains(&label_b), "row_names={row_names:?}");
+
+        // 点击删除第 0 行后，删除确认弹窗文案必须包含对应的短哈希，且确认删除仅移除该目录。
+        let first_dir = app.world().resource::<TitleState>().worlds[0]
+            .dir_name
+            .clone();
+        let expected_prompt = format!("Delete \"{}\"?", format_world_dir_display(&first_dir));
+        click_title(&mut app, TitleAction::DeleteRow(0));
+        {
+            let world = app.world_mut();
+            let mut q = world.query::<(&TitleTextSlot, &Text)>();
+            let prompt = q
+                .iter(world)
+                .find_map(|(slot, text)| {
+                    (*slot == TitleTextSlot::DeletePrompt).then(|| text.0.clone())
+                })
+                .expect("DeletePrompt slot must exist");
+            assert_eq!(prompt, expected_prompt);
+        }
+
+        click_title(&mut app, TitleAction::ConfirmDelete);
+        let remaining = &app.world().resource::<TitleState>().worlds;
+        assert_eq!(remaining.len(), 1);
+        assert_ne!(remaining[0].dir_name, first_dir);
     }
 }
