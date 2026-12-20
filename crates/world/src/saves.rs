@@ -154,14 +154,13 @@ pub fn sanitize_world_name(raw: &str) -> Result<String, String> {
             continue;
         }
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            let needs_sep = pending_space && !slug.is_empty() && !slug.ends_with('-');
-            if slug.len() + usize::from(needs_sep) < MAX_WORLD_NAME_LEN {
-                if needs_sep {
+            if slug.len() < MAX_WORLD_NAME_LEN {
+                if pending_space && !slug.is_empty() && !slug.ends_with('-') {
                     slug.push('-');
                 }
+                pending_space = false;
                 slug.push(ch);
             }
-            pending_space = false;
         } else if ch.is_ascii_whitespace() {
             pending_space = true;
         }
@@ -1524,8 +1523,8 @@ mod tests {
         assert_ne!(mixed_1, cn_a);
         assert_ne!(mixed_1, cn_b);
 
-        // 3. 纯 ASCII 常规名称保持干净可读且不附加哈希；超长纯 ASCII 维持既有截断行为，
-        //    长 ASCII + 非 ASCII 混排仍满足 MAX_WORLD_NAME_LEN 上限。
+        // 3. 纯 ASCII 常规名称保持干净可读且不附加哈希；超长纯 ASCII 严格维持既有截断语义
+        //    （含 63 字节 + 空格词尾边界，不与相邻名称错误折叠），长混排仍满足 MAX_WORLD_NAME_LEN 上限。
         assert_eq!(sanitize_world_name("My World").unwrap(), "My-World");
         assert_eq!(sanitize_world_name("test_1").unwrap(), "test_1");
         let long_ascii = format!("{}a", "x".repeat(MAX_WORLD_NAME_LEN));
@@ -1533,6 +1532,19 @@ mod tests {
             sanitize_world_name(&long_ascii).unwrap(),
             "x".repeat(MAX_WORLD_NAME_LEN)
         );
+        let boundary_space = format!("{} ab", "x".repeat(MAX_WORLD_NAME_LEN - 1));
+        let boundary_direct = format!("{}b", "x".repeat(MAX_WORLD_NAME_LEN - 1));
+        let sanitized_boundary_space = sanitize_world_name(&boundary_space).unwrap();
+        let sanitized_boundary_direct = sanitize_world_name(&boundary_direct).unwrap();
+        assert_eq!(
+            sanitized_boundary_space,
+            format!("{}-a", "x".repeat(MAX_WORLD_NAME_LEN - 1))
+        );
+        assert_eq!(
+            sanitized_boundary_direct,
+            format!("{}b", "x".repeat(MAX_WORLD_NAME_LEN - 1))
+        );
+        assert_ne!(sanitized_boundary_space, sanitized_boundary_direct);
         let long_mixed = format!("{}甲", "a".repeat(MAX_WORLD_NAME_LEN));
         let sanitized_long_mixed = sanitize_world_name(&long_mixed).unwrap();
         assert_eq!(sanitized_long_mixed.len(), MAX_WORLD_NAME_LEN);
@@ -1552,7 +1564,7 @@ mod tests {
             "creating-foo"
         );
 
-        // 5. 创建、列举与删除多个中文/混排世界互相隔离，绝不碰撞或误删另一世界。
+        // 5. 创建、列举与删除这组中文/混排世界样本时各目录互不冲突，且删除不会波及其他世界。
         let root = TempSavesDir::new("non_ascii_crud");
         let reg = ContentRegistry::builtin_core();
         let dir_a = create_world_dir(&root.0, "世界甲", 1001, reg).unwrap();
