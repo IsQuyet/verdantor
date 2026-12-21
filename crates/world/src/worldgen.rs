@@ -1414,28 +1414,42 @@ impl TerrainGenerator {
         (nx0 + fz * (nx1 - nx0)) * amp
     }
 
-    fn coarse_uniform_chunk(&self, oy: i64) -> Option<VoxelSample> {
+    /// 无边带 O(1) 全局高度区间均匀单态快检：仅在 `[min_y, max_incl_y]` 保证全为纯空、纯水或深岩时返回确定性样本。
+    #[inline]
+    pub(crate) fn coarse_uniform_y_range(
+        &self,
+        min_y: i64,
+        max_incl_y: i64,
+    ) -> Option<VoxelSample> {
+        if min_y > max_incl_y {
+            return None;
+        }
         let base = self.config.base_height as f32;
-        let min_y = oy as f32 + 0.5;
-        let max_y = (oy + i64::from(CHUNK_EDGE) - 1) as f32 + 0.5;
+        let min_y_f = min_y as f32 + 0.5;
+        let max_y_f = max_incl_y as f32 + 0.5;
 
-        if min_y >= base + self.max_relief + 2.0 * self.max_normalizer {
-            if oy >= self.config.sea_level {
+        if min_y_f >= base + self.max_relief + 2.0 * self.max_normalizer {
+            if min_y >= self.config.sea_level {
                 return Some(VoxelSample::AIR);
             }
-            if oy + i64::from(CHUNK_EDGE) <= self.config.sea_level {
+            if max_incl_y < self.config.sea_level {
                 return Some(water_sample());
             }
         }
 
-        let rel_min_y = (oy - self.config.base_height) as f32 + 0.5;
-        let rel_max_y = (oy + i64::from(CHUNK_EDGE) - 1 - self.config.base_height) as f32 + 0.5;
+        let rel_min_y = (i128::from(min_y) - i128::from(self.config.base_height)) as f32 + 0.5;
+        let rel_max_y = (i128::from(max_incl_y) - i128::from(self.config.base_height)) as f32 + 0.5;
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
-        if !in_cave_band && max_y <= base - self.max_relief - 4.0 * self.max_normalizer {
+        if !in_cave_band && max_y_f <= base - self.max_relief - 4.0 * self.max_normalizer {
             return Some(self.rock_sample());
         }
         None
+    }
+
+    fn coarse_uniform_chunk(&self, oy: i64) -> Option<VoxelSample> {
+        let max_incl = oy.checked_add(i64::from(CHUNK_EDGE) - 1)?;
+        self.coarse_uniform_y_range(oy, max_incl)
     }
 
     fn eval_height_columns(

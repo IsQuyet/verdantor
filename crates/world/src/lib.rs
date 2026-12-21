@@ -56,15 +56,16 @@ pub use saves::{
 };
 pub use sculpt::{
     MAX_SCULPT_RADIUS, MAX_SCULPT_STRENGTH_LEVEL, SCULPT_STRENGTH_VALUES, SculptContext,
-    SculptMode, SculptOutcome, execute_sdf_sculpt,
+    SculptMode, SculptOutcome, execute_sdf_sculpt, preview_sdf_sculpt,
 };
 pub use storage::{
     ChunkRecordAnomaly, EditTxGuard, StorageStats, WorldMeta, WorldStorage, WorldStorageInspection,
     inspect_world_storage,
 };
 pub use streamer::{
-    AabbCollisionReadiness, MeshSwapBatch, StreamerConfig, ThreadBudget, WorldEvent, WorldStats,
-    WorldStreamer, active_thread_budget, compute_thread_budget, world_worker_threads,
+    AabbCollisionReadiness, ChunkFaultError, MeshSwapBatch, StreamerConfig, ThreadBudget,
+    VdbUndoError, WorldEvent, WorldStats, WorldStreamer, active_thread_budget,
+    compute_thread_budget, world_worker_threads,
 };
 pub use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette, WorldgenScratch};
 

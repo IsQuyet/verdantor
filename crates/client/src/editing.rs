@@ -106,7 +106,7 @@ struct PreviewKey {
     active_slot: usize,
     context: PlacementContext,
     world_edit_epoch: u64,
-    loaded_chunks: usize,
+    vdb_generation: u64,
     chunks_installed_total: u64,
     chunks_unloaded_total: u64,
     registry_epoch: u64,
@@ -519,7 +519,7 @@ fn handle_editing(
             active_slot,
             context,
             world_edit_epoch: edit_state.world_edit_epoch,
-            loaded_chunks: streamer.chunks().len(),
+            vdb_generation: streamer.vdb().generation(),
             chunks_installed_total: sync.chunks_installed_total,
             chunks_unloaded_total: sync.chunks_unloaded_total,
             registry_epoch: edit_state.registry_epoch,
@@ -532,12 +532,7 @@ fn handle_editing(
                 place_normal: hit_normal,
                 context,
             };
-            let preview = preview_placement(
-                streamer.chunks(),
-                player_aabb_opt,
-                &edit_state.registry,
-                &req,
-            );
+            let preview = preview_placement(streamer, player_aabb_opt, &edit_state.registry, &req);
             edit_state.preview_cache.store(cache_key, item_id, preview);
         }
         let preview_cost = edit_state.preview_cache.preview.cost;
@@ -917,7 +912,7 @@ mod tests {
     use bevy::input::touch::TouchPhase;
     use bevy::window::{CursorOptions, WindowResolution};
     use mesher::decode_block_material;
-    use voxel::{BlockId, ChunkData, LocalPos, VoxelSample};
+    use voxel::{BlockId, LocalPos};
     use world::{
         CharacterState, PlacementShape, StreamerConfig, TerrainConfig, TerrainGenerator,
         WorldStreamer,
@@ -954,14 +949,19 @@ mod tests {
     fn placement_guard_blocks_body_overlap_but_allows_floor_below_feet() {
         let reg = ContentRegistry::builtin_core();
         let aabb = PlayerAabb::from_character(&CharacterState::new([8.25, 2.0, 8.25]));
-        let mut chunks = std::collections::HashMap::new();
-        chunks.insert(
-            ChunkCoord::new(0, 0, 0),
-            Arc::new(ChunkData::uniform(VoxelSample::AIR)),
+        let streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig {
+                seed: 1,
+                base_height: -64,
+                relief: 0.0,
+                sea_level: -64,
+                caves: false,
+            }),
+            StreamerConfig::default(),
         );
         let check = |anchor: [i64; 3]| -> u32 {
             preview_placement(
-                &chunks,
+                &streamer,
                 Some(aabb),
                 reg,
                 &PlacementRequest {

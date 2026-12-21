@@ -435,7 +435,7 @@ const fn max_lod_halo_chunk_margins(max_lod: u8) -> (i64, i64) {
 }
 
 /// 枚举 `36³`（自然）与 `34³`（方块）边带可能与指定 L0 块相交的全部 `1..=max_lod` 父级 `LodCoord`。
-fn for_each_affected_lod(coord: ChunkCoord, max_lod: u8, f: impl FnMut(LodCoord)) {
+pub(crate) fn for_each_affected_lod(coord: ChunkCoord, max_lod: u8, f: impl FnMut(LodCoord)) {
     for_each_affected_lod_range(coord, 1, max_lod, f);
 }
 

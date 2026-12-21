@@ -1,4 +1,6 @@
-use std::{collections::HashMap, num::NonZeroU16, sync::Arc};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::{num::NonZeroU16, sync::Arc};
 
 use mesher::SurfaceGeometry;
 use voxel::{
@@ -113,6 +115,7 @@ fn dominant_face_step(n: [f64; 3]) -> [i64; 3] {
     }
 }
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn sample_at(
     chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
@@ -145,24 +148,24 @@ fn has_solid_6neighbor(
     })
 }
 
-/// 直接依据碰撞层已确认的命中形态（`hit.is_block`）定位破坏目标格与外侧放置格。
+/// 直接依据碰撞层已确认的命中形态（`hit.is_block`）经唯一权威体素只读路径定位破坏目标格与外侧放置格。
 #[must_use]
 pub fn pick_voxel_from_hit(
-    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    streamer: &crate::streamer::WorldStreamer,
     hit: RaycastHit,
 ) -> Option<PickedVoxel> {
-    pick_voxel_from_hit_with(|v| sample_at(chunks, v), hit)
+    streamer.pick_voxel_from_hit(hit)
 }
 
-/// 按已确认的命中形态（`is_block`）定位射线命中点的破坏目标格与外侧放置格，不再二次反猜邻近硬方块。
+/// 按已确认的命中形态（`is_block`）经唯一权威体素只读路径定位射线命中点的破坏目标格与外侧放置格，不再二次反猜邻近硬方块。
 #[must_use]
 pub fn pick_voxel(
-    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    streamer: &crate::streamer::WorldStreamer,
     hit_point: [f32; 3],
     hit_normal: [f32; 3],
     is_block: bool,
 ) -> Option<PickedVoxel> {
-    pick_voxel_with(|v| sample_at(chunks, v), hit_point, hit_normal, is_block)
+    streamer.pick_voxel(hit_point, hit_normal, is_block)
 }
 
 #[must_use]
@@ -868,8 +871,13 @@ mod tests {
         chunks.insert(cc, slope_chunk);
 
         let slope_hit_m = [10.45 * VOXEL_SIZE_METERS, 10.65 * VOXEL_SIZE_METERS, 8.25];
-        let slope_picked = pick_voxel(&chunks, slope_hit_m, [-0.707, 0.707, 0.0], false)
-            .expect("斜坡必须锁定破坏与放置格");
+        let slope_picked = pick_voxel_with(
+            |v| sample_at(&chunks, v),
+            slope_hit_m,
+            [-0.707, 0.707, 0.0],
+            false,
+        )
+        .expect("斜坡必须锁定破坏与放置格");
         assert!(!slope_picked.is_block);
         assert!(
             sample_at(&chunks, slope_picked.break_coord)

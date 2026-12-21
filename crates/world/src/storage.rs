@@ -17,7 +17,7 @@ use redb::{
     CompactionMode, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable,
     ReadableTableMetadata, TableDefinition,
 };
-use voxel::{ChunkCoord, ChunkData};
+use voxel::{ChunkCoord, ChunkData, VoxelSample};
 
 use crate::{content::ContentRegistry, inventory::PlayerProfile, worldgen::TerrainConfig};
 
@@ -1575,6 +1575,71 @@ impl WorldStorage {
             coords.dedup();
         }
         coords
+    }
+
+    /// 无副作用只读窥探一批历史脏块中当前已为有效均匀单态的记录（不改写 `faulted_chunks` / `verified_coords`）。
+    ///
+    /// 混合块、损坏块或不可读块均不写入结果映射，确保调用方保守保留活跃脏索引且不改变既有延迟故障传播语义。
+    pub(crate) fn peek_uniform_chunks(
+        &self,
+        coords: &[ChunkCoord],
+    ) -> HashMap<ChunkCoord, VoxelSample> {
+        let mut out = HashMap::new();
+        if coords.is_empty() {
+            return out;
+        }
+        let mut disk_lookup = Vec::new();
+        {
+            let pending_state = self.shared.lock().ok();
+            let faulted_guard = self.disk.read().ok();
+            for &coord in coords {
+                if faulted_guard
+                    .as_ref()
+                    .is_some_and(|d| d.faulted_chunks.contains_key(&coord))
+                {
+                    continue;
+                }
+                if let Some(chunk) = pending_state.as_ref().and_then(|state| {
+                    state.pending.iter().rev().find_map(|batch| {
+                        batch
+                            .chunks
+                            .iter()
+                            .rev()
+                            .find_map(|(c, ch)| (*c == coord).then(|| Arc::clone(ch)))
+                    })
+                }) {
+                    if let Some(uni) = chunk.uniform_value() {
+                        out.insert(coord, uni);
+                    }
+                    continue;
+                }
+                if faulted_guard
+                    .as_ref()
+                    .is_some_and(|d| d.known_coords.contains(&coord))
+                {
+                    disk_lookup.push(coord);
+                }
+            }
+        }
+        if disk_lookup.is_empty() {
+            return out;
+        }
+        if let Ok(db_guard) = self.db.read()
+            && let Some(db) = db_guard.as_ref()
+            && let Ok(read_txn) = db.begin_read()
+            && let Ok(table) = read_txn.open_table(CHUNK_DIFFS_TABLE)
+        {
+            for coord in disk_lookup {
+                let key = encode_chunk_key(coord);
+                if let Ok(Some(value)) = table.get(&key)
+                    && let Ok(chunk) = decode_chunk_record(coord, value.value())
+                    && let Some(uni) = chunk.uniform_value()
+                {
+                    out.insert(coord, uni);
+                }
+            }
+        }
+        out
     }
 
     #[must_use]

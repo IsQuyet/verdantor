@@ -11,7 +11,7 @@ use crate::{
     character::{CHARACTER_HEIGHT, CHARACTER_RADIUS, CharacterState},
     collision::VOXEL_SIZE_METERS,
     content::{ContentRegistry, ItemDef, MaterialForm},
-    edit::{BLOCK_AIR, EditOutcome, block_dirty_chunks, natural_dirty_chunks, sample_at},
+    edit::{BLOCK_AIR, EditOutcome, block_dirty_chunks, natural_dirty_chunks},
     inventory::{ItemInstance, PlayMode, SpatialInventory},
     sculpt::{SculptContext, SculptMode, default_sculpt_radius, default_sculpt_strength},
     storage::EditTxGuard,
@@ -775,15 +775,17 @@ fn voxel_overlaps_player_aabb(voxel: [i64; 3], aabb: PlayerAabb) -> bool {
 }
 
 #[inline]
-fn is_placeable_air(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, coord: [i64; 3]) -> bool {
-    sample_at(chunks, coord)
-        .is_some_and(|sample| sample.block == BLOCK_AIR && !sample.natural.is_inside())
+fn is_placeable_air(
+    sample: &mut impl FnMut([i64; 3]) -> Option<VoxelSample>,
+    coord: [i64; 3],
+) -> bool {
+    sample(coord).is_some_and(|s| s.block == BLOCK_AIR && !s.natural.is_inside())
 }
 
-/// 预览统一多形状建造：剔除未加载区、已有硬方块、已有自然实体与玩家碰撞重叠格，返回离散逻辑体素成本。
+/// 预览统一多形状建造：经唯一权威体素只读路径取样，剔除故障块、已有硬方块、已有自然实体与玩家碰撞重叠格，返回离散逻辑体素成本。
 #[must_use]
 pub fn preview_placement(
-    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    streamer: &WorldStreamer,
     player_aabb_opt: Option<PlayerAabb>,
     content: &ContentRegistry,
     req: &PlacementRequest,
@@ -809,10 +811,12 @@ pub fn preview_placement(
     }
 
     let candidates = generate_shape_voxels(req.anchor, req.place_normal, req.context);
+    let mut cold_cache = None;
+    let mut sample = |v: [i64; 3]| streamer.sample_voxel_with_cache(v, &mut cold_cache);
     let effective_voxels: Vec<[i64; 3]> = candidates
         .into_iter()
         .filter(|&v| {
-            is_placeable_air(chunks, v)
+            is_placeable_air(&mut sample, v)
                 && player_aabb_opt.is_none_or(|aabb| !voxel_overlaps_player_aabb(v, aabb))
         })
         .collect();
@@ -1068,22 +1072,32 @@ pub fn execute_placement_transaction(
         },
     };
 
-    let preview = preview_placement(streamer.chunks(), player_aabb_opt, content, req);
-    if preview.cost == 0 {
+    let preview = preview_placement(streamer, player_aabb_opt, content, req);
+    // 权威只读预览与既有 L0 可写资格边界显式分离（L0 写入拦截将在下游 ISQ-101 解除）。
+    let writable_voxels: Vec<[i64; 3]> = preview
+        .effective_voxels
+        .into_iter()
+        .filter(|&v| {
+            let cc = ChunkCoord::from_world_voxel(v[0], v[1], v[2]);
+            streamer.chunks().contains_key(&cc)
+        })
+        .collect();
+    let writable_cost = writable_voxels.len() as u32;
+    if writable_cost == 0 {
         return PlacementOutcome::NothingToPlace;
     }
 
     if play_mode == PlayMode::Survival {
         let available = inventory.total_count(&req.item_id);
-        if available < preview.cost {
+        if available < writable_cost {
             return PlacementOutcome::InsufficientResources {
-                needed: preview.cost,
+                needed: writable_cost,
                 available,
             };
         }
     }
 
-    let batch = build_batch_edits(streamer, &preview.effective_voxels, material);
+    let batch = build_batch_edits(streamer, &writable_voxels, material);
     let edit_outcome = streamer.commit_chunk_batch(
         batch.modified_chunks,
         batch.dirty_set,
@@ -1114,6 +1128,7 @@ mod tests {
     use voxel::ChunkIndex;
 
     use super::*;
+    use crate::edit::sample_at;
     use crate::{
         MoveOutcome, PlayerProfile, StreamerConfig, TerrainConfig, TerrainGenerator, WorldMeta,
         WorldStorage,
@@ -1352,7 +1367,7 @@ mod tests {
             place_normal: hit_normal,
             context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Sphere, 1, 0),
         };
-        let preview = preview_placement(streamer.chunks(), None, reg, &sphere_req);
+        let preview = preview_placement(&streamer, None, reg, &sphere_req);
         assert!(preview.cost >= 1 && preview.cost <= 7);
         assert_eq!(preview.cost as usize, preview.effective_voxels.len());
         for &v in &preview.effective_voxels {
@@ -1448,7 +1463,7 @@ mod tests {
             wall_anchor[2] as f32 * VOXEL_SIZE_METERS + 0.25,
         ];
         let aabb = PlayerAabb::from_character(&CharacterState::new(char_feet));
-        let wall_preview = preview_placement(streamer.chunks(), Some(aabb), reg, &block_wall_req);
+        let wall_preview = preview_placement(&streamer, Some(aabb), reg, &block_wall_req);
         // 玩家站立在 wall_anchor 处挡住了 2 格高度，仅剩右侧 2 格有效！
         assert_eq!(wall_preview.cost, 2);
         assert_eq!(inv.add_item("core:brick", 2, reg), 0);
@@ -1728,7 +1743,7 @@ active_slot = 8
             context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Slab, 2, 0)
                 .with_natural_mode(NaturalPlacementMode::Adaptive),
         };
-        let adp_preview = preview_placement(streamer.chunks(), None, reg, &adp_req);
+        let adp_preview = preview_placement(&streamer, None, reg, &adp_req);
         assert!((1..=4).contains(&adp_preview.cost));
         let mut inv = SpatialInventory::default();
         assert_eq!(inv.add_item("core:soil", 16, reg), 0);
@@ -1806,7 +1821,7 @@ active_slot = 8
             context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Sphere, 1, 0)
                 .with_natural_mode(NaturalPlacementMode::Flatten),
         };
-        let flat_preview = preview_placement(streamer.chunks(), None, reg, &flat_req);
+        let flat_preview = preview_placement(&streamer, None, reg, &flat_req);
         assert_eq!(flat_preview.cost, 7);
         assert_eq!(inv.add_item("core:rock", 7, reg), 0);
         assert!(matches!(

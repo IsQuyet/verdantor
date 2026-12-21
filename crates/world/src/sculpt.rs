@@ -8,7 +8,7 @@ use voxel::{ChunkCoord, ChunkData, LocalPos, NaturalSample, VoxelSample};
 
 use crate::{
     content::ContentRegistry,
-    edit::{BLOCK_AIR, CARDINAL_OFFSETS, EditOutcome, natural_dirty_chunks, sample_at},
+    edit::{BLOCK_AIR, CARDINAL_OFFSETS, EditOutcome, natural_dirty_chunks},
     streamer::WorldStreamer,
 };
 
@@ -153,6 +153,55 @@ pub struct SculptOutcome {
     pub edit_outcome: EditOutcome,
 }
 
+/// 经唯一权威体素只读路径计算 SDF 几何塑形的候选自然体素变更（与视觉 `L0` 驻留表解耦）。
+#[must_use]
+pub fn preview_sdf_sculpt(
+    streamer: &WorldStreamer,
+    center: [i64; 3],
+    mode: SculptMode,
+    radius: u8,
+    strength: f32,
+) -> Vec<([i64; 3], NaturalSample)> {
+    if radius == 0 || !strength.is_finite() || strength <= 0.0 {
+        return Vec::new();
+    }
+    let r = i64::from(radius.min(MAX_SCULPT_RADIUS));
+    let strength = strength.clamp(0.0, 1.0);
+    let r2 = r * r;
+
+    let mut cold_cache = None;
+    let mut edits: Vec<([i64; 3], NaturalSample)> = Vec::with_capacity(33);
+    for dz in -r..=r {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dy * dy + dz * dz > r2 {
+                    continue;
+                }
+                let coord = [center[0] + dx, center[1] + dy, center[2] + dz];
+                let Some(old) = streamer.sample_voxel_with_cache(coord, &mut cold_cache) else {
+                    continue;
+                };
+                if old.block != BLOCK_AIR {
+                    continue;
+                }
+                let Some(new_nat) = compute_sculpted_sample(
+                    |c| streamer.sample_voxel_with_cache(c, &mut cold_cache),
+                    coord,
+                    old.natural,
+                    mode,
+                    strength,
+                ) else {
+                    continue;
+                };
+                if new_nat != old.natural {
+                    edits.push((coord, new_nat));
+                }
+            }
+        }
+    }
+    edits
+}
+
 /// 执行独立零套利 SDF 几何塑形：严格保持所有格点 `is_inside()`、`NaturalId` 与 `BlockId` 100% 不变。
 pub fn execute_sdf_sculpt(
     streamer: &mut WorldStreamer,
@@ -161,45 +210,15 @@ pub fn execute_sdf_sculpt(
     radius: u8,
     strength: f32,
 ) -> SculptOutcome {
-    if radius == 0 || !strength.is_finite() || strength <= 0.0 {
-        return SculptOutcome::default();
-    }
-    let r = i64::from(radius.min(MAX_SCULPT_RADIUS));
-    let strength = strength.clamp(0.0, 1.0);
-    let r2 = r * r;
-
-    let mut edits: Vec<([i64; 3], NaturalSample)> = Vec::with_capacity(33);
-    {
-        let chunks = streamer.chunks();
-        for dz in -r..=r {
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    if dx * dx + dy * dy + dz * dz > r2 {
-                        continue;
-                    }
-                    let coord = [center[0] + dx, center[1] + dy, center[2] + dz];
-                    let Some(old) = sample_at(chunks, coord) else {
-                        continue;
-                    };
-                    if old.block != BLOCK_AIR {
-                        continue;
-                    }
-                    let Some(new_nat) = compute_sculpted_sample(
-                        |c| streamer.sample_voxel(c),
-                        coord,
-                        old.natural,
-                        mode,
-                        strength,
-                    ) else {
-                        continue;
-                    };
-                    if new_nat != old.natural {
-                        edits.push((coord, new_nat));
-                    }
-                }
-            }
-        }
-    }
+    let candidates = preview_sdf_sculpt(streamer, center, mode, radius, strength);
+    // 权威只读候选计算与既有 L0 可写资格边界显式分离（L0 写入拦截将在下游 ISQ-101 解除）。
+    let edits: Vec<([i64; 3], NaturalSample)> = candidates
+        .into_iter()
+        .filter(|&(coord, _)| {
+            let cc = ChunkCoord::from_world_voxel(coord[0], coord[1], coord[2]);
+            streamer.chunks().contains_key(&cc)
+        })
+        .collect();
 
     if edits.is_empty() {
         return SculptOutcome::default();
@@ -336,6 +355,7 @@ mod tests {
     use voxel::{BlockId, ChunkIndex, NaturalId};
 
     use super::*;
+    use crate::edit::sample_at;
     use crate::{
         MaterialForm, PlacementContext, PlacementRequest, PlacementShape, PlayMode,
         SpatialInventory, StreamerConfig, TerrainConfig, TerrainGenerator, VOXEL_SIZE_METERS,

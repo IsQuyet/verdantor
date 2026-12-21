@@ -249,6 +249,41 @@ pub enum WorldEvent {
     LightUnloaded(ChunkCoord),
 }
 
+/// 权威体素目录操作遇到不可读故障区块时的显式错误（绝不静默伪装为空提交或编造体素值）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkFaultError {
+    pub coord: ChunkCoord,
+    pub reason: String,
+}
+
+impl std::fmt::Display for ChunkFaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "chunk {:?} faulted: {}", self.coord, self.reason)
+    }
+}
+
+impl std::error::Error for ChunkFaultError {}
+
+/// `WorldStreamer::apply_vdb_undo` 的显式错误语义：严格区分真实撤销冲突与区块存储/读取故障。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VdbUndoError {
+    /// 撤销记录与卷实例不匹配或目标体素已被后续编辑修改。
+    Conflict(UndoConflict),
+    /// 目标区块处于不可读故障态（磁盘损坏或 I/O 读取失败），整批拒绝且保持零修改。
+    ChunkFaulted(ChunkFaultError),
+}
+
+impl std::fmt::Display for VdbUndoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(conflict) => write!(f, "vdb undo conflict: {conflict:?}"),
+            Self::ChunkFaulted(err) => write!(f, "vdb undo blocked by {err}"),
+        }
+    }
+}
+
+impl std::error::Error for VdbUndoError {}
+
 /// 流式调度参数（`max_lod = 0` 退化为纯 L0 模式）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamerConfig {
@@ -440,29 +475,20 @@ impl WorldStreamer {
     ) -> Self {
         let mut streamer = Self::new(generator, config);
         let stored_coords = storage.dirty_coords();
+        let uniform_stored = storage.peek_uniform_chunks(&stored_coords);
         let mut active_stored = Vec::new();
         for &coord in &stored_coords {
             streamer.persisted_dirty.insert(coord);
-            if let Some(baseline) = streamer.generator.classify_chunk_uniform(coord) {
-                match storage.load_chunk(coord) {
-                    Ok(Some(chunk)) if chunk.uniform_value() == Some(baseline) => {
-                        // 持久化记录已与程序化均匀基线一致：保留历史脏索引，但不注册为活跃未折叠表面。
-                    }
-                    Ok(Some(_)) => {
-                        streamer.active_dirty_l0.insert(coord);
-                        active_stored.push(coord);
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        streamer.faulted_chunks.insert(coord, err.to_string());
-                        streamer.active_dirty_l0.insert(coord);
-                        active_stored.push(coord);
-                    }
-                }
-            } else {
-                streamer.active_dirty_l0.insert(coord);
-                active_stored.push(coord);
+            // 与运行时折叠共用同一基线判据：若持久化记录已为与程序化基线完全一致的均匀态，
+            // 则仅保留历史持久化脏索引，不注册为活跃未折叠表面。
+            if uniform_stored
+                .get(&coord)
+                .is_some_and(|&uni| streamer.uniform_matches_baseline(coord, uni))
+            {
+                continue;
             }
+            streamer.active_dirty_l0.insert(coord);
+            active_stored.push(coord);
         }
         streamer
             .lod_overlay
@@ -666,7 +692,7 @@ impl WorldStreamer {
         self.sample_voxel_with_cache(world_voxel, &mut cold_cache)
     }
 
-    fn sample_voxel_with_cache(
+    pub(crate) fn sample_voxel_with_cache(
         &self,
         world_voxel: [i64; 3],
         cold_cache: &mut Option<(ChunkCoord, Option<Arc<ChunkData>>)>,
@@ -744,10 +770,21 @@ impl WorldStreamer {
             out.clear();
             return true;
         }
+        let min_i128 = [
+            i128::from(min_voxel[0]),
+            i128::from(min_voxel[1]),
+            i128::from(min_voxel[2]),
+        ];
+        let max_excl = [
+            min_i128[0] + i128::from(dims[0]),
+            min_i128[1] + i128::from(dims[1]),
+            min_i128[2] + i128::from(dims[2]),
+        ];
+        let max_valid_i128 = i128::from(i64::MAX);
         let max_incl = [
-            min_voxel[0].saturating_add(i64::from(dims[0]) - 1),
-            min_voxel[1].saturating_add(i64::from(dims[1]) - 1),
-            min_voxel[2].saturating_add(i64::from(dims[2]) - 1),
+            (max_excl[0] - 1).min(max_valid_i128) as i64,
+            (max_excl[1] - 1).min(max_valid_i128) as i64,
+            (max_excl[2] - 1).min(max_valid_i128) as i64,
         ];
         let cmin = ChunkCoord::from_world_voxel(min_voxel[0], min_voxel[1], min_voxel[2]);
         let cmax = ChunkCoord::from_world_voxel(max_incl[0], max_incl[1], max_incl[2]);
@@ -774,11 +811,7 @@ impl WorldStreamer {
             self.vdb.read_box(min_voxel, dst_dims, out);
             return true;
         }
-        let max_excl = [
-            min_voxel[0].saturating_add(i64::from(dims[0])),
-            min_voxel[1].saturating_add(i64::from(dims[1])),
-            min_voxel[2].saturating_add(i64::from(dims[2])),
-        ];
+        let chunk_edge_i128 = i128::from(CHUNK_EDGE);
         for cz in cmin.z..=cmax.z {
             for cy in cmin.y..=cmax.y {
                 for cx in cmin.x..=cmax.x {
@@ -787,20 +820,24 @@ impl WorldStreamer {
                         out.clear();
                         return false;
                     };
-                    let Some(origin) = cc.origin_voxel() else {
-                        out.clear();
-                        return false;
-                    };
+                    let origin = [
+                        i128::from(cc.x) << voxel::CHUNK_SHIFT,
+                        i128::from(cc.y) << voxel::CHUNK_SHIFT,
+                        i128::from(cc.z) << voxel::CHUNK_SHIFT,
+                    ];
                     let ov_min = [
-                        min_voxel[0].max(origin[0]),
-                        min_voxel[1].max(origin[1]),
-                        min_voxel[2].max(origin[2]),
+                        min_i128[0].max(origin[0]),
+                        min_i128[1].max(origin[1]),
+                        min_i128[2].max(origin[2]),
                     ];
                     let ov_max = [
-                        max_excl[0].min(origin[0] + i64::from(CHUNK_EDGE)),
-                        max_excl[1].min(origin[1] + i64::from(CHUNK_EDGE)),
-                        max_excl[2].min(origin[2] + i64::from(CHUNK_EDGE)),
+                        max_excl[0].min(origin[0] + chunk_edge_i128),
+                        max_excl[1].min(origin[1] + chunk_edge_i128),
+                        max_excl[2].min(origin[2] + chunk_edge_i128),
                     ];
+                    if ov_min[0] >= ov_max[0] || ov_min[1] >= ov_max[1] || ov_min[2] >= ov_max[2] {
+                        continue;
+                    }
                     let src_min = [
                         (ov_min[0] - origin[0]) as u8,
                         (ov_min[1] - origin[1]) as u8,
@@ -812,9 +849,9 @@ impl WorldStreamer {
                         (ov_max[2] - ov_min[2]) as u8,
                     ];
                     let dst_off = [
-                        (ov_min[0] - min_voxel[0]) as usize,
-                        (ov_min[1] - min_voxel[1]) as usize,
-                        (ov_min[2] - min_voxel[2]) as usize,
+                        (ov_min[0] - min_i128[0]) as usize,
+                        (ov_min[1] - min_i128[1]) as usize,
+                        (ov_min[2] - min_i128[2]) as usize,
                     ];
                     chunk.read_box_overlap(src_min, span, dst_off, dst_dims, out);
                 }
@@ -838,7 +875,7 @@ impl WorldStreamer {
         self.query_box_summary(origin, [u32::from(CHUNK_EDGE); 3])
     }
 
-    /// 查询轴对齐体素盒 `[min_voxel, min_voxel + dims)` 的权威单态与活跃位摘要（统一合并内存目录、冷持久化与程序化基线）。
+    /// 查询轴对齐体素盒 `[min_voxel, min_voxel + dims)` 的权威精确单态与活跃位摘要（热/冷/程序化路径口径严格一致）。
     #[must_use]
     pub fn query_box_summary(&self, min_voxel: [i64; 3], dims: [u32; 3]) -> RegionSummary {
         if dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
@@ -849,10 +886,12 @@ impl WorldStreamer {
             i128::from(min_voxel[1]) + i128::from(dims[1]),
             i128::from(min_voxel[2]) + i128::from(dims[2]),
         ];
+        let max_valid_excl = i128::from(i64::MAX) + 1;
+        let out_of_world_air = max_excl.iter().any(|&v| v > max_valid_excl);
         let max_incl = [
-            (max_excl[0] - 1).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
-            (max_excl[1] - 1).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
-            (max_excl[2] - 1).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            (max_excl[0] - 1).min(i128::from(i64::MAX)) as i64,
+            (max_excl[1] - 1).min(i128::from(i64::MAX)) as i64,
+            (max_excl[2] - 1).min(i128::from(i64::MAX)) as i64,
         ];
         let cmin = ChunkCoord::from_world_voxel(min_voxel[0], min_voxel[1], min_voxel[2]);
         let cmax = ChunkCoord::from_world_voxel(max_incl[0], max_incl[1], max_incl[2]);
@@ -885,33 +924,38 @@ impl WorldStreamer {
         }
 
         let emissive = self.vdb.emissive_rules();
-        let vs = crate::collision::VOXEL_SIZE_METERS;
-        let min_m = [
-            min_voxel[0] as f32 * vs,
-            min_voxel[1] as f32 * vs,
-            min_voxel[2] as f32 * vs,
-        ];
-        let max_m = [
-            max_excl[0] as f32 * vs,
-            max_excl[1] as f32 * vs,
-            max_excl[2] as f32 * vs,
-        ];
-        let base_class = self.generator.classify_region(min_m, max_m);
-        let mut base_uniform = self.generator.uniform_sample_for_class(base_class);
-        if base_uniform.is_none() && chunk_count == 1 {
-            base_uniform = self.generator.classify_chunk_uniform(cmin);
+        let mut base_uniform = self
+            .generator
+            .coarse_uniform_y_range(min_voxel[1], max_incl[1]);
+        if base_uniform.is_none() && !out_of_world_air {
+            let vs = crate::collision::VOXEL_SIZE_METERS;
+            let min_m = [
+                min_voxel[0] as f32 * vs,
+                min_voxel[1] as f32 * vs,
+                min_voxel[2] as f32 * vs,
+            ];
+            let max_m = [
+                max_excl[0] as f32 * vs,
+                max_excl[1] as f32 * vs,
+                max_excl[2] as f32 * vs,
+            ];
+            base_uniform = self
+                .generator
+                .uniform_sample_for_class(self.generator.classify_region(min_m, max_m));
         }
 
         let active_hits = self.intersecting_active_dirty(cmin, cmax);
         let has_faulted = self.has_faulted_in_chunk_box(cmin, cmax);
 
         if let Some(base_sample) = base_uniform {
+            let mut acc: Option<RegionSummary> = out_of_world_air.then_some(RegionSummary::EMPTY);
             if active_hits.is_empty() && !has_faulted {
-                return RegionSummary::from_uniform(base_sample, emissive);
+                let uni = RegionSummary::from_uniform(base_sample, emissive);
+                return acc.map_or(uni, |prev| prev.merge(uni));
             }
-            let mut acc: Option<RegionSummary> = None;
             if (active_hits.len() as u128) < chunk_count {
-                acc = Some(RegionSummary::from_uniform(base_sample, emissive));
+                let uni = RegionSummary::from_uniform(base_sample, emissive);
+                acc = Some(acc.map_or(uni, |prev| prev.merge(uni)));
             }
             if has_faulted {
                 let fault_summary = RegionSummary {
@@ -927,24 +971,55 @@ impl WorldStreamer {
             return acc.unwrap_or(RegionSummary::EMPTY);
         }
 
-        if chunk_count == 1 && !has_faulted {
-            return self.query_chunk_subbox_summary(cmin, min_voxel, max_excl);
-        }
+        let full_flags = if emissive.is_empty() {
+            SummaryFlags::FLUID_ACTIVE
+        } else {
+            SummaryFlags::FLUID_ACTIVE.union(SummaryFlags::EMISSIVE)
+        };
+        let mut acc: Option<RegionSummary> = out_of_world_air.then_some(RegionSummary::EMPTY);
+        let chunk_edge_i128 = i128::from(CHUNK_EDGE);
+        let clamped_max_excl = [
+            max_excl[0].min(max_valid_excl),
+            max_excl[1].min(max_valid_excl),
+            max_excl[2].min(max_valid_excl),
+        ];
 
-        let mut flags = self.procedural_maybe_surface_flags(min_voxel[1], emissive);
-        flags = flags.union(self.vdb.query_box_summary(min_voxel, dims).flags);
-        for cc in active_hits {
-            if !self.vdb_present.contains(&cc) {
-                flags = flags.union(
-                    self.query_chunk_subbox_summary(cc, min_voxel, max_excl)
-                        .flags,
-                );
+        'outer: for cy in cmin.y..=cmax.y {
+            let slice_oy = i128::from(cy) << voxel::CHUNK_SHIFT;
+            let slice_min_y = i128::from(min_voxel[1]).max(slice_oy) as i64;
+            let slice_max_incl_y = (clamped_max_excl[1].min(slice_oy + chunk_edge_i128) - 1) as i64;
+            if let Some(slice_uni) = self
+                .generator
+                .coarse_uniform_y_range(slice_min_y, slice_max_incl_y)
+                && !active_hits.iter().any(|c| c.y == cy)
+                && !self.has_faulted_in_chunk_box(
+                    ChunkCoord::new(cmin.x, cy, cmin.z),
+                    ChunkCoord::new(cmax.x, cy, cmax.z),
+                )
+            {
+                let sub = RegionSummary::from_uniform(slice_uni, emissive);
+                acc = Some(acc.map_or(sub, |prev| prev.merge(sub)));
+                if acc
+                    .is_some_and(|s| s.state == RegionState::Mixed && s.flags.contains(full_flags))
+                {
+                    break 'outer;
+                }
+                continue;
+            }
+            for cz in cmin.z..=cmax.z {
+                for cx in cmin.x..=cmax.x {
+                    let cc = ChunkCoord::new(cx, cy, cz);
+                    let sub = self.query_chunk_subbox_summary(cc, min_voxel, clamped_max_excl);
+                    acc = Some(acc.map_or(sub, |prev| prev.merge(sub)));
+                    if acc.is_some_and(|s| {
+                        s.state == RegionState::Mixed && s.flags.contains(full_flags)
+                    }) {
+                        break 'outer;
+                    }
+                }
             }
         }
-        RegionSummary {
-            state: RegionState::Mixed,
-            flags,
-        }
+        acc.unwrap_or(RegionSummary::EMPTY)
     }
 
     fn intersecting_active_dirty(&self, cmin: ChunkCoord, cmax: ChunkCoord) -> Vec<ChunkCoord> {
@@ -1005,18 +1080,21 @@ impl WorldStreamer {
                 flags: SummaryFlags::NONE,
             };
         }
-        let Some(origin) = cc.origin_voxel() else {
-            return RegionSummary::EMPTY;
-        };
+        let origin = [
+            i128::from(cc.x) << voxel::CHUNK_SHIFT,
+            i128::from(cc.y) << voxel::CHUNK_SHIFT,
+            i128::from(cc.z) << voxel::CHUNK_SHIFT,
+        ];
+        let chunk_edge_i128 = i128::from(CHUNK_EDGE);
         let ov_min = [
-            i128::from(min_voxel[0]).max(i128::from(origin[0])),
-            i128::from(min_voxel[1]).max(i128::from(origin[1])),
-            i128::from(min_voxel[2]).max(i128::from(origin[2])),
+            i128::from(min_voxel[0]).max(origin[0]),
+            i128::from(min_voxel[1]).max(origin[1]),
+            i128::from(min_voxel[2]).max(origin[2]),
         ];
         let ov_max = [
-            max_excl[0].min(i128::from(origin[0]) + i128::from(CHUNK_EDGE)),
-            max_excl[1].min(i128::from(origin[1]) + i128::from(CHUNK_EDGE)),
-            max_excl[2].min(i128::from(origin[2]) + i128::from(CHUNK_EDGE)),
+            max_excl[0].min(origin[0] + chunk_edge_i128),
+            max_excl[1].min(origin[1] + chunk_edge_i128),
+            max_excl[2].min(origin[2] + chunk_edge_i128),
         ];
         if ov_min[0] >= ov_max[0] || ov_min[1] >= ov_max[1] || ov_min[2] >= ov_max[2] {
             return RegionSummary::EMPTY;
@@ -1030,58 +1108,93 @@ impl WorldStreamer {
             ];
             return self.vdb.query_box_summary(sub_origin, sub_dims);
         }
-        let Some(chunk) = self.sample_chunk(cc) else {
-            return RegionSummary {
-                state: RegionState::Mixed,
-                flags: SummaryFlags::NONE,
-            };
-        };
+        let emissive = self.vdb.emissive_rules();
         let local_min = [
-            (ov_min[0] - i128::from(origin[0])) as u8,
-            (ov_min[1] - i128::from(origin[1])) as u8,
-            (ov_min[2] - i128::from(origin[2])) as u8,
+            (ov_min[0] - origin[0]) as u8,
+            (ov_min[1] - origin[1]) as u8,
+            (ov_min[2] - origin[2]) as u8,
         ];
         let local_max = [
-            (ov_max[0] - i128::from(origin[0])) as u8,
-            (ov_max[1] - i128::from(origin[1])) as u8,
-            (ov_max[2] - i128::from(origin[2])) as u8,
+            (ov_max[0] - origin[0]) as u8,
+            (ov_max[1] - origin[1]) as u8,
+            (ov_max[2] - origin[2]) as u8,
         ];
-        RegionSummary::from_chunk_subbox(&chunk, local_min, local_max, self.vdb.emissive_rules())
+        if let Some(storage) = self.storage.as_deref() {
+            match storage.load_chunk(cc) {
+                Ok(Some(chunk)) => {
+                    return RegionSummary::from_chunk_subbox(
+                        &chunk, local_min, local_max, emissive,
+                    );
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    return RegionSummary {
+                        state: RegionState::Mixed,
+                        flags: SummaryFlags::NONE,
+                    };
+                }
+            }
+        }
+        if let Some(uni) = self
+            .generator
+            .coarse_uniform_y_range(ov_min[1] as i64, (ov_max[1] - 1) as i64)
+        {
+            return RegionSummary::from_uniform(uni, emissive);
+        }
+        let sub_vol = (ov_max[0] - ov_min[0])
+            .saturating_mul(ov_max[1] - ov_min[1])
+            .saturating_mul(ov_max[2] - ov_min[2]);
+        if sub_vol <= 4096 {
+            let mut acc: Option<RegionSummary> = None;
+            for wz in (ov_min[2] as i64)..=(ov_max[2] - 1) as i64 {
+                for wy in (ov_min[1] as i64)..=(ov_max[1] - 1) as i64 {
+                    for wx in (ov_min[0] as i64)..=(ov_max[0] - 1) as i64 {
+                        let s = self.generator.sample_l0_voxel(wx, wy, wz);
+                        let rs = RegionSummary::from_uniform(s, emissive);
+                        acc = Some(acc.map_or(rs, |prev| prev.merge(rs)));
+                    }
+                }
+            }
+            return acc.unwrap_or(RegionSummary::EMPTY);
+        }
+        let generated = GEN_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                self.generator.generate_chunk_with(cc, &mut scratch)
+            } else {
+                self.generator.generate_chunk(cc)
+            }
+        });
+        RegionSummary::from_chunk_subbox(&generated, local_min, local_max, emissive)
     }
 
-    fn procedural_maybe_surface_flags(
-        &self,
-        min_voxel_y: i64,
-        emissive: &voxel::EmissiveRules,
-    ) -> SummaryFlags {
-        let mut flags = SummaryFlags::NONE;
-        let may_have_water = min_voxel_y < self.generator.config().sea_level;
-        if may_have_water {
-            flags = flags.union(SummaryFlags::FLUID_ACTIVE);
-            if emissive.matches_liquid(crate::worldgen::WATER_ID) {
-                flags = flags.union(SummaryFlags::EMISSIVE);
-            }
+    fn chunk_fault_reason(&self, coord: ChunkCoord) -> Option<String> {
+        if let Some(reason) = self.faulted_chunks.get(&coord) {
+            return Some(reason.clone());
         }
-        if emissive.has_natural_rules() {
-            let p = self.generator.palette();
-            if [p.grass, p.soil, p.rock, p.sand]
-                .into_iter()
-                .any(|id| emissive.matches_natural(id))
-            {
-                flags = flags.union(SummaryFlags::EMISSIVE);
+        self.storage.as_deref().and_then(|s| {
+            if !s.is_chunk_faulted(coord) {
+                return None;
             }
-        }
-        flags
+            Some(
+                s.faulted_chunks()
+                    .into_iter()
+                    .find(|(c, _)| *c == coord)
+                    .map_or_else(|| "storage chunk fault".to_owned(), |(_, r)| r),
+            )
+        })
     }
 
     /// 经由稀疏体素权威目录 `VdbVolume` 原子批量提交体素编辑，返回构网/光照结果与可冲突校验的 [`EditUndo`]。
+    ///
+    /// 若任一目标区块处于不可读故障态（或冷读取存储失败），返回 [`ChunkFaultError`] 并保持整批零修改，
+    /// 绝不静默伪装为空提交。
     pub fn commit_vdb_edits(
         &mut self,
         edits: &[(WorldVoxel, VoxelSample)],
-    ) -> (EditOutcome, EditUndo) {
+    ) -> Result<(EditOutcome, EditUndo), ChunkFaultError> {
         if edits.is_empty() {
             let empty_undo = self.vdb.commit_edits(&[]);
-            return (EditOutcome::default(), empty_undo);
+            return Ok((EditOutcome::default(), empty_undo));
         }
         let mut target_chunks: Vec<ChunkCoord> = edits
             .iter()
@@ -1090,24 +1203,24 @@ impl WorldStreamer {
         target_chunks.sort_unstable();
         target_chunks.dedup();
 
-        if target_chunks.iter().any(|&c| self.is_chunk_faulted(c)) {
-            let empty_undo = self.vdb.commit_edits(&[]);
-            return (EditOutcome::default(), empty_undo);
+        for &coord in &target_chunks {
+            if let Some(reason) = self.chunk_fault_reason(coord) {
+                return Err(ChunkFaultError { coord, reason });
+            }
         }
 
         let temp_materialized = match self.materialize_chunks_in_vdb(&target_chunks) {
             Ok(temp) => temp,
-            Err((cc, reason)) => {
-                self.record_faulted_chunk_and_refresh_neighbors(cc, reason);
-                let empty_undo = self.vdb.commit_edits(&[]);
-                return (EditOutcome::default(), empty_undo);
+            Err((coord, reason)) => {
+                self.record_faulted_chunk_and_refresh_neighbors(coord, reason.clone());
+                return Err(ChunkFaultError { coord, reason });
             }
         };
 
         let undo = self.vdb.commit_edits(edits);
         if undo.is_empty() {
             self.evict_temp_vdb_chunks(&temp_materialized);
-            return (EditOutcome::default(), undo);
+            return Ok((EditOutcome::default(), undo));
         }
 
         let (modified_coords, dirty_set) = collect_undo_entry_impacts(undo.entries());
@@ -1127,61 +1240,46 @@ impl WorldStreamer {
             .collect();
         let outcome =
             self.finalize_vdb_chunk_edits(modified_chunks, dirty_set, undo.entries().len());
-        (outcome, undo)
+        Ok((outcome, undo))
     }
 
-    /// 原子校验并应用 [`EditUndo`]：若卷实例不匹配或任一目标体素已被后续编辑修改，则整批拒绝且保持零修改。
-    pub fn apply_vdb_undo(&mut self, undo: EditUndo) -> Result<EditOutcome, UndoConflict> {
+    /// 原子校验并应用 [`EditUndo`]：严格区分真实撤销冲突（[`VdbUndoError::Conflict`]）与区块存储故障（[`VdbUndoError::ChunkFaulted`]），
+    /// 任一失败均整批拒绝且保持零修改。
+    pub fn apply_vdb_undo(&mut self, undo: EditUndo) -> Result<EditOutcome, VdbUndoError> {
         if undo.is_empty() {
             return Ok(EditOutcome::default());
         }
         if undo.volume_id() != self.vdb.volume_id() {
-            return Err(UndoConflict::VolumeMismatch {
+            return Err(VdbUndoError::Conflict(UndoConflict::VolumeMismatch {
                 expected: undo.volume_id(),
                 actual: self.vdb.volume_id(),
-            });
+            }));
         }
         let (modified_coords, dirty_set) = collect_undo_entry_impacts(undo.entries());
-        let fault_conflict = |entry: voxel::UndoEntry| {
-            let actual = if entry.after == VoxelSample::AIR {
-                VoxelSample {
-                    block: BlockId(u16::MAX),
-                    ..VoxelSample::AIR
-                }
-            } else {
-                VoxelSample::AIR
-            };
-            UndoConflict::VoxelModified {
-                world: entry.world,
-                expected: entry.after,
-                actual,
-            }
-        };
-        for &entry in undo.entries() {
-            let cc = ChunkCoord::from_world_voxel(entry.world.x, entry.world.y, entry.world.z);
-            if self.is_chunk_faulted(cc) {
-                return Err(fault_conflict(entry));
+        for &coord in &modified_coords {
+            if let Some(reason) = self.chunk_fault_reason(coord) {
+                return Err(VdbUndoError::ChunkFaulted(ChunkFaultError {
+                    coord,
+                    reason,
+                }));
             }
         }
 
         let temp_materialized = match self.materialize_chunks_in_vdb(&modified_coords) {
             Ok(temp) => temp,
-            Err((cc, reason)) => {
-                self.record_faulted_chunk_and_refresh_neighbors(cc, reason);
-                let first = undo
-                    .entries()
-                    .iter()
-                    .find(|e| ChunkCoord::from_world_voxel(e.world.x, e.world.y, e.world.z) == cc)
-                    .copied()
-                    .unwrap_or(undo.entries()[0]);
-                return Err(fault_conflict(first));
+            Err((coord, reason)) => {
+                self.record_faulted_chunk_and_refresh_neighbors(coord, reason.clone());
+                return Err(VdbUndoError::ChunkFaulted(ChunkFaultError {
+                    coord,
+                    reason,
+                }));
             }
         };
 
         let modified_voxels = undo.entries().len();
         if let Err(conflict) = self.vdb.apply_undo(undo) {
             self.evict_temp_vdb_chunks(&temp_materialized);
-            return Err(conflict);
+            return Err(VdbUndoError::Conflict(conflict));
         }
 
         let modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)> = modified_coords
@@ -1267,8 +1365,23 @@ impl WorldStreamer {
                 light_seeds.push(coord);
             }
         }
+        let mut requeued_gen = false;
         for (coord, chunk) in &modified_chunks {
+            let was_in_flight = self.in_flight_gen.remove(coord).is_some();
             self.sync_resident_chunk_from_vdb(*coord, Arc::clone(chunk));
+            if was_in_flight
+                && !self.chunks.contains_key(coord)
+                && self.lod_tree.contains_l0(*coord)
+                && !self.pending_gen.iter().any(|&(_, c)| c == *coord)
+            {
+                self.pending_gen
+                    .push((distance_sq(self.focus_chunk, *coord), *coord));
+                requeued_gen = true;
+            }
+        }
+        if requeued_gen {
+            self.pending_gen
+                .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         }
         self.record_dirty_l0_chunks(&modified_chunks);
 
@@ -1643,9 +1756,12 @@ impl WorldStreamer {
     }
 
     fn chunk_matches_uniform_baseline(&self, coord: ChunkCoord, chunk: &ChunkData) -> bool {
-        let Some(uni) = chunk.uniform_value() else {
-            return false;
-        };
+        chunk
+            .uniform_value()
+            .is_some_and(|uni| self.uniform_matches_baseline(coord, uni))
+    }
+
+    fn uniform_matches_baseline(&self, coord: ChunkCoord, uni: VoxelSample) -> bool {
         if let Some(base) = self.generator.classify_chunk_uniform(coord) {
             return base == uni;
         }
@@ -1667,12 +1783,16 @@ impl WorldStreamer {
             let _ = self
                 .lod_overlay
                 .remove_dirty_coord(coord, self.config.max_lod);
+            crate::lod_overlay::for_each_affected_lod(coord, MAX_LOD_LEVEL, |lod| {
+                self.mesh_cache.invalidate(lod);
+            });
         }
     }
 
     fn record_dirty_l0_chunks(&mut self, dirty: &[(ChunkCoord, Arc<ChunkData>)]) {
         let mut active_upsert: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         let mut affected: Vec<LodCoord> = Vec::new();
+        let mut coverage_changed = false;
 
         for (coord, chunk) in dirty {
             let coord = *coord;
@@ -1680,6 +1800,11 @@ impl WorldStreamer {
                 self.persisted_dirty.insert(coord);
             }
             self.mesh_cache.invalidate_l0_edit(coord);
+            // 无论当前 max_lod 是否临时降档，一律失效 1..=MAX_LOD_LEVEL 全部受影响粗节点缓存，
+            // 防止降档期间编辑/折叠后再次升档复用过期高层网格缓存。
+            crate::lod_overlay::for_each_affected_lod(coord, MAX_LOD_LEVEL, |lod| {
+                self.mesh_cache.invalidate(lod);
+            });
             if !self.cache_restored_l0.is_empty() {
                 self.cache_restored_l0
                     .retain(|&c| !is_in_l0_edit_footprint(coord, c));
@@ -1692,7 +1817,9 @@ impl WorldStreamer {
                 }
             }
             if self.chunk_matches_uniform_baseline(coord, chunk) {
-                self.active_dirty_l0.remove(&coord);
+                if self.active_dirty_l0.remove(&coord) {
+                    coverage_changed = true;
+                }
                 for lod in self
                     .lod_overlay
                     .remove_dirty_coord(coord, self.config.max_lod)
@@ -1707,7 +1834,9 @@ impl WorldStreamer {
                         .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
                 }
             } else {
-                self.active_dirty_l0.insert(coord);
+                if self.active_dirty_l0.insert(coord) {
+                    coverage_changed = true;
+                }
                 active_upsert.push((coord, Arc::clone(chunk)));
             }
         }
@@ -1721,11 +1850,11 @@ impl WorldStreamer {
                 }
             }
         }
-        for &lod in &affected {
-            self.mesh_cache.invalidate(lod);
-        }
-        if self.view.is_none() {
+        let Some(view) = self.view else {
             return;
+        };
+        if coverage_changed {
+            self.reconcile_view(view, true);
         }
         let center = self.focus_chunk;
         let mut queued = 0_usize;
@@ -2703,7 +2832,15 @@ impl WorldStreamer {
                     return false;
                 }
 
-                self.install_loaded_l0_chunk(coord, data, summary);
+                // 防止在途旧基线生成结果覆写已在 VDB 权威目录生效的写入或撤销。
+                let (auth_data, auth_summary) = if self.vdb_present.contains(&coord) {
+                    let current = Arc::new(self.vdb.get_chunk32(coord));
+                    let fresh_summary = ChunkLightSummary::extract(&current, &self.content);
+                    (current, fresh_summary)
+                } else {
+                    (data, summary)
+                };
+                self.install_loaded_l0_chunk(coord, auth_data, auth_summary);
                 false
             }
             WorkerDone::GenFault {
@@ -6972,30 +7109,34 @@ mod tests {
             .expect("builtin core:brick");
         let sky_chunk = ChunkCoord::new(1, 4, 0);
         let sky_origin = sky_chunk.origin_voxel().unwrap();
-        let (_, _undo_glow) = streamer.commit_vdb_edits(&[(
-            WorldVoxel::new(sky_origin[0] + 2, sky_origin[1] + 2, sky_origin[2] + 2),
-            VoxelSample {
-                block: glow_id,
-                ..VoxelSample::AIR
-            },
-        )]);
+        let (_, _undo_glow) = streamer
+            .commit_vdb_edits(&[(
+                WorldVoxel::new(sky_origin[0] + 2, sky_origin[1] + 2, sky_origin[2] + 2),
+                VoxelSample {
+                    block: glow_id,
+                    ..VoxelSample::AIR
+                },
+            )])
+            .unwrap();
         let glow_sum = streamer.query_chunk_summary(sky_chunk);
         assert_eq!(glow_sum.state, RegionState::Mixed);
         assert!(glow_sum.flags.is_emissive());
 
         let brick_chunk = ChunkCoord::new(2, 4, 0);
         let brick_origin = brick_chunk.origin_voxel().unwrap();
-        let (_, _undo_brick) = streamer.commit_vdb_edits(&[(
-            WorldVoxel::new(
-                brick_origin[0] + 2,
-                brick_origin[1] + 2,
-                brick_origin[2] + 2,
-            ),
-            VoxelSample {
-                block: brick_id,
-                ..VoxelSample::AIR
-            },
-        )]);
+        let (_, _undo_brick) = streamer
+            .commit_vdb_edits(&[(
+                WorldVoxel::new(
+                    brick_origin[0] + 2,
+                    brick_origin[1] + 2,
+                    brick_origin[2] + 2,
+                ),
+                VoxelSample {
+                    block: brick_id,
+                    ..VoxelSample::AIR
+                },
+            )])
+            .unwrap();
         assert!(
             !streamer
                 .query_chunk_summary(brick_chunk)
@@ -7062,8 +7203,9 @@ mod tests {
         };
 
         // 1. 批量提交与跨卷 VolumeMismatch 拒绝。
-        let (outcome, undo_conflict_test) =
-            streamer.commit_vdb_edits(&[(v1, brick_sample), (v2, brick_sample)]);
+        let (outcome, undo_conflict_test) = streamer
+            .commit_vdb_edits(&[(v1, brick_sample), (v2, brick_sample)])
+            .unwrap();
         assert_eq!(outcome.modified_voxels, 2);
         assert_eq!(
             streamer.sample_voxel([v1.x, v1.y, v1.z]),
@@ -7075,10 +7217,10 @@ mod tests {
         );
 
         let mut other = WorldStreamer::new(generator, m1_config(4, 0));
-        let (_, foreign_undo) = other.commit_vdb_edits(&[(v1, brick_sample)]);
+        let (_, foreign_undo) = other.commit_vdb_edits(&[(v1, brick_sample)]).unwrap();
         assert!(matches!(
             streamer.apply_vdb_undo(foreign_undo),
-            Err(UndoConflict::VolumeMismatch { .. })
+            Err(VdbUndoError::Conflict(UndoConflict::VolumeMismatch { .. }))
         ));
         assert_eq!(
             streamer.sample_voxel([v1.x, v1.y, v1.z]),
@@ -7094,8 +7236,12 @@ mod tests {
         );
         let conflict = streamer.apply_vdb_undo(undo_conflict_test);
         assert!(
-            matches!(conflict, Err(UndoConflict::VoxelModified { world, .. }) if world == v1),
-            "被后续编辑覆写的体素必须触发 UndoConflict::VoxelModified: {conflict:?}"
+            matches!(
+                conflict,
+                Err(VdbUndoError::Conflict(UndoConflict::VoxelModified { world, .. }))
+                    if world == v1
+            ),
+            "被后续编辑覆写的体素必须触发 VdbUndoError::Conflict(VoxelModified): {conflict:?}"
         );
         assert_eq!(
             streamer.sample_voxel([v1.x, v1.y, v1.z]).unwrap().block,
@@ -7108,7 +7254,9 @@ mod tests {
         );
 
         // 3. 无冲突 EditUndo 原子恢复。
-        let (_, undo_clean) = streamer.commit_vdb_edits(&[(v1, before1), (v2, before2)]);
+        let (_, undo_clean) = streamer
+            .commit_vdb_edits(&[(v1, before1), (v2, before2)])
+            .unwrap();
         assert_eq!(streamer.sample_voxel([v1.x, v1.y, v1.z]), Some(before1));
         assert_eq!(streamer.sample_voxel([v2.x, v2.y, v2.z]), Some(before2));
         let undone = streamer
@@ -7174,13 +7322,15 @@ mod tests {
         let sky_l0 = LodCoord::l0(sky_cc);
         let sky_l1 = sky_l0.parent();
         let [sx, sy, sz] = sky_cc.origin_voxel().unwrap();
-        let (_, sky_undo) = streamer.commit_vdb_edits(&[(
-            WorldVoxel::new(sx + 3, sy + 3, sz + 3),
-            VoxelSample {
-                block: glow,
-                ..VoxelSample::AIR
-            },
-        )]);
+        let (_, sky_undo) = streamer
+            .commit_vdb_edits(&[(
+                WorldVoxel::new(sx + 3, sy + 3, sz + 3),
+                VoxelSample {
+                    block: glow,
+                    ..VoxelSample::AIR
+                },
+            )])
+            .unwrap();
         assert!(streamer.has_persisted_dirty(sky_cc));
         assert!(streamer.has_active_dirty_in_node(sky_l0));
         assert!(streamer.has_active_dirty_in_node(sky_l1));
@@ -7212,7 +7362,7 @@ mod tests {
                 }
             }
         }
-        let (_, rock_undo) = streamer.commit_vdb_edits(&excavate);
+        let (_, rock_undo) = streamer.commit_vdb_edits(&excavate).unwrap();
         assert!(
             streamer.has_active_dirty_in_node(rock_l0),
             "深岩块挖空为纯空气偏离基线深岩，远景与边界仍存在表面，不得提前折叠"
@@ -7322,13 +7472,15 @@ mod tests {
         );
         let brick_vox = [8_i64, sy + 2, 8];
         let brick_cc = ChunkCoord::from_world_voxel(brick_vox[0], brick_vox[1], brick_vox[2]);
-        let (_, _) = streamer.commit_vdb_edits(&[(
-            WorldVoxel::new(brick_vox[0], brick_vox[1], brick_vox[2]),
-            VoxelSample {
-                block: brick,
-                ..VoxelSample::AIR
-            },
-        )]);
+        let (_, _) = streamer
+            .commit_vdb_edits(&[(
+                WorldVoxel::new(brick_vox[0], brick_vox[1], brick_vox[2]),
+                VoxelSample {
+                    block: brick,
+                    ..VoxelSample::AIR
+                },
+            )])
+            .unwrap();
         streamer.flush_storage().unwrap();
         streamer.update_focus(ChunkCoord::new(60, 0, 0), 1);
         let mut ev = Vec::new();
@@ -7384,5 +7536,516 @@ mod tests {
                 .is_none()
         );
         bad_streamer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn in_flight_gen_never_overwrites_vdb_edit_or_undo() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let brick = ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        let target_cc = ChunkCoord::new(0, 4, 0);
+        let [ox, oy, oz] = target_cc.origin_voxel().unwrap();
+        let target_v = WorldVoxel::new(ox + 4, oy + 4, oz + 4);
+        let brick_sample = VoxelSample {
+            block: brick,
+            ..VoxelSample::AIR
+        };
+
+        // 1. 无存储下 update_focus 派发在途生成任务，poll 前执行 commit_vdb_edits：
+        //    旧基线生成回传绝不得覆写 VDB 权威写入，也不得误折叠活跃脏索引。
+        let mut streamer = WorldStreamer::new(generator, m1_config(16, 0));
+        streamer.update_focus(target_cc, 0);
+        assert!(
+            streamer.in_flight_gen.contains_key(&target_cc)
+                || streamer.pending_gen.iter().any(|&(_, c)| c == target_cc)
+        );
+        // 若尚未派发则模拟在途票据，覆盖“已发出但尚未回传”的精确竞态窗口。
+        if !streamer.in_flight_gen.contains_key(&target_cc) {
+            streamer.pending_gen.retain(|&(_, c)| c != target_cc);
+            streamer.next_ticket += 1;
+            let ticket = streamer.next_ticket;
+            streamer.in_flight_gen.insert(target_cc, ticket);
+            let stale_chunk = Arc::new(ChunkData::uniform(VoxelSample::AIR));
+            let stale_summary = ChunkLightSummary::extract(&stale_chunk, &streamer.content);
+            let _ = streamer.done_tx.send(WorkerDone::Gen {
+                coord: target_cc,
+                ticket,
+                data: stale_chunk,
+                summary: stale_summary,
+            });
+        }
+        let (_, undo) = streamer
+            .commit_vdb_edits(&[(target_v, brick_sample)])
+            .expect("无故障提交必须成功");
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        assert_eq!(
+            streamer.sample_voxel([target_v.x, target_v.y, target_v.z]),
+            Some(brick_sample),
+            "在途旧基线生成回传绝不得覆写已提交的 VDB 编辑"
+        );
+        let lp = LocalPos::from_world_voxel(target_v.x, target_v.y, target_v.z);
+        assert_eq!(
+            streamer
+                .chunk(target_cc)
+                .expect("目标 L0 块必须正常收敛驻留")
+                .get(lp.index()),
+            brick_sample
+        );
+        assert!(streamer.has_active_dirty_in_node(LodCoord::l0(target_cc)));
+
+        // 2. 再次模拟带旧编辑载荷的在途票据后执行 apply_vdb_undo：撤销回纯空必须保持生效。
+        let _ = streamer.remove_chunk(target_cc);
+        streamer.next_ticket += 1;
+        let stale_ticket = streamer.next_ticket;
+        streamer.in_flight_gen.insert(target_cc, stale_ticket);
+        let stale_edited = Arc::new(streamer.vdb.get_chunk32(target_cc));
+        let stale_summary = ChunkLightSummary::extract(&stale_edited, &streamer.content);
+        let _ = streamer.done_tx.send(WorkerDone::Gen {
+            coord: target_cc,
+            ticket: stale_ticket,
+            data: stale_edited,
+            summary: stale_summary,
+        });
+        streamer.apply_vdb_undo(undo).expect("无冲突撤销必须成功");
+        streamer.wait_until_idle(&mut ev);
+        assert_eq!(
+            streamer.sample_voxel([target_v.x, target_v.y, target_v.z]),
+            Some(VoxelSample::AIR),
+            "在途旧生成结果绝不得覆写已生效的 VDB 撤销"
+        );
+        assert!(!streamer.has_active_dirty_in_node(LodCoord::l0(target_cc)));
+    }
+
+    #[test]
+    fn query_box_summary_matches_between_hot_and_cold_on_flat_rock_and_i64_max() {
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed: 7,
+            base_height: 3,
+            relief: 0.0,
+            sea_level: 0,
+            caves: false,
+        });
+        let mut streamer = WorldStreamer::new(generator, m1_config(4, 0));
+        let expected_rock =
+            RegionSummary::from_uniform(generator.rock_sample(), streamer.vdb().emissive_rules());
+
+        // 1. 全冷态查询跨块 2 格饱和岩：不得因保守 classify_region 误报 Mixed 或 FLUID_ACTIVE。
+        let cold_summary = streamer.query_box_summary([31, -1, 0], [2, 1, 1]);
+        assert_eq!(
+            cold_summary, expected_rock,
+            "全冷态跨块 2 格饱和岩必须精确返回均匀实心岩且无 FLUID_ACTIVE 误报"
+        );
+
+        // 2. 半热半冷态（仅左块热加载）：摘要必须与全冷态完全一致。
+        let c0 = ChunkCoord::new(0, -1, 0);
+        let c1 = ChunkCoord::new(1, -1, 0);
+        streamer.insert_chunk(c0, Arc::new(generator.generate_chunk(c0)));
+        assert_eq!(
+            streamer.query_box_summary([31, -1, 0], [2, 1, 1]),
+            expected_rock,
+            "半热半冷态跨块摘要必须与全冷态完全一致"
+        );
+
+        // 3. 全热态：摘要必须与冷态/半热态逐位一致。
+        streamer.insert_chunk(c1, Arc::new(generator.generate_chunk(c1)));
+        assert_eq!(
+            streamer.query_box_summary([31, -1, 0], [2, 1, 1]),
+            expected_rock
+        );
+
+        // 4. i64::MAX 边界冷盒读不得发生 origin + 32 整数溢出。
+        let mut buf = Vec::new();
+        assert!(streamer.read_voxel_box([i64::MAX, 0, 0], [1, 1, 1], &mut buf));
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf[0], generator.sample_l0_voxel(i64::MAX, 0, 0));
+
+        assert!(streamer.read_voxel_box([i64::MAX, 0, 0], [2, 1, 1], &mut buf));
+        assert_eq!(buf.len(), 2);
+        assert_eq!(buf[0], generator.sample_l0_voxel(i64::MAX, 0, 0));
+        assert_eq!(buf[1], VoxelSample::AIR);
+    }
+
+    #[test]
+    fn reopen_folding_matches_runtime_for_boundary_band_uniform_rock_chunk() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_reopen_fold_rock_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed: 7,
+            base_height: 3,
+            relief: 0.0,
+            sea_level: 0,
+            caves: false,
+        });
+        let cc = ChunkCoord::new(0, -1, 0);
+        // 前置核实：该块因含 Halo/normalizer 保守边界不被 classify_chunk_uniform 命中，但实生成整块为均匀岩。
+        assert!(generator.classify_chunk_uniform(cc).is_none());
+        assert_eq!(
+            generator.generate_chunk(cc).uniform_value(),
+            Some(generator.rock_sample())
+        );
+
+        let storage = Arc::new(
+            WorldStorage::create_new(&dir.0, crate::WorldMeta::with_seed(generator.config().seed))
+                .unwrap(),
+        );
+        let mut streamer = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 8,
+                max_in_flight_mesh: 8,
+                unload_hysteresis: 0,
+                max_lod: 2,
+            },
+            Arc::clone(&storage),
+        );
+        let brick = ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        let (_, undo) = streamer
+            .commit_vdb_edits(&[(
+                WorldVoxel::new(4, -4, 4),
+                VoxelSample {
+                    block: brick,
+                    ..VoxelSample::AIR
+                },
+            )])
+            .unwrap();
+        assert!(streamer.has_active_dirty_in_node(LodCoord::l0(cc)));
+        streamer.apply_vdb_undo(undo).unwrap();
+        assert!(
+            !streamer.has_active_dirty_in_node(LodCoord::l0(cc)),
+            "运行时撤销回均匀基线岩块后必须折叠"
+        );
+        streamer.shutdown().unwrap();
+
+        // 重开世界（零视觉加载）：必须与运行时保持一致折叠，不得重新污染远景覆盖。
+        let reopened_storage = Arc::new(WorldStorage::open_existing(&dir.0).unwrap());
+        assert!(reopened_storage.dirty_coords().contains(&cc));
+        let reopened = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 8,
+                max_in_flight_mesh: 8,
+                unload_hysteresis: 0,
+                max_lod: 2,
+            },
+            reopened_storage,
+        );
+        assert!(reopened.has_persisted_dirty(cc));
+        assert!(
+            !reopened.has_active_dirty_in_node(LodCoord::l0(cc))
+                && !reopened.has_active_dirty_in_node(LodCoord::l0(cc).parent()),
+            "重开世界对边界带均匀基线块必须与运行时一致折叠"
+        );
+        reopened.shutdown().unwrap();
+    }
+
+    #[test]
+    fn cold_edit_and_revert_recompute_stationary_camera_render_cut() {
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_in_flight_gen: 8,
+                max_in_flight_mesh: 8,
+                unload_hysteresis: 0,
+                max_lod: 4,
+            },
+        );
+        let view = LodViewParams {
+            camera_pos: [8.0, 4_196.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 4,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        // 1. 先在静止高空视图建立 Cut：此时无任何脏块，ry=15 被裁剪掉，仅剩 ry=16。
+        streamer.update_view(view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        assert_eq!(streamer.lod_tree.root_y_span(), Some((16, 16)));
+        let affected_root = LodCoord::new(4, ChunkCoord::new(0, 15, 0));
+
+        // 2. 静止相机下直接对原被裁掉的高空层 cy=256 执行冷编辑：必须立即重算 Cut 纳入 ry=15 并产出网格。
+        let brick = ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        let (_, undo) = streamer
+            .commit_vdb_edits(&[(
+                WorldVoxel::new(16, 256 * 32, 16),
+                VoxelSample {
+                    block: brick,
+                    ..VoxelSample::AIR
+                },
+            )])
+            .unwrap();
+        assert_eq!(
+            streamer.lod_tree.root_y_span(),
+            Some((15, 16)),
+            "静止相机下冷编辑扩展脏覆盖区间必须立即重算视图 Cut 纳入 ry=15"
+        );
+        assert!(
+            streamer
+                .lod_tree
+                .desired()
+                .iter()
+                .any(|&n| n.has_ancestor(affected_root))
+        );
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(
+            ev.iter().any(|e| match e {
+                WorldEvent::MeshReady { geometry, .. } => !geometry.is_empty(),
+                WorldEvent::MeshSwap(b) => b.install.iter().any(|(_, g)| !g.is_empty()),
+                _ => false,
+            }),
+            "静止相机下冷写入高空建筑后必须交付非空远景/局部网格"
+        );
+
+        // 3. 静止相机下反向撤销回纯空：必须重算 Cut 重新剪除 ry=15。
+        streamer.apply_vdb_undo(undo).unwrap();
+        assert_eq!(
+            streamer.lod_tree.root_y_span(),
+            Some((16, 16)),
+            "静止相机下清空高空脏块后必须立即重算 Cut 剪除 ry=15"
+        );
+    }
+
+    #[test]
+    fn downgrade_fold_then_upgrade_invalidates_stale_high_lod_cache() {
+        let mut streamer = WorldStreamer::new(
+            TerrainGenerator::new(TerrainConfig::default()),
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: 4,
+            },
+        );
+        let brick = ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        let sky_cc = ChunkCoord::new(0, 256, 0);
+        let [ox, oy, oz] = sky_cc.origin_voxel().unwrap();
+        let mut edits = Vec::new();
+        for dz in 0..16_i64 {
+            for dy in 0..16_i64 {
+                for dx in 0..16_i64 {
+                    edits.push((
+                        WorldVoxel::new(ox + dx, oy + dy, oz + dz),
+                        VoxelSample {
+                            block: brick,
+                            ..VoxelSample::AIR
+                        },
+                    ));
+                }
+            }
+        }
+        let (_, undo) = streamer.commit_vdb_edits(&edits).unwrap();
+
+        // 1. max_lod=4 远景观察使高层 LOD（>= L2）将非空脏建筑写入 mesh_cache（高空无地形节点，避免 LRU 驱逐）。
+        let far_view = LodViewParams {
+            camera_pos: [450.0, 4_150.0, 450.0],
+            camera_forward: [-1.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 4,
+            quality: LodQuality::Low,
+            root_radius: 3,
+        };
+        streamer.update_view(far_view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        let cached_high_lod = streamer
+            .lod_tree
+            .desired()
+            .iter()
+            .copied()
+            .find(|&n| n.level >= 2 && LodCoord::l0(sky_cc).has_ancestor(n))
+            .expect("远景视图下应存在包含 sky_cc 的 L2+ 节点");
+        let high_spec = streamer.lod_tree.transition_spec(cached_high_lod);
+        assert!(
+            streamer
+                .mesh_cache
+                .get(cached_high_lod, high_spec)
+                .is_some_and(|g| !g.is_empty()),
+            "前置条件：降档前高层节点非空网格必须已进入 mesh_cache"
+        );
+
+        // 2. 降档到 max_lod=1 后撤销折叠 sky_cc 回纯空：高层缓存必须同步失效。
+        streamer.set_max_lod(1);
+        streamer.apply_vdb_undo(undo).unwrap();
+        assert!(
+            streamer
+                .mesh_cache
+                .get(cached_high_lod, high_spec)
+                .is_none(),
+            "降档期间撤销折叠必须连带失效高层 mesh_cache，不得在后续升档时复用"
+        );
+
+        // 3. 重新升档回 max_lod=4 并收敛：不得再次交付旧建筑网格。
+        streamer.set_max_lod(4);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(!streamer.delivered_non_empty_lod.contains(&cached_high_lod));
+    }
+
+    #[test]
+    fn cold_authoritative_preview_and_sculpt_decoupled_from_l0_write_boundary() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer = WorldStreamer::new(generator, m1_config(4, 0));
+        let reg = ContentRegistry::builtin_core();
+        assert!(streamer.chunks().is_empty());
+
+        let mut surface_y = None;
+        for wy in -32..=64_i64 {
+            let cur = streamer.sample_voxel([8, wy, 8]).unwrap();
+            let above = streamer.sample_voxel([8, wy + 1, 8]).unwrap();
+            if cur.natural.is_inside() && !above.natural.is_inside() {
+                surface_y = Some(wy);
+                break;
+            }
+        }
+        let sy = surface_y.expect("默认地形在 (8, *, 8) 必须存在地表");
+        let hit_m = [
+            (8.0 + 0.5) * crate::VOXEL_SIZE_METERS,
+            (sy as f32 + 1.0) * crate::VOXEL_SIZE_METERS,
+            (8.0 + 0.5) * crate::VOXEL_SIZE_METERS,
+        ];
+
+        // 1. crate 顶层导出的 pick_voxel 与 preview_placement / preview_sdf_sculpt 均走唯一权威只读路径。
+        let picked = crate::pick_voxel(&streamer, hit_m, [0.0, 1.0, 0.0], false)
+            .expect("顶层 pick_voxel 必须支持零 L0 驻留冷取样");
+        assert_eq!(picked.break_coord, [8, sy, 8]);
+
+        let req = crate::PlacementRequest {
+            item_id: "core:brick".to_owned(),
+            anchor: picked.place_coord,
+            place_normal: [0.0, 1.0, 0.0],
+            context: crate::PlacementContext::default(),
+        };
+        let preview = crate::preview_placement(&streamer, None, reg, &req);
+        assert_eq!(
+            preview.cost, 1,
+            "冷块空域上的 preview_placement 必须经权威只读路径返回有效预览成本"
+        );
+        let sculpt_candidates = crate::preview_sdf_sculpt(
+            &streamer,
+            picked.break_coord,
+            crate::SculptMode::Smooth,
+            1,
+            0.6,
+        );
+        assert!(
+            !sculpt_candidates.is_empty(),
+            "冷块地表上的 preview_sdf_sculpt 必须经权威只读路径产出有效塑形候选"
+        );
+
+        // 2. 既有 L0 可写资格边界保持独立生效（未加载 L0 时不越界写入）。
+        let mut inv = crate::SpatialInventory::default();
+        let tx = crate::execute_placement_transaction(
+            &mut inv,
+            crate::PlayMode::Creative,
+            &mut streamer,
+            None,
+            reg,
+            &req,
+            None,
+        );
+        assert!(matches!(tx, crate::PlacementOutcome::NothingToPlace));
+        let sculpt_out = crate::execute_sdf_sculpt(
+            &mut streamer,
+            picked.break_coord,
+            crate::SculptMode::Smooth,
+            1,
+            0.6,
+        );
+        assert_eq!(sculpt_out.modified_voxels, 0);
+    }
+
+    #[test]
+    fn vdb_commit_and_undo_return_explicit_chunk_fault_errors_without_fabrication() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_vdb_fault_err_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let brick = ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        let target_cc = ChunkCoord::new(0, 4, 0);
+        let [ox, oy, oz] = target_cc.origin_voxel().unwrap();
+        let target_v = WorldVoxel::new(ox + 2, oy + 2, oz + 2);
+        let brick_sample = VoxelSample {
+            block: brick,
+            ..VoxelSample::AIR
+        };
+
+        let storage = Arc::new(
+            WorldStorage::create_new(&dir.0, crate::WorldMeta::with_seed(generator.config().seed))
+                .unwrap(),
+        );
+        let mut streamer = WorldStreamer::with_storage(generator, m1_config(8, 0), storage);
+        let (_, undo) = streamer
+            .commit_vdb_edits(&[(target_v, brick_sample)])
+            .unwrap();
+        streamer.flush_storage().unwrap();
+        // 令该块成为已落盘冷块并从内存 VDB 驱逐，随后模拟底层故障块。
+        streamer.evict_persisted_cold_vdb();
+        assert!(!streamer.vdb_present.contains(&target_cc));
+        streamer
+            .faulted_chunks
+            .insert(target_cc, "simulated disk crc failure".to_owned());
+
+        // 1. commit_vdb_edits 遇故障块必须返回显式 ChunkFaultError，严禁静默返回 Ok(空提交)。
+        let commit_err = streamer
+            .commit_vdb_edits(&[(target_v, VoxelSample::AIR)])
+            .expect_err("故障块提交不得静默伪装为空提交");
+        assert_eq!(commit_err.coord, target_cc);
+        assert!(commit_err.reason.contains("simulated disk crc failure"));
+
+        // 2. apply_vdb_undo 遇故障块必须返回 VdbUndoError::ChunkFaulted，严禁编造 VoxelModified。
+        let undo_err = streamer
+            .apply_vdb_undo(undo)
+            .expect_err("故障块撤销不得伪造体素值冲突");
+        assert!(
+            matches!(
+                undo_err,
+                VdbUndoError::ChunkFaulted(ChunkFaultError { coord, ref reason })
+                    if coord == target_cc && reason.contains("simulated disk crc failure")
+            ),
+            "故障块撤销必须返回显式 VdbUndoError::ChunkFaulted: {undo_err:?}"
+        );
+        streamer.shutdown().unwrap();
     }
 }
