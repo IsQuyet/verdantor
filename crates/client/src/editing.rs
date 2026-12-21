@@ -5,7 +5,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use voxel::{CHUNK_EDGE, ChunkCoord, LocalPos};
+use voxel::{CHUNK_EDGE, ChunkCoord};
 use world::{
     ContentRegistry, DockSlotStatus, MaterialForm, MinedVoxel, PickedVoxel, PlacementContext,
     PlacementOutcome, PlacementPreview, PlacementRequest, PlayerAabb, SculptContext, SculptMode,
@@ -230,17 +230,7 @@ impl EditState {
     }
 
     fn target_hardness(&self, streamer: &WorldStreamer, picked: PickedVoxel) -> Option<f32> {
-        let cc = ChunkCoord::from_world_voxel(
-            picked.break_coord[0],
-            picked.break_coord[1],
-            picked.break_coord[2],
-        );
-        let lp = LocalPos::from_world_voxel(
-            picked.break_coord[0],
-            picked.break_coord[1],
-            picked.break_coord[2],
-        );
-        let sample = streamer.chunk(cc)?.get(lp.index());
+        let sample = streamer.sample_voxel(picked.break_coord)?;
         let def = if picked.is_block {
             self.registry.block(sample.block)?
         } else {
@@ -927,7 +917,7 @@ mod tests {
     use bevy::input::touch::TouchPhase;
     use bevy::window::{CursorOptions, WindowResolution};
     use mesher::decode_block_material;
-    use voxel::{BlockId, ChunkData, VoxelSample};
+    use voxel::{BlockId, ChunkData, LocalPos, VoxelSample};
     use world::{
         CharacterState, PlacementShape, StreamerConfig, TerrainConfig, TerrainGenerator,
         WorldStreamer,

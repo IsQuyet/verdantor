@@ -63,7 +63,7 @@ impl TerrainNz {
     }
 }
 
-const WATER_ID: LiquidId = LiquidId(1);
+pub(crate) const WATER_ID: LiquidId = LiquidId(1);
 const FIELD_AREA: usize = FIELD_EDGE * FIELD_EDGE;
 const HALF_EDGE: usize = 2 * FIELD_EDGE + 1; // 73：覆盖 36 粗格中心对齐 [-half, 0, +half] 的半步长网格
 const HALF_AREA: usize = HALF_EDGE * HALF_EDGE;
@@ -371,7 +371,7 @@ impl TerrainGenerator {
     }
 
     #[inline]
-    const fn rock_sample(&self) -> VoxelSample {
+    pub(crate) const fn rock_sample(&self) -> VoxelSample {
         rock_sample(self.palette.rock)
     }
 
@@ -1025,6 +1025,13 @@ impl TerrainGenerator {
     #[inline]
     #[must_use]
     pub(crate) fn sample_l0_natural_point(&self, wx: i64, wy: i64, wz: i64) -> NaturalSample {
+        self.sample_l0_voxel(wx, wy, wz).natural
+    }
+
+    /// 采样 L0 精确程序化三列体素（含自然密度/材质与海平面以下水体，与 `generate_chunk_with` 逐比特一致）。
+    #[inline]
+    #[must_use]
+    pub fn sample_l0_voxel(&self, wx: i64, wy: i64, wz: i64) -> VoxelSample {
         let wy_f = wy as f32 + 0.5;
         let (h, inv_norm) = self.eval_height_at(wx, wz);
         let terrain_dist = (wy_f - h) * inv_norm;
@@ -1039,19 +1046,29 @@ impl TerrainGenerator {
         }
 
         let density = encode_distance_f32(dist);
-        let mat = if density < NaturalSample::SURFACE {
-            classify_material(
+        let natural = if density < NaturalSample::SURFACE {
+            let mat = classify_material(
                 &self.nz,
                 terrain_dist,
                 wy_f,
                 self.config.sea_level as f32,
                 inv_norm,
                 in_cave_y && dist > terrain_dist + 0.01,
-            )
+            );
+            NaturalSample::from_density(density, mat)
         } else {
-            return NaturalSample::from_density(density, self.nz.rock);
+            NaturalSample::from_density(density, self.nz.rock)
         };
-        NaturalSample::from_density(density, mat)
+        let liquid = if !natural.is_inside() && wy < self.config.sea_level && terrain_dist > -1.0 {
+            WATER_ID
+        } else {
+            LiquidId(0)
+        };
+        VoxelSample {
+            natural,
+            liquid,
+            ..VoxelSample::AIR
+        }
     }
 
     /// 采样指定 `fine_level`（`0..=3`）在世界 L0 体素点 `(wx, wy, wz)` 处的统一多尺度滤波自然体素
@@ -1202,12 +1219,43 @@ impl TerrainGenerator {
         LodContentBounds::y_band(min_y, max_y)
     }
 
+    /// 将单态分类结果映射为对应的确定性均匀体素样本；[`RegionClass::MaybeSurface`] 返回 `None`。
+    #[inline]
+    #[must_use]
+    pub const fn uniform_sample_for_class(&self, class: RegionClass) -> Option<VoxelSample> {
+        match class {
+            RegionClass::AlwaysAir => Some(VoxelSample::AIR),
+            RegionClass::AlwaysWater => Some(water_sample()),
+            RegionClass::AlwaysSolid => Some(self.rock_sample()),
+            RegionClass::MaybeSurface => None,
+        }
+    }
+
+    /// 保守判定单个 32³ L0 区块按程序化基线是否保证为均匀单态（纯空天、纯水体或深岩），
+    /// 命中时返回对应的确定性均匀体素样本，否则返回 `None`。
+    #[must_use]
+    pub fn classify_chunk_uniform(&self, coord: ChunkCoord) -> Option<VoxelSample> {
+        let [_, oy, _] = coord.origin_voxel()?;
+        if let Some(sample) = self.coarse_uniform_chunk(oy) {
+            return Some(sample);
+        }
+        let chunk_m = crate::collision::CHUNK_SIZE_METERS;
+        let min_m = [
+            coord.x as f32 * chunk_m,
+            coord.y as f32 * chunk_m,
+            coord.z as f32 * chunk_m,
+        ];
+        let max_m = [min_m[0] + chunk_m, min_m[1] + chunk_m, min_m[2] + chunk_m];
+        self.uniform_sample_for_class(self.classify_region(min_m, max_m))
+    }
+
     /// 对任意 3D 世界空间包围盒 `[min_m, max_m)`（米）执行保守单态/表面分类。
     ///
     /// 复用 O(1) 全局高度早退 + 宏观倍频 5×5 局部采样 ± 解析 Lipschitz 斜率界 +
     /// 高频倍频幅值包络 + 洞穴/海面带判定：
     /// - [`RegionClass::AlwaysAir`]：区域内（含构网边带）保证全为均匀空气；
-    /// - [`RegionClass::AlwaysSolid`]：区域内（含构网边带）保证全为均匀实心岩石或均匀纯水体；
+    /// - [`RegionClass::AlwaysWater`]：区域内（含构网边带）保证全为均匀纯水体（非实心岩）；
+    /// - [`RegionClass::AlwaysSolid`]：区域内（含构网边带）保证全为均匀实心岩石；
     /// - [`RegionClass::MaybeSurface`]：可能包含地表、海面、洞穴等非均匀几何。
     #[must_use]
     pub fn classify_region(&self, min_m: [f32; 3], max_m: [f32; 3]) -> RegionClass {
@@ -1317,13 +1365,13 @@ impl TerrainGenerator {
             (base_f - self.max_relief, base_f + self.max_relief)
         };
 
-        // 1. 严格高于局部地表：全在海平面以上为纯空天，全在海平面以下为均匀纯水体（均无表面）。
+        // 1. 严格高于局部地表：全在海平面以上为纯空天，全在海平面以下为均匀纯水体（均无实体表面，但语义严格区分）。
         if node_min_y_v >= local_max_h + 2.5 * self.max_normalizer {
             if halo_min_y >= self.config.sea_level {
                 return RegionClass::AlwaysAir;
             }
             if halo_max_y <= self.config.sea_level {
-                return RegionClass::AlwaysSolid;
+                return RegionClass::AlwaysWater;
             }
         }
 
@@ -2380,15 +2428,21 @@ mod tests {
                                 "AlwaysAir 块 {coord:?} 实际生成必须严格为均匀空气"
                             );
                         }
+                        RegionClass::AlwaysWater => {
+                            assert_eq!(
+                                chunk.uniform_value(),
+                                Some(water_sample()),
+                                "AlwaysWater 块 {coord:?} 实际生成必须严格为均匀纯水"
+                            );
+                        }
                         RegionClass::AlwaysSolid => {
                             saw_solid += 1;
                             let uniform = chunk.uniform_value().unwrap_or_else(|| {
                                 panic!("AlwaysSolid 块 {coord:?} 实际生成不得包含表面")
                             });
-                            assert_ne!(
-                                uniform,
-                                VoxelSample::AIR,
-                                "AlwaysSolid 块 {coord:?} 不得为空气"
+                            assert!(
+                                uniform.natural.is_inside() && uniform.liquid == LiquidId(0),
+                                "AlwaysSolid 块 {coord:?} 必须为均匀实心岩而非空气或水: {uniform:?}"
                             );
                         }
                         RegionClass::MaybeSurface => {
@@ -2537,6 +2591,72 @@ mod tests {
                 RegionClass::AlwaysSolid,
                 "L{level} 正侧 Halo 安全位于地表下方深岩时应正确判为 AlwaysSolid"
             );
+        }
+    }
+
+    #[test]
+    fn classify_region_distinguishes_air_water_and_solid_and_sample_l0_voxel_matches_chunk() {
+        let ocean_gen = TerrainGenerator::new(TerrainConfig {
+            seed: 19,
+            base_height: -80,
+            relief: 8.0,
+            sea_level: 80,
+            caves: false,
+        });
+        assert_eq!(
+            ocean_gen.classify_region([0.0, 64.0, 0.0], [16.0, 80.0, 16.0]),
+            RegionClass::AlwaysAir
+        );
+        assert_eq!(
+            ocean_gen.classify_region([0.0, 0.0, 0.0], [16.0, 16.0, 16.0]),
+            RegionClass::AlwaysWater,
+            "海平面以下且严格高于海底地表的均匀纯水区必须分类为 AlwaysWater，严禁与 AlwaysSolid 混淆"
+        );
+        assert_eq!(
+            ocean_gen.classify_region([0.0, -96.0, 0.0], [16.0, -80.0, 16.0]),
+            RegionClass::AlwaysSolid
+        );
+        assert_eq!(
+            ocean_gen.classify_chunk_uniform(ChunkCoord::new(0, 4, 0)),
+            Some(VoxelSample::AIR)
+        );
+        assert_eq!(
+            ocean_gen.classify_chunk_uniform(ChunkCoord::new(0, 0, 0)),
+            Some(water_sample())
+        );
+        assert_eq!(
+            ocean_gen.classify_chunk_uniform(ChunkCoord::new(0, -6, 0)),
+            Some(ocean_gen.rock_sample())
+        );
+
+        let default_gen = TerrainGenerator::new(TerrainConfig::default());
+        let mut scratch = WorldgenScratch::default();
+        for coord in [
+            ChunkCoord::new(0, 0, 0),
+            ChunkCoord::new(0, -1, 0),
+            ChunkCoord::new(0, -4, 0),
+            ChunkCoord::new(0, 4, 0),
+            ChunkCoord::new(-2, 0, 3),
+        ] {
+            let chunk = default_gen.generate_chunk_with(coord, &mut scratch);
+            let [ox, oy, oz] = coord.origin_voxel().unwrap();
+            for z in (0..CHUNK_EDGE).step_by(5) {
+                for y in (0..CHUNK_EDGE).step_by(5) {
+                    for x in (0..CHUNK_EDGE).step_by(5) {
+                        let idx = voxel::ChunkIndex::from_coords(x, y, z).unwrap();
+                        let from_chunk = chunk.get(idx);
+                        let from_point = default_gen.sample_l0_voxel(
+                            ox + i64::from(x),
+                            oy + i64::from(y),
+                            oz + i64::from(z),
+                        );
+                        assert_eq!(
+                            from_point, from_chunk,
+                            "sample_l0_voxel 与 generate_chunk_with 在 {coord:?} local=({x},{y},{z}) 不一致"
+                        );
+                    }
+                }
+            }
         }
     }
 

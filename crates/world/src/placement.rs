@@ -848,7 +848,10 @@ fn effective_natural_density(sample: VoxelSample) -> f32 {
     }
 }
 
-fn adaptive_natural_density(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, coord: [i64; 3]) -> u8 {
+fn adaptive_natural_density(
+    sample: &mut impl FnMut([i64; 3]) -> Option<VoxelSample>,
+    coord: [i64; 3],
+) -> u8 {
     let mut total_w = 0.0_f32;
     let mut solid_w = 0.0_f32;
     let mut weighted_d = 0.0_f32;
@@ -859,8 +862,7 @@ fn adaptive_natural_density(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, coord:
                 if dx == 0 && dy == 0 && dz == 0 {
                     continue;
                 }
-                let Some(s) = sample_at(chunks, [coord[0] + dx, coord[1] + dy, coord[2] + dz])
-                else {
+                let Some(s) = sample([coord[0] + dx, coord[1] + dy, coord[2] + dz]) else {
                     continue;
                 };
                 let dist_sq = (dx * dx + dy * dy + dz * dz) as f32;
@@ -889,20 +891,20 @@ fn adaptive_natural_density(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, coord:
     let mut gy = 0.0_f32;
     let mut gz = 0.0_f32;
     if let (Some(px), Some(nx)) = (
-        sample_at(chunks, [coord[0] + 1, coord[1], coord[2]]),
-        sample_at(chunks, [coord[0] - 1, coord[1], coord[2]]),
+        sample([coord[0] + 1, coord[1], coord[2]]),
+        sample([coord[0] - 1, coord[1], coord[2]]),
     ) {
         gx = effective_natural_density(px) - effective_natural_density(nx);
     }
     if let (Some(py), Some(ny)) = (
-        sample_at(chunks, [coord[0], coord[1] + 1, coord[2]]),
-        sample_at(chunks, [coord[0], coord[1] - 1, coord[2]]),
+        sample([coord[0], coord[1] + 1, coord[2]]),
+        sample([coord[0], coord[1] - 1, coord[2]]),
     ) {
         gy = effective_natural_density(py) - effective_natural_density(ny);
     }
     if let (Some(pz), Some(nz)) = (
-        sample_at(chunks, [coord[0], coord[1], coord[2] + 1]),
-        sample_at(chunks, [coord[0], coord[1], coord[2] - 1]),
+        sample([coord[0], coord[1], coord[2] + 1]),
+        sample([coord[0], coord[1], coord[2] - 1]),
     ) {
         gz = effective_natural_density(pz) - effective_natural_density(nz);
     }
@@ -930,10 +932,12 @@ fn flatten_natural_density(coord: [i64; 3], anchor: [i64; 3]) -> u8 {
 }
 
 fn build_batch_edits(
-    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    streamer: &WorldStreamer,
     voxels: &[[i64; 3]],
     material: BatchMaterialId,
 ) -> PreparedBatch {
+    let chunks = streamer.chunks();
+    let mut sample_neighbor = |c: [i64; 3]| streamer.sample_voxel(c);
     let mut grouped: HashMap<ChunkCoord, Vec<(LocalPos, [i64; 3])>> = HashMap::new();
     for &coord in voxels {
         let cc = ChunkCoord::from_world_voxel(coord[0], coord[1], coord[2]);
@@ -980,7 +984,8 @@ fn build_batch_edits(
                             let sample = match mode {
                                 NaturalPlacementMode::Standard => NaturalSample::saturated(id),
                                 NaturalPlacementMode::Adaptive => {
-                                    let d = adaptive_natural_density(chunks, world_coord);
+                                    let d =
+                                        adaptive_natural_density(&mut sample_neighbor, world_coord);
                                     let nz = NonZeroU16::new(id.0).expect("有效自然材质编号非零");
                                     NaturalSample::from_density(d, nz)
                                 }
@@ -1078,7 +1083,7 @@ pub fn execute_placement_transaction(
         }
     }
 
-    let batch = build_batch_edits(streamer.chunks(), &preview.effective_voxels, material);
+    let batch = build_batch_edits(streamer, &preview.effective_voxels, material);
     let edit_outcome = streamer.commit_chunk_batch(
         batch.modified_chunks,
         batch.dirty_set,

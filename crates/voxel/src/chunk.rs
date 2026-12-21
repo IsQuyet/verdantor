@@ -315,7 +315,7 @@ impl ChunkData {
 
     /// 将当前 32³ 块中 `[src_min[0]..src_min[0]+span[0]]` 等子盒高速解包写入 `out` 的对应区域。
     /// `out` 按 `x + out_dims[0] * (y + out_dims[1] * z)` 线性排布。
-    pub(crate) fn read_box_overlap(
+    pub fn read_box_overlap(
         &self,
         src_min: [u8; 3],
         span: [u8; 3],

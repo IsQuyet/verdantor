@@ -284,6 +284,37 @@ impl RegionSummary {
         matches!(self.state, RegionState::Empty)
     }
 
+    /// 区域是否严格均匀为纯空气（不含固体与液体）。
+    #[must_use]
+    pub const fn is_uniform_air(self) -> bool {
+        matches!(self.state, RegionState::Empty)
+    }
+
+    /// 区域是否严格均匀为纯液体（非空气、无自然实体与硬方块、仅含非零液体）。
+    #[must_use]
+    pub const fn is_uniform_fluid_only(self) -> bool {
+        matches!(
+            self.state,
+            RegionState::Solid(sample)
+                if !sample.natural.is_inside() && sample.block.0 == 0 && sample.liquid.0 != 0
+        )
+    }
+
+    /// 区域是否严格均匀为非空固体（自然实体或硬方块，排除纯空气与纯液体）。
+    #[must_use]
+    pub const fn is_uniform_solid(self) -> bool {
+        matches!(
+            self.state,
+            RegionState::Solid(sample) if sample.natural.is_inside() || sample.block.0 != 0
+        )
+    }
+
+    /// 区域是否严格均匀为无固体区域（纯空气或纯液体）。
+    #[must_use]
+    pub const fn is_uniform_non_solid(self) -> bool {
+        self.is_uniform_air() || self.is_uniform_fluid_only()
+    }
+
     #[must_use]
     pub const fn uniform_sample(self) -> Option<VoxelSample> {
         match self.state {
@@ -293,8 +324,19 @@ impl RegionSummary {
         }
     }
 
+    /// 合并两个相邻或互补子区域的单态状态与活跃位标志。
     #[inline]
-    fn from_uniform(sample: VoxelSample, emissive: &EmissiveRules) -> Self {
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            state: merge_state(self.state, other.state),
+            flags: self.flags.union(other.flags),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_uniform(sample: VoxelSample, emissive: &EmissiveRules) -> Self {
         let state = if is_air(sample) {
             RegionState::Empty
         } else {
@@ -306,7 +348,8 @@ impl RegionSummary {
         }
     }
 
-    fn from_chunk(page: &ChunkData, emissive: &EmissiveRules) -> Self {
+    #[must_use]
+    pub fn from_chunk(page: &ChunkData, emissive: &EmissiveRules) -> Self {
         if let Some(sample) = page.uniform_value() {
             return Self::from_uniform(sample, emissive);
         }
@@ -314,6 +357,23 @@ impl RegionSummary {
             state: RegionState::Mixed,
             flags: compute_chunk_flags(page, emissive),
         }
+    }
+
+    /// 计算单个 32³ 区块内部半开子盒 `[sub_min, sub_max)` 的精确单态与活跃位摘要。
+    #[must_use]
+    pub fn from_chunk_subbox(
+        page: &ChunkData,
+        sub_min: [u8; 3],
+        sub_max: [u8; 3],
+        emissive: &EmissiveRules,
+    ) -> Self {
+        if sub_min[0] >= sub_max[0] || sub_min[1] >= sub_max[1] || sub_min[2] >= sub_max[2] {
+            return Self::EMPTY;
+        }
+        if sub_min == [0, 0, 0] && sub_max == [CHUNK_EDGE; 3] {
+            return Self::from_chunk(page, emissive);
+        }
+        inspect_chunk_subbox(page, sub_min, sub_max, emissive)
     }
 
     fn aggregate_64(
@@ -425,6 +485,12 @@ pub struct EditUndo {
 }
 
 impl EditUndo {
+    #[inline]
+    #[must_use]
+    pub const fn volume_id(&self) -> u64 {
+        self.volume_id
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -1083,16 +1149,25 @@ impl VdbVolume {
     /// 查询立方区域 `[min_voxel, min_voxel + edge_voxels)` 的统一单态汇总。
     #[must_use]
     pub fn query_region_summary(&self, min_voxel: [i64; 3], edge_voxels: u32) -> RegionSummary {
-        if edge_voxels == 0 {
+        self.query_box_summary(min_voxel, [edge_voxels; 3])
+    }
+
+    /// 查询轴对齐盒区域 `[min_voxel, min_voxel + dims)` 的统一单态汇总。
+    #[must_use]
+    pub fn query_box_summary(&self, min_voxel: [i64; 3], dims: [u32; 3]) -> RegionSummary {
+        if dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
             return RegionSummary::EMPTY;
         }
-        let edge = i128::from(edge_voxels);
         let min_i128 = [
             i128::from(min_voxel[0]),
             i128::from(min_voxel[1]),
             i128::from(min_voxel[2]),
         ];
-        let max_i128 = [min_i128[0] + edge, min_i128[1] + edge, min_i128[2] + edge];
+        let max_i128 = [
+            min_i128[0] + i128::from(dims[0]),
+            min_i128[1] + i128::from(dims[1]),
+            min_i128[2] + i128::from(dims[2]),
+        ];
         let smin = [
             (min_i128[0] >> Self::SUPER_SHIFT) as i64,
             (min_i128[1] >> Self::SUPER_SHIFT) as i64,

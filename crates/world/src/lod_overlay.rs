@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, RwLock},
 };
 
@@ -29,7 +29,7 @@ static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
 #[derive(Default)]
 pub(crate) struct LodOverlay {
     dirty_l0: HashSet<ChunkCoord>,
-    dirty_axis_coords: [BTreeSet<i64>; 3],
+    dirty_axis_coords: [BTreeMap<i64, usize>; 3],
     lod_to_dirty: HashMap<LodCoord, Vec<ChunkCoord>>,
     chunk_cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
     refresh_pending: HashSet<LodCoord>,
@@ -202,20 +202,59 @@ impl LodOverlay {
             return None;
         }
         let mut range = coords.range(query_min..=query_max);
-        let first = *range.next()?;
-        let last = range.next_back().copied().unwrap_or(first);
+        let first = *range.next()?.0;
+        let last = range.next_back().map_or(first, |(&k, _)| k);
         let lo_c = first.saturating_sub(margin_pos);
         let hi_c = last.saturating_add(1).saturating_add(margin_neg);
         Some((lo_c as f32 * chunk_m, hi_c as f32 * chunk_m))
+    }
+
+    /// 撤销/折叠单个已恢复为纯空气或基线均匀态的 L0 脏块，同步清理活跃覆盖索引、轴包围与缓存载荷，
+    /// 并返回曾受其影响的 `1..=max_lod` 远景节点（以便刷新仍在视野内的远景网格）。
+    pub(crate) fn remove_dirty_coord(&mut self, coord: ChunkCoord, max_lod: u8) -> Vec<LodCoord> {
+        if let Ok(mut guard) = self.chunk_cache.write() {
+            guard.remove(&coord);
+        }
+        if !self.dirty_l0.remove(&coord) {
+            return Vec::new();
+        }
+        for (axis, key) in [coord.x, coord.y, coord.z].into_iter().enumerate() {
+            if let Some(count) = self.dirty_axis_coords[axis].get_mut(&key) {
+                if *count <= 1 {
+                    self.dirty_axis_coords[axis].remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        let clear_lod = self.max_registered_lod.max(max_lod.min(MAX_LOD_LEVEL));
+        for_each_affected_lod(coord, clear_lod, |lod| {
+            let remove_entry = if let Some(list) = self.lod_to_dirty.get_mut(&lod) {
+                list.retain(|&c| c != coord);
+                list.is_empty()
+            } else {
+                false
+            };
+            if remove_entry {
+                self.lod_to_dirty.remove(&lod);
+            }
+        });
+        let mut affected = Vec::new();
+        for_each_affected_lod(coord, max_lod, |lod| {
+            if !affected.contains(&lod) {
+                affected.push(lod);
+            }
+        });
+        affected
     }
 
     fn register_coord(&mut self, coord: ChunkCoord, max_lod: u8) {
         if !self.dirty_l0.insert(coord) {
             return;
         }
-        self.dirty_axis_coords[0].insert(coord.x);
-        self.dirty_axis_coords[1].insert(coord.y);
-        self.dirty_axis_coords[2].insert(coord.z);
+        *self.dirty_axis_coords[0].entry(coord.x).or_insert(0) += 1;
+        *self.dirty_axis_coords[1].entry(coord.y).or_insert(0) += 1;
+        *self.dirty_axis_coords[2].entry(coord.z).or_insert(0) += 1;
         for_each_affected_lod(coord, max_lod, |lod| {
             self.lod_to_dirty.entry(lod).or_default().push(coord);
         });

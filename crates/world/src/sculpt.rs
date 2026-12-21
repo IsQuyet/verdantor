@@ -4,7 +4,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use voxel::{ChunkCoord, ChunkData, LocalPos, NaturalSample};
+use voxel::{ChunkCoord, ChunkData, LocalPos, NaturalSample, VoxelSample};
 
 use crate::{
     content::ContentRegistry,
@@ -184,9 +184,13 @@ pub fn execute_sdf_sculpt(
                     if old.block != BLOCK_AIR {
                         continue;
                     }
-                    let Some(new_nat) =
-                        compute_sculpted_sample(chunks, coord, old.natural, mode, strength)
-                    else {
+                    let Some(new_nat) = compute_sculpted_sample(
+                        |c| streamer.sample_voxel(c),
+                        coord,
+                        old.natural,
+                        mode,
+                        strength,
+                    ) else {
                         continue;
                     };
                     if new_nat != old.natural {
@@ -214,7 +218,7 @@ pub fn execute_sdf_sculpt(
 }
 
 fn compute_sculpted_sample(
-    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    mut sample: impl FnMut([i64; 3]) -> Option<VoxelSample>,
     coord: [i64; 3],
     old: NaturalSample,
     mode: SculptMode,
@@ -226,7 +230,7 @@ fn compute_sculpted_sample(
             let mut sum = 0_u32;
             let mut count = 0_u32;
             for [ox, oy, oz] in CARDINAL_OFFSETS {
-                if let Some(ns) = sample_at(chunks, [coord[0] + ox, coord[1] + oy, coord[2] + oz])
+                if let Some(ns) = sample([coord[0] + ox, coord[1] + oy, coord[2] + oz])
                     && ns.block == BLOCK_AIR
                 {
                     sum += u32::from(ns.natural.density());

@@ -124,17 +124,23 @@ pub(crate) fn sample_at(
 }
 
 #[inline]
-fn has_air_6neighbor(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, v: [i64; 3]) -> bool {
+fn has_air_6neighbor(
+    sample: &mut impl FnMut([i64; 3]) -> Option<VoxelSample>,
+    v: [i64; 3],
+) -> bool {
     CARDINAL_OFFSETS.iter().any(|&[dx, dy, dz]| {
-        sample_at(chunks, [v[0] + dx, v[1] + dy, v[2] + dz])
+        sample([v[0] + dx, v[1] + dy, v[2] + dz])
             .is_some_and(|s| !s.natural.is_inside() && s.block == BLOCK_AIR)
     })
 }
 
 #[inline]
-fn has_solid_6neighbor(chunks: &HashMap<ChunkCoord, Arc<ChunkData>>, v: [i64; 3]) -> bool {
+fn has_solid_6neighbor(
+    sample: &mut impl FnMut([i64; 3]) -> Option<VoxelSample>,
+    v: [i64; 3],
+) -> bool {
     CARDINAL_OFFSETS.iter().any(|&[dx, dy, dz]| {
-        sample_at(chunks, [v[0] + dx, v[1] + dy, v[2] + dz])
+        sample([v[0] + dx, v[1] + dy, v[2] + dz])
             .is_some_and(|s| s.natural.is_inside() || s.block != BLOCK_AIR)
     })
 }
@@ -145,13 +151,7 @@ pub fn pick_voxel_from_hit(
     chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
     hit: RaycastHit,
 ) -> Option<PickedVoxel> {
-    pick_voxel_inner(
-        chunks,
-        hit.point_m,
-        hit.normal,
-        hit.is_block,
-        Some(hit.hit_voxel),
-    )
+    pick_voxel_from_hit_with(|v| sample_at(chunks, v), hit)
 }
 
 /// 按已确认的命中形态（`is_block`）定位射线命中点的破坏目标格与外侧放置格，不再二次反猜邻近硬方块。
@@ -162,11 +162,35 @@ pub fn pick_voxel(
     hit_normal: [f32; 3],
     is_block: bool,
 ) -> Option<PickedVoxel> {
-    pick_voxel_inner(chunks, hit_point, hit_normal, is_block, None)
+    pick_voxel_with(|v| sample_at(chunks, v), hit_point, hit_normal, is_block)
+}
+
+#[must_use]
+pub(crate) fn pick_voxel_from_hit_with(
+    sample: impl FnMut([i64; 3]) -> Option<VoxelSample>,
+    hit: RaycastHit,
+) -> Option<PickedVoxel> {
+    pick_voxel_inner(
+        sample,
+        hit.point_m,
+        hit.normal,
+        hit.is_block,
+        Some(hit.hit_voxel),
+    )
+}
+
+#[must_use]
+pub(crate) fn pick_voxel_with(
+    sample: impl FnMut([i64; 3]) -> Option<VoxelSample>,
+    hit_point: [f32; 3],
+    hit_normal: [f32; 3],
+    is_block: bool,
+) -> Option<PickedVoxel> {
+    pick_voxel_inner(sample, hit_point, hit_normal, is_block, None)
 }
 
 fn pick_voxel_inner(
-    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    mut sample: impl FnMut([i64; 3]) -> Option<VoxelSample>,
     hit_point: [f32; 3],
     hit_normal: [f32; 3],
     is_block: bool,
@@ -185,7 +209,7 @@ fn pick_voxel_inner(
 
     if is_block {
         if let Some(hit_vox) = hint_hit_voxel
-            && sample_at(chunks, hit_vox).is_some_and(|s| s.block != BLOCK_AIR)
+            && sample(hit_vox).is_some_and(|s| s.block != BLOCK_AIR)
         {
             return Some(PickedVoxel {
                 break_coord: hit_vox,
@@ -203,7 +227,7 @@ fn pick_voxel_inner(
             hit_m[2] - n[2] * BLOCK_PROBE_INWARD_M,
         ];
         let probe_vox = world_m_to_voxel(probe_m);
-        if sample_at(chunks, probe_vox).is_some_and(|s| s.block != BLOCK_AIR) {
+        if sample(probe_vox).is_some_and(|s| s.block != BLOCK_AIR) {
             return Some(PickedVoxel {
                 break_coord: probe_vox,
                 place_coord: [
@@ -219,7 +243,7 @@ fn pick_voxel_inner(
             for dy in -1_i64..=1 {
                 for dx in -1_i64..=1 {
                     let v = [probe_vox[0] + dx, probe_vox[1] + dy, probe_vox[2] + dz];
-                    if !sample_at(chunks, v).is_some_and(|s| s.block != BLOCK_AIR) {
+                    if !sample(v).is_some_and(|s| s.block != BLOCK_AIR) {
                         continue;
                     }
                     let d2 = dist_sq_m(voxel_center_m(v), probe_m);
@@ -259,13 +283,13 @@ fn pick_voxel_inner(
         for dy in -1_i64..=1 {
             for dx in -1_i64..=1 {
                 let v = [base_vox[0] + dx, base_vox[1] + dy, base_vox[2] + dz];
-                let Some(sample) = sample_at(chunks, v) else {
+                let Some(vox) = sample(v) else {
                     continue;
                 };
                 let center = voxel_center_m(v);
 
-                if sample.natural.is_inside() && sample.block == BLOCK_AIR {
-                    let exposed = has_air_6neighbor(chunks, v);
+                if vox.natural.is_inside() && vox.block == BLOCK_AIR {
+                    let exposed = has_air_6neighbor(&mut sample, v);
                     let d2 = dist_sq_m(center, break_ref);
                     let better = match best_break {
                         None => true,
@@ -276,8 +300,8 @@ fn pick_voxel_inner(
                     if better {
                         best_break = Some((exposed, d2, v));
                     }
-                } else if !sample.natural.is_inside() && sample.block == BLOCK_AIR {
-                    let adj_solid = has_solid_6neighbor(chunks, v);
+                } else if !vox.natural.is_inside() && vox.block == BLOCK_AIR {
+                    let adj_solid = has_solid_6neighbor(&mut sample, v);
                     let d2 = dist_sq_m(center, place_ref);
                     let better = match best_place {
                         None => true,

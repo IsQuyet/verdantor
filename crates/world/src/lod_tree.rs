@@ -17,7 +17,9 @@ pub const DEFAULT_SSE_VIEWPORT_HEIGHT_PX: f32 = 720.0;
 pub enum RegionClass {
     /// 区域内（含构网边带）保证全为均匀空气，绝无表面几何。
     AlwaysAir,
-    /// 区域内（含构网边带）保证全为均匀实体（如深岩或纯水体内部），绝无表面几何。
+    /// 区域内（含构网边带）保证全为均匀纯水体（非实心岩，含液体活跃语义），绝无实体表面几何。
+    AlwaysWater,
+    /// 区域内（含构网边带）保证全为均匀实心岩体（无液体），绝无表面几何。
     AlwaysSolid,
     /// 区域内可能包含等值面、材质边界、液体表面、洞穴或玩家编辑。
     MaybeSurface,
@@ -28,6 +30,24 @@ impl RegionClass {
     #[must_use]
     pub const fn may_have_surface(self) -> bool {
         matches!(self, Self::MaybeSurface)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_air(self) -> bool {
+        matches!(self, Self::AlwaysAir)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_water(self) -> bool {
+        matches!(self, Self::AlwaysWater)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_solid(self) -> bool {
+        matches!(self, Self::AlwaysSolid)
     }
 }
 
