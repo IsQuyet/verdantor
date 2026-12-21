@@ -48,7 +48,7 @@ pub use placement::{
     DEFAULT_DOCK_SLOTS, DockEntry, DockSlotStatus, DockTarget, MAX_PLACEMENT_SIZE,
     NaturalPlacementMode, PlacementContext, PlacementOutcome, PlacementPreview, PlacementRequest,
     PlacementShape, PlayerAabb, QuickAccessBar, ResolvedDockSlot, execute_placement_transaction,
-    generate_shape_voxels, preview_placement,
+    generate_shape_voxels, preview_placement, sample_placement_candidates,
 };
 pub use saves::{
     WorldHealth, WorldSummary, create_world_dir, delete_world_dir, list_worlds,

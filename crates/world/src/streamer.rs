@@ -1809,10 +1809,18 @@ impl WorldStreamer {
                 self.cache_restored_l0
                     .retain(|&c| !is_in_l0_edit_footprint(coord, c));
             }
-            if !self.stale_delivered.is_empty() {
-                for &stale in &self.stale_delivered {
-                    if stale.level == 0 && is_in_l0_edit_footprint(coord, stale.coord) {
-                        self.stale_edited_l0.insert(stale.coord);
+            // 在可能触发 reconcile_view 收缩 Cut 之前，将 3×3×3 编辑足迹内所有当前已交付或已滞留的 L0
+            // 一并标为 stale_edited_l0，确保本次协调中新退出（含立即卸载与延迟滞留卸载）的受影响 L0
+            // 绝不把编辑/撤销前的旧几何写回 mesh_cache LRU。
+            for dz in -1_i64..=1 {
+                for dy in -1_i64..=1 {
+                    for dx in -1_i64..=1 {
+                        if let Some(nb) = coord.offset(dx, dy, dz)
+                            && (self.delivered[0].contains(&nb)
+                                || self.stale_delivered.contains(&LodCoord::l0(nb)))
+                        {
+                            self.stale_edited_l0.insert(nb);
+                        }
                     }
                 }
             }
@@ -3459,6 +3467,7 @@ impl WorldStreamer {
         events: &mut Vec<WorldEvent>,
     ) {
         if lod.level == 0 {
+            self.stale_edited_l0.remove(&lod.coord);
             self.sync_l0_collider(lod.coord, &geom);
             if geom.is_empty() {
                 self.delivered_non_empty_l0.remove(&lod.coord);
@@ -7931,7 +7940,7 @@ mod tests {
             (8.0 + 0.5) * crate::VOXEL_SIZE_METERS,
         ];
 
-        // 1. crate 顶层导出的 pick_voxel 与 preview_placement / preview_sdf_sculpt 均走唯一权威只读路径。
+        // 1. crate 顶层导出的 pick_voxel 与 sample_placement_candidates / preview_sdf_sculpt 均走唯一权威只读路径。
         let picked = crate::pick_voxel(&streamer, hit_m, [0.0, 1.0, 0.0], false)
             .expect("顶层 pick_voxel 必须支持零 L0 驻留冷取样");
         assert_eq!(picked.break_coord, [8, sy, 8]);
@@ -7942,10 +7951,10 @@ mod tests {
             place_normal: [0.0, 1.0, 0.0],
             context: crate::PlacementContext::default(),
         };
-        let preview = crate::preview_placement(&streamer, None, reg, &req);
+        let candidates = crate::sample_placement_candidates(&streamer, None, reg, &req);
         assert_eq!(
-            preview.cost, 1,
-            "冷块空域上的 preview_placement 必须经权威只读路径返回有效预览成本"
+            candidates.cost, 1,
+            "冷块空域上的 sample_placement_candidates 必须经权威只读路径返回有效候选"
         );
         let sculpt_candidates = crate::preview_sdf_sculpt(
             &streamer,
@@ -7959,7 +7968,10 @@ mod tests {
             "冷块地表上的 preview_sdf_sculpt 必须经权威只读路径产出有效塑形候选"
         );
 
-        // 2. 既有 L0 可写资格边界保持独立生效（未加载 L0 时不越界写入）。
+        // 2. 既有 L0 可写资格边界由 preview_placement 与 execute_placement_transaction 1:1 共用（未加载 L0 时预览与提交均为 0）。
+        let preview = crate::preview_placement(&streamer, None, reg, &req);
+        assert_eq!(preview.cost, 0);
+        assert!(preview.effective_voxels.is_empty());
         let mut inv = crate::SpatialInventory::default();
         let tx = crate::execute_placement_transaction(
             &mut inv,
@@ -8047,5 +8059,231 @@ mod tests {
             "故障块撤销必须返回显式 VdbUndoError::ChunkFaulted: {undo_err:?}"
         );
         streamer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed: 41,
+            base_height: -64,
+            relief: 0.0,
+            sea_level: -64,
+            caves: false,
+        });
+        let mut streamer = WorldStreamer::new(generator, m1_config(4, 1));
+        let brick = ContentRegistry::builtin_core()
+            .block_id_by_name("core:brick")
+            .unwrap();
+        let brick_sample = VoxelSample {
+            block: brick,
+            ..VoxelSample::AIR
+        };
+
+        // 1. 视角置于 [8, 4167, 8]（max_lod=1, root_radius=2, 45° / 720p Medium，距 L1 盒 39m），
+        // 纯空天写入 [16, 8208, 16] 处 1 块砖并收敛：脏覆盖细化至 L0 并交付砖块网格与碰撞体。
+        let far_view = LodViewParams {
+            camera_pos: [8.0, 4167.0, 8.0],
+            camera_forward: [0.0, -1.0, 0.0],
+            fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
+            viewport_height_px: crate::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+            max_lod: 1,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        };
+        streamer.update_view(far_view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let target_v = WorldVoxel::new(16, 8208, 16);
+        let target_cc = ChunkCoord::from_world_voxel(16, 8208, 16);
+        assert_eq!(target_cc, ChunkCoord::new(0, 256, 0));
+        let (_, undo) = streamer
+            .commit_vdb_edits(&[(target_v, brick_sample)])
+            .unwrap();
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(
+            streamer.delivered[0].contains(&target_cc),
+            "脏块覆盖应在 39m 处细化并交付 L0"
+        );
+        assert!(
+            streamer.delivered_non_empty_l0.contains(&target_cc),
+            "写砖后目标 L0 必须包含非空渲染网格"
+        );
+        assert!(
+            streamer.collider().get(target_cc).is_some(),
+            "写砖后目标 L0 必须具备有效碰撞体"
+        );
+
+        // 2. 原地撤销并收敛：折叠触发 Cut 收缩，退出 L0 的旧砖块几何绝不可回流至 mesh_cache LRU。
+        streamer.apply_vdb_undo(undo).unwrap();
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(
+            !streamer.delivered[0].contains(&target_cc),
+            "原地撤销折叠后 Cut 应收缩并卸载目标 L0"
+        );
+        assert!(
+            streamer
+                .mesh_cache
+                .get(LodCoord::l0(target_cc), mesher::TransitionSpec::NONE)
+                .is_none(),
+            "撤销触发 Cut 收缩时旧砖块 L0 几何绝不能写回 mesh_cache LRU"
+        );
+        assert!(
+            streamer.collider().get(target_cc).is_none(),
+            "卸载后碰撞体必须已同步清空"
+        );
+
+        // 3. 靠近至 [8, 4104, 8] 再次拉近该区域至 L0 并收敛：不得复活旧砖网格或旧碰撞体。
+        let near_view = LodViewParams {
+            camera_pos: [8.0, 4104.0, 8.0],
+            ..far_view
+        };
+        streamer.update_view(near_view);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(
+            streamer.delivered[0].contains(&target_cc),
+            "靠近至 [8, 4104, 8] 后目标块应重新进入 L0 交付集合"
+        );
+        assert!(
+            !streamer.delivered_non_empty_l0.contains(&target_cc),
+            "靠近撤销区域后绝不可复活旧砖块渲染网格"
+        );
+        assert!(
+            !ev.iter().any(|e| matches!(
+                e,
+                WorldEvent::MeshReady { coord, geometry, .. }
+                    if *coord == LodCoord::l0(target_cc) && !geometry.is_empty()
+            )),
+            "靠近撤销区域后事件流中不得出现非空旧砖块 MeshReady"
+        );
+        assert!(
+            streamer.collider().get(target_cc).is_none(),
+            "靠近撤销区域后绝不可复活旧砖块碰撞体"
+        );
+        let ray_hit = streamer
+            .collider()
+            .raycast([8.25, 4106.0, 8.25], [0.0, -1.0, 0.0], 8.0);
+        assert!(ray_hit.is_none(), "撤销位置射线检测必须完全落空");
+    }
+
+    #[test]
+    fn cross_hot_cold_slab_preview_and_transaction_keep_strict_one_to_one_cost() {
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed: 43,
+            base_height: -64,
+            relief: 0.0,
+            sea_level: -64,
+            caves: false,
+        });
+        let mut streamer = WorldStreamer::new(generator, m1_config(4, 0));
+        let reg = ContentRegistry::builtin_core();
+        let hot_cc = ChunkCoord::new(0, 4, 0);
+        let cold_cc = ChunkCoord::new(1, 4, 0);
+
+        // 纯空天仅驻留热块 (0, 4, 0)，相邻块 (1, 4, 0) 保持未驻留冷态。
+        streamer.update_focus(hot_cc, 0);
+        streamer.wait_until_idle(&mut Vec::new());
+        assert!(streamer.chunks().contains_key(&hot_cc));
+        assert!(!streamer.chunks().contains_key(&cold_cc));
+
+        let req = crate::PlacementRequest {
+            item_id: "core:brick".to_owned(),
+            anchor: [31, 132, 8],
+            place_normal: [0.0, 1.0, 0.0],
+            context: crate::PlacementContext {
+                shape: crate::PlacementShape::Slab,
+                size: 2,
+                rotation: 0,
+                surface: crate::MaterialForm::Block,
+                natural_mode: crate::NaturalPlacementMode::Adaptive,
+            },
+        };
+
+        // 1. 权威只读候选采样不受视觉 L0 边界限制：完整看到跨块 2×2 共 4 格可放空气。
+        let candidates = crate::sample_placement_candidates(&streamer, None, reg, &req);
+        assert_eq!(candidates.cost, 4);
+        assert_eq!(candidates.effective_voxels.len(), 4);
+
+        // 2. 可执行预览与事务严格共用同一 L0 可写集合与费用口径：仅热块 (0,4,0) 内 2 格。
+        let preview = crate::preview_placement(&streamer, None, reg, &req);
+        assert_eq!(preview.cost, 2);
+        assert_eq!(preview.effective_voxels.len(), 2);
+        assert!(
+            preview
+                .effective_voxels
+                .iter()
+                .all(|&v| ChunkCoord::from_world_voxel(v[0], v[1], v[2]) == hot_cc),
+            "跨冷热块预览体素必须严格落于当前可写热块内: {:?}",
+            preview.effective_voxels
+        );
+
+        // 3. 背包仅 1 砖时，预览与提交一致判定缺料（needed == 2, available == 1），零改世界、零扣料。
+        let mut short_inv = crate::SpatialInventory::default();
+        assert_eq!(short_inv.add_item("core:brick", 1, reg), 0);
+        assert!(preview.cost > short_inv.total_count("core:brick"));
+        let denied = crate::execute_placement_transaction(
+            &mut short_inv,
+            crate::PlayMode::Survival,
+            &mut streamer,
+            None,
+            reg,
+            &req,
+            None,
+        );
+        assert!(matches!(
+            denied,
+            crate::PlacementOutcome::InsufficientResources {
+                needed: 2,
+                available: 1
+            }
+        ));
+        assert_eq!(short_inv.total_count("core:brick"), 1);
+
+        // 4. 背包恰好 2 砖时，预览不报缺料，事务落 2 格并扣 2 砖，与预览 1:1 严格一致。
+        let mut inv = crate::SpatialInventory::default();
+        assert_eq!(inv.add_item("core:brick", 2, reg), 0);
+        assert!(
+            preview.cost <= inv.total_count("core:brick"),
+            "背包 2 砖时预览成本应为 2 且不报缺料"
+        );
+        let outcome = crate::execute_placement_transaction(
+            &mut inv,
+            crate::PlayMode::Survival,
+            &mut streamer,
+            None,
+            reg,
+            &req,
+            None,
+        );
+        match outcome {
+            crate::PlacementOutcome::Placed {
+                voxels_placed,
+                consumed,
+                edit_outcome,
+            } => {
+                assert_eq!(voxels_placed, preview.cost);
+                assert_eq!(consumed, preview.cost);
+                assert_eq!(edit_outcome.modified_voxels, preview.effective_voxels.len());
+            }
+            other => panic!("跨冷热块 2 砖事务应严格按预览 2 格成功落块: {other:?}"),
+        }
+        assert_eq!(inv.total_count("core:brick"), 0);
+
+        let brick = reg.block_id_by_name("core:brick").unwrap();
+        for &v in &preview.effective_voxels {
+            assert_eq!(streamer.sample_voxel(v).unwrap().block, brick);
+        }
+        for &v in &candidates.effective_voxels {
+            if !preview.effective_voxels.contains(&v) {
+                assert_eq!(
+                    streamer.sample_voxel(v).unwrap().block,
+                    crate::BLOCK_AIR,
+                    "冷块侧未落格体素必须保持空气"
+                );
+            }
+        }
     }
 }

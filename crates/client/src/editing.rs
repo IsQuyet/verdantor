@@ -107,6 +107,7 @@ struct PreviewKey {
     context: PlacementContext,
     world_edit_epoch: u64,
     vdb_generation: u64,
+    loaded_chunks: usize,
     chunks_installed_total: u64,
     chunks_unloaded_total: u64,
     registry_epoch: u64,
@@ -520,6 +521,7 @@ fn handle_editing(
             context,
             world_edit_epoch: edit_state.world_edit_epoch,
             vdb_generation: streamer.vdb().generation(),
+            loaded_chunks: streamer.chunks().len(),
             chunks_installed_total: sync.chunks_installed_total,
             chunks_unloaded_total: sync.chunks_unloaded_total,
             registry_epoch: edit_state.registry_epoch,
@@ -912,7 +914,7 @@ mod tests {
     use bevy::input::touch::TouchPhase;
     use bevy::window::{CursorOptions, WindowResolution};
     use mesher::decode_block_material;
-    use voxel::{BlockId, LocalPos};
+    use voxel::{BlockId, ChunkCoord, LocalPos};
     use world::{
         CharacterState, PlacementShape, StreamerConfig, TerrainConfig, TerrainGenerator,
         WorldStreamer,
@@ -949,7 +951,7 @@ mod tests {
     fn placement_guard_blocks_body_overlap_but_allows_floor_below_feet() {
         let reg = ContentRegistry::builtin_core();
         let aabb = PlayerAabb::from_character(&CharacterState::new([8.25, 2.0, 8.25]));
-        let streamer = WorldStreamer::new(
+        let mut streamer = WorldStreamer::new(
             TerrainGenerator::new(TerrainConfig {
                 seed: 1,
                 base_height: -64,
@@ -959,6 +961,8 @@ mod tests {
             }),
             StreamerConfig::default(),
         );
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 0);
+        streamer.wait_until_idle(&mut Vec::new());
         let check = |anchor: [i64; 3]| -> u32 {
             preview_placement(
                 &streamer,

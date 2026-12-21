@@ -782,9 +782,16 @@ fn is_placeable_air(
     sample(coord).is_some_and(|s| s.block == BLOCK_AIR && !s.natural.is_inside())
 }
 
-/// 预览统一多形状建造：经唯一权威体素只读路径取样，剔除故障块、已有硬方块、已有自然实体与玩家碰撞重叠格，返回离散逻辑体素成本。
+#[inline]
+fn is_placement_chunk_writable(streamer: &WorldStreamer, coord: [i64; 3]) -> bool {
+    let cc = ChunkCoord::from_world_voxel(coord[0], coord[1], coord[2]);
+    streamer.chunks().contains_key(&cc)
+}
+
+/// 纯只读权威建造候选采样：经唯一权威体素只读路径取样，剔除故障块、已有硬方块、已有自然实体与玩家碰撞重叠格，
+/// 不受当前视觉 L0 驻留可写边界约束。
 #[must_use]
-pub fn preview_placement(
+pub fn sample_placement_candidates(
     streamer: &WorldStreamer,
     player_aabb_opt: Option<PlayerAabb>,
     content: &ContentRegistry,
@@ -825,6 +832,23 @@ pub fn preview_placement(
         effective_voxels,
         cost,
     }
+}
+
+/// 预览统一多形状建造：基于 `sample_placement_candidates` 的权威只读候选，再按当前统一可写资格边界裁剪，
+/// 保证客户端 Gizmo / 缺料提示与 `execute_placement_transaction` 严格遵守 1:1 体素集合与成本契约。
+#[must_use]
+pub fn preview_placement(
+    streamer: &WorldStreamer,
+    player_aabb_opt: Option<PlayerAabb>,
+    content: &ContentRegistry,
+    req: &PlacementRequest,
+) -> PlacementPreview {
+    let mut preview = sample_placement_candidates(streamer, player_aabb_opt, content, req);
+    preview
+        .effective_voxels
+        .retain(|&v| is_placement_chunk_writable(streamer, v));
+    preview.cost = preview.effective_voxels.len() as u32;
+    preview
 }
 
 #[derive(Clone, Copy)]
@@ -1073,31 +1097,21 @@ pub fn execute_placement_transaction(
     };
 
     let preview = preview_placement(streamer, player_aabb_opt, content, req);
-    // 权威只读预览与既有 L0 可写资格边界显式分离（L0 写入拦截将在下游 ISQ-101 解除）。
-    let writable_voxels: Vec<[i64; 3]> = preview
-        .effective_voxels
-        .into_iter()
-        .filter(|&v| {
-            let cc = ChunkCoord::from_world_voxel(v[0], v[1], v[2]);
-            streamer.chunks().contains_key(&cc)
-        })
-        .collect();
-    let writable_cost = writable_voxels.len() as u32;
-    if writable_cost == 0 {
+    if preview.cost == 0 {
         return PlacementOutcome::NothingToPlace;
     }
 
     if play_mode == PlayMode::Survival {
         let available = inventory.total_count(&req.item_id);
-        if available < writable_cost {
+        if available < preview.cost {
             return PlacementOutcome::InsufficientResources {
-                needed: writable_cost,
+                needed: preview.cost,
                 available,
             };
         }
     }
 
-    let batch = build_batch_edits(streamer, &writable_voxels, material);
+    let batch = build_batch_edits(streamer, &preview.effective_voxels, material);
     let edit_outcome = streamer.commit_chunk_batch(
         batch.modified_chunks,
         batch.dirty_set,
