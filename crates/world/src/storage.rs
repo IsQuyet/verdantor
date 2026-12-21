@@ -759,6 +759,7 @@ pub struct WorldStorage {
     cvar: Arc<Condvar>,
     disk: Arc<RwLock<DiskState>>,
     flushed_seq_atomic: Arc<AtomicU64>,
+    faulted_seq_atomic: Arc<AtomicU64>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -952,6 +953,7 @@ impl WorldStorage {
         let needs_reopen = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         let flushed_seq_atomic = Arc::new(AtomicU64::new(0));
+        let faulted_seq_atomic = Arc::new(AtomicU64::new(0));
 
         let authoritative_identity = (
             meta_lock.lock().expect("meta lock poisoned").seed,
@@ -967,6 +969,7 @@ impl WorldStorage {
         let writer_cvar = Arc::clone(&cvar);
         let writer_disk = Arc::clone(&disk);
         let writer_flushed_seq = Arc::clone(&flushed_seq_atomic);
+        let writer_faulted_seq = Arc::clone(&faulted_seq_atomic);
         let handle = thread::Builder::new()
             .name("verdantor-storage".to_owned())
             .spawn(move || {
@@ -982,6 +985,7 @@ impl WorldStorage {
                     writer_cvar,
                     writer_disk,
                     writer_flushed_seq,
+                    writer_faulted_seq,
                 );
             })?;
 
@@ -998,6 +1002,7 @@ impl WorldStorage {
             cvar,
             disk,
             flushed_seq_atomic,
+            faulted_seq_atomic,
             join_handle: Mutex::new(Some(handle)),
         })
     }
@@ -1444,6 +1449,7 @@ impl WorldStorage {
         ) {
             if let Ok(mut disk) = self.disk.write() {
                 disk.faulted_chunks.insert(coord, err.to_string());
+                self.faulted_seq_atomic.fetch_add(1, Ordering::Release);
             }
             return Err(err);
         }
@@ -1481,16 +1487,23 @@ impl WorldStorage {
                 let io_err = redb_err_to_io(redb_err);
                 if let Ok(mut disk) = self.disk.write() {
                     disk.faulted_chunks.insert(coord, io_err.to_string());
+                    self.faulted_seq_atomic.fetch_add(1, Ordering::Release);
                 }
                 Err(io_err)
             }
             Err(Err(io_err)) => {
                 if let Ok(mut disk) = self.disk.write() {
                     disk.faulted_chunks.insert(coord, io_err.to_string());
+                    self.faulted_seq_atomic.fetch_add(1, Ordering::Release);
                 }
                 Err(io_err)
             }
         }
+    }
+
+    #[must_use]
+    pub(crate) fn faulted_seq(&self) -> u64 {
+        self.faulted_seq_atomic.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -2532,6 +2545,7 @@ fn writer_loop(
     cvar: Arc<Condvar>,
     disk: Arc<RwLock<DiskState>>,
     flushed_seq_atomic: Arc<AtomicU64>,
+    faulted_seq_atomic: Arc<AtomicU64>,
 ) {
     let mut encoded_scratch: Vec<(ChunkCoord, [u8; 24], Vec<u8>)> = Vec::new();
 
@@ -2795,6 +2809,7 @@ fn writer_loop(
                 &needs_reopen,
                 &closed,
                 &disk,
+                &faulted_seq_atomic,
                 &shared,
                 #[cfg(test)]
                 &cvar,
@@ -3175,6 +3190,7 @@ fn flush_batch(
     needs_reopen: &AtomicBool,
     closed: &AtomicBool,
     disk: &Arc<RwLock<DiskState>>,
+    faulted_seq_atomic: &AtomicU64,
     shared: &Arc<Mutex<SharedState>>,
     #[cfg(test)] cvar: &Arc<Condvar>,
     batches: &[PendingBatch],
@@ -3356,12 +3372,16 @@ fn flush_batch(
     })();
 
     if !newly_faulted.is_empty() || !newly_verified.is_empty() {
+        let has_newly_faulted = !newly_faulted.is_empty();
         let mut disk_guard = disk.write().map_err(|_| lock_poisoned())?;
         for coord in newly_verified {
             disk_guard.verified_coords.insert(coord);
         }
         for (coord, reason) in newly_faulted {
             disk_guard.faulted_chunks.insert(coord, reason);
+        }
+        if has_newly_faulted {
+            faulted_seq_atomic.fetch_add(1, Ordering::Release);
         }
     }
 

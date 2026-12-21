@@ -502,6 +502,7 @@ pub struct WorldStreamer {
     /// 数据供给引用计数：每个在 `l0_mesh_closures` 中的块为其 27 邻域各贡献 `+1`。
     supply_refcounts: HashMap<ChunkCoord, u32>,
     faulted_chunks: HashMap<ChunkCoord, String>,
+    last_synced_storage_fault_seq: u64,
     last_evict_flushed_seq: u64,
     light: LightWorld,
     pending_light_dirty: Vec<ChunkCoord>,
@@ -577,6 +578,7 @@ impl WorldStreamer {
             l0_mesh_closures: HashSet::new(),
             supply_refcounts: HashMap::new(),
             faulted_chunks: HashMap::new(),
+            last_synced_storage_fault_seq: 0,
             last_evict_flushed_seq: 0,
             light: LightWorld::new(),
             pending_light_dirty: Vec::new(),
@@ -879,6 +881,7 @@ impl WorldStreamer {
     /// - 正在后台执行或排队中且输入相同时合并需求（并提升排队优先级），绝不另起第二遍构网，返回 `Loading`；
     /// - 输入已变化时建立新任务，旧结果自动失去交付资格。
     pub fn retain_l0_collision(&mut self, coord: ChunkCoord) -> AabbCollisionReadiness {
+        let _ = self.sync_storage_faults_into_pending();
         if self.neighborhood_faulted_mask(coord) != 0 {
             self.cleanup_faulted_physics_demand(coord);
             return AabbCollisionReadiness::Faulted;
@@ -1662,13 +1665,13 @@ impl WorldStreamer {
         }
         self.bump_surface_input_revs(dirty_set.iter().copied());
         let swap_affected = self.invalidate_dirty_l0_pending_and_detached(&dirty_set);
-        self.record_dirty_l0_chunks(&modified_chunks);
+        let view_cut_reconciled = self.record_dirty_l0_chunks(&modified_chunks);
 
         let light_changed = self.light.relight_dirty(&light_seeds);
         let updated_lights = self.collect_light_tile_updates(&light_seeds, &light_changed);
 
         let (dirty_chunks, updated_meshes) =
-            self.finish_dirty_l0_geometry_refresh(&dirty_set, &swap_affected);
+            self.finish_dirty_l0_geometry_refresh(&dirty_set, &swap_affected, view_cut_reconciled);
         EditOutcome {
             modified_voxels,
             dirty_chunks,
@@ -1726,7 +1729,7 @@ impl WorldStreamer {
         self.insert_chunk(center, Arc::clone(&updated));
         self.bump_surface_input_revs(dirty_set.iter().copied());
         let swap_affected = self.invalidate_dirty_l0_pending_and_detached(&dirty_set);
-        self.record_dirty_l0_chunks(&[(center, updated)]);
+        let view_cut_reconciled = self.record_dirty_l0_chunks(&[(center, updated)]);
         let mut light_seeds = std::mem::take(&mut self.pending_light_dirty);
         if self.light.upsert_summary(center, summary) {
             light_seeds.push(center);
@@ -1735,7 +1738,7 @@ impl WorldStreamer {
         let updated_lights = self.collect_light_tile_updates(&light_seeds, &light_changed);
 
         let (dirty_chunks, updated_meshes) =
-            self.finish_dirty_l0_geometry_refresh(&dirty_set, &swap_affected);
+            self.finish_dirty_l0_geometry_refresh(&dirty_set, &swap_affected, view_cut_reconciled);
         EditOutcome {
             modified_voxels: 1,
             dirty_chunks,
@@ -1936,12 +1939,12 @@ impl WorldStreamer {
         }
         self.bump_surface_input_revs(dirty_set.iter().copied());
         let swap_affected = self.invalidate_dirty_l0_pending_and_detached(&dirty_set);
-        self.record_dirty_l0_chunks(&modified_chunks);
+        let view_cut_reconciled = self.record_dirty_l0_chunks(&modified_chunks);
         let light_changed = self.light.relight_dirty(&light_seeds);
         let updated_lights = self.collect_light_tile_updates(&light_seeds, &light_changed);
 
         let (dirty_chunks, updated_meshes) =
-            self.finish_dirty_l0_geometry_refresh(&dirty_set, &swap_affected);
+            self.finish_dirty_l0_geometry_refresh(&dirty_set, &swap_affected, view_cut_reconciled);
         EditOutcome {
             modified_voxels,
             dirty_chunks,
@@ -1953,7 +1956,8 @@ impl WorldStreamer {
     fn finish_dirty_l0_geometry_refresh(
         &mut self,
         dirty_set: &HashSet<ChunkCoord>,
-        swap_affected: &[ChunkCoord],
+        swap_affected: &HashSet<ChunkCoord>,
+        dispatch_after_refresh: bool,
     ) -> (Vec<ChunkCoord>, Vec<(LodCoord, Arc<SurfaceGeometry>)>) {
         if dirty_set.is_empty() {
             return (Vec::new(), Vec::new());
@@ -1964,9 +1968,20 @@ impl WorldStreamer {
             .copied()
             .filter(|c| self.chunks.contains_key(c))
             .collect();
-        let refresh = self.rebuild_dirty_l0_targets(dirty_set);
+        let mut refresh = self.rebuild_dirty_l0_targets(dirty_set);
         if !swap_affected.is_empty() {
-            self.reconcile_pending_mesh_swaps(swap_affected, &refresh.fresh_visuals);
+            self.reconcile_pending_mesh_swaps(
+                swap_affected,
+                &refresh.fresh_visuals,
+                Some(&mut refresh.updated_meshes),
+            );
+        }
+        if dispatch_after_refresh {
+            let mut pending = std::mem::take(&mut self.pending_events);
+            if self.dispatch_pending(&mut pending) {
+                self.flush_ready_transitions(&mut pending);
+            }
+            self.pending_events = pending;
         }
         (dirty_chunks, refresh.updated_meshes)
     }
@@ -1974,8 +1989,8 @@ impl WorldStreamer {
     fn invalidate_dirty_l0_pending_and_detached(
         &mut self,
         dirty_set: &HashSet<ChunkCoord>,
-    ) -> Vec<ChunkCoord> {
-        let mut swap_affected = Vec::new();
+    ) -> HashSet<ChunkCoord> {
+        let mut swap_affected = HashSet::new();
         if !self.pending_events.is_empty() {
             self.pending_events.retain(|ev| match ev {
                 WorldEvent::MeshReady { coord, .. }
@@ -1985,11 +2000,8 @@ impl WorldStreamer {
                 }
                 WorldEvent::MeshSwap(batch) => {
                     for (lod, _) in &batch.install {
-                        if lod.level == 0
-                            && dirty_set.contains(&lod.coord)
-                            && !swap_affected.contains(&lod.coord)
-                        {
-                            swap_affected.push(lod.coord);
+                        if lod.level == 0 && dirty_set.contains(&lod.coord) {
+                            swap_affected.insert(lod.coord);
                         }
                     }
                     true
@@ -2016,7 +2028,7 @@ impl WorldStreamer {
             if self.is_desired(lod) && !self.is_chunk_faulted(coord) {
                 requeued_gen |= self.enqueue_gen(coord, false);
                 if !physics_held {
-                    self.schedule_l0_mesh(coord, false);
+                    requeued_gen |= self.schedule_l0_mesh_deferred(coord, false);
                 }
             }
         }
@@ -2026,41 +2038,197 @@ impl WorldStreamer {
         swap_affected
     }
 
-    /// 仅更新 `pending_events` 中历史待发 `MeshSwap` 的 `L0` 载荷；严禁修改活跃持有槽 `l0_geometries` 或 `collider`，
-    /// 彻底杜绝远移卸载后再冷编辑复活已释放槽位与碰撞体。
+    /// 对 `pending_events` 中受影响的待发 `MeshSwap` 做严格分类处理：
+    /// - 历史已卸载块或自身故障块仅更新批次载荷为 `empty_geometry`，严禁复活已释放槽位或碰撞体；
+    /// - 仍在活跃视觉切面且已有最新有效几何的成员原地替换为最新 `Arc`；
+    /// - 仍在活跃视觉切面但缺有效结果（待异步重算）的成员绝不冒充为 `empty_geometry` 照发父卸载，
+    ///   而是将整批尚未发出的 `MeshSwap` 回退至 `staged_meshes` 与 `stale_delivered`，待异步结果齐备再原子换挡。
     fn reconcile_pending_mesh_swaps(
         &mut self,
-        swap_affected: &[ChunkCoord],
+        affected: &HashSet<ChunkCoord>,
         fresh_visuals: &HashMap<ChunkCoord, Arc<SurfaceGeometry>>,
+        updated_meshes: Option<&mut Vec<(LodCoord, Arc<SurfaceGeometry>)>>,
     ) {
-        let mut replacements: HashMap<ChunkCoord, Arc<SurfaceGeometry>> =
-            HashMap::with_capacity(swap_affected.len());
-        for &coord in swap_affected {
-            if let Some(fresh) = fresh_visuals.get(&coord) {
-                replacements.insert(coord, Arc::clone(fresh));
+        if self.pending_events.is_empty() || affected.is_empty() {
+            return;
+        }
+        let old_events = std::mem::take(&mut self.pending_events);
+        let mut new_events = Vec::with_capacity(old_events.len());
+        let mut rolled_back_lods: HashSet<LodCoord> = HashSet::new();
+        let mut in_place_updated_l0: HashSet<ChunkCoord> = HashSet::new();
+        let mut requeued_gen = false;
+
+        for ev in old_events {
+            let WorldEvent::MeshSwap(mut batch) = ev else {
+                new_events.push(ev);
+                continue;
+            };
+
+            let mut touches_affected = false;
+            let mut needs_rollback = false;
+            for (lod, _) in &batch.install {
+                if lod.level != 0 || !affected.contains(&lod.coord) {
+                    continue;
+                }
+                touches_affected = true;
+                let coord = lod.coord;
+                let has_fresh = fresh_visuals.contains_key(&coord)
+                    || (self.neighborhood_faulted_mask(coord) == 0
+                        && self.is_l0_slot_complete_and_valid(coord));
+                if has_fresh || self.is_chunk_faulted(coord) {
+                    continue;
+                }
+                let active_in_cut = self.is_desired(*lod) || self.delivered[0].contains(&coord);
+                if active_in_cut {
+                    needs_rollback = true;
+                    break;
+                }
+            }
+
+            if !touches_affected {
+                new_events.push(WorldEvent::MeshSwap(batch));
                 continue;
             }
-            let current_rev = self.surface_input_rev(coord);
-            if self.neighborhood_faulted_mask(coord) == 0
-                && let Some(slot) = self.l0_geometries.get(&coord)
-                && slot.stamp.input_rev == current_rev
-            {
-                replacements.insert(coord, Arc::clone(&slot.geometry));
-            } else {
-                replacements.insert(coord, Arc::clone(&self.empty_geometry));
+
+            if needs_rollback {
+                requeued_gen |= self.rollback_pending_mesh_swap(
+                    batch,
+                    affected,
+                    fresh_visuals,
+                    &mut rolled_back_lods,
+                );
+                continue;
+            }
+
+            for (lod, geom) in &mut batch.install {
+                if lod.level != 0 || !affected.contains(&lod.coord) {
+                    continue;
+                }
+                let coord = lod.coord;
+                if let Some(fresh) = fresh_visuals.get(&coord) {
+                    *geom = Arc::clone(fresh);
+                    in_place_updated_l0.insert(coord);
+                } else if self.neighborhood_faulted_mask(coord) == 0
+                    && self.is_l0_slot_complete_and_valid(coord)
+                {
+                    *geom = Arc::clone(&self.l0_geometries[&coord].geometry);
+                    in_place_updated_l0.insert(coord);
+                } else {
+                    *geom = Arc::clone(&self.empty_geometry);
+                }
+            }
+            new_events.push(WorldEvent::MeshSwap(batch));
+        }
+
+        if !rolled_back_lods.is_empty() || !in_place_updated_l0.is_empty() {
+            new_events.retain(|ev| match ev {
+                WorldEvent::MeshReady { coord, .. } => {
+                    !rolled_back_lods.contains(coord)
+                        && !(coord.level == 0 && in_place_updated_l0.contains(&coord.coord))
+                }
+                _ => true,
+            });
+            if let Some(updated) = updated_meshes {
+                updated.retain(|(lod, _)| !rolled_back_lods.contains(lod));
             }
         }
-        for ev in &mut self.pending_events {
-            if let WorldEvent::MeshSwap(batch) = ev {
-                for (lod, geom) in &mut batch.install {
-                    if lod.level == 0
-                        && let Some(fresh) = replacements.get(&lod.coord)
+        if requeued_gen {
+            self.sort_pending_gen();
+        }
+        self.pending_events = new_events;
+    }
+
+    fn rollback_pending_mesh_swap(
+        &mut self,
+        batch: MeshSwapBatch,
+        affected: &HashSet<ChunkCoord>,
+        fresh_visuals: &HashMap<ChunkCoord, Arc<SurfaceGeometry>>,
+        rolled_back_lods: &mut HashSet<LodCoord>,
+    ) -> bool {
+        let mut requeued_gen = false;
+        // 1. 恢复尚未发送给客户端的待卸载旧节点（其在客户端屏幕上仍然完整在屏）。
+        for &u in &batch.unload {
+            self.insert_delivered(u);
+            if !self.is_desired(u) {
+                self.stale_delivered.insert(u);
+            }
+        }
+
+        // 2. 撤销本批次中尚未发出的安装项并回退至暂存等待齐备。
+        for (lod, geom) in batch.install {
+            let is_spec_update = lod.level > 0
+                && !batch.unload.iter().any(|&u| {
+                    (u.level > lod.level && lod.has_ancestor(u))
+                        || (u.level < lod.level && u.has_ancestor(lod))
+                });
+            if is_spec_update {
+                let spec = self
+                    .delivered_lod_specs
+                    .remove(&lod)
+                    .unwrap_or_else(|| self.lod_tree.transition_spec(lod));
+                if self.is_desired(lod) && !self.in_flight_lod.contains_key(&lod) {
+                    self.staged_meshes.insert(lod, geom);
+                    self.staged_lod_specs.insert(lod, spec);
+                }
+                continue;
+            }
+
+            let prev_spec = if lod.level > 0 {
+                self.delivered_lod_specs.get(&lod).copied()
+            } else {
+                None
+            };
+            let _ = self.remove_delivered(lod);
+            self.stale_delivered.remove(&lod);
+            rolled_back_lods.insert(lod);
+
+            if !self.is_desired(lod) {
+                if lod.level == 0 {
+                    self.release_visual_l0_geometry(lod.coord);
+                }
+                continue;
+            }
+
+            if lod.level == 0 {
+                let coord = lod.coord;
+                if affected.contains(&coord) {
+                    if let Some(fresh) = fresh_visuals.get(&coord) {
+                        self.staged_meshes.insert(lod, Arc::clone(fresh));
+                        self.staged_lod_specs.remove(&lod);
+                    } else if self.neighborhood_faulted_mask(coord) == 0
+                        && self.is_l0_slot_complete_and_valid(coord)
                     {
-                        *geom = Arc::clone(fresh);
+                        let valid_geom = Arc::clone(&self.l0_geometries[&coord].geometry);
+                        self.staged_meshes.insert(lod, valid_geom);
+                        self.staged_lod_specs.remove(&lod);
+                    } else if self.is_chunk_faulted(coord) {
+                        self.fault_degraded_visual_revs
+                            .insert(coord, self.surface_input_rev(coord));
+                        self.staged_meshes
+                            .insert(lod, Arc::clone(&self.empty_geometry));
+                        self.staged_lod_specs.remove(&lod);
+                    } else {
+                        self.staged_meshes.remove(&lod);
+                        if !self.in_flight_mesh.contains_key(&coord) {
+                            requeued_gen |= self.schedule_l0_mesh_deferred(
+                                coord,
+                                self.physics_l0_demand.contains(&coord),
+                            );
+                        }
                     }
+                } else {
+                    self.staged_meshes.insert(lod, geom);
+                    self.staged_lod_specs.remove(&lod);
+                }
+            } else {
+                let spec = prev_spec.unwrap_or_else(|| self.lod_tree.transition_spec(lod));
+                if !self.in_flight_lod.contains_key(&lod) {
+                    self.staged_meshes.insert(lod, geom);
+                    self.staged_lod_specs.insert(lod, spec);
                 }
             }
         }
+        requeued_gen
     }
 
     /// 即时编辑热路径的统一同步构建入口：对所有受影响且存在活跃消费者（驻留视觉 ∪ 物理保活）的 `L0` 区块，
@@ -2101,7 +2269,11 @@ impl WorldStreamer {
         let mut jobs: Vec<(ChunkCoord, L0NeighborSlots, bool)> = Vec::with_capacity(targets.len());
         for coord in targets {
             let (slots, fault_degraded) = self.collect_l0_neighborhood_sync(coord);
-            if fault_degraded && !self.chunks.contains_key(&coord) {
+            let lod = LodCoord::l0(coord);
+            let visual_active = self.chunks.contains_key(&coord)
+                || self.is_desired(lod)
+                || self.delivered[0].contains(&coord);
+            if fault_degraded && !visual_active {
                 // 仅有物理需求但邻域出现故障：直接清除物理保活与碰撞体，无需构网。
                 self.cleanup_faulted_physics_demand(coord);
                 continue;
@@ -2155,11 +2327,13 @@ impl WorldStreamer {
             let visual_resident_active = self.chunks.contains_key(&coord)
                 && (self.view.is_none() || self.is_desired(lod) || self.is_delivered(lod));
             let visual_desired = self.is_desired(lod);
+            let visual_delivered = self.delivered[0].contains(&coord);
+            let visual_active = visual_resident_active || visual_desired || visual_delivered;
             let need_physics = self.physics_l0_demand.contains(&coord);
 
             if now_faulted {
                 self.cleanup_faulted_physics_demand(coord);
-                if visual_resident_active && !self.is_chunk_faulted(coord) {
+                if visual_active && !self.is_chunk_faulted(coord) {
                     self.fault_degraded_visual_revs
                         .insert(coord, self.surface_input_rev(coord));
                     let mut pending = std::mem::take(&mut self.pending_events);
@@ -2168,20 +2342,19 @@ impl WorldStreamer {
                     }
                     self.pending_events = pending;
                     fresh_visuals.insert(coord, Arc::clone(&geom));
-                    candidates.push((lod, geom));
+                    if visual_resident_active {
+                        candidates.push((lod, geom));
+                    }
                 }
                 continue;
             }
 
             let stamp = L0GeometryStamp::new(self.surface_input_rev(coord));
             self.fault_degraded_visual_revs.remove(&coord);
-            let visual_held = visual_resident_active
-                || visual_desired
-                || self.delivered[0].contains(&coord)
-                || self.staged_meshes.contains_key(&lod);
+            let visual_held = visual_active || self.staged_meshes.contains_key(&lod);
             self.install_complete_l0_slot(coord, &geom, stamp, visual_held, need_physics);
 
-            if visual_resident_active || visual_desired {
+            if visual_active {
                 let mut pending = std::mem::take(&mut self.pending_events);
                 if self.deliver_l0_visual_event(coord, Arc::clone(&geom), &mut pending) {
                     self.flush_ready_transitions(&mut pending);
@@ -2249,7 +2422,7 @@ impl WorldStreamer {
         }
     }
 
-    fn record_dirty_l0_chunks(&mut self, dirty: &[(ChunkCoord, Arc<ChunkData>)]) {
+    fn record_dirty_l0_chunks(&mut self, dirty: &[(ChunkCoord, Arc<ChunkData>)]) -> bool {
         let mut active_upsert: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         let mut affected: Vec<LodCoord> = Vec::new();
         let mut coverage_changed = false;
@@ -2302,10 +2475,11 @@ impl WorldStreamer {
             }
         }
         let Some(view) = self.view else {
-            return;
+            return false;
         };
         if coverage_changed {
-            self.reconcile_view(view, true);
+            // 先更新切面与队列，暂缓后台异步派发，避免与随后的同步编辑构建并发重算同一新版本。
+            self.reconcile_view_inner(view, true, false);
         }
         let center = self.focus_chunk;
         let mut queued = 0_usize;
@@ -2326,6 +2500,7 @@ impl WorldStreamer {
             self.pending_lod
                 .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         }
+        coverage_changed
     }
     #[must_use]
     pub fn is_desired_l0(&self, coord: ChunkCoord) -> bool {
@@ -2694,10 +2869,16 @@ impl WorldStreamer {
         self.reconcile_view(view, lod_changed);
     }
 
-    fn reconcile_view(&mut self, mut view: LodViewParams, force: bool) {
+    fn reconcile_view(&mut self, view: LodViewParams, force: bool) {
+        self.reconcile_view_inner(view, force, true);
+    }
+
+    fn reconcile_view_inner(&mut self, mut view: LodViewParams, force: bool, dispatch_async: bool) {
+        let synced_faults = self.sync_storage_faults_into_pending();
         view.max_lod = view.max_lod.min(MAX_LOD_LEVEL);
         view.root_radius = view.root_radius.max(0);
-        if !force && self.view.is_some_and(|prev| same_view_geometry(prev, view)) {
+        if !force && !synced_faults && self.view.is_some_and(|prev| same_view_geometry(prev, view))
+        {
             self.view = Some(view);
             return;
         }
@@ -3033,7 +3214,8 @@ impl WorldStreamer {
                         continue;
                     }
                     self.in_flight_mesh.remove(&coord);
-                    self.schedule_l0_mesh(coord, self.physics_l0_demand.contains(&coord));
+                    let _ = self
+                        .schedule_l0_mesh_deferred(coord, self.physics_l0_demand.contains(&coord));
                 } else {
                     let current_rev = self.surface_input_rev(coord);
                     if is_visual_active
@@ -3049,7 +3231,7 @@ impl WorldStreamer {
                         continue;
                     }
                     self.in_flight_mesh.remove(&coord);
-                    self.schedule_l0_mesh(coord, false);
+                    let _ = self.schedule_l0_mesh_deferred(coord, false);
                 }
             } else {
                 let spec = self.lod_tree.transition_spec(lod);
@@ -3139,7 +3321,7 @@ impl WorldStreamer {
         }
 
         self.flush_ready_transitions(&mut flushed);
-        if self.dispatch_pending(&mut flushed) {
+        if dispatch_async && self.dispatch_pending(&mut flushed) {
             self.flush_ready_transitions(&mut flushed);
         }
         self.pending_events = flushed;
@@ -3161,10 +3343,10 @@ impl WorldStreamer {
         events: &mut Vec<WorldEvent>,
         light_budget: Option<Duration>,
     ) {
+        let mut need_transition_flush = self.sync_storage_faults_into_pending();
         if !self.pending_events.is_empty() {
             events.append(&mut self.pending_events);
         }
-        let mut need_transition_flush = false;
         while let Ok(done) = self.done_rx.try_recv() {
             need_transition_flush |= self.handle_done(done, events);
         }
@@ -3666,12 +3848,14 @@ impl WorldStreamer {
                         self.release_visual_l0_geometry(lod.coord);
                         if !self.is_chunk_faulted(lod.coord) {
                             let prio = self.physics_l0_demand.contains(&lod.coord);
-                            if !self.chunks.contains_key(&lod.coord)
-                                && self.enqueue_gen(lod.coord, prio)
-                            {
+                            let mut need_sort = false;
+                            if !self.chunks.contains_key(&lod.coord) {
+                                need_sort |= self.enqueue_gen(lod.coord, prio);
+                            }
+                            need_sort |= self.schedule_l0_mesh_deferred(lod.coord, prio);
+                            if need_sort {
                                 self.sort_pending_gen();
                             }
-                            self.schedule_l0_mesh(lod.coord, prio);
                         }
                         continue;
                     }
@@ -4149,18 +4333,24 @@ impl WorldStreamer {
 
     fn dispatch_pending(&mut self, events: &mut Vec<WorldEvent>) -> bool {
         let center = self.focus_chunk;
-        let mut need_transition_flush = false;
+        let mut need_transition_flush = self.sync_storage_faults(events);
 
         while self.in_flight_gen.len() < self.config.max_in_flight_gen {
             let Some(coord) = self.pop_pending_gen() else {
                 break;
             };
+            if self.is_chunk_faulted(coord) {
+                if !self.faulted_chunks.contains_key(&coord) {
+                    need_transition_flush |= self.sync_storage_faults(events);
+                }
+                self.priority_gen.remove(&coord);
+                continue;
+            }
             let need_visual = self.view.is_some()
                 && (self.lod_tree.contains_l0(coord) || self.hysteresis_l0.contains(&coord));
             let need_supply = self.supply_refcounts.contains_key(&coord);
             if (!need_visual && !need_supply)
                 || self.chunks.contains_key(&coord)
-                || self.is_chunk_faulted(coord)
                 || self.in_flight_gen.contains_key(&coord)
             {
                 self.priority_gen.remove(&coord);
@@ -4248,6 +4438,7 @@ impl WorldStreamer {
             ready.sort_unstable_by_key(|&(prio, dist2, _)| (std::cmp::Reverse(prio), dist2));
 
             let mut short_circuited = 0_usize;
+            let mut requeued_gen_for_mesh = false;
             for (_, _, coord) in ready {
                 let need_visual = self.lod_tree.contains_l0(coord);
                 let need_physics = self.physics_l0_demand.contains(&coord);
@@ -4294,7 +4485,7 @@ impl WorldStreamer {
                 if !self.is_ready_to_mesh(coord) {
                     self.ready_mesh.remove(&coord);
                     self.needs_mesh.insert(coord);
-                    self.ensure_closure_gen_queued(coord, need_physics);
+                    requeued_gen_for_mesh |= self.ensure_closure_gen_queued(coord, need_physics);
                     continue;
                 }
 
@@ -4368,6 +4559,9 @@ impl WorldStreamer {
                     }
                 });
                 spawned_l0 += 1;
+            }
+            if requeued_gen_for_mesh {
+                self.sort_pending_gen();
             }
         }
 
@@ -4565,7 +4759,7 @@ impl WorldStreamer {
         true
     }
 
-    fn ensure_closure_gen_queued(&mut self, coord: ChunkCoord, high_priority: bool) {
+    fn ensure_closure_gen_queued(&mut self, coord: ChunkCoord, high_priority: bool) -> bool {
         let mut need_sort = false;
         for dz in -1_i64..=1 {
             for dy in -1_i64..=1 {
@@ -4579,12 +4773,10 @@ impl WorldStreamer {
                 }
             }
         }
-        if need_sort {
-            self.sort_pending_gen();
-        }
+        need_sort
     }
 
-    fn register_l0_closure(&mut self, coord: ChunkCoord, high_priority: bool) {
+    fn register_l0_closure(&mut self, coord: ChunkCoord, high_priority: bool) -> bool {
         if self.l0_mesh_closures.insert(coord) {
             for dz in -1_i64..=1 {
                 for dy in -1_i64..=1 {
@@ -4596,7 +4788,7 @@ impl WorldStreamer {
                 }
             }
         }
-        self.ensure_closure_gen_queued(coord, high_priority);
+        self.ensure_closure_gen_queued(coord, high_priority)
     }
 
     fn unregister_l0_closure(&mut self, coord: ChunkCoord) {
@@ -4629,20 +4821,27 @@ impl WorldStreamer {
         }
     }
 
-    fn schedule_l0_mesh(&mut self, coord: ChunkCoord, high_priority: bool) {
+    fn schedule_l0_mesh_deferred(&mut self, coord: ChunkCoord, high_priority: bool) -> bool {
         if self.is_chunk_faulted(coord) || self.in_flight_mesh.contains_key(&coord) {
-            return;
+            return false;
         }
         if high_priority {
             self.priority_l0_mesh.insert(coord);
         }
-        self.register_l0_closure(coord, high_priority);
+        let need_sort = self.register_l0_closure(coord, high_priority);
         if self.is_ready_to_mesh(coord) {
             self.needs_mesh.remove(&coord);
             self.ready_mesh.insert(coord);
         } else {
             self.ready_mesh.remove(&coord);
             self.needs_mesh.insert(coord);
+        }
+        need_sort
+    }
+
+    fn schedule_l0_mesh(&mut self, coord: ChunkCoord, high_priority: bool) {
+        if self.schedule_l0_mesh_deferred(coord, high_priority) {
+            self.sort_pending_gen();
         }
     }
 
@@ -4751,11 +4950,58 @@ impl WorldStreamer {
         need_transition_flush
     }
 
+    /// 同步 `WorldStorage` 通过只读冷查询或后台刷盘新登记的故障块进入流式状态机。
+    /// 正常健康路径仅做一次无锁原子读比较，零开销。
+    fn sync_storage_faults(&mut self, events: &mut Vec<WorldEvent>) -> bool {
+        let Some(storage) = self.storage.as_deref() else {
+            return false;
+        };
+        let seq = storage.faulted_seq();
+        if seq == self.last_synced_storage_fault_seq {
+            return false;
+        }
+        self.last_synced_storage_fault_seq = seq;
+        let newly_faulted: Vec<(ChunkCoord, String)> = storage
+            .faulted_chunks()
+            .into_iter()
+            .filter(|(c, _)| !self.faulted_chunks.contains_key(c))
+            .collect();
+        if newly_faulted.is_empty() {
+            return false;
+        }
+        let mut need_transition_flush = false;
+        for (coord, reason) in newly_faulted {
+            self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
+            if self.is_desired(LodCoord::l0(coord)) {
+                self.fault_degraded_visual_revs
+                    .insert(coord, self.surface_input_rev(coord));
+                need_transition_flush |= self.deliver_l0_visual_degraded(
+                    coord,
+                    Arc::clone(&self.empty_geometry),
+                    events,
+                );
+            }
+        }
+        need_transition_flush
+    }
+
+    fn sync_storage_faults_into_pending(&mut self) -> bool {
+        let mut degraded_events = Vec::new();
+        let need_flush = self.sync_storage_faults(&mut degraded_events);
+        if !degraded_events.is_empty() {
+            self.pending_events.extend(degraded_events);
+        }
+        need_flush
+    }
+
     fn record_faulted_chunk_and_refresh_neighbors(&mut self, coord: ChunkCoord, reason: String) {
         self.faulted_chunks.insert(coord, reason);
         self.l0_supply_chunks.remove(&coord);
         self.in_flight_gen.remove(&coord);
         self.priority_gen.remove(&coord);
+        if self.pending_gen_set.remove(&coord) {
+            self.pending_gen.retain(|&(_, _, c)| c != coord);
+        }
 
         let mut affected = Vec::with_capacity(27);
         for dz in -1_i64..=1 {
@@ -4767,25 +5013,16 @@ impl WorldStreamer {
                 }
             }
         }
+        let affected_set: HashSet<ChunkCoord> = affected.iter().copied().collect();
         // 故障邻居导致 3×3×3 受影响邻域表面输入不再完整，必须推进全部受影响邻块版本号并失效 LRU 缓存。
         self.bump_surface_input_revs(affected.iter().copied());
         if !self.pending_events.is_empty() {
-            let empty = Arc::clone(&self.empty_geometry);
-            self.pending_events.retain_mut(|ev| match ev {
-                WorldEvent::MeshReady { coord: lod, .. }
-                    if lod.level == 0 && affected.contains(&lod.coord) =>
-                {
-                    false
-                }
-                WorldEvent::MeshSwap(batch) => {
-                    for (lod, geom) in &mut batch.install {
-                        if lod.level == 0 && affected.contains(&lod.coord) {
-                            *geom = Arc::clone(&empty);
-                        }
-                    }
-                    true
-                }
-                _ => true,
+            self.pending_events.retain(|ev| {
+                !matches!(
+                    ev,
+                    WorldEvent::MeshReady { coord: lod, .. }
+                        if lod.level == 0 && affected_set.contains(&lod.coord)
+                )
             });
         }
         self.cleanup_faulted_physics_demand(coord);
@@ -4801,6 +5038,7 @@ impl WorldStreamer {
         if let Some(prev) = self.remove_chunk(coord) {
             drop(prev);
         }
+        let mut requeued_gen = false;
         for nb in affected {
             if nb == coord {
                 continue;
@@ -4811,10 +5049,17 @@ impl WorldStreamer {
             self.staged_meshes.remove(&LodCoord::l0(nb));
             self.fault_degraded_visual_revs.remove(&nb);
             if self.lod_tree.contains_l0(nb) && !self.is_chunk_faulted(nb) {
-                self.schedule_l0_mesh(nb, false);
+                requeued_gen |= self.schedule_l0_mesh_deferred(nb, false);
             } else {
                 self.cancel_l0_mesh(nb);
             }
+        }
+        if requeued_gen {
+            self.sort_pending_gen();
+        }
+        if !self.pending_events.is_empty() {
+            let empty_fresh = HashMap::new();
+            self.reconcile_pending_mesh_swaps(&affected_set, &empty_fresh, None);
         }
     }
 
@@ -9780,7 +10025,7 @@ mod tests {
         let mut ref_ev = Vec::new();
         ref_streamer.wait_until_idle(&mut ref_ev);
         let edge_ref = ref_streamer.shared_l0_geometry(edge).unwrap();
-        assert_eq!(edge_at_r1.vertices.len(), edge_ref.vertices.len());
+        assert_eq!(edge_at_r1.vertices, edge_ref.vertices);
         assert_eq!(edge_at_r1.indices, edge_ref.indices);
 
         // 角色在 x=15.8m（扫掠 AABB 跨越 center 与 edge 边界）必须报告 Ready 且步行跨界不冻结。
@@ -10699,9 +10944,8 @@ mod tests {
             "淘汰冷盘编辑邻居 B 后再改热块 A 内部，贴合面仍必须精确剔除"
         );
         assert_eq!(
-            rebuilt_with_cold_b.vertices.len(),
-            resident_ref_geom.vertices.len(),
-            "冷盘邻居重构后顶点数必须与 B 常驻时严格一致"
+            rebuilt_with_cold_b.vertices, resident_ref_geom.vertices,
+            "冷盘邻居重构后顶点数据必须与 B 常驻时逐顶点严格一致"
         );
         assert_eq!(
             rebuilt_with_cold_b.indices, resident_ref_geom.indices,
@@ -11029,5 +11273,522 @@ mod tests {
                 "view=None 且包围盒跨入未保活邻块时仍必须返回 Loading"
             );
         }
+    }
+
+    #[test]
+    fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer =
+            WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
+
+        let view = LodViewParams {
+            camera_pos: [8.0, 12.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 360.0,
+            max_lod: 1,
+            quality: LodQuality::Low,
+            root_radius: 4,
+        };
+        let target = ChunkCoord::new(0, 0, 0);
+        let target_lod = LodCoord::l0(target);
+        streamer.update_view(view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.chunks.contains_key(&target));
+        assert!(
+            !streamer.active_dirty_l0.contains(&target),
+            "基线初次收敛后 target 尚未进入 active_dirty_l0"
+        );
+
+        // 安装构网钩子与门控：若编辑期间 reconcile_view 抢先向后台派发同版本异步任务，
+        // 后台任务将撞上门控或造成新版本重复构网两次。
+        let hook = L0MeshTestHook::new();
+        let gate = hook.install_gate(target);
+        streamer.set_mesh_test_hook(Arc::clone(&hook));
+
+        // 1. 首次编辑 target 触发 active_dirty_l0 新增（coverage_changed = true）：
+        // 同步热路径必须独占构建新版本严格 1 次，且不向后台并发派发同版本构网。
+        let outcome = streamer.edit_block([16, 28, 16], brick);
+        assert_eq!(outcome.modified_voxels, 1);
+        assert!(
+            streamer.active_dirty_l0.contains(&target),
+            "首次编辑后应写入 active_dirty_l0 并触发 coverage_changed"
+        );
+        assert!(
+            !streamer.in_flight_mesh.contains_key(&target),
+            "同步编辑已完成新版本构建，严禁并发在后台启动同版本异步构网"
+        );
+        assert_eq!(
+            hook.build_count(target),
+            1,
+            "首次覆盖变更同步编辑对新版本必须严格只构建 1 次"
+        );
+        let shared_after_place = Arc::clone(streamer.shared_l0_geometry(target).unwrap());
+        assert!(
+            outcome
+                .updated_meshes
+                .iter()
+                .any(|(lod, g)| *lod == target_lod && Arc::ptr_eq(g, &shared_after_place))
+        );
+        assert!(Arc::ptr_eq(
+            streamer.collider().get(target).unwrap().geometry(),
+            &shared_after_place
+        ));
+
+        gate.release();
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert_eq!(
+            hook.build_count(target),
+            1,
+            "收敛至空闲后新版本构网计数仍必须严格为 1，绝无后台同版本二次构网"
+        );
+
+        // 2. 再次编辑回原空气块触发 active_dirty_l0 折叠（再次 coverage_changed = true）：
+        // 新版本同样必须严格只构建 1 次。
+        let outcome_clear = streamer.edit_block([16, 28, 16], VoxelSample::AIR.block);
+        assert_eq!(outcome_clear.modified_voxels, 1);
+        assert!(!streamer.in_flight_mesh.contains_key(&target));
+        assert_eq!(hook.build_count(target), 2);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert_eq!(hook.build_count(target), 2);
+    }
+
+    #[test]
+    fn retained_stale_delivered_cold_edit_and_immediate_foldback_emits_fresh_visual_event() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let brick_sample = VoxelSample {
+            block: brick,
+            ..VoxelSample::AIR
+        };
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let mut streamer =
+            WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
+
+        let near_view = LodViewParams {
+            camera_pos: [8.0, 12.0, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 360.0,
+            max_lod: 1,
+            quality: LodQuality::Low,
+            root_radius: 4,
+        };
+        let far_view = LodViewParams {
+            camera_pos: [72.0, 12.0, 8.0],
+            ..near_view
+        };
+
+        streamer.update_view(near_view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        // 1. 冻结构网并切远，使非空冷 L0 块进入 stale_delivered（体素已卸、视觉仍在屏等待粗化）。
+        streamer.set_in_flight_limits(16, 0);
+        streamer.update_view(far_view);
+        ev.clear();
+        streamer.poll(&mut ev);
+
+        let candidate = streamer
+            .stale_delivered
+            .iter()
+            .copied()
+            .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
+            .find(|&c| {
+                !streamer.chunks.contains_key(&c)
+                    && streamer.delivered[0].contains(&c)
+                    && streamer
+                        .l0_geometries
+                        .get(&c)
+                        .is_some_and(|s| !s.geometry.is_empty())
+            })
+            .expect("应存在处于 stale_delivered 的非空冷 L0 块");
+        let candidate_lod = LodCoord::l0(candidate);
+        let old_geom = Arc::clone(streamer.shared_l0_geometry(candidate).unwrap());
+
+        // 2. 物理保活后对该冷块执行冷编辑，随后立刻回折回 near_view 并放开构网。
+        assert_eq!(
+            streamer.retain_l0_collision(candidate),
+            AabbCollisionReadiness::Ready
+        );
+        let orig = candidate.origin_voxel().unwrap();
+        let edit_v = WorldVoxel::new(orig[0] + 16, orig[1] + 28, orig[2] + 16);
+        let _ = streamer
+            .commit_vdb_edits(&[(edit_v, brick_sample)])
+            .unwrap();
+        let fresh_geom = Arc::clone(streamer.shared_l0_geometry(candidate).unwrap());
+        assert!(!Arc::ptr_eq(&old_geom, &fresh_geom));
+
+        streamer.update_view(near_view);
+        streamer.set_in_flight_limits(16, 16);
+        let mut foldback_events = Vec::new();
+        streamer.wait_until_idle(&mut foldback_events);
+
+        // 3. 核验前端实际收到的视觉事件流：必须收到 candidate 的最新几何事件，绝不可停留在编辑前旧网格。
+        let mut last_visual_geom: Option<Arc<SurfaceGeometry>> = None;
+        for event in &foldback_events {
+            match event {
+                WorldEvent::MeshReady { coord, geometry } if *coord == candidate_lod => {
+                    last_visual_geom = Some(Arc::clone(geometry));
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, geometry) in &batch.install {
+                        if *coord == candidate_lod {
+                            last_visual_geom = Some(Arc::clone(geometry));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let emitted = last_visual_geom.expect(
+            "物理保活的 stale_delivered 块冷编辑并立即回折后，必须向渲染层发出最新视觉更新事件",
+        );
+        assert!(
+            Arc::ptr_eq(&emitted, &fresh_geom),
+            "发出的视觉几何必须与冷编辑后的最新共享几何完全同源，而非旧几何"
+        );
+        assert!(!Arc::ptr_eq(&emitted, &old_geom));
+        assert!(streamer.is_delivered(candidate_lod));
+        assert!(streamer.is_idle());
+    }
+
+    #[test]
+    fn readonly_cold_sample_fault_while_pending_gen_converges_closure_and_reports_faulted() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let center = ChunkCoord::new(0, 0, 0);
+        let bad = ChunkCoord::new(1, 0, 0);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_readonly_fault_pending_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        {
+            let storage = WorldStorage::create_new(
+                &dir.0,
+                crate::WorldMeta::with_seed(generator.config().seed),
+            )
+            .unwrap();
+            storage.mark_dirty(bad, Arc::new(generator.generate_chunk(bad)));
+            storage.flush_and_shutdown().unwrap();
+        }
+        crate::storage::inject_corrupt_chunk_record_for_test(&dir.0, bad, b"VDCK_READONLY_FAULT");
+
+        let storage = Arc::new(WorldStorage::open_existing(&dir.0).unwrap());
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 1,
+            max_in_flight_mesh: 4,
+            unload_hysteresis: 0,
+            max_lod: 0,
+        };
+        let mut streamer = WorldStreamer::with_storage(generator, cfg, storage);
+        streamer.update_focus(center, 1);
+
+        // max_gen=1 时 center(dist=0) 先占满唯一 Gen 槽，bad(dist=1) 必然仍在 pending_gen 排队。
+        assert!(
+            streamer.pending_gen_set.contains(&bad),
+            "bad 应尚在 pending_gen 中等待加载"
+        );
+        assert!(
+            !streamer.faulted_chunks.contains_key(&bad),
+            "调用只读冷查询前 streamer 尚未感知 bad 损坏"
+        );
+
+        // 通过 &self 只读冷查询率先发现坏盘：storage 登记 faulted_chunks 并递增 faulted_seq。
+        assert!(
+            streamer.sample_chunk(bad).is_none(),
+            "只读冷查询 bad 遇底层坏盘必须返回 None 并记录故障"
+        );
+
+        // 随后驱动收敛：不得因 pending_gen 静默跳过而导致闭包/needs_mesh 永久滞留或 wait_until_idle 卡死。
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        assert!(
+            streamer.is_idle(),
+            "只读发现坏盘后调度器必须干净收敛至 idle"
+        );
+        assert!(streamer.pending_gen.is_empty());
+        assert!(streamer.pending_gen_set.is_empty());
+        assert!(streamer.needs_mesh.is_empty());
+        assert!(streamer.ready_mesh.is_empty());
+        assert!(streamer.l0_mesh_closures.is_empty());
+        assert!(streamer.supply_refcounts.is_empty());
+        assert!(streamer.l0_supply_chunks.is_empty());
+        assert!(streamer.faulted_chunks.contains_key(&bad));
+        assert!(streamer.is_chunk_faulted(bad));
+        assert_eq!(
+            streamer.chunk_collision_readiness(bad),
+            AabbCollisionReadiness::Faulted
+        );
+        assert_eq!(
+            streamer.chunk_collision_readiness(center),
+            AabbCollisionReadiness::Faulted,
+            "受坏邻块影响的中心块必须显式报告 Faulted"
+        );
+        assert!(!streamer.collider().contains(bad));
+        assert!(!streamer.collider().contains(center));
+        assert!(!streamer.l0_geometries.contains_key(&center));
+        assert!(
+            streamer.is_delivered(LodCoord::l0(center)),
+            "受坏邻块影响的中心块降级视觉应正常收敛交付"
+        );
+        streamer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_empty_geometry()
+    {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let brick_sample = VoxelSample {
+            block: brick,
+            ..VoxelSample::AIR
+        };
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let make_view = |cam_x: f32| LodViewParams {
+            camera_pos: [cam_x, 8.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 180.0,
+            max_lod: 2,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        };
+
+        // 1. 探测 L1->L0 细化相变场景 (pose_coarse -> pose_fine, anc, nb)，确保 anc 下存在非空 L0 子块 A。
+        let mut probe = WorldStreamer::new(generator, StreamerConfig::default())
+            .with_content(Arc::clone(&content));
+        probe.update_view(make_view(8.0));
+        let mut ev = Vec::new();
+        probe.wait_until_idle(&mut ev);
+
+        let mut scenario = None;
+        let mut prev_pos = 8.0_f32;
+        for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
+            let prev_cut = probe.lod_tree.desired().clone();
+            let prev_specs = probe.delivered_lod_specs.clone();
+            probe.update_view(make_view(next_pos));
+            ev.clear();
+            probe.wait_until_idle(&mut ev);
+            'find_pair: for &anc in &prev_cut {
+                if anc.level != 1 || probe.is_desired(anc) {
+                    continue;
+                }
+                for (face, dir) in TRANSITION_FACE_DIRS {
+                    let Some(nb_c) = anc.coord.offset(dir[0], dir[1], dir[2]) else {
+                        continue;
+                    };
+                    let nb = LodCoord::new(1, nb_c);
+                    let opp = opposite_face(face);
+                    if prev_cut.contains(&nb)
+                        && probe.is_desired(nb)
+                        && let Some(&old_s) = prev_specs.get(&nb)
+                        && let Some(&new_s) = probe.delivered_lod_specs.get(&nb)
+                        && (old_s.faces & opp.bit()) == 0
+                        && (new_s.faces & opp.bit()) != 0
+                        && anc.children().into_iter().all(|c| probe.is_desired(c))
+                        && anc.children().into_iter().any(|c| {
+                            probe
+                                .shared_l0_geometry(c.coord)
+                                .is_some_and(|g| !g.is_empty())
+                        })
+                    {
+                        scenario = Some((prev_pos, next_pos, anc, nb, new_s));
+                        break 'find_pair;
+                    }
+                }
+            }
+            if scenario.is_some() {
+                break;
+            }
+            prev_pos = next_pos;
+        }
+        let (pose_coarse, pose_fine, anc, nb, new_nb_spec) =
+            scenario.expect("必须能找到含非空 L0 子块的 L1->L0 细化场景");
+
+        let anc_l0_geoms: Vec<(LodCoord, Arc<SurfaceGeometry>)> = probe
+            .lod_tree
+            .desired()
+            .iter()
+            .copied()
+            .filter(|lod| lod.level == 0)
+            .filter_map(|c| {
+                probe
+                    .shared_l0_geometry(c.coord)
+                    .map(|g| (c, Arc::clone(g)))
+            })
+            .collect();
+        let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = probe
+            .delivered_lod_specs
+            .iter()
+            .map(|(&lod, &spec)| {
+                let geom = probe
+                    .mesh_cache
+                    .get(lod, spec)
+                    .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
+                (lod, spec, geom)
+            })
+            .collect();
+
+        // 2. 在新流式器收敛至 pose_coarse，预热 pose_fine 的 L0 与粗块缓存，
+        //    冻结构网后切至 pose_fine（首次 poll 前）直接获得安装非空冷块 A 并卸载父块 anc 的待发 MeshSwap。
+        let mut streamer = WorldStreamer::new(generator, StreamerConfig::default())
+            .with_content(Arc::clone(&content));
+        streamer.update_view(make_view(pose_coarse));
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+
+        streamer.mesh_cache.clear();
+        for (c, g) in &anc_l0_geoms {
+            if !streamer.is_delivered(*c) {
+                let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
+                streamer.mesh_cache.insert_l0(c.coord, stamp, Arc::clone(g));
+            }
+        }
+        for (lod, spec, geom) in fine_lod_geoms {
+            if !streamer.is_delivered(lod) || streamer.delivered_lod_specs.get(&lod) != Some(&spec)
+            {
+                streamer.mesh_cache.insert(lod, spec, geom);
+            }
+        }
+
+        streamer.set_in_flight_limits(1, 0);
+        streamer.update_view(make_view(pose_fine));
+
+        let (target_a, parent_p, old_a_arc) = streamer
+            .pending_events
+            .iter()
+            .find_map(|e| {
+                let WorldEvent::MeshSwap(batch) = e else {
+                    return None;
+                };
+                if !batch.unload.contains(&anc) {
+                    return None;
+                }
+                batch.install.iter().find_map(|(lod, geom)| {
+                    if lod.level == 0
+                        && !geom.is_empty()
+                        && !streamer.chunks.contains_key(&lod.coord)
+                        && !streamer.is_l0_collision_retained(lod.coord)
+                        && lod.parent() == anc
+                    {
+                        Some((lod.coord, anc, Arc::clone(geom)))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .expect("缓存细化后首次 poll 前应存在安装非空冷 L0 块 A 且卸载父块 P 的待发 MeshSwap");
+        let target_lod = LodCoord::l0(target_a);
+
+        // 3. 维持原视图 pose_fine 与构网冻结，冷编辑 A 的相邻边界（+X 邻块 x=0 紧贴边界），使 A 失效且仍未驻留、无保活。
+        let orig = target_a.origin_voxel().unwrap();
+        let neighbor_border_voxel = WorldVoxel::new(orig[0] + 32, orig[1] + 28, orig[2] + 16);
+        assert_ne!(
+            ChunkCoord::from_world_voxel(
+                neighbor_border_voxel.x,
+                neighbor_border_voxel.y,
+                neighbor_border_voxel.z
+            ),
+            target_a
+        );
+        let _ = streamer
+            .commit_vdb_edits(&[(neighbor_border_voxel, brick_sample)])
+            .unwrap();
+        assert!(!streamer.chunks.contains_key(&target_a));
+        assert!(!streamer.is_l0_collision_retained(target_a));
+
+        // 4. 在构网仍冻结时 poll：绝不可发出把活跃块 A 冒充为 empty_geometry 并卸载父块 P 的 MeshSwap！
+        let mut frozen_events = Vec::new();
+        streamer.poll(&mut frozen_events);
+        for event in frozen_events.iter().chain(streamer.pending_events.iter()) {
+            if let WorldEvent::MeshSwap(batch) = event {
+                let has_empty_a = batch
+                    .install
+                    .iter()
+                    .any(|(lod, g)| *lod == target_lod && g.is_empty());
+                assert!(
+                    !has_empty_a,
+                    "活跃切面中的未就绪块 A 绝不可被替换成 empty_geometry 随 MeshSwap 发出造成画面空洞"
+                );
+                let has_stale_a = batch
+                    .install
+                    .iter()
+                    .any(|(lod, g)| *lod == target_lod && Arc::ptr_eq(g, &old_a_arc));
+                assert!(!has_stale_a, "失效待发 MeshSwap 中不得继续发送旧几何");
+                assert!(
+                    !batch.unload.contains(&parent_p),
+                    "块 A 新几何未就绪前，粗父块 P 绝不得被提前卸载"
+                );
+            }
+        }
+        assert!(
+            streamer.is_delivered(parent_p),
+            "待发 MeshSwap 回退暂存后，粗父块 P 必须保持在屏覆盖无空洞"
+        );
+        assert!(
+            !streamer.is_delivered(target_lod),
+            "构网冻结期间未就绪块 A 不得提前标记为已交付"
+        );
+
+        // 5. 解除构网冻结并收敛：A 异步重算齐备后，必须原子换挡安装有效非空新 A 并卸载粗父块 P。
+        streamer.set_in_flight_limits(16, 16);
+        let mut final_events = Vec::new();
+        streamer.wait_until_idle(&mut final_events);
+
+        assert!(streamer.is_idle());
+        assert!(streamer.is_delivered(target_lod));
+        assert!(
+            !streamer.is_delivered(parent_p),
+            "新几何齐备完成原子换挡后，粗父块 P 必须正常卸载"
+        );
+        assert_eq!(
+            streamer.delivered_lod_specs.get(&nb),
+            Some(&new_nb_spec),
+            "随批次一同回退的邻块 nb 在重新换挡后必须恢复至最新 TransitionSpec"
+        );
+        let final_shared = Arc::clone(
+            streamer
+                .shared_l0_geometry(target_a)
+                .expect("收敛后 A 必须拥有完整有效共享几何"),
+        );
+        assert!(!final_shared.is_empty());
+        assert!(Arc::ptr_eq(
+            streamer.collider().get(target_a).unwrap().geometry(),
+            &final_shared
+        ));
+
+        let saw_atomic_swap = final_events.iter().any(|e| match e {
+            WorldEvent::MeshSwap(batch) => {
+                batch.unload.contains(&parent_p)
+                    && batch
+                        .install
+                        .iter()
+                        .any(|(lod, g)| *lod == target_lod && Arc::ptr_eq(g, &final_shared))
+            }
+            _ => false,
+        });
+        assert!(
+            saw_atomic_swap,
+            "异步结果齐备后必须重新发出安装最新非空 A 并卸载粗父块 P 的原子 MeshSwap"
+        );
     }
 }
