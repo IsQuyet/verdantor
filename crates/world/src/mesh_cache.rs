@@ -22,7 +22,6 @@ pub(crate) const DEFAULT_MESH_LRU_MAX_ENTRIES: usize = 512;
 pub(crate) const DEFAULT_MESH_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
 /// 完整 `3×3×3` 邻域（27 个槽位）的位掩码：`bit i` 对应 `dx = (i % 3) - 1, dy = ((i / 3) % 3) - 1, dz = (i / 9) - 1`。
 pub(crate) const L0_ALL_NEIGHBORS_MASK: u32 = (1_u32 << 27) - 1;
-pub(crate) const L0_CENTER_SLOT: usize = 13;
 
 /// 单一输入驱动的 `L0` 几何有效性印记。
 ///
@@ -58,14 +57,19 @@ impl L0GeometryStamp {
         self.present_mask == L0_ALL_NEIGHBORS_MASK
     }
 
-    /// 校验该印记在当前权威输入版本与当前常驻健康邻域掩码下是否仍然有效。
+    /// 校验临时渲染画面印记是否已追平当前权威输入版本与当前内存可用健康邻域。
+    ///
+    /// 注意：该方法**仅**用于流式调度判断临时画面是否需要因新邻块到达而重画，
+    /// 绝不用于 `shared_l0_geometry`、`MeshLruCache`、碰撞就绪或跨消费者复用认证
+    /// （这些出口一律要求 `is_complete()` 且无故障邻居）。
     #[inline]
-    pub(crate) const fn satisfies_resident(
+    pub(crate) const fn satisfies_provisional_resident(
         self,
         current_input_rev: u64,
-        resident_mask: u32,
+        available_resident_mask: u32,
     ) -> bool {
-        self.input_rev == current_input_rev && (self.present_mask & resident_mask) == resident_mask
+        self.input_rev == current_input_rev
+            && (self.present_mask & available_resident_mask) == available_resident_mask
     }
 }
 

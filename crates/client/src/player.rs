@@ -474,12 +474,12 @@ mod tests {
             walked_support.point_m[1]
         );
 
-        // 模拟脚下块正处于重算/未就绪：角色安全暂缓，位置不动且不坠落；局部就绪后（远处仍未空闲）立刻恢复。
+        // 模拟脚下块卸载并因远距冷编辑失效 LRU 后正处于重算/未就绪：角色安全暂缓，位置不动且不坠落；
+        // 局部就绪后（远处仍未空闲）立刻恢复。
         let before_pause = walked_pos;
         {
             let mut host = app.world_mut().non_send_mut::<StreamerHost>();
             let s = host.streamer.as_mut().unwrap();
-            s.collider_mut().remove(ground_coord);
             let mut ev = Vec::new();
             s.set_in_flight_limits(64, 64);
             s.update_view(LodViewParams {
@@ -492,6 +492,18 @@ mod tests {
                 root_radius: 2,
             });
             s.poll(&mut ev);
+            // 远距卸载期间对 ground_coord 顶部空气处写入一格硬砖使其旧 LRU 缓存印记失效，
+            // 确保切回原位且构网冻结时该块真实处于未就绪 Loading 态（不影响脚下步行通道）。
+            let g_orig = ground_coord.origin_voxel().unwrap();
+            let _ = s
+                .commit_vdb_edits(&[(
+                    voxel::WorldVoxel::new(g_orig[0] + 2, g_orig[1] + 28, g_orig[2] + 2),
+                    voxel::VoxelSample {
+                        block: voxel::BlockId(1),
+                        ..voxel::VoxelSample::AIR
+                    },
+                )])
+                .unwrap();
             s.set_in_flight_limits(1, 0);
             s.update_view(LodViewParams {
                 camera_pos: [8.0, 16.0, 8.0],
