@@ -1500,6 +1500,29 @@ impl WorldStorage {
             .is_ok_and(|d| d.faulted_chunks.contains_key(&coord))
     }
 
+    /// 一次性返回以 `center` 为中心的 `3×3×3` 邻域内处于故障态的槽位位图（无故障块时 O(1) 返回 0）。
+    #[must_use]
+    pub(crate) fn faulted_neighborhood_mask(&self, center: ChunkCoord) -> u32 {
+        let Ok(disk) = self.disk.read() else {
+            return 0;
+        };
+        if disk.faulted_chunks.is_empty() {
+            return 0;
+        }
+        let mut mask = 0_u32;
+        for slot in 0..27_u32 {
+            let dx = (slot % 3) as i64 - 1;
+            let dy = ((slot / 3) % 3) as i64 - 1;
+            let dz = (slot / 9) as i64 - 1;
+            if let Some(nb) = center.offset(dx, dy, dz)
+                && disk.faulted_chunks.contains_key(&nb)
+            {
+                mask |= 1_u32 << slot;
+            }
+        }
+        mask
+    }
+
     #[must_use]
     pub fn faulted_chunks(&self) -> Vec<(ChunkCoord, String)> {
         let mut out: Vec<(ChunkCoord, String)> = self

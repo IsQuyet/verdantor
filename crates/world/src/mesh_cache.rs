@@ -20,6 +20,54 @@ use crate::lod::LodCoord;
 
 pub(crate) const DEFAULT_MESH_LRU_MAX_ENTRIES: usize = 512;
 pub(crate) const DEFAULT_MESH_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// 完整 `3×3×3` 邻域（27 个槽位）的位掩码：`bit i` 对应 `dx = (i % 3) - 1, dy = ((i / 3) % 3) - 1, dz = (i / 9) - 1`。
+pub(crate) const L0_ALL_NEIGHBORS_MASK: u32 = (1_u32 << 27) - 1;
+pub(crate) const L0_CENTER_SLOT: usize = 13;
+
+/// 单一输入驱动的 `L0` 几何有效性印记。
+///
+/// 唯一刻画产出某份 `Arc<SurfaceGeometry>` 时的权威体素输入：
+/// - `input_rev`：影响该区块自身或边界表面的权威体素输入版本号（自身/边界编辑、撤销或邻域故障均递增）；
+/// - `present_mask`：构网时 `3×3×3` 邻域 27 槽位的在场位图；仅当 `present_mask == L0_ALL_NEIGHBORS_MASK`
+///   时视为完整邻域并允许进入 LRU 缓存或跨消费者复用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct L0GeometryStamp {
+    pub(crate) input_rev: u64,
+    pub(crate) present_mask: u32,
+}
+
+impl L0GeometryStamp {
+    #[inline]
+    pub(crate) const fn new(input_rev: u64, present_mask: u32) -> Self {
+        Self {
+            input_rev,
+            present_mask: present_mask & L0_ALL_NEIGHBORS_MASK,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn complete(input_rev: u64) -> Self {
+        Self {
+            input_rev,
+            present_mask: L0_ALL_NEIGHBORS_MASK,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_complete(self) -> bool {
+        self.present_mask == L0_ALL_NEIGHBORS_MASK
+    }
+
+    /// 校验该印记在当前权威输入版本与当前常驻健康邻域掩码下是否仍然有效。
+    #[inline]
+    pub(crate) const fn satisfies_resident(
+        self,
+        current_input_rev: u64,
+        resident_mask: u32,
+    ) -> bool {
+        self.input_rev == current_input_rev && (self.present_mask & resident_mask) == resident_mask
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct MeshCacheKey {
@@ -44,12 +92,14 @@ impl MeshCacheKey {
 
 struct CacheEntry {
     geometry: Arc<SurfaceGeometry>,
+    l0_stamp: Option<L0GeometryStamp>,
     bytes: usize,
     stamp: u64,
 }
 
 /// 固定条目与字节预算的几何 LRU 缓存（供 `WorldStreamer` 边界复现与客户端 `Weak` GPU 缓存联动）。
-/// 缓存键同时包含 [`LodCoord`] 与规范化 [`TransitionSpec`]，确保不会把旧过渡面掩码的粗网格误发给新切面。
+/// - `L0` 条目绑定完整 [`L0GeometryStamp`]，结构上拒收残缺邻域网格并在读取时严格按输入印记校验证据；
+/// - 粗 `LOD` 条目同时包含 [`LodCoord`] 与规范化 [`TransitionSpec`]，确保不会把旧过渡面掩码的粗网格误发给新切面。
 pub(crate) struct MeshLruCache {
     entries: HashMap<MeshCacheKey, CacheEntry>,
     order: VecDeque<(MeshCacheKey, u64)>,
@@ -74,17 +124,84 @@ impl MeshLruCache {
         }
     }
 
-    /// 将最新构建的网格写入或刷新到 LRU 头部；超大单块不挤爆预算。
+    /// 将完整邻域构建的 `L0` 网格连同其有效性印记写入 LRU 头部；残缺邻域网格绝不入缓存。
+    pub(crate) fn insert_l0(
+        &mut self,
+        coord: ChunkCoord,
+        validity: L0GeometryStamp,
+        geometry: Arc<SurfaceGeometry>,
+    ) {
+        if !validity.is_complete() {
+            return;
+        }
+        self.insert_entry(
+            MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE),
+            Some(validity),
+            geometry,
+        );
+    }
+
+    /// 按期望的完整 [`L0GeometryStamp`] 命中 `L0` 缓存；若命中过期印记则就地淘汰并返回 `None`。
+    #[must_use]
+    pub(crate) fn get_l0(
+        &mut self,
+        coord: ChunkCoord,
+        expected: L0GeometryStamp,
+    ) -> Option<Arc<SurfaceGeometry>> {
+        if !expected.is_complete() {
+            return None;
+        }
+        let key = MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE);
+        let matches = self
+            .entries
+            .get(&key)
+            .is_some_and(|e| e.l0_stamp == Some(expected));
+        if !matches {
+            if let Some(stale) = self.entries.remove(&key) {
+                self.total_bytes -= stale.bytes;
+            }
+            return None;
+        }
+        self.get_key(key)
+    }
+
+    /// 将最新构建的粗 `LOD` 网格写入或刷新到 LRU 头部；超大单块不挤爆预算。
     pub(crate) fn insert(
         &mut self,
         coord: LodCoord,
         transition: TransitionSpec,
         geometry: Arc<SurfaceGeometry>,
     ) {
+        debug_assert!(
+            coord.level > 0,
+            "L0 网格必须通过 insert_l0 附带完整 L0GeometryStamp 入缓存"
+        );
+        self.insert_entry(MeshCacheKey::new(coord, transition), None, geometry);
+    }
+
+    /// 按坐标与过渡掩码命中粗 `LOD` 缓存并刷新其最近使用时间戳。
+    #[must_use]
+    pub(crate) fn get(
+        &mut self,
+        coord: LodCoord,
+        transition: TransitionSpec,
+    ) -> Option<Arc<SurfaceGeometry>> {
+        debug_assert!(
+            coord.level > 0,
+            "L0 网格必须通过 get_l0 按 L0GeometryStamp 校验读取"
+        );
+        self.get_key(MeshCacheKey::new(coord, transition))
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: MeshCacheKey,
+        l0_stamp: Option<L0GeometryStamp>,
+        geometry: Arc<SurfaceGeometry>,
+    ) {
         if self.max_entries == 0 || self.max_bytes == 0 {
             return;
         }
-        let key = MeshCacheKey::new(coord, transition);
         let bytes = geometry.memory_bytes();
         if bytes > self.max_bytes / 4 {
             if let Some(prev) = self.entries.remove(&key) {
@@ -98,6 +215,7 @@ impl MeshLruCache {
             key,
             CacheEntry {
                 geometry,
+                l0_stamp,
                 bytes,
                 stamp,
             },
@@ -109,14 +227,7 @@ impl MeshLruCache {
         self.evict_if_needed();
     }
 
-    /// 按坐标与过渡掩码命中缓存并刷新其最近使用时间戳。
-    #[must_use]
-    pub(crate) fn get(
-        &mut self,
-        coord: LodCoord,
-        transition: TransitionSpec,
-    ) -> Option<Arc<SurfaceGeometry>> {
-        let key = MeshCacheKey::new(coord, transition);
+    fn get_key(&mut self, key: MeshCacheKey) -> Option<Arc<SurfaceGeometry>> {
         let entry = self.entries.get_mut(&key)?;
         self.clock = self.clock.wrapping_add(1);
         let stamp = self.clock;
@@ -130,7 +241,7 @@ impl MeshLruCache {
         Some(geom)
     }
 
-    /// 精确失效单个节点（L0 编辑、光场变化或脏 LOD 刷新时失效该坐标全部过渡变体）。
+    /// 精确失效单个节点（L0 及时回收预算或脏粗 LOD 刷新时失效该坐标全部过渡变体）。
     pub(crate) fn invalidate(&mut self, coord: LodCoord) {
         if coord.level == 0 {
             let key = MeshCacheKey::new(coord, TransitionSpec::NONE);
@@ -151,38 +262,6 @@ impl MeshLruCache {
         self.total_bytes -= removed_bytes;
     }
 
-    /// 失效 L0 区块的 `3×3×3` 邻域（36³ 自然边带与 34³ 方块边带）及正下方整列（垂直天光遮挡）。
-    pub(crate) fn invalidate_l0_edit(&mut self, center: ChunkCoord) {
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    if let Some(nb) = center.offset(dx, dy, dz) {
-                        self.invalidate(LodCoord::l0(nb));
-                    }
-                }
-            }
-        }
-        let below_col: Vec<LodCoord> = self
-            .entries
-            .keys()
-            .filter_map(|k| {
-                let lod = k.coord;
-                if lod.level == 0
-                    && lod.coord.x == center.x
-                    && lod.coord.z == center.z
-                    && lod.coord.y < center.y - 1
-                {
-                    Some(lod)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for lod in below_col {
-            self.invalidate(lod);
-        }
-    }
-
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
@@ -192,6 +271,15 @@ impl MeshLruCache {
     #[must_use]
     pub(crate) fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn contains_l0(&self, coord: ChunkCoord) -> bool {
+        self.entries.contains_key(&MeshCacheKey::new(
+            LodCoord::l0(coord),
+            TransitionSpec::NONE,
+        ))
     }
 
     #[cfg(test)]
@@ -252,32 +340,44 @@ mod tests {
     }
 
     #[test]
-    fn lru_cache_reuses_arc_evicts_oldest_and_invalidates_neighborhood() {
+    fn lru_cache_reuses_arc_evicts_oldest_and_validates_l0_stamps() {
         let mut cache = MeshLruCache::new(2, 1024 * 1024);
-        let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
-        let c1 = LodCoord::l0(ChunkCoord::new(1, 0, 0));
-        let c2 = LodCoord::l0(ChunkCoord::new(2, 0, 0));
+        let c0 = ChunkCoord::new(0, 0, 0);
+        let c1 = ChunkCoord::new(1, 0, 0);
+        let c2 = ChunkCoord::new(2, 0, 0);
         let g0 = dummy_geom(2);
         let g1 = dummy_geom(2);
         let g2 = dummy_geom(2);
+        let s0 = L0GeometryStamp::complete(0);
 
-        cache.insert(c0, TransitionSpec::NONE, Arc::clone(&g0));
-        cache.insert(c1, TransitionSpec::NONE, Arc::clone(&g1));
+        // 残缺邻域印记绝不得写入 LRU 缓存。
+        let incomplete = L0GeometryStamp::new(0, L0_ALL_NEIGHBORS_MASK & !(1 << 0));
+        cache.insert_l0(c0, incomplete, Arc::clone(&g0));
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.contains_l0(c0));
+
+        cache.insert_l0(c0, s0, Arc::clone(&g0));
+        cache.insert_l0(c1, s0, Arc::clone(&g1));
         // 访问 c0 将其刷新为最新，插入 c2 应淘汰最旧的 c1。
-        let hit0 = cache.get(c0, TransitionSpec::NONE).expect("c0 hit");
+        let hit0 = cache.get_l0(c0, s0).expect("c0 hit");
         assert!(Arc::ptr_eq(&hit0, &g0));
         assert_eq!(cache.hits(), 1);
 
-        cache.insert(c2, TransitionSpec::NONE, Arc::clone(&g2));
+        cache.insert_l0(c2, s0, Arc::clone(&g2));
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(c1, TransitionSpec::NONE).is_none());
-        assert!(cache.get(c0, TransitionSpec::NONE).is_some());
-        assert!(cache.get(c2, TransitionSpec::NONE).is_some());
+        assert!(cache.get_l0(c1, s0).is_none());
+        assert!(cache.get_l0(c0, s0).is_some());
+        assert!(cache.get_l0(c2, s0).is_some());
 
-        // 编辑 (1, 0, 0) 应连带失效 3x3x3 邻域内的 c0 与 c2，以及正下方更深列。
-        let below = LodCoord::l0(ChunkCoord::new(1, -4, 0));
-        cache.insert(below, TransitionSpec::NONE, dummy_geom(1));
-        cache.invalidate_l0_edit(ChunkCoord::new(1, 0, 0));
+        // 版本递增后读取过期 L0 条目必须自动失效并回收其字节预算，不误复用。
+        let next_rev = L0GeometryStamp::complete(1);
+        let bytes_before = cache.total_bytes();
+        assert!(cache.get_l0(c0, next_rev).is_none());
+        assert!(!cache.contains_l0(c0));
+        assert!(cache.total_bytes() < bytes_before);
+        assert_eq!(cache.len(), 1);
+
+        cache.invalidate(LodCoord::l0(c2));
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes(), 0);
     }

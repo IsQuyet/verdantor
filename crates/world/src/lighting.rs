@@ -343,6 +343,24 @@ struct ChunkLightEntry {
     summary: ChunkLightSummary,
     sky_in: [u64; 4],
     light: ChunkLight,
+    /// 当前光照切片（含 `light` 与 `summary.opaque` 有效掩码）的单调版本号；首次载入为 `1`。
+    revision: u64,
+    /// 最近一次向渲染层推送的版本号；`0` 表示尚未完成首次推送。
+    pushed_revision: u64,
+}
+
+#[inline]
+fn bump_entry_revision(entry: &mut ChunkLightEntry, unpushed_count: &mut usize) {
+    if entry.pushed_revision == entry.revision {
+        *unpushed_count += 1;
+    }
+    entry.revision = entry.revision.wrapping_add(1);
+    if entry.revision == 0 {
+        entry.revision = 1;
+    }
+    if entry.revision == entry.pushed_revision {
+        entry.revision = entry.revision.wrapping_add(1);
+    }
 }
 
 /// 全世界 L0 1.0m 光照图存储与增量传播求解器。
@@ -351,6 +369,7 @@ pub struct LightWorld {
     entries: HashMap<ChunkCoord, ChunkLightEntry>,
     /// 每个 `(cx, cz)` 垂直列内已加载的 `cy`（始终维持降序排列以加速自顶向下天光穿透）。
     columns: HashMap<(i64, i64), Vec<i64>>,
+    unpushed_count: usize,
     scratch_slabs: Vec<Box<[u16; LIGHT_VOLUME]>>,
     queue: Vec<(usize, u16)>,
 }
@@ -364,6 +383,18 @@ impl LightWorld {
     #[must_use]
     pub fn chunk_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// 是否存在尚未推送（首次加载或光场/不透明掩码已更新）的光照切片。
+    #[must_use]
+    pub fn has_unpushed_tiles(&self) -> bool {
+        self.unpushed_count > 0
+    }
+
+    /// 当前待推送光照切片数量。
+    #[must_use]
+    pub fn unpushed_tile_count(&self) -> usize {
+        self.unpushed_count
     }
 
     /// 统计光照图当前全部持久化格点条目的堆内存开销（验证纯天空/纯岩体零堆字节折叠效果）。
@@ -393,6 +424,9 @@ impl LightWorld {
             if existing.summary == summary {
                 return false;
             }
+            if existing.summary.opaque != summary.opaque {
+                bump_entry_revision(existing, &mut self.unpushed_count);
+            }
             existing.summary = summary;
             return true;
         }
@@ -406,8 +440,11 @@ impl LightWorld {
                 summary,
                 sky_in: [0; 4],
                 light: ChunkLight::Uniform(0),
+                revision: 1,
+                pushed_revision: 0,
             },
         );
+        self.unpushed_count += 1;
         true
     }
 
@@ -416,6 +453,9 @@ impl LightWorld {
         let Some(removed) = self.entries.remove(&coord) else {
             return Vec::new();
         };
+        if removed.pushed_revision != removed.revision {
+            self.unpushed_count -= 1;
+        }
         let mut dirty = Vec::new();
         if let Some(ys) = self.columns.get_mut(&(coord.x, coord.z)) {
             ys.retain(|&y| y != coord.y);
@@ -571,6 +611,7 @@ impl LightWorld {
                     && let Some(e) = self.entries.get_mut(&coord)
                 {
                     e.light = ChunkLight::Uniform(0);
+                    bump_entry_revision(e, &mut self.unpushed_count);
                     changed.push(coord);
                 }
                 continue;
@@ -586,6 +627,7 @@ impl LightWorld {
                     && let Some(e) = self.entries.get_mut(&coord)
                 {
                     e.light = ChunkLight::Uniform(PACKED_SKY_MAX);
+                    bump_entry_revision(e, &mut self.unpushed_count);
                     changed.push(coord);
                 }
                 continue;
@@ -643,6 +685,7 @@ impl LightWorld {
                 .get_mut(&coord)
                 .expect("domain_coords 均在 entries 内");
             if entry.light.update_from_cells(&self.scratch_slabs[slot]) {
+                bump_entry_revision(entry, &mut self.unpushed_count);
                 changed.push(coord);
             }
         }
@@ -668,52 +711,85 @@ impl LightWorld {
     #[must_use]
     pub fn build_tile_update(&self, coord: ChunkCoord) -> Option<LightChunkUpdate> {
         let entry = self.entries.get(&coord)?;
-        match (&entry.light, &entry.summary.opaque) {
-            (ChunkLight::Uniform(packed), OpaqueMask::AllAir) => Some(LightChunkUpdate {
-                coord,
-                has_skylight: (*packed >> 12) > 0,
-                data: LightTileData::Uniform {
-                    rgba: packed_light_to_rgba8(*packed),
-                    valid: 255,
-                },
-            }),
-            (ChunkLight::Uniform(packed), OpaqueMask::AllOpaque) => Some(LightChunkUpdate {
-                coord,
-                has_skylight: (*packed >> 12) > 0,
-                data: LightTileData::Uniform {
-                    rgba: packed_light_to_rgba8(*packed),
-                    valid: if *packed == 0 { 0 } else { 255 },
-                },
-            }),
-            _ => {
-                let mut rgba: Box<[u8; LIGHT_VOLUME * 4]> = vec![0_u8; LIGHT_VOLUME * 4]
-                    .into_boxed_slice()
-                    .try_into()
-                    .expect("长度与 LIGHT_VOLUME * 4 严格相等");
-                let mut valid: Box<[u8; LIGHT_VOLUME]> = vec![0_u8; LIGHT_VOLUME]
-                    .into_boxed_slice()
-                    .try_into()
-                    .expect("长度与 LIGHT_VOLUME 严格相等");
-                let mut has_skylight = false;
-                for idx in 0..LIGHT_VOLUME {
-                    let packed = entry.light.get(idx);
-                    if (packed >> 12) > 0 {
-                        has_skylight = true;
-                    }
-                    let c = packed_light_to_rgba8(packed);
-                    let base = idx * 4;
-                    rgba[base] = c[0];
-                    rgba[base + 1] = c[1];
-                    rgba[base + 2] = c[2];
-                    rgba[base + 3] = c[3];
-                    let is_opaque = entry.summary.opaque.is_opaque(idx);
-                    valid[idx] = if is_opaque && packed == 0 { 0 } else { 255 };
+        Some(build_tile_update_from_entry(coord, entry))
+    }
+
+    /// 若该区块当前光照版本尚未推送至渲染层，则提取切片并同步标记已推送；已最新则返回 `None`。
+    #[must_use]
+    pub fn take_tile_update_if_unpushed(&mut self, coord: ChunkCoord) -> Option<LightChunkUpdate> {
+        let entry = self.entries.get_mut(&coord)?;
+        if entry.pushed_revision == entry.revision {
+            return None;
+        }
+        let tile = build_tile_update_from_entry(coord, entry);
+        entry.pushed_revision = entry.revision;
+        self.unpushed_count -= 1;
+        Some(tile)
+    }
+
+    /// 排空并标记全部尚未推送的光照切片（供全量收敛兜底或内容规则切换后同步刷新）。
+    pub fn drain_unpushed_tile_updates(&mut self) -> Vec<LightChunkUpdate> {
+        if self.unpushed_count == 0 {
+            return Vec::new();
+        }
+        let mut tiles = Vec::with_capacity(self.unpushed_count);
+        for (&coord, entry) in &mut self.entries {
+            if entry.pushed_revision != entry.revision {
+                tiles.push(build_tile_update_from_entry(coord, entry));
+                entry.pushed_revision = entry.revision;
+                self.unpushed_count -= 1;
+            }
+        }
+        tiles
+    }
+}
+
+fn build_tile_update_from_entry(coord: ChunkCoord, entry: &ChunkLightEntry) -> LightChunkUpdate {
+    match (&entry.light, &entry.summary.opaque) {
+        (ChunkLight::Uniform(packed), OpaqueMask::AllAir) => LightChunkUpdate {
+            coord,
+            has_skylight: (*packed >> 12) > 0,
+            data: LightTileData::Uniform {
+                rgba: packed_light_to_rgba8(*packed),
+                valid: 255,
+            },
+        },
+        (ChunkLight::Uniform(packed), OpaqueMask::AllOpaque) => LightChunkUpdate {
+            coord,
+            has_skylight: (*packed >> 12) > 0,
+            data: LightTileData::Uniform {
+                rgba: packed_light_to_rgba8(*packed),
+                valid: if *packed == 0 { 0 } else { 255 },
+            },
+        },
+        _ => {
+            let mut rgba: Box<[u8; LIGHT_VOLUME * 4]> = vec![0_u8; LIGHT_VOLUME * 4]
+                .into_boxed_slice()
+                .try_into()
+                .expect("长度与 LIGHT_VOLUME * 4 严格相等");
+            let mut valid: Box<[u8; LIGHT_VOLUME]> = vec![0_u8; LIGHT_VOLUME]
+                .into_boxed_slice()
+                .try_into()
+                .expect("长度与 LIGHT_VOLUME 严格相等");
+            let mut has_skylight = false;
+            for idx in 0..LIGHT_VOLUME {
+                let packed = entry.light.get(idx);
+                if (packed >> 12) > 0 {
+                    has_skylight = true;
                 }
-                Some(LightChunkUpdate {
-                    coord,
-                    has_skylight,
-                    data: LightTileData::Dense { rgba, valid },
-                })
+                let c = packed_light_to_rgba8(packed);
+                let base = idx * 4;
+                rgba[base] = c[0];
+                rgba[base + 1] = c[1];
+                rgba[base + 2] = c[2];
+                rgba[base + 3] = c[3];
+                let is_opaque = entry.summary.opaque.is_opaque(idx);
+                valid[idx] = if is_opaque && packed == 0 { 0 } else { 255 };
+            }
+            LightChunkUpdate {
+                coord,
+                has_skylight,
+                data: LightTileData::Dense { rgba, valid },
             }
         }
     }
@@ -1506,5 +1582,65 @@ mod tests {
                 valid: 0
             }
         );
+    }
+
+    #[test]
+    fn light_tile_push_revisions_track_initial_dark_opaque_and_dark_cave_valid_mask_changes() {
+        let content = ContentRegistry::builtin_core();
+        let stone = content.block_id_by_name("core:stone").unwrap();
+        let rock = ChunkData::uniform(VoxelSample {
+            block: stone,
+            ..VoxelSample::AIR
+        });
+        let c_roof = ChunkCoord::new(0, 1, 0);
+        let c_deep = ChunkCoord::new(0, 0, 0);
+
+        let mut world = LightWorld::new();
+        assert!(!world.has_unpushed_tiles());
+        assert!(world.upsert_summary(c_roof, ChunkLightSummary::extract(&rock, content)));
+        assert!(world.upsert_summary(c_deep, ChunkLightSummary::extract(&rock, content)));
+        assert_eq!(world.unpushed_tile_count(), 2);
+
+        // 纯暗不透明块即使 relight_dirty 不产生光值变化，首次推送仍必须产出有效切片。
+        let changed = world.relight_dirty(&[c_roof, c_deep]);
+        assert!(changed.is_empty());
+        let deep_initial = world
+            .take_tile_update_if_unpushed(c_deep)
+            .expect("纯暗块首次必须待推送");
+        assert_eq!(
+            deep_initial.data,
+            LightTileData::Uniform {
+                rgba: [0, 0, 0, 0],
+                valid: 0
+            }
+        );
+        assert!(world.take_tile_update_if_unpushed(c_deep).is_none());
+        assert_eq!(world.unpushed_tile_count(), 1);
+
+        // 在无光深洞内挖空 1m 单元：ChunkLight 仍为全暗 Uniform(0)，但 opaque 掩码变化导致 valid 改变，必须待推送。
+        let dug_cave = ChunkData::from_fn(|idx| {
+            let [x, y, z] = idx.coords();
+            if x < 2 && y < 2 && z < 2 {
+                VoxelSample::AIR
+            } else {
+                VoxelSample {
+                    block: stone,
+                    ..VoxelSample::AIR
+                }
+            }
+        });
+        assert!(world.upsert_summary(c_deep, ChunkLightSummary::extract(&dug_cave, content)));
+        assert_eq!(world.unpushed_tile_count(), 2);
+        let _ = world.relight_dirty(&[c_deep]);
+        let dug_tile = world
+            .take_tile_update_if_unpushed(c_deep)
+            .expect("暗洞挖空改变 valid 掩码后必须再次推送");
+        assert!(matches!(dug_tile.data, LightTileData::Dense { .. }));
+        assert_eq!(world.unpushed_tile_count(), 1);
+
+        // 卸载尚未推送的块必须同步回收 unpushed_tile_count。
+        let _ = world.remove_chunk(c_roof);
+        assert!(!world.has_unpushed_tiles());
+        assert_eq!(world.unpushed_tile_count(), 0);
     }
 }
