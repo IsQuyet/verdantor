@@ -6,7 +6,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use voxel::{BlockId, NaturalId};
+use voxel::{BlockId, EmissiveRules, NaturalId};
 
 use crate::sculpt::MAX_SCULPT_RADIUS;
 
@@ -270,6 +270,7 @@ pub struct ContentRegistry {
     block_to_slot: Vec<u16>,
     natural_emissives: Vec<[u8; 3]>,
     block_emissives: Vec<[u8; 3]>,
+    emissive_rules: EmissiveRules,
     placeable_blocks: Vec<MaterialDef>,
     natural_by_name: HashMap<String, NaturalId>,
     block_by_name: HashMap<String, BlockId>,
@@ -587,6 +588,8 @@ impl ContentRegistry {
             });
         }
 
+        let emissive_rules = build_emissive_rules(&block_emissives, &natural_emissives);
+
         Ok(Self {
             pack,
             pack_dir: None,
@@ -596,6 +599,7 @@ impl ContentRegistry {
             block_to_slot,
             natural_emissives,
             block_emissives,
+            emissive_rules,
             placeable_blocks,
             natural_by_name,
             block_by_name,
@@ -668,6 +672,13 @@ impl ContentRegistry {
             .get(usize::from(id.0))
             .copied()
             .unwrap_or([0, 0, 0])
+    }
+
+    /// 返回面向 `VdbVolume` `EMISSIVE` 摘要的紧凑只读自发光查找表（`O(1)` 共享克隆，与当前绑定调色板完全一致）。
+    #[inline]
+    #[must_use]
+    pub fn emissive_rules(&self) -> EmissiveRules {
+        self.emissive_rules.clone()
     }
 
     /// 返回按 `BlockId` 顺序排列的可放置硬方块物质列表（供建造选块与 HUD 数据驱动使用）。
@@ -793,6 +804,7 @@ impl ContentRegistry {
             .into_iter()
             .map(|slot| materials[usize::from(slot)].clone())
             .collect();
+        let emissive_rules = build_emissive_rules(&block_emissives, &natural_emissives);
 
         Ok(Self {
             pack: self.pack.clone(),
@@ -803,6 +815,7 @@ impl ContentRegistry {
             block_to_slot,
             natural_emissives,
             block_emissives,
+            emissive_rules,
             placeable_blocks,
             natural_by_name,
             block_by_name,
@@ -814,6 +827,25 @@ impl ContentRegistry {
             recipe_by_id: self.recipe_by_id.clone(),
         })
     }
+}
+
+fn build_emissive_rules(
+    block_emissives: &[[u8; 3]],
+    natural_emissives: &[[u8; 3]],
+) -> EmissiveRules {
+    let blocks = block_emissives
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|&(_, &rgb)| rgb != [0, 0, 0])
+        .map(|(id, _)| BlockId(u16::try_from(id).expect("BlockId <= u16::MAX")));
+    let naturals = natural_emissives
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|&(_, &rgb)| rgb != [0, 0, 0])
+        .map(|(id, _)| NaturalId(u16::try_from(id).expect("NaturalId <= u16::MAX")));
+    EmissiveRules::from_ids(blocks, naturals, std::iter::empty())
 }
 
 struct BoundSlots {
@@ -1454,5 +1486,249 @@ uv_scale = 1.0
         let err = ContentRegistry::from_pack_toml_strs(pack_toml, &bad_mats, "")
             .expect_err("超过 15 的 emissive_light 必须被拒绝");
         assert!(err.contains("emissive_light"));
+    }
+
+    #[test]
+    fn builtin_core_emissive_rules_match_registry_and_stay_compact() {
+        let reg = ContentRegistry::builtin_core();
+        let rules = reg.emissive_rules();
+
+        assert!(!rules.is_empty());
+        assert!(rules.has_block_rules());
+        assert!(rules.has_natural_rules());
+        assert!(!rules.has_liquid_rules());
+        assert!(
+            rules.heap_bytes() <= 128,
+            "核心包自发光查找表堆占用应极低，实测 {} B",
+            rules.heap_bytes()
+        );
+
+        for id in 0..=255_u16 {
+            assert_eq!(
+                rules.matches_block(BlockId(id)),
+                reg.block_emissive(BlockId(id)) != [0, 0, 0],
+                "BlockId({id}) 自发光规则必须与 ContentRegistry 一致"
+            );
+            assert_eq!(
+                rules.matches_natural(NaturalId(id)),
+                reg.natural_emissive(NaturalId(id)) != [0, 0, 0],
+                "NaturalId({id}) 自发光规则必须与 ContentRegistry 一致"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_materials_toml_emissive_changes_sync_vdb_summaries_end_to_end() {
+        use voxel::{
+            ChunkCoord, ChunkData, LiquidId, NaturalSample, VdbVolume, VoxelSample, WorldVoxel,
+        };
+
+        let dir = TempPackDir::new("dynamic_emissive");
+        fs::write(dir.path.join("pack.toml"), BUILTIN_PACK_TOML).unwrap();
+
+        let mats_v1 = r#"
+[[materials]]
+id = "custom:basalt"
+display_name = "Basalt"
+forms = ["natural", "block"]
+hardness = 2.0
+base_color = [0.22, 0.23, 0.26]
+roughness = 0.85
+uv_scale = 1.0
+
+[[materials]]
+id = "custom:amber"
+display_name = "Amber"
+forms = ["natural", "block"]
+hardness = 1.4
+base_color = [0.85, 0.56, 0.16]
+roughness = 0.35
+uv_scale = 1.0
+
+[[materials]]
+id = "custom:rune_stone"
+display_name = "Rune Stone"
+forms = ["block"]
+hardness = 2.5
+base_color = [0.95, 0.72, 0.30]
+roughness = 0.40
+uv_scale = 1.0
+emissive_light = [14, 8, 2]
+"#;
+        fs::write(dir.path.join("materials.toml"), mats_v1).unwrap();
+        let reg_v1 = ContentRegistry::load_from_dir(&dir.path).expect("加载 v1 内容包");
+        let saved_nats = reg_v1.natural_palette().to_vec();
+        let saved_blocks = reg_v1.block_palette().to_vec();
+
+        let basalt_nat = reg_v1.natural_id_by_name("custom:basalt").unwrap();
+        let amber_nat = reg_v1.natural_id_by_name("custom:amber").unwrap();
+        let amber_blk = reg_v1.block_id_by_name("custom:amber").unwrap();
+        let rune_blk = reg_v1.block_id_by_name("custom:rune_stone").unwrap();
+
+        let mut vol = VdbVolume::new(reg_v1.emissive_rules());
+
+        // 区域 A (Super 0, Mid 0, Chunk (0,0,0)): 混合页写入 custom:rune_stone 方块（v1 发光）
+        let rune_sample = VoxelSample {
+            natural: NaturalSample::AIR,
+            block: rune_blk,
+            liquid: LiquidId(0),
+        };
+        vol.commit_edits(&[(WorldVoxel::new(5, 6, 7), rune_sample)]);
+
+        // 区域 B (Super 0, Mid (1,0,0) -> [128..256, 0..128, 0..128]): 混合页 + 均匀块写入 custom:amber 自然材质（v1 不发光）
+        let amber_nat_sample = VoxelSample {
+            natural: NaturalSample::saturated(amber_nat),
+            block: BlockId(0),
+            liquid: LiquidId(0),
+        };
+        vol.insert_chunk32(
+            ChunkCoord::new(4, 0, 0),
+            ChunkData::uniform(amber_nat_sample),
+        );
+        vol.commit_edits(&[(WorldVoxel::new(165, 2, 3), amber_nat_sample)]);
+
+        // 区域 C (Super (1,0,0) -> [512..1024, 0..512, 0..512]): 混合页含 custom:amber 方块 + basalt 自然 + 普通水（FLUID_ACTIVE）
+        let amber_blk_with_water = VoxelSample {
+            natural: NaturalSample::saturated(basalt_nat),
+            block: amber_blk,
+            liquid: LiquidId(1),
+        };
+        vol.commit_edits(&[(WorldVoxel::new(520, 4, 4), amber_blk_with_water)]);
+
+        let has_emissive =
+            |v: &VdbVolume, min, edge| v.query_region_summary(min, edge).flags.is_emissive();
+        let has_fluid =
+            |v: &VdbVolume, min, edge| v.query_region_summary(min, edge).flags.is_fluid_active();
+
+        // 验证 v1：仅区域 A 发光，区域 B/C 不发光，区域 C 保持 FLUID_ACTIVE
+        for edge in [16, 32, 128, 512] {
+            assert!(has_emissive(&vol, [0, 0, 0], edge));
+        }
+        assert!(!has_emissive(&vol, [128, 0, 0], 128));
+        assert!(!has_emissive(&vol, [512, 0, 0], 512));
+        assert!(has_fluid(&vol, [512, 0, 0], 512));
+
+        // v2：修改磁盘 materials.toml（打乱顺序 + 取消 rune_stone 发光 + 新增 amber 发光 + 追加新发光材质 custom:void_lamp）
+        let mats_v2 = r#"
+[[materials]]
+id = "custom:void_lamp"
+display_name = "Void Lamp"
+forms = ["natural", "block"]
+hardness = 1.6
+base_color = [0.55, 0.25, 0.95]
+roughness = 0.30
+uv_scale = 1.0
+emissive_light = [9, 2, 15]
+
+[[materials]]
+id = "custom:rune_stone"
+display_name = "Rune Stone"
+forms = ["block"]
+hardness = 2.5
+base_color = [0.95, 0.72, 0.30]
+roughness = 0.40
+uv_scale = 1.0
+emissive_light = [0, 0, 0]
+
+[[materials]]
+id = "custom:amber"
+display_name = "Amber"
+forms = ["natural", "block"]
+hardness = 1.4
+base_color = [0.85, 0.56, 0.16]
+roughness = 0.35
+uv_scale = 1.0
+emissive_light = [6, 15, 10]
+
+[[materials]]
+id = "custom:basalt"
+display_name = "Basalt"
+forms = ["natural", "block"]
+hardness = 2.0
+base_color = [0.22, 0.23, 0.26]
+roughness = 0.85
+uv_scale = 1.0
+"#;
+        fs::write(dir.path.join("materials.toml"), mats_v2).unwrap();
+        let reg_v2 = ContentRegistry::load_from_dir(&dir.path)
+            .expect("加载 v2 内容包")
+            .bind_world_palette(&saved_nats, &saved_blocks)
+            .expect("绑定既有世界调色板");
+
+        // 既有槽位保持不变，新增材质分配到新槽位。
+        assert_eq!(reg_v2.block_id_by_name("custom:rune_stone"), Some(rune_blk));
+        assert_eq!(reg_v2.natural_id_by_name("custom:amber"), Some(amber_nat));
+        assert_eq!(reg_v2.block_id_by_name("custom:amber"), Some(amber_blk));
+        let void_nat = reg_v2.natural_id_by_name("custom:void_lamp").unwrap();
+        let void_blk = reg_v2.block_id_by_name("custom:void_lamp").unwrap();
+
+        vol.rebuild_summaries(reg_v2.emissive_rules());
+
+        // 区域 A 取消发光；区域 B/C 同步变为发光；Super(0,0,0) 因区域 B 仍保持发光；区域 C 流体位保留。
+        for edge in [16, 32, 128] {
+            assert!(!has_emissive(&vol, [0, 0, 0], edge));
+        }
+        for (min, edge) in [
+            ([128, 0, 0], 32),
+            ([160, 0, 0], 32),
+            ([128, 0, 0], 128),
+            ([0, 0, 0], 512),
+            ([512, 0, 0], 32),
+            ([512, 0, 0], 512),
+        ] {
+            assert!(has_emissive(&vol, min, edge));
+        }
+        assert!(has_fluid(&vol, [512, 0, 0], 512));
+
+        // 动态追加的 custom:void_lamp 无需重新编译即可即时触发 EMISSIVE 摘要。
+        let void_nat_sample = VoxelSample {
+            natural: NaturalSample::saturated(void_nat),
+            block: BlockId(0),
+            liquid: LiquidId(0),
+        };
+        let void_blk_sample = VoxelSample {
+            natural: NaturalSample::AIR,
+            block: void_blk,
+            liquid: LiquidId(0),
+        };
+        vol.commit_edits(&[
+            (WorldVoxel::new(-10, 1, 1), void_nat_sample),
+            (WorldVoxel::new(-50, 1, 1), void_blk_sample),
+        ]);
+        for (min, edge) in [([-32, 0, 0], 32), ([-64, 0, 0], 32), ([-512, 0, 0], 512)] {
+            assert!(has_emissive(&vol, min, edge));
+        }
+
+        // v3：取消全部材质的自发光后重刷，全目录各级 EMISSIVE 必须同步清零且规则表零堆分配。
+        let mats_v3 = mats_v2
+            .replace("emissive_light = [9, 2, 15]", "")
+            .replace("emissive_light = [6, 15, 10]", "");
+        fs::write(dir.path.join("materials.toml"), mats_v3).unwrap();
+        let reg_v3 = ContentRegistry::load_from_dir(&dir.path)
+            .expect("加载 v3 内容包")
+            .bind_world_palette(reg_v2.natural_palette(), reg_v2.block_palette())
+            .expect("绑定 v3 调色板");
+        let rules_v3 = reg_v3.emissive_rules();
+        assert!(rules_v3.is_empty());
+        assert_eq!(rules_v3.heap_bytes(), 0);
+
+        vol.rebuild_summaries(rules_v3);
+        for (min, edge) in [
+            ([0, 0, 0], 512_u32),
+            ([128, 0, 0], 128),
+            ([128, 0, 0], 32),
+            ([160, 0, 0], 32),
+            ([512, 0, 0], 512),
+            ([512, 0, 0], 32),
+            ([-512, 0, 0], 512),
+            ([-32, 0, 0], 32),
+            ([-64, 0, 0], 32),
+        ] {
+            assert!(
+                !has_emissive(&vol, min, edge),
+                "取消全部发光后区域 {min:?} edge={edge} 不得残留 EMISSIVE 位"
+            );
+        }
+        assert!(has_fluid(&vol, [512, 0, 0], 512));
     }
 }

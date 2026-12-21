@@ -80,31 +80,189 @@ impl SummaryFlags {
     }
 }
 
-/// 面向目录 `SummaryFlags::EMISSIVE` 摘要的按列调色板预筛自发光判定规则。
+/// 面向单一 ID 列的紧凑只读位图（按首尾非零 64-bit word 截断，空集合零堆分配）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IdBitset {
+    word_offset: u16,
+    words: Box<[u64]>,
+}
+
+impl IdBitset {
+    fn empty() -> Self {
+        Self {
+            word_offset: 0,
+            words: Box::default(),
+        }
+    }
+
+    fn from_raw_ids(ids: impl IntoIterator<Item = u16>) -> Self {
+        let mut non_zero = Vec::new();
+        let mut min_word = u16::MAX;
+        let mut max_word = 0_u16;
+        for id in ids {
+            // ID 0 保留给空气/无材质，始终判定为非自发光以维持稀疏空域不变量。
+            if id == 0 {
+                continue;
+            }
+            let word = id >> 6;
+            min_word = min_word.min(word);
+            max_word = max_word.max(word);
+            non_zero.push(id);
+        }
+        if non_zero.is_empty() {
+            return Self::empty();
+        }
+        let len = usize::from(max_word - min_word) + 1;
+        let mut words = vec![0_u64; len].into_boxed_slice();
+        for id in non_zero {
+            let rel_word = usize::from((id >> 6) - min_word);
+            words[rel_word] |= 1_u64 << (id & 63);
+        }
+        Self {
+            word_offset: min_word,
+            words,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    #[inline]
+    fn contains(&self, id: u16) -> bool {
+        // id >> 6 的值域为 0..=1023；若小于 word_offset 则无符号回绕至 >= 64513，
+        // 必然大于 words.len() (<= 1024)，单次边界检查即可覆盖上下界。
+        let rel_word = (id >> 6).wrapping_sub(self.word_offset);
+        self.words
+            .get(usize::from(rel_word))
+            .is_some_and(|&word| ((word >> (id & 63)) & 1) != 0)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.words.len() * size_of::<u64>()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct EmissiveRulesTable {
+    block: IdBitset,
+    natural: IdBitset,
+    liquid: IdBitset,
+}
+
+impl EmissiveRulesTable {
+    const OWNER_BYTES: usize = 2 * size_of::<usize>() + size_of::<Self>();
+
+    fn heap_bytes(&self) -> usize {
+        Self::OWNER_BYTES
+            + self.block.heap_bytes()
+            + self.natural.heap_bytes()
+            + self.liquid.heap_bytes()
+    }
+}
+
+/// 面向目录 `SummaryFlags::EMISSIVE` 摘要的紧凑只读自发光查找表。
 ///
-/// 与 `ContentRegistry` 的 `block_emissive` / `natural_emissive` 语义一致：
-/// 均匀列 `O(1)` 跳过、非发光混合砖在调色板层 `O(P)` 零解包快拒，仅当砖调色板命中候选发光 ID 时
-/// 扫描压缩位码（最坏 `O(512)`，避免死条目误报且免 `NaturalSample`/密度解包）。
-#[derive(Debug, Clone, Copy, Default)]
+/// 由运行时内容表（如 `ContentRegistry`）动态构建并通过 `Arc` 只读共享，覆盖方块（`BlockId`）、
+/// 自然材质（`NaturalId`）与液体（`LiquidId`）三列：
+/// 均匀列与无自发光 ID 的列 `O(1)` 跳过、非发光混合砖在调色板层 `O(P)` 零解包快拒，仅当砖调色板
+/// 命中候选发光 ID 时扫描压缩位码（最坏 `O(512)`，避免死条目误报且免 `NaturalSample`/密度解包）。
+/// ID `0` 保留给空气/无材质，始终判定为非自发光以维持稀疏空域不变量。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmissiveRules {
-    pub block: Option<fn(BlockId) -> bool>,
-    pub natural: Option<fn(NaturalId) -> bool>,
-    pub liquid: Option<fn(LiquidId) -> bool>,
+    table: Option<Arc<EmissiveRulesTable>>,
 }
 
 impl EmissiveRules {
-    pub const NONE: Self = Self {
-        block: None,
-        natural: None,
-        liquid: None,
-    };
+    /// 不含任何自发光 ID 的空规则表（零堆分配）。
+    pub const NONE: Self = Self { table: None };
+
+    /// 从运行时动态收集的发光 ID 集合构建紧凑只读查找表。
+    ///
+    /// ID `0` 保留给空气/无材质，会被自动忽略；当三列均无有效非零 ID 时等价于 [`Self::NONE`] 且零堆分配。
+    #[must_use]
+    pub fn from_ids(
+        blocks: impl IntoIterator<Item = BlockId>,
+        naturals: impl IntoIterator<Item = NaturalId>,
+        liquids: impl IntoIterator<Item = LiquidId>,
+    ) -> Self {
+        let block = IdBitset::from_raw_ids(blocks.into_iter().map(|id| id.0));
+        let natural = IdBitset::from_raw_ids(naturals.into_iter().map(|id| id.0));
+        let liquid = IdBitset::from_raw_ids(liquids.into_iter().map(|id| id.0));
+        if block.is_empty() && natural.is_empty() && liquid.is_empty() {
+            return Self::NONE;
+        }
+        Self {
+            table: Some(Arc::new(EmissiveRulesTable {
+                block,
+                natural,
+                liquid,
+            })),
+        }
+    }
 
     #[inline]
     #[must_use]
-    pub fn matches_sample(self, sample: VoxelSample) -> bool {
-        self.block.is_some_and(|f| f(sample.block))
-            || self.natural.is_some_and(|f| f(sample.natural.material()))
-            || self.liquid.is_some_and(|f| f(sample.liquid))
+    pub fn is_empty(&self) -> bool {
+        self.table.is_none()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_block_rules(&self) -> bool {
+        self.table.as_ref().is_some_and(|t| !t.block.is_empty())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_natural_rules(&self) -> bool {
+        self.table.as_ref().is_some_and(|t| !t.natural.is_empty())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_liquid_rules(&self) -> bool {
+        self.table.as_ref().is_some_and(|t| !t.liquid.is_empty())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn matches_block(&self, id: BlockId) -> bool {
+        self.table.as_ref().is_some_and(|t| t.block.contains(id.0))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn matches_natural(&self, id: NaturalId) -> bool {
+        self.table
+            .as_ref()
+            .is_some_and(|t| t.natural.contains(id.0))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn matches_liquid(&self, id: LiquidId) -> bool {
+        self.table.as_ref().is_some_and(|t| t.liquid.contains(id.0))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn matches_sample(&self, sample: VoxelSample) -> bool {
+        let Some(table) = self.table.as_deref() else {
+            return false;
+        };
+        table.block.contains(sample.block.0)
+            || table.natural.contains(sample.natural.material().0)
+            || table.liquid.contains(sample.liquid.0)
+    }
+
+    /// 返回当前查找表占用的堆字节数（含 `Arc` 控制块与位图载荷；空规则表返回 `0`）。
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.table
+            .as_deref()
+            .map_or(0, EmissiveRulesTable::heap_bytes)
     }
 }
 
@@ -136,7 +294,7 @@ impl RegionSummary {
     }
 
     #[inline]
-    fn from_uniform(sample: VoxelSample, emissive: EmissiveRules) -> Self {
+    fn from_uniform(sample: VoxelSample, emissive: &EmissiveRules) -> Self {
         let state = if is_air(sample) {
             RegionState::Empty
         } else {
@@ -148,7 +306,7 @@ impl RegionSummary {
         }
     }
 
-    fn from_chunk(page: &ChunkData, emissive: EmissiveRules) -> Self {
+    fn from_chunk(page: &ChunkData, emissive: &EmissiveRules) -> Self {
         if let Some(sample) = page.uniform_value() {
             return Self::from_uniform(sample, emissive);
         }
@@ -164,7 +322,7 @@ impl RegionSummary {
         child_mask: u64,
         uniform_tiles: &[VoxelSample],
         child_summary: impl Fn(usize) -> Self,
-        emissive: EmissiveRules,
+        emissive: &EmissiveRules,
     ) -> Self {
         if non_default_mask == 0 {
             return Self::from_uniform(default_sample, emissive);
@@ -310,7 +468,7 @@ const fn is_air(sample: VoxelSample) -> bool {
 }
 
 #[inline]
-fn flags_for_sample(sample: VoxelSample, emissive: EmissiveRules) -> SummaryFlags {
+fn flags_for_sample(sample: VoxelSample, emissive: &EmissiveRules) -> SummaryFlags {
     let mut flags = SummaryFlags::NONE;
     if sample.liquid.0 != 0 {
         flags = flags.union(SummaryFlags::FLUID_ACTIVE);
@@ -337,7 +495,7 @@ const fn merge_state(a: RegionState, b: RegionState) -> RegionState {
     }
 }
 
-fn compute_chunk_flags(chunk: &ChunkData, emissive: EmissiveRules) -> SummaryFlags {
+fn compute_chunk_flags(chunk: &ChunkData, emissive: &EmissiveRules) -> SummaryFlags {
     if let Some(sample) = chunk.uniform_value() {
         return flags_for_sample(sample, emissive);
     }
@@ -355,36 +513,40 @@ fn compute_chunk_flags(chunk: &ChunkData, emissive: EmissiveRules) -> SummaryFla
                 }
             }
         }
-        let mut has_emissive = false;
-        if let Some(pred) = emissive.block {
-            has_emissive = match cols.block.uniform_value() {
-                Some(b) => pred(b),
-                None => BrickIndex::all().any(|brick| match cols.block.view(brick) {
-                    BrickView::Uniform(b) => pred(b),
-                    BrickView::Mixed(m) => m.any_active_entry(pred),
-                }),
-            };
-        }
-        if !has_emissive && let Some(pred) = emissive.natural {
-            has_emissive = match cols.natural.uniform_value() {
-                Some(n) => pred(n.material()),
-                None => BrickIndex::all().any(|brick| match cols.natural.view(brick) {
-                    BrickView::Uniform(n) => pred(n.material()),
-                    BrickView::Mixed(m) => m.any_active_material(pred),
-                }),
-            };
-        }
-        if !has_emissive && let Some(pred) = emissive.liquid {
-            has_emissive = match cols.liquid.uniform_value() {
-                Some(l) => pred(l),
-                None => BrickIndex::all().any(|brick| match cols.liquid.view(brick) {
-                    BrickView::Uniform(l) => pred(l),
-                    BrickView::Mixed(m) => m.any_active_entry(pred),
-                }),
-            };
-        }
-        if has_emissive {
-            flags = flags.union(SummaryFlags::EMISSIVE);
+        if let Some(table) = emissive.table.as_deref() {
+            let mut has_emissive = false;
+            if !table.block.is_empty() {
+                has_emissive = match cols.block.uniform_value() {
+                    Some(b) => table.block.contains(b.0),
+                    None => BrickIndex::all().any(|brick| match cols.block.view(brick) {
+                        BrickView::Uniform(b) => table.block.contains(b.0),
+                        BrickView::Mixed(m) => m.any_active_entry(|b| table.block.contains(b.0)),
+                    }),
+                };
+            }
+            if !has_emissive && !table.natural.is_empty() {
+                has_emissive = match cols.natural.uniform_value() {
+                    Some(n) => table.natural.contains(n.material().0),
+                    None => BrickIndex::all().any(|brick| match cols.natural.view(brick) {
+                        BrickView::Uniform(n) => table.natural.contains(n.material().0),
+                        BrickView::Mixed(m) => {
+                            m.any_active_material(|n| table.natural.contains(n.0))
+                        }
+                    }),
+                };
+            }
+            if !has_emissive && !table.liquid.is_empty() {
+                has_emissive = match cols.liquid.uniform_value() {
+                    Some(l) => table.liquid.contains(l.0),
+                    None => BrickIndex::all().any(|brick| match cols.liquid.view(brick) {
+                        BrickView::Uniform(l) => table.liquid.contains(l.0),
+                        BrickView::Mixed(m) => m.any_active_entry(|l| table.liquid.contains(l.0)),
+                    }),
+                };
+            }
+            if has_emissive {
+                flags = flags.union(SummaryFlags::EMISSIVE);
+            }
         }
     }
     flags
@@ -394,7 +556,7 @@ fn inspect_chunk_subbox(
     chunk: &ChunkData,
     sub_min: [u8; 3],
     sub_max: [u8; 3],
-    emissive: EmissiveRules,
+    emissive: &EmissiveRules,
 ) -> RegionSummary {
     if let Some(sample) = chunk.uniform_value() {
         return RegionSummary::from_uniform(sample, emissive);
@@ -462,7 +624,7 @@ struct MidNode {
 impl MidNode {
     const OWNER_BYTES: usize = 2 * size_of::<usize>() + size_of::<Self>();
 
-    fn uniform(value: VoxelSample, emissive: EmissiveRules) -> Self {
+    fn uniform(value: VoxelSample, emissive: &EmissiveRules) -> Self {
         Self {
             default_value: value,
             non_default_mask: 0,
@@ -492,7 +654,7 @@ impl MidNode {
         &mut self,
         slot: u8,
         page: ChunkData,
-        emissive: EmissiveRules,
+        emissive: &EmissiveRules,
     ) -> Option<VoxelSample> {
         let bit = 1_u64 << slot;
         let was_non_default = (self.non_default_mask & bit) != 0;
@@ -561,7 +723,7 @@ impl MidNode {
         None
     }
 
-    fn recompute_summary(&mut self, emissive: EmissiveRules) {
+    fn recompute_summary(&mut self, emissive: &EmissiveRules) {
         let summaries = &self.child_summaries;
         self.summary = RegionSummary::aggregate_64(
             self.default_value,
@@ -571,6 +733,13 @@ impl MidNode {
             |rank| summaries[rank],
             emissive,
         );
+    }
+
+    fn rebuild_summaries(&mut self, emissive: &EmissiveRules) {
+        for (page, page_summary) in self.children.iter().zip(&mut self.child_summaries) {
+            *page_summary = RegionSummary::from_chunk(page, emissive);
+        }
+        self.recompute_summary(emissive);
     }
 
     fn accumulate_memory(&self, out: &mut MemoryBreakdown) {
@@ -608,7 +777,7 @@ struct SuperNode {
 impl SuperNode {
     const OWNER_BYTES: usize = 2 * size_of::<usize>() + size_of::<Self>();
 
-    fn uniform(value: VoxelSample, emissive: EmissiveRules) -> Self {
+    fn uniform(value: VoxelSample, emissive: &EmissiveRules) -> Self {
         Self {
             default_value: value,
             non_default_mask: 0,
@@ -637,7 +806,7 @@ impl SuperNode {
         &mut self,
         slot: u8,
         replacement: Result<Arc<MidNode>, VoxelSample>,
-        emissive: EmissiveRules,
+        emissive: &EmissiveRules,
     ) -> Option<VoxelSample> {
         let bit = 1_u64 << slot;
         let was_non_default = (self.non_default_mask & bit) != 0;
@@ -699,7 +868,7 @@ impl SuperNode {
         None
     }
 
-    fn recompute_summary(&mut self, emissive: EmissiveRules) {
+    fn recompute_summary(&mut self, emissive: &EmissiveRules) {
         let children = &self.children;
         self.summary = RegionSummary::aggregate_64(
             self.default_value,
@@ -709,6 +878,13 @@ impl SuperNode {
             |rank| children[rank].summary,
             emissive,
         );
+    }
+
+    fn rebuild_summaries(&mut self, emissive: &EmissiveRules) {
+        for mid_arc in &mut self.children {
+            Arc::make_mut(mid_arc).rebuild_summaries(emissive);
+        }
+        self.recompute_summary(emissive);
     }
 
     fn accumulate_memory(&self, out: &mut MemoryBreakdown) {
@@ -751,7 +927,7 @@ impl Clone for VdbVolume {
             // 每个克隆体分配独立 volume_id，防止 PathAccessor 误把分叉克隆体的同代次缓存当成命中。
             volume_id: NEXT_VOLUME_ID.fetch_add(1, Ordering::Relaxed),
             generation: 1,
-            emissive: self.emissive,
+            emissive: self.emissive.clone(),
             roots: self.roots.clone(),
         }
     }
@@ -763,7 +939,7 @@ impl VdbVolume {
     pub const MID_EDGE: usize = 1 << Self::MID_SHIFT;
     pub const SUPER_EDGE: usize = 1 << Self::SUPER_SHIFT;
 
-    /// 使用显式自发光判定规则构造目录（避免静默默认关闭自发光摘要）。
+    /// 使用显式自发光判定规则构造目录（唯一构造契约，避免静默空默认或关闭模式后门）。
     #[must_use]
     pub fn new(emissive: EmissiveRules) -> Self {
         Self {
@@ -788,8 +964,24 @@ impl VdbVolume {
 
     #[inline]
     #[must_use]
-    pub const fn emissive_rules(&self) -> EmissiveRules {
-        self.emissive
+    pub const fn emissive_rules(&self) -> &EmissiveRules {
+        &self.emissive
+    }
+
+    /// 原子切换自发光判定规则并重刷全目录各级 `RegionSummary`（`ChunkData` 页摘要、`MidNode` 与 `SuperNode`）。
+    ///
+    /// 若新规则与当前规则集合完全等价则 `O(1)` 跳过；规则变化时通过写时复制保护既有克隆快照并递增代次。
+    pub fn rebuild_summaries(&mut self, emissive: EmissiveRules) {
+        if self.emissive == emissive {
+            return;
+        }
+        self.emissive = emissive;
+        for entry in self.roots.values_mut() {
+            if let RootEntry::Branch(super_arc) = entry {
+                Arc::make_mut(super_arc).rebuild_summaries(&self.emissive);
+            }
+        }
+        self.bump_generation();
     }
 
     #[inline]
@@ -962,14 +1154,14 @@ impl VdbVolume {
             return RegionSummary::EMPTY;
         };
         let super_node = match entry {
-            RootEntry::Uniform(v) => return RegionSummary::from_uniform(*v, self.emissive),
+            RootEntry::Uniform(v) => return RegionSummary::from_uniform(*v, &self.emissive),
             RootEntry::Branch(node) => node,
         };
         if sub_min == [0, 0, 0] && sub_max == [Self::SUPER_EDGE; 3] {
             return super_node.summary;
         }
         if let Some(uni) = super_node.summary.uniform_sample() {
-            return RegionSummary::from_uniform(uni, self.emissive);
+            return RegionSummary::from_uniform(uni, &self.emissive);
         }
 
         let mmin = [
@@ -999,7 +1191,7 @@ impl VdbVolume {
                     let lx1 = (sub_max[0] - m_x0).min(Self::MID_EDGE);
                     let slot = slot_4(mx as u8, my as u8, mz as u8);
                     let rs = match super_node.get_slot(slot) {
-                        SuperSlot::Uniform(v) => RegionSummary::from_uniform(v, self.emissive),
+                        SuperSlot::Uniform(v) => RegionSummary::from_uniform(v, &self.emissive),
                         SuperSlot::Mid(mid) => {
                             self.query_mid(mid, [lx0, ly0, lz0], [lx1, ly1, lz1])
                         }
@@ -1023,7 +1215,7 @@ impl VdbVolume {
             return mid.summary;
         }
         if let Some(uni) = mid.summary.uniform_sample() {
-            return RegionSummary::from_uniform(uni, self.emissive);
+            return RegionSummary::from_uniform(uni, &self.emissive);
         }
         let pmin = [
             sub_min[0] >> CHUNK_SHIFT,
@@ -1052,7 +1244,7 @@ impl VdbVolume {
                     let lx1 = (sub_max[0] - p_x0).min(CHUNK_EDGE_USIZE);
                     let slot = slot_4(px as u8, py as u8, pz as u8);
                     let rs = match mid.get_slot(slot) {
-                        MidSlot::Uniform(v) => RegionSummary::from_uniform(v, self.emissive),
+                        MidSlot::Uniform(v) => RegionSummary::from_uniform(v, &self.emissive),
                         MidSlot::Page(page, page_summary) => {
                             if [lx0, ly0, lz0] == [0, 0, 0]
                                 && [lx1, ly1, lz1] == [CHUNK_EDGE_USIZE; 3]
@@ -1063,7 +1255,7 @@ impl VdbVolume {
                                     page,
                                     [lx0 as u8, ly0 as u8, lz0 as u8],
                                     [lx1 as u8, ly1 as u8, lz1 as u8],
-                                    self.emissive,
+                                    &self.emissive,
                                 )
                             }
                         }
@@ -1255,7 +1447,7 @@ impl VdbVolume {
             (page_coord[1] & 3) as u8,
             (page_coord[2] & 3) as u8,
         );
-        let emissive = self.emissive;
+        let emissive = &self.emissive;
 
         if let Some(uni) = page.uniform_value() {
             match self.roots.get(&super_coord) {
@@ -1681,11 +1873,7 @@ mod tests {
     }
 
     fn test_emissive_rules() -> EmissiveRules {
-        EmissiveRules {
-            block: Some(|b| b == BlockId(8)),
-            natural: Some(|n| n == NaturalId(5)),
-            liquid: Some(|l| l == LiquidId(2)),
-        }
+        EmissiveRules::from_ids([BlockId(8)], [NaturalId(5)], [LiquidId(2)])
     }
 
     #[test]
@@ -1702,7 +1890,7 @@ mod tests {
 
         let rules = test_emissive_rules();
         let mut dense = vec![VoxelSample::AIR; total];
-        let mut vol = VdbVolume::new(rules);
+        let mut vol = VdbVolume::new(rules.clone());
         let mut accessor = vol.make_accessor();
         let mut rng = SplitMix64(0x5645_5244_0012_CAFE);
 
@@ -1812,7 +2000,7 @@ mod tests {
                                 None => st,
                                 Some(p) => merge_state(p, st),
                             });
-                            exp_flags = exp_flags.union(flags_for_sample(s, rules));
+                            exp_flags = exp_flags.union(flags_for_sample(s, &rules));
                         }
                     }
                 }
@@ -2055,5 +2243,200 @@ mod tests {
             chunk.memory_breakdown().total_heap_bytes(),
             chunk.memory_usage().heap_bytes
         );
+    }
+
+    #[test]
+    fn emissive_rules_compact_lookup_table_handles_boundaries_zero_ids_and_equality() {
+        assert!(EmissiveRules::NONE.is_empty());
+        assert_eq!(EmissiveRules::NONE.heap_bytes(), 0);
+        assert!(!EmissiveRules::NONE.matches_sample(VoxelSample::AIR));
+
+        // ID 0 保留给空气/无材质，传入全 0 必须归一化为空规则且零堆分配。
+        let only_zeros = EmissiveRules::from_ids([BlockId(0)], [NaturalId(0)], [LiquidId(0)]);
+        assert_eq!(only_zeros, EmissiveRules::NONE);
+        assert_eq!(only_zeros.heap_bytes(), 0);
+
+        // 覆盖 63/64 跨字边界与 u16::MAX 高位单点，验证三列隔离、乱序去重等价与紧凑内存占用。
+        let high_only = EmissiveRules::from_ids([BlockId(u16::MAX)], [], []);
+        assert!(high_only.has_block_rules());
+        assert!(!high_only.has_natural_rules());
+        assert!(!high_only.has_liquid_rules());
+        assert!(high_only.matches_block(BlockId(u16::MAX)));
+        assert!(!high_only.matches_block(BlockId(u16::MAX - 1)));
+        assert!(!high_only.matches_block(BlockId(0)));
+        assert!(!high_only.matches_natural(NaturalId(u16::MAX)));
+        assert!(!high_only.matches_liquid(LiquidId(u16::MAX)));
+        // 单个孤立高位 ID 只占 1 个 u64 载荷（8 字节）+ Arc 表头。
+        assert_eq!(
+            high_only.heap_bytes(),
+            EmissiveRulesTable::OWNER_BYTES + size_of::<u64>()
+        );
+
+        let a = EmissiveRules::from_ids(
+            [BlockId(64), BlockId(0), BlockId(63), BlockId(64)],
+            [NaturalId(1), NaturalId(255)],
+            [LiquidId(2), LiquidId(130)],
+        );
+        let b = EmissiveRules::from_ids(
+            [BlockId(63), BlockId(64)],
+            [NaturalId(255), NaturalId(1), NaturalId(0)],
+            [LiquidId(130), LiquidId(2)],
+        );
+        assert_eq!(a, b);
+        assert!(a.matches_block(BlockId(63)));
+        assert!(a.matches_block(BlockId(64)));
+        assert!(!a.matches_block(BlockId(62)));
+        assert!(!a.matches_block(BlockId(65)));
+        assert!(a.matches_natural(NaturalId(1)));
+        assert!(a.matches_natural(NaturalId(255)));
+        assert!(!a.matches_natural(NaturalId(2)));
+        assert!(a.matches_liquid(LiquidId(2)));
+        assert!(a.matches_liquid(LiquidId(130)));
+        assert!(!a.matches_liquid(LiquidId(1)));
+        assert!(!a.matches_sample(VoxelSample::AIR));
+    }
+
+    #[test]
+    fn rebuild_summaries_updates_all_hierarchy_levels_dead_entries_clones_and_undo() {
+        let block_a = VoxelSample {
+            natural: NaturalSample::AIR,
+            block: BlockId(8),
+            liquid: LiquidId(0),
+        };
+        let block_b = VoxelSample {
+            natural: NaturalSample::AIR,
+            block: BlockId(9),
+            liquid: LiquidId(0),
+        };
+        let nat_ore = VoxelSample {
+            natural: NaturalSample::saturated(NaturalId(5)),
+            block: BlockId(0),
+            liquid: LiquidId(0),
+        };
+        let lava = VoxelSample {
+            natural: NaturalSample::AIR,
+            block: BlockId(0),
+            liquid: LiquidId(2),
+        };
+
+        let rules_v1 = EmissiveRules::from_ids([BlockId(8)], [], []);
+        let mut vol = VdbVolume::new(rules_v1.clone());
+
+        // 1) RootEntry::Uniform（整块 512³ 均匀自然材质）位于 Super(1, 0, 0) -> [512..1024, 0..512, 0..512]
+        let uni_ore_chunk = ChunkData::uniform(nat_ore);
+        for cz in 0..16 {
+            for cy in 0..16 {
+                for cx in 16..32 {
+                    vol.insert_chunk32(ChunkCoord::new(cx, cy, cz), uni_ore_chunk.clone());
+                }
+            }
+        }
+        assert_eq!(
+            vol.memory_breakdown().super_nodes,
+            0,
+            "全均匀 512³ 应折叠为 RootEntry::Uniform"
+        );
+
+        // 2) SuperSlot::Uniform（整块 128³ 均匀液体）位于 Super(0,0,0) 的 Mid(1,0,0) -> [128..256, 0..128, 0..128]
+        let uni_lava_chunk = ChunkData::uniform(lava);
+        for cz in 0..4 {
+            for cy in 0..4 {
+                for cx in 4..8 {
+                    vol.insert_chunk32(ChunkCoord::new(cx, cy, cz), uni_lava_chunk.clone());
+                }
+            }
+        }
+
+        // 3) MidSlot::Uniform（整块 32³ 均匀 block_b）位于 Chunk(1, 0, 0) -> [32..64, 0..32, 0..32]
+        vol.insert_chunk32(ChunkCoord::new(1, 0, 0), ChunkData::uniform(block_b));
+
+        // 4) MidSlot::Page（混合页）：Chunk(0, 0, 0) 含单格 block_a，保留 EditUndo 跨重刷验证
+        let undo_block_a = vol.commit_edits(&[(WorldVoxel::new(3, 4, 5), block_a)]);
+
+        // 5) 未压缩死条目混合页：Chunk(0, 0, 1) 曾写过 BlockId(8) 后改回 BlockId(1)，不得误报 EMISSIVE
+        let mut dead_editor = ChunkData::uniform(VoxelSample::AIR).edit();
+        let idx0 = ChunkIndex::from_coords(1, 1, 1).unwrap();
+        dead_editor.set_block(idx0, BlockId(8));
+        dead_editor.set_block(idx0, BlockId(1));
+        let dead_chunk = dead_editor.finish();
+        vol.insert_chunk32(ChunkCoord::new(0, 0, 1), dead_chunk);
+
+        let snap_v1 = vol.clone();
+        let mut accessor = vol.make_accessor();
+        assert_eq!(accessor.get_voxel(&vol, 3, 4, 5), block_a);
+
+        // 同规则重刷 O(1) 短路，不递增 generation。
+        let gen_before_noop = vol.generation();
+        vol.rebuild_summaries(rules_v1.clone());
+        assert_eq!(vol.generation(), gen_before_noop);
+
+        let has_emissive =
+            |v: &VdbVolume, min, edge| v.query_region_summary(min, edge).flags.is_emissive();
+        let has_fluid =
+            |v: &VdbVolume, min, edge| v.query_region_summary(min, edge).flags.is_fluid_active();
+
+        // 验证 v1（仅 BlockId(8) 发光）：
+        assert!(has_emissive(&vol, [0, 0, 0], 512));
+        assert!(has_emissive(&vol, [0, 0, 0], 128));
+        assert!(has_emissive(&vol, [0, 0, 0], 32));
+        assert!(!has_emissive(&vol, [0, 0, 32], 32));
+        assert!(!has_emissive(&vol, [32, 0, 0], 32));
+        assert!(!has_emissive(&vol, [128, 0, 0], 128));
+        assert!(has_fluid(&vol, [128, 0, 0], 128));
+        assert!(!has_emissive(&vol, [512, 0, 0], 512));
+
+        // 切换至 v2（BlockId(9) + NaturalId(5) + LiquidId(2) 发光，BlockId(8) 取消发光）：
+        let rules_v2 = EmissiveRules::from_ids([BlockId(9)], [NaturalId(5)], [LiquidId(2)]);
+        vol.rebuild_summaries(rules_v2.clone());
+        assert_eq!(vol.emissive_rules(), &rules_v2);
+        assert_ne!(vol.generation(), gen_before_noop);
+
+        // 全部层级必须与 v2 严格一致：
+        assert!(!has_emissive(&vol, [0, 0, 0], 32));
+        assert!(!has_emissive(&vol, [0, 0, 0], 16));
+        assert!(has_emissive(&vol, [32, 0, 0], 32));
+        assert!(has_emissive(&vol, [0, 0, 0], 128));
+        assert!(has_emissive(&vol, [128, 0, 0], 128));
+        assert!(has_fluid(&vol, [128, 0, 0], 128));
+        assert!(has_emissive(&vol, [0, 0, 0], 512));
+        assert!(has_emissive(&vol, [512, 0, 0], 512));
+        assert!(has_emissive(&vol, [512, 0, 0], 32));
+        assert!(!has_emissive(&vol, [0, 0, 32], 32));
+
+        // 克隆快照 snap_v1 必须完全隔离，仍保持 v1 摘要。
+        assert_eq!(snap_v1.emissive_rules(), &rules_v1);
+        assert!(has_emissive(&snap_v1, [0, 0, 0], 32));
+        assert!(!has_emissive(&snap_v1, [32, 0, 0], 32));
+        assert!(!has_emissive(&snap_v1, [128, 0, 0], 128));
+        assert!(!has_emissive(&snap_v1, [512, 0, 0], 512));
+
+        // PathAccessor 在 rebuild_summaries 递增代次后可透明刷新读取。
+        assert_eq!(accessor.get_voxel(&vol, 3, 4, 5), block_a);
+        assert_eq!(accessor.get_voxel(&vol, 512, 0, 0), nat_ore);
+
+        // 切换至 EmissiveRules::NONE（全部取消发光）：各级 EMISSIVE 归零且 FLUID_ACTIVE 保留。
+        vol.rebuild_summaries(EmissiveRules::NONE);
+        for (min, edge) in [
+            ([0, 0, 0], 512),
+            ([0, 0, 0], 128),
+            ([32, 0, 0], 32),
+            ([128, 0, 0], 128),
+            ([512, 0, 0], 512),
+        ] {
+            assert!(!has_emissive(&vol, min, edge));
+        }
+        assert!(has_fluid(&vol, [128, 0, 0], 128));
+
+        // 切回 rules_v1 后执行重刷前生成的 EditUndo，确认撤销兼容且新规则摘要正确清除。
+        vol.rebuild_summaries(rules_v1);
+        assert!(has_emissive(&vol, [0, 0, 0], 32));
+        assert!(has_emissive(&vol, [0, 0, 0], 128));
+        assert!(has_emissive(&vol, [0, 0, 0], 512));
+        vol.apply_undo(undo_block_a)
+            .expect("跨 rebuild_summaries 撤销旧编辑应成功");
+        assert!(!has_emissive(&vol, [0, 0, 0], 32));
+        assert!(!has_emissive(&vol, [0, 0, 0], 128));
+        assert!(!has_emissive(&vol, [0, 0, 0], 512));
+        assert!(has_fluid(&vol, [0, 0, 0], 512));
     }
 }
