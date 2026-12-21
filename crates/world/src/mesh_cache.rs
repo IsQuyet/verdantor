@@ -20,56 +20,21 @@ use crate::lod::LodCoord;
 
 pub(crate) const DEFAULT_MESH_LRU_MAX_ENTRIES: usize = 512;
 pub(crate) const DEFAULT_MESH_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
-/// 完整 `3×3×3` 邻域（27 个槽位）的位掩码：`bit i` 对应 `dx = (i % 3) - 1, dy = ((i / 3) % 3) - 1, dz = (i / 9) - 1`。
-pub(crate) const L0_ALL_NEIGHBORS_MASK: u32 = (1_u32 << 27) - 1;
 
-/// 单一输入驱动的 `L0` 几何有效性印记。
+/// 单一输入驱动的完整 `L0` 几何有效性印记。
 ///
-/// 唯一刻画产出某份 `Arc<SurfaceGeometry>` 时的权威体素输入：
+/// 在 `G -> D` 构网输入闭包下，仅由完整 `3×3×3` 权威健康邻域构建的有效 `L0` 几何才拥有本印记：
 /// - `input_rev`：影响该区块自身或边界表面的权威体素输入版本号（自身/边界编辑、撤销或邻域故障均递增）；
-/// - `present_mask`：构网时 `3×3×3` 邻域 27 槽位的在场位图；仅当 `present_mask == L0_ALL_NEIGHBORS_MASK`
-///   时视为完整邻域并允许进入 LRU 缓存或跨消费者复用。
+/// - 故障降级视觉与任何残缺结果绝不产出本印记，也不允许进入 `MeshLruCache` 或 `WorldCollider`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct L0GeometryStamp {
     pub(crate) input_rev: u64,
-    pub(crate) present_mask: u32,
 }
 
 impl L0GeometryStamp {
     #[inline]
-    pub(crate) const fn new(input_rev: u64, present_mask: u32) -> Self {
-        Self {
-            input_rev,
-            present_mask: present_mask & L0_ALL_NEIGHBORS_MASK,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn complete(input_rev: u64) -> Self {
-        Self {
-            input_rev,
-            present_mask: L0_ALL_NEIGHBORS_MASK,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn is_complete(self) -> bool {
-        self.present_mask == L0_ALL_NEIGHBORS_MASK
-    }
-
-    /// 校验临时渲染画面印记是否已追平当前权威输入版本与当前内存可用健康邻域。
-    ///
-    /// 注意：该方法**仅**用于流式调度判断临时画面是否需要因新邻块到达而重画，
-    /// 绝不用于 `shared_l0_geometry`、`MeshLruCache`、碰撞就绪或跨消费者复用认证
-    /// （这些出口一律要求 `is_complete()` 且无故障邻居）。
-    #[inline]
-    pub(crate) const fn satisfies_provisional_resident(
-        self,
-        current_input_rev: u64,
-        available_resident_mask: u32,
-    ) -> bool {
-        self.input_rev == current_input_rev
-            && (self.present_mask & available_resident_mask) == available_resident_mask
+    pub(crate) const fn new(input_rev: u64) -> Self {
+        Self { input_rev }
     }
 }
 
@@ -128,16 +93,13 @@ impl MeshLruCache {
         }
     }
 
-    /// 将完整邻域构建的 `L0` 网格连同其有效性印记写入 LRU 头部；残缺邻域网格绝不入缓存。
+    /// 将完整邻域构建的 `L0` 网格连同其有效性印记写入 LRU 头部。
     pub(crate) fn insert_l0(
         &mut self,
         coord: ChunkCoord,
         validity: L0GeometryStamp,
         geometry: Arc<SurfaceGeometry>,
     ) {
-        if !validity.is_complete() {
-            return;
-        }
         self.insert_entry(
             MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE),
             Some(validity),
@@ -145,16 +107,13 @@ impl MeshLruCache {
         );
     }
 
-    /// 按期望的完整 [`L0GeometryStamp`] 命中 `L0` 缓存；若命中过期印记则就地淘汰并返回 `None`。
+    /// 按期望的 [`L0GeometryStamp`] 命中 `L0` 缓存；若命中过期印记则就地淘汰并返回 `None`。
     #[must_use]
     pub(crate) fn get_l0(
         &mut self,
         coord: ChunkCoord,
         expected: L0GeometryStamp,
     ) -> Option<Arc<SurfaceGeometry>> {
-        if !expected.is_complete() {
-            return None;
-        }
         let key = MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE);
         let matches = self
             .entries
@@ -352,13 +311,7 @@ mod tests {
         let g0 = dummy_geom(2);
         let g1 = dummy_geom(2);
         let g2 = dummy_geom(2);
-        let s0 = L0GeometryStamp::complete(0);
-
-        // 残缺邻域印记绝不得写入 LRU 缓存。
-        let incomplete = L0GeometryStamp::new(0, L0_ALL_NEIGHBORS_MASK & !(1 << 0));
-        cache.insert_l0(c0, incomplete, Arc::clone(&g0));
-        assert_eq!(cache.len(), 0);
-        assert!(!cache.contains_l0(c0));
+        let s0 = L0GeometryStamp::new(0);
 
         cache.insert_l0(c0, s0, Arc::clone(&g0));
         cache.insert_l0(c1, s0, Arc::clone(&g1));
@@ -374,7 +327,7 @@ mod tests {
         assert!(cache.get_l0(c2, s0).is_some());
 
         // 版本递增后读取过期 L0 条目必须自动失效并回收其字节预算，不误复用。
-        let next_rev = L0GeometryStamp::complete(1);
+        let next_rev = L0GeometryStamp::new(1);
         let bytes_before = cache.total_bytes();
         assert!(cache.get_l0(c0, next_rev).is_none());
         assert!(!cache.contains_l0(c0));

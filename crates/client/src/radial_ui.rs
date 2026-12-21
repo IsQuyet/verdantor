@@ -711,7 +711,7 @@ mod tests {
             .add_message::<KeyboardInput>()
             .add_message::<AppExit>()
             .insert_resource(ViewConfig {
-                radius_chunks: 2,
+                radius_chunks: 1,
                 lod_max: 0,
                 ..default()
             })
