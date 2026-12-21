@@ -359,9 +359,10 @@ impl RegionSummary {
     }
 }
 
-/// 完整可达内存分解统计（精确计入根表桶与控制字节、内部目录节点、Arc 控制块、页头与 Brick 载荷）。
+/// 完整可达内存分解统计（精确计入自发光规则表、根表桶与控制字节、内部目录节点、Arc 控制块、页头与 Brick 载荷）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryBreakdown {
+    pub emissive_rules_bytes: usize,
     pub root_map_bytes: usize,
     pub internal_node_bytes: usize,
     pub page_header_bytes: usize,
@@ -381,7 +382,8 @@ impl MemoryBreakdown {
 
     #[must_use]
     pub const fn total_bytes(self) -> usize {
-        self.root_map_bytes
+        self.emissive_rules_bytes
+            + self.root_map_bytes
             + self.internal_node_bytes
             + self.page_header_bytes
             + self.brick_payload_bytes
@@ -970,7 +972,8 @@ impl VdbVolume {
 
     /// 原子切换自发光判定规则并重刷全目录各级 `RegionSummary`（`ChunkData` 页摘要、`MidNode` 与 `SuperNode`）。
     ///
-    /// 若新规则与当前规则集合完全等价则 `O(1)` 跳过；规则变化时通过写时复制保护既有克隆快照并递增代次。
+    /// 若新规则与当前规则集合完全等价（按位图长度线性比对），则跳过全树遍历（对目录规模为 `O(1)`）；
+    /// 规则变化时通过写时复制保护既有克隆快照并递增代次。
     pub fn rebuild_summaries(&mut self, emissive: EmissiveRules) {
         if self.emissive == emissive {
             return;
@@ -998,10 +1001,11 @@ impl VdbVolume {
         PathAccessor::new()
     }
 
-    /// 精确统计当前卷的全部可达堆内存（根表桶 + Super/Mid 节点 + Arc 控制块 + 页头 + 8³ Brick）。
+    /// 精确统计当前卷的全部可达堆内存（自发光规则表 + 根表桶 + Super/Mid 节点 + Arc 控制块 + 页头 + 8³ Brick）。
     #[must_use]
     pub fn memory_breakdown(&self) -> MemoryBreakdown {
         let mut out = MemoryBreakdown {
+            emissive_rules_bytes: self.emissive.heap_bytes(),
             root_map_bytes: hashmap_heap_bytes::<[i64; 3], RootEntry>(self.roots.capacity()),
             ..MemoryBreakdown::default()
         };
@@ -2438,5 +2442,71 @@ mod tests {
         assert!(!has_emissive(&vol, [0, 0, 0], 128));
         assert!(!has_emissive(&vol, [0, 0, 0], 512));
         assert!(has_fluid(&vol, [0, 0, 0], 512));
+    }
+
+    #[test]
+    fn memory_breakdown_tracks_emissive_rules_across_empty_single_multi_and_reset() {
+        let mut vol = VdbVolume::new(EmissiveRules::NONE);
+        let m0 = vol.memory_breakdown();
+        assert_eq!(m0.emissive_rules_bytes, 0);
+        assert_eq!(m0.directory_bytes(), 0);
+        assert_eq!(m0.total_bytes(), 0);
+
+        // 切换为单发光 ID 规则：空卷总可达堆内存必须精确计入规则表头/Arc 控制块与单字位图。
+        let single_rule = EmissiveRules::from_ids([BlockId(8)], [], []);
+        vol.rebuild_summaries(single_rule.clone());
+        let m1 = vol.memory_breakdown();
+        let expect_single = EmissiveRulesTable::OWNER_BYTES + size_of::<u64>();
+        assert_eq!(single_rule.heap_bytes(), expect_single);
+        assert_eq!(m1.emissive_rules_bytes, expect_single);
+        assert_eq!(m1.directory_bytes(), 0);
+        assert_eq!(m1.total_bytes(), expect_single);
+
+        // 切换为跨三列多字规则（block 3 words + natural 1 word + liquid 2 words = 6 words）。
+        let multi_rule = EmissiveRules::from_ids(
+            [BlockId(1), BlockId(130)],
+            [NaturalId(5)],
+            [LiquidId(2), LiquidId(65)],
+        );
+        vol.rebuild_summaries(multi_rule.clone());
+        let m2 = vol.memory_breakdown();
+        let expect_multi = EmissiveRulesTable::OWNER_BYTES + 6 * size_of::<u64>();
+        assert_eq!(multi_rule.heap_bytes(), expect_multi);
+        assert_eq!(m2.emissive_rules_bytes, expect_multi);
+        assert!(m2.emissive_rules_bytes > m1.emissive_rules_bytes);
+        assert_eq!(m2.total_bytes(), expect_multi);
+
+        // 清空规则表后应回落至 0。
+        vol.rebuild_summaries(EmissiveRules::NONE);
+        let m3 = vol.memory_breakdown();
+        assert_eq!(m3.emissive_rules_bytes, 0);
+        assert_eq!(m3.total_bytes(), 0);
+
+        // 带节点写入再撤销的卷：规则表字节与目录/载荷字节精确累加。
+        vol.rebuild_summaries(single_rule);
+        let undo = vol.commit_edits(&[(
+            WorldVoxel::new(1, 2, 3),
+            VoxelSample {
+                natural: NaturalSample::AIR,
+                block: BlockId(8),
+                liquid: LiquidId(0),
+            },
+        )]);
+        let m_active = vol.memory_breakdown();
+        assert_eq!(m_active.emissive_rules_bytes, expect_single);
+        assert_eq!(
+            m_active.total_bytes(),
+            m_active.emissive_rules_bytes
+                + m_active.directory_bytes()
+                + m_active.page_header_bytes
+                + m_active.brick_payload_bytes
+        );
+        vol.apply_undo(undo).unwrap();
+        let m_after_undo = vol.memory_breakdown();
+        assert_eq!(m_after_undo.emissive_rules_bytes, expect_single);
+        assert_eq!(
+            m_after_undo.total_bytes(),
+            m_after_undo.emissive_rules_bytes + m_after_undo.directory_bytes()
+        );
     }
 }
