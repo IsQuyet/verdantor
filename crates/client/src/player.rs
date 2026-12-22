@@ -812,16 +812,12 @@ mod tests {
             in_water.character.feet_pos[1] < water_start[1] - 0.1,
             "均匀纯水区 Walk 模式不得错误冻结"
         );
-        assert_eq!(
-            water_app
-                .world()
-                .non_send::<StreamerHost>()
-                .streamer
-                .as_ref()
-                .unwrap()
-                .walk_collision_retained_count(),
-            0
-        );
+        {
+            let host = water_app.world().non_send::<StreamerHost>();
+            let s = host.streamer.as_ref().unwrap();
+            assert!(!s.is_l0_collision_retained(ChunkCoord::new(0, 0, 0)));
+            assert!(s.collider().is_empty());
+        }
 
         // 2. 粗视觉覆盖真实地表：首次步进进入 WaitingLoading 并按需触发 L0 供给，收敛后精准着陆不穿透且不改视觉树。
         let flat_gen = TerrainGenerator::new(TerrainConfig {
@@ -863,15 +859,19 @@ mod tests {
             assert_eq!(p.character.feet_pos, start_feet);
         }
 
-        // 放开后台构网等待按需 L0 就绪，同时确认视觉层未切分为 L0。
+        // 持续视觉背压（max_mesh == 0）下等待按需 L0 就绪，同时确认视觉层未切分为 L0。
         {
             let mut host = app.world_mut().non_send_mut::<StreamerHost>();
             let s = host.streamer.as_mut().unwrap();
-            s.set_in_flight_limits(16, 16);
+            s.set_in_flight_limits(16, 0);
             ev.clear();
-            s.wait_until_idle(&mut ev);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !s.collider().contains(target) {
+                assert!(std::time::Instant::now() < deadline);
+                s.poll(&mut ev);
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert!(!s.is_desired_l0(target));
-            assert!(s.collider().contains(target));
         }
 
         step_walk_app(&mut app, 45);
@@ -895,7 +895,7 @@ mod tests {
         step_walk_app(&mut app, 1);
         let host = app.world().non_send::<StreamerHost>();
         let s = host.streamer.as_ref().unwrap();
-        assert_eq!(s.walk_collision_retained_count(), 0);
+        assert!(!s.is_l0_collision_retained(target));
         assert!(!s.collider().contains(target));
     }
 }

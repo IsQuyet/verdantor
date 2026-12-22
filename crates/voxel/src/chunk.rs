@@ -190,6 +190,20 @@ impl ChunkData {
         }
     }
 
+    /// 当自然列与方块列均各自均匀一致时返回 `(natural, block)`（忽略液体列），
+    /// 用于 O(1) 判定该块对固体表面构网输入是否均匀无表面变化。
+    #[inline]
+    #[must_use]
+    pub fn solid_uniform_value(&self) -> Option<(NaturalSample, BlockId)> {
+        match &self.payload {
+            Payload::Uniform(value) => Some((value.natural, value.block)),
+            Payload::Mixed(chunk) => Some((
+                chunk.columns.natural.uniform_value()?,
+                chunk.columns.block.uniform_value()?,
+            )),
+        }
+    }
+
     #[must_use]
     pub fn natural_brick(&self, brick: BrickIndex) -> BrickView<'_, NaturalSample, NaturalBrick> {
         match &self.payload {
