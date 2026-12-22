@@ -772,6 +772,12 @@ impl LodTree {
 
     #[inline]
     #[must_use]
+    pub(crate) fn is_split(&self, lod: LodCoord) -> bool {
+        self.split_nodes.contains(&lod)
+    }
+
+    #[inline]
+    #[must_use]
     pub fn contains_l0(&self, coord: ChunkCoord) -> bool {
         self.desired_l0.contains(&coord)
     }

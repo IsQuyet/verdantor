@@ -4907,10 +4907,11 @@ mod tests {
             )));
             std::fs::create_dir_all(&dir.0).unwrap();
 
-            // 设定 y=18m 平坦地表（base_height=36 体素），使 (1,1,-1) (y=16..32m) 属于真实地表 L0 需求块，
-            // 而 anc=L1(1,1,0) (y=32..64m) 处于纯空域（7 个空兄弟 + 1 个 target_c0 脏砖块），无需人为拉大引擎流式半径。
+            // 设定 y=30m 平坦地表（base_height=60 体素），使 (1,1,-1) (y=16..32m) 属于真实地表 L0 需求块，
+            // 且 anc=L1(1,1,0) (y=32..64m) 的 L1 构网 Halo 触及地表带（挖空后仍保持裂分为 L0 切面，不依赖相机强制 L0 球），
+            // 同时其 8 个 L0 子块自身 Halo 均严格高于 y=30m，因此 7 个兄弟为空、target_c0 挖空后亦严格为空几何。
             let generator = TerrainGenerator::new(TerrainConfig {
-                base_height: 36,
+                base_height: 60,
                 relief: 0.0,
                 caves: false,
                 ..TerrainConfig::default()
@@ -5097,5 +5098,288 @@ mod tests {
             streamer.shutdown_discard();
             drop(storage);
         }
+    }
+
+    #[test]
+    fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_frame() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let sky_view = LodViewParams {
+            camera_pos: [8.0, 4_000.0, 8.0],
+            camera_forward: [0.0, -1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        let target_c0 = ChunkCoord::new(0, 250, 0);
+        let target_lod = LodCoord::l0(target_c0);
+        let orig = target_c0.origin_voxel().unwrap();
+
+        // 1. +4000m 纯空天：零多余 L0 块，首砖当帧同步 GPU 打包并安装上屏。
+        {
+            let mut world = World::new();
+            world.insert_resource(Assets::<Mesh>::default());
+            let mat = SharedTerrainMaterial(Handle::default());
+            let mut sync = WorldSyncState::new(false);
+            let mut streamer = WorldStreamer::new(generator, StreamerConfig::default())
+                .with_content(Arc::clone(&content));
+            streamer.update_view(sky_view);
+            let mut ev = Vec::new();
+            streamer.wait_until_idle(&mut ev);
+            for e in ev.drain(..) {
+                sync.apply_world_event(e);
+            }
+            step_ecs(&mut world, &mut sync, &mat);
+            assert!(sync.installed.is_empty());
+            assert!(sync.pending_swaps.is_empty() && sync.pending_pack.is_empty());
+            assert_eq!(streamer.stats().loaded_chunks, 0);
+
+            let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
+            assert_eq!(outcome.modified_voxels, 1);
+            assert!(
+                outcome
+                    .updated_meshes
+                    .iter()
+                    .any(|(c, g)| *c == target_lod && !g.is_empty())
+            );
+            {
+                let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+                    SystemState::new(&mut world);
+                let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+                sync.apply_edit_meshes_immediately(
+                    &mut streamer,
+                    &outcome.updated_meshes,
+                    &mut commands,
+                    &mut meshes,
+                    &mat,
+                    ChunkCoord::default(),
+                );
+                state.apply(&mut world);
+            }
+            assert!(
+                sync.installed.contains_key(&target_lod),
+                "+4000m 纯空首砖必须在编辑当帧完成客户端 GPU 打包并安装上屏"
+            );
+            assert!(sync.pending_swaps.is_empty());
+            assert_ecs_visible_no_overlap_and_bytes_conserved(&mut world, &sync);
+        }
+
+        // 2. 已清空高空 270 历史脏块后放首砖：同样零多余 L0 块，当帧 GPU 打包上屏无上限截断。
+        {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = TempDirGuard(std::env::temp_dir().join(format!(
+                "verdantor_client_cleared_sky_{}_{nanos}",
+                std::process::id()
+            )));
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let storage = Arc::new(
+                WorldStorage::create_new(
+                    &dir.0,
+                    world::WorldMeta::with_seed(generator.config().seed),
+                )
+                .unwrap(),
+            );
+            let mut brick_chunk = voxel::ChunkData::uniform(voxel::VoxelSample::AIR);
+            {
+                let mut ed = brick_chunk.edit();
+                ed.set_block(voxel::LocalPos::new(4, 4, 4).unwrap().index(), brick);
+                brick_chunk = ed.finish_compacted();
+            }
+            let brick_arc = Arc::new(brick_chunk);
+            let air_arc = Arc::new(voxel::ChunkData::uniform(voxel::VoxelSample::AIR));
+            let mut coords = Vec::with_capacity(270);
+            for cz in 0..5_i64 {
+                for cy in 250..256_i64 {
+                    for cx in 0..9_i64 {
+                        coords.push(ChunkCoord::new(cx, cy, cz));
+                    }
+                }
+            }
+            let dirty_batch: Vec<_> = coords
+                .iter()
+                .map(|&c| (c, Arc::clone(&brick_arc)))
+                .collect();
+            storage.mark_dirty_batch(&dirty_batch);
+            storage.flush().unwrap();
+            let clear_batch: Vec<_> = coords.iter().map(|&c| (c, Arc::clone(&air_arc))).collect();
+            storage.mark_dirty_batch(&clear_batch);
+            storage.flush().unwrap();
+
+            let mut world = World::new();
+            world.insert_resource(Assets::<Mesh>::default());
+            let mat = SharedTerrainMaterial(Handle::default());
+            let mut sync = WorldSyncState::new(false);
+            let mut streamer = WorldStreamer::with_storage(
+                generator,
+                StreamerConfig::default(),
+                Arc::clone(&storage),
+            )
+            .with_content(Arc::clone(&content));
+            streamer.update_view(sky_view);
+            let mut ev = Vec::new();
+            streamer.wait_until_idle(&mut ev);
+            for e in ev.drain(..) {
+                sync.apply_world_event(e);
+            }
+            step_ecs(&mut world, &mut sync, &mat);
+            assert!(sync.installed.is_empty());
+            assert_eq!(streamer.stats().loaded_chunks, 0);
+
+            let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
+            assert_eq!(outcome.modified_voxels, 1);
+            {
+                let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+                    SystemState::new(&mut world);
+                let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+                sync.apply_edit_meshes_immediately(
+                    &mut streamer,
+                    &outcome.updated_meshes,
+                    &mut commands,
+                    &mut meshes,
+                    &mat,
+                    ChunkCoord::default(),
+                );
+                state.apply(&mut world);
+            }
+            assert!(
+                sync.installed.contains_key(&target_lod),
+                "已清空高空 270 历史脏块后放首砖必须在编辑当帧上屏"
+            );
+            assert!(sync.pending_swaps.is_empty());
+            assert_ecs_visible_no_overlap_and_bytes_conserved(&mut world, &sync);
+            streamer.shutdown_discard();
+            drop(storage);
+        }
+    }
+
+    #[test]
+    fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively_then_commits_atomically()
+     {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Mesh>::default());
+        let mat = SharedTerrainMaterial(Handle::default());
+        let mut sync = WorldSyncState::new(false);
+
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let mut streamer =
+            WorldStreamer::new(generator, StreamerConfig::default()).with_content(content);
+
+        // 1. 客户端屏幕安装旧非空粗祖先 old_anc = L2(0, 62, 0)（覆盖 L0 y=248..252），模拟正在异步打包中的换挡批次：
+        //    installs = { L1_empty(0,125,0): Empty, L1_other(1,125,0): Packing }, unloads = { old_anc }。
+        let old_anc = LodCoord::new(2, ChunkCoord::new(0, 62, 0));
+        let empty_l1 = LodCoord::new(1, ChunkCoord::new(0, 125, 0));
+        let other_l1 = LodCoord::new(1, ChunkCoord::new(1, 125, 0));
+        let target_c0 = ChunkCoord::new(0, 250, 0);
+        let target_lod = LodCoord::l0(target_c0);
+        assert!(empty_l1.has_ancestor(old_anc));
+        assert!(target_lod.has_ancestor(empty_l1));
+
+        let old_geom = sample_geometry();
+        sync.apply_world_event(WorldEvent::MeshReady {
+            coord: old_anc,
+            geometry: Arc::clone(&old_geom),
+        });
+        sync.remove_pending_pack(old_anc);
+        sync.insert_in_flight_pack(old_anc, 1);
+        sync.apply_pack_done(PackDone {
+            coord: old_anc,
+            ticket: 1,
+            packed: Some(sample_packed()),
+            source_geom: Arc::downgrade(&old_geom),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(sync.installed.contains_key(&old_anc));
+
+        let other_geom = sample_geometry();
+        sync.apply_world_event(WorldEvent::MeshSwap(MeshSwapBatch {
+            install: vec![
+                (empty_l1, Arc::new(SurfaceGeometry::default())),
+                (other_l1, Arc::clone(&other_geom)),
+            ],
+            unload: vec![old_anc],
+        }));
+        assert_eq!(sync.pending_swaps.len(), 1);
+        assert!(sync.pending_pack.contains_key(&other_l1));
+
+        // 2. 在 other_l1 仍处异步打包瞬态窗口时，空祖先 empty_l1 退场并由首砖同步交付 target_lod：
+        //    客户端必须将 target_lod 保守并入在途 pending_swap，不抢装、不重叠。
+        let sky_view = LodViewParams {
+            camera_pos: [8.0, 4_000.0, 8.0],
+            camera_forward: [0.0, -1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        streamer.update_view(sky_view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        // 暂停后台异步构网派发，确保测试确定性维持 other_l1 的客户端在途打包瞬态窗口（不依赖线程时序）。
+        streamer.set_in_flight_limits(1, 0);
+
+        sync.apply_world_event(WorldEvent::MeshUnloaded(empty_l1));
+        let orig = target_c0.origin_voxel().unwrap();
+        let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
+        assert_eq!(outcome.modified_voxels, 1);
+        assert!(
+            outcome
+                .updated_meshes
+                .iter()
+                .any(|(c, g)| *c == target_lod && !g.is_empty())
+        );
+        {
+            let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+                SystemState::new(&mut world);
+            let (mut commands, mut meshes) = state.get_mut(&mut world).unwrap();
+            sync.apply_edit_meshes_immediately(
+                &mut streamer,
+                &outcome.updated_meshes,
+                &mut commands,
+                &mut meshes,
+                &mat,
+                ChunkCoord::default(),
+            );
+            state.apply(&mut world);
+        }
+
+        // 当帧瞬态窗口：other_l1 仍在打包，old_anc 必须继续在屏，target_lod 绝不抢装重叠。
+        assert_eq!(sync.pending_swaps.len(), 1);
+        assert!(sync.installed.contains_key(&old_anc));
+        assert!(
+            !sync.installed.contains_key(&target_lod),
+            "撞上在途 pending_swaps 瞬态窗口时，首砖必须保守等待整批原子提交"
+        );
+        assert_ecs_visible_no_overlap_and_bytes_conserved(&mut world, &sync);
+
+        // 3. other_l1 完成异步打包后：同帧原子退役 old_anc 并同时安装 target_lod 与 other_l1。
+        sync.remove_pending_pack(other_l1);
+        sync.insert_in_flight_pack(other_l1, 2);
+        sync.apply_pack_done(PackDone {
+            coord: other_l1,
+            ticket: 2,
+            packed: Some(sample_packed()),
+            source_geom: Arc::downgrade(&other_geom),
+        });
+        step_ecs(&mut world, &mut sync, &mat);
+        assert!(sync.pending_swaps.is_empty());
+        assert!(!sync.installed.contains_key(&old_anc));
+        assert!(sync.installed.contains_key(&target_lod));
+        assert!(sync.installed.contains_key(&other_l1));
+        assert_ecs_visible_no_overlap_and_bytes_conserved(&mut world, &sync);
     }
 }
