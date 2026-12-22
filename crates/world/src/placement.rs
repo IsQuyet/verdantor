@@ -658,12 +658,18 @@ fn dominant_normal_step(n: [f32; 3]) -> [i64; 3] {
 }
 
 #[inline]
-const fn add_scaled(base: [i64; 3], a: [i64; 3], sa: i64, b: [i64; 3], sb: i64) -> [i64; 3] {
-    [
-        base[0] + a[0] * sa + b[0] * sb,
-        base[1] + a[1] * sa + b[1] * sb,
-        base[2] + a[2] * sa + b[2] * sb,
-    ]
+fn add_scaled(base: [i64; 3], a: [i64; 3], sa: i64, b: [i64; 3], sb: i64) -> Option<[i64; 3]> {
+    Some([
+        base[0]
+            .checked_add(a[0].checked_mul(sa)?)?
+            .checked_add(b[0].checked_mul(sb)?)?,
+        base[1]
+            .checked_add(a[1].checked_mul(sa)?)?
+            .checked_add(b[1].checked_mul(sb)?)?,
+        base[2]
+            .checked_add(a[2].checked_mul(sa)?)?
+            .checked_add(b[2].checked_mul(sb)?)?,
+    ])
 }
 
 /// 按统一 `PlacementShape` / `size` / `rotation` 展开候选世界体素坐标（始终贴合 `anchor` 外侧生长，绝不反向捅进墙体）。
@@ -701,7 +707,9 @@ pub fn generate_shape_voxels(
             let mut out = Vec::with_capacity((s * s) as usize);
             for a in 0..s {
                 for b in 0..s {
-                    out.push(add_scaled(anchor, axis_a, a, axis_b, b));
+                    if let Some(v) = add_scaled(anchor, axis_a, a, axis_b, b) {
+                        out.push(v);
+                    }
                 }
             }
             out
@@ -717,7 +725,11 @@ pub fn generate_shape_voxels(
                 };
                 for dz in 0..s {
                     for dx in 0..s {
-                        out.push([anchor[0] + dx * sx, anchor[1], anchor[2] + dz * sz]);
+                        if let Some(v) =
+                            crate::edit::checked_add_voxel(anchor, [dx * sx, 0, dz * sz])
+                        {
+                            out.push(v);
+                        }
                     }
                 }
             } else {
@@ -725,26 +737,28 @@ pub fn generate_shape_voxels(
                 let t_sign = if rot.is_multiple_of(2) { 1 } else { -1 };
                 for a in 0..s {
                     for b in 0..s {
-                        out.push(add_scaled(anchor, n, a, horiz_t, b * t_sign));
+                        if let Some(v) = add_scaled(anchor, n, a, horiz_t, b * t_sign) {
+                            out.push(v);
+                        }
                     }
                 }
             }
             out
         }
         PlacementShape::Sphere => {
-            let center = [
-                anchor[0] + n[0] * s,
-                anchor[1] + n[1] * s,
-                anchor[2] + n[2] * s,
-            ];
+            let Some(center) = add_scaled(anchor, n, s, [0, 0, 0], 0) else {
+                return Vec::new();
+            };
             let r2 = s * s;
             let cap = ((2 * s + 1) * (2 * s + 1) * (2 * s + 1)) as usize;
             let mut out = Vec::with_capacity(cap);
             for dz in -s..=s {
                 for dy in -s..=s {
                     for dx in -s..=s {
-                        if dx * dx + dy * dy + dz * dz <= r2 {
-                            out.push([center[0] + dx, center[1] + dy, center[2] + dz]);
+                        if dx * dx + dy * dy + dz * dz <= r2
+                            && let Some(v) = crate::edit::checked_add_voxel(center, [dx, dy, dz])
+                        {
+                            out.push(v);
                         }
                     }
                 }
@@ -785,11 +799,11 @@ fn is_placeable_air(
 #[inline]
 fn is_placement_chunk_writable(streamer: &WorldStreamer, coord: [i64; 3]) -> bool {
     let cc = ChunkCoord::from_world_voxel(coord[0], coord[1], coord[2]);
-    streamer.chunks().contains_key(&cc)
+    !streamer.is_chunk_faulted(cc)
 }
 
 /// 纯只读权威建造候选采样：经唯一权威体素只读路径取样，剔除故障块、已有硬方块、已有自然实体与玩家碰撞重叠格，
-/// 不受当前视觉 L0 驻留可写边界约束。
+/// 不受当前视觉 L0 驻留边界约束。
 #[must_use]
 pub fn sample_placement_candidates(
     streamer: &WorldStreamer,
@@ -834,7 +848,7 @@ pub fn sample_placement_candidates(
     }
 }
 
-/// 预览统一多形状建造：基于 `sample_placement_candidates` 的权威只读候选，再按当前统一可写资格边界裁剪，
+/// 预览统一多形状建造：基于 `sample_placement_candidates` 的权威只读候选（任何非故障有效 3D 坐标均可写入），
 /// 保证客户端 Gizmo / 缺料提示与 `execute_placement_transaction` 严格遵守 1:1 体素集合与成本契约。
 #[must_use]
 pub fn preview_placement(
@@ -890,7 +904,10 @@ fn adaptive_natural_density(
                 if dx == 0 && dy == 0 && dz == 0 {
                     continue;
                 }
-                let Some(s) = sample([coord[0] + dx, coord[1] + dy, coord[2] + dz]) else {
+                let Some(nb) = crate::edit::checked_add_voxel(coord, [dx, dy, dz]) else {
+                    continue;
+                };
+                let Some(s) = sample(nb) else {
                     continue;
                 };
                 let dist_sq = (dx * dx + dy * dy + dz * dz) as f32;
@@ -918,22 +935,25 @@ fn adaptive_natural_density(
     let mut gx = 0.0_f32;
     let mut gy = 0.0_f32;
     let mut gz = 0.0_f32;
-    if let (Some(px), Some(nx)) = (
-        sample([coord[0] + 1, coord[1], coord[2]]),
-        sample([coord[0] - 1, coord[1], coord[2]]),
-    ) {
+    if let (Some(px_c), Some(nx_c)) = (
+        crate::edit::checked_add_voxel(coord, [1, 0, 0]),
+        crate::edit::checked_add_voxel(coord, [-1, 0, 0]),
+    ) && let (Some(px), Some(nx)) = (sample(px_c), sample(nx_c))
+    {
         gx = effective_natural_density(px) - effective_natural_density(nx);
     }
-    if let (Some(py), Some(ny)) = (
-        sample([coord[0], coord[1] + 1, coord[2]]),
-        sample([coord[0], coord[1] - 1, coord[2]]),
-    ) {
+    if let (Some(py_c), Some(ny_c)) = (
+        crate::edit::checked_add_voxel(coord, [0, 1, 0]),
+        crate::edit::checked_add_voxel(coord, [0, -1, 0]),
+    ) && let (Some(py), Some(ny)) = (sample(py_c), sample(ny_c))
+    {
         gy = effective_natural_density(py) - effective_natural_density(ny);
     }
-    if let (Some(pz), Some(nz)) = (
-        sample([coord[0], coord[1], coord[2] + 1]),
-        sample([coord[0], coord[1], coord[2] - 1]),
-    ) {
+    if let (Some(pz_c), Some(nz_c)) = (
+        crate::edit::checked_add_voxel(coord, [0, 0, 1]),
+        crate::edit::checked_add_voxel(coord, [0, 0, -1]),
+    ) && let (Some(pz), Some(nz)) = (sample(pz_c), sample(nz_c))
+    {
         gz = effective_natural_density(pz) - effective_natural_density(nz);
     }
     let grad_norm =
@@ -947,7 +967,7 @@ fn adaptive_natural_density(
 
 #[inline]
 fn flatten_natural_density(coord: [i64; 3], anchor: [i64; 3]) -> u8 {
-    let dy = coord[1] - anchor[1];
+    let dy = i128::from(coord[1]) - i128::from(anchor[1]);
     if dy <= -2 {
         0
     } else if dy == -1 {
@@ -960,12 +980,10 @@ fn flatten_natural_density(coord: [i64; 3], anchor: [i64; 3]) -> u8 {
 }
 
 fn build_batch_edits(
-    streamer: &WorldStreamer,
+    streamer: &mut WorldStreamer,
     voxels: &[[i64; 3]],
     material: BatchMaterialId,
-) -> PreparedBatch {
-    let chunks = streamer.chunks();
-    let mut sample_neighbor = |c: [i64; 3]| streamer.sample_voxel(c);
+) -> Option<PreparedBatch> {
     let mut grouped: HashMap<ChunkCoord, Vec<(LocalPos, [i64; 3])>> = HashMap::new();
     for &coord in voxels {
         let cc = ChunkCoord::from_world_voxel(coord[0], coord[1], coord[2]);
@@ -976,16 +994,22 @@ fn build_batch_edits(
     let mut coords: Vec<ChunkCoord> = grouped.keys().copied().collect();
     coords.sort_unstable_by_key(|c| (c.z, c.y, c.x));
 
-    let mut modified_chunks = Vec::with_capacity(coords.len());
+    let mut resolved_chunks: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::with_capacity(coords.len());
+    for &cc in &coords {
+        let chunk = streamer.resolve_chunk_for_edit(cc)?;
+        resolved_chunks.push((cc, chunk));
+    }
+
+    let mut cold_cache = None;
+    let mut sample_neighbor = |c: [i64; 3]| streamer.sample_voxel_with_cache(c, &mut cold_cache);
+
+    let mut modified_chunks = Vec::with_capacity(resolved_chunks.len());
     let mut dirty_set = HashSet::new();
     let mut modified_voxels = 0_usize;
     let mut block_edits = Vec::new();
     let mut nat_edits = Vec::new();
 
-    for cc in coords {
-        let Some(chunk) = chunks.get(&cc) else {
-            continue;
-        };
+    for (cc, chunk) in resolved_chunks {
         let mut locals = grouped.remove(&cc).unwrap_or_default();
         locals.sort_unstable_by_key(|(lp, _)| lp.index().linear());
 
@@ -1040,16 +1064,16 @@ fn build_batch_edits(
         }
 
         if chunk_modified > 0 {
-            modified_chunks.push((cc, Arc::new(editor.finish())));
+            modified_chunks.push((cc, Arc::new(editor.finish_compacted())));
             modified_voxels += chunk_modified;
         }
     }
 
-    PreparedBatch {
+    Some(PreparedBatch {
         modified_chunks,
         dirty_set,
         modified_voxels,
-    }
+    })
 }
 
 /// 原子执行多形状离散体素建造事务：先全量校验编辑事务屏障（生存模式绑定持久化存储时必传归属同一 `WorldStorage` 的活跃 `EditTxGuard`）、能力、有效空气格与库存，再单批提交世界写入，最后扣减库存。
@@ -1111,7 +1135,9 @@ pub fn execute_placement_transaction(
         }
     }
 
-    let batch = build_batch_edits(streamer, &preview.effective_voxels, material);
+    let Some(batch) = build_batch_edits(streamer, &preview.effective_voxels, material) else {
+        return PlacementOutcome::NothingToPlace;
+    };
     let edit_outcome = streamer.commit_chunk_batch(
         batch.modified_chunks,
         batch.dirty_set,

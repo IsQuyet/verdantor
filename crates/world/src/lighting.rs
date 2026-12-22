@@ -101,6 +101,16 @@ pub struct ChunkLightSummary {
 }
 
 impl ChunkLightSummary {
+    #[inline]
+    pub(crate) fn has_emitters(&self) -> bool {
+        !self.emitters.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_all_opaque(&self) -> bool {
+        matches!(self.opaque, OpaqueMask::AllOpaque)
+    }
+
     /// 从 `ChunkData` 与 `ContentRegistry` 快速提取粗光照摘要（可在 Rayon 工作线程中并行执行）。
     #[must_use]
     pub fn extract(chunk: &ChunkData, content: &ContentRegistry) -> Self {
@@ -621,7 +631,7 @@ impl LightWorld {
                 && entry.summary.emitters.is_empty()
                 && !any_ep_has_emitters
                 && !entry.light.has_any_rgb()
-                && !self.any_face_neighbor_has_rgb(coord)
+                && !has_rgb_in_cube(&self.entries, coord)
             {
                 if entry.light != ChunkLight::Uniform(PACKED_SKY_MAX)
                     && let Some(e) = self.entries.get_mut(&coord)
@@ -697,14 +707,11 @@ impl LightWorld {
         changed
     }
 
-    fn any_face_neighbor_has_rgb(&self, coord: ChunkCoord) -> bool {
-        DIRS.into_iter().any(|(dx, dy, dz)| {
-            coord.offset(dx, dy, dz).is_some_and(|nb| {
-                self.entries
-                    .get(&nb)
-                    .is_some_and(|e| !e.summary.emitters.is_empty() || e.light.has_any_rgb())
-            })
-        })
+    #[inline]
+    pub(crate) fn chunk_has_rgb_or_emitters(&self, coord: ChunkCoord) -> bool {
+        self.entries
+            .get(&coord)
+            .is_some_and(|e| !e.summary.emitters.is_empty() || e.light.has_any_rgb())
     }
 
     /// 提取单 Chunk 面向 GPU 3D 环形光照体的紧凑切片与天光存在判定（纯均匀块零堆分配）。
@@ -1642,5 +1649,36 @@ mod tests {
         let _ = world.remove_chunk(c_roof);
         assert!(!world.has_unpushed_tiles());
         assert_eq!(world.unpushed_tile_count(), 0);
+    }
+
+    #[test]
+    fn relight_dirty_propagates_rgb_to_diagonal_air_chunk_when_loaded_after_emitter() {
+        let content = ContentRegistry::builtin_core();
+        let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+        let air = ChunkData::uniform(VoxelSample::AIR);
+        let mut emitter_chunk = air.clone();
+        {
+            let mut ed = emitter_chunk.edit();
+            ed.set_block(voxel::ChunkIndex::from_coords(30, 16, 30).unwrap(), lantern);
+            emitter_chunk = ed.finish();
+        }
+        let c_emit = ChunkCoord::new(0, 0, 0);
+        let c_x = ChunkCoord::new(1, 0, 0);
+        let c_diag = ChunkCoord::new(1, 0, 1);
+
+        let mut world = LightWorld::new();
+        assert!(world.upsert_summary(c_emit, ChunkLightSummary::extract(&emitter_chunk, content)));
+        let _ = world.relight_dirty(&[c_emit]);
+
+        // 后装入 +X 与对角 (+X, +Z) 纯空块：仅以 c_x 为震中重算，对角纯空块不得因满天光短路被跳过。
+        assert!(world.upsert_summary(c_x, ChunkLightSummary::extract(&air, content)));
+        assert!(world.upsert_summary(c_diag, ChunkLightSummary::extract(&air, content)));
+        let _ = world.relight_dirty(&[c_x]);
+
+        let diag_rgb = world.sample_cell(c_diag, [0, 8, 0]).unwrap();
+        assert!(
+            diag_rgb[0] > 0 || diag_rgb[1] > 0 || diag_rgb[2] > 0,
+            "角落发光体应经由邻块传播到对角纯空块，got={diag_rgb:?}"
+        );
     }
 }

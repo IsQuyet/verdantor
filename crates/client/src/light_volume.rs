@@ -637,4 +637,88 @@ mod tests {
             Some("verdantor_light_valid_volume_view")
         );
     }
+
+    #[test]
+    fn cold_start_deep_rock_and_boundary_emissive_edit_tiles_overwrite_toroidal_gpu_slots() {
+        let content = world::ContentRegistry::builtin_core_arc();
+        let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+        let stone = content.block_id_by_name("core:stone").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed: 11,
+            base_height: 10,
+            relief: 0.0,
+            sea_level: 0,
+            caves: false,
+        });
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 8,
+                max_in_flight_mesh: 8,
+                unload_hysteresis: 0,
+                max_lod: 4,
+            },
+        )
+        .with_content(content);
+
+        // 冷启动设置视图但尚未 poll（chunks 为空），环形 GPU 光照体窗口初始化为默认满天光槽位。
+        let focus = ChunkCoord::new(0, 0, 0);
+        streamer.update_view(world::LodViewParams::from_focus(
+            focus,
+            2,
+            std::f32::consts::FRAC_PI_4,
+            720.0,
+            4,
+            world::LodQuality::Medium,
+        ));
+        assert!(streamer.chunks().is_empty());
+
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let mut lv = LightVolumeState::new(Arc::clone(&queue));
+        lv.sync_window(focus, &streamer);
+        lv.flush_to_render_queue();
+        queue.lock().unwrap().clear();
+
+        // 1. 首次在 (0,0,0) 边界 x=28 放灯笼：必须同步产出 (0,0,0) 与 +X 邻块 (1,0,0) 含点光切片并入队。
+        let lantern_out = streamer.edit_block([28, 20, 16], lantern);
+        for tile in &lantern_out.updated_lights {
+            lv.apply_light_update(tile);
+        }
+        let nb = ChunkCoord::new(1, 0, 0);
+        let nb_tile = lv
+            .pending_uploads
+            .get(&nb)
+            .expect("+X 邻块必须随冷启动边界放灯立即入队 GPU 上传");
+        match nb_tile {
+            LightTileData::Dense { rgba, .. } => {
+                // 1.0m 单元 (cx=0, cy=10, cz=8) 毗邻世界体素 (28, 20, 16)。
+                let cell_idx = 16 * (10 + 16 * 8);
+                let px = &rgba[cell_idx * 4..cell_idx * 4 + 4];
+                assert!(
+                    px[0] > 0 || px[1] > 0 || px[2] > 0,
+                    "+X 邻块 GPU 切片边界单元必须带非零 RGB 点光: {px:?}"
+                );
+            }
+            other => panic!("+X 邻块受灯笼点光照亮后应产出 Dense 切片: {other:?}"),
+        }
+
+        // 2. 首次修改深岩块 (0, -3, 0)：必须产出全暗切片覆盖环形槽位默认的 DEFAULT_SKY_TILE。
+        let deep = ChunkCoord::new(0, -3, 0);
+        let deep_orig = deep.origin_voxel().unwrap();
+        let deep_out = streamer.edit_block(
+            [deep_orig[0] + 8, deep_orig[1] + 8, deep_orig[2] + 8],
+            stone,
+        );
+        for tile in &deep_out.updated_lights {
+            lv.apply_light_update(tile);
+        }
+        assert_eq!(
+            lv.pending_uploads.get(&deep),
+            Some(&LightTileData::Uniform {
+                rgba: [0, 0, 0, 0],
+                valid: 0,
+            }),
+            "深岩块编辑后必须立即推送全暗瓦片覆盖环形槽位默认天光"
+        );
+    }
 }

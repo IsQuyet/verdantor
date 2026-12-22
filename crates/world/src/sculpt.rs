@@ -177,7 +177,9 @@ pub fn preview_sdf_sculpt(
                 if dx * dx + dy * dy + dz * dz > r2 {
                     continue;
                 }
-                let coord = [center[0] + dx, center[1] + dy, center[2] + dz];
+                let Some(coord) = crate::edit::checked_add_voxel(center, [dx, dy, dz]) else {
+                    continue;
+                };
                 let Some(old) = streamer.sample_voxel_with_cache(coord, &mut cold_cache) else {
                     continue;
                 };
@@ -202,7 +204,8 @@ pub fn preview_sdf_sculpt(
     edits
 }
 
-/// 执行独立零套利 SDF 几何塑形：严格保持所有格点 `is_inside()`、`NaturalId` 与 `BlockId` 100% 不变。
+/// 执行独立零套利 SDF 几何塑形：严格保持所有格点 `is_inside()`、`NaturalId` 与 `BlockId` 100% 不变，
+/// 直接写入权威 `VdbVolume`（不再受当前视觉 L0 渲染切分约束）。
 pub fn execute_sdf_sculpt(
     streamer: &mut WorldStreamer,
     center: [i64; 3],
@@ -210,21 +213,14 @@ pub fn execute_sdf_sculpt(
     radius: u8,
     strength: f32,
 ) -> SculptOutcome {
-    let candidates = preview_sdf_sculpt(streamer, center, mode, radius, strength);
-    // 权威只读候选计算与既有 L0 可写资格边界显式分离（L0 写入拦截将在下游 ISQ-101 解除）。
-    let edits: Vec<([i64; 3], NaturalSample)> = candidates
-        .into_iter()
-        .filter(|&(coord, _)| {
-            let cc = ChunkCoord::from_world_voxel(coord[0], coord[1], coord[2]);
-            streamer.chunks().contains_key(&cc)
-        })
-        .collect();
-
+    let edits = preview_sdf_sculpt(streamer, center, mode, radius, strength);
     if edits.is_empty() {
         return SculptOutcome::default();
     }
 
-    let prepared = apply_natural_density_edits(streamer.chunks(), &edits);
+    let Some(prepared) = apply_natural_density_edits(streamer, &edits) else {
+        return SculptOutcome::default();
+    };
     let edit_outcome = streamer.commit_chunk_batch(
         prepared.modified_chunks,
         prepared.dirty_set,
@@ -248,8 +244,9 @@ fn compute_sculpted_sample(
         SculptMode::Smooth => {
             let mut sum = 0_u32;
             let mut count = 0_u32;
-            for [ox, oy, oz] in CARDINAL_OFFSETS {
-                if let Some(ns) = sample([coord[0] + ox, coord[1] + oy, coord[2] + oz])
+            for delta in CARDINAL_OFFSETS {
+                if let Some(nb) = crate::edit::checked_add_voxel(coord, delta)
+                    && let Some(ns) = sample(nb)
                     && ns.block == BLOCK_AIR
                 {
                     sum += u32::from(ns.natural.density());
@@ -287,9 +284,9 @@ struct PreparedDensityEdits {
 }
 
 fn apply_natural_density_edits(
-    chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+    streamer: &mut WorldStreamer,
     edits: &[([i64; 3], NaturalSample)],
-) -> PreparedDensityEdits {
+) -> Option<PreparedDensityEdits> {
     let mut grouped: HashMap<ChunkCoord, Vec<(LocalPos, NaturalSample)>> = HashMap::new();
     for &(coord, sample) in edits {
         let cc = ChunkCoord::from_world_voxel(coord[0], coord[1], coord[2]);
@@ -306,9 +303,7 @@ fn apply_natural_density_edits(
     let mut brick_edits = Vec::new();
 
     for cc in coords {
-        let Some(chunk) = chunks.get(&cc) else {
-            continue;
-        };
+        let chunk = streamer.resolve_chunk_for_edit(cc)?;
         let mut locals = grouped.remove(&cc).unwrap_or_default();
         locals.sort_unstable_by_key(|(lp, _)| lp.index().linear());
 
@@ -338,16 +333,16 @@ fn apply_natural_density_edits(
         }
 
         if chunk_modified > 0 {
-            modified_chunks.push((cc, Arc::new(editor.finish())));
+            modified_chunks.push((cc, Arc::new(editor.finish_compacted())));
             modified_voxels += chunk_modified;
         }
     }
 
-    PreparedDensityEdits {
+    Some(PreparedDensityEdits {
         modified_chunks,
         dirty_set,
         modified_voxels,
-    }
+    })
 }
 
 #[cfg(test)]

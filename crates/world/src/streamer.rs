@@ -2070,132 +2070,205 @@ impl WorldStreamer {
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
     ) -> EditOutcome {
-        if modified_voxels == 0 || modified_chunks.is_empty() {
+        self.finalize_authoritative_chunk_edits(modified_chunks, dirty_set, modified_voxels, false)
+    }
+
+    #[inline]
+    fn is_visual_l0_target(&self, coord: ChunkCoord) -> bool {
+        self.view.is_some()
+            && (self.lod_tree.contains_l0(coord) || self.hysteresis_l0.contains(&coord))
+    }
+
+    /// 经由唯一权威体素目录读取或按需生成任意有效 3D 区块用于编辑（与当前 `LodTree` 视觉 L0 切分解耦）。
+    ///
+    /// 若区块已故障或持久化读取失败，记录故障并通知等待邻块，返回 `None` 拒绝写入。
+    pub(crate) fn resolve_chunk_for_edit(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        if self.is_chunk_faulted(coord) {
+            return None;
+        }
+        if let Some(chunk) = self.chunks.get(&coord) {
+            return Some(Arc::clone(chunk));
+        }
+        if self.vdb_present.contains(&coord) {
+            return Some(Arc::new(self.vdb.get_chunk32(coord)));
+        }
+        if let Some(supply) = self.l0_supply_chunks.get(&coord) {
+            return Some(Arc::clone(supply));
+        }
+        match load_or_generate_chunk(self.storage.as_deref(), &self.generator, coord) {
+            Ok(loaded) => Some(loaded),
+            Err(reason) => {
+                self.in_flight_gen.remove(&coord);
+                self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
+                None
+            }
+        }
+    }
+
+    fn materialize_desired_l0_chunk_for_edit(&mut self, coord: ChunkCoord) -> bool {
+        if self.chunks.contains_key(&coord)
+            || self.is_chunk_faulted(coord)
+            || !self.is_visual_l0_target(coord)
+        {
+            return false;
+        }
+        let loaded = if self.vdb_present.contains(&coord) {
+            Ok(Arc::new(self.vdb.get_chunk32(coord)))
+        } else if let Some(supply) = self.l0_supply_chunks.remove(&coord) {
+            Ok(supply)
+        } else {
+            load_or_generate_chunk(self.storage.as_deref(), &self.generator, coord)
+        };
+        self.in_flight_gen.remove(&coord);
+        match loaded {
+            Ok(data) => {
+                let summary = ChunkLightSummary::extract(&data, &self.content);
+                let mut pending = std::mem::take(&mut self.pending_events);
+                let need_flush = self.install_loaded_l0_chunk(coord, data, summary, &mut pending);
+                if need_flush {
+                    self.flush_ready_transitions(&mut pending);
+                }
+                self.pending_events = pending;
+                true
+            }
+            Err(reason) => {
+                self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
+                self.deliver_center_faulted_l0_into_pending(coord);
+                false
+            }
+        }
+    }
+
+    fn finalize_authoritative_chunk_edits(
+        &mut self,
+        modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
+        dirty_set: HashSet<ChunkCoord>,
+        modified_voxels: usize,
+        write_to_vdb: bool,
+    ) -> EditOutcome {
+        if modified_voxels == 0
+            || modified_chunks.is_empty()
+            || modified_chunks
+                .iter()
+                .any(|(coord, _)| self.is_chunk_faulted(*coord))
+        {
             return EditOutcome::default();
         }
         if let Some(storage) = &self.storage {
             storage.mark_dirty_batch(&modified_chunks);
         }
-        let resident_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = modified_chunks
-            .iter()
-            .filter(|(c, _)| self.chunks.contains_key(c))
-            .map(|(c, ch)| (*c, Arc::clone(ch)))
-            .collect();
-        let summaries: Vec<(ChunkCoord, ChunkLightSummary)> = if resident_modified.len() <= 1 {
-            resident_modified
-                .iter()
-                .map(|(coord, chunk)| (*coord, ChunkLightSummary::extract(chunk, &self.content)))
-                .collect()
-        } else {
-            let content = &self.content;
-            streamer_pool().install(|| {
-                resident_modified
-                    .par_iter()
-                    .map(|(coord, chunk)| (*coord, ChunkLightSummary::extract(chunk, content)))
-                    .collect()
-            })
-        };
-
-        let mut light_seeds = std::mem::take(&mut self.pending_light_dirty);
-        for (coord, summary) in summaries {
-            if self.light.upsert_summary(coord, summary) {
-                light_seeds.push(coord);
-            }
-        }
-        let mut requeued_gen = false;
         for (coord, chunk) in &modified_chunks {
-            let was_in_flight = self.in_flight_gen.remove(coord).is_some();
+            self.in_flight_gen.remove(coord);
             self.l0_supply_chunks.remove(coord);
+            if write_to_vdb {
+                self.vdb.insert_chunk32(*coord, (**chunk).clone());
+            }
             self.sync_resident_chunk_from_vdb(*coord, Arc::clone(chunk));
             self.wake_waiting_l0_meshes_for_data(*coord);
-            if was_in_flight
-                && !self.chunks.contains_key(coord)
-                && self.lod_tree.contains_l0(*coord)
-            {
-                requeued_gen |= self.enqueue_gen(*coord, false);
-            }
         }
-        if requeued_gen {
-            self.sort_pending_gen();
-        }
+
         self.bump_surface_input_revs(dirty_set.iter().copied());
         let swap_affected = self.invalidate_dirty_l0_pending_and_detached(&dirty_set);
-        let view_cut_reconciled = self.record_dirty_l0_chunks(&modified_chunks);
+        let dispatch_after_refresh = self.record_dirty_l0_chunks(&modified_chunks);
 
-        let light_changed = self.light.relight_dirty(&light_seeds);
-        let updated_lights = self.collect_light_tile_updates(&light_seeds, &light_changed);
-
-        let (dirty_chunks, updated_meshes) =
-            self.finish_dirty_l0_geometry_refresh(&dirty_set, &swap_affected, view_cut_reconciled);
-        EditOutcome {
-            modified_voxels,
-            dirty_chunks,
-            updated_meshes,
-            updated_lights,
+        // 先完成视图切面协调（含冷块首次变脏拆入 L0），再物化落入视觉 L0 的变更块及其必需光照邻域。
+        let mut visual_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
+        for (coord, chunk) in &modified_chunks {
+            if self.chunks.contains_key(coord) {
+                visual_modified.push((*coord, Arc::clone(chunk)));
+            } else if self.is_visual_l0_target(*coord) {
+                self.insert_chunk(*coord, Arc::clone(chunk));
+                self.wake_waiting_l0_meshes_for_data(*coord);
+                visual_modified.push((*coord, Arc::clone(chunk)));
+            }
         }
-    }
 
-    fn ensure_l0_chunk(&mut self, center: ChunkCoord) -> Option<&Arc<ChunkData>> {
-        if self.is_chunk_faulted(center) {
-            return None;
-        }
-        if !self.chunks.contains_key(&center) && self.lod_tree.contains_l0(center) {
-            self.in_flight_gen.remove(&center);
-            let loaded = if self.vdb_present.contains(&center) {
-                Ok(Arc::new(self.vdb.get_chunk32(center)))
-            } else if let Some(supply) = self.l0_supply_chunks.remove(&center) {
-                Ok(supply)
+        if !visual_modified.is_empty() {
+            let summaries: Vec<(ChunkCoord, ChunkLightSummary)> = if visual_modified.len() <= 1 {
+                visual_modified
+                    .iter()
+                    .map(|(coord, chunk)| {
+                        (*coord, ChunkLightSummary::extract(chunk, &self.content))
+                    })
+                    .collect()
             } else {
-                load_or_generate_chunk(self.storage.as_deref(), &self.generator, center)
+                let content = &self.content;
+                streamer_pool().install(|| {
+                    visual_modified
+                        .par_iter()
+                        .map(|(coord, chunk)| (*coord, ChunkLightSummary::extract(chunk, content)))
+                        .collect()
+                })
             };
-            match loaded {
-                Ok(loaded) => {
-                    self.maybe_fold_loaded_uniform_dirty(center, &loaded);
-                    let summary = ChunkLightSummary::extract(&loaded, &self.content);
-                    self.insert_chunk(center, loaded);
-                    self.wake_waiting_l0_meshes_for_data(center);
-                    if self.light.upsert_summary(center, summary) {
-                        self.pending_light_dirty.push(center);
+            let mut emissive_centers: Vec<ChunkCoord> = Vec::new();
+            let mut sky_cols: HashMap<(i64, i64), i64> = HashMap::new();
+            for (coord, summary) in summaries {
+                let needs_rgb_neighbors =
+                    summary.has_emitters() || self.light.chunk_has_rgb_or_emitters(coord);
+                let needs_sky_roof = !summary.is_all_opaque();
+                if self.light.upsert_summary(coord, summary) {
+                    self.pending_light_dirty.push(coord);
+                }
+                if needs_rgb_neighbors {
+                    emissive_centers.push(coord);
+                }
+                if needs_sky_roof {
+                    sky_cols
+                        .entry((coord.x, coord.z))
+                        .and_modify(|min_y| *min_y = (*min_y).min(coord.y))
+                        .or_insert(coord.y);
+                }
+            }
+
+            // 仅当变更块涉及发光体或既有 RGB 光照时，提前物化其未加载期望 L0 3×3×3 邻域，
+            // 避免非发光编辑强行把冷邻块拖入 chunks，同时确保冷启动边界发光块点光直达邻块。
+            for coord in emissive_centers {
+                for dz in -1_i64..=1 {
+                    for dy in -1_i64..=1 {
+                        for dx in -1_i64..=1 {
+                            if dx == 0 && dy == 0 && dz == 0 {
+                                continue;
+                            }
+                            if let Some(nb) = coord.offset(dx, dy, dz) {
+                                self.materialize_desired_l0_chunk_for_edit(nb);
+                            }
+                        }
                     }
                 }
-                Err(reason) => {
-                    self.record_faulted_chunk_and_refresh_neighbors(center, reason);
-                    return None;
+            }
+            if !sky_cols.is_empty()
+                && let Some((_, max_ry)) = self.lod_tree.root_y_span()
+            {
+                let top_bound = (i128::from(max_ry) + 1) << self.config.max_lod;
+                for ((cx, cz), min_y) in sky_cols {
+                    let max_y = top_bound
+                        .min(i128::from(min_y) + 64)
+                        .min(i128::from(i64::MAX)) as i64;
+                    let mut cy = min_y.saturating_add(1);
+                    while cy <= max_y {
+                        self.materialize_desired_l0_chunk_for_edit(ChunkCoord::new(cx, cy, cz));
+                        if cy == i64::MAX {
+                            break;
+                        }
+                        cy += 1;
+                    }
                 }
             }
         }
-        self.chunks.get(&center)
-    }
 
-    fn commit_single_chunk_edit(
-        &mut self,
-        center: ChunkCoord,
-        updated: Arc<ChunkData>,
-        dirty_candidates: Vec<ChunkCoord>,
-    ) -> EditOutcome {
-        if self.is_chunk_faulted(center) {
-            return EditOutcome::default();
-        }
-        let summary = ChunkLightSummary::extract(&updated, &self.content);
-        if let Some(storage) = &self.storage {
-            storage.mark_dirty(center, Arc::clone(&updated));
-        }
-        let dirty_set: HashSet<ChunkCoord> = dirty_candidates.into_iter().collect();
-        self.insert_chunk(center, Arc::clone(&updated));
-        self.bump_surface_input_revs(dirty_set.iter().copied());
-        let swap_affected = self.invalidate_dirty_l0_pending_and_detached(&dirty_set);
-        let view_cut_reconciled = self.record_dirty_l0_chunks(&[(center, updated)]);
-        let mut light_seeds = std::mem::take(&mut self.pending_light_dirty);
-        if self.light.upsert_summary(center, summary) {
-            light_seeds.push(center);
-        }
+        let (dirty_chunks, updated_meshes) = self.finish_dirty_l0_geometry_refresh(
+            &dirty_set,
+            &swap_affected,
+            dispatch_after_refresh,
+        );
+
+        // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，避免冷启动漏推邻块点光或深岩暗瓦片。
+        let light_seeds = std::mem::take(&mut self.pending_light_dirty);
         let light_changed = self.light.relight_dirty(&light_seeds);
         let updated_lights = self.collect_light_tile_updates(&light_seeds, &light_changed);
 
-        let (dirty_chunks, updated_meshes) =
-            self.finish_dirty_l0_geometry_refresh(&dirty_set, &swap_affected, view_cut_reconciled);
         EditOutcome {
-            modified_voxels: 1,
+            modified_voxels,
             dirty_chunks,
             updated_meshes,
             updated_lights,
@@ -2226,11 +2299,11 @@ impl WorldStreamer {
         )
     }
 
-    /// 直接权威 COW 编辑单格硬方块，并立即同步重建受影响 L0 网格与共享碰撞 BVH。
+    /// 直接权威 COW 编辑任意有效 3D 坐标的单格硬方块（解耦于 `LodTree` 视觉 L0 切分，按需同步 L0 或刷新远距 `Ln`）。
     pub fn edit_block(&mut self, world_voxel: [i64; 3], block: BlockId) -> EditOutcome {
         let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
         let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
-        let Some(chunk) = self.ensure_l0_chunk(center) else {
+        let Some(chunk) = self.resolve_chunk_for_edit(center) else {
             return EditOutcome::default();
         };
         if chunk.get(local.index()).block == block {
@@ -2238,11 +2311,14 @@ impl WorldStreamer {
         }
         let mut editor = chunk.edit();
         editor.set_block(local.index(), block);
-        let updated = Arc::new(editor.finish());
-        self.commit_single_chunk_edit(center, updated, edit::block_dirty_chunks(center, local))
+        let updated = Arc::new(editor.finish_compacted());
+        let dirty_set = edit::block_dirty_chunks(center, local)
+            .into_iter()
+            .collect();
+        self.commit_chunk_batch(vec![(center, updated)], dirty_set, 1)
     }
 
-    /// 单格自然体素增量放置（仅在目标空气格且无硬方块时生效，绝不覆写原山坡实体）。
+    /// 单格自然体素增量放置（仅在目标空气格且无硬方块时生效，绝不覆写原山坡实体，解耦于视觉 L0 切分）。
     pub fn place_natural_voxel(
         &mut self,
         world_voxel: [i64; 3],
@@ -2250,17 +2326,16 @@ impl WorldStreamer {
     ) -> EditOutcome {
         let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
         let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
-        let Some(chunk) = self.ensure_l0_chunk(center) else {
+        let Some(chunk) = self.resolve_chunk_for_edit(center) else {
             return EditOutcome::default();
         };
-        let Some(updated) = edit::apply_single_natural_place(chunk, local, material) else {
+        let Some(updated) = edit::apply_single_natural_place(&chunk, local, material) else {
             return EditOutcome::default();
         };
-        self.commit_single_chunk_edit(
-            center,
-            Arc::new(updated),
-            edit::natural_dirty_chunks(center, local),
-        )
+        let dirty_set = edit::natural_dirty_chunks(center, local)
+            .into_iter()
+            .collect();
+        self.commit_chunk_batch(vec![(center, Arc::new(updated))], dirty_set, 1)
     }
 
     fn commit_prepared_break(
@@ -2274,17 +2349,18 @@ impl WorldStreamer {
     ) -> (EditOutcome, Option<MinedVoxel>) {
         let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
         let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
-        let Some(chunk) = self.ensure_l0_chunk(center) else {
+        let Some(chunk) = self.resolve_chunk_for_edit(center) else {
             return (EditOutcome::default(), None);
         };
-        let Some((updated, mined, dirty)) = prepare(chunk, center, local) else {
+        let Some((updated, mined, dirty)) = prepare(&chunk, center, local) else {
             return (EditOutcome::default(), None);
         };
-        let outcome = self.commit_single_chunk_edit(center, Arc::new(updated), dirty);
+        let dirty_set = dirty.into_iter().collect();
+        let outcome = self.commit_chunk_batch(vec![(center, Arc::new(updated))], dirty_set, 1);
         (outcome, Some(mined))
     }
 
-    /// 单格自然体素原子破坏（检查 `diggable`，推回空气并重建受影响脏块，返回 `MinedVoxel`）。
+    /// 单格自然体素原子破坏（检查 `diggable`，推回空气并更新受影响块，返回 `MinedVoxel`）。
     pub fn break_natural_voxel(
         &mut self,
         world_voxel: [i64; 3],
@@ -2306,7 +2382,7 @@ impl WorldStreamer {
         })
     }
 
-    /// 直接权威 COW 球形雕刻/填充自然地形（同步清理残余密度并更新触及 `HALO = 2` 邻域 L0 脏块）。
+    /// 直接权威 COW 球形雕刻/填充任意有效 3D 坐标的自然地形（解耦于视觉 L0 切分，按需同步 L0 或刷新远距 `Ln`）。
     pub fn edit_natural_sphere(
         &mut self,
         center_m: [f32; 3],
@@ -2314,10 +2390,12 @@ impl WorldStreamer {
         delta_density: i16,
         material: NaturalId,
     ) -> EditOutcome {
-        if !radius_m.is_finite() || radius_m <= 0.0 || delta_density == 0 {
+        if delta_density == 0 {
             return EditOutcome::default();
         }
-        let [(min_c, max_c)] = edit::sphere_candidate_chunks(center_m, radius_m);
+        let Some((min_c, max_c)) = edit::sphere_candidate_chunks(center_m, radius_m) else {
+            return EditOutcome::default();
+        };
         let mut modified_chunks = Vec::new();
         let mut dirty_set = HashSet::new();
         let mut modified_voxels = 0_usize;
@@ -2327,14 +2405,11 @@ impl WorldStreamer {
             for cy in min_c[1]..=max_c[1] {
                 for cx in min_c[0]..=max_c[0] {
                     let coord = ChunkCoord::new(cx, cy, cz);
-                    if self.is_chunk_faulted(coord) {
+                    let Some(chunk) = self.resolve_chunk_for_edit(coord) else {
                         return EditOutcome::default();
-                    }
-                    let Some(chunk) = self.chunks.get(&coord) else {
-                        continue;
                     };
                     if let Some((updated, dmin, dmax, count)) = edit::apply_sphere_to_chunk(
-                        chunk,
+                        &chunk,
                         coord,
                         center_m,
                         radius_m,
@@ -2359,53 +2434,7 @@ impl WorldStreamer {
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
     ) -> EditOutcome {
-        if modified_voxels == 0
-            || modified_chunks.is_empty()
-            || modified_chunks
-                .iter()
-                .any(|(coord, _)| self.is_chunk_faulted(*coord))
-        {
-            return EditOutcome::default();
-        }
-        let summaries: Vec<(ChunkCoord, ChunkLightSummary)> = if modified_chunks.len() == 1 {
-            let (coord, chunk) = &modified_chunks[0];
-            vec![(*coord, ChunkLightSummary::extract(chunk, &self.content))]
-        } else {
-            let content = &self.content;
-            streamer_pool().install(|| {
-                modified_chunks
-                    .par_iter()
-                    .map(|(coord, chunk)| (*coord, ChunkLightSummary::extract(chunk, content)))
-                    .collect()
-            })
-        };
-
-        let mut light_seeds = std::mem::take(&mut self.pending_light_dirty);
-        for (coord, summary) in summaries {
-            if self.light.upsert_summary(coord, summary) {
-                light_seeds.push(coord);
-            }
-        }
-        if let Some(storage) = &self.storage {
-            storage.mark_dirty_batch(&modified_chunks);
-        }
-        for (coord, chunk) in &modified_chunks {
-            self.insert_chunk(*coord, Arc::clone(chunk));
-        }
-        self.bump_surface_input_revs(dirty_set.iter().copied());
-        let swap_affected = self.invalidate_dirty_l0_pending_and_detached(&dirty_set);
-        let view_cut_reconciled = self.record_dirty_l0_chunks(&modified_chunks);
-        let light_changed = self.light.relight_dirty(&light_seeds);
-        let updated_lights = self.collect_light_tile_updates(&light_seeds, &light_changed);
-
-        let (dirty_chunks, updated_meshes) =
-            self.finish_dirty_l0_geometry_refresh(&dirty_set, &swap_affected, view_cut_reconciled);
-        EditOutcome {
-            modified_voxels,
-            dirty_chunks,
-            updated_meshes,
-            updated_lights,
-        }
+        self.finalize_authoritative_chunk_edits(modified_chunks, dirty_set, modified_voxels, true)
     }
 
     fn finish_dirty_l0_geometry_refresh(
@@ -3028,7 +3057,7 @@ impl WorldStreamer {
             self.pending_lod
                 .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
         }
-        coverage_changed
+        coverage_changed || queued > 0
     }
     #[must_use]
     pub fn is_desired_l0(&self, coord: ChunkCoord) -> bool {
@@ -10130,10 +10159,11 @@ mod tests {
             "冷块地表上的 preview_sdf_sculpt 必须经权威只读路径产出有效塑形候选"
         );
 
-        // 2. 既有 L0 可写资格边界由 preview_placement 与 execute_placement_transaction 1:1 共用（未加载 L0 时预览与提交均为 0）。
+        // 2. ISQ-101 解除编辑对 L0 渲染切分的绑定后，冷块上 preview_placement / execute_placement_transaction /
+        //    execute_sdf_sculpt 均可直接写入权威 VdbVolume，且不强行拉入视觉 L0 驻留表。
         let preview = crate::preview_placement(&streamer, None, reg, &req);
-        assert_eq!(preview.cost, 0);
-        assert!(preview.effective_voxels.is_empty());
+        assert_eq!(preview.cost, 1);
+        assert_eq!(preview.effective_voxels, vec![picked.place_coord]);
         let mut inv = crate::SpatialInventory::default();
         let tx = crate::execute_placement_transaction(
             &mut inv,
@@ -10144,7 +10174,27 @@ mod tests {
             &req,
             None,
         );
-        assert!(matches!(tx, crate::PlacementOutcome::NothingToPlace));
+        match tx {
+            crate::PlacementOutcome::Placed {
+                voxels_placed,
+                consumed,
+                edit_outcome,
+            } => {
+                assert_eq!(voxels_placed, 1);
+                assert_eq!(consumed, 0);
+                assert_eq!(edit_outcome.modified_voxels, 1);
+            }
+            other => panic!("冷块创造模式建造事务必须成功写入权威目录: {other:?}"),
+        }
+        let brick = reg.block_id_by_name("core:brick").unwrap();
+        assert_eq!(
+            streamer.sample_voxel(picked.place_coord).unwrap().block,
+            brick
+        );
+        assert!(
+            streamer.chunks().is_empty(),
+            "无视图冷块建造不得强行拉入视觉 L0 chunks"
+        );
         let sculpt_out = crate::execute_sdf_sculpt(
             &mut streamer,
             picked.break_coord,
@@ -10152,7 +10202,14 @@ mod tests {
             1,
             0.6,
         );
-        assert_eq!(sculpt_out.modified_voxels, 0);
+        assert!(
+            sculpt_out.modified_voxels > 0,
+            "冷块地表上的 execute_sdf_sculpt 必须直接写入权威 VdbVolume"
+        );
+        assert!(
+            streamer.chunks().is_empty(),
+            "无视图冷块 SDF 塑形不得强行拉入视觉 L0 chunks"
+        );
     }
 
     #[test]
@@ -10365,27 +10422,18 @@ mod tests {
             },
         };
 
-        // 1. 权威只读候选采样不受视觉 L0 边界限制：完整看到跨块 2×2 共 4 格可放空气。
+        // 1. 权威只读候选采样与可执行预览解除视觉 L0 边界限制：完整看到跨冷热块 2×2 共 4 格可放空气。
         let candidates = crate::sample_placement_candidates(&streamer, None, reg, &req);
         assert_eq!(candidates.cost, 4);
         assert_eq!(candidates.effective_voxels.len(), 4);
 
-        // 2. 可执行预览与事务严格共用同一 L0 可写集合与费用口径：仅热块 (0,4,0) 内 2 格。
         let preview = crate::preview_placement(&streamer, None, reg, &req);
-        assert_eq!(preview.cost, 2);
-        assert_eq!(preview.effective_voxels.len(), 2);
-        assert!(
-            preview
-                .effective_voxels
-                .iter()
-                .all(|&v| ChunkCoord::from_world_voxel(v[0], v[1], v[2]) == hot_cc),
-            "跨冷热块预览体素必须严格落于当前可写热块内: {:?}",
-            preview.effective_voxels
-        );
+        assert_eq!(preview.cost, 4);
+        assert_eq!(preview.effective_voxels, candidates.effective_voxels);
 
-        // 3. 背包仅 1 砖时，预览与提交一致判定缺料（needed == 2, available == 1），零改世界、零扣料。
+        // 2. 背包仅 3 砖时，预览与提交一致判定缺料（needed == 4, available == 3），零改世界、零扣料。
         let mut short_inv = crate::SpatialInventory::default();
-        assert_eq!(short_inv.add_item("core:brick", 1, reg), 0);
+        assert_eq!(short_inv.add_item("core:brick", 3, reg), 0);
         assert!(preview.cost > short_inv.total_count("core:brick"));
         let denied = crate::execute_placement_transaction(
             &mut short_inv,
@@ -10399,18 +10447,18 @@ mod tests {
         assert!(matches!(
             denied,
             crate::PlacementOutcome::InsufficientResources {
-                needed: 2,
-                available: 1
+                needed: 4,
+                available: 3
             }
         ));
-        assert_eq!(short_inv.total_count("core:brick"), 1);
+        assert_eq!(short_inv.total_count("core:brick"), 3);
 
-        // 4. 背包恰好 2 砖时，预览不报缺料，事务落 2 格并扣 2 砖，与预览 1:1 严格一致。
+        // 3. 背包恰好 4 砖时，预览不报缺料，事务跨热块与冷块原子落 4 格并扣 4 砖，且不强行把冷块拉入视觉 L0 chunks。
         let mut inv = crate::SpatialInventory::default();
-        assert_eq!(inv.add_item("core:brick", 2, reg), 0);
+        assert_eq!(inv.add_item("core:brick", 4, reg), 0);
         assert!(
             preview.cost <= inv.total_count("core:brick"),
-            "背包 2 砖时预览成本应为 2 且不报缺料"
+            "背包 4 砖时预览成本应为 4 且不报缺料"
         );
         let outcome = crate::execute_placement_transaction(
             &mut inv,
@@ -10431,22 +10479,17 @@ mod tests {
                 assert_eq!(consumed, preview.cost);
                 assert_eq!(edit_outcome.modified_voxels, preview.effective_voxels.len());
             }
-            other => panic!("跨冷热块 2 砖事务应严格按预览 2 格成功落块: {other:?}"),
+            other => panic!("跨冷热块 4 砖事务应严格按预览 4 格成功落块: {other:?}"),
         }
         assert_eq!(inv.total_count("core:brick"), 0);
+        assert!(
+            !streamer.chunks().contains_key(&cold_cc),
+            "写入冷块侧不得强行将视距外冷块拉入视觉 L0 chunks"
+        );
 
         let brick = reg.block_id_by_name("core:brick").unwrap();
         for &v in &preview.effective_voxels {
             assert_eq!(streamer.sample_voxel(v).unwrap().block, brick);
-        }
-        for &v in &candidates.effective_voxels {
-            if !preview.effective_voxels.contains(&v) {
-                assert_eq!(
-                    streamer.sample_voxel(v).unwrap().block,
-                    crate::BLOCK_AIR,
-                    "冷块侧未落格体素必须保持空气"
-                );
-            }
         }
     }
 
@@ -14102,5 +14145,524 @@ mod tests {
         assert_eq!(t3_hit.readiness, AabbCollisionReadiness::Ready);
         assert!(t3_hit.hit.is_some());
         assert!(!streamer.collider().contains(targets[1]));
+    }
+
+    #[test]
+    fn arbitrary_coordinate_edits_work_without_view_and_persist_with_accurate_summaries() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_m8_33_arbitrary_persist_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+        let stone = content.block_id_by_name("core:stone").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let rock_nat = generator.palette().rock;
+
+        let sky_v = [1200, 4096, -800];
+        let sky_cc = ChunkCoord::from_world_voxel(sky_v[0], sky_v[1], sky_v[2]);
+        let deep_v = [-900, -512, 640];
+        let deep_cc = ChunkCoord::from_world_voxel(deep_v[0], deep_v[1], deep_v[2]);
+        let nat_v = [2048, 3200, 2048];
+        let sphere_center_m = [
+            (2100.0 + 0.5) * crate::VOXEL_SIZE_METERS,
+            (3200.0 + 0.5) * crate::VOXEL_SIZE_METERS,
+            (2100.0 + 0.5) * crate::VOXEL_SIZE_METERS,
+        ];
+        let sphere_v = [2100, 3200, 2100];
+
+        // 1. 零视图（view.is_none()）下覆盖全部编辑入口：高空放发光块/拆块、深岩改块、自然单格放置、球形填充、建造事务与 SDF 塑形。
+        {
+            let storage = Arc::new(
+                WorldStorage::create_new(
+                    &dir.0,
+                    crate::WorldMeta::with_seed(generator.config().seed),
+                )
+                .unwrap(),
+            );
+            let mut streamer = WorldStreamer::with_storage(
+                generator,
+                StreamerConfig::default(),
+                Arc::clone(&storage),
+            )
+            .with_content(Arc::clone(&content));
+            assert!(streamer.chunks().is_empty());
+
+            // 高空放发光灯笼 -> 权威目录与摘要立刻反映 Mixed + EMISSIVE。
+            let sky_out = streamer.edit_block(sky_v, lantern);
+            assert_eq!(sky_out.modified_voxels, 1);
+            let sky_sum = streamer.query_chunk_summary(sky_cc);
+            assert_eq!(sky_sum.state, voxel::RegionState::Mixed);
+            assert!(sky_sum.flags.contains(voxel::SummaryFlags::EMISSIVE));
+
+            // 破坏并重放非发光砖块验证 break_voxel 与摘要同步清除 EMISSIVE。
+            let (brk_out, mined) = streamer.break_voxel(sky_v, &content);
+            assert_eq!(brk_out.modified_voxels, 1);
+            assert_eq!(mined.and_then(|m| m.block_id), Some(lantern));
+            assert_eq!(
+                streamer.query_chunk_summary(sky_cc),
+                voxel::RegionSummary::EMPTY
+            );
+
+            let _ = streamer.edit_block(sky_v, brick);
+            let sky_brick_sum = streamer.query_chunk_summary(sky_cc);
+            assert_eq!(sky_brick_sum.state, voxel::RegionState::Mixed);
+            assert!(!sky_brick_sum.flags.contains(voxel::SummaryFlags::EMISSIVE));
+
+            // 深岩块修改（AlwaysSolid 区域）无需任何 L0 切分。
+            let deep_out = streamer.edit_block(deep_v, stone);
+            assert_eq!(deep_out.modified_voxels, 1);
+            assert_eq!(streamer.sample_voxel(deep_v).unwrap().block, stone);
+            assert_eq!(
+                streamer.query_chunk_summary(deep_cc).state,
+                voxel::RegionState::Mixed
+            );
+
+            // 自然单格放置与球形填充 + SDF 塑形。
+            let nat_out = streamer.place_natural_voxel(nat_v, rock_nat);
+            assert_eq!(nat_out.modified_voxels, 1);
+            assert!(streamer.sample_voxel(nat_v).unwrap().natural.is_inside());
+
+            let sph_out = streamer.edit_natural_sphere(sphere_center_m, 1.5, -255, rock_nat);
+            assert!(sph_out.modified_voxels > 0);
+            assert!(streamer.sample_voxel(sphere_v).unwrap().natural.is_inside());
+            let sculpt_out = crate::execute_sdf_sculpt(
+                &mut streamer,
+                sphere_v,
+                crate::SculptMode::Smooth,
+                2,
+                0.5,
+            );
+            assert!(sculpt_out.modified_voxels > 0);
+
+            // 建造预览与事务直接生效于高空冷块。
+            let place_req = crate::PlacementRequest {
+                item_id: "core:brick".to_owned(),
+                anchor: [sky_v[0] + 4, sky_v[1], sky_v[2]],
+                place_normal: [0.0, 1.0, 0.0],
+                context: crate::PlacementContext {
+                    shape: crate::PlacementShape::Slab,
+                    size: 2,
+                    rotation: 0,
+                    surface: crate::MaterialForm::Block,
+                    natural_mode: crate::NaturalPlacementMode::Standard,
+                },
+            };
+            let preview = crate::preview_placement(&streamer, None, &content, &place_req);
+            assert_eq!(preview.cost, 4);
+            let mut inv = crate::SpatialInventory::default();
+            let tx_guard = storage.begin_edit_tx();
+            assert!(matches!(
+                crate::execute_placement_transaction(
+                    &mut inv,
+                    crate::PlayMode::Creative,
+                    &mut streamer,
+                    None,
+                    &content,
+                    &place_req,
+                    Some(&tx_guard),
+                ),
+                crate::PlacementOutcome::Placed {
+                    voxels_placed: 4,
+                    ..
+                }
+            ));
+            tx_guard.commit(None, None).unwrap();
+
+            assert!(
+                streamer.chunks().is_empty(),
+                "无视图任意坐标编辑绝不得强行填充视觉 L0 chunks"
+            );
+            streamer.shutdown().unwrap();
+        }
+
+        // 2. 冷重开持久化存档：全部任意坐标编辑与目录摘要精确留存。
+        let reopened_storage = Arc::new(WorldStorage::open_existing(&dir.0).unwrap());
+        let reopened = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig::default(),
+            Arc::clone(&reopened_storage),
+        )
+        .with_content(content);
+        assert_eq!(reopened.sample_voxel(sky_v).unwrap().block, brick);
+        assert_eq!(
+            reopened
+                .sample_voxel([sky_v[0] + 4, sky_v[1], sky_v[2]])
+                .unwrap()
+                .block,
+            brick
+        );
+        assert_eq!(reopened.sample_voxel(deep_v).unwrap().block, stone);
+        assert!(reopened.sample_voxel(nat_v).unwrap().natural.is_inside());
+        assert!(reopened.sample_voxel(sphere_v).unwrap().natural.is_inside());
+        assert_eq!(
+            reopened.query_chunk_summary(sky_cc).state,
+            voxel::RegionState::Mixed
+        );
+        reopened.shutdown().unwrap();
+    }
+
+    #[test]
+    fn far_ln_edit_refreshes_coarse_mesh_without_l0_split_and_revert_folds_cleanly() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed: 23,
+            base_height: 16,
+            relief: 0.0,
+            sea_level: 0,
+            caves: false,
+        });
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        )
+        .with_content(content);
+
+        let view = LodViewParams {
+            camera_pos: [8.0, 20.0, 8.0],
+            camera_forward: [0.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        streamer.update_view(view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        // 选取一个已交付且完全在 L0 细化半径之外的远距 L2 粗节点（覆盖地表上方高空与地表）。
+        let far_lod = streamer
+            .lod_tree
+            .desired()
+            .iter()
+            .copied()
+            .find(|lod| {
+                lod.level == 2
+                    && streamer.is_delivered(*lod)
+                    && lod.coord.y == 0
+                    && lod.coord.x >= 4
+            })
+            .expect("Medium 视距下必须存在远距已交付 L2 粗节点");
+        let far_l0 = ChunkCoord::new(
+            far_lod.coord.x * 4,
+            far_lod.coord.y * 4 + 2,
+            far_lod.coord.z * 4,
+        );
+        assert!(
+            !streamer.is_desired_l0(far_l0),
+            "前置条件：目标块必须位于远距 L2 下而非 L0"
+        );
+        assert!(!streamer.chunks().contains_key(&far_l0));
+
+        // 1. 在远距 L2 节点的空域子块内建造 4×4×4 硬砖团（L2 step=4 足以稳定可见）。
+        let orig = far_l0.origin_voxel().unwrap();
+        let mut placed = Vec::new();
+        for dz in 8..12_i64 {
+            for dy in 8..12_i64 {
+                for dx in 8..12_i64 {
+                    let v = [orig[0] + dx, orig[1] + dy, orig[2] + dz];
+                    placed.push(v);
+                    let out = streamer.edit_block(v, brick);
+                    assert_eq!(out.modified_voxels, 1);
+                }
+            }
+        }
+        assert!(
+            !streamer.is_desired_l0(far_l0),
+            "远距 Ln 内编辑绝不得强行把粗节点拆为 L0"
+        );
+        assert!(
+            !streamer.chunks().contains_key(&far_l0),
+            "远距 Ln 内编辑绝不得把目标块强行拉入视觉 L0 chunks"
+        );
+        assert!(streamer.is_desired(far_lod));
+        assert_eq!(streamer.sample_voxel(placed[0]).unwrap().block, brick);
+
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        let first_refresh = ev
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                WorldEvent::MeshReady { coord, geometry } if *coord == far_lod => {
+                    Some(Arc::clone(geometry))
+                }
+                _ => None,
+            })
+            .expect("远距 L2 节点必须收到刷新后的粗网格 MeshReady");
+        assert!(!first_refresh.is_empty());
+
+        // 2. 在同一已脏子块内二次追加第二簇 4×4×4 砖块（coverage_changed == false）：仍须立即派发刷新。
+        let mut placed_second = Vec::new();
+        for dz in 16..20_i64 {
+            for dy in 8..12_i64 {
+                for dx in 16..20_i64 {
+                    let v = [orig[0] + dx, orig[1] + dy, orig[2] + dz];
+                    placed_second.push(v);
+                    let out = streamer.edit_block(v, brick);
+                    assert_eq!(out.modified_voxels, 1);
+                }
+            }
+        }
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        let second_refresh = ev
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                WorldEvent::MeshReady { coord, geometry } if *coord == far_lod => {
+                    Some(Arc::clone(geometry))
+                }
+                _ => None,
+            })
+            .expect("同块二次编辑也必须触发远距 L2 粗网格刷新");
+        assert_ne!(
+            second_refresh.indices.len(),
+            first_refresh.indices.len(),
+            "追加砖团后粗网格几何必须真实变化"
+        );
+
+        // 3. 将全部远距编辑回退为纯空气：脏块索引自动折叠，且远距 L2 粗网格刷新回无编辑基线。
+        for v in placed.into_iter().chain(placed_second) {
+            let out = streamer.edit_block(v, crate::BLOCK_AIR);
+            assert_eq!(out.modified_voxels, 1);
+        }
+        assert!(
+            !streamer.has_active_dirty_in_node(LodCoord::l0(far_l0)),
+            "回退纯空气后活跃脏块必须干净折叠"
+        );
+        assert!(!streamer.vdb_cold_retained.contains(&far_l0));
+        assert!(!streamer.is_desired_l0(far_l0));
+
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        let reverted_refresh = ev
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                WorldEvent::MeshReady { coord, geometry } if *coord == far_lod => {
+                    Some(Arc::clone(geometry))
+                }
+                _ => None,
+            })
+            .expect("回退纯空气后远距 L2 粗节点必须再次刷新清除建筑几何");
+        assert!(
+            reverted_refresh.indices.len() < first_refresh.indices.len(),
+            "回退后粗网格索引数应小于含砖团时: reverted={}, with_bricks={}",
+            reverted_refresh.indices.len(),
+            first_refresh.indices.len()
+        );
+    }
+
+    #[test]
+    fn cold_start_boundary_emissive_and_deep_rock_edits_push_complete_light_tiles() {
+        let content = ContentRegistry::builtin_core_arc();
+        let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+        let stone = content.block_id_by_name("core:stone").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed: 17,
+            base_height: 10,
+            relief: 0.0,
+            sea_level: 0,
+            caves: false,
+        });
+        let mut streamer = WorldStreamer::new(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        )
+        .with_content(Arc::clone(&content));
+
+        let view = LodViewParams::from_focus(
+            ChunkCoord::new(0, 0, 0),
+            2,
+            std::f32::consts::FRAC_PI_4,
+            720.0,
+            MAX_LOD_LEVEL,
+            LodQuality::Medium,
+        );
+        streamer.update_view(view);
+        assert!(
+            streamer.chunks().is_empty(),
+            "冷启动首次编辑前 chunks 必须为空"
+        );
+
+        // 1. 边界发光块（x=28 毗邻 +X 邻块 (1,0,0)）：必须物化邻域并同帧推送 (0,0,0) 与 (1,0,0) 完整点光。
+        let emit_out = streamer.edit_block([28, 20, 16], lantern);
+        assert_eq!(emit_out.modified_voxels, 1);
+        let c0 = ChunkCoord::new(0, 0, 0);
+        let c1 = ChunkCoord::new(1, 0, 0);
+        assert!(
+            emit_out.updated_lights.iter().any(|t| t.coord == c0),
+            "编辑块自身光照切片必须推送"
+        );
+        let nb_tile = emit_out
+            .updated_lights
+            .iter()
+            .find(|t| t.coord == c1)
+            .expect("冷启动首次放置 x=28 发光块必须同步推送 +X 邻块点光切片");
+        match &nb_tile.data {
+            crate::LightTileData::Dense { rgba, .. } => {
+                let idx = 16 * (10 + 16 * 8);
+                let px = &rgba[idx * 4..idx * 4 + 4];
+                assert!(
+                    px[0] > 0 || px[1] > 0 || px[2] > 0,
+                    "+X 邻块毗邻单元必须含非零点光: {px:?}"
+                );
+            }
+            other => panic!("+X 邻块应为 Dense 点光切片: {other:?}"),
+        }
+        assert!(!streamer.light.has_unpushed_tiles());
+
+        // 2. 深岩块 (0, -3, 0)（原 AlwaysSolid 未加载）首次替换石头块：必须立即推送全暗瓦片。
+        let deep = ChunkCoord::new(0, -3, 0);
+        let deep_orig = deep.origin_voxel().unwrap();
+        let deep_out = streamer.edit_block(
+            [deep_orig[0] + 10, deep_orig[1] + 10, deep_orig[2] + 10],
+            stone,
+        );
+        assert_eq!(deep_out.modified_voxels, 1);
+        let deep_tile = deep_out
+            .updated_lights
+            .iter()
+            .find(|t| t.coord == deep)
+            .expect("深岩块首次修改必须立即推送暗瓦片以覆盖环形槽位默认天光");
+        assert!(!deep_tile.has_skylight);
+        assert_eq!(
+            deep_tile.data,
+            crate::LightTileData::Uniform {
+                rgba: [0, 0, 0, 0],
+                valid: 0,
+            }
+        );
+
+        // 3. 在深岩块 (0, -3, 0) 内再挖空一个 2×2×2 暗洞（顶部有地表块 (0,0,0) 遮挡天光）：
+        //    必须产出全暗（sky == 0）且带有效掩码的 Dense 暗瓦片。
+        let mut carve_edits = Vec::new();
+        for dz in 14..16_i64 {
+            for dy in 14..16_i64 {
+                for dx in 14..16_i64 {
+                    carve_edits.push((
+                        WorldVoxel::new(deep_orig[0] + dx, deep_orig[1] + dy, deep_orig[2] + dz),
+                        VoxelSample::AIR,
+                    ));
+                }
+            }
+        }
+        let (cave_out, _) = streamer.commit_vdb_edits(&carve_edits).unwrap();
+        let cave_tile = cave_out
+            .updated_lights
+            .iter()
+            .find(|t| t.coord == deep)
+            .expect("深岩挖洞必须立即推送暗洞瓦片");
+        assert!(!cave_tile.has_skylight);
+        match &cave_tile.data {
+            crate::LightTileData::Dense { rgba, .. } => {
+                assert!(
+                    rgba.chunks_exact(4).all(|px| px[3] == 0),
+                    "深岩暗洞在有地表封顶时绝不得漏入天光"
+                );
+            }
+            other => panic!("深岩挖空 1m 单元应产出 Dense 暗洞切片: {other:?}"),
+        }
+        assert!(!streamer.light.has_unpushed_tiles());
+    }
+
+    #[test]
+    fn extreme_i64_coordinate_edits_and_worldgen_caves_never_overflow() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig::default()); // 默认 caves == true
+        assert!(generator.config().caves);
+        let mut streamer = WorldStreamer::new(generator, StreamerConfig::default())
+            .with_content(Arc::clone(&content));
+
+        let extreme_voxels = [
+            [i64::MAX, 16, i64::MAX],
+            [i64::MIN, 16, i64::MIN],
+            [i64::MAX, i64::MAX, i64::MAX],
+            [i64::MIN, i64::MIN, i64::MIN],
+            [i64::MAX - 1, -16, i64::MIN + 1],
+        ];
+        for v in extreme_voxels {
+            // 1. 程序化点查、区块生成与粗层分类在 caves=true 极值坐标下绝不溢出。
+            let _ = generator.sample_l0_voxel(v[0], v[1], v[2]);
+            let cc = ChunkCoord::from_world_voxel(v[0], v[1], v[2]);
+            let _ = generator.classify_chunk_uniform(cc);
+            let _ = generator.generate_chunk(cc);
+
+            // 2. 编辑、读取、破坏与摘要查询全链路安全。
+            let edit_out = streamer.edit_block(v, brick);
+            assert_eq!(edit_out.modified_voxels, 1);
+            assert_eq!(streamer.sample_voxel(v).unwrap().block, brick);
+            let _ = streamer.query_box_summary(v, [4, 4, 4]);
+
+            let (brk_out, mined) = streamer.break_voxel(v, &content);
+            assert_eq!(brk_out.modified_voxels, 1);
+            assert_eq!(mined.and_then(|m| m.block_id), Some(brick));
+
+            // 3. 建造预览与 SDF 塑形预览在 i64 边界安全跳过越界格不 panic。
+            let req = crate::PlacementRequest {
+                item_id: "core:brick".to_owned(),
+                anchor: v,
+                place_normal: [1.0, 0.0, 0.0],
+                context: crate::PlacementContext {
+                    shape: crate::PlacementShape::Sphere,
+                    size: 2,
+                    rotation: 0,
+                    surface: crate::MaterialForm::Block,
+                    natural_mode: crate::NaturalPlacementMode::Adaptive,
+                },
+            };
+            let _ = crate::preview_placement(&streamer, None, &content, &req);
+            let _ = crate::preview_sdf_sculpt(&streamer, v, crate::SculptMode::Smooth, 2, 0.5);
+        }
+
+        // 4. 非有限/极大球形编辑参数安全返回空结果不溢出。
+        assert_eq!(
+            streamer
+                .edit_natural_sphere([f32::MAX, 0.0, 0.0], 2.0, 255, NaturalId(0))
+                .modified_voxels,
+            0
+        );
+        assert_eq!(
+            streamer
+                .edit_natural_sphere([f32::NAN, 0.0, 0.0], 2.0, 255, NaturalId(0))
+                .modified_voxels,
+            0
+        );
+
+        // 5. 极值坐标的粗层 LOD halo 填充与区域分类（caves=true）安全无 panic。
+        let mut gs = WorldgenScratch::default();
+        let mut ms = SurfaceScratch::default();
+        let max_l1 = LodCoord::new(1, ChunkCoord::new(i64::MAX >> 6, 0, i64::MAX >> 6));
+        let min_l1 = LodCoord::new(1, ChunkCoord::new(i64::MIN >> 6, 0, i64::MIN >> 6));
+        let _ = generator.fill_lod_halo(max_l1, &mut gs, &mut ms);
+        let _ = generator.fill_lod_halo(min_l1, &mut gs, &mut ms);
+        let _ = generator.classify_region([1e18, -32.0, 1e18], [1e18 + 64.0, 32.0, 1e18 + 64.0]);
     }
 }

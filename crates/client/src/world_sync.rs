@@ -5001,8 +5001,9 @@ mod tests {
 
             // 2. 切入细化视图并让 7 个空兄弟及其 26 邻域（dist_sq <= 9）先就绪短路进 staged_meshes，
             //    而 target_c0=(2,2,0) 因邻块 (1,1,-1) (dist_sq = 12) 尚未生成而停留在 needs_mesh。
+            //    焦点保持在 (3,3,1) 且使相邻 L1(0,1,0)/L1(1,1,-1) 位于相机近域半径内，确保挖空折叠后不触发邻块回粗挡住 anc 细化。
             let fine_view = LodViewParams {
-                camera_pos: [56.0, 56.0, 24.0],
+                camera_pos: [48.0, 56.0, 16.0],
                 viewport_height_px: 1440.0,
                 root_radius: 3,
                 ..coarse_view

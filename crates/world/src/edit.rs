@@ -127,12 +127,27 @@ pub(crate) fn sample_at(
 }
 
 #[inline]
+pub(crate) const fn checked_add_voxel(base: [i64; 3], delta: [i64; 3]) -> Option<[i64; 3]> {
+    let Some(x) = base[0].checked_add(delta[0]) else {
+        return None;
+    };
+    let Some(y) = base[1].checked_add(delta[1]) else {
+        return None;
+    };
+    let Some(z) = base[2].checked_add(delta[2]) else {
+        return None;
+    };
+    Some([x, y, z])
+}
+
+#[inline]
 fn has_air_6neighbor(
     sample: &mut impl FnMut([i64; 3]) -> Option<VoxelSample>,
     v: [i64; 3],
 ) -> bool {
-    CARDINAL_OFFSETS.iter().any(|&[dx, dy, dz]| {
-        sample([v[0] + dx, v[1] + dy, v[2] + dz])
+    CARDINAL_OFFSETS.iter().any(|&delta| {
+        checked_add_voxel(v, delta)
+            .and_then(&mut *sample)
             .is_some_and(|s| !s.natural.is_inside() && s.block == BLOCK_AIR)
     })
 }
@@ -142,8 +157,9 @@ fn has_solid_6neighbor(
     sample: &mut impl FnMut([i64; 3]) -> Option<VoxelSample>,
     v: [i64; 3],
 ) -> bool {
-    CARDINAL_OFFSETS.iter().any(|&[dx, dy, dz]| {
-        sample([v[0] + dx, v[1] + dy, v[2] + dz])
+    CARDINAL_OFFSETS.iter().any(|&delta| {
+        checked_add_voxel(v, delta)
+            .and_then(&mut *sample)
             .is_some_and(|s| s.natural.is_inside() || s.block != BLOCK_AIR)
     })
 }
@@ -214,13 +230,10 @@ fn pick_voxel_inner(
         if let Some(hit_vox) = hint_hit_voxel
             && sample(hit_vox).is_some_and(|s| s.block != BLOCK_AIR)
         {
+            let place_coord = checked_add_voxel(hit_vox, step)?;
             return Some(PickedVoxel {
                 break_coord: hit_vox,
-                place_coord: [
-                    hit_vox[0] + step[0],
-                    hit_vox[1] + step[1],
-                    hit_vox[2] + step[2],
-                ],
+                place_coord,
                 is_block: true,
             });
         }
@@ -231,13 +244,10 @@ fn pick_voxel_inner(
         ];
         let probe_vox = world_m_to_voxel(probe_m);
         if sample(probe_vox).is_some_and(|s| s.block != BLOCK_AIR) {
+            let place_coord = checked_add_voxel(probe_vox, step)?;
             return Some(PickedVoxel {
                 break_coord: probe_vox,
-                place_coord: [
-                    probe_vox[0] + step[0],
-                    probe_vox[1] + step[1],
-                    probe_vox[2] + step[2],
-                ],
+                place_coord,
                 is_block: true,
             });
         }
@@ -245,7 +255,9 @@ fn pick_voxel_inner(
         for dz in -1_i64..=1 {
             for dy in -1_i64..=1 {
                 for dx in -1_i64..=1 {
-                    let v = [probe_vox[0] + dx, probe_vox[1] + dy, probe_vox[2] + dz];
+                    let Some(v) = checked_add_voxel(probe_vox, [dx, dy, dz]) else {
+                        continue;
+                    };
                     if !sample(v).is_some_and(|s| s.block != BLOCK_AIR) {
                         continue;
                     }
@@ -256,14 +268,12 @@ fn pick_voxel_inner(
                 }
             }
         }
-        return best_block.map(|(_, block_coord)| PickedVoxel {
-            break_coord: block_coord,
-            place_coord: [
-                block_coord[0] + step[0],
-                block_coord[1] + step[1],
-                block_coord[2] + step[2],
-            ],
-            is_block: true,
+        return best_block.and_then(|(_, block_coord)| {
+            Some(PickedVoxel {
+                break_coord: block_coord,
+                place_coord: checked_add_voxel(block_coord, step)?,
+                is_block: true,
+            })
         });
     }
 
@@ -285,7 +295,9 @@ fn pick_voxel_inner(
     for dz in -1_i64..=1 {
         for dy in -1_i64..=1 {
             for dx in -1_i64..=1 {
-                let v = [base_vox[0] + dx, base_vox[1] + dy, base_vox[2] + dz];
+                let Some(v) = checked_add_voxel(base_vox, [dx, dy, dz]) else {
+                    continue;
+                };
                 let Some(vox) = sample(v) else {
                     continue;
                 };
@@ -320,20 +332,16 @@ fn pick_voxel_inner(
         }
     }
 
-    best_break.map(|(_, _, break_coord)| {
-        let place_coord = best_place.map_or(
-            [
-                break_coord[0] + step[0],
-                break_coord[1] + step[1],
-                break_coord[2] + step[2],
-            ],
-            |(_, _, p)| p,
-        );
-        PickedVoxel {
+    best_break.and_then(|(_, _, break_coord)| {
+        let place_coord = match best_place {
+            Some((_, _, p)) => p,
+            None => checked_add_voxel(break_coord, step)?,
+        };
+        Some(PickedVoxel {
             break_coord,
             place_coord,
             is_block: false,
-        }
+        })
     })
 }
 
@@ -353,7 +361,7 @@ pub(crate) fn apply_single_natural_place(
     }
     let mut editor = chunk.edit();
     editor.set_natural(idx, NaturalSample::saturated(material));
-    Some(editor.finish())
+    Some(editor.finish_compacted())
 }
 
 /// 单格自然原子破坏准备（先校验 `diggable` 再 COW 清除，返回更新块、`MinedVoxel` 与脏块集合）。
@@ -380,7 +388,11 @@ pub(crate) fn prepare_single_natural_break(
         block_id: None,
         natural_id: Some(nat_id),
     };
-    Some((editor.finish(), mined, natural_dirty_chunks(center, local)))
+    Some((
+        editor.finish_compacted(),
+        mined,
+        natural_dirty_chunks(center, local),
+    ))
 }
 
 /// 统一单格原子破坏准备（硬方块优先，否则破坏自然体素格，按 `diggable` 门控并零分配返回凭证）。
@@ -404,7 +416,11 @@ pub(crate) fn prepare_single_voxel_break(
             block_id: Some(sample.block),
             natural_id: None,
         };
-        Some((editor.finish(), mined, block_dirty_chunks(center, local)))
+        Some((
+            editor.finish_compacted(),
+            mined,
+            block_dirty_chunks(center, local),
+        ))
     } else {
         prepare_single_natural_break(chunk, center, local, world_voxel, registry)
     }
@@ -443,26 +459,32 @@ pub(crate) fn natural_dirty_chunks(center: ChunkCoord, local: LocalPos) -> Vec<C
     dirty_chunks_within(center, local, NATURAL_HALO_REACH)
 }
 
-/// 计算球形编辑在世界体素空间可能影响的 Chunk 范围。
+/// 计算球形编辑在世界体素空间可能影响的 Chunk 范围（极值/非有限输入安全截断返回 `None`）。
 pub(crate) fn sphere_candidate_chunks(
     center_m: [f32; 3],
     radius_m: f32,
-) -> [([i64; 3], [i64; 3]); 1] {
-    let inv = 1.0 / VOXEL_SIZE_METERS;
-    let center_vox = [center_m[0] * inv, center_m[1] * inv, center_m[2] * inv];
-    let reach = radius_m * inv + 1.5;
+) -> Option<([i64; 3], [i64; 3])> {
+    if !center_m.iter().all(|v| v.is_finite()) || !radius_m.is_finite() || radius_m <= 0.0 {
+        return None;
+    }
+    let inv = 1.0 / f64::from(VOXEL_SIZE_METERS);
+    let reach = f64::from(radius_m) * inv + 1.5;
     let edge = i64::from(CHUNK_EDGE);
-    let min_c = [
-        ((center_vox[0] - reach).floor() as i64).div_euclid(edge),
-        ((center_vox[1] - reach).floor() as i64).div_euclid(edge),
-        ((center_vox[2] - reach).floor() as i64).div_euclid(edge),
-    ];
-    let max_c = [
-        ((center_vox[0] + reach).ceil() as i64).div_euclid(edge),
-        ((center_vox[1] + reach).ceil() as i64).div_euclid(edge),
-        ((center_vox[2] + reach).ceil() as i64).div_euclid(edge),
-    ];
-    [(min_c, max_c)]
+    let min_bound = i64::MIN as f64;
+    let max_bound = (i64::MAX - 1024) as f64;
+    let mut min_c = [0_i64; 3];
+    let mut max_c = [0_i64; 3];
+    for axis in 0..3 {
+        let c = f64::from(center_m[axis]) * inv;
+        let lo = (c - reach).floor();
+        let hi = (c + reach).ceil();
+        if !lo.is_finite() || !hi.is_finite() || lo < min_bound || hi > max_bound || lo > hi {
+            return None;
+        }
+        min_c[axis] = (lo as i64).div_euclid(edge);
+        max_c[axis] = (hi as i64).div_euclid(edge);
+    }
+    Some((min_c, max_c))
 }
 
 /// 将球形自然地形雕刻/填充通过 COW `ChunkEditor` 批量应用到单个 Chunk 的受影响 Brick。
@@ -476,10 +498,15 @@ pub(crate) fn apply_sphere_to_chunk(
     default_material: NaturalId,
 ) -> Option<(ChunkData, [u8; 3], [u8; 3], usize)> {
     let origin = coord.origin_voxel()?;
-    let inv = 1.0 / VOXEL_SIZE_METERS;
-    let center_vox = [center_m[0] * inv, center_m[1] * inv, center_m[2] * inv];
-    let radius_vox = radius_m * inv;
+    let inv_f64 = 1.0 / f64::from(VOXEL_SIZE_METERS);
+    let center_vox_f64 = [
+        f64::from(center_m[0]) * inv_f64,
+        f64::from(center_m[1]) * inv_f64,
+        f64::from(center_m[2]) * inv_f64,
+    ];
+    let radius_vox = radius_m / VOXEL_SIZE_METERS;
     let reach = radius_vox + 1.5;
+    let reach_f64 = f64::from(reach);
     let reach_sq = reach * reach;
     let carving = delta_density > 0;
 
@@ -490,19 +517,21 @@ pub(crate) fn apply_sphere_to_chunk(
         return None;
     }
 
-    let edge_i = i64::from(CHUNK_EDGE);
-    let min_lx =
-        ((center_vox[0] - reach - 0.5).floor() as i64 - origin[0]).clamp(0, edge_i - 1) as u8;
-    let max_lx =
-        ((center_vox[0] + reach - 0.5).ceil() as i64 - origin[0]).clamp(0, edge_i - 1) as u8;
-    let min_ly =
-        ((center_vox[1] - reach - 0.5).floor() as i64 - origin[1]).clamp(0, edge_i - 1) as u8;
-    let max_ly =
-        ((center_vox[1] + reach - 0.5).ceil() as i64 - origin[1]).clamp(0, edge_i - 1) as u8;
-    let min_lz =
-        ((center_vox[2] - reach - 0.5).floor() as i64 - origin[2]).clamp(0, edge_i - 1) as u8;
-    let max_lz =
-        ((center_vox[2] + reach - 0.5).ceil() as i64 - origin[2]).clamp(0, edge_i - 1) as u8;
+    let edge_i = i128::from(CHUNK_EDGE);
+    let axis_local_range = |c_vox: f64, orig: i64| -> Option<(u8, u8)> {
+        let lo_v = (c_vox - reach_f64 - 0.5).floor();
+        let hi_v = (c_vox + reach_f64 - 0.5).ceil();
+        let orig_i = i128::from(orig);
+        let lo = (lo_v as i128 - orig_i).clamp(0, edge_i);
+        let hi = (hi_v as i128 - orig_i).clamp(-1, edge_i - 1);
+        if lo > hi || lo >= edge_i || hi < 0 {
+            return None;
+        }
+        Some((lo as u8, hi as u8))
+    };
+    let (min_lx, max_lx) = axis_local_range(center_vox_f64[0], origin[0])?;
+    let (min_ly, max_ly) = axis_local_range(center_vox_f64[1], origin[1])?;
+    let (min_lz, max_lz) = axis_local_range(center_vox_f64[2], origin[2])?;
 
     let fill_mat = NonZeroU16::new(if material.0 != 0 {
         material.0
@@ -552,17 +581,19 @@ pub(crate) fn apply_sphere_to_chunk(
                 brick_edits.clear();
                 for lz in z0..=z1 {
                     let bz_local = lz & (BRICK_EDGE - 1);
-                    let dz = (origin[2] + i64::from(lz)) as f32 + 0.5 - center_vox[2];
+                    let dz = ((origin[2] + i64::from(lz)) as f64 + 0.5 - center_vox_f64[2]) as f32;
                     for ly in y0..=y1 {
                         let by_local = ly & (BRICK_EDGE - 1);
-                        let dy = (origin[1] + i64::from(ly)) as f32 + 0.5 - center_vox[1];
+                        let dy =
+                            ((origin[1] + i64::from(ly)) as f64 + 0.5 - center_vox_f64[1]) as f32;
                         let yz_sq = dy * dy + dz * dz;
                         if yz_sq > reach_sq {
                             continue;
                         }
                         for lx in x0..=x1 {
                             let bx_local = lx & (BRICK_EDGE - 1);
-                            let dx = (origin[0] + i64::from(lx)) as f32 + 0.5 - center_vox[0];
+                            let dx = ((origin[0] + i64::from(lx)) as f64 + 0.5 - center_vox_f64[0])
+                                as f32;
                             let d2 = dx * dx + yz_sq;
                             if d2 > reach_sq {
                                 continue;
@@ -627,7 +658,12 @@ pub(crate) fn apply_sphere_to_chunk(
     if modified_count == 0 {
         None
     } else {
-        Some((editor.finish(), dirty_min, dirty_max, modified_count))
+        Some((
+            editor.finish_compacted(),
+            dirty_min,
+            dirty_max,
+            modified_count,
+        ))
     }
 }
 
