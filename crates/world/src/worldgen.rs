@@ -396,10 +396,13 @@ impl TerrainGenerator {
         }
 
         let base_f = self.config.base_height as f32;
-        let rel_min_y = (oy - self.config.base_height) as f32 + 0.5;
-        let rel_max_y = (oy + i64::from(CHUNK_EDGE) - 1 - self.config.base_height) as f32 + 0.5;
+        let oy_i128 = i128::from(oy);
+        let base_i128 = i128::from(self.config.base_height);
+        let max_y_i128 = oy_i128 + i128::from(CHUNK_EDGE) - 1;
+        let rel_min_y = (oy_i128 - base_i128) as f32 + 0.5;
+        let rel_max_y = (max_y_i128 - base_i128) as f32 + 0.5;
         let min_y_f = oy as f32 + 0.5;
-        let max_y_f = (oy + i64::from(CHUNK_EDGE) - 1) as f32 + 0.5;
+        let max_y_f = max_y_i128 as f32 + 0.5;
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
@@ -419,7 +422,7 @@ impl TerrainGenerator {
             if oy >= self.config.sea_level {
                 return ChunkData::uniform(VoxelSample::AIR);
             }
-            if oy + i64::from(CHUNK_EDGE) <= self.config.sea_level {
+            if oy_i128 + i128::from(CHUNK_EDGE) <= i128::from(self.config.sea_level) {
                 return ChunkData::uniform(water_sample());
             }
         }
@@ -451,7 +454,7 @@ impl TerrainGenerator {
             return ChunkData::from_fn(|index| {
                 let [lx, ly, lz] = index.coords();
                 let wy = oy + i64::from(ly);
-                let rel_y = (wy - self.config.base_height) as f32 + 0.5;
+                let rel_y = (i128::from(wy) - base_i128) as f32 + 0.5;
                 let dist = if (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y) {
                     let cave_dist =
                         sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
@@ -479,7 +482,7 @@ impl TerrainGenerator {
 
             let mut dist = terrain_dist;
             if cave_active {
-                let rel_y = (wy - self.config.base_height) as f32 + 0.5;
+                let rel_y = (i128::from(wy) - base_i128) as f32 + 0.5;
                 if (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y) {
                     let cave_dist =
                         sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
@@ -553,12 +556,12 @@ impl TerrainGenerator {
         let Some([ox, oy, oz]) = lod.origin_voxel() else {
             return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
         };
-        let step = lod.step();
+        let step = i128::from(lod.step());
         let step_f = step as f32;
         let half_voxel = 0.5_f32;
-        let halo_ox = ox - 2 * step;
-        let halo_oy = oy - 2 * step;
-        let halo_oz = oz - 2 * step;
+        let halo_ox = i128::from(ox) - 2 * step;
+        let halo_oy = i128::from(oy) - 2 * step;
+        let halo_oz = i128::from(oz) - 2 * step;
 
         if lod.level == 0 {
             return self.fill_l0_halo_impl(
@@ -576,10 +579,10 @@ impl TerrainGenerator {
         let half_oy = halo_oy - half;
         let half_oz = halo_oz - half;
 
-        let base_i = self.config.base_height;
-        let base_f = base_i as f32;
+        let base_i = i128::from(self.config.base_height);
+        let base_f = self.config.base_height as f32;
         let min_y_i = half_oy;
-        let max_y_i = half_oy + (HALF_EDGE as i64 - 1) * half;
+        let max_y_i = half_oy + (HALF_EDGE as i128 - 1) * half;
         let min_y_f = min_y_i as f32 + half_voxel;
         let max_y_f = max_y_i as f32 + half_voxel;
 
@@ -630,17 +633,17 @@ impl TerrainGenerator {
         // 为 L1/L2 (half < 4) 预建对齐 4 格的 L0 洞穴子网格，确保与 L0 generate_chunk_with 逐比特一致；
         // L3/L4 (half >= 4) 每个半步长格点本身即为 4 的倍数，可直接精确求值 eval_cave_raw。
         let mut cave_active = false;
-        let mut cave_grid_info = (0_i64, 0_i64, 0_i64, 0_usize, 0_usize);
+        let mut cave_grid_info = (0_i128, 0_i128, 0_i128, 0_usize, 0_usize);
         if in_cave_band {
-            let cave_y_lo = base_i + CAVE_MIN_REL_Y.floor() as i64 - 1;
-            let cave_y_hi = base_i + CAVE_MAX_REL_Y.ceil() as i64 + 1;
+            let cave_y_lo = base_i + CAVE_MIN_REL_Y.floor() as i128 - 1;
+            let cave_y_hi = base_i + CAVE_MAX_REL_Y.ceil() as i128 + 1;
             let eff_y_lo = min_y_i.max(cave_y_lo);
             let eff_y_hi = max_y_i.min(cave_y_hi);
             if eff_y_lo <= eff_y_hi {
-                if half < COARSE_STEP as i64 {
-                    let gs = COARSE_STEP as i64;
-                    let max_x_i = half_ox + (HALF_EDGE as i64 - 1) * half;
-                    let max_z_i = half_oz + (HALF_EDGE as i64 - 1) * half;
+                if half < COARSE_STEP as i128 {
+                    let gs = COARSE_STEP as i128;
+                    let max_x_i = half_ox + (HALF_EDGE as i128 - 1) * half;
+                    let max_z_i = half_oz + (HALF_EDGE as i128 - 1) * half;
                     let cx0 = half_ox.div_euclid(gs) * gs;
                     let cx1 = max_x_i.div_euclid(gs) * gs + gs;
                     let cy0 = eff_y_lo.div_euclid(gs) * gs;
@@ -657,12 +660,12 @@ impl TerrainGenerator {
                     let mut c_min = f32::INFINITY;
                     let mut c_max = f32::NEG_INFINITY;
                     for gz in 0..nz {
-                        let wz = cz0 + gz as i64 * COARSE_STEP as i64;
+                        let wz = cz0 + gz as i128 * gs;
                         for gy in 0..ny {
-                            let wy = cy0 + gy as i64 * COARSE_STEP as i64;
+                            let wy = cy0 + gy as i128 * gs;
                             let base_idx = nx * (gy + ny * gz);
                             for gx in 0..nx {
-                                let wx = cx0 + gx as i64 * COARSE_STEP as i64;
+                                let wx = cx0 + gx as i128 * gs;
                                 let dist = eval_cave_raw(self.config.seed, wx, wy, wz);
                                 c_min = c_min.min(dist);
                                 c_max = c_max.max(dist);
@@ -695,14 +698,14 @@ impl TerrainGenerator {
         let half_inv_normals = &scratch.half_inv_normals[..HALF_AREA];
         let cave_l0_grid = &scratch.cave_l0_grid;
         let (cx0, cy0, cz0, c_nx, c_ny) = cave_grid_info;
-        let use_cave_grid = cave_active && half < COARSE_STEP as i64;
+        let use_cave_grid = cave_active && half < COARSE_STEP as i128;
 
         let fill_half_z_plane = |hz: usize, dst_plane: &mut [NaturalSample]| {
-            let wz = half_oz + hz as i64 * half;
+            let wz = half_oz + hz as i128 * half;
             let h_row = &half_heights[hz * HALF_EDGE..(hz + 1) * HALF_EDGE];
             let n_row = &half_inv_normals[hz * HALF_EDGE..(hz + 1) * HALF_EDGE];
             for hy in 0..HALF_EDGE {
-                let wy = half_oy + hy as i64 * half;
+                let wy = half_oy + hy as i128 * half;
                 let wy_f = wy as f32 + half_voxel;
                 let rel_y = (wy - base_i) as f32 + half_voxel;
                 let in_cave_y = cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
@@ -716,7 +719,7 @@ impl TerrainGenerator {
                 }
 
                 for hx in 0..HALF_EDGE {
-                    let wx = half_ox + hx as i64 * half;
+                    let wx = half_ox + hx as i128 * half;
                     let terrain_dist = if deep_below_surface {
                         -4.0
                     } else {
@@ -845,9 +848,9 @@ impl TerrainGenerator {
 
     fn fill_l0_halo_impl(
         &self,
-        halo_ox: i64,
-        halo_oy: i64,
-        halo_oz: i64,
+        halo_ox: i128,
+        halo_oy: i128,
+        halo_oz: i128,
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         fill_uniform: bool,
@@ -862,11 +865,12 @@ impl TerrainGenerator {
         };
 
         let half_voxel = 0.5_f32;
+        let base_i = i128::from(self.config.base_height);
         let base_f = self.config.base_height as f32;
         let min_y_f = halo_oy as f32 + half_voxel;
-        let max_y_f = (halo_oy + (FIELD_EDGE as i64 - 1)) as f32 + half_voxel;
-        let rel_min_y = min_y_f - base_f;
-        let rel_max_y = max_y_f - base_f;
+        let max_y_f = (halo_oy + (FIELD_EDGE as i128 - 1)) as f32 + half_voxel;
+        let rel_min_y = (halo_oy - base_i) as f32 + half_voxel;
+        let rel_max_y = (halo_oy + (FIELD_EDGE as i128 - 1) - base_i) as f32 + half_voxel;
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
@@ -895,23 +899,18 @@ impl TerrainGenerator {
         };
 
         let mut cave_active = false;
-        let mut cave_grid_info = (0_i64, 0_i64, 0_i64, 0_usize, 0_usize);
+        let mut cave_grid_info = (0_i128, 0_i128, 0_i128, 0_usize, 0_usize);
         if in_cave_band {
-            let cx0 = halo_ox.div_euclid(COARSE_STEP as i64) * COARSE_STEP as i64;
-            let cx1 = (halo_ox + (FIELD_EDGE as i64 - 1) + (COARSE_STEP as i64 - 1))
-                .div_euclid(COARSE_STEP as i64)
-                * COARSE_STEP as i64;
-            let cy0 = halo_oy.div_euclid(COARSE_STEP as i64) * COARSE_STEP as i64;
-            let cy1 = (halo_oy + (FIELD_EDGE as i64 - 1) + (COARSE_STEP as i64 - 1))
-                .div_euclid(COARSE_STEP as i64)
-                * COARSE_STEP as i64;
-            let cz0 = halo_oz.div_euclid(COARSE_STEP as i64) * COARSE_STEP as i64;
-            let cz1 = (halo_oz + (FIELD_EDGE as i64 - 1) + (COARSE_STEP as i64 - 1))
-                .div_euclid(COARSE_STEP as i64)
-                * COARSE_STEP as i64;
-            let nx = ((cx1 - cx0) / COARSE_STEP as i64 + 1) as usize;
-            let ny = ((cy1 - cy0) / COARSE_STEP as i64 + 1) as usize;
-            let nz = ((cz1 - cz0) / COARSE_STEP as i64 + 1) as usize;
+            let gs = COARSE_STEP as i128;
+            let cx0 = halo_ox.div_euclid(gs) * gs;
+            let cx1 = (halo_ox + (FIELD_EDGE as i128 - 1) + (gs - 1)).div_euclid(gs) * gs;
+            let cy0 = halo_oy.div_euclid(gs) * gs;
+            let cy1 = (halo_oy + (FIELD_EDGE as i128 - 1) + (gs - 1)).div_euclid(gs) * gs;
+            let cz0 = halo_oz.div_euclid(gs) * gs;
+            let cz1 = (halo_oz + (FIELD_EDGE as i128 - 1) + (gs - 1)).div_euclid(gs) * gs;
+            let nx = ((cx1 - cx0) / gs + 1) as usize;
+            let ny = ((cy1 - cy0) / gs + 1) as usize;
+            let nz = ((cz1 - cz0) / gs + 1) as usize;
             let needed = nx * ny * nz;
             if scratch.cave_l0_grid.len() < needed {
                 scratch.cave_l0_grid.resize(needed, -16.0);
@@ -919,12 +918,12 @@ impl TerrainGenerator {
             let mut c_min = f32::INFINITY;
             let mut c_max = f32::NEG_INFINITY;
             for gz in 0..nz {
-                let wz = cz0 + gz as i64 * COARSE_STEP as i64;
+                let wz = cz0 + gz as i128 * gs;
                 for gy in 0..ny {
-                    let wy = cy0 + gy as i64 * COARSE_STEP as i64;
+                    let wy = cy0 + gy as i128 * gs;
                     let base_idx = nx * (gy + ny * gz);
                     for gx in 0..nx {
-                        let wx = cx0 + gx as i64 * COARSE_STEP as i64;
+                        let wx = cx0 + gx as i128 * gs;
                         let dist = eval_cave_raw(self.config.seed, wx, wy, wz);
                         c_min = c_min.min(dist);
                         c_max = c_max.max(dist);
@@ -951,19 +950,19 @@ impl TerrainGenerator {
         let mut and_acc = u8::MAX;
 
         for fz in 0..FIELD_EDGE {
-            let wz = halo_oz + fz as i64;
+            let wz = halo_oz + fz as i128;
             let z_off = fz * FIELD_EDGE2;
             let h_row = &scratch.heights[fz * FIELD_EDGE..(fz + 1) * FIELD_EDGE];
             let n_row = &scratch.inv_normals[fz * FIELD_EDGE..(fz + 1) * FIELD_EDGE];
             for fy in 0..FIELD_EDGE {
-                let wy = halo_oy + fy as i64;
+                let wy = halo_oy + fy as i128;
                 let wy_f = wy as f32 + half_voxel;
-                let rel_y = wy_f - base_f;
+                let rel_y = (wy - base_i) as f32 + half_voxel;
                 let in_cave_y = cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
                 let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
                 let row = z_off + fy * FIELD_EDGE;
                 for fx in 0..FIELD_EDGE {
-                    let wx = halo_ox + fx as i64;
+                    let wx = halo_ox + fx as i128;
                     let terrain_dist = if deep_below_surface {
                         -4.0
                     } else {
@@ -1021,26 +1020,37 @@ impl TerrainGenerator {
         }
     }
 
-    /// 采样 L0 精确程序化自然体素（与 `generate_chunk_with` 逐比特一致）。
+    /// 采样 L0 精确程序化自然体素（与 `generate_chunk_with` 逐比特一致，支持扩展 `i128` 边带坐标）。
     #[inline]
     #[must_use]
-    pub(crate) fn sample_l0_natural_point(&self, wx: i64, wy: i64, wz: i64) -> NaturalSample {
-        self.sample_l0_voxel(wx, wy, wz).natural
+    pub(crate) fn sample_l0_natural_point_i128(
+        &self,
+        wx: i128,
+        wy: i128,
+        wz: i128,
+    ) -> NaturalSample {
+        self.sample_l0_voxel_i128(wx, wy, wz).natural
     }
 
     /// 采样 L0 精确程序化三列体素（含自然密度/材质与海平面以下水体，与 `generate_chunk_with` 逐比特一致）。
     #[inline]
     #[must_use]
     pub fn sample_l0_voxel(&self, wx: i64, wy: i64, wz: i64) -> VoxelSample {
+        self.sample_l0_voxel_i128(i128::from(wx), i128::from(wy), i128::from(wz))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn sample_l0_voxel_i128(&self, wx: i128, wy: i128, wz: i128) -> VoxelSample {
         let wy_f = wy as f32 + 0.5;
-        let (h, inv_norm) = self.eval_height_at(wx, wz);
+        let (h, inv_norm) = self.eval_height_at_i128(wx, wz);
         let terrain_dist = (wy_f - h) * inv_norm;
         let mut dist = terrain_dist;
 
-        let rel_y = (wy - self.config.base_height) as f32 + 0.5;
+        let rel_y = (wy - i128::from(self.config.base_height)) as f32 + 0.5;
         let in_cave_y = self.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
         if in_cave_y {
-            let cave_dist = self.eval_cave_at_l0(wx, wy, wz);
+            let cave_dist = self.eval_cave_at_l0_i128(wx, wy, wz);
             let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
             dist = dist.max(cave_dist.min(roof_cap));
         }
@@ -1059,7 +1069,10 @@ impl TerrainGenerator {
         } else {
             NaturalSample::from_density(density, self.nz.rock)
         };
-        let liquid = if !natural.is_inside() && wy < self.config.sea_level && terrain_dist > -1.0 {
+        let liquid = if !natural.is_inside()
+            && wy < i128::from(self.config.sea_level)
+            && terrain_dist > -1.0
+        {
             WATER_ID
         } else {
             LiquidId(0)
@@ -1073,6 +1086,7 @@ impl TerrainGenerator {
 
     /// 采样指定 `fine_level`（`0..=3`）在世界 L0 体素点 `(wx, wy, wz)` 处的统一多尺度滤波自然体素
     ///（与 `fill_lod_halo_impl` 严格逐比特一致，确保所有 `L0↔L1..L3↔L4` 过渡板条水密对齐）。
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn sample_lod_natural_point(
         &self,
@@ -1081,17 +1095,33 @@ impl TerrainGenerator {
         wy: i64,
         wz: i64,
     ) -> NaturalSample {
+        self.sample_lod_natural_point_i128(
+            fine_level,
+            i128::from(wx),
+            i128::from(wy),
+            i128::from(wz),
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn sample_lod_natural_point_i128(
+        &self,
+        fine_level: u8,
+        wx: i128,
+        wy: i128,
+        wz: i128,
+    ) -> NaturalSample {
         if fine_level == 0 {
-            return self.sample_l0_natural_point(wx, wy, wz);
+            return self.sample_l0_natural_point_i128(wx, wy, wz);
         }
-        let step = 1_i64 << fine_level;
+        let step = 1_i128 << fine_level;
         let half = step >> 1;
         let mut samples = [NaturalSample::AIR; 27];
         let mut idx = 0_usize;
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    samples[idx] = self.sample_l0_natural_point(
+        for dz in -1_i128..=1 {
+            for dy in -1_i128..=1 {
+                for dx in -1_i128..=1 {
+                    samples[idx] = self.sample_l0_natural_point_i128(
                         wx + dx * half,
                         wy + dy * half,
                         wz + dz * half,
@@ -1127,12 +1157,12 @@ impl TerrainGenerator {
             return;
         };
         let fine_level = lod.level - 1;
-        let fine_step = 1_i64 << fine_level;
+        let fine_step = 1_i128 << fine_level;
         surf_scratch.fill_transition_slab_sparse(face, |dx, dy, dz| {
-            let wx = ox + i64::from(dx) * fine_step;
-            let wy = oy + i64::from(dy) * fine_step;
-            let wz = oz + i64::from(dz) * fine_step;
-            self.sample_lod_natural_point(fine_level, wx, wy, wz)
+            let wx = i128::from(ox) + i128::from(dx) * fine_step;
+            let wy = i128::from(oy) + i128::from(dy) * fine_step;
+            let wz = i128::from(oz) + i128::from(dz) * fine_step;
+            self.sample_lod_natural_point_i128(fine_level, wx, wy, wz)
         });
     }
 
@@ -1349,9 +1379,13 @@ impl TerrainGenerator {
             let mut s_min = f32::INFINITY;
             let mut s_max = f32::NEG_INFINITY;
             for iz in 0..=GRID_STEPS {
-                let wz = z0.saturating_add((total_span_z * iz) / GRID_STEPS);
+                let dz = (i128::from(total_span_z) * i128::from(iz)) / i128::from(GRID_STEPS);
+                let wz =
+                    (i128::from(z0) + dz).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
                 for ix in 0..=GRID_STEPS {
-                    let wx = x0.saturating_add((total_span_x * ix) / GRID_STEPS);
+                    let dx = (i128::from(total_span_x) * i128::from(ix)) / i128::from(GRID_STEPS);
+                    let wx = (i128::from(x0) + dx).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                        as i64;
                     let h0 = base_f + self.eval_height_octave_at(0, wx, wz);
                     s_min = s_min.min(h0);
                     s_max = s_max.max(h0);
@@ -1400,9 +1434,14 @@ impl TerrainGenerator {
         let tx = ((wx & mask) as f32 + 0.5) * inv_cell;
         let tz = ((wz & mask) as f32 + 0.5) * inv_cell;
         let g00 = grad2(self.config.seed, domain, cell_x, cell_z);
-        let g10 = grad2(self.config.seed, domain, cell_x + 1, cell_z);
-        let g01 = grad2(self.config.seed, domain, cell_x, cell_z + 1);
-        let g11 = grad2(self.config.seed, domain, cell_x + 1, cell_z + 1);
+        let g10 = grad2(self.config.seed, domain, cell_x.wrapping_add(1), cell_z);
+        let g01 = grad2(self.config.seed, domain, cell_x, cell_z.wrapping_add(1));
+        let g11 = grad2(
+            self.config.seed,
+            domain,
+            cell_x.wrapping_add(1),
+            cell_z.wrapping_add(1),
+        );
         let fx = fade(tx);
         let fz = fade(tz);
         let d00 = g00[0] * tx + g00[1] * tz;
@@ -1424,11 +1463,10 @@ impl TerrainGenerator {
         if min_y > max_incl_y {
             return None;
         }
-        let base = self.config.base_height as f32;
-        let min_y_f = min_y as f32 + 0.5;
-        let max_y_f = max_incl_y as f32 + 0.5;
+        let rel_min_y = (i128::from(min_y) - i128::from(self.config.base_height)) as f32 + 0.5;
+        let rel_max_y = (i128::from(max_incl_y) - i128::from(self.config.base_height)) as f32 + 0.5;
 
-        if min_y_f >= base + self.max_relief + 2.0 * self.max_normalizer {
+        if rel_min_y >= self.max_relief + 2.0 * self.max_normalizer {
             if min_y >= self.config.sea_level {
                 return Some(VoxelSample::AIR);
             }
@@ -1437,11 +1475,9 @@ impl TerrainGenerator {
             }
         }
 
-        let rel_min_y = (i128::from(min_y) - i128::from(self.config.base_height)) as f32 + 0.5;
-        let rel_max_y = (i128::from(max_incl_y) - i128::from(self.config.base_height)) as f32 + 0.5;
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
-        if !in_cave_band && max_y_f <= base - self.max_relief - 4.0 * self.max_normalizer {
+        if !in_cave_band && rel_max_y <= -self.max_relief - 4.0 * self.max_normalizer {
             return Some(self.rock_sample());
         }
         None
@@ -1458,14 +1494,21 @@ impl TerrainGenerator {
         oz: i64,
         scratch: &mut WorldgenScratch,
     ) -> (f32, f32, f32) {
-        self.eval_height_columns_grid(ox, oz, 1, 0.5, CHUNK_EDGE_USIZE, scratch)
+        self.eval_height_columns_grid(
+            i128::from(ox),
+            i128::from(oz),
+            1,
+            0.5,
+            CHUNK_EDGE_USIZE,
+            scratch,
+        )
     }
 
     fn eval_height_columns_grid(
         &self,
-        ox: i64,
-        oz: i64,
-        step: i64,
+        ox: i128,
+        oz: i128,
+        step: i128,
         half_voxel: f32,
         edge: usize,
         scratch: &mut WorldgenScratch,
@@ -1489,9 +1532,9 @@ impl TerrainGenerator {
     )]
     fn eval_height_columns_into(
         &self,
-        ox: i64,
-        oz: i64,
-        step: i64,
+        ox: i128,
+        oz: i128,
+        step: i128,
         half_voxel: f32,
         edge: usize,
         heights: &mut [f32],
@@ -1515,7 +1558,7 @@ impl TerrainGenerator {
             let amp = relief * spec.weight * 1.4;
             let domain = HEIGHT_DOMAIN + octave_idx as u64;
             let shift = spec.shift;
-            let cell = 1_i64 << shift;
+            let cell = 1_i128 << shift;
             let inv_cell = 1.0_f32 / cell as f32;
             let mask = cell - 1;
 
@@ -1528,22 +1571,27 @@ impl TerrainGenerator {
             let mut g11 = [0.0_f32; 2];
 
             for lz_local in 0..edge {
-                let wz = oz + lz_local as i64 * step;
-                let cell_z = wz >> shift;
+                let wz = oz + lz_local as i128 * step;
+                let cell_z = (wz >> shift) as i64;
                 let tz = ((wz & mask) as f32 + half_voxel) * inv_cell;
                 let fz = fade(tz);
                 let dfz = fade_deriv(tz);
 
                 for lx_local in 0..edge {
-                    let wx = ox + lx_local as i64 * step;
-                    let cell_x = wx >> shift;
+                    let wx = ox + lx_local as i128 * step;
+                    let cell_x = (wx >> shift) as i64;
                     if cell_x != cached_lx || cell_z != cached_lz {
                         cached_lx = cell_x;
                         cached_lz = cell_z;
                         g00 = grad2(self.config.seed, domain, cell_x, cell_z);
-                        g10 = grad2(self.config.seed, domain, cell_x + 1, cell_z);
-                        g01 = grad2(self.config.seed, domain, cell_x, cell_z + 1);
-                        g11 = grad2(self.config.seed, domain, cell_x + 1, cell_z + 1);
+                        g10 = grad2(self.config.seed, domain, cell_x.wrapping_add(1), cell_z);
+                        g01 = grad2(self.config.seed, domain, cell_x, cell_z.wrapping_add(1));
+                        g11 = grad2(
+                            self.config.seed,
+                            domain,
+                            cell_x.wrapping_add(1),
+                            cell_z.wrapping_add(1),
+                        );
                     }
 
                     let tx = ((wx & mask) as f32 + half_voxel) * inv_cell;
@@ -1609,13 +1657,17 @@ impl TerrainGenerator {
     ) -> (f32, f32) {
         let mut c_min = f32::INFINITY;
         let mut c_max = f32::NEG_INFINITY;
+        let ox = i128::from(ox);
+        let oy = i128::from(oy);
+        let oz = i128::from(oz);
+        let step = i128::from(coarse_step);
         for gz in 0..coarse_edge {
-            let wz = oz + gz as i64 * coarse_step;
+            let wz = oz + gz as i128 * step;
             for gy in 0..coarse_edge {
-                let wy = oy + gy as i64 * coarse_step;
+                let wy = oy + gy as i128 * step;
                 let base_idx = coarse_edge * (gy + coarse_edge * gz);
                 for gx in 0..coarse_edge {
-                    let wx = ox + gx as i64 * coarse_step;
+                    let wx = ox + gx as i128 * step;
                     let dist = eval_cave_raw(self.config.seed, wx, wy, wz);
                     c_min = c_min.min(dist);
                     c_max = c_max.max(dist);
@@ -1626,7 +1678,7 @@ impl TerrainGenerator {
         (c_min, c_max)
     }
 
-    fn eval_height_at(&self, wx: i64, wz: i64) -> (f32, f32) {
+    fn eval_height_at_i128(&self, wx: i128, wz: i128) -> (f32, f32) {
         let mut h = self.config.base_height as f32;
         let mut grad_x = 0.0_f32;
         let mut grad_z = 0.0_f32;
@@ -1635,17 +1687,22 @@ impl TerrainGenerator {
             let amp = relief * spec.weight * 1.4;
             let domain = HEIGHT_DOMAIN + octave_idx as u64;
             let shift = spec.shift;
-            let cell = 1_i64 << shift;
+            let cell = 1_i128 << shift;
             let inv_cell = 1.0_f32 / cell as f32;
             let mask = cell - 1;
-            let cell_x = wx >> shift;
-            let cell_z = wz >> shift;
+            let cell_x = (wx >> shift) as i64;
+            let cell_z = (wz >> shift) as i64;
             let tx = ((wx & mask) as f32 + 0.5) * inv_cell;
             let tz = ((wz & mask) as f32 + 0.5) * inv_cell;
             let g00 = grad2(self.config.seed, domain, cell_x, cell_z);
-            let g10 = grad2(self.config.seed, domain, cell_x + 1, cell_z);
-            let g01 = grad2(self.config.seed, domain, cell_x, cell_z + 1);
-            let g11 = grad2(self.config.seed, domain, cell_x + 1, cell_z + 1);
+            let g10 = grad2(self.config.seed, domain, cell_x.wrapping_add(1), cell_z);
+            let g01 = grad2(self.config.seed, domain, cell_x, cell_z.wrapping_add(1));
+            let g11 = grad2(
+                self.config.seed,
+                domain,
+                cell_x.wrapping_add(1),
+                cell_z.wrapping_add(1),
+            );
             let fx = fade(tx);
             let fz = fade(tz);
             let dfx = fade_deriv(tx);
@@ -1667,8 +1724,8 @@ impl TerrainGenerator {
         (h, 1.0 / (1.0 + grad_x * grad_x + grad_z * grad_z).sqrt())
     }
 
-    fn eval_cave_at_l0(&self, wx: i64, wy: i64, wz: i64) -> f32 {
-        let gs = COARSE_STEP as i64;
+    fn eval_cave_at_l0_i128(&self, wx: i128, wy: i128, wz: i128) -> f32 {
+        let gs = COARSE_STEP as i128;
         let gx0 = wx.div_euclid(gs) * gs;
         let gy0 = wy.div_euclid(gs) * gs;
         let gz0 = wz.div_euclid(gs) * gs;
@@ -1677,7 +1734,7 @@ impl TerrainGenerator {
         let fy = (wy - gy0) as f32 * inv_gs;
         let fz = (wz - gz0) as f32 * inv_gs;
 
-        let sample = |ox: i64, oy: i64, oz: i64| eval_cave_raw(self.config.seed, ox, oy, oz);
+        let sample = |ox: i128, oy: i128, oz: i128| eval_cave_raw(self.config.seed, ox, oy, oz);
         let c000 = sample(gx0, gy0, gz0);
         let c100 = if fx > 0.0 {
             sample(gx0 + gs, gy0, gz0)
@@ -1742,7 +1799,7 @@ impl TerrainGenerator {
 }
 
 #[inline]
-fn eval_cave_raw(seed: u64, wx: i64, wy: i64, wz: i64) -> f32 {
+fn eval_cave_raw(seed: u64, wx: i128, wy: i128, wz: i128) -> f32 {
     let (n1, n2) = noise3_pair(seed, CAVE_DOMAIN_A, CAVE_DOMAIN_B, 5, wx, wy, wz);
     let n3 = noise3(seed, CAVE_DOMAIN_C, 4, wx, wy, wz);
     let r2 = n1 * n1 + n2 * n2 + 0.04 * n3;
@@ -1780,14 +1837,14 @@ const fn classify_material(
 )]
 fn sample_l0_cave_grid(
     grid: &[f32],
-    cx0: i64,
-    cy0: i64,
-    cz0: i64,
+    cx0: i128,
+    cy0: i128,
+    cz0: i128,
     nx: usize,
     ny: usize,
-    wx: i64,
-    wy: i64,
-    wz: i64,
+    wx: i128,
+    wy: i128,
+    wz: i128,
 ) -> f32 {
     let rx = (wx - cx0) as usize;
     let ry = (wy - cy0) as usize;
@@ -1949,17 +2006,20 @@ fn noise3_pair(
     domain_a: u64,
     domain_b: u64,
     shift: u8,
-    wx: i64,
-    wy: i64,
-    wz: i64,
+    wx: i128,
+    wy: i128,
+    wz: i128,
 ) -> (f32, f32) {
-    let cell = 1_i64 << shift;
+    let cell = 1_i128 << shift;
     let mask = cell - 1;
     let inv = 1.0_f32 / cell as f32;
 
-    let ix = wx >> shift;
-    let iy = wy >> shift;
-    let iz = wz >> shift;
+    let ix = (wx >> shift) as i64;
+    let iy = (wy >> shift) as i64;
+    let iz = (wz >> shift) as i64;
+    let ix1 = ix.wrapping_add(1);
+    let iy1 = iy.wrapping_add(1);
+    let iz1 = iz.wrapping_add(1);
 
     let tx = ((wx & mask) as f32 + 0.5) * inv;
     let ty = ((wy & mask) as f32 + 0.5) * inv;
@@ -1972,13 +2032,13 @@ fn noise3_pair(
     let eval_domain = |domain: u64| {
         let sd = seed ^ domain;
         let c000 = grad3_dot(sd, [ix, iy, iz], [tx, ty, tz]);
-        let c100 = grad3_dot(sd, [ix + 1, iy, iz], [tx - 1.0, ty, tz]);
-        let c010 = grad3_dot(sd, [ix, iy + 1, iz], [tx, ty - 1.0, tz]);
-        let c110 = grad3_dot(sd, [ix + 1, iy + 1, iz], [tx - 1.0, ty - 1.0, tz]);
-        let c001 = grad3_dot(sd, [ix, iy, iz + 1], [tx, ty, tz - 1.0]);
-        let c101 = grad3_dot(sd, [ix + 1, iy, iz + 1], [tx - 1.0, ty, tz - 1.0]);
-        let c011 = grad3_dot(sd, [ix, iy + 1, iz + 1], [tx, ty - 1.0, tz - 1.0]);
-        let c111 = grad3_dot(sd, [ix + 1, iy + 1, iz + 1], [tx - 1.0, ty - 1.0, tz - 1.0]);
+        let c100 = grad3_dot(sd, [ix1, iy, iz], [tx - 1.0, ty, tz]);
+        let c010 = grad3_dot(sd, [ix, iy1, iz], [tx, ty - 1.0, tz]);
+        let c110 = grad3_dot(sd, [ix1, iy1, iz], [tx - 1.0, ty - 1.0, tz]);
+        let c001 = grad3_dot(sd, [ix, iy, iz1], [tx, ty, tz - 1.0]);
+        let c101 = grad3_dot(sd, [ix1, iy, iz1], [tx - 1.0, ty, tz - 1.0]);
+        let c011 = grad3_dot(sd, [ix, iy1, iz1], [tx, ty - 1.0, tz - 1.0]);
+        let c111 = grad3_dot(sd, [ix1, iy1, iz1], [tx - 1.0, ty - 1.0, tz - 1.0]);
 
         let x00 = c000 + fx * (c100 - c000);
         let x10 = c010 + fx * (c110 - c010);
@@ -1993,14 +2053,17 @@ fn noise3_pair(
     (eval_domain(domain_a), eval_domain(domain_b))
 }
 
-fn noise3(seed: u64, domain: u64, shift: u8, wx: i64, wy: i64, wz: i64) -> f32 {
-    let cell = 1_i64 << shift;
+fn noise3(seed: u64, domain: u64, shift: u8, wx: i128, wy: i128, wz: i128) -> f32 {
+    let cell = 1_i128 << shift;
     let mask = cell - 1;
     let inv = 1.0_f32 / cell as f32;
 
-    let ix = wx >> shift;
-    let iy = wy >> shift;
-    let iz = wz >> shift;
+    let ix = (wx >> shift) as i64;
+    let iy = (wy >> shift) as i64;
+    let iz = (wz >> shift) as i64;
+    let ix1 = ix.wrapping_add(1);
+    let iy1 = iy.wrapping_add(1);
+    let iz1 = iz.wrapping_add(1);
 
     let tx = ((wx & mask) as f32 + 0.5) * inv;
     let ty = ((wy & mask) as f32 + 0.5) * inv;
@@ -2012,13 +2075,13 @@ fn noise3(seed: u64, domain: u64, shift: u8, wx: i64, wy: i64, wz: i64) -> f32 {
 
     let sd = seed ^ domain;
     let c000 = grad3_dot(sd, [ix, iy, iz], [tx, ty, tz]);
-    let c100 = grad3_dot(sd, [ix + 1, iy, iz], [tx - 1.0, ty, tz]);
-    let c010 = grad3_dot(sd, [ix, iy + 1, iz], [tx, ty - 1.0, tz]);
-    let c110 = grad3_dot(sd, [ix + 1, iy + 1, iz], [tx - 1.0, ty - 1.0, tz]);
-    let c001 = grad3_dot(sd, [ix, iy, iz + 1], [tx, ty, tz - 1.0]);
-    let c101 = grad3_dot(sd, [ix + 1, iy, iz + 1], [tx - 1.0, ty, tz - 1.0]);
-    let c011 = grad3_dot(sd, [ix, iy + 1, iz + 1], [tx, ty - 1.0, tz - 1.0]);
-    let c111 = grad3_dot(sd, [ix + 1, iy + 1, iz + 1], [tx - 1.0, ty - 1.0, tz - 1.0]);
+    let c100 = grad3_dot(sd, [ix1, iy, iz], [tx - 1.0, ty, tz]);
+    let c010 = grad3_dot(sd, [ix, iy1, iz], [tx, ty - 1.0, tz]);
+    let c110 = grad3_dot(sd, [ix1, iy1, iz], [tx - 1.0, ty - 1.0, tz]);
+    let c001 = grad3_dot(sd, [ix, iy, iz1], [tx, ty, tz - 1.0]);
+    let c101 = grad3_dot(sd, [ix1, iy, iz1], [tx - 1.0, ty, tz - 1.0]);
+    let c011 = grad3_dot(sd, [ix, iy1, iz1], [tx, ty - 1.0, tz - 1.0]);
+    let c111 = grad3_dot(sd, [ix1, iy1, iz1], [tx - 1.0, ty - 1.0, tz - 1.0]);
 
     let x00 = c000 + fx * (c100 - c000);
     let x10 = c010 + fx * (c110 - c010);

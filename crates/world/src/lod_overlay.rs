@@ -448,18 +448,18 @@ fn for_each_affected_lod_range(
     let start = min_lod.max(1);
     let limit = max_lod.min(MAX_LOD_LEVEL);
     for level in start..=limit {
-        let step = 1_i64 << level;
+        let step = 1_i128 << level;
         let half = step >> 1;
         // 粗节点 `36³` 边带覆盖 `[P*32*step - 2*step - half, P*32*step + 33*step + half]`，
         // L4 (`step=16`) 负侧外溢 40 体素跨越 2 个 L0 块，正侧外溢 25 体素跨越 1 个 L0 块。
         let margin_neg = (2 * step + half + 31) / 32;
         let margin_pos = (step + half + 31) / 32;
-        let x0 = (coord.x - margin_pos).div_euclid(step);
-        let x1 = (coord.x + margin_neg).div_euclid(step);
-        let y0 = (coord.y - margin_pos).div_euclid(step);
-        let y1 = (coord.y + margin_neg).div_euclid(step);
-        let z0 = (coord.z - margin_pos).div_euclid(step);
-        let z1 = (coord.z + margin_neg).div_euclid(step);
+        let x0 = (i128::from(coord.x) - margin_pos).div_euclid(step) as i64;
+        let x1 = (i128::from(coord.x) + margin_neg).div_euclid(step) as i64;
+        let y0 = (i128::from(coord.y) - margin_pos).div_euclid(step) as i64;
+        let y1 = (i128::from(coord.y) + margin_neg).div_euclid(step) as i64;
+        let z0 = (i128::from(coord.z) - margin_pos).div_euclid(step) as i64;
+        let z1 = (i128::from(coord.z) + margin_neg).div_euclid(step) as i64;
         for pz in z0..=z1 {
             for py in y0..=y1 {
                 for px in x0..=x1 {
@@ -510,17 +510,18 @@ fn find_resolved_chunk(
 fn sample_l0_natural_with_overlay(
     resolved: &[(ChunkCoord, Arc<ChunkData>)],
     generator: &TerrainGenerator,
-    wx: i64,
-    wy: i64,
-    wz: i64,
+    wx: i128,
+    wy: i128,
+    wz: i128,
 ) -> NaturalSample {
-    let coord = ChunkCoord::from_world_voxel(wx, wy, wz);
-    if let Some(chunk) = find_resolved_chunk(resolved, coord) {
-        let local = LocalPos::from_world_voxel(wx, wy, wz);
-        chunk.get(local.index()).natural
-    } else {
-        generator.sample_l0_natural_point(wx, wy, wz)
+    if let (Ok(ix), Ok(iy), Ok(iz)) = (i64::try_from(wx), i64::try_from(wy), i64::try_from(wz)) {
+        let coord = ChunkCoord::from_world_voxel(ix, iy, iz);
+        if let Some(chunk) = find_resolved_chunk(resolved, coord) {
+            let local = LocalPos::from_world_voxel(ix, iy, iz);
+            return chunk.get(local.index()).natural;
+        }
     }
+    generator.sample_l0_natural_point_i128(wx, wy, wz)
 }
 
 /// 与 `TerrainGenerator::fill_lod_halo_impl` 共用同一 27 点中心对齐二项式滤波算子
@@ -536,12 +537,12 @@ fn apply_natural_overlay_filtered(
     if resolved.is_empty() {
         return;
     }
-    let step = 1_i64 << lod.level;
+    let step = 1_i128 << lod.level;
     let step_f = step as f32;
     let half = step >> 1;
-    let halo_ox = lod_origin[0] - (HALO as i64) * step;
-    let halo_oy = lod_origin[1] - (HALO as i64) * step;
-    let halo_oz = lod_origin[2] - (HALO as i64) * step;
+    let halo_ox = i128::from(lod_origin[0]) - (HALO as i128) * step;
+    let halo_oy = i128::from(lod_origin[1]) - (HALO as i128) * step;
+    let halo_oz = i128::from(lod_origin[2]) - (HALO as i128) * step;
 
     let mut touched = vec![false; FIELD_EDGE * FIELD_EDGE * FIELD_EDGE];
     let mut surface_votes = MaterialVoteCounter::default();
@@ -551,13 +552,14 @@ fn apply_natural_overlay_filtered(
         let Some(c_origin) = chunk_coord.origin_voxel() else {
             continue;
         };
-        let axis_range = |c0: i64, h0: i64| -> (usize, usize) {
+        let axis_range = |c0: i64, h0: i128| -> (usize, usize) {
             // 粗格点 w = h0 + f * step 的 27 点窗 [w - half, w + half] 与 [c0, c0 + 31] 相交的条件：
             // h0 + f * step >= c0 - half 且 h0 + f * step <= c0 + 31 + half
+            let c0 = i128::from(c0);
             let min_w = c0 - half;
             let max_w = c0 + 31 + half;
             let f_lo = (min_w - h0 + step - 1).div_euclid(step).max(0);
-            let f_hi = (max_w - h0).div_euclid(step).min(FIELD_EDGE as i64 - 1);
+            let f_hi = (max_w - h0).div_euclid(step).min(FIELD_EDGE as i128 - 1);
             if f_lo > f_hi {
                 (1, 0)
             } else {
@@ -572,10 +574,10 @@ fn apply_natural_overlay_filtered(
         }
 
         for fz in fz_lo..=fz_hi {
-            let wz = halo_oz + fz as i64 * step;
+            let wz = halo_oz + fz as i128 * step;
             let z_off = fz * FIELD_EDGE * FIELD_EDGE;
             for fy in fy_lo..=fy_hi {
-                let wy = halo_oy + fy as i64 * step;
+                let wy = halo_oy + fy as i128 * step;
                 let row = z_off + fy * FIELD_EDGE;
                 for fx in fx_lo..=fx_hi {
                     let dst = row + fx;
@@ -583,7 +585,7 @@ fn apply_natural_overlay_filtered(
                         continue;
                     }
                     touched[dst] = true;
-                    let wx = halo_ox + fx as i64 * step;
+                    let wx = halo_ox + fx as i128 * step;
 
                     if lod.level == 0 {
                         let s = sample_l0_natural_with_overlay(resolved, generator, wx, wy, wz);
@@ -598,11 +600,11 @@ fn apply_natural_overlay_filtered(
 
                     let mut samples = [NaturalSample::AIR; 27];
                     let mut idx = 0_usize;
-                    for dz in -1_i64..=1 {
+                    for dz in -1_i128..=1 {
                         let pz = wz + dz * half;
-                        for dy in -1_i64..=1 {
+                        for dy in -1_i128..=1 {
                             let py = wy + dy * half;
-                            for dx in -1_i64..=1 {
+                            for dx in -1_i128..=1 {
                                 let px = wx + dx * half;
                                 samples[idx] =
                                     sample_l0_natural_with_overlay(resolved, generator, px, py, pz);
@@ -626,24 +628,24 @@ fn apply_natural_overlay_filtered(
 
 #[inline]
 fn brick_cell_overlap(
-    base_cell: i64,
+    base_cell: i128,
     brick_axis: u8,
     cells_per_brick: usize,
     edge: usize,
-) -> (i64, usize, usize) {
-    let f0 = base_cell + i64::from(brick_axis) * (cells_per_brick as i64);
-    let lo = (0_i64).max(-f0) as usize;
-    let hi = (cells_per_brick as i64).min(edge as i64 - f0).max(0) as usize;
+) -> (i128, usize, usize) {
+    let f0 = base_cell + i128::from(brick_axis) * (cells_per_brick as i128);
+    let lo = (0_i128).max(-f0) as usize;
+    let hi = (cells_per_brick as i128).min(edge as i128 - f0).max(0) as usize;
     (f0, lo, hi)
 }
 
 fn slab_axis_overlap(
-    slab_origin_axis: i64,
-    dir_axis: i64,
-    c_min: i64,
-    c_max: i64,
-    fine_step: i64,
-    bias: i64,
+    slab_origin_axis: i128,
+    dir_axis: i128,
+    c_min: i128,
+    c_max: i128,
+    fine_step: i128,
+    bias: i128,
     limit: usize,
 ) -> (usize, usize) {
     debug_assert_ne!(dir_axis, 0);
@@ -657,7 +659,7 @@ fn slab_axis_overlap(
     let k_min = -num_lo.div_euclid(-fine_step);
     let k_max = num_hi.div_euclid(fine_step);
     let lo = (k_min + bias).max(0);
-    let hi = (k_max + bias).min(limit as i64 - 1);
+    let hi = (k_max + bias).min(limit as i128 - 1);
     if lo > hi {
         (1, 0)
     } else {
@@ -678,12 +680,17 @@ fn apply_natural_overlay_to_slab_filtered(
         return;
     }
     let fine_level = lod.level - 1;
-    let fine_step = 1_i64 << fine_level;
+    let fine_step = 1_i128 << fine_level;
     let fine_step_f = fine_step as f32;
     let fine_half = fine_step >> 1;
 
     let (origin_c, u_dir, v_dir, w_dir) = match face {
-        TransitionFace::NegX => ([0_i64, 0, 0], [0_i64, 1, 0], [0_i64, 0, 1], [1_i64, 0, 0]),
+        TransitionFace::NegX => (
+            [0_i128, 0, 0],
+            [0_i128, 1, 0],
+            [0_i128, 0, 1],
+            [1_i128, 0, 0],
+        ),
         TransitionFace::PosX => ([64, 0, 0], [0, 0, 1], [0, 1, 0], [-1, 0, 0]),
         TransitionFace::NegY => ([0, 0, 0], [0, 0, 1], [1, 0, 0], [0, 1, 0]),
         TransitionFace::PosY => ([0, 64, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0]),
@@ -691,9 +698,9 @@ fn apply_natural_overlay_to_slab_filtered(
         TransitionFace::PosZ => ([0, 0, 64], [0, 1, 0], [1, 0, 0], [0, 0, -1]),
     };
     let slab_o = [
-        lod_origin[0] + origin_c[0] * fine_step,
-        lod_origin[1] + origin_c[1] * fine_step,
-        lod_origin[2] + origin_c[2] * fine_step,
+        i128::from(lod_origin[0]) + origin_c[0] * fine_step,
+        i128::from(lod_origin[1]) + origin_c[1] * fine_step,
+        i128::from(lod_origin[2]) + origin_c[2] * fine_step,
     ];
 
     let mut touched = vec![false; slab_d.len()];
@@ -705,14 +712,14 @@ fn apply_natural_overlay_to_slab_filtered(
             continue;
         };
         let c_min = [
-            c_origin[0] - fine_half,
-            c_origin[1] - fine_half,
-            c_origin[2] - fine_half,
+            i128::from(c_origin[0]) - fine_half,
+            i128::from(c_origin[1]) - fine_half,
+            i128::from(c_origin[2]) - fine_half,
         ];
         let c_max = [
-            c_origin[0] + 31 + fine_half,
-            c_origin[1] + 31 + fine_half,
-            c_origin[2] + 31 + fine_half,
+            i128::from(c_origin[0]) + 31 + fine_half,
+            i128::from(c_origin[1]) + 31 + fine_half,
+            i128::from(c_origin[2]) + 31 + fine_half,
         ];
 
         let mut u_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
@@ -759,16 +766,16 @@ fn apply_natural_overlay_to_slab_filtered(
         }
 
         for w in w_range.0..=w_range.1 {
-            let dw = w as i64 - 1;
+            let dw = w as i128 - 1;
             for v in v_range.0..=v_range.1 {
-                let dv = v as i64 - 2;
+                let dv = v as i128 - 2;
                 for u in u_range.0..=u_range.1 {
                     let idx = transition_slab_index(u, v, w);
                     if touched[idx] {
                         continue;
                     }
                     touched[idx] = true;
-                    let du = u as i64 - 2;
+                    let du = u as i128 - 2;
                     let wx =
                         slab_o[0] + (du * u_dir[0] + dv * v_dir[0] + dw * w_dir[0]) * fine_step;
                     let wy =
@@ -787,11 +794,11 @@ fn apply_natural_overlay_to_slab_filtered(
                     } else {
                         let mut samples = [NaturalSample::AIR; 27];
                         let mut k = 0_usize;
-                        for dz in -1_i64..=1 {
+                        for dz in -1_i128..=1 {
                             let pz = wz + dz * fine_half;
-                            for dy in -1_i64..=1 {
+                            for dy in -1_i128..=1 {
                                 let py = wy + dy * fine_half;
-                                for dx in -1_i64..=1 {
+                                for dx in -1_i128..=1 {
                                     let px = wx + dx * fine_half;
                                     samples[k] = sample_l0_natural_with_overlay(
                                         resolved, generator, px, py, pz,
@@ -828,12 +835,15 @@ fn apply_block_chunk(
         return;
     };
     let step = 1_usize << lod.level;
-    let step_i = step as i64;
+    let step_i = step as i128;
     let threshold = block_threshold_for_level(lod.level);
 
-    let base_mx = (c_origin[0] - lod_origin[0]).div_euclid(step_i) + BLOCK_HALO as i64;
-    let base_my = (c_origin[1] - lod_origin[1]).div_euclid(step_i) + BLOCK_HALO as i64;
-    let base_mz = (c_origin[2] - lod_origin[2]).div_euclid(step_i) + BLOCK_HALO as i64;
+    let base_mx = (i128::from(c_origin[0]) - i128::from(lod_origin[0])).div_euclid(step_i)
+        + BLOCK_HALO as i128;
+    let base_my = (i128::from(c_origin[1]) - i128::from(lod_origin[1])).div_euclid(step_i)
+        + BLOCK_HALO as i128;
+    let base_mz = (i128::from(c_origin[2]) - i128::from(lod_origin[2])).div_euclid(step_i)
+        + BLOCK_HALO as i128;
 
     let mut blk_buf = [BlockId(0); BRICK_VOLUME];
     let mut counts = MaterialVoteCounter::default();
@@ -842,23 +852,23 @@ fn apply_block_chunk(
         let cells_per_chunk = (voxel::CHUNK_EDGE_USIZE / step).max(1);
         let bricks_per_cell = (step / BRICK_EDGE_USIZE) as u8;
         for cz in 0..cells_per_chunk {
-            let mz_i = base_mz + cz as i64;
-            if !(0..BLOCK_EDGE as i64).contains(&mz_i) {
+            let mz_i = base_mz + cz as i128;
+            if !(0..BLOCK_EDGE as i128).contains(&mz_i) {
                 continue;
             }
             let mz = mz_i as usize;
             let z_in = (1..BLOCK_EDGE - 1).contains(&mz);
             for cy in 0..cells_per_chunk {
-                let my_i = base_my + cy as i64;
-                if !(0..BLOCK_EDGE as i64).contains(&my_i) {
+                let my_i = base_my + cy as i128;
+                if !(0..BLOCK_EDGE as i128).contains(&my_i) {
                     continue;
                 }
                 let my = my_i as usize;
                 let yz_in = z_in && (1..BLOCK_EDGE - 1).contains(&my);
                 let row = my * BLOCK_EDGE + mz * BLOCK_EDGE2;
                 for cx in 0..cells_per_chunk {
-                    let mx_i = base_mx + cx as i64;
-                    if !(0..BLOCK_EDGE as i64).contains(&mx_i) {
+                    let mx_i = base_mx + cx as i128;
+                    if !(0..BLOCK_EDGE as i128).contains(&mx_i) {
                         continue;
                     }
                     let mx = mx_i as usize;
@@ -933,14 +943,14 @@ fn apply_block_chunk(
                     BrickView::Uniform(block) => {
                         *halo_has_blocks = true;
                         for cz in cz_lo..cz_hi {
-                            let mz = (mz0 + cz as i64) as usize;
+                            let mz = (mz0 + cz as i128) as usize;
                             let z_in = (1..BLOCK_EDGE - 1).contains(&mz);
                             for cy in cy_lo..cy_hi {
-                                let my = (my0 + cy as i64) as usize;
+                                let my = (my0 + cy as i128) as usize;
                                 let yz_in = z_in && (1..BLOCK_EDGE - 1).contains(&my);
                                 let row = my * BLOCK_EDGE + mz * BLOCK_EDGE2;
                                 for cx in cx_lo..cx_hi {
-                                    let mx = (mx0 + cx as i64) as usize;
+                                    let mx = (mx0 + cx as i128) as usize;
                                     blocks[row + mx] = block;
                                     if yz_in && (1..BLOCK_EDGE - 1).contains(&mx) {
                                         *center_has_blocks = true;
@@ -955,16 +965,16 @@ fn apply_block_chunk(
                         }
                         mixed.decode_into(&mut blk_buf);
                         for cz in cz_lo..cz_hi {
-                            let mz = (mz0 + cz as i64) as usize;
+                            let mz = (mz0 + cz as i128) as usize;
                             let lz0 = cz * step;
                             let z_in = (1..BLOCK_EDGE - 1).contains(&mz);
                             for cy in cy_lo..cy_hi {
-                                let my = (my0 + cy as i64) as usize;
+                                let my = (my0 + cy as i128) as usize;
                                 let ly0 = cy * step;
                                 let yz_in = z_in && (1..BLOCK_EDGE - 1).contains(&my);
                                 let row = my * BLOCK_EDGE + mz * BLOCK_EDGE2;
                                 for cx in cx_lo..cx_hi {
-                                    let mx = (mx0 + cx as i64) as usize;
+                                    let mx = (mx0 + cx as i128) as usize;
                                     let lx0 = cx * step;
 
                                     let mut total = 0_u16;
