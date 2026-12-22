@@ -401,6 +401,9 @@ fn handle_editing(
         }
     }
     if !active {
+        if let Some(streamer) = streamer_host.streamer.as_mut() {
+            streamer.clear_raycast_collision_demand();
+        }
         edit_state.mining.reset();
         edit_state.sculpt_cooldown_secs = 0.0;
         edit_state.preview_shortage = None;
@@ -446,12 +449,14 @@ fn handle_editing(
 
     let origin_m = input.cam_state.world_meters_f32(input.camera.translation);
     let forward = *input.camera.forward();
-    let hit = streamer.collider().raycast(
+    let aim = streamer.raycast_aim(
         origin_m,
         [forward.x, forward.y, forward.z],
         MAX_REACH_METERS,
     );
-    let picked = hit.and_then(|h| streamer.pick_voxel_from_hit(h).map(|p| (h.normal, p)));
+    let picked = aim
+        .hit
+        .and_then(|h| streamer.pick_voxel_from_hit(h).map(|p| (h.normal, p)));
 
     let Some((hit_normal, target)) = picked else {
         edit_state.mining.reset();

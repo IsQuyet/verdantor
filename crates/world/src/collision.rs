@@ -15,6 +15,7 @@ pub const CHUNK_SIZE_METERS: f32 = CHUNK_EDGE as f32 * VOXEL_SIZE_METERS;
 const INV_VOXEL_SIZE: f32 = 1.0 / VOXEL_SIZE_METERS;
 const OVERHANG_METERS: f32 = 0.26;
 const CHUNK_PAD_VOX: f32 = OVERHANG_METERS * INV_VOXEL_SIZE + 0.08;
+const CHUNK_PAD_METERS: f32 = CHUNK_PAD_VOX * VOXEL_SIZE_METERS;
 const BVH_LEAF_MAX_TRIS: usize = 8;
 const BVH_STACK_CAP: usize = 64;
 const HIT_VOXEL_EPS: f32 = 0.5;
@@ -456,32 +457,10 @@ impl WorldCollider {
         dir: [f32; 3],
         max_dist_m: f32,
     ) -> Option<RaycastHit> {
-        if self.chunks.is_empty() || !max_dist_m.is_finite() || max_dist_m <= 0.0 {
+        if self.chunks.is_empty() {
             return None;
         }
-        let dir_len_sq = dot3(dir, dir);
-        if !dir_len_sq.is_finite() || dir_len_sq <= 1e-12 {
-            return None;
-        }
-        let inv_len = 1.0 / dir_len_sq.sqrt();
-        let dir = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
-        let inv_dir = [
-            if dir[0].abs() > 1e-12 {
-                1.0 / dir[0]
-            } else {
-                0.0
-            },
-            if dir[1].abs() > 1e-12 {
-                1.0 / dir[1]
-            } else {
-                0.0
-            },
-            if dir[2].abs() > 1e-12 {
-                1.0 / dir[2]
-            } else {
-                0.0
-            },
-        ];
+        let (dir, inv_dir) = normalize_ray(origin_m, dir, max_dist_m)?;
 
         let mut cell = [
             (f64::from(origin_m[0]) / f64::from(CHUNK_SIZE_METERS)).floor() as i64,
@@ -525,8 +504,8 @@ impl WorldCollider {
             for a in 0..3 {
                 let p0 = f64::from(origin_m[a]) + f64::from(dir[a]) * f64::from(t_enter);
                 let p1 = f64::from(origin_m[a]) + f64::from(dir[a]) * f64::from(t_exit);
-                let lo = (p0.min(p1) - f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS);
-                let hi = (p0.max(p1) + f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS);
+                let lo = (p0.min(p1) - f64::from(CHUNK_PAD_METERS)) / f64::from(CHUNK_SIZE_METERS);
+                let hi = (p0.max(p1) + f64::from(CHUNK_PAD_METERS)) / f64::from(CHUNK_SIZE_METERS);
                 lo_c[a] = (lo.floor() as i64).clamp(cell[a] - 1, cell[a] + 1);
                 hi_c[a] = (hi.floor() as i64).clamp(cell[a] - 1, cell[a] + 1);
             }
@@ -539,29 +518,12 @@ impl WorldCollider {
                             continue;
                         }
                         tested.push(coord);
-                        if let Some(slot) = self.chunks.get(&coord) {
-                            let ro = world_m_to_local_vox(coord, origin_m);
-                            let best_t_vox = best_dist * INV_VOXEL_SIZE;
-                            if ray_aabb(
-                                ro,
-                                dir,
-                                inv_dir,
-                                [-CHUNK_PAD_VOX; 3],
-                                [CHUNK_EDGE as f32 + CHUNK_PAD_VOX; 3],
-                                best_t_vox,
-                            )
-                            .is_none()
-                            {
-                                continue;
-                            }
-                            let collider = slot.get_or_build();
-                            if let Some(hit) =
-                                collider.raycast_local(coord, origin_m, dir, inv_dir, best_dist)
-                                && hit.distance < best_dist
-                            {
-                                best_dist = hit.distance;
-                                best_hit = Some(hit);
-                            }
+                        if let Some(hit) =
+                            self.raycast_chunk(coord, origin_m, dir, inv_dir, best_dist)
+                            && hit.distance < best_dist
+                        {
+                            best_dist = hit.distance;
+                            best_hit = Some(hit);
                         }
                     }
                 }
@@ -576,6 +538,31 @@ impl WorldCollider {
         }
 
         best_hit
+    }
+
+    /// 针对单个 L0 区块执行膨胀盒粗剔 + 共享 BVH 射线求交（与 `raycast` 共用同一权威求交逻辑）。
+    #[must_use]
+    pub(crate) fn raycast_chunk(
+        &self,
+        coord: ChunkCoord,
+        origin_m: [f32; 3],
+        norm_dir: [f32; 3],
+        inv_dir: [f32; 3],
+        max_dist_m: f32,
+    ) -> Option<RaycastHit> {
+        let slot = self.chunks.get(&coord)?;
+        let ro = world_m_to_local_vox(coord, origin_m);
+        let max_t_vox = max_dist_m * INV_VOXEL_SIZE;
+        ray_aabb(
+            ro,
+            norm_dir,
+            inv_dir,
+            [-CHUNK_PAD_VOX; 3],
+            [CHUNK_EDGE as f32 + CHUNK_PAD_VOX; 3],
+            max_t_vox,
+        )?;
+        slot.get_or_build()
+            .raycast_local(coord, origin_m, norm_dir, inv_dir, max_dist_m)
     }
 
     /// 解析静止胶囊与共享地形网格的重叠，返回推出位移向量与代表性接触信息（零穿透、零墙角粘滞）。
@@ -941,6 +928,136 @@ pub(crate) fn aabb_overhang_chunk_bounds(qmin: [f32; 3], qmax: [f32; 3]) -> ([i6
             as i64,
     ];
     (min_c, max_c)
+}
+
+/// 规范化射线参数（单位方向与安全倒数）；非法输入返回 `None`。
+#[inline]
+pub(crate) fn normalize_ray(
+    origin_m: [f32; 3],
+    dir: [f32; 3],
+    max_dist_m: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    if !origin_m.iter().chain(dir.iter()).all(|v| v.is_finite())
+        || !max_dist_m.is_finite()
+        || max_dist_m <= 0.0
+    {
+        return None;
+    }
+    let dir_len_sq = dot3(dir, dir);
+    if !dir_len_sq.is_finite() || dir_len_sq <= 1e-12 {
+        return None;
+    }
+    let inv_len = 1.0 / dir_len_sq.sqrt();
+    let norm_dir = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
+    let inv_dir = [
+        if norm_dir[0].abs() > 1e-12 {
+            1.0 / norm_dir[0]
+        } else {
+            0.0
+        },
+        if norm_dir[1].abs() > 1e-12 {
+            1.0 / norm_dir[1]
+        } else {
+            0.0
+        },
+        if norm_dir[2].abs() > 1e-12 {
+            1.0 / norm_dir[2]
+        } else {
+            0.0
+        },
+    ];
+    Some((norm_dir, inv_dir))
+}
+
+/// 枚举射线 `[0, max_dist_m]` 与各 L0 区块膨胀悬挑包围盒相交的 `(t_enter_m, ChunkCoord)`，
+/// 按进入距离由近到远确定性排序（与 `WorldCollider::raycast` 共用同一膨胀边界）。
+pub(crate) fn collect_ray_overhang_chunks(
+    origin_m: [f32; 3],
+    norm_dir: [f32; 3],
+    inv_dir: [f32; 3],
+    max_dist_m: f32,
+) -> Vec<(f32, ChunkCoord)> {
+    let mut cell = [
+        (f64::from(origin_m[0]) / f64::from(CHUNK_SIZE_METERS)).floor() as i64,
+        (f64::from(origin_m[1]) / f64::from(CHUNK_SIZE_METERS)).floor() as i64,
+        (f64::from(origin_m[2]) / f64::from(CHUNK_SIZE_METERS)).floor() as i64,
+    ];
+    let mut step = [0_i64; 3];
+    let mut t_delta = [f32::INFINITY; 3];
+    let mut t_max = [f32::INFINITY; 3];
+    for a in 0..3 {
+        if norm_dir[a] > 1e-12 {
+            step[a] = 1;
+            t_delta[a] = CHUNK_SIZE_METERS / norm_dir[a];
+            let bound = (cell[a] + 1) as f64 * f64::from(CHUNK_SIZE_METERS);
+            t_max[a] = ((bound - f64::from(origin_m[a])) as f32 / norm_dir[a]).max(0.0);
+        } else if norm_dir[a] < -1e-12 {
+            step[a] = -1;
+            t_delta[a] = CHUNK_SIZE_METERS / (-norm_dir[a]);
+            let bound = cell[a] as f64 * f64::from(CHUNK_SIZE_METERS);
+            t_max[a] = ((f64::from(origin_m[a]) - bound) as f32 / (-norm_dir[a])).max(0.0);
+        }
+    }
+
+    let max_t_vox = max_dist_m * INV_VOXEL_SIZE;
+    let mut seen: Vec<ChunkCoord> = Vec::with_capacity(16);
+    let mut out: Vec<(f32, ChunkCoord)> = Vec::with_capacity(16);
+    let mut t_enter = 0.0_f32;
+
+    while t_enter <= max_dist_m {
+        let axis = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+            0
+        } else if t_max[1] <= t_max[2] {
+            1
+        } else {
+            2
+        };
+        let t_exit = t_max[axis].min(max_dist_m);
+
+        let mut lo_c = [0_i64; 3];
+        let mut hi_c = [0_i64; 3];
+        for a in 0..3 {
+            let p0 = f64::from(origin_m[a]) + f64::from(norm_dir[a]) * f64::from(t_enter);
+            let p1 = f64::from(origin_m[a]) + f64::from(norm_dir[a]) * f64::from(t_exit);
+            let lo = (p0.min(p1) - f64::from(CHUNK_PAD_METERS)) / f64::from(CHUNK_SIZE_METERS);
+            let hi = (p0.max(p1) + f64::from(CHUNK_PAD_METERS)) / f64::from(CHUNK_SIZE_METERS);
+            lo_c[a] = (lo.floor() as i64).clamp(cell[a] - 1, cell[a] + 1);
+            hi_c[a] = (hi.floor() as i64).clamp(cell[a] - 1, cell[a] + 1);
+        }
+
+        for cz in lo_c[2]..=hi_c[2] {
+            for cy in lo_c[1]..=hi_c[1] {
+                for cx in lo_c[0]..=hi_c[0] {
+                    let coord = ChunkCoord::new(cx, cy, cz);
+                    if seen.contains(&coord) {
+                        continue;
+                    }
+                    seen.push(coord);
+                    let ro = world_m_to_local_vox(coord, origin_m);
+                    if let Some(tmin_vox) = ray_aabb(
+                        ro,
+                        norm_dir,
+                        inv_dir,
+                        [-CHUNK_PAD_VOX; 3],
+                        [CHUNK_EDGE as f32 + CHUNK_PAD_VOX; 3],
+                        max_t_vox,
+                    ) {
+                        out.push((tmin_vox * VOXEL_SIZE_METERS, coord));
+                    }
+                }
+            }
+        }
+
+        if t_max[axis] > max_dist_m || !t_max[axis].is_finite() {
+            break;
+        }
+        t_enter = t_max[axis];
+        cell[axis] += step[axis];
+        t_max[axis] += t_delta[axis];
+    }
+
+    out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out
 }
 
 #[inline]

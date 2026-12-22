@@ -93,7 +93,7 @@ struct PlayerMoveInput<'w, 's> {
 
 fn control_player_movement(
     input: PlayerMoveInput,
-    streamer_host: NonSend<StreamerHost>,
+    mut streamer_host: NonSendMut<StreamerHost>,
     mut player: ResMut<PlayerState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
 ) {
@@ -135,6 +135,9 @@ fn control_player_movement(
     let dt = input.time.delta_secs().min(0.1);
     match player.mode {
         MoveMode::Fly => {
+            if let Some(streamer) = streamer_host.streamer.as_mut() {
+                streamer.clear_walk_collision_demand();
+            }
             let mut dir = Vec3::ZERO;
             if keys.pressed(KeyCode::KeyW) {
                 dir += *camera.forward();
@@ -165,7 +168,7 @@ fn control_player_movement(
             }
         }
         MoveMode::Walk => {
-            let Some(streamer) = streamer_host.streamer.as_ref() else {
+            let Some(streamer) = streamer_host.streamer.as_mut() else {
                 return;
             };
             let move_xz = horizontal_wish_xz(keys, cam_state.yaw);
@@ -175,7 +178,7 @@ fn control_player_movement(
                 jump: keys.pressed(KeyCode::Space),
             };
             let (sweep_min, sweep_max) = character_sweep_aabb(&player.character, char_input, dt);
-            let readiness = streamer.aabb_collision_readiness(sweep_min, sweep_max);
+            let readiness = streamer.prepare_walk_collision_aabb(sweep_min, sweep_max);
             step_walk_with_readiness(&mut player, readiness, char_input, dt, streamer.collider());
             camera.translation = cam_state.local_from_world(player.character.eye_pos());
         }
@@ -492,6 +495,8 @@ mod tests {
                 root_radius: 2,
             });
             s.poll(&mut ev);
+            // 视觉卸载不再回收步行保活块（M8.32），此处同步释放步行保活以模拟区块完整离开驻留集后再发生冷编辑。
+            s.clear_walk_collision_demand();
             // 远距卸载期间对 ground_coord 顶部空气处写入一格硬砖使其旧 LRU 缓存印记失效，
             // 确保切回原位且构网冻结时该块真实处于未就绪 Loading 态（不影响脚下步行通道）。
             let g_orig = ground_coord.origin_voxel().unwrap();
@@ -785,5 +790,112 @@ mod tests {
         let flying = app.world().resource::<PlayerState>();
         assert_eq!(flying.mode, MoveMode::Fly);
         assert_eq!(flying.collider_hold, ColliderHoldState::Active);
+    }
+
+    #[test]
+    fn walk_in_pure_water_never_freezes_and_coarse_visual_surface_supplies_on_demand() {
+        // 1. 均匀纯水区（无视觉 L0 细化）：Walk 模式连续下落/移动不冻结，且零步行保活膨胀。
+        let ocean_gen = TerrainGenerator::new(TerrainConfig {
+            seed: 19,
+            base_height: -80,
+            relief: 8.0,
+            sea_level: 80,
+            caves: false,
+        });
+        let ocean_streamer = WorldStreamer::new(ocean_gen, StreamerConfig::default());
+        let water_start = [8.0, 8.0, 8.0];
+        let mut water_app = setup_walk_test_app(ocean_streamer, water_start);
+        step_walk_app(&mut water_app, 10);
+        let in_water = water_app.world().resource::<PlayerState>();
+        assert_eq!(in_water.collider_hold, ColliderHoldState::Active);
+        assert!(
+            in_water.character.feet_pos[1] < water_start[1] - 0.1,
+            "均匀纯水区 Walk 模式不得错误冻结"
+        );
+        assert_eq!(
+            water_app
+                .world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .walk_collision_retained_count(),
+            0
+        );
+
+        // 2. 粗视觉覆盖真实地表：首次步进进入 WaitingLoading 并按需触发 L0 供给，收敛后精准着陆不穿透且不改视觉树。
+        let flat_gen = TerrainGenerator::new(TerrainConfig {
+            base_height: 8,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let mut streamer = WorldStreamer::new(
+            flat_gen,
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        );
+        streamer.update_view(LodViewParams {
+            camera_pos: [240.0, 120.0, 240.0],
+            camera_forward: [-1.0, -0.5, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        });
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        let target = ChunkCoord::new(0, 0, 0);
+        assert!(!streamer.is_desired_l0(target));
+        streamer.set_in_flight_limits(1, 0);
+
+        let start_feet = [8.0, 4.6, 8.0];
+        let mut app = setup_walk_test_app(streamer, start_feet);
+        step_walk_app(&mut app, 2);
+        {
+            let p = app.world().resource::<PlayerState>();
+            assert_eq!(p.collider_hold, ColliderHoldState::WaitingLoading);
+            assert_eq!(p.character.feet_pos, start_feet);
+        }
+
+        // 放开后台构网等待按需 L0 就绪，同时确认视觉层未切分为 L0。
+        {
+            let mut host = app.world_mut().non_send_mut::<StreamerHost>();
+            let s = host.streamer.as_mut().unwrap();
+            s.set_in_flight_limits(16, 16);
+            ev.clear();
+            s.wait_until_idle(&mut ev);
+            assert!(!s.is_desired_l0(target));
+            assert!(s.collider().contains(target));
+        }
+
+        step_walk_app(&mut app, 45);
+        let landed = app.world().resource::<PlayerState>();
+        assert_eq!(landed.collider_hold, ColliderHoldState::Active);
+        assert!(landed.character.grounded);
+        assert!(
+            (landed.character.feet_pos[1] - 4.0).abs() < 0.08,
+            "粗视觉覆盖下按需供碰撞后必须准确站立于 y=4.0m 不穿透，实际 feet_y={}",
+            landed.character.feet_pos[1]
+        );
+
+        // 切入飞行模式后立即释放步行保活块（视觉仍未持有，碰撞体即时回收）。
+        app.insert_resource(PlayerInventory::from_profile(PlayerProfile {
+            play_mode: PlayMode::Creative,
+            ..PlayerProfile::default()
+        }));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyF);
+        step_walk_app(&mut app, 1);
+        let host = app.world().non_send::<StreamerHost>();
+        let s = host.streamer.as_ref().unwrap();
+        assert_eq!(s.walk_collision_retained_count(), 0);
+        assert!(!s.collider().contains(target));
     }
 }

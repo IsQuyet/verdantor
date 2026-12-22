@@ -17,7 +17,10 @@ use voxel::{
 };
 
 use crate::{
-    collision::{WorldCollider, aabb_overhang_chunk_bounds},
+    collision::{
+        RaycastHit, WorldCollider, aabb_overhang_chunk_bounds, collect_ray_overhang_chunks,
+        normalize_ray,
+    },
     content::ContentRegistry,
     edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
@@ -47,6 +50,10 @@ const CAMERA_LOCAL_EDIT_RADIUS_M: f32 = crate::collision::CHUNK_SIZE_METERS;
 /// 经典垂直有限世界沿 Y 轴在相机上下保留的最小根网格覆盖余量（米），保持既有地面/高空/深地垂直覆盖一致。
 const CAMERA_ROOT_VERT_MARGIN_M: f32 = 64.0;
 const MAX_WORLD_WORKER_THREADS: usize = 32;
+/// 物理/交互消费者保活掩码位（允许手动保活、步行扫掠与瞄准射线并发持有同一 L0 区块而不互撤）。
+const PHYSICS_HOLD_MANUAL: u8 = 1 << 0;
+const PHYSICS_HOLD_WALK: u8 = 1 << 1;
+const PHYSICS_HOLD_RAYCAST: u8 = 1 << 2;
 
 #[inline]
 fn aabb_within_camera_local_radius(
@@ -219,11 +226,12 @@ pub struct MeshSwapBatch {
     pub unload: Vec<LodCoord>,
 }
 
-/// 局部包围盒（含跨块悬挑余量）的碰撞就绪状态，供角色运动控制按状态驱动决策。
+/// 局部查询（移动扫掠包围盒或瞄准射线）的权威几何就绪三态，供运动控制与交互按状态驱动决策。
 ///
-/// - `Ready`：覆盖的全部区块碰撞几何均已就绪，可正常步进；
-/// - `Loading`：存在正常流式加载/构网中的未就绪区块且不含故障块，应冻结位置并完整保留速度矢量等待就绪；
-/// - `Faulted`：至少覆盖一个磁盘读取故障块（优先级高于 `Loading`），应立刻触发故障拦截与安全悬停。
+/// - `Ready`：当前查询覆盖区域的权威几何事实已完整且安全可查（含已安装完整有效 `L0` 共享几何，
+///   以及权威数据确证无表面的纯空气/均匀纯水区块，且 27 邻域无未折叠脏表面与读取故障）；
+/// - `Loading`：存在可能含表面或仍待构网的正常加载中区块且不含故障块，应阻断穿越/截断射线并等待按需供给就绪；
+/// - `Faulted`：至少覆盖一个磁盘读取故障块（优先级高于 `Loading`），应立刻触发故障拦截或截断射线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AabbCollisionReadiness {
     Ready,
@@ -236,6 +244,19 @@ impl AabbCollisionReadiness {
     pub const fn is_ready(self) -> bool {
         matches!(self, Self::Ready)
     }
+}
+
+/// 瞄准射线按由近到远检查沿途区块后的就绪校验与拾取结果。
+///
+/// - 遇到权威确证无表面（纯空气/均匀纯水且无未折叠脏表面与故障）的区块直接跳过；
+/// - 遇到未就绪的可能有表面近墙或磁盘读取故障块时立即截断，拒绝采纳截断点之后的任何远墙命中，
+///   并对正常未就绪近墙触发按需 `L0` 共享碰撞供给。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AimRaycastOutcome {
+    /// 严格位于任何未就绪/故障截断点之前的最近合法表面命中；若无命中或被截断则为 `None`。
+    pub hit: Option<RaycastHit>,
+    /// 射线在最近命中之前（或全射程内）的权威几何就绪三态（`Faulted` 优先于 `Loading`）。
+    pub readiness: AabbCollisionReadiness,
 }
 
 /// 面向客户端/渲染层的增量世界事件（几何与光照完全解耦）。
@@ -546,8 +567,12 @@ pub struct WorldStreamer {
     /// 仅稀疏记录影响表面几何的权威体素输入版本号（未修改基线块隐式为 `0`，零内存开销）。
     surface_input_revs: HashMap<ChunkCoord, u64>,
     next_surface_input_rev: u64,
-    /// 物理/交互消费者当前保活（含异步单飞等待中）的 `L0` 几何需求集合（`G` 的物理分量）。
-    physics_l0_demand: HashSet<ChunkCoord>,
+    /// 物理/交互消费者当前保活（含异步单飞等待中）的 `L0` 几何需求位图（`G` 的物理分量；按消费者位独立保活/释放）。
+    physics_l0_demand: HashMap<ChunkCoord, u8>,
+    /// 步行移动扫掠消费者当前活跃保活的 `L0` 区块集合（离开扫掠范围即刻释放，绝不退化为常驻球）。
+    walk_l0_demand: HashSet<ChunkCoord>,
+    /// 瞄准射线消费者当前活跃保活的 `L0` 区块集合（离开射线范围即刻释放，与步行需求互不覆盖）。
+    raycast_l0_demand: HashSet<ChunkCoord>,
     /// 高优先级 `L0` 构网目标集合（物理合并请求优先派发）。
     priority_l0_mesh: HashSet<ChunkCoord>,
     /// 跨视觉渲染与物理碰撞的唯一完整有效 `L0` 共享几何表（仅完整 27 邻域认证结果，与 `collider` 1:1 同步）。
@@ -621,7 +646,9 @@ impl WorldStreamer {
             next_ticket: 0,
             surface_input_revs: HashMap::new(),
             next_surface_input_rev: 1,
-            physics_l0_demand: HashSet::new(),
+            physics_l0_demand: HashMap::new(),
+            walk_l0_demand: HashSet::new(),
+            raycast_l0_demand: HashSet::new(),
             priority_l0_mesh: HashSet::new(),
             l0_geometries: HashMap::new(),
             fault_degraded_visual_revs: HashMap::new(),
@@ -821,6 +848,8 @@ impl WorldStreamer {
         self.l0_mesh_closures.clear();
         self.supply_refcounts.clear();
         self.physics_l0_demand.clear();
+        self.walk_l0_demand.clear();
+        self.raycast_l0_demand.clear();
         self.priority_l0_mesh.clear();
         self.pending_gen.clear();
         self.pending_gen_set.clear();
@@ -896,38 +925,60 @@ impl WorldStreamer {
         }
     }
 
-    /// 查询指定 `L0` 区块当前是否由物理/交互消费者独立保活（含异步单飞等待中）。
+    /// 查询指定 `L0` 区块当前是否由任一物理/交互消费者独立保活（含异步单飞等待中）。
     #[must_use]
     pub fn is_l0_collision_retained(&self, coord: ChunkCoord) -> bool {
-        self.physics_l0_demand.contains(&coord)
+        self.physics_l0_demand.contains_key(&coord)
     }
 
-    /// 供物理/交互消费者按需保活并申请指定 `L0` 区块的完整有效几何（严格遵循同输入 Single-Flight）：
-    ///
-    /// - 先非阻塞收割已完成待 `poll` 接收的后台回包，直接复用已完成结果，绝不启动新构网；
-    /// - 自身或 `3×3×3` 邻域存在不可读故障态时立即清理残留碰撞体并显式返回 `Faulted`；
-    /// - 已完成且有效或命中 `MeshLruCache` 时零拷贝共享同一 `Arc` 并返回 `Ready`；
-    /// - 正在后台执行或排队中且输入相同时合并需求（并提升排队优先级），绝不另起第二遍构网，返回 `Loading`；
-    /// - 输入已变化时建立新任务，旧结果自动失去交付资格。
-    pub fn retain_l0_collision(&mut self, coord: ChunkCoord) -> AabbCollisionReadiness {
-        let _ = self.sync_storage_faults_into_pending();
+    /// 返回当前由步行移动扫掠消费者保活的 `L0` 区块数量（便于测试验证离开后即刻释放，无常驻球膨胀）。
+    #[must_use]
+    pub fn walk_collision_retained_count(&self) -> usize {
+        self.walk_l0_demand.len()
+    }
+
+    /// 返回当前由瞄准射线消费者保活的 `L0` 区块数量（便于测试验证离开后即刻释放）。
+    #[must_use]
+    pub fn raycast_collision_retained_count(&self) -> usize {
+        self.raycast_l0_demand.len()
+    }
+
+    #[inline]
+    fn add_physics_hold(&mut self, coord: ChunkCoord, mask: u8) {
+        *self.physics_l0_demand.entry(coord).or_insert(0) |= mask;
+    }
+
+    fn retain_l0_collision_deferred(
+        &mut self,
+        coord: ChunkCoord,
+        mask: u8,
+        need_dispatch: &mut bool,
+        need_sort_gen: &mut bool,
+    ) -> AabbCollisionReadiness {
         if self.neighborhood_faulted_mask(coord) != 0 {
             self.cleanup_faulted_physics_demand(coord);
             return AabbCollisionReadiness::Faulted;
         }
 
-        self.physics_l0_demand.insert(coord);
-        self.drain_ready_worker_results_into_pending();
-
-        if self.neighborhood_faulted_mask(coord) != 0 {
-            self.cleanup_faulted_physics_demand(coord);
-            return AabbCollisionReadiness::Faulted;
-        }
+        self.add_physics_hold(coord, mask);
 
         let expected = L0GeometryStamp::new(self.surface_input_rev(coord));
+        if let Some(&in_flight) = self.in_flight_mesh.get(&coord) {
+            if in_flight.input_rev == expected.input_rev && !in_flight.fault_degraded {
+                return AabbCollisionReadiness::Loading;
+            }
+            self.in_flight_mesh.remove(&coord);
+        }
+
         if let Some(slot) = self.l0_geometries.get(&coord)
             && slot.stamp == expected
         {
+            if slot.physics_held
+                && !self.needs_mesh.contains(&coord)
+                && !self.ready_mesh.contains(&coord)
+            {
+                return AabbCollisionReadiness::Ready;
+            }
             let geom = Arc::clone(&slot.geometry);
             self.install_physics_reused_l0(coord, &geom, expected);
             return AabbCollisionReadiness::Ready;
@@ -938,14 +989,26 @@ impl WorldStreamer {
             return AabbCollisionReadiness::Ready;
         }
 
-        if let Some(&in_flight) = self.in_flight_mesh.get(&coord) {
-            if in_flight.input_rev == expected.input_rev && !in_flight.fault_degraded {
-                return AabbCollisionReadiness::Loading;
-            }
-            self.in_flight_mesh.remove(&coord);
-        }
+        *need_sort_gen |= self.schedule_l0_mesh_deferred(coord, true);
+        *need_dispatch = true;
+        AabbCollisionReadiness::Loading
+    }
 
-        self.schedule_l0_mesh(coord, true);
+    fn retain_l0_collision_with_mask(
+        &mut self,
+        coord: ChunkCoord,
+        mask: u8,
+    ) -> AabbCollisionReadiness {
+        let mut need_dispatch = false;
+        let mut need_sort_gen = false;
+        let state =
+            self.retain_l0_collision_deferred(coord, mask, &mut need_dispatch, &mut need_sort_gen);
+        if state != AabbCollisionReadiness::Loading || !need_dispatch {
+            return state;
+        }
+        if need_sort_gen {
+            self.sort_pending_gen();
+        }
         let mut pending = std::mem::take(&mut self.pending_events);
         if self.dispatch_pending(&mut pending) {
             self.flush_ready_transitions(&mut pending);
@@ -955,19 +1018,33 @@ impl WorldStreamer {
         if self.neighborhood_faulted_mask(coord) != 0 {
             self.cleanup_faulted_physics_demand(coord);
             AabbCollisionReadiness::Faulted
-        } else if self.has_valid_physics_l0(coord) {
+        } else if self.has_valid_physics_l0(coord)
+            && !self.needs_mesh.contains(&coord)
+            && !self.ready_mesh.contains(&coord)
+            && !self.in_flight_mesh.contains_key(&coord)
+        {
             AabbCollisionReadiness::Ready
         } else {
             AabbCollisionReadiness::Loading
         }
     }
 
-    /// 释放物理/交互消费者对指定 `L0` 区块的独立保活。
-    ///
-    /// 若视觉层仍在持有或需求该区块，保持共享几何与后台任务原位不动；若视觉已卸载，则同步取消无消费者任务、
-    /// 回收碰撞体，并仅当该几何仍满足当前权威有效性印记时回填 `MeshLruCache`。
-    pub fn release_l0_collision(&mut self, coord: ChunkCoord) {
-        self.physics_l0_demand.remove(&coord);
+    fn release_l0_collision_with_mask(&mut self, coord: ChunkCoord, mask: u8) {
+        let still_held = match self.physics_l0_demand.get_mut(&coord) {
+            Some(bits) => {
+                *bits &= !mask;
+                if *bits == 0 {
+                    self.physics_l0_demand.remove(&coord);
+                    false
+                } else {
+                    true
+                }
+            }
+            None => false,
+        };
+        if still_held {
+            return;
+        }
         self.priority_l0_mesh.remove(&coord);
         if !self.lod_tree.contains_l0(coord) {
             self.cancel_l0_mesh(coord);
@@ -991,6 +1068,299 @@ impl WorldStreamer {
         if self.authoritative_complete_stamp(coord) == Some(removed.stamp) {
             self.mesh_cache
                 .insert_l0(coord, removed.stamp, removed.geometry);
+        }
+    }
+
+    /// 供物理/交互消费者按需保活并申请指定 `L0` 区块的完整有效几何（严格遵循同输入 Single-Flight）：
+    ///
+    /// - 先非阻塞收割已完成待 `poll` 接收的后台回包，直接复用已完成结果，绝不启动新构网；
+    /// - 自身或 `3×3×3` 邻域存在不可读故障态时立即清理残留碰撞体并显式返回 `Faulted`；
+    /// - 已完成且有效或命中 `MeshLruCache` 时零拷贝共享同一 `Arc` 并返回 `Ready`；
+    /// - 正在后台执行或排队中且输入相同时合并需求（并提升排队优先级），绝不另起第二遍构网，返回 `Loading`；
+    /// - 输入已变化时建立新任务，旧结果自动失去交付资格。
+    pub fn retain_l0_collision(&mut self, coord: ChunkCoord) -> AabbCollisionReadiness {
+        let _ = self.sync_storage_faults_into_pending();
+        if self.neighborhood_faulted_mask(coord) != 0 {
+            self.cleanup_faulted_physics_demand(coord);
+            return AabbCollisionReadiness::Faulted;
+        }
+        self.drain_ready_worker_results_into_pending();
+        self.retain_l0_collision_with_mask(coord, PHYSICS_HOLD_MANUAL)
+    }
+
+    /// 释放手动物理/交互消费者对指定 `L0` 区块的独立保活（绝不误撤步行或射线消费者持有的同一区块）。
+    ///
+    /// 若视觉层或其他物理消费者仍在持有或需求该区块，保持共享几何与后台任务原位不动；若所有消费者均已释放，
+    /// 则同步取消无消费者任务、回收碰撞体，并仅当该几何仍满足当前权威有效性印记时回填 `MeshLruCache`。
+    pub fn release_l0_collision(&mut self, coord: ChunkCoord) {
+        self.release_l0_collision_with_mask(coord, PHYSICS_HOLD_MANUAL);
+    }
+
+    /// 释放步行移动扫掠消费者当前保活的全部 `L0` 区块（例如切换为飞行模式时调用，防止残留常驻碰撞体）。
+    pub fn clear_walk_collision_demand(&mut self) {
+        if self.walk_l0_demand.is_empty() {
+            return;
+        }
+        let prev = std::mem::take(&mut self.walk_l0_demand);
+        for coord in prev {
+            self.release_l0_collision_with_mask(coord, PHYSICS_HOLD_WALK);
+        }
+    }
+
+    /// 释放瞄准射线消费者当前保活的全部 `L0` 区块（例如暂停菜单或禁用瞄准时调用）。
+    pub fn clear_raycast_collision_demand(&mut self) {
+        if self.raycast_l0_demand.is_empty() {
+            return;
+        }
+        let prev = std::mem::take(&mut self.raycast_l0_demand);
+        for coord in prev {
+            self.release_l0_collision_with_mask(coord, PHYSICS_HOLD_RAYCAST);
+        }
+    }
+
+    /// 为步行移动扫掠包围盒（含跨块悬挑余量）同步就绪检查与按需 `L0` 共享碰撞供给：
+    ///
+    /// - 完全独立于视觉 `LodTree` 细分、`2:1` 平衡传播与 GPU 网格切换；
+    /// - 权威确证无表面（纯空气/均匀纯水且 27 邻域无未折叠脏表面与故障）的区块直接判定 `Ready`，零加载/零冻结；
+    /// - 故障态具有最高优先级，覆盖任一故障块时立即返回 `Faulted`；
+    /// - 其余可能含表面区块通过 Single-Flight 按需保活并触发局部 `L0` 加载与共享构网，离开扫掠范围后立即释放。
+    pub fn prepare_walk_collision_aabb(
+        &mut self,
+        min_m: [f32; 3],
+        max_m: [f32; 3],
+    ) -> AabbCollisionReadiness {
+        let _ = self.sync_storage_faults_into_pending();
+        if !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
+            self.clear_walk_collision_demand();
+            return AabbCollisionReadiness::Loading;
+        }
+        self.drain_ready_worker_results_into_pending();
+
+        let lo_m = [
+            min_m[0].min(max_m[0]),
+            min_m[1].min(max_m[1]),
+            min_m[2].min(max_m[2]),
+        ];
+        let hi_m = [
+            min_m[0].max(max_m[0]),
+            min_m[1].max(max_m[1]),
+            min_m[2].max(max_m[2]),
+        ];
+        let (min_c, max_c) = aabb_overhang_chunk_bounds(lo_m, hi_m);
+
+        let mut any_faulted = false;
+        let mut maybe_surface = Vec::new();
+        for cz in min_c[2]..=max_c[2] {
+            for cy in min_c[1]..=max_c[1] {
+                for cx in min_c[0]..=max_c[0] {
+                    let coord = ChunkCoord::new(cx, cy, cz);
+                    if self.neighborhood_faulted_mask(coord) != 0 {
+                        self.cleanup_faulted_physics_demand(coord);
+                        any_faulted = true;
+                        continue;
+                    }
+                    if self.is_l0_known_surface_free(coord) {
+                        continue;
+                    }
+                    maybe_surface.push(coord);
+                }
+            }
+        }
+
+        if any_faulted {
+            let mut keep = HashSet::new();
+            for &coord in &maybe_surface {
+                if self.walk_l0_demand.contains(&coord) {
+                    keep.insert(coord);
+                }
+            }
+            let prev = std::mem::replace(&mut self.walk_l0_demand, keep);
+            for old in prev {
+                if !self.walk_l0_demand.contains(&old) {
+                    self.release_l0_collision_with_mask(old, PHYSICS_HOLD_WALK);
+                }
+            }
+            return AabbCollisionReadiness::Faulted;
+        }
+
+        let mut next_demand = HashSet::with_capacity(maybe_surface.len());
+        let mut need_dispatch = false;
+        let mut need_sort_gen = false;
+        let mut any_loading = false;
+
+        for coord in maybe_surface {
+            next_demand.insert(coord);
+            match self.retain_l0_collision_deferred(
+                coord,
+                PHYSICS_HOLD_WALK,
+                &mut need_dispatch,
+                &mut need_sort_gen,
+            ) {
+                AabbCollisionReadiness::Faulted => {
+                    next_demand.remove(&coord);
+                    any_faulted = true;
+                }
+                AabbCollisionReadiness::Loading => {
+                    any_loading = true;
+                }
+                AabbCollisionReadiness::Ready => {}
+            }
+        }
+
+        let prev = std::mem::replace(&mut self.walk_l0_demand, next_demand);
+        for old in prev {
+            if !self.walk_l0_demand.contains(&old) {
+                self.release_l0_collision_with_mask(old, PHYSICS_HOLD_WALK);
+            }
+        }
+
+        if need_sort_gen {
+            self.sort_pending_gen();
+        }
+        if need_dispatch {
+            let mut pending = std::mem::take(&mut self.pending_events);
+            if self.dispatch_pending(&mut pending) {
+                self.flush_ready_transitions(&mut pending);
+            }
+            self.pending_events = pending;
+        }
+
+        if any_faulted {
+            return AabbCollisionReadiness::Faulted;
+        }
+        if !any_loading {
+            return AabbCollisionReadiness::Ready;
+        }
+
+        let mut still_loading = false;
+        let mut faulted_after_dispatch = Vec::new();
+        for &coord in &self.walk_l0_demand {
+            match self.chunk_collision_readiness(coord) {
+                AabbCollisionReadiness::Faulted => faulted_after_dispatch.push(coord),
+                AabbCollisionReadiness::Loading => still_loading = true,
+                AabbCollisionReadiness::Ready => {}
+            }
+        }
+        if !faulted_after_dispatch.is_empty() {
+            for coord in faulted_after_dispatch {
+                self.cleanup_faulted_physics_demand(coord);
+            }
+            return AabbCollisionReadiness::Faulted;
+        }
+        if still_loading {
+            AabbCollisionReadiness::Loading
+        } else {
+            AabbCollisionReadiness::Ready
+        }
+    }
+
+    /// 供步行/飞行模式共用的瞄准射线查询与按需 `L0` 碰撞供给（按精确悬挑包围盒进入距离由近到远严格遍历）：
+    ///
+    /// - 沿射线跳过权威确证无表面（纯空气/均匀纯水且无未折叠脏表面与故障）的区块；
+    /// - 遇到未就绪的可能有表面近墙或磁盘读取故障块时，在其进入距离 `t_enter_m` 处立即截断，
+    ///   拒绝采纳任何位于截断点之后的远墙命中（杜绝隔着未就绪近墙误选后墙）；
+    /// - 对正常未就绪近墙触发与步行共享的按需 `L0` 碰撞供给，且绝不触发视觉 `LodTree` 细分或 GPU 切换；
+    /// - 离开当前射线覆盖范围的区块立即释放射线保活位（不影响步行或手动保活位）。
+    pub fn raycast_aim(
+        &mut self,
+        origin_m: [f32; 3],
+        dir: [f32; 3],
+        max_dist_m: f32,
+    ) -> AimRaycastOutcome {
+        let _ = self.sync_storage_faults_into_pending();
+        let Some((norm_dir, inv_dir)) = normalize_ray(origin_m, dir, max_dist_m) else {
+            self.clear_raycast_collision_demand();
+            return AimRaycastOutcome {
+                hit: None,
+                readiness: AabbCollisionReadiness::Ready,
+            };
+        };
+        self.drain_ready_worker_results_into_pending();
+
+        let candidates = collect_ray_overhang_chunks(origin_m, norm_dir, inv_dir, max_dist_m);
+        let mut next_demand = HashSet::new();
+        let mut best_hit: Option<RaycastHit> = None;
+        let mut limit_dist = max_dist_m;
+        let mut cutoff_dist = f32::INFINITY;
+        let mut cutoff_state = AabbCollisionReadiness::Ready;
+
+        for (t_enter_m, coord) in candidates {
+            if t_enter_m > limit_dist {
+                break;
+            }
+            if let Some(hit) = best_hit
+                && t_enter_m > hit.distance
+            {
+                break;
+            }
+
+            if self.neighborhood_faulted_mask(coord) != 0 {
+                self.cleanup_faulted_physics_demand(coord);
+                if t_enter_m < cutoff_dist {
+                    cutoff_dist = t_enter_m;
+                    cutoff_state = AabbCollisionReadiness::Faulted;
+                } else if (t_enter_m - cutoff_dist).abs() <= f32::EPSILON {
+                    cutoff_state = AabbCollisionReadiness::Faulted;
+                }
+                limit_dist = limit_dist.min(cutoff_dist);
+                continue;
+            }
+
+            if self.is_l0_known_surface_free(coord) {
+                continue;
+            }
+
+            match self.retain_l0_collision_with_mask(coord, PHYSICS_HOLD_RAYCAST) {
+                AabbCollisionReadiness::Faulted => {
+                    if t_enter_m < cutoff_dist {
+                        cutoff_dist = t_enter_m;
+                        cutoff_state = AabbCollisionReadiness::Faulted;
+                    } else if (t_enter_m - cutoff_dist).abs() <= f32::EPSILON {
+                        cutoff_state = AabbCollisionReadiness::Faulted;
+                    }
+                    limit_dist = limit_dist.min(cutoff_dist);
+                }
+                AabbCollisionReadiness::Loading => {
+                    next_demand.insert(coord);
+                    if t_enter_m < cutoff_dist {
+                        cutoff_dist = t_enter_m;
+                        cutoff_state = AabbCollisionReadiness::Loading;
+                    }
+                    limit_dist = limit_dist.min(cutoff_dist);
+                }
+                AabbCollisionReadiness::Ready => {
+                    next_demand.insert(coord);
+                    if let Some(hit) = self
+                        .collider
+                        .raycast_chunk(coord, origin_m, norm_dir, inv_dir, limit_dist)
+                        && best_hit.is_none_or(|prev| hit.distance < prev.distance)
+                    {
+                        best_hit = Some(hit);
+                        limit_dist = limit_dist.min(hit.distance);
+                    }
+                }
+            }
+        }
+
+        let prev = std::mem::replace(&mut self.raycast_l0_demand, next_demand);
+        for old in prev {
+            if !self.raycast_l0_demand.contains(&old) {
+                self.release_l0_collision_with_mask(old, PHYSICS_HOLD_RAYCAST);
+            }
+        }
+
+        if let Some(hit) = best_hit
+            && hit.distance < cutoff_dist
+        {
+            AimRaycastOutcome {
+                hit: Some(hit),
+                readiness: AabbCollisionReadiness::Ready,
+            }
+        } else {
+            AimRaycastOutcome {
+                hit: None,
+                readiness: cutoff_state,
+            }
         }
     }
 
@@ -2049,7 +2419,7 @@ impl WorldStreamer {
             self.cancel_l0_mesh(coord);
             self.staged_meshes.remove(&lod);
             self.fault_degraded_visual_revs.remove(&coord);
-            let physics_held = self.physics_l0_demand.contains(&coord);
+            let physics_held = self.physics_l0_demand.contains_key(&coord);
             if !physics_held {
                 self.l0_geometries.remove(&coord);
                 let _ = self.collider.remove_geometry(coord);
@@ -2256,7 +2626,7 @@ impl WorldStreamer {
                         if !self.in_flight_mesh.contains_key(&coord) {
                             requeued_gen |= self.schedule_l0_mesh_deferred(
                                 coord,
-                                self.physics_l0_demand.contains(&coord),
+                                self.physics_l0_demand.contains_key(&coord),
                             );
                         }
                     }
@@ -2300,7 +2670,7 @@ impl WorldStreamer {
             let lod = LodCoord::l0(coord);
             let visual_resident_active = self.chunks.contains_key(&coord)
                 && (self.view.is_none() || self.is_desired(lod) || self.is_delivered(lod));
-            let physics_active = self.physics_l0_demand.contains(&coord);
+            let physics_active = self.physics_l0_demand.contains_key(&coord);
             if !visual_resident_active && !physics_active {
                 if self.chunks.contains_key(&coord) {
                     self.in_flight_mesh.remove(&coord);
@@ -2395,7 +2765,7 @@ impl WorldStreamer {
             let visual_desired = self.is_desired(lod);
             let visual_delivered = self.delivered[0].contains(&coord);
             let visual_active = visual_resident_active || visual_desired || visual_delivered;
-            let need_physics = self.physics_l0_demand.contains(&coord);
+            let need_physics = self.physics_l0_demand.contains_key(&coord);
 
             if now_faulted {
                 self.cleanup_faulted_physics_demand(coord);
@@ -2630,38 +3000,25 @@ impl WorldStreamer {
         }
     }
 
-    /// 判断单个 `L0` 区块（或由生成器确证的纯空天覆盖区域）的局部碰撞就绪状态。
+    /// 判断单个 `L0` 区块在当前查询下的权威几何就绪三态（完全独立于视觉 `LodTree` 层级、2:1 平衡与 GPU 交付）：
     ///
-    /// - 仅检查该局部坐标自身（含已完成构网暂存等待远处兄弟节点的 L0 共享碰撞体），不依赖全局 `is_idle()`；
-    /// - 自身或其 `3×3×3` 邻域存在不可读故障块时恒定返回 `AabbCollisionReadiness::Faulted`，
-    ///   绝不将故障依赖不可用伪装为永不结束的正常 `Loading` 或可穿越空气。
+    /// - 自身或其 `3×3×3` 邻域存在不可读故障块时恒定返回 `AabbCollisionReadiness::Faulted`（最高优先级）；
+    /// - 已安装完整有效 `L0` 共享几何且无待构网/在途重算任务时返回 `AabbCollisionReadiness::Ready`；
+    /// - 权威数据确证绝对无表面（纯空气/均匀纯水且 27 邻域无未折叠脏表面与故障）时返回 `AabbCollisionReadiness::Ready`；
+    /// - 其余可能含表面或仍待加载/构网的区块返回 `AabbCollisionReadiness::Loading`。
     #[must_use]
     pub fn chunk_collision_readiness(&self, coord: ChunkCoord) -> AabbCollisionReadiness {
         if self.neighborhood_faulted_mask(coord) != 0 {
             return AabbCollisionReadiness::Faulted;
         }
-        if self.has_valid_physics_l0(coord) {
-            return AabbCollisionReadiness::Ready;
-        }
-        if self.view.is_none() {
-            return AabbCollisionReadiness::Loading;
-        }
-        let l0 = LodCoord::l0(coord);
-        if (self.delivered[0].contains(&coord) || self.staged_meshes.contains_key(&l0))
-            && self.is_l0_slot_complete_and_valid(coord)
+        if self.is_l0_slot_complete_and_valid(coord)
             && !self.needs_mesh.contains(&coord)
             && !self.ready_mesh.contains(&coord)
             && !self.in_flight_mesh.contains_key(&coord)
         {
             return AabbCollisionReadiness::Ready;
         }
-        if self.generator.is_chunk_uniform_sky(coord)
-            && !self.active_dirty_l0.contains(&coord)
-            && !self.persisted_dirty.contains(&coord)
-            && let Some(anc) = self.find_desired_ancestor(l0)
-            && self.is_delivered(anc)
-            && !self.lod_overlay.has_dirty_in_node(anc)
-        {
+        if self.is_l0_known_surface_free(coord) {
             return AabbCollisionReadiness::Ready;
         }
         AabbCollisionReadiness::Loading
@@ -3021,7 +3378,7 @@ impl WorldStreamer {
         for &lod in &diff.removed {
             if lod.level == 0 {
                 let coord = lod.coord;
-                let phys_held = self.physics_l0_demand.contains(&coord);
+                let phys_held = self.physics_l0_demand.contains_key(&coord);
                 if !phys_held {
                     self.in_flight_mesh.remove(&coord);
                     self.cancel_l0_mesh(coord);
@@ -3269,7 +3626,7 @@ impl WorldStreamer {
                         self.cancel_l0_mesh(coord);
                         self.in_flight_mesh.remove(&coord);
                         self.fault_degraded_visual_revs.remove(&coord);
-                        let phys_held = self.physics_l0_demand.contains(&coord);
+                        let phys_held = self.physics_l0_demand.contains_key(&coord);
                         self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
                         let _ = self.deliver_l0_visual_event(coord, geom, &mut flushed);
                         continue;
@@ -3282,8 +3639,10 @@ impl WorldStreamer {
                         continue;
                     }
                     self.in_flight_mesh.remove(&coord);
-                    let _ = self
-                        .schedule_l0_mesh_deferred(coord, self.physics_l0_demand.contains(&coord));
+                    let _ = self.schedule_l0_mesh_deferred(
+                        coord,
+                        self.physics_l0_demand.contains_key(&coord),
+                    );
                 } else {
                     let current_rev = self.surface_input_rev(coord);
                     if is_visual_active
@@ -3665,7 +4024,7 @@ impl WorldStreamer {
                 self.in_flight_mesh.remove(&coord);
 
                 let need_visual = self.lod_tree.contains_l0(coord);
-                let need_physics = self.physics_l0_demand.contains(&coord);
+                let need_physics = self.physics_l0_demand.contains_key(&coord);
                 if !need_visual && !need_physics {
                     return false;
                 }
@@ -3691,7 +4050,7 @@ impl WorldStreamer {
                         self.cleanup_faulted_physics_demand(coord);
                     }
                     let still_phys =
-                        !current_fault_degraded && self.physics_l0_demand.contains(&coord);
+                        !current_fault_degraded && self.physics_l0_demand.contains_key(&coord);
                     if need_visual || still_phys {
                         self.schedule_l0_mesh(coord, still_phys);
                     }
@@ -3915,7 +4274,7 @@ impl WorldStreamer {
                         self.staged_meshes.remove(&lod);
                         self.release_visual_l0_geometry(lod.coord);
                         if !self.is_chunk_faulted(lod.coord) {
-                            let prio = self.physics_l0_demand.contains(&lod.coord);
+                            let prio = self.physics_l0_demand.contains_key(&lod.coord);
                             let mut need_sort = false;
                             if !self.chunks.contains_key(&lod.coord) {
                                 need_sort |= self.enqueue_gen(lod.coord, prio);
@@ -4515,7 +4874,7 @@ impl WorldStreamer {
             let mut requeued_gen_for_mesh = false;
             for (_, _, coord) in ready {
                 let need_visual = self.lod_tree.contains_l0(coord);
-                let need_physics = self.physics_l0_demand.contains(&coord);
+                let need_physics = self.physics_l0_demand.contains_key(&coord);
                 if (!need_visual && !need_physics) || self.is_chunk_faulted(coord) {
                     self.cancel_l0_mesh(coord);
                     continue;
@@ -4823,7 +5182,7 @@ impl WorldStreamer {
         if self.in_flight_mesh.contains_key(&coord) || self.is_chunk_faulted(coord) {
             return false;
         }
-        if !self.lod_tree.contains_l0(coord) && !self.physics_l0_demand.contains(&coord) {
+        if !self.lod_tree.contains_l0(coord) && !self.physics_l0_demand.contains_key(&coord) {
             return false;
         }
         for dz in -1_i64..=1 {
@@ -4998,7 +5357,7 @@ impl WorldStreamer {
                         self.cancel_l0_mesh(coord);
                         self.in_flight_mesh.remove(&coord);
                         self.fault_degraded_visual_revs.remove(&coord);
-                        let phys_held = self.physics_l0_demand.contains(&coord);
+                        let phys_held = self.physics_l0_demand.contains_key(&coord);
                         self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
                         need_transition_flush |= self.deliver_l0_visual_event(coord, geom, events);
                     }
@@ -5008,7 +5367,10 @@ impl WorldStreamer {
                         });
                         if !in_flight_matches {
                             self.in_flight_mesh.remove(&coord);
-                            self.schedule_l0_mesh(coord, self.physics_l0_demand.contains(&coord));
+                            self.schedule_l0_mesh(
+                                coord,
+                                self.physics_l0_demand.contains_key(&coord),
+                            );
                         }
                     }
                 }
@@ -5184,6 +5546,52 @@ impl WorldStreamer {
     }
 
     #[inline]
+    fn has_active_dirty_in_neighborhood(&self, coord: ChunkCoord) -> bool {
+        if self.active_dirty_l0.is_empty() {
+            return false;
+        }
+        for dz in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    if let Some(nb) = coord.offset(dx, dy, dz)
+                        && self.active_dirty_l0.contains(&nb)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// 判定指定 `L0` 区块是否已被权威数据确证绝对无表面（纯空气或均匀纯水，且 27 邻域无故障、无未折叠脏表面）。
+    ///
+    /// 该判定完全独立于视觉 `LodTree` 节点层级与交付状态；故意不将均匀纯实心岩（`AlwaysSolid`）
+    /// 归入无表面快路径，保持数据语义区分，不在此处预裁实心内部脱困策略。
+    fn is_l0_known_surface_free(&self, coord: ChunkCoord) -> bool {
+        if self.neighborhood_faulted_mask(coord) != 0
+            || self.has_active_dirty_in_neighborhood(coord)
+            || self.collider.contains(coord)
+        {
+            return false;
+        }
+        let chunk_m = crate::collision::CHUNK_SIZE_METERS;
+        let min_m = [
+            coord.x as f32 * chunk_m,
+            coord.y as f32 * chunk_m,
+            coord.z as f32 * chunk_m,
+        ];
+        let max_m = [min_m[0] + chunk_m, min_m[1] + chunk_m, min_m[2] + chunk_m];
+        if !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
+            return false;
+        }
+        matches!(
+            self.generator.classify_region(min_m, max_m),
+            RegionClass::AlwaysAir | RegionClass::AlwaysWater
+        )
+    }
+
+    #[inline]
     fn clean_uniform_baseline_chunk(&self, coord: ChunkCoord) -> Option<VoxelSample> {
         if self.active_dirty_l0.contains(&coord)
             || self.persisted_dirty.contains(&coord)
@@ -5228,7 +5636,7 @@ impl WorldStreamer {
     }
 
     fn has_valid_physics_l0(&self, coord: ChunkCoord) -> bool {
-        self.physics_l0_demand.contains(&coord)
+        self.physics_l0_demand.contains_key(&coord)
             && self.l0_geometries.get(&coord).is_some_and(|slot| {
                 slot.physics_held && self.is_l0_stamp_complete_and_valid(coord, slot.stamp)
             })
@@ -5349,9 +5757,15 @@ impl WorldStreamer {
 
     fn cleanup_faulted_physics_demand(&mut self, coord: ChunkCoord) {
         self.physics_l0_demand.remove(&coord);
+        self.walk_l0_demand.remove(&coord);
+        self.raycast_l0_demand.remove(&coord);
         self.priority_l0_mesh.remove(&coord);
         self.l0_geometries.remove(&coord);
         let _ = self.collider.remove_geometry(coord);
+        if !self.lod_tree.contains_l0(coord) {
+            self.in_flight_mesh.remove(&coord);
+            self.cancel_l0_mesh(coord);
+        }
     }
 
     fn collect_l0_neighborhood_ready(&self, coord: ChunkCoord) -> [Option<Arc<ChunkData>>; 27] {
@@ -12356,6 +12770,448 @@ mod tests {
         assert_eq!(
             delivered_nb.enclosed_underground,
             expected_nb.enclosed_underground
+        );
+    }
+
+    #[test]
+    fn pure_water_and_cleared_air_are_ready_without_freeze_while_solid_stays_distinct() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let ocean_gen = TerrainGenerator::new(TerrainConfig {
+            seed: 19,
+            base_height: -80,
+            relief: 8.0,
+            sea_level: 80,
+            caves: false,
+        });
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_m8_32_water_cleared_air_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let storage = Arc::new(
+            WorldStorage::create_new(&dir.0, crate::WorldMeta::with_seed(ocean_gen.config().seed))
+                .unwrap(),
+        );
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let mut streamer =
+            WorldStreamer::with_storage(ocean_gen, StreamerConfig::default(), storage)
+                .with_content(content);
+
+        // 1. 无视觉视锥下，纯空气与均匀纯水均直接 Ready 且零保活，均匀实心岩仍保持区分（不归入无表面快路径）。
+        let sky_cc = ChunkCoord::new(0, 4, 0);
+        let water_cc = ChunkCoord::new(0, 0, 0);
+        let solid_cc = ChunkCoord::new(0, -6, 0);
+        assert_eq!(
+            streamer.chunk_collision_readiness(sky_cc),
+            AabbCollisionReadiness::Ready
+        );
+        assert_eq!(
+            streamer.chunk_collision_readiness(water_cc),
+            AabbCollisionReadiness::Ready
+        );
+        assert_eq!(
+            streamer.chunk_collision_readiness(solid_cc),
+            AabbCollisionReadiness::Loading,
+            "均匀实心岩不得与纯水混淆归入无表面快路径"
+        );
+        assert_eq!(
+            streamer.prepare_walk_collision_aabb([7.0, 6.0, 7.0], [9.0, 9.0, 9.0]),
+            AabbCollisionReadiness::Ready,
+            "均匀纯水区步行扫掠必须立即 Ready 绝不冻结"
+        );
+        assert_eq!(streamer.walk_collision_retained_count(), 0);
+        let water_ray = streamer.raycast_aim([8.0, 8.0, 8.0], [1.0, 0.0, 0.0], 12.0);
+        assert_eq!(water_ray.readiness, AabbCollisionReadiness::Ready);
+        assert!(water_ray.hit.is_none());
+        assert_eq!(streamer.raycast_collision_retained_count(), 0);
+        assert!(streamer.is_idle());
+
+        // 2. 已清空空域：在空天块放置砖块产生脏表面时转为 Loading，清除回纯空气后即使保留持久化脏索引仍立即 Ready。
+        let sky_orig = sky_cc.origin_voxel().unwrap();
+        let brick_voxel = WorldVoxel::new(sky_orig[0] + 8, sky_orig[1] + 8, sky_orig[2] + 8);
+        let (_, undo) = streamer
+            .commit_vdb_edits(&[(
+                brick_voxel,
+                VoxelSample {
+                    block: brick,
+                    ..VoxelSample::AIR
+                },
+            )])
+            .unwrap();
+        assert!(streamer.has_persisted_dirty(sky_cc));
+        assert_eq!(
+            streamer.chunk_collision_readiness(sky_cc),
+            AabbCollisionReadiness::Loading,
+            "空天块存在未折叠脏表面时不得判为无表面 Ready"
+        );
+
+        let _ = streamer.apply_vdb_undo(undo).unwrap();
+        assert!(
+            streamer.has_persisted_dirty(sky_cc),
+            "清空回纯空气后持久化脏索引仍保留"
+        );
+        assert_eq!(
+            streamer.chunk_collision_readiness(sky_cc),
+            AabbCollisionReadiness::Ready,
+            "已清空回纯空气的空域不得因历史持久化脏索引而冻结"
+        );
+        assert_eq!(
+            streamer.prepare_walk_collision_aabb([7.0, 68.0, 7.0], [9.0, 71.0, 9.0]),
+            AabbCollisionReadiness::Ready
+        );
+        assert_eq!(streamer.walk_collision_retained_count(), 0);
+
+        // 3. 故障最高优先级：邻域存在故障块时，即使本体处于纯水/纯空气也必须返回 Faulted。
+        let water_nb = ChunkCoord::new(1, 0, 0);
+        streamer
+            .faulted_chunks
+            .insert(water_nb, "injected water neighbor fault".to_owned());
+        assert_eq!(
+            streamer.chunk_collision_readiness(water_cc),
+            AabbCollisionReadiness::Faulted
+        );
+        assert_eq!(
+            streamer.prepare_walk_collision_aabb([7.0, 6.0, 7.0], [9.0, 9.0, 9.0]),
+            AabbCollisionReadiness::Faulted
+        );
+
+        drop(streamer);
+    }
+
+    #[test]
+    fn walk_on_demand_collision_under_coarse_visual_loads_shared_l0_without_lod_split_and_releases_on_leave()
+     {
+        let flat_gen = TerrainGenerator::new(TerrainConfig {
+            base_height: 8,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let mut streamer = WorldStreamer::new(
+            flat_gen,
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        );
+
+        // 视觉相机悬停在远方，确保目标地表块 (0, 0, 0) 严格处于粗视觉节点覆盖下（非 L0）。
+        let target = ChunkCoord::new(0, 0, 0);
+        let coarse_view = LodViewParams {
+            camera_pos: [240.0, 120.0, 240.0],
+            camera_forward: [-1.0, -0.5, -1.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        streamer.update_view(coarse_view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        assert!(
+            !streamer.is_desired_l0(target),
+            "测试前置：目标地表块必须由粗视觉节点覆盖而非视觉 L0"
+        );
+        assert!(!streamer.collider().contains(target));
+        let desired_before: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+
+        // 1. 步行扫掠覆盖目标地表：首次触发按需 L0 供给并返回 Loading（防止穿透）。
+        let sweep_min = [7.4, 3.6, 7.4];
+        let sweep_max = [8.6, 6.2, 8.6];
+        streamer.set_in_flight_limits(1, 0);
+        assert_eq!(
+            streamer.prepare_walk_collision_aabb(sweep_min, sweep_max),
+            AabbCollisionReadiness::Loading
+        );
+        assert!(streamer.is_l0_collision_retained(target));
+        assert!(streamer.walk_collision_retained_count() >= 1);
+
+        // 2. 放开后台构网收敛：必须写入碰撞器与共享槽，且全程不修改视觉 LodTree、不发出任何视觉网格换挡事件。
+        ev.clear();
+        streamer.set_in_flight_limits(16, 16);
+        streamer.wait_until_idle(&mut ev);
+        let visual_mesh_events = ev
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    WorldEvent::MeshReady { .. }
+                        | WorldEvent::MeshSwap(_)
+                        | WorldEvent::MeshUnloaded(_)
+                )
+            })
+            .count();
+        assert_eq!(
+            visual_mesh_events, 0,
+            "按需物理 L0 供给严禁触发任何视觉网格交付/换挡/卸载事件"
+        );
+        let desired_after: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+        assert_eq!(
+            desired_after, desired_before,
+            "按需物理 L0 供给严禁修改视觉 LodTree 或触发 2:1 平衡扩散"
+        );
+        assert!(!streamer.is_desired_l0(target));
+
+        assert_eq!(
+            streamer.prepare_walk_collision_aabb(sweep_min, sweep_max),
+            AabbCollisionReadiness::Ready
+        );
+        assert!(streamer.collider().contains(target));
+        let shared = streamer
+            .shared_l0_geometry(target)
+            .expect("就绪后应写入共享 L0 几何槽");
+        assert!(!shared.is_empty());
+
+        // 真实角色胶囊步进落在 y=4.0m 地表，绝不穿透。
+        let mut ch = crate::CharacterState::new([8.0, 5.2, 8.0]);
+        for _ in 0..90 {
+            crate::step_character(
+                &mut ch,
+                crate::CharacterInput::default(),
+                1.0 / 60.0,
+                streamer.collider(),
+            );
+        }
+        assert!(ch.grounded, "角色应稳定站立在按需供给的 L0 碰撞地表上");
+        assert!(
+            (ch.feet_pos[1] - 4.0).abs() < 0.08,
+            "角色不得穿透地表，feet_y={}",
+            ch.feet_pos[1]
+        );
+
+        // 3. 步行扫掠移入纯空气高空离开目标块：及时释放保活与碰撞体（不演变为常驻物理球）。
+        assert_eq!(
+            streamer.prepare_walk_collision_aabb([7.4, 80.0, 7.4], [8.6, 82.0, 8.6]),
+            AabbCollisionReadiness::Ready
+        );
+        assert_eq!(streamer.walk_collision_retained_count(), 0);
+        assert!(!streamer.is_l0_collision_retained(target));
+        assert!(
+            !streamer.collider().contains(target),
+            "离开查询范围且视觉未持有时必须及时释放碰撞体"
+        );
+    }
+
+    #[test]
+    fn raycast_aim_truncates_on_unready_or_faulted_near_wall_supplies_on_demand_and_skips_surface_free()
+     {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let flat_gen = TerrainGenerator::new(TerrainConfig {
+            base_height: -64,
+            relief: 0.0,
+            sea_level: -128,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let mut streamer = WorldStreamer::new(
+            flat_gen,
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        )
+        .with_content(content);
+
+        // 在空天 y=48m 构造两堵平行的砖墙：
+        // - 近墙位于 near=(0, 3, 0) 的 x=12m（voxel x=24）
+        // - 后墙位于 far=(1, 3, 0) 的 x=18m（voxel x=36）
+        // 射线起点 [9.0, 52.0, 8.0] 沿 +X 射程 12m（覆盖 x in [9, 21]）。
+        let near = ChunkCoord::new(0, 3, 0);
+        let far = ChunkCoord::new(1, 3, 0);
+        let mut wall_edits = Vec::new();
+        for vy in 100..=108_i64 {
+            for vz in 12..=20_i64 {
+                wall_edits.push((
+                    WorldVoxel::new(24, vy, vz),
+                    VoxelSample {
+                        block: brick,
+                        ..VoxelSample::AIR
+                    },
+                ));
+                wall_edits.push((
+                    WorldVoxel::new(36, vy, vz),
+                    VoxelSample {
+                        block: brick,
+                        ..VoxelSample::AIR
+                    },
+                ));
+            }
+        }
+        let _ = streamer.commit_vdb_edits(&wall_edits).unwrap();
+
+        // 仅让后墙 far 就绪（手动保活），近墙 near 保持未加载且暂停构网。
+        let _ = streamer.retain_l0_collision(far);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.collider().contains(far));
+        assert!(!streamer.collider().contains(near));
+
+        // 1. 射线遇到未就绪近墙：必须截断拒绝采纳后墙命中，并对近墙触发按需 L0 供给。
+        streamer.set_in_flight_limits(1, 0);
+        let origin = [9.0, 52.25, 8.25];
+        let dir = [1.0, 0.0, 0.0];
+        let blocked = streamer.raycast_aim(origin, dir, 12.0);
+        assert_eq!(
+            blocked.readiness,
+            AabbCollisionReadiness::Loading,
+            "近墙未就绪时必须返回 Loading"
+        );
+        assert!(
+            blocked.hit.is_none(),
+            "近墙未就绪时严禁穿透截断点误选已就绪后墙，实际 hit={:?}",
+            blocked.hit
+        );
+        assert!(
+            streamer.is_l0_collision_retained(near),
+            "射线截断同时必须触发近墙按需 L0 碰撞供给"
+        );
+
+        // 2. 放开构网使近墙收敛：不改视觉树，再次射线准确命中近墙（x ≈ 12m）而非后墙（x ≈ 18m）。
+        streamer.set_in_flight_limits(16, 16);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(ev.is_empty(), "射线按需供给不应产生视觉渲染事件");
+        let hit_near = streamer.raycast_aim(origin, dir, 12.0);
+        assert_eq!(hit_near.readiness, AabbCollisionReadiness::Ready);
+        let h = hit_near.hit.expect("近墙就绪后射线应准确命中近墙");
+        assert!(
+            (h.point_m[0] - 12.0).abs() < 0.2,
+            "应命中近墙 x≈12m 而非后墙，实际 point={:?}",
+            h.point_m
+        );
+
+        // 3. 移开视线射向纯空气高空：直接跳过无表面块返回 Ready + None，并立即释放射线保活。
+        let sky_miss = streamer.raycast_aim([8.0, 120.0, 8.0], [0.0, 1.0, 0.0], 12.0);
+        assert_eq!(sky_miss.readiness, AabbCollisionReadiness::Ready);
+        assert!(sky_miss.hit.is_none());
+        assert_eq!(streamer.raycast_collision_retained_count(), 0);
+        assert!(!streamer.is_l0_collision_retained(near));
+        assert!(!streamer.collider().contains(near));
+
+        // 4. 故障近墙：即使后墙已就绪，射线遇故障近墙也必须截断并返回 Faulted，拒绝误选后墙。
+        streamer
+            .faulted_chunks
+            .insert(near, "injected near wall fault".to_owned());
+        let faulted = streamer.raycast_aim(origin, dir, 12.0);
+        assert_eq!(faulted.readiness, AabbCollisionReadiness::Faulted);
+        assert!(
+            faulted.hit.is_none(),
+            "故障近墙同样必须截断射线、拒绝采纳后墙命中"
+        );
+    }
+
+    #[test]
+    fn visual_unload_preserves_walk_and_raycast_holds_independently_and_releases_when_both_clear() {
+        let flat_gen = TerrainGenerator::new(TerrainConfig {
+            base_height: 8,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let mut streamer = WorldStreamer::new(
+            flat_gen,
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+        );
+        let target = ChunkCoord::new(0, 0, 0);
+
+        // 1. 视觉先加载目标 L0 地表块，记录共享 Arc 指针。
+        streamer.update_view(LodViewParams {
+            camera_pos: [8.0, 6.0, 8.0],
+            camera_forward: [0.0, -1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        });
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.is_desired_l0(target));
+        let visual_arc = Arc::clone(streamer.shared_l0_geometry(target).unwrap());
+
+        // 2. 步行与瞄准射线同时持有 target（零拷贝复用同一 Arc）。
+        assert_eq!(
+            streamer.prepare_walk_collision_aabb([7.4, 3.8, 7.4], [8.6, 5.8, 8.6]),
+            AabbCollisionReadiness::Ready
+        );
+        let aim = streamer.raycast_aim([8.0, 7.0, 8.0], [0.0, -1.0, 0.0], 12.0);
+        assert_eq!(aim.readiness, AabbCollisionReadiness::Ready);
+        assert!(aim.hit.is_some());
+        assert!(streamer.walk_collision_retained_count() >= 1);
+        assert!(streamer.raycast_collision_retained_count() >= 1);
+        assert!(Arc::ptr_eq(
+            streamer.shared_l0_geometry(target).unwrap(),
+            &visual_arc
+        ));
+
+        // 3. 视觉移至远处卸载 target：碰撞几何与共享 Arc 必须原位保留，不被回收。
+        ev.clear();
+        streamer.update_view(LodViewParams {
+            camera_pos: [400.0, 120.0, 400.0],
+            camera_forward: [0.0, -1.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: MAX_LOD_LEVEL,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        });
+        streamer.wait_until_idle(&mut ev);
+        assert!(!streamer.is_desired_l0(target));
+        assert!(
+            streamer.collider().contains(target),
+            "视觉卸载时物理/交互仍在持有该块，绝不得回收碰撞几何"
+        );
+        assert!(Arc::ptr_eq(
+            streamer.shared_l0_geometry(target).unwrap(),
+            &visual_arc
+        ));
+
+        // 4. 释放射线需求不得误撤步行保活（ISQ-117）；再重取射线并释放步行，射线保活同样不受误撤。
+        streamer.clear_raycast_collision_demand();
+        assert_eq!(streamer.raycast_collision_retained_count(), 0);
+        assert!(streamer.is_l0_collision_retained(target));
+        assert!(streamer.collider().contains(target));
+        assert!(Arc::ptr_eq(
+            streamer.shared_l0_geometry(target).unwrap(),
+            &visual_arc
+        ));
+
+        let aim_again = streamer.raycast_aim([8.0, 7.0, 8.0], [0.0, -1.0, 0.0], 12.0);
+        assert_eq!(aim_again.readiness, AabbCollisionReadiness::Ready);
+        assert!(aim_again.hit.is_some());
+        streamer.clear_walk_collision_demand();
+        assert_eq!(streamer.walk_collision_retained_count(), 0);
+        assert!(streamer.is_l0_collision_retained(target));
+        assert!(streamer.collider().contains(target));
+
+        // 5. 全部物理/交互消费者均释放且视觉未持有时，立即回收碰撞几何。
+        streamer.clear_raycast_collision_demand();
+        assert!(!streamer.is_l0_collision_retained(target));
+        assert!(
+            !streamer.collider().contains(target),
+            "所有消费者释放后必须及时回收碰撞体避免常驻膨胀"
         );
     }
 }
