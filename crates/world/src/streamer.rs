@@ -2100,11 +2100,13 @@ impl WorldStreamer {
             Err(reason) => {
                 self.in_flight_gen.remove(&coord);
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
+                self.deliver_center_faulted_l0_into_pending(coord);
                 None
             }
         }
     }
 
+    /// 物化指定期望 L0 区块；若本次实际新装入非全不透明区块（需要列顶天光封顶检查），返回 `true`。
     fn materialize_desired_l0_chunk_for_edit(&mut self, coord: ChunkCoord) -> bool {
         if self.chunks.contains_key(&coord)
             || self.is_chunk_faulted(coord)
@@ -2123,13 +2125,14 @@ impl WorldStreamer {
         match loaded {
             Ok(data) => {
                 let summary = ChunkLightSummary::extract(&data, &self.content);
+                let needs_sky_roof = !summary.is_all_opaque();
                 let mut pending = std::mem::take(&mut self.pending_events);
                 let need_flush = self.install_loaded_l0_chunk(coord, data, summary, &mut pending);
                 if need_flush {
                     self.flush_ready_transitions(&mut pending);
                 }
                 self.pending_events = pending;
-                true
+                needs_sky_roof
             }
             Err(reason) => {
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
@@ -2221,7 +2224,8 @@ impl WorldStreamer {
             }
 
             // 仅当变更块涉及发光体或既有 RGB 光照时，提前物化其未加载期望 L0 3×3×3 邻域，
-            // 避免非发光编辑强行把冷邻块拖入 chunks，同时确保冷启动边界发光块点光直达邻块。
+            // 避免非发光编辑强行把冷邻块拖入 chunks，同时确保冷启动边界发光块点光直达邻块；
+            // 新物化的非全不透明邻块须并入 `sky_cols`，避免其上方 dy>=2 地表封顶未物化导致天光泄漏。
             for coord in emissive_centers {
                 for dz in -1_i64..=1 {
                     for dy in -1_i64..=1 {
@@ -2229,8 +2233,13 @@ impl WorldStreamer {
                             if dx == 0 && dy == 0 && dz == 0 {
                                 continue;
                             }
-                            if let Some(nb) = coord.offset(dx, dy, dz) {
-                                self.materialize_desired_l0_chunk_for_edit(nb);
+                            if let Some(nb) = coord.offset(dx, dy, dz)
+                                && self.materialize_desired_l0_chunk_for_edit(nb)
+                            {
+                                sky_cols
+                                    .entry((nb.x, nb.z))
+                                    .and_modify(|min_y| *min_y = (*min_y).min(nb.y))
+                                    .or_insert(nb.y);
                             }
                         }
                     }
@@ -14590,6 +14599,160 @@ mod tests {
             other => panic!("深岩挖空 1m 单元应产出 Dense 暗洞切片: {other:?}"),
         }
         assert!(!streamer.light.has_unpushed_tiles());
+    }
+
+    #[test]
+    fn cold_start_boundary_emissive_under_dy2_roof_pushes_point_light_without_sky_leak() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "verdantor_m8_33_dy2_roof_emissive_{}_{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let content = ContentRegistry::builtin_core_arc();
+        let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+        // base_height=70：y=0/y=1 为地下岩层，y=2（64..96）含 64..70 实心岩顶封盖，距编辑块 dy=+2。
+        let generator = TerrainGenerator::new(TerrainConfig {
+            seed: 17,
+            base_height: 70,
+            relief: 0.0,
+            sea_level: 0,
+            caves: false,
+        });
+
+        // 1. 预置贯通 (0,0,0)/(1,0,0)/(0,1,0)/(1,1,0) 的地下洞室（y=12..64 挖空，保留 y=64..70 完整地表封顶）。
+        {
+            let storage = Arc::new(
+                WorldStorage::create_new(
+                    &dir.0,
+                    crate::WorldMeta::with_seed(generator.config().seed),
+                )
+                .unwrap(),
+            );
+            let mut setup = WorldStreamer::with_storage(
+                generator,
+                StreamerConfig::default(),
+                Arc::clone(&storage),
+            )
+            .with_content(Arc::clone(&content));
+            let mut carve = Vec::new();
+            for z in 12..20_i64 {
+                for y in 12..64_i64 {
+                    for x in 26..38_i64 {
+                        carve.push((WorldVoxel::new(x, y, z), VoxelSample::AIR));
+                    }
+                }
+            }
+            let (out, _) = setup.commit_vdb_edits(&carve).unwrap();
+            assert!(out.modified_voxels > 0);
+            setup.shutdown().unwrap();
+        }
+
+        // 2. 冷启动空视图：chunks 为空，(0,0,0)..(1,2,0) 均为期望 L0 目标，首次在边界 x=30 放自发光方块。
+        let storage = Arc::new(WorldStorage::open_existing(&dir.0).unwrap());
+        let mut streamer = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_in_flight_gen: 16,
+                max_in_flight_mesh: 16,
+                unload_hysteresis: 0,
+                max_lod: MAX_LOD_LEVEL,
+            },
+            storage,
+        )
+        .with_content(content);
+
+        let view = LodViewParams::from_focus(
+            ChunkCoord::new(0, 1, 0),
+            3,
+            std::f32::consts::FRAC_PI_4,
+            720.0,
+            MAX_LOD_LEVEL,
+            LodQuality::High,
+        );
+        streamer.update_view(view);
+        assert!(
+            streamer.chunks().is_empty(),
+            "冷启动首次编辑前 chunks 必须为空"
+        );
+        let c0 = ChunkCoord::new(0, 0, 0);
+        let c1 = ChunkCoord::new(1, 0, 0);
+        let roof1 = ChunkCoord::new(1, 2, 0);
+        assert!(streamer.is_visual_l0_target(c0));
+        assert!(streamer.is_visual_l0_target(c1));
+        assert!(streamer.is_visual_l0_target(ChunkCoord::new(1, 1, 0)));
+        assert!(streamer.is_visual_l0_target(roof1));
+
+        let emit_out = streamer.edit_block([30, 16, 16], lantern);
+        assert_eq!(emit_out.modified_voxels, 1);
+        assert!(
+            streamer.chunks().contains_key(&roof1),
+            "新物化的非不透明邻块列必须回填 sky_cols 并在结算前物化 dy=+2 地表封顶 (1,2,0)"
+        );
+
+        let c0_tile = emit_out
+            .updated_lights
+            .iter()
+            .find(|t| t.coord == c0)
+            .expect("编辑块 (0,0,0) 必须同步推送点光切片");
+        assert!(
+            !c0_tile.has_skylight,
+            "地下洞室 (0,0,0) 有地表封顶，绝不得漏入天光"
+        );
+        match &c0_tile.data {
+            crate::LightTileData::Dense { rgba, .. } => {
+                assert!(
+                    rgba.chunks_exact(4).all(|px| px[3] == 0),
+                    "(0,0,0) 所有单元天光分量必须为 0"
+                );
+                // x=28, y=16, z=16 -> 光照格 (14, 8, 8)
+                let idx = 14 + 16 * (8 + 16 * 8);
+                let px = &rgba[idx * 4..idx * 4 + 4];
+                assert!(
+                    px[0] > 0 || px[1] > 0 || px[2] > 0,
+                    "(0,0,0) 洞室内必须含非零点光: {px:?}"
+                );
+            }
+            other => panic!("(0,0,0) 应为 Dense 点光切片: {other:?}"),
+        }
+
+        let c1_tile = emit_out
+            .updated_lights
+            .iter()
+            .find(|t| t.coord == c1)
+            .expect("+X 邻块 (1,0,0) 必须同步推送点光切片");
+        assert!(
+            !c1_tile.has_skylight,
+            "地下洞室 +X 邻块 (1,0,0) 在 dy=+2 地表封顶下绝不得漏入天光"
+        );
+        match &c1_tile.data {
+            crate::LightTileData::Dense { rgba, .. } => {
+                assert!(
+                    rgba.chunks_exact(4).all(|px| px[3] == 0),
+                    "+X 邻块 (1,0,0) 所有单元天光分量必须为 0（防 dy>=2 封顶漏扫）"
+                );
+                // x=32, y=16, z=16 -> 光照格 (0, 8, 8)
+                let idx = 16 * (8 + 16 * 8);
+                let px = &rgba[idx * 4..idx * 4 + 4];
+                assert!(
+                    px[0] > 0 || px[1] > 0 || px[2] > 0,
+                    "+X 邻块 (1,0,0) 毗邻洞室单元必须含非零点光: {px:?}"
+                );
+            }
+            other => panic!("+X 邻块 (1,0,0) 应为 Dense 点光切片: {other:?}"),
+        }
+        assert!(!streamer.light.has_unpushed_tiles());
+        streamer.shutdown().unwrap();
     }
 
     #[test]
