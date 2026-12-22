@@ -118,6 +118,19 @@ const fn face_is_pos(face: TransitionFace) -> bool {
 }
 
 #[inline]
+const fn offset_to_face(dx: i64, dy: i64, dz: i64) -> Option<TransitionFace> {
+    match (dx, dy, dz) {
+        (-1, 0, 0) => Some(TransitionFace::NegX),
+        (1, 0, 0) => Some(TransitionFace::PosX),
+        (0, -1, 0) => Some(TransitionFace::NegY),
+        (0, 1, 0) => Some(TransitionFace::PosY),
+        (0, 0, -1) => Some(TransitionFace::NegZ),
+        (0, 0, 1) => Some(TransitionFace::PosZ),
+        _ => None,
+    }
+}
+
+#[inline]
 fn lod_voxel_span_i128(lod: LodCoord) -> Option<([i128; 3], i128, i128)> {
     let origin = lod.origin_voxel()?;
     let step = 1_i128 << lod.level;
@@ -715,7 +728,7 @@ pub struct WorldStreamer {
     ready_mesh: HashSet<ChunkCoord>,
     in_flight_mesh: HashMap<ChunkCoord, InFlightL0Mesh>,
     pending_lod: Vec<(i128, LodCoord)>,
-    in_flight_lod: HashMap<LodCoord, (u64, TransitionSpec)>,
+    in_flight_lod: HashMap<LodCoord, (u64, TransitionSpec, Option<u64>)>,
     delivered: [HashSet<ChunkCoord>; LOD_LEVEL_COUNT],
     delivered_lod_specs: HashMap<LodCoord, TransitionSpec>,
     delivered_non_empty_lod: HashSet<LodCoord>,
@@ -724,6 +737,8 @@ pub struct WorldStreamer {
     hysteresis_l0: HashSet<ChunkCoord>,
     staged_meshes: HashMap<LodCoord, Arc<SurfaceGeometry>>,
     staged_lod_specs: HashMap<LodCoord, TransitionSpec>,
+    /// 记录暂存粗块网格构建时对应的内容刷新版本，保证未交付的内容刷新义务在派发、撤回与暂存期间绝不丢失。
+    staged_lod_refresh_revs: HashMap<LodCoord, u64>,
     stale_delivered: HashSet<LodCoord>,
     pending_events: Vec<WorldEvent>,
     collider: WorldCollider,
@@ -799,6 +814,7 @@ impl WorldStreamer {
             hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
             staged_lod_specs: HashMap::new(),
+            staged_lod_refresh_revs: HashMap::new(),
             stale_delivered: HashSet::new(),
             pending_events: Vec::new(),
             collider: WorldCollider::new(),
@@ -1007,6 +1023,7 @@ impl WorldStreamer {
         self.pending_swap_unloaded_non_empty.clear();
         self.staged_meshes.clear();
         self.staged_lod_specs.clear();
+        self.staged_lod_refresh_revs.clear();
         self.stale_delivered.clear();
         self.pending_light_dirty.clear();
         self.pending_events.clear();
@@ -2795,6 +2812,7 @@ impl WorldStreamer {
                         // 维持 delivered_lod_specs 移除后的换批栅栏并确保刷新任务在队列中。
                         self.staged_meshes.remove(&lod);
                         self.staged_lod_specs.remove(&lod);
+                        self.staged_lod_refresh_revs.remove(&lod);
                         if !self.in_flight_lod.contains_key(&lod)
                             && !self.pending_lod.iter().any(|&(_, c)| c == lod)
                         {
@@ -2805,6 +2823,7 @@ impl WorldStreamer {
                     } else if !self.in_flight_lod.contains_key(&lod) {
                         self.staged_meshes.insert(lod, geom);
                         self.staged_lod_specs.insert(lod, spec);
+                        self.staged_lod_refresh_revs.remove(&lod);
                     }
                 }
                 continue;
@@ -2862,6 +2881,7 @@ impl WorldStreamer {
                 if self.lod_overlay.has_refresh(lod) {
                     self.staged_meshes.remove(&lod);
                     self.staged_lod_specs.remove(&lod);
+                    self.staged_lod_refresh_revs.remove(&lod);
                     if !self.in_flight_lod.contains_key(&lod)
                         && !self.pending_lod.iter().any(|&(_, c)| c == lod)
                     {
@@ -2872,6 +2892,7 @@ impl WorldStreamer {
                 } else if !self.in_flight_lod.contains_key(&lod) {
                     self.staged_meshes.insert(lod, geom);
                     self.staged_lod_specs.insert(lod, spec);
+                    self.staged_lod_refresh_revs.remove(&lod);
                 }
             }
         }
@@ -3171,6 +3192,16 @@ impl WorldStreamer {
         let Some(view) = self.view else {
             return false;
         };
+        // 先为全部受本次编辑影响的粗节点立好内容刷新义务并失效旧暂存/在途任务，再执行切面协调，
+        // 避免 reconcile_view_inner 在刷新义务尚未登记前按编辑后权威体素抢先原地晋升旧非空接缝的 spec。
+        for &lod in &affected {
+            self.in_flight_lod.remove(&lod);
+            if self.staged_meshes.remove(&lod).is_some() {
+                self.staged_lod_specs.remove(&lod);
+                self.staged_lod_refresh_revs.remove(&lod);
+            }
+            let _ = self.lod_overlay.mark_refresh(lod);
+        }
         if coverage_changed {
             // 先更新切面与队列，暂缓后台异步派发，避免与随后的同步编辑构建并发重算同一新版本。
             self.reconcile_view_inner(view, true, false);
@@ -3179,14 +3210,12 @@ impl WorldStreamer {
         let mut queued = 0_usize;
         for lod in affected {
             if !self.is_desired(lod) {
+                self.lod_overlay.clear_refresh(lod);
                 continue;
             }
-            self.in_flight_lod.remove(&lod);
-            if self.staged_meshes.remove(&lod).is_some() {
-                self.staged_lod_specs.remove(&lod);
-            }
-            let _ = self.lod_overlay.mark_refresh(lod);
-            if !self.pending_lod.iter().any(|&(_, c)| c == lod) {
+            if !self.in_flight_lod.contains_key(&lod)
+                && !self.pending_lod.iter().any(|&(_, c)| c == lod)
+            {
                 self.pending_lod.push((world_distance_sq(center, lod), lod));
                 queued += 1;
             }
@@ -3687,6 +3716,7 @@ impl WorldStreamer {
                 self.in_flight_lod.remove(&lod);
                 self.staged_meshes.remove(&lod);
                 self.staged_lod_specs.remove(&lod);
+                self.staged_lod_refresh_revs.remove(&lod);
                 self.lod_overlay.clear_refresh(lod);
                 if self.is_delivered(lod) {
                     let has_replacement = self.find_desired_ancestor(lod).is_some()
@@ -3828,7 +3858,9 @@ impl WorldStreamer {
                 *dist2 = world_distance_sq(focus_chunk, *lod);
                 true
             } else {
-                lod_overlay.clear_refresh(*lod);
+                if !lod_tree.is_desired(*lod) {
+                    lod_overlay.clear_refresh(*lod);
+                }
                 false
             }
         });
@@ -3946,6 +3978,7 @@ impl WorldStreamer {
             for lod in stale_staged {
                 self.staged_meshes.remove(&lod);
                 self.staged_lod_specs.remove(&lod);
+                self.staged_lod_refresh_revs.remove(&lod);
                 let spec = self.lod_tree.transition_spec(lod);
                 self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, &mut flushed);
             }
@@ -3953,7 +3986,7 @@ impl WorldStreamer {
             let stale_in_flight: Vec<LodCoord> = self
                 .in_flight_lod
                 .iter()
-                .filter_map(|(&lod, &(_, old_spec))| {
+                .filter_map(|(&lod, &(_, old_spec, _))| {
                     if self.is_desired(lod) && self.lod_tree.transition_spec(lod) != old_spec {
                         Some(lod)
                     } else {
@@ -4361,7 +4394,12 @@ impl WorldStreamer {
                 geometry,
                 faulted,
             } => {
-                if self.in_flight_lod.get(&coord) != Some(&(ticket, spec)) {
+                let Some(&(in_flight_ticket, in_flight_spec, job_refresh_rev)) =
+                    self.in_flight_lod.get(&coord)
+                else {
+                    return false;
+                };
+                if in_flight_ticket != ticket || in_flight_spec != spec {
                     return false;
                 }
                 self.in_flight_lod.remove(&coord);
@@ -4369,14 +4407,29 @@ impl WorldStreamer {
                 for (fc, reason) in faulted {
                     self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
                 }
+                let current_refresh_rev = self.lod_overlay.refresh_rev(coord);
+                if current_refresh_rev.is_some() && current_refresh_rev != job_refresh_rev {
+                    if self.is_desired(coord) && !self.pending_lod.iter().any(|&(_, c)| c == coord)
+                    {
+                        self.pending_lod
+                            .push((world_distance_sq(self.focus_chunk, coord), coord));
+                        self.pending_lod
+                            .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+                    }
+                    return false;
+                }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                 if !has_faulted {
                     self.mesh_cache.insert(coord, spec, Arc::clone(&geom));
                 }
-                if !self.is_desired(coord) || self.lod_tree.transition_spec(coord) != spec {
+                if !self.is_desired(coord) {
+                    self.lod_overlay.clear_refresh(coord);
                     return false;
                 }
-                self.deliver_lod_mesh(coord, spec, geom, events)
+                if self.lod_tree.transition_spec(coord) != spec {
+                    return false;
+                }
+                self.deliver_lod_mesh(coord, spec, job_refresh_rev, geom, events)
             }
         }
     }
@@ -4409,7 +4462,7 @@ impl WorldStreamer {
         if !self.lod_overlay.has_refresh(lod)
             && let Some(geom) = self.mesh_cache.get(lod, spec)
         {
-            let _ = self.deliver_lod_mesh(lod, spec, geom, events);
+            let _ = self.deliver_lod_mesh(lod, spec, None, geom, events);
         } else if !self.in_flight_lod.contains_key(&lod)
             && !self.pending_lod.iter().any(|&(_, c)| c == lod)
         {
@@ -4422,6 +4475,7 @@ impl WorldStreamer {
         &mut self,
         lod: LodCoord,
         spec: TransitionSpec,
+        refresh_rev: Option<u64>,
         geom: Arc<SurfaceGeometry>,
         events: &mut Vec<WorldEvent>,
     ) -> bool {
@@ -4432,12 +4486,19 @@ impl WorldStreamer {
             if self.is_desired(lod) {
                 self.stale_delivered.remove(&lod);
             }
+            self.lod_overlay
+                .complete_refresh_if_matches(lod, refresh_rev);
             self.push_mesh_ready_event(lod, geom, events);
             self.unload_stale_descendants(lod, events);
             return false;
         }
         self.staged_meshes.insert(lod, geom);
         self.staged_lod_specs.insert(lod, spec);
+        if let Some(rev) = refresh_rev {
+            self.staged_lod_refresh_revs.insert(lod, rev);
+        } else {
+            self.staged_lod_refresh_revs.remove(&lod);
+        }
         true
     }
 
@@ -4552,6 +4613,7 @@ impl WorldStreamer {
                     if !self.is_desired(lod) {
                         self.staged_meshes.remove(&lod);
                         self.staged_lod_specs.remove(&lod);
+                        self.staged_lod_refresh_revs.remove(&lod);
                         if lod.level == 0 {
                             self.release_visual_l0_geometry(lod.coord);
                         }
@@ -4581,8 +4643,21 @@ impl WorldStreamer {
                     } else if self.needs_delivered_spec_update(lod) {
                         TransitionAction::UpdateSpec(lod)
                     } else {
-                        self.staged_meshes.remove(&lod);
+                        let is_fresh_refresh = lod.level > 0
+                            && self.lod_overlay.has_refresh(lod)
+                            && self.is_staged_lod_content_current(lod);
+                        let staged_geom = self.staged_meshes.remove(&lod);
                         self.staged_lod_specs.remove(&lod);
+                        let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
+                        if is_fresh_refresh && let Some(geom) = staged_geom {
+                            self.stale_delivered.remove(&lod);
+                            self.lod_overlay
+                                .complete_refresh_if_matches(lod, staged_refresh_rev);
+                            self.push_mesh_ready_event(lod, geom, events);
+                            self.unload_stale_descendants(lod, events);
+                            scratch.known_blocked.clear();
+                            progressed = true;
+                        }
                         continue;
                     };
                     if self.try_release_cluster(act, &stale_ancestors, &mut scratch, events) {
@@ -4638,10 +4713,15 @@ impl WorldStreamer {
                     }
                     if let Some(geom) = self.staged_meshes.remove(&lod) {
                         let staged_spec = self.staged_lod_specs.remove(&lod);
+                        let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
                         self.stale_delivered.remove(&lod);
                         self.insert_delivered(lod);
                         if let Some(spec) = staged_spec {
                             self.delivered_lod_specs.insert(lod, spec);
+                        }
+                        if lod.level > 0 {
+                            self.lod_overlay
+                                .complete_refresh_if_matches(lod, staged_refresh_rev);
                         }
                         self.push_mesh_ready_event(lod, geom, &mut batch_events);
                         if matches!(act, TransitionAction::Deliver(_)) {
@@ -4773,6 +4853,14 @@ impl WorldStreamer {
         }
     }
 
+    #[inline]
+    fn is_staged_lod_content_current(&self, lod: LodCoord) -> bool {
+        match self.lod_overlay.refresh_rev(lod) {
+            None => true,
+            Some(rev) => self.staged_lod_refresh_revs.get(&lod) == Some(&rev),
+        }
+    }
+
     fn is_action_locally_ready(&self, act: TransitionAction) -> bool {
         match act {
             TransitionAction::Refine(anc) => {
@@ -4786,14 +4874,14 @@ impl WorldStreamer {
                     && if lod.level == 0 {
                         self.is_staged_l0_valid(lod.coord)
                     } else {
-                        !self.lod_overlay.has_refresh(lod)
+                        self.is_staged_lod_content_current(lod)
                             && self.staged_lod_specs.get(&lod).copied()
                                 == Some(self.lod_tree.transition_spec(lod))
                     }
             }
             TransitionAction::UpdateSpec(lod) => {
                 self.needs_delivered_spec_update(lod)
-                    && !self.lod_overlay.has_refresh(lod)
+                    && self.is_staged_lod_content_current(lod)
                     && self.staged_meshes.contains_key(&lod)
                     && self.staged_lod_specs.get(&lod).copied()
                         == Some(self.lod_tree.transition_spec(lod))
@@ -4878,13 +4966,13 @@ impl WorldStreamer {
                 && nb_anc.level > leaf.level
                 && self.is_desired(nb_anc)
                 && self.needs_delivered_spec_update(nb_anc)
-                && !self.is_delivered_spec_update_boundary_free(nb_anc)
+                && !self.is_delivered_spec_face_update_boundary_free(nb_anc, opposite_face(face))
             {
                 push_dep(TransitionAction::UpdateSpec(nb_anc));
             }
             if leaf_spec.neighbor_faces[face.index()] != 0
                 && self.needs_delivered_spec_update(nb_same)
-                && !self.is_delivered_spec_update_boundary_free(nb_same)
+                && !self.is_delivered_spec_face_update_boundary_free(nb_same, opposite_face(face))
             {
                 push_dep(TransitionAction::UpdateSpec(nb_same));
             }
@@ -4997,6 +5085,7 @@ impl WorldStreamer {
         self.delivered_lod_specs.insert(lod, new_spec);
         self.staged_meshes.remove(&lod);
         self.staged_lod_specs.remove(&lod);
+        self.staged_lod_refresh_revs.remove(&lod);
         self.in_flight_lod.remove(&lod);
         self.pending_lod.retain(|&(_, c)| c != lod);
         true
@@ -5073,11 +5162,40 @@ impl WorldStreamer {
                             continue;
                         }
                         if self.is_desired(nb_cov) {
-                            if self.needs_delivered_spec_update(nb_cov)
-                                && !self.is_delivered_spec_update_boundary_free(nb_cov)
-                            {
-                                safe = false;
-                                return;
+                            // 仅检验 m 裂开对同层邻居 nb_cov 实际触及的共享面或共享棱的 spec 变化：
+                            // 更粗的 nb_cov（nb_cov.level > m.level）由同层父节点或既有裂开状态独立覆盖，
+                            // 共角邻居（3 轴均非零）不影响 TransitionSpec，均不因无关远端面变化错误拦截退场。
+                            if nb_cov.level == m.level && self.needs_delivered_spec_update(nb_cov) {
+                                let mut faces_to_m = [TransitionFace::NegX; 3];
+                                let mut count = 0_usize;
+                                if let Some(f) = offset_to_face(-dx, 0, 0) {
+                                    faces_to_m[count] = f;
+                                    count += 1;
+                                }
+                                if let Some(f) = offset_to_face(0, -dy, 0) {
+                                    faces_to_m[count] = f;
+                                    count += 1;
+                                }
+                                if let Some(f) = offset_to_face(0, 0, -dz) {
+                                    faces_to_m[count] = f;
+                                    count += 1;
+                                }
+                                let boundary_free = match count {
+                                    1 => self.is_delivered_spec_face_update_boundary_free(
+                                        nb_cov,
+                                        faces_to_m[0],
+                                    ),
+                                    2 => self.is_delivered_spec_edge_update_boundary_free(
+                                        nb_cov,
+                                        faces_to_m[0],
+                                        faces_to_m[1],
+                                    ),
+                                    _ => true,
+                                };
+                                if !boundary_free {
+                                    safe = false;
+                                    return;
+                                }
                             }
                         } else if !self.is_contact_boundary_surface_free(m, nb_cov) {
                             safe = false;
@@ -5111,11 +5229,135 @@ impl WorldStreamer {
         if !self.needs_delivered_spec_update(nb) {
             return true;
         }
+        if self.delivered_non_empty_lod.contains(&nb) && self.lod_overlay.has_refresh(nb) {
+            return false;
+        }
         let Some(&old_spec) = self.delivered_lod_specs.get(&nb) else {
             return false;
         };
         let new_spec = self.lod_tree.transition_spec(nb);
         self.is_transition_spec_change_surface_free(nb, old_spec, new_spec)
+    }
+
+    /// 精准判定已在屏粗节点 `nb` 在指定单面 `face`（含该面关联棱位）上的 `TransitionSpec` 变更是否权威无表面，
+    /// 避免被 `nb` 其余无关远端面的待更新 `spec` 误拦。
+    fn is_delivered_spec_face_update_boundary_free(
+        &self,
+        nb: LodCoord,
+        face: TransitionFace,
+    ) -> bool {
+        if nb.level == 0 || !self.needs_delivered_spec_update(nb) {
+            return true;
+        }
+        if self.delivered_non_empty_lod.contains(&nb) && self.lod_overlay.has_refresh(nb) {
+            return false;
+        }
+        let Some(&old_spec) = self.delivered_lod_specs.get(&nb) else {
+            return false;
+        };
+        let new_spec = self.lod_tree.transition_spec(nb);
+        if old_spec == new_spec {
+            return true;
+        }
+        if ((old_spec.faces ^ new_spec.faces) & face.bit()) != 0 {
+            let Some((min_v, max_excl_v)) = transition_face_influence_box(nb, face) else {
+                return false;
+            };
+            return self.is_authoritative_box_uniform_surface_free(min_v, max_excl_v);
+        }
+        let active_faces = old_spec.faces | new_spec.faces;
+        if active_faces == 0 {
+            return true;
+        }
+        let f_axis = face_axis(face);
+        let nf_on_face_diff =
+            old_spec.neighbor_faces[face.index()] ^ new_spec.neighbor_faces[face.index()];
+        for perp in TransitionFace::ALL {
+            if face_axis(perp) == f_axis {
+                continue;
+            }
+            let edge_via_face_changed = (nf_on_face_diff & perp.bit() & active_faces) != 0;
+            let edge_via_perp_changed = ((old_spec.neighbor_faces[perp.index()]
+                ^ new_spec.neighbor_faces[perp.index()])
+                & face.bit()
+                & active_faces)
+                != 0;
+            if edge_via_face_changed {
+                let Some((min_v, max_excl_v)) = transition_edge_influence_box(nb, perp, face)
+                else {
+                    return false;
+                };
+                if !self.is_authoritative_box_uniform_surface_free(min_v, max_excl_v) {
+                    return false;
+                }
+            }
+            if edge_via_perp_changed {
+                let Some((min_v, max_excl_v)) = transition_edge_influence_box(nb, face, perp)
+                else {
+                    return false;
+                };
+                if !self.is_authoritative_box_uniform_surface_free(min_v, max_excl_v) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// 精准判定已在屏粗节点 `nb` 在共享棱 `(face_a, face_b)` 上的 `TransitionSpec` 棱位变更是否权威无表面，
+    /// 避免共棱对角邻居因自身无关面的 `spec` 更新错误否决本侧空祖先退场。
+    fn is_delivered_spec_edge_update_boundary_free(
+        &self,
+        nb: LodCoord,
+        face_a: TransitionFace,
+        face_b: TransitionFace,
+    ) -> bool {
+        if nb.level == 0 || !self.needs_delivered_spec_update(nb) {
+            return true;
+        }
+        if self.delivered_non_empty_lod.contains(&nb) && self.lod_overlay.has_refresh(nb) {
+            return false;
+        }
+        let Some(&old_spec) = self.delivered_lod_specs.get(&nb) else {
+            return false;
+        };
+        let new_spec = self.lod_tree.transition_spec(nb);
+        if old_spec == new_spec {
+            return true;
+        }
+        let active_faces = old_spec.faces | new_spec.faces;
+        if active_faces == 0 {
+            return true;
+        }
+        let edge_a_changed = ((old_spec.neighbor_faces[face_b.index()]
+            ^ new_spec.neighbor_faces[face_b.index()])
+            & face_a.bit()
+            & active_faces)
+            != 0;
+        let edge_b_changed = ((old_spec.neighbor_faces[face_a.index()]
+            ^ new_spec.neighbor_faces[face_a.index()])
+            & face_b.bit()
+            & active_faces)
+            != 0;
+        if edge_a_changed {
+            let Some((min_v, max_excl_v)) = transition_edge_influence_box(nb, face_a, face_b)
+            else {
+                return false;
+            };
+            if !self.is_authoritative_box_uniform_surface_free(min_v, max_excl_v) {
+                return false;
+            }
+        }
+        if edge_b_changed {
+            let Some((min_v, max_excl_v)) = transition_edge_influence_box(nb, face_b, face_a)
+            else {
+                return false;
+            };
+            if !self.is_authoritative_box_uniform_surface_free(min_v, max_excl_v) {
+                return false;
+            }
+        }
+        true
     }
 
     fn is_transition_spec_change_surface_free(
@@ -5354,10 +5596,15 @@ impl WorldStreamer {
             }
             if let Some(geom) = self.staged_meshes.remove(&lod) {
                 let staged_spec = self.staged_lod_specs.remove(&lod);
+                let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
                 self.stale_delivered.remove(&lod);
                 self.insert_delivered(lod);
                 if let Some(spec) = staged_spec {
                     self.delivered_lod_specs.insert(lod, spec);
+                }
+                if lod.level > 0 {
+                    self.lod_overlay
+                        .complete_refresh_if_matches(lod, staged_refresh_rev);
                 }
                 self.push_mesh_ready_event(lod, geom, events);
                 self.unload_stale_descendants_tracked(lod, events, unloaded_non_empty);
@@ -5457,7 +5704,7 @@ impl WorldStreamer {
             return self.is_delivered(lod)
                 || (self.staged_meshes.contains_key(&lod)
                     && if lod.level > 0 {
-                        !self.lod_overlay.has_refresh(lod)
+                        self.is_staged_lod_content_current(lod)
                     } else {
                         self.is_staged_l0_valid(lod.coord)
                     })
@@ -5772,13 +6019,21 @@ impl WorldStreamer {
             if !self.is_desired(coord) || self.in_flight_lod.contains_key(&coord) {
                 continue;
             }
-            let force_refresh = self.lod_overlay.take_refresh(coord);
+            let refresh_rev = self.lod_overlay.refresh_rev(coord);
+            let force_refresh = refresh_rev.is_some();
             let spec = self.lod_tree.transition_spec(coord);
             let needs_spec_remesh =
                 self.is_delivered(coord) && self.delivered_lod_specs.get(&coord) != Some(&spec);
+            let has_current_staged = self.staged_meshes.contains_key(&coord)
+                && self.staged_lod_specs.get(&coord) == Some(&spec)
+                && self.is_staged_lod_content_current(coord);
+            if has_current_staged {
+                continue;
+            }
             if force_refresh {
                 self.staged_meshes.remove(&coord);
                 self.staged_lod_specs.remove(&coord);
+                self.staged_lod_refresh_revs.remove(&coord);
             } else if (self.is_delivered(coord) && !needs_spec_remesh)
                 || self.staged_meshes.contains_key(&coord)
             {
@@ -5786,7 +6041,8 @@ impl WorldStreamer {
             }
             self.next_ticket += 1;
             let ticket = self.next_ticket;
-            self.in_flight_lod.insert(coord, (ticket, spec));
+            self.in_flight_lod
+                .insert(coord, (ticket, spec, refresh_rev));
             dispatched_lod += 1;
             let generator = self.generator;
             let overlay_job = self
@@ -15863,5 +16119,326 @@ mod tests {
             assert!(streamer.is_delivered(target_lod) && !streamer.is_delivered(anc));
             assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
         }
+    }
+
+    #[test]
+    fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig {
+            base_height: -64,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 1,
+        };
+        let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
+        let view = LodViewParams {
+            camera_pos: [-16.0, 8_008.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 180.0,
+            max_lod: 1,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        streamer.update_view(view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
+        let nb_b = LodCoord::new(1, ChunkCoord::new(1, 250, 0));
+        assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
+        assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
+        assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+        assert!(!streamer.delivered_non_empty_lod.contains(&nb_b));
+
+        // 第一笔编辑落入粗节点 B 内部且远离 NegX 边界，触发 B 派发刷新任务（暂不 poll）。
+        let outcome1 = streamer.edit_block([100, 16_016, 16], brick);
+        assert_eq!(outcome1.modified_voxels, 1);
+        assert!(
+            streamer.in_flight_lod.contains_key(&nb_b),
+            "前置条件：第一笔编辑后 B 必须已派发进入 in_flight_lod"
+        );
+        assert!(
+            streamer.lod_overlay.has_refresh(nb_b),
+            "派发后台刷新任务后，未交付前不得提前消费粗节点 B 的内容刷新义务"
+        );
+
+        // 不调用 poll，连续在左邻空祖先 A 内远离共享面处放首砖：
+        // A 裂开并应 1 帧交付首砖，同时 B 的 NegX 边界虽全空，但因 B 尚有未交付内容刷新义务，
+        // 严禁零拷贝晋升 B 并删除其刷新任务。
+        let target_a_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
+        let outcome2 = streamer.edit_block([12, 16_016, 16], brick);
+        assert_eq!(outcome2.modified_voxels, 1);
+        assert!(
+            outcome2
+                .updated_meshes
+                .iter()
+                .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
+            "A 的空域首砖仍应 1 帧原子上屏"
+        );
+        assert!(!streamer.is_delivered(anc_a));
+        assert!(
+            streamer.lod_overlay.has_refresh(nb_b),
+            "第二笔编辑触发 spec 变化后，B 的第一笔内容刷新义务仍必须保留"
+        );
+        assert!(
+            streamer.needs_delivered_spec_update(nb_b),
+            "含未交付内容刷新义务的 B 严禁被零拷贝晋升抹除 spec 更新"
+        );
+
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(!streamer.lod_overlay.has_refresh(nb_b));
+        assert_ne!(
+            streamer.delivered_lod_specs[&nb_b].faces & TransitionFace::NegX.bit(),
+            0,
+            "收敛后 B 必须完成 NegX 过渡面更新"
+        );
+        assert!(
+            streamer.delivered_non_empty_lod.contains(&nb_b),
+            "收敛后 B 必须交付包含第一笔编辑的非空网格，严禁丢刷新变空"
+        );
+        let mut last_b_non_empty = false;
+        for e in &ev {
+            match e {
+                WorldEvent::MeshReady { coord, geometry } if *coord == nb_b => {
+                    last_b_non_empty = !geometry.is_empty();
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, geometry) in &batch.install {
+                        if *coord == nb_b {
+                            last_b_non_empty = !geometry.is_empty();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            last_b_non_empty,
+            "流式事件流中 B 最终交付给渲染层的网格必须非空"
+        );
+        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    }
+
+    #[test]
+    fn clearing_non_empty_cross_boundary_seam_under_single_slot_swaps_atomically() {
+        let generator = TerrainGenerator::new(TerrainConfig {
+            base_height: -64,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 1,
+        };
+        let mut streamer = WorldStreamer::new(generator, cfg);
+        let view = LodViewParams {
+            camera_pos: [-16.0, 8_008.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 180.0,
+            max_lod: 1,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        streamer.update_view(view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
+        let nb_b = LodCoord::new(1, ChunkCoord::new(1, 250, 0));
+        let seam_l0 = LodCoord::l0(ChunkCoord::new(1, 500, 0));
+
+        // 在 B 紧贴共享面 x=64..68 批量填实自然体并等稳：A 裂开（seam_l0 绘出左半边曲面），B 激活 NegX 且非空。
+        let natural_solid = VoxelSample {
+            natural: NaturalSample::saturated(NaturalId(1)),
+            ..VoxelSample::AIR
+        };
+        let mut fill_edits = Vec::new();
+        for z in 16..24_i64 {
+            for y in 16_016..16_024_i64 {
+                for x in 64..68_i64 {
+                    fill_edits.push((WorldVoxel::new(x, y, z), natural_solid));
+                }
+            }
+        }
+        let (_out, undo) = streamer.commit_vdb_edits(&fill_edits).unwrap();
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+
+        assert!(streamer.is_desired(seam_l0) && streamer.is_delivered(seam_l0));
+        assert!(!streamer.is_delivered(anc_a));
+        assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
+        assert!(
+            streamer.delivered_non_empty_lod.contains(&nb_b),
+            "前置条件：B 必须在屏非空"
+        );
+        assert_ne!(
+            streamer.delivered_lod_specs[&nb_b].faces & TransitionFace::NegX.bit(),
+            0,
+            "前置条件：B 必须已激活 NegX 过渡面"
+        );
+
+        // 切到单构网槽，整批撤销清空该自然体接缝：
+        // B 严禁按编辑后全空抢先零拷贝晋升，必须与 A 的粗化换挡在同一原子 MeshSwap 中同步退场。
+        streamer.set_in_flight_limits(1, 1);
+        let undo_out = streamer.apply_vdb_undo(undo).unwrap();
+        assert_eq!(undo_out.modified_voxels, fill_edits.len());
+        assert!(
+            streamer.lod_overlay.has_refresh(nb_b),
+            "撤销清空旧非空接缝后，B 必须保留未交付刷新义务"
+        );
+        assert!(
+            streamer.needs_delivered_spec_update(nb_b),
+            "B 在旧非空过渡网格仍停在屏上时严禁原地改标 spec，避免将 A 粗化与 B 清空拆批"
+        );
+
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+
+        let mut saw_atomic_joint_swap = false;
+        let mut saw_split_a_or_b = false;
+        for e in &ev {
+            match e {
+                WorldEvent::MeshSwap(batch) => {
+                    let unloads_seam_l0 = batch.unload.contains(&seam_l0);
+                    let installs_a = batch.install.iter().any(|(c, _)| *c == anc_a);
+                    let installs_b_empty = batch
+                        .install
+                        .iter()
+                        .any(|(c, g)| *c == nb_b && g.is_empty());
+                    if unloads_seam_l0 || installs_a || installs_b_empty {
+                        if unloads_seam_l0 && installs_a && installs_b_empty {
+                            saw_atomic_joint_swap = true;
+                        } else {
+                            saw_split_a_or_b = true;
+                        }
+                    }
+                }
+                WorldEvent::MeshReady { coord, .. } if *coord == anc_a || *coord == nb_b => {
+                    saw_split_a_or_b = true;
+                }
+                WorldEvent::MeshUnloaded(coord) if *coord == seam_l0 => {
+                    saw_split_a_or_b = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_atomic_joint_swap,
+            "A 粗化卸载旧 L0 残面与 B 刷新清空旧过渡面必须落在同一个原子 MeshSwap 批次"
+        );
+        assert!(
+            !saw_split_a_or_b,
+            "单构网槽下清空旧非空接缝严禁把 A 粗化与 B 刷新拆成两批产生半边残面"
+        );
+        assert!(streamer.is_delivered(anc_a) && !streamer.delivered_non_empty_lod.contains(&anc_a));
+        assert!(streamer.is_delivered(nb_b) && !streamer.delivered_non_empty_lod.contains(&nb_b));
+        assert_eq!(streamer.delivered_lod_specs[&nb_b], TransitionSpec::NONE);
+        assert!(!streamer.lod_overlay.has_refresh(nb_b));
+        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    }
+
+    #[test]
+    fn diagonal_neighbor_unrelated_face_spec_update_does_not_block_empty_ancestor_first_brick() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig {
+            base_height: -64,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 1,
+        };
+        let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
+        let initial_view = LodViewParams {
+            camera_pos: [-48.0, 8_008.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 180.0,
+            max_lod: 1,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        streamer.update_view(initial_view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
+        let far_front = LodCoord::new(1, ChunkCoord::new(0, 250, 1));
+        let nb_diag = LodCoord::new(1, ChunkCoord::new(1, 250, 1));
+
+        // 远端 (63, 16016, 120) 位于 L1(0, 250, 1) 内，贴近 nb_diag 的 NegX 面远端（远离共享棱 z=64）。
+        let _ = streamer.edit_block([63, 16_016, 120], brick);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+
+        assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
+        assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+        assert!(streamer.is_desired(far_front) && streamer.is_delivered(far_front));
+        assert!(streamer.is_desired(nb_diag) && streamer.is_delivered(nb_diag));
+        assert_eq!(streamer.delivered_lod_specs[&nb_diag], TransitionSpec::NONE);
+
+        // 暂停视觉异步派发，把相机移至 (-1, 8008, 8)：far_front 裂开使 nb_diag 的无关 NegX 面进入待更新 spec 状态，
+        // 而 A 与 nb_diag 仅共 (NegX, NegZ) 棱且该棱带完全为空。
+        streamer.set_in_flight_limits(0, 0);
+        let moved_view = LodViewParams {
+            camera_pos: [-1.0, 8_008.0, 8.0],
+            ..initial_view
+        };
+        streamer.update_view(moved_view);
+
+        assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
+        assert!(!streamer.is_desired(far_front));
+        assert!(streamer.needs_delivered_spec_update(nb_diag));
+        assert!(
+            !streamer.is_delivered_spec_update_boundary_free(nb_diag),
+            "前置条件：nb_diag 的 NegX 远端面因 (63,16016,120) 砖块整体非无表面"
+        );
+
+        // 在 A 内远离任何共享面与棱角的 (12, 16016, 16) 放首砖：
+        // A 与 nb_diag 的共享棱带全空，A 必须顺利退场且首砖当帧同步交付，不得被 nb_diag 无关 NegX 面误拦。
+        let target_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
+        let outcome = streamer.edit_block([12, 16_016, 16], brick);
+        assert_eq!(outcome.modified_voxels, 1);
+        assert!(
+            outcome
+                .updated_meshes
+                .iter()
+                .any(|(c, g)| *c == target_lod && !g.is_empty()),
+            "对角邻居无关面的待更新 spec 不得误拦全空共棱的空祖先首砖 1 帧上屏"
+        );
+        assert!(streamer.is_delivered(target_lod));
+        assert!(!streamer.staged_meshes.contains_key(&target_lod));
+        assert!(!streamer.is_delivered(anc_a));
+
+        // 恢复派发并等待其余远端更新收敛，验证最终零滞留且 nb_diag 完整更新 NegX 面与共享棱位。
+        streamer.set_in_flight_limits(8, 8);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        let final_diag_spec = streamer.delivered_lod_specs[&nb_diag];
+        assert_ne!(final_diag_spec.faces & TransitionFace::NegX.bit(), 0);
+        assert_ne!(
+            final_diag_spec.neighbor_faces[TransitionFace::NegZ.index()]
+                & TransitionFace::NegX.bit(),
+            0
+        );
+        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
     }
 }

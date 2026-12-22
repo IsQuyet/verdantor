@@ -32,7 +32,8 @@ pub(crate) struct LodOverlay {
     dirty_axis_coords: [BTreeMap<i64, usize>; 3],
     lod_to_dirty: HashMap<LodCoord, Vec<ChunkCoord>>,
     chunk_cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
-    refresh_pending: HashSet<LodCoord>,
+    refresh_pending: HashMap<LodCoord, u64>,
+    next_refresh_rev: u64,
     max_registered_lod: u8,
 }
 
@@ -96,19 +97,36 @@ impl LodOverlay {
     }
 
     #[inline]
-    pub(crate) fn mark_refresh(&mut self, lod: LodCoord) -> bool {
-        self.refresh_pending.insert(lod)
+    pub(crate) fn mark_refresh(&mut self, lod: LodCoord) -> u64 {
+        self.next_refresh_rev = self.next_refresh_rev.wrapping_add(1).max(1);
+        let rev = self.next_refresh_rev;
+        self.refresh_pending.insert(lod, rev);
+        rev
     }
 
     #[inline]
     #[must_use]
     pub(crate) fn has_refresh(&self, lod: LodCoord) -> bool {
-        self.refresh_pending.contains(&lod)
+        self.refresh_pending.contains_key(&lod)
     }
 
     #[inline]
-    pub(crate) fn take_refresh(&mut self, lod: LodCoord) -> bool {
-        self.refresh_pending.remove(&lod)
+    #[must_use]
+    pub(crate) fn refresh_rev(&self, lod: LodCoord) -> Option<u64> {
+        self.refresh_pending.get(&lod).copied()
+    }
+
+    #[inline]
+    pub(crate) fn complete_refresh_if_matches(
+        &mut self,
+        lod: LodCoord,
+        delivered_rev: Option<u64>,
+    ) {
+        if let Some(rev) = delivered_rev
+            && self.refresh_pending.get(&lod) == Some(&rev)
+        {
+            self.refresh_pending.remove(&lod);
+        }
     }
 
     #[inline]
