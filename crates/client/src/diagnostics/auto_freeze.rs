@@ -1,5 +1,500 @@
-use super::*;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use bevy::app::AppExit;
+use bevy::prelude::{MessageReader, ResMut};
+use world::toml;
+
+use super::{
+    AUTO_COALESCED_MAX_EVENTS, AUTO_FREEZE_SUBDIR, AUTO_RENDER_ACK_WAIT_FRAMES,
+    AUTO_RENDER_ACK_WAIT_MS, AUTO_SHUTDOWN_DRAIN_TIMEOUT, AutoFreezeLimits, CaptureSection,
+    CoalescedStallSummary, DebugViewMode, DiagnosticSnapshot, DiagnosticSources, ExportStamp,
+    FrameDiagnostics, FreezeSeverity, TraceRow, allocate_unique_export_stamp,
+    build_diagnostic_snapshot, diagnostics_dir, format_csv_rows,
+};
+
+pub(super) struct ActiveFreezeCapture {
+    pub(super) stamp: ExportStamp,
+    pub(super) severity: FreezeSeverity,
+    pub(super) world_epoch: u64,
+    pub(super) saves_root: PathBuf,
+    pub(super) pre_rows: Vec<TraceRow>,
+    pub(super) event_row: TraceRow,
+    pub(super) post_rows: Vec<TraceRow>,
+    pub(super) snapshot: DiagnosticSnapshot,
+    pub(super) coalesced_stalls: usize,
+    pub(super) max_stall_ms: f32,
+    pub(super) coalesced_events: Vec<CoalescedStallSummary>,
+    pub(super) ack_wait_frames: u32,
+    pub(super) ack_wait_started_mono_ms: Option<f64>,
+}
+
+pub(super) struct FreezeWriteJob {
+    saves_root: PathBuf,
+    toml_name: String,
+    csv_name: String,
+    severity: FreezeSeverity,
+    snapshot: DiagnosticSnapshot,
+    pre_rows: Vec<TraceRow>,
+    event_row: TraceRow,
+    post_rows: Vec<TraceRow>,
+    limits: AutoFreezeLimits,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct AsyncWriterStats {
+    pub(super) completed_writes: u64,
+    pub(super) failed_writes: u64,
+    pub(super) dropped_queue_full: u64,
+    pub(super) dropped_disk_cap: u64,
+}
+
+#[derive(Default)]
+struct WriteQueueState {
+    queue: VecDeque<FreezeWriteJob>,
+    closed: bool,
+    in_flight: bool,
+    stats: AsyncWriterStats,
+    #[cfg(test)]
+    pause_worker: bool,
+}
+
+/// 懒启动的有界异步后台诊断落盘器：常态零线程零开销，首次冻结落盘才拉起唯一后台线程。
+pub(super) struct AsyncFreezeWriter {
+    shared: Arc<(Mutex<WriteQueueState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Default for AsyncFreezeWriter {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(WriteQueueState::default()), Condvar::new())),
+            worker: None,
+        }
+    }
+}
+
+impl AsyncFreezeWriter {
+    fn ensure_worker_started(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        if let Ok(handle) = thread::Builder::new()
+            .name("verdantor-diag-writer".to_owned())
+            .spawn(move || run_freeze_writer_loop(shared))
+        {
+            self.worker = Some(handle);
+        }
+    }
+
+    pub(super) fn try_submit(&mut self, job: FreezeWriteJob) {
+        let cap = job.limits.write_queue_cap.max(1);
+        let enqueued = {
+            let (lock, _) = &*self.shared;
+            let Ok(mut state) = lock.lock() else {
+                return;
+            };
+            if state.closed {
+                return;
+            }
+            if state.queue.len() >= cap {
+                if job.severity == FreezeSeverity::PriorityFreeze
+                    && let Some(pos) = state
+                        .queue
+                        .iter()
+                        .position(|q| q.severity == FreezeSeverity::AutoPreserve)
+                {
+                    state.queue.remove(pos);
+                    state.stats.dropped_queue_full += 1;
+                    state.queue.push_back(job);
+                    true
+                } else {
+                    state.stats.dropped_queue_full += 1;
+                    false
+                }
+            } else {
+                state.queue.push_back(job);
+                true
+            }
+        };
+        if enqueued {
+            self.ensure_worker_started();
+            self.shared.1.notify_one();
+        }
+    }
+
+    pub(super) fn stats(&self) -> AsyncWriterStats {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .map_or_else(|_| AsyncWriterStats::default(), |s| s.stats.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_worker_paused(&self, paused: bool) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.pause_worker = paused;
+            cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.shared;
+        let deadline = Instant::now() + timeout;
+        let Ok(mut state) = lock.lock() else {
+            return false;
+        };
+        while !state.queue.is_empty() || state.in_flight {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let Ok((guard, _)) = cv.wait_timeout(state, rem) else {
+                return false;
+            };
+            state = guard;
+        }
+        true
+    }
+
+    pub(super) fn drain_and_shutdown(&mut self, timeout: Duration) {
+        let (lock, cv) = &*self.shared;
+        let deadline = Instant::now() + timeout;
+        if let Ok(mut state) = lock.lock() {
+            #[cfg(test)]
+            {
+                state.pause_worker = false;
+            }
+            state.closed = true;
+            cv.notify_all();
+            while !state.queue.is_empty() || state.in_flight {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let Ok((guard, _)) = cv.wait_timeout(state, rem) else {
+                    break;
+                };
+                state = guard;
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let idle = lock
+                .lock()
+                .is_ok_and(|s| s.queue.is_empty() && !s.in_flight);
+            if idle {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for AsyncFreezeWriter {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.drain_and_shutdown(Duration::from_millis(500));
+        }
+    }
+}
+
+fn run_freeze_writer_loop(shared: Arc<(Mutex<WriteQueueState>, Condvar)>) {
+    let (lock, cv) = &*shared;
+    loop {
+        let job = {
+            let Ok(mut state) = lock.lock() else {
+                return;
+            };
+            loop {
+                #[cfg(test)]
+                if state.pause_worker && !state.closed {
+                    let Ok(guard) = cv.wait(state) else {
+                        return;
+                    };
+                    state = guard;
+                    continue;
+                }
+                if let Some(job) = state.queue.pop_front() {
+                    state.in_flight = true;
+                    break Some(job);
+                }
+                if state.closed {
+                    break None;
+                }
+                let Ok(guard) = cv.wait(state) else {
+                    return;
+                };
+                state = guard;
+            }
+        };
+
+        let Some(job) = job else {
+            return;
+        };
+
+        let outcome = execute_freeze_write_job(job);
+        if let Ok(mut state) = lock.lock() {
+            state.in_flight = false;
+            match outcome {
+                FreezeWriteOutcome::Written => {
+                    state.stats.completed_writes += 1;
+                }
+                FreezeWriteOutcome::DroppedDiskCap => {
+                    state.stats.dropped_disk_cap += 1;
+                }
+                FreezeWriteOutcome::Failed(err) => {
+                    state.stats.failed_writes += 1;
+                    eprintln!(
+                        "[Verdantor] Auto-freeze diagnostic write failed (world saves unaffected): {err}"
+                    );
+                }
+            }
+            cv.notify_all();
+        }
+    }
+}
+
+enum FreezeWriteOutcome {
+    Written,
+    DroppedDiskCap,
+    Failed(String),
+}
+
+#[inline]
+pub(super) fn auto_freeze_dir(saves_root: &Path) -> PathBuf {
+    diagnostics_dir(saves_root).join(AUTO_FREEZE_SUBDIR)
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub(super) fn validate_existing_auto_freeze_dir(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|err| format!("auto-freeze symlink_metadata failed: {err}"))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "auto-freeze directory {} is a symlink or reparse point",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "auto-freeze path {} is not a directory",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_safe_auto_freeze_dir(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "auto-freeze directory {} is a symlink or reparse point",
+                    dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "auto-freeze path {} is not a directory",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+            validate_existing_auto_freeze_dir(dir)
+        }
+        Err(err) => Err(format!("auto-freeze symlink_metadata failed: {err}")),
+    }
+}
+
+fn execute_freeze_write_job(job: FreezeWriteJob) -> FreezeWriteOutcome {
+    let dir = auto_freeze_dir(&job.saves_root);
+    if let Err(err) = ensure_safe_auto_freeze_dir(&dir) {
+        return FreezeWriteOutcome::Failed(err);
+    }
+    let toml_body = match toml::to_string_pretty(&job.snapshot) {
+        Ok(body) => body,
+        Err(err) => return FreezeWriteOutcome::Failed(format!("toml serialize failed: {err}")),
+    };
+    let total_rows = job.pre_rows.len() + 1 + job.post_rows.len();
+    let csv_body = format_csv_rows(
+        total_rows,
+        job.pre_rows
+            .iter()
+            .map(|r| (r, "pre"))
+            .chain(std::iter::once((&job.event_row, "event")))
+            .chain(job.post_rows.iter().map(|r| (r, "post"))),
+    );
+    let needed_bytes = (toml_body.len() + csv_body.len()) as u64;
+    match enforce_freeze_disk_budget(&dir, job.severity, needed_bytes, job.limits) {
+        FreezeBudgetOutcome::Admitted => {}
+        FreezeBudgetOutcome::QuotaExceeded => return FreezeWriteOutcome::DroppedDiskCap,
+        FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(err) => {
+            return FreezeWriteOutcome::Failed(err);
+        }
+    }
+
+    let csv_path = dir.join(&job.csv_name);
+    if let Err(err) = fs::write(&csv_path, csv_body) {
+        return FreezeWriteOutcome::Failed(format!("write freeze csv failed: {err}"));
+    }
+    let toml_path = dir.join(&job.toml_name);
+    if let Err(err) = fs::write(&toml_path, toml_body) {
+        let _ = fs::remove_file(&csv_path);
+        return FreezeWriteOutcome::Failed(format!("write freeze toml failed: {err}"));
+    }
+    eprintln!(
+        "[Verdantor] Auto-freeze capture saved ({}, {} pre + {} post): {}",
+        job.severity.as_str(),
+        job.pre_rows.len(),
+        job.post_rows.len(),
+        toml_path.display()
+    );
+    FreezeWriteOutcome::Written
+}
+
+struct FreezeBundleEntry {
+    is_priority: bool,
+    files: Vec<(PathBuf, u64)>,
+}
+
+pub(super) struct ScannedEntryMeta {
+    pub(super) is_file: bool,
+    pub(super) len: u64,
+}
+
+pub(super) struct ScannedFreezeEntry {
+    pub(super) path: PathBuf,
+    pub(super) file_name: String,
+    pub(super) metadata: std::io::Result<ScannedEntryMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FreezeBudgetOutcome {
+    Admitted,
+    QuotaExceeded,
+    RejectedUnsafeOrIncomplete(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FreezeBudgetReport {
+    pub(super) outcome: FreezeBudgetOutcome,
+    #[cfg(test)]
+    pub(super) remaining_bytes: u64,
+    #[cfg(test)]
+    pub(super) remaining_files: usize,
+    #[cfg(test)]
+    pub(super) evicted_files: usize,
+    #[cfg(test)]
+    pub(super) failed_removals: usize,
+}
+
+impl FreezeBudgetReport {
+    fn new(
+        outcome: FreezeBudgetOutcome,
+        #[cfg(test)] remaining_bytes: u64,
+        #[cfg(test)] remaining_files: usize,
+        #[cfg(test)] evicted_files: usize,
+        #[cfg(test)] failed_removals: usize,
+    ) -> Self {
+        Self {
+            outcome,
+            #[cfg(test)]
+            remaining_bytes,
+            #[cfg(test)]
+            remaining_files,
+            #[cfg(test)]
+            evicted_files,
+            #[cfg(test)]
+            failed_removals,
+        }
+    }
+}
+
+impl FrameDiagnostics {
+    pub(super) fn finalize_active_capture(&mut self, post_gap_reason: Option<String>) {
+        let Some(mut cap) = self.active_capture.take() else {
+            return;
+        };
+        let post_covered_ms = compute_post_covered_ms(&cap.event_row, &cap.post_rows);
+        let render_ack_status = if cap.event_row.render_cpu_ms.is_some() {
+            "acked"
+        } else if self.max_render_acked_seq > 0 {
+            "missing_timeout"
+        } else {
+            "unavailable"
+        };
+        let stem = format!("freeze-{}-{}", cap.stamp.tag(), cap.severity.file_code());
+        let toml_name = format!("{stem}.toml");
+        let csv_name = format!("{stem}.csv");
+
+        cap.snapshot.capture.trigger = cap.severity.as_str().to_owned();
+        cap.snapshot.capture.severity = cap.severity.as_str().to_owned();
+        cap.snapshot.capture.post_frames = cap.post_rows.len();
+        cap.snapshot.capture.post_covered_ms = post_covered_ms;
+        cap.snapshot.capture.post_gap_reason = post_gap_reason;
+        cap.snapshot.capture.render_ack_status = render_ack_status.to_owned();
+        cap.snapshot.capture.timeline_csv = csv_name.clone();
+        cap.snapshot.capture.coalesced_stalls = cap.coalesced_stalls;
+        cap.snapshot.capture.max_stall_ms = cap.max_stall_ms;
+        cap.snapshot.capture.dropped_burst_captures = self.total_dropped_captures();
+        cap.snapshot.capture.expected_pauses = self.expected_pauses;
+        cap.snapshot.capture.coalesced_events = cap.coalesced_events;
+        cap.snapshot.perf.render_cpu_ms = cap.event_row.render_cpu_ms;
+        cap.snapshot.perf.gpu_pass_ms = cap.event_row.gpu_pass_ms;
+
+        let job = FreezeWriteJob {
+            saves_root: cap.saves_root,
+            toml_name,
+            csv_name,
+            severity: cap.severity,
+            snapshot: cap.snapshot,
+            pre_rows: cap.pre_rows,
+            event_row: cap.event_row,
+            post_rows: cap.post_rows,
+            limits: self.auto_limits,
+        };
+        self.auto_writer.try_submit(job);
+    }
+
+    pub(super) fn finalize_and_shutdown(&mut self, timeout: Duration) {
+        if self.active_capture.is_some() {
+            self.finalize_active_capture(Some("app_exit".to_owned()));
+        }
+        self.auto_writer.drain_and_shutdown(timeout);
+    }
+}
+
+/// 仅管理 `diagnostics/auto-freeze/` 专属子目录中 `freeze-*` 自动留证文件的磁盘与数量硬上限，
+/// 绝不扫描、迁移或删除父目录中的手动 `diag-*`/`ring-*`/`trace-*`/`crash-*`、历史旧文件或世界存档；
+/// 对符号链接/重解析点目录与不完整目录扫描均采用 fail-closed 拒绝，单文件 `metadata()` 失败保守计为 1 个文件；
+/// 淘汰时仅在 `fs::remove_file` 实际返回 `Ok(())` 后扣减字节与文件计数，删除失败的文件不重复重试以免死循环。
 pub(super) fn enforce_freeze_disk_budget(
     dir: &Path,
     incoming_severity: FreezeSeverity,

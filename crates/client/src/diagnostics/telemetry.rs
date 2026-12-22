@@ -1,6 +1,21 @@
-use super::*;
+use std::path::PathBuf;
+use std::time::Duration;
 #[cfg(any(feature = "gpu-timing", test))]
-use bevy::diagnostic::Diagnostic;
+use std::time::Instant;
+
+#[cfg(any(feature = "gpu-timing", test))]
+use bevy::diagnostic::{Diagnostic, DiagnosticsStore};
+#[cfg(feature = "gpu-timing")]
+use bevy::prelude::{Local, Resource};
+use bevy::prelude::{Res, ResMut, Time};
+
+use super::{
+    AUTO_PRESERVE_THRESHOLD_MS, BENCH_FREEZE_WARMUP_FRAMES, BenchActivity, CRASH_CONTEXT,
+    CRASH_CTX_SYNC_INTERVAL, DebugViewMode, DiagnosticSources, FrameContextTag, FrameDiagnostics,
+    FrameRuntimeState, FrameTimingSample, GameMode, MainCpuFrameTimer, PrevFrameTelemetry,
+    RENDER_CPU_RING_CAP, TRACE_MAX_SAMPLES, flush_trace_to_disk, format_repro_command,
+    step_auto_freeze_capture,
+};
 
 #[cfg(any(feature = "gpu-timing", test))]
 #[inline]

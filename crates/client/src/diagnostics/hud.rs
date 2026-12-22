@@ -1,4 +1,9 @@
-use super::*;
+use super::DebugViewMode;
+use crate::camera::{CameraState, FlyCamera};
+use crate::material::TerrainGlobals;
+use crate::menu::{GameMode, PauseMenuState};
+use crate::mesh_pack::CHUNK_SIZE_METERS;
+use bevy::prelude::{Color, Gizmos, Local, Query, Res, ResMut, Transform, Vec3, With};
 
 pub(super) fn sync_debug_view_shader(
     debug_view: Res<DebugViewMode>,
