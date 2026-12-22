@@ -14024,7 +14024,10 @@ mod tests {
             aim_at(&mut streamer, targets[1]).readiness,
             AabbCollisionReadiness::Loading
         );
-        gates[1].wait_entered();
+        // 兼容 RAYON_NUM_THREADS=1：t0 已占住唯一工作线程时，仅断言 t1 已同步派发并登记在途票据，
+        // 不等待第二个工作线程实际进入门控（多线程下 gates[1] 仍会拦住 t1 直到统一放行）。
+        assert_eq!(gates[1].spawned_count(), 1);
+        assert!(streamer.in_flight_mesh.contains_key(&targets[1]));
         streamer.clear_raycast_collision_demand();
         assert!(!streamer.is_l0_collision_retained(targets[1]));
         assert_eq!(streamer.in_flight_mesh.len(), 2);
@@ -14044,6 +14047,8 @@ mod tests {
             2,
             "孤儿在途物理任务未回包前绝不得返还保底配额导致无界派发"
         );
+        assert_eq!(gates[2].spawned_count(), 0);
+        assert_eq!(gates[3].spawned_count(), 0);
         assert!(!streamer.in_flight_mesh.contains_key(&targets[2]));
         assert!(!streamer.in_flight_mesh.contains_key(&targets[3]));
         assert!(streamer.ready_mesh.contains(&targets[3]));
