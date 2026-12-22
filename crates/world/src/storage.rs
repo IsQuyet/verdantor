@@ -57,6 +57,15 @@ const META_RECORD_KEY: &str = "world_meta";
 const WORLD_INSTANCE_ID_KEY: &str = "world_instance_id";
 const PLAYER_STATE_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("player_state");
 const PLAYER_STATE_KEY: &str = "local";
+/// 启动期对持久化历史脏块只读窥探得到的单态摘要（不触发故障登记与写盘）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeekedUniformSummary {
+    /// 全三列均均匀一致时为 `Some(sample)`（用于完整脏索引折叠）。
+    pub(crate) full: Option<VoxelSample>,
+    /// 自然列与方块列各自均匀一致时的 `(natural, block)`（忽略液体列，用于固体表面脏索引折叠）。
+    pub(crate) solid: (voxel::NaturalSample, voxel::BlockId),
+}
+
 const CHUNK_DIFFS_TABLE: TableDefinition<'_, [u8; 24], &[u8]> = TableDefinition::new("chunk_diffs");
 const COARSE_LOD_CACHE_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("coarse_lod_cache");
@@ -1613,13 +1622,13 @@ impl WorldStorage {
         coords
     }
 
-    /// 无副作用只读窥探一批历史脏块中当前已为有效均匀单态的记录（不改写 `faulted_chunks` / `verified_coords`）。
+    /// 无副作用只读窥探一批历史脏块中当前已为有效均匀单态或固体单态的记录（不改写 `faulted_chunks` / `verified_coords`）。
     ///
-    /// 混合块、损坏块或不可读块均不写入结果映射，确保调用方保守保留活跃脏索引且不改变既有延迟故障传播语义。
+    /// 固体混合块、损坏块或不可读块均不写入结果映射，确保调用方保守保留活跃脏索引且不改变既有延迟故障传播语义。
     pub(crate) fn peek_uniform_chunks(
         &self,
         coords: &[ChunkCoord],
-    ) -> HashMap<ChunkCoord, VoxelSample> {
+    ) -> HashMap<ChunkCoord, PeekedUniformSummary> {
         let mut out = HashMap::new();
         if coords.is_empty() {
             return out;
@@ -1644,8 +1653,14 @@ impl WorldStorage {
                             .find_map(|(c, ch)| (*c == coord).then(|| Arc::clone(ch)))
                     })
                 }) {
-                    if let Some(uni) = chunk.uniform_value() {
-                        out.insert(coord, uni);
+                    if let Some(solid) = chunk.solid_uniform_value() {
+                        out.insert(
+                            coord,
+                            PeekedUniformSummary {
+                                full: chunk.uniform_value(),
+                                solid,
+                            },
+                        );
                     }
                     continue;
                 }
@@ -1669,9 +1684,15 @@ impl WorldStorage {
                 let key = encode_chunk_key(coord);
                 if let Ok(Some(value)) = table.get(&key)
                     && let Ok(chunk) = decode_chunk_record(coord, value.value())
-                    && let Some(uni) = chunk.uniform_value()
+                    && let Some(solid) = chunk.solid_uniform_value()
                 {
-                    out.insert(coord, uni);
+                    out.insert(
+                        coord,
+                        PeekedUniformSummary {
+                            full: chunk.uniform_value(),
+                            solid,
+                        },
+                    );
                 }
             }
         }
