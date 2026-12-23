@@ -1,0 +1,1435 @@
+use super::{
+    super::*,
+    fixtures::{
+        TempWorldDir, brick_id, create_persisted_streamer, lod_config, m1_config, view_params,
+        view_params_vh, wait_idle,
+    },
+};
+use crate::{
+    content::ContentRegistry,
+    lighting::ChunkLightSummary,
+    lod::{LodCoord, MAX_LOD_LEVEL},
+    lod_tree::{LodQuality, LodViewParams},
+    storage::WorldStorage,
+    worldgen::{TerrainConfig, TerrainGenerator},
+};
+use mesher::SurfaceGeometry;
+use std::{collections::HashMap, collections::HashSet, sync::Arc, time::Duration};
+use voxel::{ChunkCoord, ChunkData, LocalPos, RegionSummary, VoxelSample, WorldVoxel};
+
+#[test]
+fn thread_budget_scales_without_oversubscription_across_topologies() {
+    for &cpus in &[1_usize, 2, 4, 6, 8, 12, 16, 24, 32, 64] {
+        let b = compute_thread_budget(cpus);
+        assert!(b.bevy_io >= 1 && b.bevy_io <= 2);
+        assert!(b.bevy_async_compute >= 1 && b.bevy_async_compute <= 3);
+        assert!(b.bevy_compute >= 1 && b.bevy_compute <= 8);
+        assert!(b.world_workers >= 1 && b.world_workers <= MAX_WORLD_WORKER_THREADS);
+        if cpus >= 6 {
+            let active_cpu_threads = 2 + b.bevy_async_compute + b.bevy_compute + b.world_workers;
+            assert!(
+                active_cpu_threads <= cpus,
+                "cpus={cpus} 时活跃计算线程({active_cpu_threads})不得超额订阅"
+            );
+        }
+    }
+    assert_eq!(
+        resolve_worker_threads(None, 16),
+        compute_thread_budget(16).world_workers
+    );
+    assert_eq!(resolve_worker_threads(Some("6"), 16), 6);
+    assert_eq!(
+        resolve_worker_threads(Some("0"), 16),
+        compute_thread_budget(16).world_workers
+    );
+}
+
+#[test]
+fn incremental_reconcile_ignores_360_rotation_and_matches_full_desired_on_move() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 16, 2));
+    let mut view = view_params(
+        [8.0, 15.5, 8.0],
+        [0.0, 0.0, -1.0],
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        2,
+    );
+    streamer.update_view(view);
+    let mut live = HashSet::new();
+    let mut ev = Vec::new();
+    while !streamer.is_idle() {
+        ev.clear();
+        streamer.poll(&mut ev);
+        for event in ev.drain(..) {
+            match event {
+                WorldEvent::MeshReady { coord, .. } => {
+                    live.insert(coord);
+                }
+                WorldEvent::MeshUnloaded(coord) => {
+                    assert!(live.remove(&coord));
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, _) in batch.install {
+                        live.insert(coord);
+                    }
+                    for coord in batch.unload {
+                        assert!(live.remove(&coord));
+                    }
+                }
+                WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
+            }
+        }
+        if !streamer.is_idle() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // 原地 360° 转动朝向不得产生任何流式任务或事件。
+    for fwd in [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ] {
+        view.camera_forward = fwd;
+        streamer.update_view(view);
+        assert!(streamer.is_idle());
+    }
+
+    // 连续位移增量协调，完成后已交付集合与 loaded L0 严格一致。
+    for pos in [[32.0, 15.5, -24.0], [72.0, 22.0, -64.0], [16.0, 15.5, 8.0]] {
+        view.camera_pos = pos;
+        streamer.update_view(view);
+        while !streamer.is_idle() {
+            ev.clear();
+            streamer.poll(&mut ev);
+            for event in ev.drain(..) {
+                match event {
+                    WorldEvent::MeshReady { coord, .. } => {
+                        live.insert(coord);
+                    }
+                    WorldEvent::MeshUnloaded(coord) => {
+                        assert!(live.remove(&coord));
+                    }
+                    WorldEvent::MeshSwap(batch) => {
+                        for (coord, _) in batch.install {
+                            live.insert(coord);
+                        }
+                        for coord in batch.unload {
+                            assert!(live.remove(&coord));
+                        }
+                    }
+                    WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
+                }
+            }
+            if !streamer.is_idle() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(live, *streamer.lod_tree.desired());
+        assert_eq!(
+            streamer.chunks().keys().copied().collect::<HashSet<_>>(),
+            *streamer.lod_tree.desired_l0()
+        );
+        assert!(streamer.staged_meshes.is_empty());
+        assert!(streamer.stale_delivered.is_empty());
+    }
+}
+
+#[test]
+fn interactive_poll_respects_time_budget_and_emits_initial_light_tiles() {
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer =
+        WorldStreamer::new(generator, m1_config(8, 0)).with_content(Arc::clone(&content));
+    for i in 0..20_i64 {
+        let coord = ChunkCoord::new(i, 4, 0);
+        let air = Arc::new(ChunkData::uniform(voxel::VoxelSample::AIR));
+        let summary = ChunkLightSummary::extract(&air, &content);
+        streamer.insert_chunk(coord, air);
+        if streamer.light.upsert_summary(coord, summary) {
+            streamer.pending_light_dirty.push(coord);
+        }
+    }
+    assert_eq!(streamer.pending_light_dirty.len(), 20);
+    assert_eq!(streamer.light.unpushed_tile_count(), 20);
+
+    // 传入 0ns 墙钟预算：严格保证至少推进 1 微批（2 颗种子），且停止后剩余种子留待下帧。
+    let mut ev = Vec::new();
+    streamer.poll_with_budget(&mut ev, Some(Duration::ZERO));
+    assert_eq!(
+        streamer.pending_light_dirty.len(),
+        20 - LIGHT_MICRO_BATCH_SEEDS
+    );
+    assert!(streamer.light.unpushed_tile_count() <= 20 - LIGHT_MICRO_BATCH_SEEDS);
+    assert!(
+        ev.iter()
+            .filter(|e| matches!(e, WorldEvent::LightUpdated(_)))
+            .count()
+            >= LIGHT_MICRO_BATCH_SEEDS
+    );
+    assert!(!streamer.is_idle());
+
+    // wait_until_idle 必须全量排空并清零待推送光照切片计数。
+    streamer.wait_until_idle(&mut ev);
+    assert!(streamer.pending_light_dirty.is_empty());
+    assert!(!streamer.light.has_unpushed_tiles());
+    assert!(streamer.is_idle());
+}
+
+#[test]
+fn decoupled_mesh_runs_without_waiting_for_light_and_uniform_empty_short_circuits() {
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer =
+        WorldStreamer::new(generator, m1_config(8, 0)).with_content(Arc::clone(&content));
+    let origin = ChunkCoord::new(0, 8, 0);
+    streamer.set_in_flight_limits(8, 0);
+    streamer.update_focus(origin, 0);
+    streamer.clear_pending_gen();
+    streamer.in_flight_gen.clear();
+
+    let air = Arc::new(ChunkData::uniform(voxel::VoxelSample::AIR));
+    let summary = ChunkLightSummary::extract(&air, &content);
+    streamer.insert_chunk(origin, air);
+    assert!(streamer.light.upsert_summary(origin, summary));
+    streamer.pending_light_dirty.push(origin);
+    streamer.schedule_l0_mesh(origin, false);
+
+    // 光照与几何已解耦：未算光时即可直接进入 ready_mesh，且全均匀空气块主线程 O(1) 短路不进 Rayon。
+    assert!(streamer.ready_mesh.contains(&origin));
+    streamer.set_in_flight_limits(8, 8);
+    let mut ev = Vec::new();
+    let _ = streamer.dispatch_pending(&mut ev);
+    assert!(
+        streamer.in_flight_mesh.is_empty(),
+        "全均匀空块不得派发到 Rayon 线程池"
+    );
+    assert!(streamer.is_delivered(LodCoord::l0(origin)));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, WorldEvent::MeshReady { coord, geometry } if *coord == LodCoord::l0(origin) && geometry.is_empty()))
+    );
+}
+
+#[test]
+fn dirty_neighbor_during_in_flight_mesh_requeues_instead_of_dropping() {
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer =
+        WorldStreamer::new(generator, m1_config(8, 0)).with_content(Arc::clone(&content));
+    let origin = ChunkCoord::new(0, 0, 0);
+    streamer.update_focus(origin, 0);
+    streamer.clear_pending_gen();
+    streamer.in_flight_gen.clear();
+    streamer.cancel_l0_mesh(origin);
+
+    for dz in -1_i64..=1 {
+        for dy in -1_i64..=1 {
+            for dx in -1_i64..=1 {
+                let nb = ChunkCoord::new(dx, dy, dz);
+                let chunk = Arc::new(generator.generate_chunk(nb));
+                if nb == origin {
+                    let summary = ChunkLightSummary::extract(&chunk, &content);
+                    streamer.insert_chunk(nb, chunk);
+                    let _ = streamer.light.upsert_summary(nb, summary);
+                    let _ = streamer.light.relight_dirty(&[nb]);
+                } else {
+                    streamer.l0_supply_chunks.insert(nb, chunk);
+                }
+            }
+        }
+    }
+
+    // 模拟 origin 正在后台构网（携带旧输入版本），期间输入版本推进。
+    let old_rev = streamer.surface_input_rev(origin);
+    streamer.in_flight_mesh.insert(
+        origin,
+        InFlightL0Mesh {
+            ticket: 42,
+            input_rev: old_rev,
+            fault_degraded: false,
+            physics_producer: false,
+        },
+    );
+    streamer.bump_surface_input_revs([origin]);
+
+    // 过期构建完成包到达时必须由统一输入印记自动识别失效：丢弃旧几何并重新排入 ready_mesh。
+    let mut ev = Vec::new();
+    let _ = streamer.handle_done(
+        WorkerDone::Mesh {
+            coord: origin,
+            ticket: 42,
+            input_rev: old_rev,
+            fault_degraded: false,
+            geometry: None,
+        },
+        &mut ev,
+    );
+    assert!(ev.is_empty(), "过期印记的在途构网结果不得交付给渲染层");
+    assert!(streamer.ready_mesh.contains(&origin));
+}
+
+#[test]
+fn boundary_pacing_reuses_mesh_lru_with_zero_inflation_and_invalidates_on_edit() {
+    let content = ContentRegistry::builtin_core_arc();
+    let stone = content.block_id_by_name("core:stone").unwrap();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer =
+        WorldStreamer::new(generator, m1_config(1, 0)).with_content(Arc::clone(&content));
+    let make_view =
+        |x: f32| view_params([x, 12.0, 8.0], [0.0, 0.0, -1.0], 1, LodQuality::Medium, 2);
+
+    let mut ev = Vec::new();
+    streamer.update_view(make_view(8.0));
+    streamer.wait_until_idle(&mut ev);
+    let baseline_l0 = streamer.delivered[0].clone();
+    let baseline_l1 = streamer.delivered[1].clone();
+    let mut live_arcs: HashMap<LodCoord, Arc<SurfaceGeometry>> = HashMap::new();
+    for e in ev.drain(..) {
+        match e {
+            WorldEvent::MeshReady { coord, geometry } => {
+                live_arcs.insert(coord, geometry);
+            }
+            WorldEvent::MeshUnloaded(coord) => {
+                live_arcs.remove(&coord);
+            }
+            WorldEvent::MeshSwap(batch) => {
+                for (coord, geometry) in batch.install {
+                    live_arcs.insert(coord, geometry);
+                }
+                for coord in batch.unload {
+                    live_arcs.remove(&coord);
+                }
+            }
+            WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
+        }
+    }
+    let baseline_arcs = live_arcs.clone();
+
+    // 向 +X 走出 24m 使边缘 L0 合并为 L1，再退回原点：应直接命中 MeshLruCache 并复现原 Arc（0 膨胀）。
+    streamer.update_view(make_view(32.0));
+    streamer.wait_until_idle(&mut ev);
+    ev.clear();
+    let hits_before_return = streamer.mesh_cache.hits();
+    streamer.update_view(make_view(8.0));
+    streamer.wait_until_idle(&mut ev);
+
+    assert_eq!(streamer.delivered[0], baseline_l0, "返回原点后 L0 不得膨胀");
+    assert_eq!(streamer.delivered[1], baseline_l1, "返回原点后 L1 不得膨胀");
+    assert!(
+        streamer.mesh_cache.hits() > hits_before_return,
+        "边界折返必须命中 CPU MeshLruCache"
+    );
+    let mut ptr_reused = 0_usize;
+    for e in ev.drain(..) {
+        match e {
+            WorldEvent::MeshReady { coord, geometry } => {
+                if let Some(orig) = baseline_arcs.get(&coord)
+                    && !orig.is_empty()
+                    && Arc::ptr_eq(orig, &geometry)
+                {
+                    ptr_reused += 1;
+                }
+            }
+            WorldEvent::MeshSwap(batch) => {
+                for (coord, geometry) in batch.install {
+                    if let Some(orig) = baseline_arcs.get(&coord)
+                        && !orig.is_empty()
+                        && Arc::ptr_eq(orig, &geometry)
+                    {
+                        ptr_reused += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        ptr_reused > 0,
+        "折返恢复的网格必须复用原 Arc<SurfaceGeometry> 以触发客户端 GPU 零上传恢复"
+    );
+
+    // 编辑原点区块后，缓存必须精确失效；走远再返回不得复现旧网格。
+    let edit_coord = ChunkCoord::new(0, 0, 0);
+    let pre_edit_arc = baseline_arcs
+        .get(&LodCoord::l0(edit_coord))
+        .cloned()
+        .expect("原点 L0 应已交付");
+    let edit_out = streamer.edit_block([4, 16, 4], stone);
+    let expected_stamp = streamer.authoritative_complete_stamp(edit_coord).unwrap();
+    assert!(
+        streamer
+            .mesh_cache
+            .get_l0(edit_coord, expected_stamp)
+            .is_none(),
+        "编辑后受影响 L0 的缓存条目必须立刻失效"
+    );
+    let post_edit_arc = edit_out
+        .updated_meshes
+        .iter()
+        .find(|(lod, _)| *lod == LodCoord::l0(edit_coord))
+        .map(|(_, geom)| Arc::clone(geom))
+        .expect("编辑后原点 L0 应有新几何");
+    assert!(!Arc::ptr_eq(&pre_edit_arc, &post_edit_arc));
+}
+
+#[test]
+fn shutdown_discard_stops_storage_writer_before_waiting_for_in_flight_tasks() {
+    let dir = TempWorldDir::new("streamer_discard");
+
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let (storage, mut streamer) = create_persisted_streamer(dir.path(), generator, m1_config(8, 0));
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let _ = wait_idle(&mut streamer);
+
+    let stone = ContentRegistry::builtin_core()
+        .block_id_by_name("core:stone")
+        .unwrap();
+    let held_done_tx = streamer.done_tx.clone();
+    let out = streamer.edit_block([4, 16, 4], stone);
+    assert_eq!(out.modified_voxels, 1);
+
+    let handle = std::thread::spawn(move || streamer.shutdown_discard());
+
+    // While `held_done_tx` keeps `teardown_channels_and_take_storage()` waiting on
+    // in-flight Rayon tasks, `shutdown_discard` must have already stopped the storage
+    // writer and discarded pending dirty chunks.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut writer_stopped = false;
+    while std::time::Instant::now() < deadline {
+        if storage.pending_dirty_count() == 0
+            && storage
+                .flush()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+        {
+            writer_stopped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        writer_stopped,
+        "storage writer must stop before in-flight tasks drain"
+    );
+    assert!(
+        !handle.is_finished(),
+        "shutdown_discard should still be waiting on held_done_tx"
+    );
+
+    drop(held_done_tx);
+    handle.join().unwrap();
+    drop(storage);
+
+    let reopened = WorldStorage::open_existing(dir.path()).unwrap();
+    assert_eq!(reopened.saved_chunk_count(), 0);
+    reopened.flush_and_shutdown().unwrap();
+}
+
+#[test]
+fn cold_chunk_eviction_releases_resident_payload_and_reloads_from_redb() {
+    let dir = TempWorldDir::new("cold_evict");
+
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let (storage, mut streamer) =
+        create_persisted_streamer(dir.path(), generator, lod_config(2, 32, 0));
+
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let mut ev = wait_idle(&mut streamer);
+
+    let brick = brick_id();
+    let hit = streamer
+        .collider()
+        .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+        .unwrap();
+    let target = hit.place_voxel;
+    let target_cc = ChunkCoord::from_world_voxel(target[0], target[1], target[2]);
+    let target_lp = LocalPos::from_world_voxel(target[0], target[1], target[2]);
+    assert_eq!(streamer.edit_block(target, brick).modified_voxels, 1);
+    assert!(streamer.lod_overlay.cached_chunk_count() > 0);
+
+    // 刷盘确认落盘，随后移出 L0 范围并触发远景 L1/L2 构网，验证冷块载荷从热内存彻底释放。
+    streamer.flush_storage().unwrap();
+    assert_eq!(storage.pending_dirty_count(), 0);
+    streamer.update_focus(ChunkCoord::new(10, 0, 0), 1);
+    streamer.wait_until_idle(&mut ev);
+
+    assert!(streamer.chunk(target_cc).is_none());
+    assert_eq!(storage.pending_dirty_count(), 0);
+    assert_eq!(
+        streamer.lod_overlay.cached_chunk_count(),
+        0,
+        "已落盘且卸载的冷块载荷必须从 LodOverlay 缓存释放"
+    );
+    assert!(storage.dirty_coords().contains(&target_cc));
+
+    // 再移远使所有 L0 与之无关后返回原焦点，确认从 world.redb 无损重载。
+    streamer.update_focus(ChunkCoord::new(80, 0, 0), 1);
+    streamer.wait_until_idle(&mut ev);
+    assert_eq!(streamer.lod_overlay.cached_chunk_count(), 0);
+
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    streamer.wait_until_idle(&mut ev);
+    let reloaded = streamer.chunk(target_cc).expect("返回原区域应从 redb 重载");
+    assert_eq!(reloaded.get(target_lp.index()).block, brick);
+}
+
+#[test]
+fn streamer_o1_sky_island_at_4000m_and_deep_mine_at_minus_1000m() {
+    let brick = brick_id();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
+
+    // 1. 浮空岛 y = +4,000m (cy = 250): 垂直根栈不得向 0m 地表膨胀，且可直接就地建造并生成碰撞体。
+    let sky_view = view_params(
+        [8.0, 4_000.0, 8.0],
+        [0.0, -1.0, 0.0],
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        4,
+    );
+    streamer.update_view(sky_view);
+    let mut ev = wait_idle(&mut streamer);
+    let (sky_ry_min, sky_ry_max) = streamer.lod_tree.root_y_span().unwrap();
+    assert!(
+        sky_ry_max - sky_ry_min < 2,
+        "+4000m 浮空岛垂直根栈应仅 1-2 层，实得 {sky_ry_min}..={sky_ry_max}"
+    );
+    let sky_chunk = ChunkCoord::new(0, 250, 0);
+    let sky_origin = sky_chunk.origin_voxel().unwrap();
+    let sky_edit = streamer.edit_block(
+        [sky_origin[0] + 4, sky_origin[1] + 4, sky_origin[2] + 4],
+        brick,
+    );
+    assert_eq!(sky_edit.modified_voxels, 1);
+    assert!(streamer.collider().contains(sky_chunk));
+
+    // 2. 深地矿洞 y = -1,000m (cy = -63): 同样可直接就地建造/挖掘并保持紧凑垂直根栈。
+    let deep_view = LodViewParams {
+        camera_pos: [8.0, -1_000.0, 8.0],
+        root_radius: 2,
+        ..sky_view
+    };
+    ev.clear();
+    streamer.update_view(deep_view);
+    streamer.wait_until_idle(&mut ev);
+    let (deep_ry_min, deep_ry_max) = streamer.lod_tree.root_y_span().unwrap();
+    assert!(
+        deep_ry_max - deep_ry_min < 2,
+        "-1000m 深地垂直根栈应仅 1-2 层，实得 {deep_ry_min}..={deep_ry_max}"
+    );
+    let deep_chunk = ChunkCoord::new(0, -63, 0);
+    let deep_origin = deep_chunk.origin_voxel().unwrap();
+    let deep_edit = streamer.edit_block(
+        [deep_origin[0] + 4, deep_origin[1] + 4, deep_origin[2] + 4],
+        brick,
+    );
+    assert_eq!(deep_edit.modified_voxels, 1);
+    assert!(streamer.collider().contains(deep_chunk));
+}
+
+#[test]
+fn query_box_summary_matches_between_hot_and_cold_on_flat_rock_and_i64_max() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 7,
+        base_height: 3,
+        relief: 0.0,
+        sea_level: 0,
+        caves: false,
+    });
+    let mut streamer = WorldStreamer::new(generator, m1_config(4, 0));
+    let expected_rock =
+        RegionSummary::from_uniform(generator.rock_sample(), streamer.vdb().emissive_rules());
+
+    // 1. 全冷态查询跨块 2 格饱和岩：不得因保守 classify_region 误报 Mixed 或 FLUID_ACTIVE。
+    let cold_summary = streamer.query_box_summary([31, -1, 0], [2, 1, 1]);
+    assert_eq!(
+        cold_summary, expected_rock,
+        "全冷态跨块 2 格饱和岩必须精确返回均匀实心岩且无 FLUID_ACTIVE 误报"
+    );
+
+    // 2. 半热半冷态（仅左块热加载）：摘要必须与全冷态完全一致。
+    let c0 = ChunkCoord::new(0, -1, 0);
+    let c1 = ChunkCoord::new(1, -1, 0);
+    streamer.insert_chunk(c0, Arc::new(generator.generate_chunk(c0)));
+    assert_eq!(
+        streamer.query_box_summary([31, -1, 0], [2, 1, 1]),
+        expected_rock,
+        "半热半冷态跨块摘要必须与全冷态完全一致"
+    );
+
+    // 3. 全热态：摘要必须与冷态/半热态逐位一致。
+    streamer.insert_chunk(c1, Arc::new(generator.generate_chunk(c1)));
+    assert_eq!(
+        streamer.query_box_summary([31, -1, 0], [2, 1, 1]),
+        expected_rock
+    );
+
+    // 4. i64::MAX 边界冷盒读不得发生 origin + 32 整数溢出。
+    let mut buf = Vec::new();
+    assert!(streamer.read_voxel_box([i64::MAX, 0, 0], [1, 1, 1], &mut buf));
+    assert_eq!(buf.len(), 1);
+    assert_eq!(buf[0], generator.sample_l0_voxel(i64::MAX, 0, 0));
+
+    assert!(streamer.read_voxel_box([i64::MAX, 0, 0], [2, 1, 1], &mut buf));
+    assert_eq!(buf.len(), 2);
+    assert_eq!(buf[0], generator.sample_l0_voxel(i64::MAX, 0, 0));
+    assert_eq!(buf[1], VoxelSample::AIR);
+}
+
+#[test]
+fn reopen_folding_matches_runtime_for_boundary_band_uniform_rock_chunk() {
+    let dir = TempWorldDir::new("reopen_fold_rock");
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 7,
+        base_height: 3,
+        relief: 0.0,
+        sea_level: 0,
+        caves: false,
+    });
+    let cc = ChunkCoord::new(0, -1, 0);
+    // 前置核实：该块因含 Halo/normalizer 保守边界不被 classify_chunk_uniform 命中，但实生成整块为均匀岩。
+    assert!(generator.classify_chunk_uniform(cc).is_none());
+    assert_eq!(
+        generator.generate_chunk(cc).uniform_value(),
+        Some(generator.rock_sample())
+    );
+
+    let (_storage, mut streamer) =
+        create_persisted_streamer(dir.path(), generator, lod_config(2, 8, 0));
+    let brick = brick_id();
+    let (_, undo) = streamer
+        .commit_vdb_edits(&[(
+            WorldVoxel::new(4, -4, 4),
+            VoxelSample {
+                block: brick,
+                ..VoxelSample::AIR
+            },
+        )])
+        .unwrap();
+    assert!(streamer.has_active_dirty_in_node(LodCoord::l0(cc)));
+    streamer.apply_vdb_undo(undo).unwrap();
+    assert!(
+        !streamer.has_active_dirty_in_node(LodCoord::l0(cc)),
+        "运行时撤销回均匀基线岩块后必须折叠"
+    );
+    streamer.shutdown().unwrap();
+
+    // 重开世界（零视觉加载）：必须与运行时保持一致折叠，不得重新污染远景覆盖。
+    let reopened_storage = Arc::new(WorldStorage::open_existing(dir.path()).unwrap());
+    assert!(reopened_storage.dirty_coords().contains(&cc));
+    let reopened = WorldStreamer::with_storage(generator, lod_config(2, 8, 0), reopened_storage);
+    assert!(reopened.has_persisted_dirty(cc));
+    assert!(
+        !reopened.has_active_dirty_in_node(LodCoord::l0(cc))
+            && !reopened.has_active_dirty_in_node(LodCoord::l0(cc).parent()),
+        "重开世界对边界带均匀基线块必须与运行时一致折叠"
+    );
+    reopened.shutdown().unwrap();
+}
+
+#[test]
+fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 41,
+        base_height: -64,
+        relief: 0.0,
+        sea_level: -64,
+        caves: false,
+    });
+    let mut streamer = WorldStreamer::new(generator, m1_config(4, 1));
+    let brick = brick_id();
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+
+    // 1. 视角置于 [8, 4167, 8]（max_lod=1, root_radius=2, 45° / 720p Medium，距 L1 盒 39m），
+    // 纯空天写入 [16, 8208, 16] 处 1 块砖并收敛：脏覆盖细化至 L0 并交付砖块网格与碰撞体。
+    let far_view = LodViewParams {
+        camera_pos: [8.0, 4167.0, 8.0],
+        camera_forward: [0.0, -1.0, 0.0],
+        fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 1,
+        quality: LodQuality::Medium,
+        root_radius: 2,
+    };
+    streamer.update_view(far_view);
+    let mut ev = wait_idle(&mut streamer);
+
+    let target_v = WorldVoxel::new(16, 8208, 16);
+    let target_cc = ChunkCoord::from_world_voxel(16, 8208, 16);
+    assert_eq!(target_cc, ChunkCoord::new(0, 256, 0));
+    let (_, undo) = streamer
+        .commit_vdb_edits(&[(target_v, brick_sample)])
+        .unwrap();
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(
+        streamer.delivered[0].contains(&target_cc),
+        "脏块覆盖应在 39m 处细化并交付 L0"
+    );
+    assert!(
+        streamer
+            .shared_l0_geometry(target_cc)
+            .is_some_and(|g| !g.is_empty()),
+        "写砖后目标 L0 必须包含非空渲染网格"
+    );
+    assert!(
+        streamer.collider().get(target_cc).is_some(),
+        "写砖后目标 L0 必须具备有效碰撞体"
+    );
+
+    // 2. 原地撤销并收敛：折叠触发 Cut 收缩，退出 L0 的旧砖块几何绝不可回流至 mesh_cache LRU。
+    streamer.apply_vdb_undo(undo).unwrap();
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(
+        !streamer.delivered[0].contains(&target_cc),
+        "原地撤销折叠后 Cut 应收缩并卸载目标 L0"
+    );
+    assert!(
+        !streamer.mesh_cache.contains_l0(target_cc),
+        "撤销触发 Cut 收缩时旧砖块 L0 几何绝不能写回 mesh_cache LRU"
+    );
+    assert!(
+        streamer.collider().get(target_cc).is_none(),
+        "卸载后碰撞体必须已同步清空"
+    );
+
+    // 3. 靠近至 [8, 4104, 8]：移除相机强制 L0 球后纯空高空应保持零多余 L0 块；
+    //    再在同父 L1 兄弟块 (1, 256, 0) 放砖将 target_cc 重新拉回 L0 切面，验证绝不从 LRU 复活旧砖网格或碰撞体。
+    let near_view = LodViewParams {
+        camera_pos: [8.0, 4104.0, 8.0],
+        ..far_view
+    };
+    streamer.update_view(near_view);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(
+        !streamer.delivered[0].contains(&target_cc),
+        "移除相机强制 L0 球后，纯空高空靠近至 [8, 4104, 8] 不应强拆多余 L0 块"
+    );
+    let sibling_v = WorldVoxel::new(32 + 16, 8208, 16);
+    let _ = streamer
+        .commit_vdb_edits(&[(sibling_v, brick_sample)])
+        .unwrap();
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(
+        streamer.delivered[0].contains(&target_cc),
+        "同父 L1 兄弟块放砖后目标块应重新进入 L0 交付集合"
+    );
+    assert!(
+        streamer
+            .shared_l0_geometry(target_cc)
+            .is_some_and(|g| g.is_empty()),
+        "靠近撤销区域后绝不可复活旧砖块渲染网格"
+    );
+    assert!(
+        !ev.iter().any(|e| matches!(
+            e,
+            WorldEvent::MeshReady { coord, geometry, .. }
+                if *coord == LodCoord::l0(target_cc) && !geometry.is_empty()
+        )),
+        "靠近撤销区域后事件流中不得出现非空旧砖块 MeshReady"
+    );
+    assert!(
+        streamer.collider().get(target_cc).is_none(),
+        "靠近撤销区域后绝不可复活旧砖块碰撞体"
+    );
+    let ray_hit = streamer
+        .collider()
+        .raycast([8.25, 4106.0, 8.25], [0.0, -1.0, 0.0], 8.0);
+    assert!(ray_hit.is_none(), "撤销位置射线检测必须完全落空");
+}
+
+#[test]
+fn l0_edit_reentry_invalidates_self_and_border_neighbor_in_lru_while_keeping_untouched_reusable() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer =
+        WorldStreamer::new(generator, m1_config(32, 0)).with_content(Arc::clone(&content));
+
+    let center = ChunkCoord::new(0, 0, 0);
+    let pos_x = ChunkCoord::new(1, 0, 0);
+    let neg_x = ChunkCoord::new(-1, 0, 0);
+
+    // root_radius = 2 使 center / pos_x / neg_x 均处于内部，具备完整 3×3×3 邻域。
+    streamer.update_focus(center, 2);
+    let mut ev = wait_idle(&mut streamer);
+
+    let center_before = Arc::clone(streamer.shared_l0_geometry(center).unwrap());
+    let pos_x_before = Arc::clone(streamer.shared_l0_geometry(pos_x).unwrap());
+    let neg_x_before = Arc::clone(streamer.shared_l0_geometry(neg_x).unwrap());
+    assert!(!center_before.is_empty());
+    assert!(!neg_x_before.is_empty());
+
+    // 远移卸载：完整邻域的三块均进入 MeshLruCache。
+    streamer.update_focus(ChunkCoord::new(100, 0, 0), 1);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(streamer.mesh_cache.contains_l0(center));
+    assert!(streamer.mesh_cache.contains_l0(pos_x));
+    assert!(streamer.mesh_cache.contains_l0(neg_x));
+
+    // 缓存驻留期间编辑 center 的 +X 边界体素 (x = 31)：影响 center 与 pos_x，不影响 neg_x。
+    let border_v = WorldVoxel::new(31, 28, 16);
+    let (_, _undo) = streamer
+        .commit_vdb_edits(&[(
+            border_v,
+            VoxelSample {
+                block: brick,
+                ..VoxelSample::AIR
+            },
+        )])
+        .unwrap();
+
+    // 重入原焦点：center 与 pos_x 必须失效重建，neg_x 必须直接复用原 Arc。
+    streamer.update_focus(center, 2);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+
+    let center_after = Arc::clone(streamer.shared_l0_geometry(center).unwrap());
+    let pos_x_after = Arc::clone(streamer.shared_l0_geometry(pos_x).unwrap());
+    let neg_x_after = Arc::clone(streamer.shared_l0_geometry(neg_x).unwrap());
+
+    assert!(
+        !Arc::ptr_eq(&center_before, &center_after),
+        "编辑自身后重入不得复用旧网格"
+    );
+    assert!(
+        !Arc::ptr_eq(&pos_x_before, &pos_x_after),
+        "编辑跨块边界后受影响邻块重入不得复用旧网格"
+    );
+    assert!(
+        Arc::ptr_eq(&neg_x_before, &neg_x_after),
+        "未受边界编辑影响的邻块重入应直接复用 LRU 原 Arc"
+    );
+    let hit = streamer
+        .collider()
+        .raycast([15.75, 16.0, 8.25], [0.0, -1.0, 0.0], 8.0)
+        .expect("重入后碰撞体必须命中新落下的边界砖块");
+    assert!(hit.is_block);
+    assert_eq!(hit.hit_voxel, [31, 28, 16]);
+}
+
+#[test]
+fn hysteresis_and_stale_delivered_foldback_rebuilds_after_edit_and_reuses_unchanged() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+
+    // 1. max_lod=0 滞回区：未编辑折返零构网直接复用；滞回期间编辑后折返自动识别并保持 render/collider 同源。
+    let mut hyst =
+        WorldStreamer::new(generator, m1_config(32, 2)).with_content(Arc::clone(&content));
+    let center = ChunkCoord::new(0, 0, 0);
+    hyst.update_focus(center, 1);
+    let mut ev = wait_idle(&mut hyst);
+    let arc_init = Arc::clone(hyst.shared_l0_geometry(center).unwrap());
+    assert!(!arc_init.is_empty());
+
+    // 移出 desired 但仍在 hysteresis_l0 内，再未编辑折返：零构网、零 MeshReady、Arc 指针完全不变。
+    hyst.update_focus(ChunkCoord::new(-2, 0, 0), 1);
+    assert!(hyst.hysteresis_l0.contains(&center));
+    ev.clear();
+    hyst.wait_until_idle(&mut ev);
+    ev.clear();
+    hyst.update_focus(center, 1);
+    hyst.wait_until_idle(&mut ev);
+    assert!(
+        !ev.iter().any(
+            |e| matches!(e, WorldEvent::MeshReady { coord, .. } if *coord == LodCoord::l0(center))
+        ),
+        "滞回区未编辑折返不得重复构网并重发 MeshReady"
+    );
+    assert!(Arc::ptr_eq(
+        hyst.shared_l0_geometry(center).unwrap(),
+        &arc_init
+    ));
+
+    // 再次退入滞回区，期间编辑 center 自身并折返：必须交付新几何且碰撞与渲染同源。
+    hyst.update_focus(ChunkCoord::new(-2, 0, 0), 1);
+    hyst.wait_until_idle(&mut ev);
+    assert!(hyst.hysteresis_l0.contains(&center));
+    let _ = hyst
+        .commit_vdb_edits(&[(WorldVoxel::new(16, 28, 16), brick_sample)])
+        .unwrap();
+    ev.clear();
+    hyst.update_focus(center, 1);
+    hyst.wait_until_idle(&mut ev);
+    let arc_edited = Arc::clone(hyst.shared_l0_geometry(center).unwrap());
+    assert!(!Arc::ptr_eq(&arc_init, &arc_edited));
+    assert!(Arc::ptr_eq(
+        hyst.collider().get(center).unwrap().geometry(),
+        &arc_edited
+    ));
+    let hit = hyst
+        .collider()
+        .raycast([8.25, 16.0, 8.25], [0.0, -1.0, 0.0], 8.0)
+        .expect("滞回区编辑折返后必须命中新砖块");
+    assert!(hit.is_block);
+    assert_eq!(hit.hit_voxel, [16, 28, 16]);
+
+    // 2. max_lod=1 待粗化滞留区（stale_delivered）：chunk 已卸载但旧网格仍滞留时编辑并折返，
+    // 必须立即判失效（不可报 Ready），折返后自动重载重建而非复用旧网格。
+    let mut stale_s =
+        WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
+    let near_view = view_params_vh(
+        [8.0, 12.0, 8.0],
+        [0.0, 0.0, -1.0],
+        360.0,
+        1,
+        LodQuality::Low,
+        4,
+    );
+    let far_view = LodViewParams {
+        camera_pos: [72.0, 12.0, 8.0],
+        ..near_view
+    };
+    stale_s.update_view(near_view);
+    ev.clear();
+    stale_s.wait_until_idle(&mut ev);
+
+    // 冻结构网并切换至 far_view，挑选一个实际进入 stale_delivered 的完整非空 L0 块。
+    stale_s.set_in_flight_limits(16, 0);
+    stale_s.update_view(far_view);
+    let candidate = stale_s
+        .stale_delivered
+        .iter()
+        .copied()
+        .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
+        .find(|&c| {
+            stale_s
+                .l0_geometries
+                .get(&c)
+                .is_some_and(|s| !s.geometry.is_empty())
+        })
+        .expect("切换至 far_view 后应存在进入 stale_delivered 的完整非空 L0 块");
+    let stale_before = Arc::clone(stale_s.shared_l0_geometry(candidate).unwrap());
+    assert!(!stale_s.chunks.contains_key(&candidate));
+
+    // 滞留期间经 VDB 编辑该块：统一印记立即判失效，碰撞就绪降级为 Loading 且 shared_l0_geometry 返回 None。
+    let orig = candidate.origin_voxel().unwrap();
+    let _ = stale_s
+        .commit_vdb_edits(&[(
+            WorldVoxel::new(orig[0] + 16, orig[1] + 28, orig[2] + 16),
+            brick_sample,
+        )])
+        .unwrap();
+    assert_eq!(
+        stale_s.chunk_collision_readiness(candidate),
+        AabbCollisionReadiness::Loading,
+        "滞留区编辑失效后不得继续以过期网格报告 Ready"
+    );
+    assert!(stale_s.shared_l0_geometry(candidate).is_none());
+
+    // 恢复构网并立刻折返 near_view：必须自动重载重建，绝不复用编辑前旧 Arc，且同步补推光照切片。
+    stale_s.set_in_flight_limits(16, 16);
+    ev.clear();
+    stale_s.update_view(near_view);
+    stale_s.wait_until_idle(&mut ev);
+
+    let stale_after = Arc::clone(stale_s.shared_l0_geometry(candidate).unwrap());
+    assert!(
+        !Arc::ptr_eq(&stale_before, &stale_after),
+        "stale_delivered 期间编辑后折返必须自动重建新几何"
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, WorldEvent::LightUpdated(t) if t.coord == candidate)),
+        "stale_delivered 折返重载后必须推送光照切片"
+    );
+    assert_eq!(
+        stale_s.chunk_collision_readiness(candidate),
+        AabbCollisionReadiness::Ready
+    );
+}
+
+#[test]
+fn l0_input_closure_builds_complete_edge_chunks_at_radius_1_and_allows_walking_across_border() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, m1_config(32, 0));
+
+    let center = ChunkCoord::new(0, 0, 0);
+    let edge = ChunkCoord::new(1, 0, 0);
+    let outer_supply = ChunkCoord::new(2, 0, 0);
+
+    // --radius 1 --lod-max 0：外侧非均匀邻居 outer_supply 无视觉需求，但 G->D 闭包自动供给数据，
+    // 边缘目标块 edge 直接产出完整 27 邻域有效几何，绝不产残缺临时网格。
+    streamer.update_focus(center, 1);
+    let mut ev = wait_idle(&mut streamer);
+
+    assert!(streamer.chunks.contains_key(&edge));
+    assert!(
+        !streamer.chunks.contains_key(&outer_supply),
+        "纯数据供给块不得进入视觉驻留 chunks"
+    );
+    assert!(
+        !streamer.is_desired_l0(outer_supply),
+        "纯数据供给块绝不得递归加入视觉需求"
+    );
+    assert!(
+        !streamer.delivered[0].contains(&outer_supply),
+        "纯数据供给块绝不得生成网格并交付视觉"
+    );
+    assert!(
+        !streamer.collider().contains(outer_supply),
+        "纯数据供给块绝不得生成碰撞体"
+    );
+    assert!(
+        streamer.l0_supply_chunks.is_empty() && streamer.supply_refcounts.is_empty(),
+        "收敛后纯数据供给缓存与引用计数必须全部归零回收"
+    );
+
+    let edge_at_r1 = Arc::clone(
+        streamer
+            .shared_l0_geometry(edge)
+            .expect("radius=1 边缘块必须通过完整 27 邻域认证"),
+    );
+    assert!(!edge_at_r1.is_empty());
+    assert_eq!(
+        streamer.chunk_collision_readiness(edge),
+        AabbCollisionReadiness::Ready
+    );
+
+    // 与直接把焦点放在 edge（视觉全覆盖其 27 邻域）构建的参考几何逐顶点/逐索引比对完全一致。
+    let mut ref_streamer = WorldStreamer::new(generator, m1_config(32, 0));
+    ref_streamer.update_focus(edge, 1);
+    let _ = wait_idle(&mut ref_streamer);
+    let edge_ref = ref_streamer.shared_l0_geometry(edge).unwrap();
+    assert_eq!(edge_at_r1.vertices, edge_ref.vertices);
+    assert_eq!(edge_at_r1.indices, edge_ref.indices);
+
+    // 角色在 x=15.8m（扫掠 AABB 跨越 center 与 edge 边界）必须报告 Ready 且步行跨界不冻结。
+    let ground_y = streamer
+        .collider()
+        .raycast([15.8, 32.0, 8.0], [0.0, -1.0, 0.0], 48.0)
+        .expect("x=15.8m 处必须命中有效地表")
+        .point_m[1];
+    let mut char_state = crate::CharacterState {
+        feet_pos: [15.8, ground_y + 0.05, 8.0],
+        velocity: [4.0, 0.0, 0.0],
+        grounded: true,
+        ground_normal: [0.0, 1.0, 0.0],
+    };
+    let input = crate::CharacterInput {
+        move_xz: [1.0, 0.0],
+        ..Default::default()
+    };
+    let (smin, smax) = crate::character_sweep_aabb(&char_state, input, 1.0 / 60.0);
+    assert!(smin[0] < 16.0 && smax[0] > 16.0);
+    assert_eq!(
+        streamer.aabb_collision_readiness(smin, smax),
+        AabbCollisionReadiness::Ready,
+        "radius=1 lod_max=0 跨界扫掠 AABB 必须立即 Ready，不得冻结"
+    );
+    for _ in 0..15 {
+        crate::step_character(&mut char_state, input, 1.0 / 60.0, streamer.collider());
+    }
+    assert!(
+        char_state.feet_pos[0] > 16.05,
+        "角色应顺利跨过 x=16.0m 区块边界而不冻结，实际 x={}",
+        char_state.feet_pos[0]
+    );
+
+    // 远移卸载：完整边缘块与中心块均可正常回填 MeshLruCache，折返直接复用同一 Arc。
+    streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(streamer.mesh_cache.contains_l0(center));
+    assert!(streamer.mesh_cache.contains_l0(edge));
+
+    streamer.update_focus(center, 1);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(Arc::ptr_eq(
+        streamer.shared_l0_geometry(edge).unwrap(),
+        &edge_at_r1
+    ));
+}
+
+#[test]
+fn light_tiles_push_consistently_across_cache_restore_and_hysteresis_foldback() {
+    let content = ContentRegistry::builtin_core_arc();
+    let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer =
+        WorldStreamer::new(generator, m1_config(32, 0)).with_content(Arc::clone(&content));
+
+    // 1. 聚焦地表与深岩混合区，确保同时包含非空亮区 (0, 0, 0) 与深层纯暗实心块 (0, -3, 0)。
+    let lit_chunk = ChunkCoord::new(0, 0, 0);
+    let dark_chunk = ChunkCoord::new(0, -3, 0);
+    streamer.update_focus(ChunkCoord::new(0, -1, 0), 2);
+    let mut ev = wait_idle(&mut streamer);
+    assert!(streamer.shared_l0_geometry(lit_chunk).is_some());
+    assert!(streamer.shared_l0_geometry(dark_chunk).is_some());
+
+    // 在 lit_chunk 放置灯笼石产生明确 RGB 光照，再整体远移卸载使两者进入 LRU 并发出 LightUnloaded。
+    let _ = streamer.edit_block([16, 26, 16], lantern);
+    let lit_arc_before = Arc::clone(streamer.shared_l0_geometry(lit_chunk).unwrap());
+
+    streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(streamer.mesh_cache.contains_l0(lit_chunk));
+    assert!(streamer.mesh_cache.contains_l0(dark_chunk));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, WorldEvent::LightUnloaded(c) if *c == lit_chunk))
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, WorldEvent::LightUnloaded(c) if *c == dark_chunk))
+    );
+
+    // 2. 折返触发 LRU 缓存恢复：几何零构网复用原 Arc，同时亮块与纯暗块均不得遗漏首次 LightUpdated 推送。
+    streamer.update_focus(ChunkCoord::new(0, -1, 0), 2);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(
+        Arc::ptr_eq(
+            streamer.shared_l0_geometry(lit_chunk).unwrap(),
+            &lit_arc_before
+        ),
+        "缓存恢复应零构网复用原 Arc"
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, WorldEvent::LightUpdated(t) if t.coord == lit_chunk)),
+        "缓存恢复后发光块必须重新推送光照切片"
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, WorldEvent::LightUpdated(t) if t.coord == dark_chunk)),
+        "缓存恢复后纯暗实心块同样必须推送首次光照切片以覆写环形槽位"
+    );
+    assert!(
+        streamer.light_sample_at(lit_chunk, [8, 13, 8]).unwrap()[0] > 0,
+        "缓存恢复后灯笼石 RGB 光照值必须保持一致"
+    );
+    assert!(!streamer.light.has_unpushed_tiles());
+    assert!(streamer.is_idle());
+
+    // 3. 真正 unload_hysteresis > 0 滞回区编辑折返光照切片推送回归：
+    // 退入滞回区未编辑折返零冗余推送；滞回期间放置光源或挖通深层暗块后必须立即推送光照切片且折返保持一致。
+    let mut hyst =
+        WorldStreamer::new(generator, m1_config(32, 2)).with_content(Arc::clone(&content));
+    hyst.update_focus(ChunkCoord::new(0, -1, 0), 2);
+    ev.clear();
+    hyst.wait_until_idle(&mut ev);
+    assert!(hyst.chunks.contains_key(&lit_chunk));
+    assert!(hyst.chunks.contains_key(&dark_chunk));
+
+    // 移出 desired 但留在滞回区 (hysteresis_l0)：chunks 与光照仍在驻留，未编辑折返不重推。
+    hyst.update_focus(ChunkCoord::new(-3, -1, 0), 2);
+    ev.clear();
+    hyst.wait_until_idle(&mut ev);
+    assert!(hyst.hysteresis_l0.contains(&lit_chunk));
+    assert!(hyst.hysteresis_l0.contains(&dark_chunk));
+
+    ev.clear();
+    hyst.update_focus(ChunkCoord::new(0, -1, 0), 2);
+    hyst.wait_until_idle(&mut ev);
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, WorldEvent::LightUpdated(t) if t.coord == lit_chunk || t.coord == dark_chunk)),
+        "滞回区未编辑折返不得重复推送光照切片"
+    );
+
+    // 再次退入滞回区，期间同时在 lit_chunk 放灯笼石、在深层纯暗块 dark_chunk 挖出空气洞改变不透明掩码。
+    hyst.update_focus(ChunkCoord::new(-3, -1, 0), 2);
+    ev.clear();
+    hyst.wait_until_idle(&mut ev);
+    assert!(hyst.hysteresis_l0.contains(&lit_chunk));
+    assert!(hyst.hysteresis_l0.contains(&dark_chunk));
+
+    let dark_orig = dark_chunk.origin_voxel().unwrap();
+    let (edit_outcome, _) = hyst
+        .commit_vdb_edits(&[
+            (
+                WorldVoxel::new(16, 26, 16),
+                VoxelSample {
+                    block: lantern,
+                    ..VoxelSample::AIR
+                },
+            ),
+            (
+                WorldVoxel::new(dark_orig[0] + 8, dark_orig[1] + 8, dark_orig[2] + 8),
+                VoxelSample::AIR,
+            ),
+        ])
+        .unwrap();
+    assert!(
+        edit_outcome
+            .updated_lights
+            .iter()
+            .any(|t| t.coord == lit_chunk),
+        "滞回区放置灯笼石必须立即推送 lit_chunk 光照切片"
+    );
+    assert!(
+        edit_outcome
+            .updated_lights
+            .iter()
+            .any(|t| t.coord == dark_chunk),
+        "滞回区深层暗块挖洞改变 opaque 掩码必须立即推送 dark_chunk 光照切片"
+    );
+
+    // 折返焦点并收敛：光源 RGB 光照保持一致，无未推送残留且达到 idle。
+    ev.clear();
+    hyst.update_focus(ChunkCoord::new(0, -1, 0), 2);
+    hyst.wait_until_idle(&mut ev);
+    assert!(
+        hyst.light_sample_at(lit_chunk, [8, 13, 8]).unwrap()[0] > 0,
+        "滞回区编辑折返后灯笼石 RGB 光照必须保持生效"
+    );
+    assert!(!hyst.light.has_unpushed_tiles());
+    assert!(hyst.is_idle());
+}
+
+#[test]
+fn cold_start_boundary_emissive_and_deep_rock_edits_push_complete_light_tiles() {
+    let content = ContentRegistry::builtin_core_arc();
+    let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+    let stone = content.block_id_by_name("core:stone").unwrap();
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 17,
+        base_height: 10,
+        relief: 0.0,
+        sea_level: 0,
+        caves: false,
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 16, 0))
+        .with_content(Arc::clone(&content));
+
+    let view = LodViewParams::from_focus(
+        ChunkCoord::new(0, 0, 0),
+        2,
+        std::f32::consts::FRAC_PI_4,
+        720.0,
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+    );
+    streamer.update_view(view);
+    assert!(
+        streamer.chunks().is_empty(),
+        "冷启动首次编辑前 chunks 必须为空"
+    );
+
+    // 1. 边界发光块（x=28 毗邻 +X 邻块 (1,0,0)）：必须物化邻域并同帧推送 (0,0,0) 与 (1,0,0) 完整点光。
+    let emit_out = streamer.edit_block([28, 20, 16], lantern);
+    assert_eq!(emit_out.modified_voxels, 1);
+    let c0 = ChunkCoord::new(0, 0, 0);
+    let c1 = ChunkCoord::new(1, 0, 0);
+    assert!(
+        emit_out.updated_lights.iter().any(|t| t.coord == c0),
+        "编辑块自身光照切片必须推送"
+    );
+    let nb_tile = emit_out
+        .updated_lights
+        .iter()
+        .find(|t| t.coord == c1)
+        .expect("冷启动首次放置 x=28 发光块必须同步推送 +X 邻块点光切片");
+    match &nb_tile.data {
+        crate::LightTileData::Dense { rgba, .. } => {
+            let idx = 16 * (10 + 16 * 8);
+            let px = &rgba[idx * 4..idx * 4 + 4];
+            assert!(
+                px[0] > 0 || px[1] > 0 || px[2] > 0,
+                "+X 邻块毗邻单元必须含非零点光: {px:?}"
+            );
+        }
+        other => panic!("+X 邻块应为 Dense 点光切片: {other:?}"),
+    }
+    assert!(!streamer.light.has_unpushed_tiles());
+
+    // 2. 深岩块 (0, -3, 0)（原 AlwaysSolid 未加载）首次替换石头块：必须立即推送全暗瓦片。
+    let deep = ChunkCoord::new(0, -3, 0);
+    let deep_orig = deep.origin_voxel().unwrap();
+    let deep_out = streamer.edit_block(
+        [deep_orig[0] + 10, deep_orig[1] + 10, deep_orig[2] + 10],
+        stone,
+    );
+    assert_eq!(deep_out.modified_voxels, 1);
+    let deep_tile = deep_out
+        .updated_lights
+        .iter()
+        .find(|t| t.coord == deep)
+        .expect("深岩块首次修改必须立即推送暗瓦片以覆盖环形槽位默认天光");
+    assert!(!deep_tile.has_skylight);
+    assert_eq!(
+        deep_tile.data,
+        crate::LightTileData::Uniform {
+            rgba: [0, 0, 0, 0],
+            valid: 0,
+        }
+    );
+
+    // 3. 在深岩块 (0, -3, 0) 内再挖空一个 2×2×2 暗洞（顶部有地表块 (0,0,0) 遮挡天光）：
+    //    必须产出全暗（sky == 0）且带有效掩码的 Dense 暗瓦片。
+    let mut carve_edits = Vec::new();
+    for dz in 14..16_i64 {
+        for dy in 14..16_i64 {
+            for dx in 14..16_i64 {
+                carve_edits.push((
+                    WorldVoxel::new(deep_orig[0] + dx, deep_orig[1] + dy, deep_orig[2] + dz),
+                    VoxelSample::AIR,
+                ));
+            }
+        }
+    }
+    let (cave_out, _) = streamer.commit_vdb_edits(&carve_edits).unwrap();
+    let cave_tile = cave_out
+        .updated_lights
+        .iter()
+        .find(|t| t.coord == deep)
+        .expect("深岩挖洞必须立即推送暗洞瓦片");
+    assert!(!cave_tile.has_skylight);
+    match &cave_tile.data {
+        crate::LightTileData::Dense { rgba, .. } => {
+            assert!(
+                rgba.chunks_exact(4).all(|px| px[3] == 0),
+                "深岩暗洞在有地表封顶时绝不得漏入天光"
+            );
+        }
+        other => panic!("深岩挖空 1m 单元应产出 Dense 暗洞切片: {other:?}"),
+    }
+    assert!(!streamer.light.has_unpushed_tiles());
+}
+
+#[test]
+fn cold_start_boundary_emissive_under_dy2_roof_pushes_point_light_without_sky_leak() {
+    let dir = TempWorldDir::new("m8_33_dy2_roof_emissive");
+
+    let content = ContentRegistry::builtin_core_arc();
+    let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+    // base_height=70：y=0/y=1 为地下岩层，y=2（64..96）含 64..70 实心岩顶封盖，距编辑块 dy=+2。
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 17,
+        base_height: 70,
+        relief: 0.0,
+        sea_level: 0,
+        caves: false,
+    });
+
+    // 1. 预置贯通 (0,0,0)/(1,0,0)/(0,1,0)/(1,1,0) 的地下洞室（y=12..64 挖空，保留 y=64..70 完整地表封顶）。
+    {
+        let storage = Arc::new(
+            WorldStorage::create_new(
+                dir.path(),
+                crate::WorldMeta::with_seed(generator.config().seed),
+            )
+            .unwrap(),
+        );
+        let mut setup =
+            WorldStreamer::with_storage(generator, StreamerConfig::default(), Arc::clone(&storage))
+                .with_content(Arc::clone(&content));
+        let mut carve = Vec::new();
+        for z in 12..20_i64 {
+            for y in 12..64_i64 {
+                for x in 26..38_i64 {
+                    carve.push((WorldVoxel::new(x, y, z), VoxelSample::AIR));
+                }
+            }
+        }
+        let (out, _) = setup.commit_vdb_edits(&carve).unwrap();
+        assert!(out.modified_voxels > 0);
+        setup.shutdown().unwrap();
+    }
+
+    // 2. 冷启动空视图：chunks 为空，(0,0,0)..(1,2,0) 均为期望 L0 目标，首次在边界 x=30 放自发光方块。
+    let storage = Arc::new(WorldStorage::open_existing(dir.path()).unwrap());
+    let mut streamer =
+        WorldStreamer::with_storage(generator, lod_config(MAX_LOD_LEVEL, 16, 0), storage)
+            .with_content(content);
+
+    let view = LodViewParams::from_focus(
+        ChunkCoord::new(0, 1, 0),
+        3,
+        std::f32::consts::FRAC_PI_4,
+        720.0,
+        MAX_LOD_LEVEL,
+        LodQuality::High,
+    );
+    streamer.update_view(view);
+    assert!(
+        streamer.chunks().is_empty(),
+        "冷启动首次编辑前 chunks 必须为空"
+    );
+    let c0 = ChunkCoord::new(0, 0, 0);
+    let c1 = ChunkCoord::new(1, 0, 0);
+    let roof1 = ChunkCoord::new(1, 2, 0);
+    assert!(streamer.is_visual_l0_target(c0));
+    assert!(streamer.is_visual_l0_target(c1));
+    assert!(streamer.is_visual_l0_target(ChunkCoord::new(1, 1, 0)));
+    assert!(streamer.is_visual_l0_target(roof1));
+
+    let emit_out = streamer.edit_block([30, 16, 16], lantern);
+    assert_eq!(emit_out.modified_voxels, 1);
+    assert!(
+        streamer.chunks().contains_key(&roof1),
+        "新物化的非不透明邻块列必须回填 sky_cols 并在结算前物化 dy=+2 地表封顶 (1,2,0)"
+    );
+
+    let c0_tile = emit_out
+        .updated_lights
+        .iter()
+        .find(|t| t.coord == c0)
+        .expect("编辑块 (0,0,0) 必须同步推送点光切片");
+    assert!(
+        !c0_tile.has_skylight,
+        "地下洞室 (0,0,0) 有地表封顶，绝不得漏入天光"
+    );
+    match &c0_tile.data {
+        crate::LightTileData::Dense { rgba, .. } => {
+            assert!(
+                rgba.chunks_exact(4).all(|px| px[3] == 0),
+                "(0,0,0) 所有单元天光分量必须为 0"
+            );
+            // x=28, y=16, z=16 -> 光照格 (14, 8, 8)
+            let idx = 14 + 16 * (8 + 16 * 8);
+            let px = &rgba[idx * 4..idx * 4 + 4];
+            assert!(
+                px[0] > 0 || px[1] > 0 || px[2] > 0,
+                "(0,0,0) 洞室内必须含非零点光: {px:?}"
+            );
+        }
+        other => panic!("(0,0,0) 应为 Dense 点光切片: {other:?}"),
+    }
+
+    let c1_tile = emit_out
+        .updated_lights
+        .iter()
+        .find(|t| t.coord == c1)
+        .expect("+X 邻块 (1,0,0) 必须同步推送点光切片");
+    assert!(
+        !c1_tile.has_skylight,
+        "地下洞室 +X 邻块 (1,0,0) 在 dy=+2 地表封顶下绝不得漏入天光"
+    );
+    match &c1_tile.data {
+        crate::LightTileData::Dense { rgba, .. } => {
+            assert!(
+                rgba.chunks_exact(4).all(|px| px[3] == 0),
+                "+X 邻块 (1,0,0) 所有单元天光分量必须为 0（防 dy>=2 封顶漏扫）"
+            );
+            // x=32, y=16, z=16 -> 光照格 (0, 8, 8)
+            let idx = 16 * (8 + 16 * 8);
+            let px = &rgba[idx * 4..idx * 4 + 4];
+            assert!(
+                px[0] > 0 || px[1] > 0 || px[2] > 0,
+                "+X 邻块 (1,0,0) 毗邻洞室单元必须含非零点光: {px:?}"
+            );
+        }
+        other => panic!("+X 邻块 (1,0,0) 应为 Dense 点光切片: {other:?}"),
+    }
+    assert!(!streamer.light.has_unpushed_tiles());
+    streamer.shutdown().unwrap();
+}

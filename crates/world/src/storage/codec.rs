@@ -143,3 +143,13 @@ pub(super) fn decode_chunk_record(coord: ChunkCoord, bytes: &[u8]) -> io::Result
     }
     ChunkData::decode_bytes(payload)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32_matches_ieee_standard_vector() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+}
