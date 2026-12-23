@@ -1,8 +1,3 @@
-#![allow(
-    clippy::self_named_module_files,
-    reason = "保留 streamer.rs 入口并以同名目录承载职责子模块"
-)]
-
 mod edits;
 mod physics;
 mod scheduler;
