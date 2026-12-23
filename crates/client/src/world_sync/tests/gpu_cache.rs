@@ -134,9 +134,8 @@ fn mesh_inventory_skips_traversal_when_no_consumer_and_collects_on_demand() {
 
     let lru_coord = LodCoord::new(1, ChunkCoord::new(-1, 0, 0));
     let lru_arc = sample_geometry();
-    h.finish_pack_arc(lru_coord, &lru_arc);
+    let lru_bytes = h.finish_pack_arc(lru_coord, &lru_arc);
     h.step_ecs();
-    let lru_bytes = h.sync.installed[&lru_coord].gpu_bytes;
     h.sync
         .apply_world_event(WorldEvent::MeshUnloaded(lru_coord));
     h.step_ecs();

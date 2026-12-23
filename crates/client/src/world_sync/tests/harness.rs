@@ -202,9 +202,15 @@ impl SyncHarness {
         self.finish_pack(coord, Some(sample_packed()), Weak::new());
     }
 
-    pub(super) fn finish_pack_arc(&mut self, coord: LodCoord, geom: &Arc<SurfaceGeometry>) {
+    pub(super) fn finish_pack_arc(
+        &mut self,
+        coord: LodCoord,
+        geom: &Arc<SurfaceGeometry>,
+    ) -> usize {
         let packed = pack_geom(geom);
+        let gpu_bytes = packed.stats.gpu_bytes;
         self.finish_pack(coord, Some(packed), Arc::downgrade(geom));
+        gpu_bytes
     }
 
     pub(super) fn install_fresh(&mut self, coord: LodCoord, packed: PackedTerrainMesh) {

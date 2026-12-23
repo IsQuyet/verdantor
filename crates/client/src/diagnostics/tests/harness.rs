@@ -21,11 +21,13 @@ impl TempDiagDir {
     }
 
     pub(super) fn diag_dir(&self) -> PathBuf {
-        diagnostics_dir(&self.0)
+        self.0.join("diagnostics")
     }
 
     pub(super) fn freeze_dir(&self) -> PathBuf {
-        auto_freeze_dir(&self.0)
+        let expected = self.0.join("diagnostics").join("auto-freeze");
+        assert_eq!(auto_freeze_dir(&self.0), expected);
+        expected
     }
 
     pub(super) fn list_diag(&self, prefix: &str, ext: &str) -> Vec<PathBuf> {
