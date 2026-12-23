@@ -1,0 +1,480 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bevy::ecs::system::SystemParam;
+use bevy::light::NotShadowCaster;
+use bevy::prelude::*;
+use bevy::tasks::AsyncComputeTaskPool;
+use voxel::ChunkCoord;
+use world::{
+    LightChunkUpdate, LodCoord, LodViewParams, MAX_LOD_LEVEL, MeshSwapBatch, WorldEvent,
+    WorldStreamer, world_worker_threads,
+};
+
+use crate::camera::{CameraState, FlyCamera, ViewConfig, should_rebase};
+use crate::light_volume::LightVolumeState;
+use crate::material::{SharedTerrainMaterial, TerrainGlobals};
+use crate::mesh_pack::CHUNK_SIZE_METERS;
+
+use super::gpu_cache::{PendingInstallItem, chunk_casts_shadow, lod_dist_sq};
+use super::pack_install::{PackDone, pack_with_tls};
+use super::{SSE_REFERENCE_HEIGHT_PX, StreamerHost, TerrainChunk, WorldSyncState};
+
+const INTERACTIVE_LIGHT_BUDGET: Duration = Duration::from_micros(1_500);
+const INTERACTIVE_LIGHT_MIN_BUDGET: Duration = Duration::from_micros(400);
+const VIEW_SYNC_MIN_MOVE_DIST_M: f32 = 1.5;
+const VIEW_SYNC_MIN_MOVE_DIST_SQ: f32 = VIEW_SYNC_MIN_MOVE_DIST_M * VIEW_SYNC_MIN_MOVE_DIST_M;
+const VIEW_SYNC_TELEPORT_DIST_SQ: f32 = CHUNK_SIZE_METERS * CHUNK_SIZE_METERS;
+const VIEW_SYNC_MIN_INTERVAL: Duration = Duration::from_millis(33);
+const INTERACTIVE_MAX_IN_FLIGHT_PACK: usize = 6;
+pub(super) const INTERACTIVE_MAX_PENDING_INSTALL: usize = 24;
+const COLD_LOAD_MAX_IN_FLIGHT_PACK: usize = 64;
+
+#[inline]
+pub(super) fn streaming_in_flight_limits(
+    worker_threads: usize,
+    burst: bool,
+    pack_backlog: usize,
+) -> (usize, usize) {
+    if burst {
+        let limit = worker_threads.saturating_mul(16).clamp(64, 256);
+        (limit, limit)
+    } else {
+        let interactive = worker_threads.max(2);
+        if pack_backlog >= INTERACTIVE_MAX_PENDING_INSTALL {
+            (interactive, 0)
+        } else {
+            (interactive, interactive)
+        }
+    }
+}
+
+#[inline]
+fn pos_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+pub(super) fn rebase_world_origin(
+    streamer_host: NonSend<StreamerHost>,
+    mut state: ResMut<CameraState>,
+    mut camera: Single<&mut Transform, With<FlyCamera>>,
+    mut chunks: Query<&mut Transform, (With<TerrainChunk>, Without<FlyCamera>)>,
+    mut terrain_globals: Option<ResMut<TerrainGlobals>>,
+    light_volume: Option<Res<LightVolumeState>>,
+    mut sync: ResMut<WorldSyncState>,
+) {
+    if streamer_host.streamer.is_none() {
+        return;
+    }
+    let Some([dx, dy, dz]) = should_rebase(camera.translation) else {
+        return;
+    };
+    let Some(next_anchor) = state.anchor.offset(dx, dy, dz) else {
+        return;
+    };
+    let shift = Vec3::new(
+        dx as f32 * CHUNK_SIZE_METERS,
+        dy as f32 * CHUNK_SIZE_METERS,
+        dz as f32 * CHUNK_SIZE_METERS,
+    );
+    state.anchor = next_anchor;
+    camera.translation -= shift;
+    for mut transform in &mut chunks {
+        transform.translation -= shift;
+    }
+    if let Some(globals) = terrain_globals.as_deref_mut() {
+        globals.set_world_offset(next_anchor);
+        if let Some(lv) = light_volume.as_deref() {
+            let params = lv.uniform_params(next_anchor);
+            globals.set_light_volume(params);
+            sync.last_light_vol_params = Some(params);
+        }
+    }
+}
+
+#[derive(SystemParam)]
+pub(super) struct StreamingEnv<'w, 's> {
+    camera_state: Res<'w, CameraState>,
+    view_config: Res<'w, ViewConfig>,
+    camera: Single<'w, 's, (&'static Transform, &'static Projection), With<FlyCamera>>,
+    shared_mat: Res<'w, SharedTerrainMaterial>,
+    terrain_globals: Option<ResMut<'w, TerrainGlobals>>,
+    light_volume: Option<ResMut<'w, LightVolumeState>>,
+}
+
+pub(super) fn drive_world_streaming(
+    mut commands: Commands,
+    mut env: StreamingEnv,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut streamer_host: NonSendMut<StreamerHost>,
+    mut sync: ResMut<WorldSyncState>,
+) {
+    let StreamerHost {
+        streamer,
+        pack_tx,
+        pack_rx,
+    } = &mut *streamer_host;
+    let Some(streamer) = streamer.as_mut() else {
+        while pack_rx.try_recv().is_ok() {}
+        return;
+    };
+
+    let frame_start = Instant::now();
+    let pack_backlog =
+        sync.pending_pack.len() + sync.in_flight_pack.len() + sync.pending_install.len();
+    let (gen_limit, mesh_limit) =
+        streaming_in_flight_limits(world_worker_threads(), sync.burst_load_budget, pack_backlog);
+    streamer.set_in_flight_limits(gen_limit, mesh_limit);
+
+    let (cam_tf, cam_proj) = *env.camera;
+    let focus = env.camera_state.chunk_coord(cam_tf.translation);
+    let camera_pos = env.camera_state.world_meters_f32(cam_tf.translation);
+    let camera_forward = cam_tf.forward().as_vec3().to_array();
+    let fov_y_rad = match *cam_proj {
+        Projection::Perspective(ref p) => p.fov,
+        _ => std::f32::consts::FRAC_PI_4,
+    };
+    sync.sync_streamer_view(
+        streamer,
+        *env.view_config,
+        focus,
+        camera_pos,
+        camera_forward,
+        fov_y_rad,
+        SSE_REFERENCE_HEIGHT_PX,
+    );
+    let after_view = Instant::now();
+    sync.last_stream_view_ms = after_view.duration_since(frame_start).as_secs_f32() * 1000.0;
+
+    let mut events = std::mem::take(&mut sync.events);
+    events.clear();
+    let light_budget = if sync.burst_load_budget {
+        None
+    } else {
+        let spent = after_view.duration_since(frame_start);
+        Some(
+            INTERACTIVE_LIGHT_BUDGET
+                .saturating_sub(spent)
+                .max(INTERACTIVE_LIGHT_MIN_BUDGET),
+        )
+    };
+    streamer.poll_with_budget(&mut events, light_budget);
+    sync.last_stats = streamer.stats();
+    sync.last_storage_stats = streamer.storage_stats();
+    sync.streamer_idle = streamer.is_idle();
+
+    if let Some(lv) = env.light_volume.as_deref_mut() {
+        lv.sync_window(focus, streamer);
+        let params = lv.uniform_params(env.camera_state.anchor);
+        if sync.last_light_vol_params != Some(params) {
+            if let Some(globals) = env.terrain_globals.as_deref_mut() {
+                globals.set_light_volume(params);
+            }
+            sync.last_light_vol_params = Some(params);
+        }
+    }
+
+    for ev in events.drain(..) {
+        match ev {
+            WorldEvent::LightUpdated(tile) => {
+                sync.apply_light_tile_state(&tile, &mut commands, env.light_volume.as_deref_mut());
+            }
+            WorldEvent::LightUnloaded(coord) => {
+                sync.l0_skylight.remove(&coord);
+                if let Some(lv) = env.light_volume.as_deref_mut() {
+                    lv.apply_light_unload(coord);
+                }
+            }
+            other => sync.apply_world_event(other),
+        }
+    }
+    if let Some(lv) = env.light_volume.as_deref_mut() {
+        lv.flush_to_render_queue();
+    }
+    sync.events = events;
+    let after_poll = Instant::now();
+    sync.last_stream_poll_ms = after_poll.duration_since(after_view).as_secs_f32() * 1000.0;
+
+    while let Ok(done) = pack_rx.try_recv() {
+        sync.apply_pack_done(done);
+    }
+
+    let (max_in_flight_pack, max_pending_install) = if sync.burst_load_budget {
+        (COLD_LOAD_MAX_IN_FLIGHT_PACK, usize::MAX)
+    } else {
+        (
+            INTERACTIVE_MAX_IN_FLIGHT_PACK,
+            INTERACTIVE_MAX_PENDING_INSTALL,
+        )
+    };
+    let raw_pack_slots = max_in_flight_pack.saturating_sub(sync.in_flight_pack.len());
+    let normal_pack_slots = raw_pack_slots.min(
+        max_pending_install.saturating_sub(sync.pending_install.len() + sync.in_flight_pack.len()),
+    );
+    if raw_pack_slots > 0 && !sync.pending_pack.is_empty() {
+        let mut pack_queue: Vec<(bool, i128, LodCoord)> = sync
+            .pending_pack
+            .keys()
+            .copied()
+            .map(|coord| {
+                (
+                    !sync.coord_to_swap.contains_key(&coord),
+                    lod_dist_sq(focus, coord),
+                    coord,
+                )
+            })
+            .collect();
+        pack_queue.sort_unstable_by_key(|&(not_unblock, dist, _)| (not_unblock, dist));
+
+        let mut dispatched = 0_usize;
+        let mut normal_used = 0_usize;
+        for (not_unblock, _, coord) in pack_queue {
+            if dispatched >= raw_pack_slots {
+                break;
+            }
+            if not_unblock {
+                if normal_used >= normal_pack_slots {
+                    continue;
+                }
+                normal_used += 1;
+            }
+            let Some(geometry) = sync.remove_pending_pack(coord) else {
+                continue;
+            };
+            sync.next_pack_ticket += 1;
+            let ticket = sync.next_pack_ticket;
+            sync.insert_in_flight_pack(coord, ticket);
+            dispatched += 1;
+            let tx = pack_tx.clone();
+            let source_geom = Arc::downgrade(&geometry);
+            AsyncComputeTaskPool::get()
+                .spawn(async move {
+                    let packed = pack_with_tls(&geometry);
+                    let _ = tx.send(PackDone {
+                        coord,
+                        ticket,
+                        packed,
+                        source_geom,
+                    });
+                })
+                .detach();
+        }
+    }
+
+    sync.flush_pending_despawns(&mut commands, &mut meshes, frame_start);
+    sync.install_ready_meshes(
+        &mut commands,
+        &mut meshes,
+        &env.shared_mat,
+        env.camera_state.anchor,
+        focus,
+        frame_start,
+    );
+    sync.last_pack_install_ms = after_poll.elapsed().as_secs_f32() * 1000.0;
+}
+
+impl WorldSyncState {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单帧内统一对齐八叉树视图参数并驱动增量刷新"
+    )]
+    pub(crate) fn sync_streamer_view(
+        &mut self,
+        streamer: &mut WorldStreamer,
+        view_config: ViewConfig,
+        focus: ChunkCoord,
+        camera_pos: [f32; 3],
+        camera_forward: [f32; 3],
+        fov_y_rad: f32,
+        viewport_height_px: f32,
+    ) {
+        self.sync_streamer_view_at(
+            streamer,
+            view_config,
+            focus,
+            camera_pos,
+            camera_forward,
+            fov_y_rad,
+            viewport_height_px,
+            Instant::now(),
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单帧内统一对齐八叉树视图参数并驱动增量刷新，显式传入时间供确定性单测复用"
+    )]
+    pub(crate) fn sync_streamer_view_at(
+        &mut self,
+        streamer: &mut WorldStreamer,
+        view_config: ViewConfig,
+        focus: ChunkCoord,
+        camera_pos: [f32; 3],
+        camera_forward: [f32; 3],
+        fov_y_rad: f32,
+        viewport_height_px: f32,
+        now: Instant,
+    ) {
+        let lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
+        let quality = view_config.lod_quality;
+        let radius_chunks = view_config.radius_chunks.max(0);
+        let config_changed = self.last_lod_max != Some(lod_max)
+            || self.last_lod_quality != Some(quality)
+            || self.last_focus.is_none();
+
+        // 解耦 LOD 视图刷新门控（替代旧 N4 的 8m 滞回）：
+        // - 配置 / 投影 / 瞬移（>= 16m）立即生效；
+        // - 原地 360° 转向与微抖动（< 1.5m）零开销跳过；
+        // - 常规连续移动按位移 >= 1.5m 且最小间隔 >= 33ms（~30Hz）合并节流，
+        //   避免 170+ FPS 高速飞行时每帧重复重算八叉树。
+        let should_update = if let Some(prev) = self.last_view {
+            let move_dist_sq = pos_dist_sq(prev.camera_pos, camera_pos);
+            let immediate = config_changed
+                || (lod_max == 0 && self.last_focus != Some(focus))
+                || prev.root_radius != radius_chunks
+                || (prev.fov_y_rad - fov_y_rad).abs() > 1e-3
+                || (prev.viewport_height_px - viewport_height_px).abs() > 4.0
+                || move_dist_sq >= VIEW_SYNC_TELEPORT_DIST_SQ;
+            let interval_elapsed = self
+                .last_view_sync_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= VIEW_SYNC_MIN_INTERVAL);
+            immediate || (move_dist_sq >= VIEW_SYNC_MIN_MOVE_DIST_SQ && interval_elapsed)
+        } else {
+            true
+        };
+
+        if !should_update {
+            return;
+        }
+
+        self.last_lod_max = Some(lod_max);
+        self.last_lod_quality = Some(quality);
+        self.last_focus = Some(focus);
+
+        let view = LodViewParams {
+            camera_pos,
+            camera_forward,
+            fov_y_rad,
+            viewport_height_px,
+            max_lod: lod_max,
+            quality,
+            root_radius: radius_chunks,
+        };
+        self.last_view = Some(view);
+        self.last_view_sync_at = Some(now);
+        streamer.update_view(view);
+    }
+
+    pub(super) fn apply_world_event(&mut self, ev: WorldEvent) {
+        match ev {
+            WorldEvent::MeshReady { coord, geometry } => {
+                if self.has_overlapping_pending_swap(coord) {
+                    self.apply_swap_batch(MeshSwapBatch {
+                        install: vec![(coord, geometry)],
+                        unload: Vec::new(),
+                    });
+                    return;
+                }
+                self.cancel_pending_pack(coord);
+                if geometry.is_empty() {
+                    self.evict_gpu_lru_to_despawn(coord);
+                    self.retire_live_chunk(coord);
+                } else {
+                    let mut evicted = Vec::new();
+                    let hit = self
+                        .gpu_lru
+                        .try_take_matching(coord, &geometry, &mut evicted);
+                    for (ev_coord, old) in evicted {
+                        self.push_raw_pending_despawn(ev_coord, old);
+                    }
+                    if let Some(chunk) = hit {
+                        self.insert_pending_install(coord, PendingInstallItem::Restored(chunk));
+                    } else {
+                        self.insert_pending_pack(coord, geometry);
+                    }
+                }
+            }
+            WorldEvent::MeshUnloaded(coord) => {
+                if self.has_overlapping_pending_swap(coord) {
+                    self.apply_swap_batch(MeshSwapBatch {
+                        install: Vec::new(),
+                        unload: vec![coord],
+                    });
+                    return;
+                }
+                self.cancel_pending_pack(coord);
+                self.chunks_unloaded_total += 1;
+                if let Some(chunk) = self.installed.remove(&coord) {
+                    self.retire_to_cache_or_despawn(coord, chunk);
+                }
+            }
+            WorldEvent::MeshSwap(batch) => {
+                self.apply_swap_batch(batch);
+            }
+            WorldEvent::LightUpdated(tile) => {
+                self.l0_skylight.insert(tile.coord, tile.has_skylight);
+            }
+            WorldEvent::LightUnloaded(coord) => {
+                self.l0_skylight.remove(&coord);
+            }
+        }
+    }
+
+    /// 接收单块光照更新：同步至 GPU 3D 环形光照体，并按物理天光有无原位切换已安装 L0 实体的 `NotShadowCaster`。
+    pub(crate) fn apply_light_tile_state(
+        &mut self,
+        tile: &LightChunkUpdate,
+        commands: &mut Commands,
+        light_volume: Option<&mut LightVolumeState>,
+    ) {
+        self.l0_skylight.insert(tile.coord, tile.has_skylight);
+        if let Some(lv) = light_volume {
+            lv.apply_light_update(tile);
+        }
+        let lod = LodCoord::l0(tile.coord);
+        let casts_shadow = chunk_casts_shadow(tile.has_skylight);
+        if let Some(chunk) = self.installed.get_mut(&lod)
+            && chunk.casts_shadow != casts_shadow
+        {
+            let mut ent = commands.entity(chunk.entity);
+            if casts_shadow {
+                ent.remove::<NotShadowCaster>();
+            } else {
+                ent.insert(NotShadowCaster);
+            }
+            chunk.casts_shadow = casts_shadow;
+        }
+    }
+
+    /// 当帧同步提交本地编辑产生的全部光照切片更新并立刻推入渲染线程队列（1 帧内生效）。
+    pub(crate) fn apply_edit_lights_immediately(
+        &mut self,
+        lights: &[LightChunkUpdate],
+        commands: &mut Commands,
+        mut light_volume: Option<&mut LightVolumeState>,
+    ) {
+        for tile in lights {
+            self.apply_light_tile_state(tile, commands, light_volume.as_deref_mut());
+        }
+        if let Some(lv) = light_volume {
+            lv.flush_to_render_queue();
+        }
+    }
+
+    #[inline]
+    pub(super) fn resolve_chunk_casts_shadow(
+        &self,
+        coord: LodCoord,
+        enclosed_underground: bool,
+    ) -> bool {
+        let has_skylight = if coord.level == 0 {
+            self.l0_skylight.get(&coord.coord).copied().unwrap_or(true)
+        } else {
+            !enclosed_underground
+        };
+        chunk_casts_shadow(has_skylight)
+    }
+}

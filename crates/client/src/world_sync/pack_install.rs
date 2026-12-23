@@ -1,0 +1,699 @@
+use std::cell::RefCell;
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+use bevy::light::NotShadowCaster;
+use bevy::prelude::*;
+use bevy::tasks::AsyncComputeTaskPool;
+use mesher::SurfaceGeometry;
+use voxel::ChunkCoord;
+use world::{LodCoord, MAX_LOD_LEVEL, WorldStreamer};
+
+use crate::material::SharedTerrainMaterial;
+use crate::mesh_pack::{CHUNK_SIZE_METERS, MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
+
+use super::gpu_cache::{
+    GpuMeshLru, InstalledChunk, PendingDespawn, PendingInstallItem, lod_dist_sq, lod_overlaps,
+};
+use super::swaps::SwapInstallSlot;
+use super::{TerrainChunk, WorldSyncState};
+
+const INTERACTIVE_INSTALL_COUNT_BUDGET: usize = 3;
+const INTERACTIVE_INSTALL_BYTES_BUDGET: usize = 480 * 1024;
+const INTERACTIVE_DESPAWN_CAP: usize = 12;
+const INTERACTIVE_DESPAWN_PRESSURE_CAP: usize = 24;
+const INTERACTIVE_FRAME_BUDGET_MS: f64 = 1.2;
+const INTERACTIVE_HARD_BUDGET_MS: f64 = 1.5;
+const COLD_LOAD_INSTALL_BATCH: usize = 128;
+
+thread_local! {
+    static PACK_SCRATCH: RefCell<MeshPackScratch> = RefCell::new(MeshPackScratch::default());
+}
+
+pub(super) struct PackDone {
+    pub(super) coord: LodCoord,
+    pub(super) ticket: u64,
+    pub(super) packed: Option<PackedTerrainMesh>,
+    pub(super) source_geom: Weak<SurfaceGeometry>,
+}
+
+#[inline]
+pub(super) fn pack_with_tls(geometry: &SurfaceGeometry) -> Option<PackedTerrainMesh> {
+    PACK_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            pack_terrain_mesh(geometry, &mut scratch)
+        } else {
+            let mut fallback = MeshPackScratch::default();
+            pack_terrain_mesh(geometry, &mut fallback)
+        }
+    })
+}
+
+impl WorldSyncState {
+    pub(super) fn apply_pack_done(&mut self, done: PackDone) {
+        if self.in_flight_pack.get(&done.coord) != Some(&done.ticket) {
+            return;
+        }
+        self.remove_in_flight_pack(done.coord);
+        if let Some(&swap_id) = self.coord_to_swap.get(&done.coord)
+            && let Some(batch) = self.pending_swaps.get_mut(&swap_id)
+            && let Some(slot) = batch.installs.get_mut(&done.coord)
+        {
+            if matches!(*slot, SwapInstallSlot::Packing) {
+                batch.remaining_packs -= 1;
+            }
+            if let Some(packed) = done.packed {
+                *slot = SwapInstallSlot::Ready;
+                self.insert_pending_install(
+                    done.coord,
+                    PendingInstallItem::Fresh {
+                        packed: Box::new(packed),
+                        source_geom: done.source_geom,
+                    },
+                );
+            } else {
+                *slot = SwapInstallSlot::Empty;
+            }
+            return;
+        }
+        if let Some(packed) = done.packed {
+            self.insert_pending_install(
+                done.coord,
+                PendingInstallItem::Fresh {
+                    packed: Box::new(packed),
+                    source_geom: done.source_geom,
+                },
+            );
+        } else {
+            self.retire_live_chunk(done.coord);
+        }
+    }
+
+    pub(super) fn cancel_pending_pack(&mut self, coord: LodCoord) {
+        self.remove_pending_pack(coord);
+        self.remove_in_flight_pack(coord);
+        if let Some(PendingInstallItem::Restored(chunk)) = self.remove_pending_install(coord) {
+            self.push_raw_pending_despawn(coord, chunk);
+        }
+    }
+
+    pub(super) fn retire_live_chunk(&mut self, coord: LodCoord) {
+        if let Some(prev) = self.installed.remove(&coord) {
+            self.push_pending_despawn(coord, prev);
+        }
+    }
+
+    pub(super) fn retire_to_cache_or_despawn(&mut self, coord: LodCoord, chunk: InstalledChunk) {
+        self.subtract_installed_stats(coord, &chunk);
+        if GpuMeshLru::can_park(&chunk) {
+            let entity = chunk.entity;
+            let mut evicted = Vec::new();
+            self.gpu_lru.park(coord, chunk, &mut evicted);
+            self.pending_hide.push((coord, entity));
+            for (ev_coord, old) in evicted {
+                self.push_raw_pending_despawn(ev_coord, old);
+            }
+        } else {
+            self.push_raw_pending_despawn(coord, chunk);
+        }
+    }
+
+    pub(super) fn evict_gpu_lru_to_despawn(&mut self, coord: LodCoord) {
+        if let Some(old) = self.gpu_lru.remove(coord) {
+            self.push_raw_pending_despawn(coord, old);
+        }
+    }
+
+    fn despawn_gpu_lru_immediately(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        coord: LodCoord,
+    ) {
+        self.pending_hide.retain(|&(c, _)| c != coord);
+        if let Some(old) = self.gpu_lru.remove(coord) {
+            commands.entity(old.entity).despawn();
+            self.resident_gpu_bytes -= old.gpu_bytes;
+            meshes.remove(&old.mesh);
+        }
+    }
+
+    fn flush_overlapping_pending_retirements(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        coord: LodCoord,
+    ) {
+        if !self.pending_hide.is_empty() {
+            let mut idx = 0;
+            while idx < self.pending_hide.len() {
+                if lod_overlaps(self.pending_hide[idx].0, coord) {
+                    let (hidden_coord, entity) = self.pending_hide.swap_remove(idx);
+                    if self.gpu_lru.contains_entity(hidden_coord, entity) {
+                        commands.entity(entity).insert(Visibility::Hidden);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        if !self.pending_despawn.is_empty() {
+            let len = self.pending_despawn.len();
+            for _ in 0..len {
+                let Some(old) = self.pending_despawn.pop_front() else {
+                    break;
+                };
+                if lod_overlaps(old.coord, coord) {
+                    commands.entity(old.entity).despawn();
+                    self.resident_gpu_bytes -= old.gpu_bytes;
+                    meshes.remove(&old.mesh);
+                } else {
+                    self.pending_despawn.push_back(old);
+                }
+            }
+        }
+    }
+
+    pub(super) fn flush_pending_despawns(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        frame_start: Instant,
+    ) {
+        for (coord, entity) in self.pending_hide.drain(..) {
+            if self.gpu_lru.contains_entity(coord, entity) {
+                commands.entity(entity).insert(Visibility::Hidden);
+            }
+        }
+        let mut dead = Vec::new();
+        self.gpu_lru.sweep_dead_front(4, &mut dead);
+        for (dead_coord, old) in dead {
+            self.push_raw_pending_despawn(dead_coord, old);
+        }
+
+        // 先分帧释放离开视距的旧网格，让 GPU SlabAllocator 优先复用空闲槽位，同时严控主线程帧时间。
+        let despawn_cap = if self.burst_load_budget {
+            usize::MAX
+        } else if self.pending_despawn.len() > 96 {
+            INTERACTIVE_DESPAWN_PRESSURE_CAP
+        } else {
+            INTERACTIVE_DESPAWN_CAP
+        };
+        let mut despawned = 0_usize;
+        while despawned < despawn_cap {
+            if !self.burst_load_budget
+                && despawned >= 2
+                && frame_start.elapsed().as_secs_f64() * 1000.0 >= INTERACTIVE_FRAME_BUDGET_MS
+            {
+                break;
+            }
+            let Some(old) = self.pending_despawn.pop_front() else {
+                break;
+            };
+            commands.entity(old.entity).despawn();
+            self.resident_gpu_bytes -= old.gpu_bytes;
+            meshes.remove(&old.mesh);
+            despawned += 1;
+        }
+    }
+
+    pub(super) fn install_ready_meshes(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+        focus: ChunkCoord,
+        frame_start: Instant,
+    ) {
+        if self.pending_install.is_empty() && self.pending_swaps.is_empty() {
+            return;
+        }
+        if !self.burst_load_budget
+            && frame_start.elapsed().as_secs_f64() * 1000.0 >= INTERACTIVE_HARD_BUDGET_MS
+        {
+            return;
+        }
+
+        let max_count = if self.burst_load_budget {
+            COLD_LOAD_INSTALL_BATCH
+        } else {
+            INTERACTIVE_INSTALL_COUNT_BUDGET
+        };
+
+        let mut installed_this_frame = 0_usize;
+        let mut installed_bytes = 0_usize;
+
+        // 1. 优先按距焦点由近到远提交打包全部就绪的权威原子换挡批次（单帧整批安装并退役旧网格）。
+        if !self.pending_swaps.is_empty() {
+            let mut ready_swaps: Vec<(bool, i128, u64)> = self
+                .pending_swaps
+                .iter()
+                .filter_map(|(&id, batch)| {
+                    if batch.remaining_packs != 0 {
+                        return None;
+                    }
+                    let min_dist = batch
+                        .installs
+                        .keys()
+                        .map(|&c| lod_dist_sq(focus, c))
+                        .min()
+                        .unwrap_or(0);
+                    let is_coarsen = batch.installs.keys().any(|c| c.level > 0)
+                        && batch.unloads.iter().any(|u| u.level == 0);
+                    Some((!is_coarsen, min_dist, id))
+                })
+                .collect();
+            ready_swaps.sort_unstable();
+
+            for (_, _, swap_id) in ready_swaps {
+                if installed_this_frame >= 1 {
+                    if installed_this_frame >= max_count {
+                        break;
+                    }
+                    if !self.burst_load_budget
+                        && (installed_bytes >= INTERACTIVE_INSTALL_BYTES_BUDGET
+                            || frame_start.elapsed().as_secs_f64() * 1000.0
+                                >= INTERACTIVE_FRAME_BUDGET_MS)
+                    {
+                        break;
+                    }
+                }
+                let (count, bytes) =
+                    self.commit_swap_batch(swap_id, commands, meshes, shared_mat, anchor);
+                installed_this_frame += count;
+                installed_bytes += bytes;
+            }
+        }
+
+        // 2. 安装不隶属于换挡批次的独立新网格（如冷加载与远景新增块）。
+        if !self.pending_install.is_empty() {
+            let mut candidates = std::mem::take(&mut self.candidates);
+            candidates.clear();
+            for &coord in self.pending_install.keys() {
+                if !self.coord_to_swap.contains_key(&coord) {
+                    candidates.push((lod_dist_sq(focus, coord), coord));
+                }
+            }
+            candidates.sort_unstable();
+
+            for &(_, coord) in &candidates {
+                if !self.pending_install.contains_key(&coord) {
+                    continue;
+                }
+                if installed_this_frame >= 1 {
+                    if installed_this_frame >= max_count {
+                        break;
+                    }
+                    if !self.burst_load_budget
+                        && (installed_bytes >= INTERACTIVE_INSTALL_BYTES_BUDGET
+                            || frame_start.elapsed().as_secs_f64() * 1000.0
+                                >= INTERACTIVE_FRAME_BUDGET_MS)
+                    {
+                        break;
+                    }
+                }
+                let Some(pending) = self.remove_pending_install(coord) else {
+                    continue;
+                };
+                installed_bytes += pending.upload_bytes();
+                self.install_pending_item(commands, meshes, shared_mat, anchor, coord, pending);
+                installed_this_frame += 1;
+            }
+
+            candidates.clear();
+            self.candidates = candidates;
+        }
+    }
+
+    pub(super) fn install_pending_item(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+        coord: LodCoord,
+        pending: PendingInstallItem,
+    ) {
+        match pending {
+            PendingInstallItem::Fresh {
+                packed,
+                source_geom,
+            } => {
+                self.install_single_mesh(
+                    commands,
+                    meshes,
+                    shared_mat,
+                    anchor,
+                    coord,
+                    *packed,
+                    source_geom,
+                );
+            }
+            PendingInstallItem::Restored(chunk) => {
+                if let Some(prev) = self.installed.remove(&coord) {
+                    self.despawn_chunk_immediately(commands, meshes, coord, prev);
+                }
+                self.flush_overlapping_pending_retirements(commands, meshes, coord);
+                let level = coord.level;
+                let translation = Vec3::new(
+                    ((coord.coord.x << level) - anchor.x) as f32 * CHUNK_SIZE_METERS,
+                    ((coord.coord.y << level) - anchor.y) as f32 * CHUNK_SIZE_METERS,
+                    ((coord.coord.z << level) - anchor.z) as f32 * CHUNK_SIZE_METERS,
+                );
+                let scale = (1_u32 << level) as f32;
+                commands.entity(chunk.entity).insert((
+                    Visibility::Inherited,
+                    Transform::from_translation(translation).with_scale(Vec3::splat(scale)),
+                ));
+                self.add_installed_chunk_stats(level, &chunk);
+                self.chunks_installed_total += 1;
+                self.gpu_lru_restores_total += 1;
+                self.installed.insert(coord, chunk);
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单块网格安装需要对齐 ECS 命令、共享材质、锚点与零 ABA 源几何弱引用"
+    )]
+    fn install_single_mesh(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+        coord: LodCoord,
+        packed: PackedTerrainMesh,
+        source_geom: Weak<SurfaceGeometry>,
+    ) {
+        if let Some(prev) = self.installed.remove(&coord) {
+            self.despawn_chunk_immediately(commands, meshes, coord, prev);
+        }
+        self.flush_overlapping_pending_retirements(commands, meshes, coord);
+
+        let level = coord.level;
+        let translation = Vec3::new(
+            ((coord.coord.x << level) - anchor.x) as f32 * CHUNK_SIZE_METERS,
+            ((coord.coord.y << level) - anchor.y) as f32 * CHUNK_SIZE_METERS,
+            ((coord.coord.z << level) - anchor.z) as f32 * CHUNK_SIZE_METERS,
+        );
+        let scale = (1_u32 << level) as f32;
+        let handle = meshes.add(packed.mesh);
+        let mut entity_cmds = commands.spawn((
+            TerrainChunk,
+            Mesh3d(handle.clone()),
+            MeshMaterial3d(shared_mat.0.clone()),
+            packed.aabb,
+            Transform::from_translation(translation).with_scale(Vec3::splat(scale)),
+        ));
+        let casts_shadow = self.resolve_chunk_casts_shadow(coord, packed.enclosed_underground);
+        if !casts_shadow {
+            entity_cmds.insert(NotShadowCaster);
+        }
+        let entity = entity_cmds.id();
+
+        self.add_installed_stats(level, &packed.stats);
+        self.resident_gpu_bytes += packed.stats.gpu_bytes;
+        self.chunks_installed_total += 1;
+
+        self.installed.insert(
+            coord,
+            InstalledChunk {
+                entity,
+                mesh: handle,
+                source_geom,
+                input_vertices: packed.stats.input_vertices,
+                output_vertices: packed.stats.output_vertices,
+                triangles: packed.stats.triangle_count,
+                gpu_bytes: packed.stats.gpu_bytes,
+                casts_shadow,
+            },
+        );
+    }
+
+    fn add_installed_stats(&mut self, level: u8, stats: &crate::mesh_pack::VertexPackStats) {
+        self.total_input_vertices += stats.input_vertices;
+        self.total_output_vertices += stats.output_vertices;
+        self.total_triangles += stats.triangle_count;
+        self.installed_by_level[level as usize] += 1;
+    }
+
+    fn add_installed_chunk_stats(&mut self, level: u8, chunk: &InstalledChunk) {
+        self.total_input_vertices += chunk.input_vertices;
+        self.total_output_vertices += chunk.output_vertices;
+        self.total_triangles += chunk.triangles;
+        self.installed_by_level[level as usize] += 1;
+    }
+
+    /// 当帧同步打包并立即替换编辑产生的脏 L0 网格，同时取消并使在途旧异步打包任务失效。
+    pub(crate) fn apply_edit_meshes_immediately(
+        &mut self,
+        streamer: &mut WorldStreamer,
+        updated_meshes: &[(LodCoord, Arc<SurfaceGeometry>)],
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+    ) {
+        let mut events = std::mem::take(&mut self.events);
+        events.clear();
+        streamer.poll(&mut events);
+        self.last_stats = streamer.stats();
+        self.last_storage_stats = streamer.storage_stats();
+        self.streamer_idle = streamer.is_idle();
+        for ev in events.drain(..) {
+            self.apply_world_event(ev);
+        }
+        self.events = events;
+
+        let mut pack_targets = Vec::with_capacity(updated_meshes.len());
+        let mut touched_swaps = Vec::new();
+        for (coord, geometry) in updated_meshes {
+            self.cancel_pending_pack(*coord);
+            self.despawn_gpu_lru_immediately(commands, meshes, *coord);
+            if let Some(swap_id) = self.find_overlapping_ancestor_swap(*coord) {
+                if !touched_swaps.contains(&swap_id) {
+                    touched_swaps.push(swap_id);
+                }
+                self.coord_to_swap.insert(*coord, swap_id);
+                if let Some(batch) = self.pending_swaps.get_mut(&swap_id) {
+                    if let Some(SwapInstallSlot::Packing) = batch.installs.get(coord) {
+                        batch.remaining_packs -= 1;
+                    }
+                    if batch.unloads.remove(coord) {
+                        self.pending_swap_unloads -= 1;
+                    }
+                    if geometry.is_empty() {
+                        batch.installs.insert(*coord, SwapInstallSlot::Empty);
+                    } else {
+                        pack_targets.push((*coord, geometry));
+                    }
+                }
+                continue;
+            }
+            if self.has_installed_ancestor(*coord) {
+                continue;
+            }
+            if geometry.is_empty() {
+                self.despawn_live_immediately(commands, meshes, *coord);
+            } else {
+                pack_targets.push((*coord, geometry));
+            }
+        }
+        let packed_results: Vec<(LodCoord, Option<PackedTerrainMesh>, Weak<SurfaceGeometry>)> =
+            if pack_targets.len() <= 1 {
+                pack_targets
+                    .into_iter()
+                    .map(|(coord, geom)| (coord, pack_with_tls(geom), Arc::downgrade(geom)))
+                    .collect()
+            } else {
+                AsyncComputeTaskPool::get().scope(|s| {
+                    for (coord, geom) in pack_targets {
+                        let weak = Arc::downgrade(geom);
+                        s.spawn(async move { (coord, pack_with_tls(geom), weak) });
+                    }
+                })
+            };
+        for (coord, packed, source_geom) in packed_results {
+            if let Some(&swap_id) = self.coord_to_swap.get(&coord) {
+                if let Some(batch) = self.pending_swaps.get_mut(&swap_id) {
+                    if let Some(packed_mesh) = packed {
+                        batch.installs.insert(coord, SwapInstallSlot::Ready);
+                        self.insert_pending_install(
+                            coord,
+                            PendingInstallItem::Fresh {
+                                packed: Box::new(packed_mesh),
+                                source_geom,
+                            },
+                        );
+                    } else {
+                        batch.installs.insert(coord, SwapInstallSlot::Empty);
+                    }
+                }
+                continue;
+            }
+            if let Some(packed_mesh) = packed {
+                self.replace_or_install_immediate(
+                    commands,
+                    meshes,
+                    shared_mat,
+                    anchor,
+                    coord,
+                    packed_mesh,
+                    source_geom,
+                );
+            } else {
+                self.despawn_live_immediately(commands, meshes, coord);
+            }
+        }
+        // 若即时编辑令所属权威换挡批次全部打包就绪，当帧整批原子提交并退役旧网格（零重叠、零空洞）。
+        for swap_id in touched_swaps {
+            if self
+                .pending_swaps
+                .get(&swap_id)
+                .is_some_and(|b| b.remaining_packs == 0)
+            {
+                let _ = self.commit_swap_batch(swap_id, commands, meshes, shared_mat, anchor);
+            }
+        }
+    }
+
+    pub(super) fn despawn_live_immediately(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        coord: LodCoord,
+    ) {
+        if let Some(prev) = self.installed.remove(&coord) {
+            self.despawn_chunk_immediately(commands, meshes, coord, prev);
+        }
+        self.flush_overlapping_pending_retirements(commands, meshes, coord);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "编辑原位热替需要对齐 ECS 命令、共享材质、锚点与源几何弱引用"
+    )]
+    fn replace_or_install_immediate(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+        coord: LodCoord,
+        packed: PackedTerrainMesh,
+        source_geom: Weak<SurfaceGeometry>,
+    ) {
+        if let Some(mut prev) = self.installed.remove(&coord) {
+            self.flush_overlapping_pending_retirements(commands, meshes, coord);
+            self.subtract_installed_stats(coord, &prev);
+            meshes.remove(&prev.mesh);
+            let handle = meshes.add(packed.mesh);
+            let casts_shadow = self.resolve_chunk_casts_shadow(coord, packed.enclosed_underground);
+            let mut ent = commands.entity(prev.entity);
+            ent.insert((Mesh3d(handle.clone()), packed.aabb));
+            if casts_shadow != prev.casts_shadow {
+                if casts_shadow {
+                    ent.remove::<NotShadowCaster>();
+                } else {
+                    ent.insert(NotShadowCaster);
+                }
+                prev.casts_shadow = casts_shadow;
+            }
+            self.add_installed_stats(coord.level, &packed.stats);
+            self.resident_gpu_bytes =
+                self.resident_gpu_bytes - prev.gpu_bytes + packed.stats.gpu_bytes;
+            prev.mesh = handle;
+            prev.source_geom = source_geom;
+            prev.input_vertices = packed.stats.input_vertices;
+            prev.output_vertices = packed.stats.output_vertices;
+            prev.triangles = packed.stats.triangle_count;
+            prev.gpu_bytes = packed.stats.gpu_bytes;
+            self.installed.insert(coord, prev);
+            return;
+        }
+        self.install_single_mesh(
+            commands,
+            meshes,
+            shared_mat,
+            anchor,
+            coord,
+            packed,
+            source_geom,
+        );
+    }
+
+    fn has_installed_ancestor(&self, lod: LodCoord) -> bool {
+        let mut cur = lod;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            if self.installed.contains_key(&cur) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn subtract_installed_stats(&mut self, coord: LodCoord, prev: &InstalledChunk) {
+        self.total_input_vertices -= prev.input_vertices;
+        self.total_output_vertices -= prev.output_vertices;
+        self.total_triangles -= prev.triangles;
+        self.installed_by_level[coord.level as usize] -= 1;
+    }
+
+    fn push_pending_despawn(&mut self, coord: LodCoord, prev: InstalledChunk) {
+        self.subtract_installed_stats(coord, &prev);
+        self.push_raw_pending_despawn(coord, prev);
+    }
+
+    pub(super) fn push_raw_pending_despawn(&mut self, coord: LodCoord, prev: InstalledChunk) {
+        self.pending_despawn.push_back(PendingDespawn {
+            coord,
+            entity: prev.entity,
+            mesh: prev.mesh,
+            gpu_bytes: prev.gpu_bytes,
+        });
+    }
+
+    pub(super) fn despawn_chunk_immediately(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        coord: LodCoord,
+        prev: InstalledChunk,
+    ) {
+        self.subtract_installed_stats(coord, &prev);
+        commands.entity(prev.entity).despawn();
+        self.resident_gpu_bytes -= prev.gpu_bytes;
+        meshes.remove(&prev.mesh);
+    }
+
+    pub(super) fn insert_pending_pack(&mut self, coord: LodCoord, geometry: Arc<SurfaceGeometry>) {
+        self.pending_pack.insert(coord, geometry);
+    }
+
+    pub(super) fn remove_pending_pack(&mut self, coord: LodCoord) -> Option<Arc<SurfaceGeometry>> {
+        self.pending_pack.remove(&coord)
+    }
+
+    pub(super) fn insert_in_flight_pack(&mut self, coord: LodCoord, ticket: u64) {
+        self.in_flight_pack.insert(coord, ticket);
+    }
+
+    pub(super) fn remove_in_flight_pack(&mut self, coord: LodCoord) -> Option<u64> {
+        self.in_flight_pack.remove(&coord)
+    }
+
+    pub(super) fn insert_pending_install(&mut self, coord: LodCoord, item: PendingInstallItem) {
+        if let Some(PendingInstallItem::Restored(chunk)) = self.pending_install.insert(coord, item)
+        {
+            self.push_raw_pending_despawn(coord, chunk);
+        }
+    }
+
+    pub(super) fn remove_pending_install(&mut self, coord: LodCoord) -> Option<PendingInstallItem> {
+        self.pending_install.remove(&coord)
+    }
+}

@@ -1,0 +1,900 @@
+mod gpu_cache;
+mod pack_install;
+mod render_telemetry;
+mod swaps;
+mod view_stream;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Weak;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+
+use bevy::prelude::*;
+use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
+use mesher::SurfaceGeometry;
+use voxel::ChunkCoord;
+#[cfg(test)]
+use world::MeshSwapBatch;
+use world::{
+    ContentRegistry, LOD_LEVEL_COUNT, LodCoord, LodQuality, LodViewParams, MAX_LOD_LEVEL,
+    StorageStats, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStats,
+    WorldStorage, WorldStreamer,
+};
+
+use crate::camera::ClientStep;
+use crate::light_volume::LightVolumeUniformParams;
+use crate::mesh_pack::CHUNK_SIZE_METERS;
+
+use gpu_cache::{GpuMeshLru, InstalledChunk, PendingDespawn, PendingInstallItem};
+use pack_install::PackDone;
+pub(crate) use render_telemetry::{
+    ExtractedTerrainMeshes, RENDER_CPU_RING_CAP, RenderCpuFrameTimer, mark_render_cpu_start,
+    record_render_cpu_end,
+};
+pub use render_telemetry::{RenderSnapshot, RenderTelemetry, SharedRenderTelemetry};
+use render_telemetry::{collect_render_metrics, extract_terrain_meshes, record_render_done};
+use swaps::{PendingSwapBatch, SwapInstallSlot};
+use view_stream::{drive_world_streaming, rebase_world_origin};
+
+/// 归一化 SSE 参考视口高度（像素）。
+/// 客户端固定使用 `720.0` 作为 LOD SSE 参考高度（仅 `fov_y_rad` 从相机透视投影实时读取），
+/// 使世界空间 LOD 切分半径、活跃区块数与 GPU 几何显存在 720p / 1080p / 2K / 4K 及窗口缩放、无边框全屏切换下完全不变。
+pub(crate) const SSE_REFERENCE_HEIGHT_PX: f32 = world::DEFAULT_SSE_VIEWPORT_HEIGHT_PX;
+
+#[derive(Component)]
+pub struct TerrainChunk;
+
+/// 单帧主线程流式子系统耗时与打包/安装队列只读快照（供 HUD 与诊断包读取）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncQueueSnapshot {
+    pub pending_pack: usize,
+    pub in_flight_pack: usize,
+    pub pending_install: usize,
+    pub superseded: usize,
+    pub total_triangles: usize,
+    pub stream_view_ms: f32,
+    pub stream_poll_ms: f32,
+    pub pack_install_ms: f32,
+}
+
+/// 基准阶段边界对固定空间参考点的覆盖分类结果（绝不进入生产热路径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpatialProbeStatus {
+    TargetPrecisionReady,
+    ValidParentFallback,
+    ValidEmptyAir,
+    MissingOrOverlapping,
+}
+
+/// 基准阶段边界的唯一空间需求与目标交付对账快照（绝不进入生产热路径）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, world::serde::Serialize)]
+#[serde(crate = "world::serde")]
+pub(crate) struct SpatialDemandSnapshot {
+    pub(crate) desired_chunks: usize,
+    pub(crate) streamer_delivered_target_chunks: usize,
+    pub(crate) delivered_target_chunks: usize,
+    pub(crate) undelivered_target_chunks: usize,
+}
+
+/// 可选的初始内存世界种子覆写（供 `--seed` / `--repro-pose` 直达复现使用）。
+#[derive(Resource, Debug, Clone, Copy)]
+pub(crate) struct InitialWorldSeed(pub(crate) u64);
+
+#[derive(Resource)]
+pub struct WorldSyncState {
+    events: Vec<WorldEvent>,
+    pending_pack: HashMap<LodCoord, Arc<SurfaceGeometry>>,
+    in_flight_pack: HashMap<LodCoord, u64>,
+    next_pack_ticket: u64,
+    pending_install: HashMap<LodCoord, PendingInstallItem>,
+    next_swap_id: u64,
+    pending_swaps: HashMap<u64, PendingSwapBatch>,
+    coord_to_swap: HashMap<LodCoord, u64>,
+    pending_swap_unloads: usize,
+    gpu_lru: GpuMeshLru,
+    pending_hide: Vec<(LodCoord, Entity)>,
+    pending_despawn: VecDeque<PendingDespawn>,
+    installed: HashMap<LodCoord, InstalledChunk>,
+    installed_by_level: [usize; LOD_LEVEL_COUNT],
+    l0_skylight: HashMap<ChunkCoord, bool>,
+    last_light_vol_params: Option<LightVolumeUniformParams>,
+    candidates: Vec<(i128, LodCoord)>,
+    pub last_focus: Option<ChunkCoord>,
+    pub last_lod_max: Option<u8>,
+    pub last_lod_quality: Option<LodQuality>,
+    last_view: Option<LodViewParams>,
+    last_view_sync_at: Option<Instant>,
+    last_stats: WorldStats,
+    last_storage_stats: Option<StorageStats>,
+    streamer_idle: bool,
+    pub total_input_vertices: usize,
+    pub total_output_vertices: usize,
+    pub total_triangles: usize,
+    resident_gpu_bytes: usize,
+    pub chunks_installed_total: u64,
+    pub chunks_unloaded_total: u64,
+    pub gpu_lru_restores_total: u64,
+    pub burst_load_budget: bool,
+    last_stream_view_ms: f32,
+    last_stream_poll_ms: f32,
+    last_pack_install_ms: f32,
+    active_seed: u64,
+    active_world_name: Option<String>,
+    world_epoch: u64,
+}
+
+pub(crate) struct StreamerHost {
+    pub(crate) streamer: Option<WorldStreamer>,
+    pack_tx: Sender<PackDone>,
+    pack_rx: Receiver<PackDone>,
+}
+
+fn build_world_streamer(
+    lod_max: u8,
+    storage: Option<Arc<WorldStorage>>,
+    seed_override: Option<u64>,
+    content: &ContentRegistry,
+) -> WorldStreamer {
+    let seed = storage.as_ref().map_or_else(
+        || seed_override.unwrap_or_else(|| TerrainConfig::default().seed),
+        |s| s.meta().seed,
+    );
+    let generator = TerrainGenerator::from_registry(
+        TerrainConfig {
+            seed,
+            ..TerrainConfig::default()
+        },
+        content,
+    )
+    .expect("内容包必须包含基础地形自然材质");
+    let config = StreamerConfig {
+        max_lod: lod_max.min(MAX_LOD_LEVEL),
+        ..StreamerConfig::default()
+    };
+    match storage {
+        Some(storage) => WorldStreamer::with_storage(generator, config, storage),
+        None => WorldStreamer::new(generator, config),
+    }
+    .with_content(Arc::new(content.clone()))
+}
+
+impl StreamerHost {
+    #[cfg(test)]
+    pub(crate) fn from_streamer(streamer: WorldStreamer) -> Self {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        Self {
+            streamer: Some(streamer),
+            pack_tx,
+            pack_rx,
+        }
+    }
+
+    pub(crate) fn empty() -> Self {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        Self {
+            streamer: None,
+            pack_tx,
+            pack_rx,
+        }
+    }
+
+    pub(crate) fn install_new(
+        &mut self,
+        lod_max: u8,
+        storage: Option<Arc<WorldStorage>>,
+        content: &ContentRegistry,
+    ) {
+        self.install_new_with_seed(lod_max, storage, None, content);
+    }
+
+    pub(crate) fn install_new_with_seed(
+        &mut self,
+        lod_max: u8,
+        storage: Option<Arc<WorldStorage>>,
+        seed_override: Option<u64>,
+        content: &ContentRegistry,
+    ) {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
+        self.pack_tx = pack_tx;
+        while old_rx.try_recv().is_ok() {}
+        self.streamer = Some(build_world_streamer(
+            lod_max,
+            storage,
+            seed_override,
+            content,
+        ));
+    }
+
+    pub(crate) fn take_and_reset_channel(&mut self) -> Option<WorldStreamer> {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
+        self.pack_tx = pack_tx;
+        while old_rx.try_recv().is_ok() {}
+        self.streamer.take()
+    }
+
+    fn new(
+        lod_max: u8,
+        storage: Option<Arc<WorldStorage>>,
+        seed_override: Option<u64>,
+        content: &ContentRegistry,
+    ) -> Self {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        Self {
+            streamer: Some(build_world_streamer(
+                lod_max,
+                storage,
+                seed_override,
+                content,
+            )),
+            pack_tx,
+            pack_rx,
+        }
+    }
+}
+
+impl WorldSyncState {
+    pub fn new(burst_load_budget: bool) -> Self {
+        Self {
+            events: Vec::with_capacity(512),
+            pending_pack: HashMap::new(),
+            in_flight_pack: HashMap::new(),
+            next_pack_ticket: 0,
+            pending_install: HashMap::new(),
+            next_swap_id: 0,
+            pending_swaps: HashMap::new(),
+            coord_to_swap: HashMap::new(),
+            pending_swap_unloads: 0,
+            gpu_lru: GpuMeshLru::default(),
+            pending_hide: Vec::new(),
+            pending_despawn: VecDeque::new(),
+            installed: HashMap::new(),
+            installed_by_level: [0; LOD_LEVEL_COUNT],
+            l0_skylight: HashMap::new(),
+            last_light_vol_params: None,
+            candidates: Vec::with_capacity(512),
+            last_focus: None,
+            last_lod_max: None,
+            last_lod_quality: None,
+            last_view: None,
+            last_view_sync_at: None,
+            last_stats: WorldStats::default(),
+            last_storage_stats: None,
+            streamer_idle: false,
+            total_input_vertices: 0,
+            total_output_vertices: 0,
+            total_triangles: 0,
+            resident_gpu_bytes: 0,
+            chunks_installed_total: 0,
+            chunks_unloaded_total: 0,
+            gpu_lru_restores_total: 0,
+            burst_load_budget,
+            last_stream_view_ms: 0.0,
+            last_stream_poll_ms: 0.0,
+            last_pack_install_ms: 0.0,
+            active_seed: TerrainConfig::default().seed,
+            active_world_name: None,
+            world_epoch: 0,
+        }
+    }
+
+    pub fn queue_snapshot(&self) -> SyncQueueSnapshot {
+        SyncQueueSnapshot {
+            pending_pack: self.pending_pack.len(),
+            in_flight_pack: self.in_flight_pack.len(),
+            pending_install: self.pending_install.len(),
+            superseded: self.pending_swap_unloads,
+            total_triangles: self.total_triangles,
+            stream_view_ms: self.last_stream_view_ms,
+            stream_poll_ms: self.last_stream_poll_ms,
+            pack_install_ms: self.last_pack_install_ms,
+        }
+    }
+
+    pub fn active_seed(&self) -> u64 {
+        self.active_seed
+    }
+
+    pub fn active_world_name(&self) -> Option<&str> {
+        self.active_world_name.as_deref()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn world_epoch(&self) -> u64 {
+        self.world_epoch
+    }
+
+    pub(crate) fn set_active_world(&mut self, world_name: Option<String>, seed: u64) {
+        self.active_world_name = world_name;
+        self.active_seed = seed;
+        self.world_epoch = self.world_epoch.wrapping_add(1);
+    }
+
+    pub fn stats(&self) -> WorldStats {
+        self.last_stats
+    }
+
+    pub fn storage_stats(&self) -> Option<StorageStats> {
+        self.last_storage_stats
+    }
+
+    pub fn visible_mesh_count(&self) -> usize {
+        self.installed.len()
+    }
+
+    pub fn lod_mesh_counts(&self) -> [usize; LOD_LEVEL_COUNT] {
+        self.installed_by_level
+    }
+
+    pub fn pending_despawn_count(&self) -> usize {
+        self.pending_despawn.len()
+    }
+
+    /// 当前因等待权威换挡批次打包就绪而暂留屏幕的旧网格数量（O(1)）。
+    pub fn superseded_count(&self) -> usize {
+        self.pending_swap_unloads
+    }
+
+    /// 返回权威流式器真实的 CPU 网格缓存（`MeshLruCache`）驻留字节数。
+    pub fn cpu_mesh_cache_bytes(&self) -> usize {
+        self.last_stats.mesh_cache_bytes
+    }
+
+    /// O(1) 返回全部存活 `TerrainChunk` 实体的 GPU 几何字节数（随 ECS spawn / 热替换 / despawn 严格守恒）。
+    #[inline]
+    #[must_use]
+    pub fn resident_gpu_bytes(&self) -> usize {
+        self.resident_gpu_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gpu_lru_len(&self) -> usize {
+        self.gpu_lru.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_installed_bytes(&mut self, coord: LodCoord, gpu_bytes: usize) {
+        if let Some(prev) = self.installed.remove(&coord) {
+            self.subtract_installed_stats(coord, &prev);
+            self.resident_gpu_bytes -= prev.gpu_bytes;
+        }
+        self.installed.insert(
+            coord,
+            InstalledChunk {
+                entity: Entity::PLACEHOLDER,
+                mesh: Handle::default(),
+                source_geom: Weak::new(),
+                input_vertices: 0,
+                output_vertices: 0,
+                triangles: 0,
+                gpu_bytes,
+                casts_shadow: true,
+            },
+        );
+        self.resident_gpu_bytes += gpu_bytes;
+        self.installed_by_level[coord.level as usize] += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_sync_from_streamer(&mut self, streamer: &WorldStreamer) {
+        self.last_stats = streamer.stats();
+        self.streamer_idle = streamer.is_idle();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_apply_mesh_event(&mut self, ev: WorldEvent, defer_install: bool) {
+        let make_dummy = |geometry: &Arc<SurfaceGeometry>| InstalledChunk {
+            entity: Entity::PLACEHOLDER,
+            mesh: Handle::default(),
+            source_geom: Arc::downgrade(geometry),
+            input_vertices: geometry.vertices.len(),
+            output_vertices: geometry.vertices.len(),
+            triangles: geometry.indices.len() / 3,
+            gpu_bytes: 4096,
+            casts_shadow: true,
+        };
+        match ev {
+            WorldEvent::MeshReady { coord, geometry } => {
+                if self.has_overlapping_pending_swap(coord) {
+                    self.test_apply_mesh_event(
+                        WorldEvent::MeshSwap(MeshSwapBatch {
+                            install: vec![(coord, geometry)],
+                            unload: Vec::new(),
+                        }),
+                        defer_install,
+                    );
+                    return;
+                }
+                self.cancel_pending_pack(coord);
+                if geometry.is_empty() {
+                    if let Some(prev) = self.installed.remove(&coord) {
+                        self.subtract_installed_stats(coord, &prev);
+                        self.resident_gpu_bytes -= prev.gpu_bytes;
+                    }
+                } else if defer_install {
+                    self.insert_pending_install(
+                        coord,
+                        PendingInstallItem::Restored(make_dummy(&geometry)),
+                    );
+                } else {
+                    self.seed_test_installed_bytes(coord, 4096);
+                    self.chunks_installed_total += 1;
+                }
+            }
+            WorldEvent::MeshUnloaded(coord) => {
+                if self.has_overlapping_pending_swap(coord) {
+                    self.test_apply_mesh_event(
+                        WorldEvent::MeshSwap(MeshSwapBatch {
+                            install: Vec::new(),
+                            unload: vec![coord],
+                        }),
+                        defer_install,
+                    );
+                    return;
+                }
+                self.cancel_pending_pack(coord);
+                self.chunks_unloaded_total += 1;
+                if let Some(prev) = self.installed.remove(&coord) {
+                    self.subtract_installed_stats(coord, &prev);
+                    self.resident_gpu_bytes -= prev.gpu_bytes;
+                }
+            }
+            WorldEvent::MeshSwap(batch) => {
+                if !defer_install {
+                    for (coord, geometry) in batch.install {
+                        self.cancel_pending_pack(coord);
+                        if geometry.is_empty() {
+                            if let Some(prev) = self.installed.remove(&coord) {
+                                self.subtract_installed_stats(coord, &prev);
+                                self.resident_gpu_bytes -= prev.gpu_bytes;
+                            }
+                        } else {
+                            self.seed_test_installed_bytes(coord, 4096);
+                            self.chunks_installed_total += 1;
+                        }
+                    }
+                    for coord in batch.unload {
+                        self.cancel_pending_pack(coord);
+                        self.chunks_unloaded_total += 1;
+                        if let Some(prev) = self.installed.remove(&coord) {
+                            self.subtract_installed_stats(coord, &prev);
+                            self.resident_gpu_bytes -= prev.gpu_bytes;
+                        }
+                    }
+                    return;
+                }
+                let mut merged = self.take_overlapping_swaps(&batch.install, &batch.unload);
+                for (coord, geometry) in batch.install {
+                    merged.unloads.remove(&coord);
+                    if let Some(SwapInstallSlot::Packing) = merged.installs.remove(&coord) {
+                        merged.remaining_packs -= 1;
+                    }
+                    self.cancel_pending_pack(coord);
+                    if geometry.is_empty() {
+                        merged.installs.insert(coord, SwapInstallSlot::Empty);
+                    } else {
+                        self.insert_pending_install(
+                            coord,
+                            PendingInstallItem::Restored(make_dummy(&geometry)),
+                        );
+                        merged.installs.insert(coord, SwapInstallSlot::Ready);
+                    }
+                }
+                for coord in batch.unload {
+                    self.chunks_unloaded_total += 1;
+                    if let Some(prev_slot) = merged.installs.remove(&coord)
+                        && matches!(prev_slot, SwapInstallSlot::Packing)
+                    {
+                        merged.remaining_packs -= 1;
+                    }
+                    self.cancel_pending_pack(coord);
+                    if self.installed.contains_key(&coord) {
+                        merged.unloads.insert(coord);
+                    }
+                }
+                if merged.installs.is_empty() {
+                    for u in merged.unloads {
+                        if let Some(prev) = self.installed.remove(&u) {
+                            self.subtract_installed_stats(u, &prev);
+                            self.resident_gpu_bytes -= prev.gpu_bytes;
+                        }
+                    }
+                } else {
+                    self.store_swap_batch(merged);
+                }
+            }
+            WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_drain_pending_installs(&mut self, max_count: usize) -> usize {
+        let mut drained = 0_usize;
+        let mut ready_swaps: Vec<u64> = self
+            .pending_swaps
+            .iter()
+            .filter_map(|(&id, batch)| (batch.remaining_packs == 0).then_some(id))
+            .collect();
+        ready_swaps.sort_unstable();
+        for swap_id in ready_swaps {
+            if drained >= max_count && max_count > 0 {
+                break;
+            }
+            let Some(batch) = self.take_swap_batch(swap_id) else {
+                continue;
+            };
+            for (coord, slot) in batch.installs {
+                match slot {
+                    SwapInstallSlot::Ready => {
+                        if let Some(PendingInstallItem::Restored(chunk)) =
+                            self.remove_pending_install(coord)
+                        {
+                            self.seed_test_installed_bytes(coord, chunk.gpu_bytes);
+                            self.chunks_installed_total += 1;
+                            drained += 1;
+                        }
+                    }
+                    SwapInstallSlot::Empty => {
+                        if let Some(prev) = self.installed.remove(&coord) {
+                            self.subtract_installed_stats(coord, &prev);
+                            self.resident_gpu_bytes -= prev.gpu_bytes;
+                        }
+                    }
+                    SwapInstallSlot::Packing => {}
+                }
+            }
+            for u in batch.unloads {
+                if let Some(old) = self.installed.remove(&u) {
+                    self.subtract_installed_stats(u, &old);
+                    self.resident_gpu_bytes -= old.gpu_bytes;
+                }
+            }
+        }
+        let mut keys: Vec<LodCoord> = self
+            .pending_install
+            .keys()
+            .copied()
+            .filter(|c| !self.coord_to_swap.contains_key(c))
+            .collect();
+        keys.sort_unstable();
+        for coord in keys {
+            if drained >= max_count {
+                break;
+            }
+            if let Some(PendingInstallItem::Restored(chunk)) = self.remove_pending_install(coord) {
+                let bytes = chunk.gpu_bytes;
+                self.seed_test_installed_bytes(coord, bytes);
+                self.chunks_installed_total += 1;
+                drained += 1;
+            }
+        }
+        drained
+    }
+
+    /// 只读汇总当前唯一空间需求数与客户端已完成目标交付的块数（仅基准阶段边界调用）。
+    #[must_use]
+    pub(crate) fn spatial_demand_snapshot(
+        &self,
+        streamer: Option<&WorldStreamer>,
+    ) -> SpatialDemandSnapshot {
+        let Some(streamer) = streamer else {
+            let queued_empty_swaps = self
+                .pending_swaps
+                .values()
+                .flat_map(|b| b.installs.values())
+                .filter(|slot| matches!(slot, SwapInstallSlot::Empty))
+                .count();
+            let queued = self.pending_pack.len()
+                + self.in_flight_pack.len()
+                + self.pending_install.len()
+                + queued_empty_swaps;
+            let installed = self.installed.len();
+            let desired = installed + queued;
+            return SpatialDemandSnapshot {
+                desired_chunks: desired,
+                streamer_delivered_target_chunks: desired,
+                delivered_target_chunks: installed,
+                undelivered_target_chunks: queued,
+            };
+        };
+
+        let (desired_chunks, streamer_delivered_target_chunks) = streamer.spatial_demand_counts();
+        let client_queued_target = self
+            .pending_pack
+            .keys()
+            .chain(self.in_flight_pack.keys())
+            .chain(self.pending_install.keys())
+            .chain(self.pending_swaps.values().flat_map(|b| {
+                b.installs
+                    .iter()
+                    .filter_map(|(c, slot)| matches!(slot, SwapInstallSlot::Empty).then_some(c))
+            }))
+            .filter(|&&coord| streamer.is_target_delivered_desired(coord))
+            .count();
+        let delivered_target_chunks =
+            streamer_delivered_target_chunks.saturating_sub(client_queued_target);
+        let undelivered_target_chunks = desired_chunks.saturating_sub(delivered_target_chunks);
+        SpatialDemandSnapshot {
+            desired_chunks,
+            streamer_delivered_target_chunks,
+            delivered_target_chunks,
+            undelivered_target_chunks,
+        }
+    }
+
+    /// 只读抽查单个世界坐标参考点的流式交付覆盖状态（仅基准阶段边界调用，零堆分配）。
+    #[must_use]
+    pub(crate) fn probe_spatial_point(
+        &self,
+        world_pos_m: [f32; 3],
+        streamer: Option<&WorldStreamer>,
+    ) -> SpatialProbeStatus {
+        let l0_coord = ChunkCoord::new(
+            (world_pos_m[0] / CHUNK_SIZE_METERS).floor() as i64,
+            (world_pos_m[1] / CHUNK_SIZE_METERS).floor() as i64,
+            (world_pos_m[2] / CHUNK_SIZE_METERS).floor() as i64,
+        );
+        let l0 = LodCoord::l0(l0_coord);
+
+        let mut visible_count = 0_usize;
+        let mut visible_node = None;
+        let mut cur = l0;
+        loop {
+            if self.installed.contains_key(&cur) {
+                visible_count += 1;
+                visible_node = Some(cur);
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+        if visible_count > 1 {
+            return SpatialProbeStatus::MissingOrOverlapping;
+        }
+
+        let is_client_queued = |node: LodCoord| -> bool {
+            self.pending_pack.contains_key(&node)
+                || self.in_flight_pack.contains_key(&node)
+                || self.pending_install.contains_key(&node)
+                || self
+                    .coord_to_swap
+                    .get(&node)
+                    .and_then(|id| self.pending_swaps.get(id))
+                    .is_some_and(|batch| batch.installs.contains_key(&node))
+        };
+
+        let Some(streamer) = streamer else {
+            let mut any_queued = false;
+            let mut q = l0;
+            loop {
+                if is_client_queued(q) {
+                    any_queued = true;
+                    break;
+                }
+                if q.level >= MAX_LOD_LEVEL {
+                    break;
+                }
+                q = q.parent();
+            }
+            if any_queued {
+                return if visible_count == 1 {
+                    SpatialProbeStatus::ValidParentFallback
+                } else {
+                    SpatialProbeStatus::MissingOrOverlapping
+                };
+            }
+            if let Some(vis) = visible_node {
+                return if !self.is_pending_swap_unload(vis) {
+                    SpatialProbeStatus::TargetPrecisionReady
+                } else {
+                    SpatialProbeStatus::ValidParentFallback
+                };
+            }
+            // 无权威流式器时无法证明空白点为合法空气，一律保守归类为 MissingOrOverlapping。
+            return SpatialProbeStatus::MissingOrOverlapping;
+        };
+
+        let (
+            desired,
+            target_streamer_ready,
+            target_has_geometry,
+            streamer_cover_count,
+            is_point_air,
+        ) = streamer.probe_point_coverage(world_pos_m);
+        if streamer_cover_count > 1 {
+            return SpatialProbeStatus::MissingOrOverlapping;
+        }
+        let Some(target) = desired else {
+            return if is_point_air && visible_count == 0 {
+                SpatialProbeStatus::ValidEmptyAir
+            } else {
+                SpatialProbeStatus::MissingOrOverlapping
+            };
+        };
+
+        let target_queued = is_client_queued(target);
+        if target_streamer_ready && !target_queued {
+            if target_has_geometry {
+                // 权威流式器确认该块含非空表面几何：客户端缺失可见网格绝不得盲标为 ValidEmptyAir。
+                match visible_node {
+                    Some(vis)
+                        if vis == target
+                            && self.installed.contains_key(&target)
+                            && !self.is_pending_swap_unload(target) =>
+                    {
+                        SpatialProbeStatus::TargetPrecisionReady
+                    }
+                    Some(vis) if vis.level > target.level => {
+                        SpatialProbeStatus::ValidParentFallback
+                    }
+                    None | Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+                }
+            } else {
+                // 权威流式器确证该块为空几何（0 三角形）：按真实体素区分合法空域与内部纯实体。
+                match visible_node {
+                    None => {
+                        if is_point_air {
+                            SpatialProbeStatus::ValidEmptyAir
+                        } else {
+                            SpatialProbeStatus::TargetPrecisionReady
+                        }
+                    }
+                    Some(vis) if vis.level > target.level => {
+                        SpatialProbeStatus::ValidParentFallback
+                    }
+                    Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+                }
+            }
+        } else {
+            match visible_node {
+                Some(vis) if vis.level > target.level => SpatialProbeStatus::ValidParentFallback,
+                Some(vis) if vis == target && self.installed.contains_key(&target) => {
+                    SpatialProbeStatus::ValidParentFallback
+                }
+                Some(vis) if vis.level < target.level => SpatialProbeStatus::ValidParentFallback,
+                Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+                None => {
+                    if !target_has_geometry && is_point_air && streamer_cover_count == 1 {
+                        SpatialProbeStatus::ValidEmptyAir
+                    } else {
+                        SpatialProbeStatus::MissingOrOverlapping
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.streamer_idle
+            && self.pending_pack.is_empty()
+            && self.in_flight_pack.is_empty()
+            && self.pending_install.is_empty()
+            && self.pending_swaps.is_empty()
+            && self.pending_hide.is_empty()
+            && self.pending_despawn.is_empty()
+    }
+
+    /// 切世界/退回标题页时彻底清空全部已生成实体、网格句柄与同步状态（保留单调 `next_pack_ticket` 防旧任务串台）。
+    pub(crate) fn clear_all(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        terrain_entities: &Query<Entity, With<TerrainChunk>>,
+    ) {
+        self.events.clear();
+        self.pending_pack.clear();
+        self.in_flight_pack.clear();
+        for (_, item) in self.pending_install.drain() {
+            if let PendingInstallItem::Restored(chunk) = item {
+                meshes.remove(&chunk.mesh);
+            }
+        }
+        self.pending_swaps.clear();
+        self.coord_to_swap.clear();
+        self.pending_swap_unloads = 0;
+        self.pending_hide.clear();
+        self.gpu_lru.clear_with_meshes(meshes);
+
+        for (_, chunk) in self.installed.drain() {
+            meshes.remove(&chunk.mesh);
+        }
+        for old in self.pending_despawn.drain(..) {
+            meshes.remove(&old.mesh);
+        }
+        for entity in terrain_entities {
+            commands.entity(entity).despawn();
+        }
+
+        self.installed_by_level = [0; LOD_LEVEL_COUNT];
+        self.l0_skylight.clear();
+        self.last_light_vol_params = None;
+        self.candidates.clear();
+        self.last_focus = None;
+        self.last_lod_max = None;
+        self.last_lod_quality = None;
+        self.last_view = None;
+        self.last_view_sync_at = None;
+        self.last_stats = WorldStats::default();
+        self.last_storage_stats = None;
+        self.streamer_idle = false;
+        self.total_input_vertices = 0;
+        self.total_output_vertices = 0;
+        self.total_triangles = 0;
+        self.resident_gpu_bytes = 0;
+        self.chunks_installed_total = 0;
+        self.chunks_unloaded_total = 0;
+        self.gpu_lru_restores_total = 0;
+        self.last_stream_view_ms = 0.0;
+        self.last_stream_poll_ms = 0.0;
+        self.last_pack_install_ms = 0.0;
+        self.active_world_name = None;
+        self.world_epoch = self.world_epoch.wrapping_add(1);
+    }
+}
+
+pub struct WorldSyncPlugin {
+    pub burst_load_budget: bool,
+    pub lod_max: u8,
+    pub load_initial_world: bool,
+    pub storage: Option<Arc<WorldStorage>>,
+    pub content: Arc<ContentRegistry>,
+}
+
+impl Plugin for WorldSyncPlugin {
+    fn build(&self, app: &mut App) {
+        let telemetry = Arc::new(RenderTelemetry::default());
+        telemetry.clock_epoch.get_or_init(Instant::now);
+        let seed_override = app.world().get_resource::<InitialWorldSeed>().map(|s| s.0);
+        let initial_seed = self.storage.as_ref().map_or_else(
+            || seed_override.unwrap_or_else(|| TerrainConfig::default().seed),
+            |s| s.meta().seed,
+        );
+        let host = if self.load_initial_world {
+            StreamerHost::new(
+                self.lod_max,
+                self.storage.clone(),
+                seed_override,
+                &self.content,
+            )
+        } else {
+            StreamerHost::empty()
+        };
+        let mut sync_state = WorldSyncState::new(self.burst_load_budget);
+        sync_state.set_active_world(None, initial_seed);
+        app.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
+            .insert_resource(sync_state)
+            .insert_non_send(host)
+            .add_systems(
+                Update,
+                (
+                    rebase_world_origin.in_set(ClientStep::Rebase),
+                    drive_world_streaming.in_set(ClientStep::Stream),
+                ),
+            );
+
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .insert_resource(SharedRenderTelemetry(telemetry))
+                .init_resource::<ExtractedTerrainMeshes>()
+                .init_resource::<RenderCpuFrameTimer>()
+                .add_systems(First, mark_render_cpu_start)
+                .add_systems(ExtractSchedule, extract_terrain_meshes)
+                .add_systems(
+                    Render,
+                    (
+                        collect_render_metrics.in_set(RenderSystems::PrepareBindGroups),
+                        (record_render_done, record_render_cpu_end)
+                            .in_set(RenderSystems::PostCleanup),
+                    ),
+                );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
