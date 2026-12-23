@@ -29,14 +29,14 @@
 | **M8.3 光照解耦与持久全局缓冲** | `e80102d` | **4** | **35,696 / 12,954 (0.363)** *(非空行)* | **2,048m (L0–L4)** | **2K 212.3 (4.71 / 6.49 ms)** *(Borderless, SMAA High)* | **2K 219.3 @ 48m/s (4.56 / 6.65 / 10.38 ms)** | **1 / 4** | **216.0+256+60 MiB / 27.9 MiB (0.268 B/v)** | GPU 3D 环形光照体 (`60 MiB`) 改光零重构网 · 持久 `ShaderBuffer` 消灭材质重建尖刺 · 2K 硬砖 9.68ms / 雕刻 9.96ms · 162 测试全绿 |
 | **M8 封版（水密 Transvoxel + VDB + redb + 全链路解耦）** | `605cdc8` | **4** | **64,281 / 44,996 (0.700)** *(全仓总行)* | **2,048m (L0–L4)** | **2K 178.4 (5.61 / 7.13 ms)** *(Borderless, SMAA, 10s)* | **2K `straight` 161.8 (`6.18 / 15.68 / 20.03 ms`) · `ex_moving` 132.4 (`7.55 / 20.85 / 30.56 ms`)** | **1 / 4** | **317.7+240+60 MiB (漫游峰 400.3) / 27.83 MiB** | MC+Transvoxel 1:2 水密构网 · VDB 32³ 稀疏目录 + 统一滤波金字塔 + 单层 `MeshSwapBatch` · `redb` ACID（`flush 109.6ms` / `reopen 3.46ms`）· 解除编辑/碰撞对视觉 L0 绑定 · 2K 编辑 P50 `13.23 / 13.29ms` · 419 测试全绿 |
 
-> `*` 1280×720 历史基线见 `M1–M7.1`；自 `M7.2` 起逐步过渡到 `2560×1440 Borderless`，`M8 封版（605cdc8）` 使用 8 阶段诚实基准 `scripts/bench_runner.ps1 -Suite full`（`window_mode_effective = Borderless`，`resolution_mismatch_frames = 0`，`focus_lost_frames = 0`，`present_mode_effective = Immediate`）。在 Windows 11 大小核 CPU（如 i7-12650H）上跑基准时需保持窗口为 OS 真前台，避免被系统调度进 E-核导致假低帧。
+> `*` 1280×720 历史基线见 `M1–M7.1`（历史行仅保留核心指标，早期细分项可从 Git 历史追溯）；自 `M7.2` 起逐步过渡到 `2560×1440 Borderless`，`M8 封版（605cdc8）` 使用 8 阶段诚实基准 `scripts/bench_runner.ps1 -Suite full`（`window_mode_effective = Borderless`，`resolution_mismatch_frames = 0`，`focus_lost_frames = 0`，`present_mode_effective = Immediate`）。在 Windows 11 大小核 CPU（如 i7-12650H）上跑基准时需保持窗口为 OS 真前台，避免被系统调度进 E-核导致假低帧。
 
 ## 2. M8 封版已核实的公开结构与性能观测（`605cdc8`）
 
 1. **测试代码占比触及红线（`0.700:1`）**：全仓 `44,996` 行测试 vs `64,281` 行生产代码（`world` 单包 `0.88:1`，`streamer.rs` 单文件达 `17,372` 行），后续模块拆分时需同步收敛重复测试夹具。
-2. **1.5 km 长飞后收敛阶段（`ex_catch_up`）捕获 5 帧 `>= 50ms` 尖峰**：`steady / straight / turnaround / root_jitter / ex_moving / edit / persist` 均 0 严重掉帧且 `correctness_passed = true`，但 `ex_catch_up` 累计卸载 5,584 个网格期间出现两类尖峰：
-   - 3 帧主线程集中卸载 **456–750 个 ECS Mesh 实体**（`48–78 ms`）；
-   - 3 帧在 `380 MiB` 几何显存峰值期出现低 CPU 占比（`< 5 ms`）呈现长帧（`51–189 ms`，待 `--features gpu-timing` 归因）。
+2. **1.5 km 长飞后收敛阶段（`ex_catch_up`）捕获 5 帧 `>= 50ms` 尖峰（该轮 `is_valid = false / acceptance_eligible = false`，仅作封版性能观测，不以 `correctness_passed = true` 代替整轮通过）**：`steady / straight / turnaround / root_jitter / ex_moving / edit / persist` 均 0 严重掉帧，但 `ex_catch_up` 累计卸载 5,584 个网格期间 5 帧超线精确拆分为 **2 + 3** 两类（另附 1 帧逼近红线的次高峰）：
+   - **2 帧主线程集中卸载超线**：`seq=24082`（`78.30 ms`，卸载 750 个 ECS Mesh 实体）、`seq=24118`（`54.29 ms`，卸载 456 个）；另 `seq=24088`（`48.71 ms`，卸载 505 个）逼近但未超 50ms 线；
+   - **3 帧显存峰值期低 CPU 呈现长帧**：`seq=22450`（`189.25 ms`）、`seq=23100`（`57.50 ms`）、`seq=23178`（`51.69 ms`），主线程与渲染 CPU 均 `< 5 ms`，确切归因待 `--features gpu-timing` 实测确认。
 3. **2048m 远景冷加载（`13.06s`）**：当前 L1–L4 为保证与编辑路径逐位一致直接从 L0 半步长网格采样 `73³` 点阵（见 [ADR-0006](docs/adr/0006-unified-filter-pyramid-and-single-layer-swap.md)），后续结合解析频带限制与稀疏真 Mip 金字塔优化。
 
 ## 3. 已采纳的核心架构基线（见 `docs/adr/`）

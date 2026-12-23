@@ -71,7 +71,7 @@ cargo run --release -p client
 | `edit`（12 硬砖 + 6 雕刻） | 硬砖 **`13.23 ms`** / 雕刻 **`13.29 ms`** | `1 / 4` | CPU `0.79 / 2.64 ms`，`integrity_passed = true` |
 | `persist`（落盘 + 热重开 + 384m 淘汰） | `flush 109.6 ms` · `reopen 3.46 ms` | `1 / 4` | `redb = 86 KiB`，`l1 = true`，`integrity_passed = true` |
 
-> 完整纵向演进（`v0 → M8.3 → M8 封版`，含 `ex_catch_up` 1.5 km 长飞后收敛阶段已知的大规模卸载尖峰记录）见 [LEDGER.md](LEDGER.md)。
+> 完整纵向演进（`v0 → M8.3 → M8 封版`）见 [LEDGER.md](LEDGER.md)。注：本次 8 阶段 `full` 实测 `correctness_passed = true` 且稳态/常规移动/编辑/持久化均 0 严重掉帧，但 `ex_catch_up` 阶段出现 5 帧 `>= 50ms` 尖峰，按基准门禁口径该轮记为 `is_valid = false / acceptance_eligible = false`（仅作封版性能观测，不以正确性通过代替整轮通过）。
 
 ```sh
 # 静态检查与全仓测试（419 tests）
