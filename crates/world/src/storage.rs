@@ -37,8 +37,9 @@ use self::{
     },
     redb_io::{
         CHUNK_DIFFS_TABLE, DiskState, REDB_CACHE_BYTES, ensure_db_ready, init_new_db_tables,
-        is_redb_io_latch, load_existing_db_state, lock_poisoned, open_validated_existing_db,
-        read_player_profile_from_db_inner, read_player_profile_from_readable, redb_err_to_io,
+        is_db_format_io_error, is_redb_io_latch, load_existing_db_state, lock_poisoned,
+        open_validated_existing_db, read_player_profile_from_db_inner,
+        read_player_profile_from_readable, redb_err_to_io,
     },
     writer::{
         ActiveEditTx, BATCH_FLUSH_CHUNKS, PendingBatch, PendingError, SharedState, SnapshotRequest,
@@ -53,7 +54,6 @@ pub use meta::WorldMeta;
 pub(crate) use meta::{LEGACY_LOG_FILE, META_FILE, REDB_FILE, WORLD_ARTIFACT_FILES};
 #[cfg(test)]
 pub(crate) use redb_io::inject_corrupt_chunk_record_for_test;
-pub(crate) use redb_io::{AuthoritativeDbProbe, probe_authoritative_db};
 
 /// 启动期对持久化历史脏块只读窥探得到的单态摘要（不触发故障登记与写盘）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,6 +415,15 @@ impl WorldStorage {
         let (meta, instance_id, known_coords) = load_existing_db_state(&dir, &db)?;
         cleanup_stale_tmp(&dir);
         Self::spawn_with_db(dir, db_path, db, meta, instance_id, known_coords)
+    }
+
+    /// 判断打开或读取已有 `world.redb` 返回的 `io::Error` 是否属于已确认的主库内容/schema 故障
+    /// （损坏页、截断、格式版本不兼容、必选表缺失/类型不符、非法 `world_instance_id` 长度或坏 `world_meta`/`player_state`）。
+    ///
+    /// 锁占用、权限受限、`world.meta` 路径冲突或其他瞬态访问错误返回 `false`。
+    #[must_use]
+    pub fn is_confirmed_db_fault_error(err: &io::Error) -> bool {
+        is_db_format_io_error(err)
     }
 
     #[cfg(test)]

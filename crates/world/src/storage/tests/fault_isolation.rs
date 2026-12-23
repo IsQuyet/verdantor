@@ -662,18 +662,20 @@ rotated = false
         }
         txn.commit().unwrap();
     }
-    assert_eq!(
-        WorldStorage::open_existing(&dir.path)
-            .err()
-            .expect("missing player_state record must fail open_existing")
-            .kind(),
-        io::ErrorKind::InvalidData
-    );
-    // 单库事务口径一致：缺少 world.meta 且 player_state 缺失/损坏时，目录健康体检必须判为 Faulted 而非 Recoverable。
+    let missing_player_err = WorldStorage::open_existing(&dir.path)
+        .err()
+        .expect("missing player_state record must fail open_existing");
+    assert_eq!(missing_player_err.kind(), io::ErrorKind::InvalidData);
+    assert!(WorldStorage::is_confirmed_db_fault_error(
+        &missing_player_err
+    ));
+    // 缺少 world.meta 且 player_state 缺失时，真实打开仍必须返回确认主库故障，绝不静默重建默认档案。
     fs::remove_file(dir.path.join(META_FILE)).unwrap();
-    assert!(matches!(
-        crate::storage::probe_authoritative_db(&dir.path),
-        crate::storage::AuthoritativeDbProbe::Faulted(_)
+    let missing_meta_and_player_err = WorldStorage::open_existing(&dir.path)
+        .err()
+        .expect("missing meta and player_state must fail open_existing");
+    assert!(WorldStorage::is_confirmed_db_fault_error(
+        &missing_meta_and_player_err
     ));
 }
 
@@ -739,34 +741,33 @@ fn invalid_world_instance_id_length_fails_readonly_inspection_health_check_and_o
         assert_eq!(fs::read(world_dir.join(REDB_FILE)).unwrap(), db_before);
 
         // 3. list_worlds 严格遵守无锁快路径不开库：world.meta 损坏或缺失时仅按文件存在性标为 Recoverable；
-        //    单路径主库定性 probe_world_db_fault 在任意 world.meta 状态（完好/损坏/缺失）下都必须检出主库故障。
-        let fault_intact =
-            crate::probe_world_db_fault(&world_dir).expect("invalid id must report db fault");
-        assert!(
-            fault_intact.contains("world_instance_id"),
-            "reason={fault_intact}"
-        );
+        //    在任意 world.meta 状态（完好/损坏/缺失）下，真实打开入口 open_existing 都必须返回确认主库故障。
+        assert!(WorldStorage::is_confirmed_db_fault_error(&open_err));
 
         fs::write(world_dir.join(META_FILE), b"CORRUPT_META").unwrap();
         let listed_corrupt = crate::list_worlds(&saves_root.path);
         assert_eq!(listed_corrupt.len(), 1);
         assert!(listed_corrupt[0].is_recoverable());
-        let fault_corrupt =
-            crate::probe_world_db_fault(&world_dir).expect("invalid id must report db fault");
+        let err_corrupt = WorldStorage::open_existing(&world_dir)
+            .err()
+            .expect("invalid id with corrupt meta must fail open_existing");
+        assert!(WorldStorage::is_confirmed_db_fault_error(&err_corrupt));
         assert!(
-            fault_corrupt.contains("world_instance_id"),
-            "reason={fault_corrupt}"
+            err_corrupt.to_string().contains("world_instance_id"),
+            "err_corrupt={err_corrupt}"
         );
 
         fs::remove_file(world_dir.join(META_FILE)).unwrap();
         let listed_missing = crate::list_worlds(&saves_root.path);
         assert_eq!(listed_missing.len(), 1);
         assert!(listed_missing[0].is_recoverable());
-        let fault_missing =
-            crate::probe_world_db_fault(&world_dir).expect("invalid id must report db fault");
+        let err_missing = WorldStorage::open_existing(&world_dir)
+            .err()
+            .expect("invalid id with missing meta must fail open_existing");
+        assert!(WorldStorage::is_confirmed_db_fault_error(&err_missing));
         assert!(
-            fault_missing.contains("world_instance_id"),
-            "reason={fault_missing}"
+            err_missing.to_string().contains("world_instance_id"),
+            "err_missing={err_missing}"
         );
         assert_eq!(fs::read(world_dir.join(REDB_FILE)).unwrap(), db_before);
     }
@@ -819,7 +820,7 @@ fn table_type_mismatch_and_magic_truncated_redb_classify_as_confirmed_db_faults(
     let reg = ContentRegistry::builtin_core();
 
     // 1. world_meta 表键值类型不符（触发 redb::TableError::TableTypeMismatch）：
-    //    open_existing 返回 InvalidData，probe_authoritative_db / probe_world_db_fault 必须确认为 Faulted。
+    //    open_existing 返回 InvalidData，is_confirmed_db_fault_error 必须确认为主库故障。
     let dir_meta_mismatch = TempWorldDir::new("table_mismatch_meta");
     write_meta_atomic(&dir_meta_mismatch.path, &WorldMeta::with_seed(101)).unwrap();
     {
@@ -836,11 +837,9 @@ fn table_type_mismatch_and_magic_truncated_redb_classify_as_confirmed_db_faults(
         .err()
         .expect("TableTypeMismatch on world_meta must fail open_existing");
     assert_eq!(meta_mismatch_err.kind(), io::ErrorKind::InvalidData);
-    assert!(matches!(
-        crate::storage::probe_authoritative_db(&dir_meta_mismatch.path),
-        crate::storage::AuthoritativeDbProbe::Faulted(_)
+    assert!(WorldStorage::is_confirmed_db_fault_error(
+        &meta_mismatch_err
     ));
-    assert!(crate::probe_world_db_fault(&dir_meta_mismatch.path).is_some());
 
     // 2. chunk_diffs 表键值类型不符（合法 world_meta + player_state，但 chunk_diffs 触发 TableTypeMismatch）：
     //    同样必须归类为 InvalidData 与确认主库故障。
@@ -863,11 +862,9 @@ fn table_type_mismatch_and_magic_truncated_redb_classify_as_confirmed_db_faults(
         .err()
         .expect("TableTypeMismatch on chunk_diffs must fail open_existing");
     assert_eq!(chunk_mismatch_err.kind(), io::ErrorKind::InvalidData);
-    assert!(matches!(
-        crate::storage::probe_authoritative_db(&valid_world),
-        crate::storage::AuthoritativeDbProbe::Faulted(_)
+    assert!(WorldStorage::is_confirmed_db_fault_error(
+        &chunk_mismatch_err
     ));
-    assert!(crate::probe_world_db_fault(&valid_world).is_some());
 
     // 3. world_meta 被误建为 multimap 表（触发 TableIsMultimap）：必须归类为确认主库故障。
     let dir_multimap = TempWorldDir::new("table_is_multimap");
@@ -883,21 +880,27 @@ fn table_type_mismatch_and_magic_truncated_redb_classify_as_confirmed_db_faults(
         }
         txn.commit().unwrap();
     }
-    assert_eq!(
-        WorldStorage::open_existing(&dir_multimap.path)
-            .err()
-            .expect("TableIsMultimap must fail open_existing")
-            .kind(),
-        io::ErrorKind::InvalidData
-    );
-    assert!(matches!(
-        crate::storage::probe_authoritative_db(&dir_multimap.path),
-        crate::storage::AuthoritativeDbProbe::Faulted(_)
-    ));
-    assert!(crate::probe_world_db_fault(&dir_multimap.path).is_some());
+    let multimap_err = WorldStorage::open_existing(&dir_multimap.path)
+        .err()
+        .expect("TableIsMultimap must fail open_existing");
+    assert_eq!(multimap_err.kind(), io::ErrorKind::InvalidData);
+    assert!(WorldStorage::is_confirmed_db_fault_error(&multimap_err));
 
-    // 4. 截断至仅剩合法 9 字节 redb 魔数（触发 io::ErrorKind::UnexpectedEof）：
-    //    open_existing 必须拒开且不改写原文件，probe_authoritative_db / probe_world_db_fault 必须确认为 Faulted。
+    // 4. 完整库头下仅截去末尾 1 字节（只读报 RepairAborted 放行后，读写完整性校验返回 Corrupted）：
+    //    open_existing 必须返回确认主库故障，绝不误当作瞬态或静默忽略。
+    let dir_tail_trunc = TempWorldDir::new("tail_truncated_one_byte");
+    let tail_world = crate::create_world_dir(&dir_tail_trunc.path, "tail-trunc", 403, reg).unwrap();
+    let tail_redb_path = tail_world.join(REDB_FILE);
+    let mut tail_bytes = fs::read(&tail_redb_path).unwrap();
+    tail_bytes.pop();
+    fs::write(&tail_redb_path, &tail_bytes).unwrap();
+    let tail_err = WorldStorage::open_existing(&tail_world)
+        .err()
+        .expect("1-byte tail truncated redb must fail open_existing");
+    assert!(WorldStorage::is_confirmed_db_fault_error(&tail_err));
+
+    // 5. 截断至仅剩合法 9 字节 redb 魔数（触发 io::ErrorKind::UnexpectedEof）：
+    //    open_existing 必须拒开且不改写原文件，is_confirmed_db_fault_error 必须确认为主库故障。
     let dir_trunc = TempWorldDir::new("magic_truncated_eof");
     let trunc_world = crate::create_world_dir(&dir_trunc.path, "trunc-magic", 404, reg).unwrap();
     let redb_path = trunc_world.join(REDB_FILE);
@@ -912,10 +915,6 @@ fn table_type_mismatch_and_magic_truncated_redb_classify_as_confirmed_db_faults(
         open_trunc_err.kind(),
         io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
     ));
+    assert!(WorldStorage::is_confirmed_db_fault_error(&open_trunc_err));
     assert_eq!(fs::read(&redb_path).unwrap(), magic_only);
-    assert!(matches!(
-        crate::storage::probe_authoritative_db(&trunc_world),
-        crate::storage::AuthoritativeDbProbe::Faulted(_)
-    ));
-    assert!(crate::probe_world_db_fault(&trunc_world).is_some());
 }

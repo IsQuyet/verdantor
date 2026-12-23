@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::content::ContentRegistry;
 use crate::storage::{
-    AuthoritativeDbProbe, LEGACY_LOG_FILE, META_FILE as WORLD_META_FILE, REDB_FILE,
-    WORLD_ARTIFACT_FILES, WorldMeta, WorldStorage, probe_authoritative_db,
+    LEGACY_LOG_FILE, META_FILE as WORLD_META_FILE, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta,
+    WorldStorage,
 };
 
 const MAX_WORLD_NAME_LEN: usize = 64;
@@ -92,26 +92,6 @@ impl WorldSummary {
 #[must_use]
 pub fn inspect_world_health(dir: &Path) -> Option<WorldHealth> {
     inspect_world_dir(dir).map(|(_, health)| health)
-}
-
-/// 单路径打开失败后的只读主库故障定性：仅对已存在的非空常规 `world.redb` 文件通过 `ReadOnlyDatabase`
-/// 执行无写、不扫描区块正文的轻量表头与 schema 校验（含 16 字节 `world_instance_id`、`world_meta`、
-/// `player_state` 与 `chunk_diffs`）。
-///
-/// 仅在确认主库内容或 schema 故障时返回 `Some(reason)`；对 `world.meta` 路径故障、缺失/0 字节 `world.redb`
-/// （已由纯文件系统无锁快路径 [`list_worlds`] 实时识别），以及文件锁占用、崩溃待恢复或瞬态 I/O 受阻均返回 `None`，
-/// 避免把可即时消除的路径故障或瞬态错误误缓存为主库故障。
-#[must_use]
-pub fn probe_world_db_fault(dir: &Path) -> Option<String> {
-    if !matches!(check_redb_presence(dir), RedbPresence::PresentNonEmpty(_)) {
-        return None;
-    }
-    match probe_authoritative_db(dir) {
-        AuthoritativeDbProbe::Faulted(reason) => Some(reason),
-        AuthoritativeDbProbe::Intact
-        | AuthoritativeDbProbe::RepairRequired
-        | AuthoritativeDbProbe::TransientError => None,
-    }
 }
 
 /// 无锁快速列举 `saves_root` 下的世界目录（仅检查 `world.meta` 与文件系统元信息，绝不打开 `world.redb` 或扫描区块正文）。
@@ -1827,7 +1807,7 @@ mod tests {
         fs::write(empty_redb_dir.join(REDB_FILE), b"").unwrap();
 
         // 5. world.meta 损坏且 world.redb 头部损坏（非空常规文件）：
-        //    list_worlds 坚持不开库判为 Recoverable；单路径定性 probe_world_db_fault 才开库判为 Faulted。
+        //    list_worlds 坚持不开库判为 Recoverable；真实打开入口 open_existing 才返回确认主库故障。
         let both_corrupt = create_world_dir(&root.0, "both-corrupt", 0x7777_8888, reg).unwrap();
         fs::write(both_corrupt.join(WORLD_META_FILE), b"BAD_META").unwrap();
         let mut bad_redb = fs::read(both_corrupt.join(REDB_FILE)).unwrap();
@@ -1913,11 +1893,12 @@ mod tests {
             .find(|w| w.dir_name == "both-corrupt")
             .unwrap();
         assert!(both_corrupt_entry.is_recoverable());
-        let both_corrupt_reason =
-            probe_world_db_fault(&both_corrupt).expect("corrupted redb must report db fault");
+        let both_corrupt_err = WorldStorage::open_existing(&both_corrupt)
+            .err()
+            .expect("corrupted redb must fail open_existing");
         assert!(
-            both_corrupt_reason.contains("Invalid or unreadable world.redb"),
-            "reason={both_corrupt_reason}"
+            WorldStorage::is_confirmed_db_fault_error(&both_corrupt_err),
+            "err={both_corrupt_err:?}"
         );
 
         let repair_entry = listed
@@ -1936,12 +1917,6 @@ mod tests {
             repair_bytes,
             "list_worlds 必须保持只读，绝不改写 world.redb"
         );
-        assert_eq!(
-            probe_world_db_fault(&repair_dir),
-            None,
-            "probe_world_db_fault 不得将 RepairAborted 误标为主库故障"
-        );
-        assert_eq!(fs::read(&repair_redb_path).unwrap(), repair_bytes);
 
         let recovered =
             WorldStorage::open_existing(&repair_dir).expect("explicit open recovers RepairAborted");
@@ -1959,19 +1934,24 @@ mod tests {
     }
 
     #[test]
-    fn probe_world_db_fault_detects_schema_and_truncation_faults_without_flagging_locks_or_meta_dir()
-     {
-        let root = TempSavesDir::new("probe_db_fault");
+    fn open_existing_error_classification_separates_db_faults_from_locks_and_meta_dir() {
+        let root = TempSavesDir::new("open_error_classify");
         let reg = ContentRegistry::builtin_core();
         let world_dir = create_world_dir(&root.0, "intact-meta-bad-id", 0x55AA_1234, reg).unwrap();
         let meta_before = fs::read(world_dir.join(WORLD_META_FILE)).unwrap();
 
-        // 1. 合法 world.meta + 完好主库被另一打开句柄锁占用：probe_world_db_fault 不得误判为主库故障。
+        // 1. 合法 world.meta + 完好主库被另一打开句柄锁占用：open_existing 失败但不得归类为主库故障。
         let locked_storage = WorldStorage::open_existing(&world_dir).unwrap();
-        assert_eq!(probe_world_db_fault(&world_dir), None);
+        let lock_err = WorldStorage::open_existing(&world_dir)
+            .err()
+            .expect("second open must fail while locked");
+        assert!(
+            !WorldStorage::is_confirmed_db_fault_error(&lock_err),
+            "锁占用错误绝不可被归类为主库损坏: {lock_err:?}"
+        );
         locked_storage.flush_and_shutdown().unwrap();
 
-        // 2. world.meta 被目录占用而主库完好：绝不归类为主库故障（由纯文件系统快判实时处理）。
+        // 2. world.meta 被目录占用而主库完好：纯文件系统快判为 Faulted，且 open_existing 返回的路径错误绝不归类为主库故障。
         let meta_dir_only = create_world_dir(&root.0, "meta-dir-intact-db", 0x1122_3344, reg)
             .expect("create meta-dir test world");
         fs::remove_file(meta_dir_only.join(WORLD_META_FILE)).unwrap();
@@ -1982,22 +1962,16 @@ mod tests {
                 reason: "world.meta is not a regular file".to_owned(),
             })
         );
-        assert_eq!(
-            probe_world_db_fault(&meta_dir_only),
-            None,
-            "world.meta 路径冲突不得被缓存为主库故障"
+        let meta_dir_err = WorldStorage::open_existing(&meta_dir_only)
+            .err()
+            .expect("directory at world.meta must fail sidecar write");
+        assert!(
+            !WorldStorage::is_confirmed_db_fault_error(&meta_dir_err),
+            "world.meta 路径冲突绝不可被归类为主库损坏: {meta_dir_err:?}"
         );
 
-        // 3. 缺失或 0 字节 world.redb 已由纯文件系统快判实时覆盖，不返回可缓存主库内容故障。
-        let empty_db_dir =
-            create_world_dir(&root.0, "empty-db-no-cache", 0x2233_4455, reg).unwrap();
-        fs::write(empty_db_dir.join(REDB_FILE), b"").unwrap();
-        assert_eq!(probe_world_db_fault(&empty_db_dir), None);
-        fs::remove_file(empty_db_dir.join(REDB_FILE)).unwrap();
-        assert_eq!(probe_world_db_fault(&empty_db_dir), None);
-
-        // 4. 保留合法 world.meta，仅把 world_instance_id 篡改为非法 8 字节：
-        //    list_worlds / inspect_world_health 保持无锁快路径 Healthy；probe_world_db_fault 必须检出故障。
+        // 3. 保留合法 world.meta，仅把 world_instance_id 篡改为非法 8 字节：
+        //    list_worlds / inspect_world_health 保持无锁快路径 Healthy；open_existing 必须返回确认主库故障。
         let redb_path = world_dir.join(REDB_FILE);
         {
             const META_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
@@ -2027,26 +2001,44 @@ mod tests {
             Some(WorldHealth::Healthy { .. })
         ));
 
-        let reason =
-            probe_world_db_fault(&world_dir).expect("invalid world_instance_id must report fault");
+        let bad_id_err = WorldStorage::open_existing(&world_dir)
+            .err()
+            .expect("invalid world_instance_id must fail open_existing");
+        assert!(WorldStorage::is_confirmed_db_fault_error(&bad_id_err));
         assert!(
-            reason.contains("world_instance_id"),
-            "unexpected probe fault reason: {reason}"
+            bad_id_err.to_string().contains("world_instance_id"),
+            "unexpected error: {bad_id_err}"
         );
         assert_eq!(
             fs::read(&redb_path).unwrap(),
             redb_before,
-            "probe_world_db_fault 必须严格只读，绝不修改 world.redb"
+            "拒开非法 world_instance_id 时绝不修改 world.redb"
+        );
+
+        // 4. 完整库头下仅截去末尾 1 字节：open_existing 在读写完整性校验中必须返回确认主库故障。
+        let tail_trunc_dir =
+            create_world_dir(&root.0, "tail-trunc-one-byte", 0x3344_5566, reg).unwrap();
+        let tail_redb = tail_trunc_dir.join(REDB_FILE);
+        let mut tail_bytes = fs::read(&tail_redb).unwrap();
+        tail_bytes.pop();
+        fs::write(&tail_redb, &tail_bytes).unwrap();
+        let tail_err = WorldStorage::open_existing(&tail_trunc_dir)
+            .err()
+            .expect("1-byte tail truncated redb must fail open_existing");
+        assert!(
+            WorldStorage::is_confirmed_db_fault_error(&tail_err),
+            "1-byte tail truncation must be classified as confirmed db fault: {tail_err:?}"
         );
 
         // 5. 保留合法 9 字节 redb 魔数的截断主库（触发 UnexpectedEof）：必须确认为主库故障。
         let truncated_magic = redb_before[..9].to_vec();
         fs::write(&redb_path, &truncated_magic).unwrap();
-        let trunc_reason =
-            probe_world_db_fault(&world_dir).expect("9-byte truncated redb must report db fault");
+        let trunc_err = WorldStorage::open_existing(&world_dir)
+            .err()
+            .expect("9-byte truncated redb must fail open_existing");
         assert!(
-            trunc_reason.contains("Invalid or unreadable world.redb"),
-            "unexpected truncated fault reason: {trunc_reason}"
+            WorldStorage::is_confirmed_db_fault_error(&trunc_err),
+            "9-byte magic truncation must be classified as confirmed db fault: {trunc_err:?}"
         );
         assert_eq!(fs::read(&redb_path).unwrap(), truncated_magic);
     }

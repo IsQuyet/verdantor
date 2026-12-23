@@ -13,9 +13,9 @@ use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
 use world::{
-    ContentRegistry, PlayMode, WorldHealth, WorldSummary, create_world_dir, delete_world_dir,
-    inspect_world_health, list_worlds, next_default_world_name, parse_seed_input,
-    probe_world_db_fault, sanitize_world_name,
+    ContentRegistry, PlayMode, WorldHealth, WorldStorage, WorldSummary, create_world_dir,
+    delete_world_dir, inspect_world_health, list_worlds, next_default_world_name, parse_seed_input,
+    sanitize_world_name,
 };
 
 use crate::camera::{CameraState, FlyCamera, ViewConfig};
@@ -33,7 +33,8 @@ use crate::menu::{
     UnloadToTitle, apply_button_style, set_flex_vis, set_text,
 };
 use crate::persist::{
-    format_io_save_error, open_world_storage, save_active_world, save_and_shutdown_streamer,
+    OpenWorldError, format_db_fault_reason, format_io_save_error, open_world_storage,
+    save_active_world, save_and_shutdown_streamer,
 };
 use crate::player::PlayerState;
 use crate::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState};
@@ -73,13 +74,13 @@ pub(crate) enum InputField {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConfirmedDbFault {
-    redb_fingerprint: Option<(u64, Option<SystemTime>)>,
+    redb_fingerprint: (u64, Option<SystemTime>),
     reason: String,
 }
 
 fn redb_file_fingerprint(world_dir: &Path) -> Option<(u64, Option<SystemTime>)> {
     let meta = std::fs::symlink_metadata(world_dir.join("world.redb")).ok()?;
-    meta.is_file().then(|| (meta.len(), meta.modified().ok()))
+    (meta.is_file() && meta.len() > 0).then(|| (meta.len(), meta.modified().ok()))
 }
 
 #[derive(Resource)]
@@ -119,8 +120,8 @@ impl TitleState {
                 continue;
             };
             let current_fp = redb_file_fingerprint(&summary.path);
-            if current_fp != recorded.redb_fingerprint {
-                // 主库文件指纹已变更（或已被移除/替换）：仅清除过期缓存并沿用纯文件系统快路径结果，
+            if current_fp != Some(recorded.redb_fingerprint) {
+                // 主库文件指纹已变更（或已被移除/清空/替换）：仅清除过期缓存并沿用纯文件系统快路径结果，
                 // 绝不在列表刷新阶段打开 world.redb，留待下次显式 Play/Recover 时再验库。
                 self.confirmed_db_faults.remove(&summary.path);
                 continue;
@@ -139,14 +140,16 @@ impl TitleState {
         self.page_index = self.page_index.min(max_page);
     }
 
-    fn record_open_failure(&mut self, world_dir: &Path) {
-        // 仅缓存经主库内容/schema 验真确认的 world.redb 故障；world.meta 目录占位、缺失/空 world.redb
-        // 等路径类故障由纯文件系统无锁快判每次实时识别，绝不写入 confirmed_db_faults。
-        if let Some(reason) = probe_world_db_fault(world_dir) {
+    fn record_open_failure(&mut self, world_dir: &Path, confirmed_db_fault: Option<String>) {
+        // 仅在目标目录存在非空常规 world.redb 且真实打开/读取边界已确认为主库内容/schema 故障时，
+        // 按当前 (len, mtime) 指纹写入 confirmed_db_faults；绝不做二次只读探测，也不缓存纯路径或瞬态错误。
+        if let (Some(reason), Some(redb_fingerprint)) =
+            (confirmed_db_fault, redb_file_fingerprint(world_dir))
+        {
             self.confirmed_db_faults.insert(
                 world_dir.to_path_buf(),
                 ConfirmedDbFault {
-                    redb_fingerprint: redb_file_fingerprint(world_dir),
+                    redb_fingerprint,
                     reason,
                 },
             );
@@ -1037,8 +1040,8 @@ fn apply_title_action(
                             title.error = None;
                             if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held)
                             {
-                                title.error = Some(err);
-                                title.record_open_failure(&summary.path);
+                                title.error = Some(err.message);
+                                title.record_open_failure(&summary.path, err.confirmed_db_fault);
                                 title.refresh_worlds(&lifecycle.saves_root.0);
                             } else {
                                 title.confirmed_db_faults.remove(&summary.path);
@@ -1094,8 +1097,8 @@ fn apply_title_action(
                     WorldHealth::Recoverable { .. } | WorldHealth::Healthy { .. } => {
                         title.error = None;
                         if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held) {
-                            title.error = Some(err);
-                            title.record_open_failure(&summary.path);
+                            title.error = Some(err.message);
+                            title.record_open_failure(&summary.path, err.confirmed_db_fault);
                             title.refresh_worlds(&lifecycle.saves_root.0);
                         } else {
                             title.confirmed_db_faults.remove(&summary.path);
@@ -1195,8 +1198,8 @@ fn submit_new_world(
         }
     };
     if let Err(err) = load_world(&world_dir, menu, lifecycle, left_held) {
-        title.error = Some(err);
-        title.record_open_failure(&world_dir);
+        title.error = Some(err.message);
+        title.record_open_failure(&world_dir, err.confirmed_db_fault);
         title.refresh_worlds(&lifecycle.saves_root.0);
         return;
     }
@@ -1209,7 +1212,7 @@ fn load_world(
     menu: &mut PauseMenuState,
     lifecycle: &mut WorldLifecycleParams,
     left_held: bool,
-) -> Result<(), String> {
+) -> Result<(), OpenWorldError> {
     if lifecycle.streamer_host.streamer.is_some() {
         release_active_world(lifecycle);
     }
@@ -1218,7 +1221,12 @@ fn load_world(
         open_world_storage(world_dir, &lifecycle.base_registry.0)?;
     let bound_arc = Arc::new(bound_registry);
     let profile = storage.load_player_profile(&bound_arc).map_err(|err| {
-        format_io_save_error("Failed to load player profile from world.redb", &err)
+        let confirmed_db_fault =
+            WorldStorage::is_confirmed_db_fault_error(&err).then(|| format_db_fault_reason(&err));
+        OpenWorldError {
+            message: format_io_save_error("Failed to load player profile from world.redb", &err),
+            confirmed_db_fault,
+        }
     })?;
 
     let interactive = lifecycle.cam_state.interactive;
@@ -3577,5 +3585,132 @@ mod tests {
             world::WorldStorage::read_meta(&world_dir).unwrap().seed,
             0xBEEF_4321
         );
+    }
+
+    #[test]
+    fn title_ui_marks_tail_truncated_redb_faulted_for_both_play_and_recover() {
+        let guard = TempSavesGuard::new("tail_trunc_1b_ui");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+
+        // 1. 干净关闭的世界保留完整库头与合法 world.meta，仅截去 world.redb 末尾 1 字节：
+        //    初列保持纯文件系统 Healthy；点击 Play 后真实打开的完整性校验返回 Corrupted，
+        //    通过结构化错误直接写入 confirmed_db_faults，刷新后保持 Faulted 并隐藏 Play/Recover。
+        let play_world =
+            world::create_world_dir(&guard.0, "tail-trunc-play", 0x1357_2468, &base_reg).unwrap();
+        let play_redb = play_world.join("world.redb");
+        let mut play_bytes = fs::read(&play_redb).unwrap();
+        play_bytes.pop();
+        fs::write(&play_redb, &play_bytes).unwrap();
+
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+        assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
+
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        assert!(app.world().resource::<TitleState>().error.is_some());
+        {
+            let world = app.world_mut();
+            let title = world.resource::<TitleState>();
+            assert!(
+                title.worlds[0].is_faulted(),
+                "完整库头截尾 1 字节在 Play 拒开后必须标为 Faulted，实际={:?}",
+                title.worlds[0].health
+            );
+            assert!(title.confirmed_db_faults.contains_key(&play_world));
+
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                if *slot == TitleTextSlot::RowName(0) {
+                    assert_eq!(text.0, "[FAULT] tail-trunc-play");
+                }
+            }
+            let mut btn_q = world.query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(world) {
+                if matches!(btn.0, TitleAction::PlayRow(0) | TitleAction::RecoverRow(0)) {
+                    assert_eq!(node.display, Display::None);
+                    assert_eq!(*vis, Visibility::Hidden);
+                }
+            }
+        }
+        // 再次刷新列表仍保持 Faulted，绝不被合法 world.meta 掩盖回 Healthy。
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
+        assert!(app.world().resource::<TitleState>().worlds[0].is_faulted());
+
+        // 2. 删除 world.meta 的同一截尾 1 字节世界（无摘要路径）：
+        //    初列保持纯文件系统 Recoverable；点击 Recover 拒开后同样直接标为 Faulted、隐藏 Play/Recover，
+        //    且再次 refresh_worlds 后仍保持 Faulted。
+        let recover_guard = TempSavesGuard::new("tail_trunc_1b_recover_ui");
+        let recover_world = world::create_world_dir(
+            &recover_guard.0,
+            "tail-trunc-recover",
+            0x2468_1357,
+            &base_reg,
+        )
+        .unwrap();
+        fs::remove_file(recover_world.join("world.meta")).unwrap();
+        let recover_redb = recover_world.join("world.redb");
+        let mut recover_bytes = fs::read(&recover_redb).unwrap();
+        recover_bytes.pop();
+        fs::write(&recover_redb, &recover_bytes).unwrap();
+
+        let (mut recover_app, _) = setup_title_test_app(recover_guard.0.clone());
+        assert!(recover_app.world().resource::<TitleState>().worlds[0].is_recoverable());
+
+        click_title(&mut recover_app, TitleAction::RecoverRow(0));
+        assert_eq!(
+            recover_app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(
+            recover_app
+                .world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .is_none()
+        );
+        assert!(recover_app.world().resource::<TitleState>().error.is_some());
+        {
+            let world = recover_app.world_mut();
+            let title = world.resource::<TitleState>();
+            assert!(
+                title.worlds[0].is_faulted(),
+                "完整库头截尾 1 字节在 Recover 拒开后必须标为 Faulted，实际={:?}",
+                title.worlds[0].health
+            );
+            assert!(title.confirmed_db_faults.contains_key(&recover_world));
+
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                if *slot == TitleTextSlot::RowName(0) {
+                    assert_eq!(text.0, "[FAULT] tail-trunc-recover");
+                }
+            }
+            let mut btn_q = world.query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(world) {
+                if matches!(btn.0, TitleAction::PlayRow(0) | TitleAction::RecoverRow(0)) {
+                    assert_eq!(node.display, Display::None);
+                    assert_eq!(*vis, Visibility::Hidden);
+                }
+            }
+        }
+        {
+            let saves = recover_app.world().resource::<SavesRoot>().0.clone();
+            recover_app
+                .world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        recover_app.update();
+        assert!(recover_app.world().resource::<TitleState>().worlds[0].is_faulted());
     }
 }

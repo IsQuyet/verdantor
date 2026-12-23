@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-#[cfg(test)]
 use std::fs;
+use std::io;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -32,13 +32,43 @@ pub(crate) fn create_world_storage(
     bind_storage_palette(storage, dir, base_registry)
 }
 
+/// 打开已有世界存储时的结构化错误：保留展示消息与“是否已由真实打开/读取边界确认为主库内容/schema 故障”。
+#[derive(Debug)]
+pub(crate) struct OpenWorldError {
+    pub(crate) message: String,
+    pub(crate) confirmed_db_fault: Option<String>,
+}
+
+pub(crate) fn format_db_fault_reason(err: &io::Error) -> String {
+    let msg = err.to_string();
+    if msg.is_ascii() && !msg.is_empty() {
+        format!("Invalid or unreadable world.redb: {msg}")
+    } else {
+        format!("Invalid or unreadable world.redb ({:?})", err.kind())
+    }
+}
+
+fn is_non_empty_regular_redb(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join("world.redb")).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
 pub(crate) fn open_world_storage(
     dir: &Path,
     base_registry: &ContentRegistry,
-) -> Result<(Arc<WorldStorage>, WorldMeta, ContentRegistry), String> {
-    let storage = WorldStorage::open_existing(dir)
-        .map_err(|e| format!("Failed to open world directory '{}': {e}", dir.display()))?;
-    bind_storage_palette(storage, dir, base_registry)
+) -> Result<(Arc<WorldStorage>, WorldMeta, ContentRegistry), OpenWorldError> {
+    let storage = WorldStorage::open_existing(dir).map_err(|err| {
+        let confirmed_db_fault = (WorldStorage::is_confirmed_db_fault_error(&err)
+            && is_non_empty_regular_redb(dir))
+        .then(|| format_db_fault_reason(&err));
+        OpenWorldError {
+            message: format!("Failed to open world directory '{}': {err}", dir.display()),
+            confirmed_db_fault,
+        }
+    })?;
+    bind_storage_palette(storage, dir, base_registry).map_err(|message| OpenWorldError {
+        message,
+        confirmed_db_fault: None,
+    })
 }
 
 fn bind_storage_palette(
@@ -849,8 +879,37 @@ uv_scale = 1.0
         bytes[0] ^= 0xFF;
         bytes[16] ^= 0xFF;
         fs::write(&redb_path, &bytes).unwrap();
-        assert!(open_world_storage(corrupt_dir.path(), base_reg).is_err());
+        let corrupt_err = open_world_storage(corrupt_dir.path(), base_reg)
+            .err()
+            .expect("corrupted world.redb must fail open_world_storage");
+        assert!(
+            corrupt_err.confirmed_db_fault.is_some(),
+            "corrupted non-empty world.redb must report confirmed_db_fault: {corrupt_err:?}"
+        );
         assert_eq!(fs::read(&redb_path).unwrap(), bytes);
+
+        // 1b. 完整库头下仅截去末尾 1 字节：真实打开路径必须直接返回 confirmed_db_fault。
+        let tail_trunc_dir = TempWorldDir::prepare().expect("temp tail trunc dir");
+        {
+            let (storage, _, _) = create_world_storage(
+                tail_trunc_dir.path(),
+                TerrainConfig::default().seed,
+                base_reg,
+            )
+            .expect("create");
+            storage.flush_and_shutdown().expect("shutdown");
+        }
+        let tail_redb = tail_trunc_dir.path().join("world.redb");
+        let mut tail_bytes = fs::read(&tail_redb).unwrap();
+        tail_bytes.pop();
+        fs::write(&tail_redb, &tail_bytes).unwrap();
+        let tail_err = open_world_storage(tail_trunc_dir.path(), base_reg)
+            .err()
+            .expect("1-byte tail truncated world.redb must fail open_world_storage");
+        assert!(
+            tail_err.confirmed_db_fault.is_some(),
+            "1-byte tail truncated world.redb must report confirmed_db_fault: {tail_err:?}"
+        );
 
         // 2. 旧版 chunks.log 目录必须拒绝打开，且绝不生成 world.redb 或破坏 chunks.log。
         let legacy_dir = TempWorldDir::prepare().expect("temp legacy dir");
@@ -859,7 +918,10 @@ uv_scale = 1.0
         fs::remove_file(world_sub.join("world.redb")).unwrap();
         let legacy_bytes = b"VDRC_OLD_FORMAT".to_vec();
         fs::write(world_sub.join("chunks.log"), &legacy_bytes).unwrap();
-        assert!(open_world_storage(&world_sub, base_reg).is_err());
+        let legacy_err = open_world_storage(&world_sub, base_reg)
+            .err()
+            .expect("legacy chunks.log must fail open_world_storage");
+        assert!(legacy_err.confirmed_db_fault.is_none());
         assert!(!world_sub.join("world.redb").exists());
         assert_eq!(
             fs::read(world_sub.join("chunks.log")).unwrap(),
@@ -888,9 +950,10 @@ uv_scale = 1.0
             .err()
             .expect("open_world_storage must reject missing world.redb");
         assert!(
-            err.contains("world.redb"),
-            "error must clearly mention missing world.redb: {err}"
+            err.message.contains("world.redb"),
+            "error must clearly mention missing world.redb: {err:?}"
         );
+        assert!(err.confirmed_db_fault.is_none());
         assert!(
             !missing_world.join("world.redb").exists(),
             "open_world_storage 拒开后绝不可在磁盘创建新的 world.redb"

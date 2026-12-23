@@ -14,13 +14,13 @@ use redb::{
 };
 use voxel::ChunkCoord;
 
-#[cfg(test)]
-use super::codec::encode_chunk_key;
 use super::{
     WorldStorage,
     codec::{decode_chunk_key, decode_player_record_toml, encode_player_record},
-    meta::{LEGACY_LOG_FILE, META_FILE, REDB_FILE, WorldMeta, write_meta_atomic},
+    meta::{META_FILE, WorldMeta, write_meta_atomic},
 };
+#[cfg(test)]
+use super::{codec::encode_chunk_key, meta::REDB_FILE};
 use crate::{content::ContentRegistry, inventory::PlayerProfile};
 
 pub(super) const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -68,7 +68,7 @@ pub(super) fn redb_err_to_io(err: redb::Error) -> io::Error {
 }
 
 #[inline]
-fn is_db_format_io_error(err: &io::Error) -> bool {
+pub(super) fn is_db_format_io_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
@@ -191,93 +191,6 @@ fn validate_readable_schema(
     Ok(db_meta)
 }
 
-/// 轻量只读体检主库 `world.redb` 的结果分类（绝不修改数据库文件也不扫描区块正文）。
-pub(crate) enum AuthoritativeDbProbe {
-    /// 主库表头与必选表（`world_meta`、16 字节 `world_instance_id`、`player_state`、`chunk_diffs`）校验通过。
-    Intact,
-    /// 主库处于崩溃待恢复态（`redb::DatabaseError::RepairAborted`），须由显式打开流程完成恢复与表结构校验。
-    RepairRequired,
-    /// 已确认的主库缺失、空文件、不兼容格式、损坏或必选表/记录非法（含非法 `world_instance_id` 长度）。
-    Faulted(String),
-    /// 锁占用、权限受限或其他瞬态访问错误，不应将完好主库误标为永久损坏。
-    TransientError,
-}
-
-fn format_probe_io_error(prefix: &str, err: &io::Error) -> String {
-    let msg = err.to_string();
-    if msg.is_ascii() && !msg.is_empty() {
-        format!("{prefix}: {msg}")
-    } else {
-        format!("{prefix} ({:?})", err.kind())
-    }
-}
-
-fn classify_database_error(err: redb::DatabaseError) -> AuthoritativeDbProbe {
-    match err {
-        redb::DatabaseError::RepairAborted => AuthoritativeDbProbe::RepairRequired,
-        redb::DatabaseError::UpgradeRequired(ver) => AuthoritativeDbProbe::Faulted(format!(
-            "Invalid or unreadable world.redb: unsupported file format version {ver}"
-        )),
-        redb::DatabaseError::DatabaseAlreadyOpen
-        | redb::DatabaseError::LockProtocolMismatch
-        | redb::DatabaseError::TransactionInProgress => AuthoritativeDbProbe::TransientError,
-        redb::DatabaseError::Storage(storage_err) => match storage_err {
-            redb::StorageError::Corrupted(msg) => {
-                AuthoritativeDbProbe::Faulted(format!("Invalid or unreadable world.redb: {msg}"))
-            }
-            redb::StorageError::Io(io_err) if is_db_format_io_error(&io_err) => {
-                AuthoritativeDbProbe::Faulted(format_probe_io_error(
-                    "Invalid or unreadable world.redb",
-                    &io_err,
-                ))
-            }
-            _ => AuthoritativeDbProbe::TransientError,
-        },
-        _ => AuthoritativeDbProbe::TransientError,
-    }
-}
-
-/// 轻量只读体检主库 `world.redb` 表头与必选表结构（`world_meta`、16 字节 `world_instance_id`、`player_state` 与 `chunk_diffs`），
-/// 绝不修改数据库文件也不扫描区块正文；与打开路径共享同一 [`validate_readable_schema`] 校验口径。
-pub(crate) fn probe_authoritative_db(dir: &Path) -> AuthoritativeDbProbe {
-    let db_path = dir.join(REDB_FILE);
-    let legacy_log_path = dir.join(LEGACY_LOG_FILE);
-
-    let fs_meta = match fs::symlink_metadata(&db_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if fs::symlink_metadata(&legacy_log_path).is_ok_and(|m| m.is_file()) {
-                return AuthoritativeDbProbe::Faulted(
-                    "Unsupported legacy chunks.log format".to_owned(),
-                );
-            }
-            return AuthoritativeDbProbe::Faulted("Missing world.redb".to_owned());
-        }
-        Err(_) => return AuthoritativeDbProbe::TransientError,
-    };
-    if !fs_meta.is_file() || fs_meta.len() == 0 {
-        return AuthoritativeDbProbe::Faulted("Empty or invalid world.redb".to_owned());
-    }
-
-    let ro_db = match ReadOnlyDatabase::open(&db_path) {
-        Ok(db) => db,
-        Err(err) => return classify_database_error(err),
-    };
-
-    let schema_res = validate_readable_schema(&ro_db, None);
-    let close_res = ro_db.close();
-    match schema_res {
-        Ok(_) => match close_res {
-            Ok(()) => AuthoritativeDbProbe::Intact,
-            Err(err) => classify_database_error(err),
-        },
-        Err(err) if is_db_format_io_error(&err) => AuthoritativeDbProbe::Faulted(
-            format_probe_io_error("Invalid or unreadable world.redb", &err),
-        ),
-        Err(_) => AuthoritativeDbProbe::TransientError,
-    }
-}
-
 pub(super) fn open_validated_existing_db(
     db_path: &Path,
     expected_identity: Option<(u64, [u8; 16])>,
@@ -352,7 +265,13 @@ pub(super) fn load_existing_db_state(
         Err(_) => false,
     };
     if !sidecar_matches {
-        write_meta_atomic(dir, &db_meta)?;
+        write_meta_atomic(dir, &db_meta).map_err(|err| {
+            if is_db_format_io_error(&err) {
+                io::Error::other(format!("failed to sync world.meta sidecar: {err}"))
+            } else {
+                err
+            }
+        })?;
     }
 
     Ok((db_meta, instance_id, known_coords))
