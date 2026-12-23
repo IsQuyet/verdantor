@@ -6,7 +6,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **`2,048 m`** (`L0–L4`) | **`178.4 FPS`** *(P50 `5.61 ms` · P99 `7.13 ms`)* | **`13.23` / `13.29 ms`** *(`< 16 ms`)* | **`1` / `4`** 批 | **`27.83 MiB`** *(稀疏 L0 池)* | **4 Crates · 0 `unsafe`** |
 
-> 以上为 **M8 封版（`605cdc8`）** 在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m` 水密 Transvoxel + VDB 稀疏目录 + 统一多尺度滤波金字塔下的 8 阶段硬件实测；从旧版 `v0`（`32 Crates` / `128m` / `28.8 FPS` / `417` 批 / `125.6 ms` 编辑）演进至 M8 的完整版本化记录见 [LEDGER.md](LEDGER.md)。
+> 以上为 **M8 封版（`4a79af5`）** 在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m` 水密 Transvoxel + VDB 稀疏目录 + 统一多尺度滤波金字塔下的 8 阶段硬件实测；从旧版 `v0`（`32 Crates` / `128m` / `28.8 FPS` / `417` 批 / `125.6 ms` 编辑）演进至 M8 的完整版本化记录见 [LEDGER.md](LEDGER.md)。
 
 ---
 
@@ -57,7 +57,7 @@ cargo run --release -p client
 
 ---
 
-## 实测性能基准（M8 封版 @ `605cdc8`）
+## 实测性能基准（M8 封版 @ `4a79af5`）
 
 测试环境：`NVIDIA GeForce RTX 4060 Laptop GPU`（Vulkan，Driver `621.47`）/ `Intel Core i7-12650H` / Windows 11 / `--release` / `2560×1440 Borderless` / `2,048m (L0–L4)` / `lod-quality=med` + `100%` 渲染比例 + `SMAA` + `DepthPrepass` + `HDR Bloom` + 15 套 1K PBR（`54/54` 贴图，VSync/帧率上限全关）。
 
