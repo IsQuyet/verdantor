@@ -221,10 +221,13 @@ pub fn execute_sdf_sculpt(
     let Some(prepared) = apply_natural_density_edits(streamer, &edits) else {
         return SculptOutcome::default();
     };
+    let edited_boxes =
+        crate::streamer::voxel_boxes_from_coords(edits.iter().map(|&(coord, _)| coord));
     let edit_outcome = streamer.commit_chunk_batch(
         prepared.modified_chunks,
         prepared.dirty_set,
         prepared.modified_voxels,
+        &edited_boxes,
     );
     SculptOutcome {
         modified_voxels: edit_outcome.modified_voxels,

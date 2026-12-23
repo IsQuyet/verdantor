@@ -25,7 +25,7 @@ use crate::{
     edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
-    lod_overlay::{LodOverlay, LodOverlayJob},
+    lod_overlay::{LodOverlay, LodOverlayJob, LodRefreshState},
     lod_tree::{
         LodContentBounds, LodQuality, LodTree, LodViewParams, RegionClass, TRANSITION_FACE_DIRS,
     },
@@ -128,6 +128,142 @@ const fn offset_to_face(dx: i64, dy: i64, dz: i64) -> Option<TransitionFace> {
         (0, 0, 1) => Some(TransitionFace::PosZ),
         _ => None,
     }
+}
+
+/// 权威世界体素坐标系下的半开轴对齐包围盒 `[min_v, max_excl_v)`。
+pub(crate) type VoxelBox = ([i128; 3], [i128; 3]);
+
+#[inline]
+const fn boxes_overlap(a: VoxelBox, b: VoxelBox) -> bool {
+    a.0[0] < b.1[0]
+        && b.0[0] < a.1[0]
+        && a.0[1] < b.1[1]
+        && b.0[1] < a.1[1]
+        && a.0[2] < b.1[2]
+        && b.0[2] < a.1[2]
+}
+
+#[inline]
+const fn single_voxel_box(v: [i64; 3]) -> VoxelBox {
+    let x = v[0] as i128;
+    let y = v[1] as i128;
+    let z = v[2] as i128;
+    ([x, y, z], [x + 1, y + 1, z + 1])
+}
+
+/// 将离散世界体素坐标列表压缩为紧凑的半开包围盒集合：
+/// 小批量（`<= 32`）逐格保留零膨胀，大批量按所在 `ChunkCoord` 分别收紧，避免跨块并集膨胀误伤无关边界。
+pub(crate) fn voxel_boxes_from_coords(
+    coords: impl ExactSizeIterator<Item = [i64; 3]>,
+) -> Vec<VoxelBox> {
+    if coords.len() <= 32 {
+        return coords.map(single_voxel_box).collect();
+    }
+    let mut per_chunk: HashMap<ChunkCoord, VoxelBox> = HashMap::new();
+    for v in coords {
+        let cc = ChunkCoord::from_world_voxel(v[0], v[1], v[2]);
+        let vb = single_voxel_box(v);
+        per_chunk
+            .entry(cc)
+            .and_modify(|cur| {
+                for i in 0..3 {
+                    cur.0[i] = cur.0[i].min(vb.0[i]);
+                    cur.1[i] = cur.1[i].max(vb.1[i]);
+                }
+            })
+            .or_insert(vb);
+    }
+    per_chunk.into_values().collect()
+}
+
+/// 将两条垂直面交棱规范映射为 12 位唯一棱掩码（对称且独立于顺序）。
+#[inline]
+const fn transition_edge_bit(face_a: TransitionFace, face_b: TransitionFace) -> u16 {
+    let ax_a = face_axis(face_a);
+    let ax_b = face_axis(face_b);
+    if ax_a == ax_b {
+        return 0;
+    }
+    let (lo_ax, hi_ax, lo_pos, hi_pos) = if ax_a < ax_b {
+        (ax_a, ax_b, face_is_pos(face_a), face_is_pos(face_b))
+    } else {
+        (ax_b, ax_a, face_is_pos(face_b), face_is_pos(face_a))
+    };
+    let group = match (lo_ax, hi_ax) {
+        (0, 1) => 0_u32,
+        (0, 2) => 1_u32,
+        _ => 2_u32,
+    };
+    let slot = group * 4 + ((lo_pos as u32) << 1) + (hi_pos as u32);
+    1_u16 << slot
+}
+
+/// 粗节点 `lod`（`level >= 1`）在 `36³` 自然场、`34³` 硬方块场及六面 `69×69×3` 过渡板条下
+/// 可能采样到的全部世界体素半开包围盒。
+fn lod_sampling_band_box(lod: LodCoord) -> Option<VoxelBox> {
+    if lod.level == 0 {
+        return None;
+    }
+    let (origin, step, span) = lod_voxel_span_i128(lod)?;
+    let half = step >> 1;
+    let fine_half = half >> 1;
+    let neg = 2 * step + half;
+    let pos = 3 * half + fine_half + 1;
+    Some((
+        [origin[0] - neg, origin[1] - neg, origin[2] - neg],
+        [
+            origin[0] + span + pos,
+            origin[1] + span + pos,
+            origin[2] + span + pos,
+        ],
+    ))
+}
+
+const ALL_TRANSITION_FACES_MASK: u8 = 0b0011_1111;
+const ALL_TRANSITION_EDGES_MASK: u16 = 0x0FFF;
+
+/// 计算本次体素编辑包围盒集合对粗节点 `lod` 的精确采样与接缝影响：
+/// - 若完全不与 `lod` 的实际采样带相交，返回 `None`（无需为该粗节点登记内容刷新）；
+/// - 否则返回 `Some((dirty_face_mask, dirty_edge_mask))`，仅标记被本次编辑实际触及的共享面与共享棱。
+fn compute_lod_edit_impact(lod: LodCoord, edited_boxes: &[VoxelBox]) -> Option<(u8, u16)> {
+    if edited_boxes.is_empty() {
+        return Some((ALL_TRANSITION_FACES_MASK, ALL_TRANSITION_EDGES_MASK));
+    }
+    let Some(band_box) = lod_sampling_band_box(lod) else {
+        return Some((ALL_TRANSITION_FACES_MASK, ALL_TRANSITION_EDGES_MASK));
+    };
+    if !edited_boxes.iter().any(|&eb| boxes_overlap(band_box, eb)) {
+        return None;
+    }
+    let mut face_mask = 0_u8;
+    for face in TransitionFace::ALL {
+        let touched = match transition_face_influence_box(lod, face) {
+            Some(fbox) => edited_boxes.iter().any(|&eb| boxes_overlap(fbox, eb)),
+            None => true,
+        };
+        if touched {
+            face_mask |= face.bit();
+        }
+    }
+    let mut edge_mask = 0_u16;
+    for (idx_a, &fa) in TransitionFace::ALL.iter().enumerate() {
+        if (face_mask & fa.bit()) == 0 {
+            continue;
+        }
+        for &fb in &TransitionFace::ALL[(idx_a + 1)..] {
+            if (face_mask & fb.bit()) == 0 || face_axis(fa) == face_axis(fb) {
+                continue;
+            }
+            let touched = match transition_edge_influence_box(lod, fa, fb) {
+                Some(ebox) => edited_boxes.iter().any(|&eb| boxes_overlap(ebox, eb)),
+                None => true,
+            };
+            if touched {
+                edge_mask |= transition_edge_bit(fa, fb);
+            }
+        }
+    }
+    Some((face_mask, edge_mask))
 }
 
 #[inline]
@@ -734,6 +870,8 @@ pub struct WorldStreamer {
     delivered_non_empty_lod: HashSet<LodCoord>,
     /// 记录尚留在 `pending_events` 中未发出 `MeshSwap` 卸载列表里的原非空粗节点，供回滚时精确还原 `delivered_non_empty_lod`。
     pending_swap_unloaded_non_empty: HashSet<LodCoord>,
+    /// 记录尚留在 `pending_events` 中未发出 `MeshSwap` 卸载列表里的粗节点原未完成刷新义务，供回滚时精确还原。
+    pending_swap_unloaded_refreshes: HashMap<LodCoord, LodRefreshState>,
     hysteresis_l0: HashSet<ChunkCoord>,
     staged_meshes: HashMap<LodCoord, Arc<SurfaceGeometry>>,
     staged_lod_specs: HashMap<LodCoord, TransitionSpec>,
@@ -811,6 +949,7 @@ impl WorldStreamer {
             delivered_lod_specs: HashMap::new(),
             delivered_non_empty_lod: HashSet::new(),
             pending_swap_unloaded_non_empty: HashSet::new(),
+            pending_swap_unloaded_refreshes: HashMap::new(),
             hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
             staged_lod_specs: HashMap::new(),
@@ -1021,6 +1160,7 @@ impl WorldStreamer {
         self.delivered_lod_specs.clear();
         self.delivered_non_empty_lod.clear();
         self.pending_swap_unloaded_non_empty.clear();
+        self.pending_swap_unloaded_refreshes.clear();
         self.staged_meshes.clear();
         self.staged_lod_specs.clear();
         self.staged_lod_refresh_revs.clear();
@@ -2103,7 +2243,7 @@ impl WorldStreamer {
             return Ok((EditOutcome::default(), undo));
         }
 
-        let (modified_coords, dirty_set) = collect_undo_entry_impacts(undo.entries());
+        let (modified_coords, dirty_set, edited_boxes) = collect_undo_entry_impacts(undo.entries());
         for cc in temp_materialized {
             if !modified_coords.contains(&cc) && !self.chunks.contains_key(&cc) {
                 self.vdb_cold_retained.remove(&cc);
@@ -2118,8 +2258,12 @@ impl WorldStreamer {
             .into_iter()
             .map(|cc| (cc, Arc::new(self.vdb.get_chunk32(cc))))
             .collect();
-        let outcome =
-            self.finalize_vdb_chunk_edits(modified_chunks, dirty_set, undo.entries().len());
+        let outcome = self.finalize_vdb_chunk_edits(
+            modified_chunks,
+            dirty_set,
+            undo.entries().len(),
+            &edited_boxes,
+        );
         Ok((outcome, undo))
     }
 
@@ -2135,7 +2279,7 @@ impl WorldStreamer {
                 actual: self.vdb.volume_id(),
             }));
         }
-        let (modified_coords, dirty_set) = collect_undo_entry_impacts(undo.entries());
+        let (modified_coords, dirty_set, edited_boxes) = collect_undo_entry_impacts(undo.entries());
         for &coord in &modified_coords {
             if let Some(reason) = self.chunk_fault_reason(coord) {
                 return Err(VdbUndoError::ChunkFaulted(ChunkFaultError {
@@ -2166,7 +2310,12 @@ impl WorldStreamer {
             .into_iter()
             .map(|cc| (cc, Arc::new(self.vdb.get_chunk32(cc))))
             .collect();
-        Ok(self.finalize_vdb_chunk_edits(modified_chunks, dirty_set, modified_voxels))
+        Ok(self.finalize_vdb_chunk_edits(
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            &edited_boxes,
+        ))
     }
 
     fn materialize_chunks_in_vdb(
@@ -2212,8 +2361,15 @@ impl WorldStreamer {
         modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
+        edited_boxes: &[VoxelBox],
     ) -> EditOutcome {
-        self.finalize_authoritative_chunk_edits(modified_chunks, dirty_set, modified_voxels, false)
+        self.finalize_authoritative_chunk_edits(
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            false,
+            edited_boxes,
+        )
     }
 
     #[inline]
@@ -2291,6 +2447,7 @@ impl WorldStreamer {
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
         write_to_vdb: bool,
+        edited_boxes: &[VoxelBox],
     ) -> EditOutcome {
         if modified_voxels == 0
             || modified_chunks.is_empty()
@@ -2315,7 +2472,7 @@ impl WorldStreamer {
 
         self.bump_surface_input_revs(dirty_set.iter().copied());
         let swap_affected = self.invalidate_dirty_l0_pending_and_detached(&dirty_set);
-        let dispatch_after_refresh = self.record_dirty_l0_chunks(&modified_chunks);
+        let dispatch_after_refresh = self.record_dirty_l0_chunks(&modified_chunks, edited_boxes);
 
         // 先完成视图切面协调（含冷块首次变脏拆入 L0），再物化落入视觉 L0 的变更块及其必需光照邻域。
         let mut visual_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
@@ -2467,7 +2624,8 @@ impl WorldStreamer {
         let dirty_set = edit::block_dirty_chunks(center, local)
             .into_iter()
             .collect();
-        self.commit_chunk_batch(vec![(center, updated)], dirty_set, 1)
+        let edited_boxes = [single_voxel_box(world_voxel)];
+        self.commit_chunk_batch(vec![(center, updated)], dirty_set, 1, &edited_boxes)
     }
 
     /// 单格自然体素增量放置（仅在目标空气格且无硬方块时生效，绝不覆写原山坡实体，解耦于视觉 L0 切分）。
@@ -2487,7 +2645,13 @@ impl WorldStreamer {
         let dirty_set = edit::natural_dirty_chunks(center, local)
             .into_iter()
             .collect();
-        self.commit_chunk_batch(vec![(center, Arc::new(updated))], dirty_set, 1)
+        let edited_boxes = [single_voxel_box(world_voxel)];
+        self.commit_chunk_batch(
+            vec![(center, Arc::new(updated))],
+            dirty_set,
+            1,
+            &edited_boxes,
+        )
     }
 
     fn commit_prepared_break(
@@ -2508,7 +2672,13 @@ impl WorldStreamer {
             return (EditOutcome::default(), None);
         };
         let dirty_set = dirty.into_iter().collect();
-        let outcome = self.commit_chunk_batch(vec![(center, Arc::new(updated))], dirty_set, 1);
+        let edited_boxes = [single_voxel_box(world_voxel)];
+        let outcome = self.commit_chunk_batch(
+            vec![(center, Arc::new(updated))],
+            dirty_set,
+            1,
+            &edited_boxes,
+        );
         (outcome, Some(mined))
     }
 
@@ -2550,6 +2720,7 @@ impl WorldStreamer {
         };
         let mut modified_chunks = Vec::new();
         let mut dirty_set = HashSet::new();
+        let mut edited_boxes = Vec::new();
         let mut modified_voxels = 0_usize;
 
         let default_material = self.generator.palette().rock;
@@ -2572,12 +2743,26 @@ impl WorldStreamer {
                         modified_voxels += count;
                         modified_chunks.push((coord, Arc::new(updated)));
                         edit::insert_natural_dirty_neighbors(coord, dmin, dmax, &mut dirty_set);
+                        if let Some(origin) = coord.origin_voxel() {
+                            edited_boxes.push((
+                                [
+                                    i128::from(origin[0]) + i128::from(dmin[0]),
+                                    i128::from(origin[1]) + i128::from(dmin[1]),
+                                    i128::from(origin[2]) + i128::from(dmin[2]),
+                                ],
+                                [
+                                    i128::from(origin[0]) + i128::from(dmax[0]) + 1,
+                                    i128::from(origin[1]) + i128::from(dmax[1]) + 1,
+                                    i128::from(origin[2]) + i128::from(dmax[2]) + 1,
+                                ],
+                            ));
+                        }
                     }
                 }
             }
         }
 
-        self.commit_chunk_batch(modified_chunks, dirty_set, modified_voxels)
+        self.commit_chunk_batch(modified_chunks, dirty_set, modified_voxels, &edited_boxes)
     }
 
     pub(crate) fn commit_chunk_batch(
@@ -2585,8 +2770,15 @@ impl WorldStreamer {
         modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
+        edited_boxes: &[VoxelBox],
     ) -> EditOutcome {
-        self.finalize_authoritative_chunk_edits(modified_chunks, dirty_set, modified_voxels, true)
+        self.finalize_authoritative_chunk_edits(
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            true,
+            edited_boxes,
+        )
     }
 
     fn finish_dirty_l0_geometry_refresh(
@@ -2786,8 +2978,13 @@ impl WorldStreamer {
         // 1. 恢复尚未发送给客户端的待卸载旧节点（其在客户端屏幕上仍然完整在屏）。
         for &u in &batch.unload {
             self.insert_delivered(u);
-            if u.level > 0 && self.pending_swap_unloaded_non_empty.remove(&u) {
-                self.delivered_non_empty_lod.insert(u);
+            if u.level > 0 {
+                if self.pending_swap_unloaded_non_empty.remove(&u) {
+                    self.delivered_non_empty_lod.insert(u);
+                }
+                if let Some(prev_refresh) = self.pending_swap_unloaded_refreshes.remove(&u) {
+                    self.lod_overlay.merge_or_restore_refresh(u, prev_refresh);
+                }
             }
             if !self.is_desired(u) {
                 self.stale_delivered.insert(u);
@@ -3132,7 +3329,11 @@ impl WorldStreamer {
         }
     }
 
-    fn record_dirty_l0_chunks(&mut self, dirty: &[(ChunkCoord, Arc<ChunkData>)]) -> bool {
+    fn record_dirty_l0_chunks(
+        &mut self,
+        dirty: &[(ChunkCoord, Arc<ChunkData>)],
+        edited_boxes: &[VoxelBox],
+    ) -> bool {
         let mut active_upsert: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         let mut affected: Vec<LodCoord> = Vec::new();
         let mut coverage_changed = false;
@@ -3192,15 +3393,24 @@ impl WorldStreamer {
         let Some(view) = self.view else {
             return false;
         };
-        // 先为全部受本次编辑影响的粗节点立好内容刷新义务并失效旧暂存/在途任务，再执行切面协调，
-        // 避免 reconcile_view_inner 在刷新义务尚未登记前按编辑后权威体素抢先原地晋升旧非空接缝的 spec。
+        // 先按本次实际修改的精确体素包围盒，为采样带真正受影响的粗节点登记内容刷新义务与接缝脏掩码，
+        // 并失效旧暂存/在途任务，再执行切面协调；未触及粗节点实际采样带的远端编辑不制造伪刷新。
+        let mut impacted_lods = Vec::new();
         for &lod in &affected {
+            let Some((dirty_face_mask, dirty_edge_mask)) =
+                compute_lod_edit_impact(lod, edited_boxes)
+            else {
+                continue;
+            };
+            impacted_lods.push(lod);
             self.in_flight_lod.remove(&lod);
             if self.staged_meshes.remove(&lod).is_some() {
                 self.staged_lod_specs.remove(&lod);
                 self.staged_lod_refresh_revs.remove(&lod);
             }
-            let _ = self.lod_overlay.mark_refresh(lod);
+            let _ = self
+                .lod_overlay
+                .mark_refresh(lod, dirty_face_mask, dirty_edge_mask);
         }
         if coverage_changed {
             // 先更新切面与队列，暂缓后台异步派发，避免与随后的同步编辑构建并发重算同一新版本。
@@ -3208,9 +3418,12 @@ impl WorldStreamer {
         }
         let center = self.focus_chunk;
         let mut queued = 0_usize;
-        for lod in affected {
+        for lod in impacted_lods {
             if !self.is_desired(lod) {
-                self.lod_overlay.clear_refresh(lod);
+                // 仍在屏（stale_delivered）的粗节点必须保留其未交付内容刷新义务，直至真正退场或折返后完成刷新交付。
+                if !self.is_delivered(lod) {
+                    self.lod_overlay.clear_refresh(lod);
+                }
                 continue;
             }
             if !self.in_flight_lod.contains_key(&lod)
@@ -3717,15 +3930,18 @@ impl WorldStreamer {
                 self.staged_meshes.remove(&lod);
                 self.staged_lod_specs.remove(&lod);
                 self.staged_lod_refresh_revs.remove(&lod);
-                self.lod_overlay.clear_refresh(lod);
                 if self.is_delivered(lod) {
                     let has_replacement = self.find_desired_ancestor(lod).is_some()
                         || self.overlaps_desired_space(lod);
                     if has_replacement {
+                        // 留在屏上等待原子换挡退场的旧粗节点严禁提前清空刷新义务：
+                        // 若相机折返使其重回 desired，仍须继续完成最新内容刷新。
                         self.stale_delivered.insert(lod);
                     } else {
                         immediate_unloads.push(lod);
                     }
+                } else {
+                    self.lod_overlay.clear_refresh(lod);
                 }
             }
         }
@@ -3858,7 +4074,8 @@ impl WorldStreamer {
                 *dist2 = world_distance_sq(focus_chunk, *lod);
                 true
             } else {
-                if !lod_tree.is_desired(*lod) {
+                if !lod_tree.is_desired(*lod) && !delivered[lod.level as usize].contains(&lod.coord)
+                {
                     lod_overlay.clear_refresh(*lod);
                 }
                 false
@@ -4066,6 +4283,7 @@ impl WorldStreamer {
             events.append(&mut self.pending_events);
         }
         self.pending_swap_unloaded_non_empty.clear();
+        self.pending_swap_unloaded_refreshes.clear();
         while let Ok(done) = self.done_rx.try_recv() {
             need_transition_flush |= self.handle_done(done, events);
         }
@@ -4076,6 +4294,7 @@ impl WorldStreamer {
         }
         if self.pending_events.is_empty() {
             self.pending_swap_unloaded_non_empty.clear();
+            self.pending_swap_unloaded_refreshes.clear();
         }
         if let Some(storage) = self.storage.as_deref() {
             let flushed_seq = storage.flushed_seq();
@@ -4094,6 +4313,7 @@ impl WorldStreamer {
             if !self.pending_events.is_empty() {
                 events.append(&mut self.pending_events);
                 self.pending_swap_unloaded_non_empty.clear();
+                self.pending_swap_unloaded_refreshes.clear();
                 if self.is_idle() {
                     break;
                 }
@@ -4113,6 +4333,7 @@ impl WorldStreamer {
                 }
                 if self.pending_events.is_empty() {
                     self.pending_swap_unloaded_non_empty.clear();
+                    self.pending_swap_unloaded_refreshes.clear();
                 }
                 if self.is_idle() {
                     break;
@@ -4423,7 +4644,9 @@ impl WorldStreamer {
                     self.mesh_cache.insert(coord, spec, Arc::clone(&geom));
                 }
                 if !self.is_desired(coord) {
-                    self.lod_overlay.clear_refresh(coord);
+                    if !self.is_delivered(coord) {
+                        self.lod_overlay.clear_refresh(coord);
+                    }
                     return false;
                 }
                 if self.lod_tree.transition_spec(coord) != spec {
@@ -4700,11 +4923,15 @@ impl WorldStreamer {
         }
         let mut batch_events = Vec::new();
         let mut unloaded_non_empty = Vec::new();
+        let mut unloaded_refreshes = Vec::new();
         for act in scratch.cluster.drain(..) {
             match act {
-                TransitionAction::Refine(anc) => {
-                    self.release_refinement_tracked(anc, &mut batch_events, &mut unloaded_non_empty)
-                }
+                TransitionAction::Refine(anc) => self.release_refinement_tracked(
+                    anc,
+                    &mut batch_events,
+                    &mut unloaded_non_empty,
+                    &mut unloaded_refreshes,
+                ),
                 TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
                     if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
                         self.staged_meshes.remove(&lod);
@@ -4729,6 +4956,7 @@ impl WorldStreamer {
                                 lod,
                                 &mut batch_events,
                                 &mut unloaded_non_empty,
+                                &mut unloaded_refreshes,
                             );
                         }
                     }
@@ -4750,6 +4978,9 @@ impl WorldStreamer {
             if !install.is_empty() || !unload.is_empty() {
                 self.pending_swap_unloaded_non_empty
                     .extend(unloaded_non_empty);
+                for (u, state) in unloaded_refreshes {
+                    self.pending_swap_unloaded_refreshes.insert(u, state);
+                }
                 events.push(WorldEvent::MeshSwap(MeshSwapBatch { install, unload }));
             }
         }
@@ -5224,23 +5455,50 @@ impl WorldStreamer {
 
     /// 判断已在屏粗节点 `nb` 的 `TransitionSpec` 变更是否在全部受影响共享面与棱角采样带内权威无表面。
     ///
-    /// 严格依据权威体素数据判定，绝不以粗采样空网格代替精细无表面判定；缺失旧 `spec` 记录时保守返回 `false`。
+    /// 严格依据权威体素数据判定，绝不以粗采样空网格代替精细无表面判定；缺失旧 `spec` 记录或
+    /// 非空在屏节点在本次变更涉及的共享面/棱上带有未交付刷新义务时保守返回 `false`。
     fn is_delivered_spec_update_boundary_free(&self, nb: LodCoord) -> bool {
         if !self.needs_delivered_spec_update(nb) {
             return true;
-        }
-        if self.delivered_non_empty_lod.contains(&nb) && self.lod_overlay.has_refresh(nb) {
-            return false;
         }
         let Some(&old_spec) = self.delivered_lod_specs.get(&nb) else {
             return false;
         };
         let new_spec = self.lod_tree.transition_spec(nb);
+        if self.delivered_non_empty_lod.contains(&nb) {
+            let changed_faces = old_spec.faces ^ new_spec.faces;
+            if changed_faces != 0 && self.lod_overlay.has_refresh_on_face(nb, changed_faces) {
+                return false;
+            }
+            let active_faces = old_spec.faces | new_spec.faces;
+            if active_faces != 0 {
+                for nb_dir in TransitionFace::ALL {
+                    let affected_t_faces = (old_spec.neighbor_faces[nb_dir.index()]
+                        ^ new_spec.neighbor_faces[nb_dir.index()])
+                        & active_faces;
+                    if affected_t_faces == 0 {
+                        continue;
+                    }
+                    let nb_axis = face_axis(nb_dir);
+                    for t_face in TransitionFace::ALL {
+                        if (affected_t_faces & t_face.bit()) == 0 || face_axis(t_face) == nb_axis {
+                            continue;
+                        }
+                        if self
+                            .lod_overlay
+                            .has_refresh_on_edge(nb, transition_edge_bit(t_face, nb_dir))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
         self.is_transition_spec_change_surface_free(nb, old_spec, new_spec)
     }
 
     /// 精准判定已在屏粗节点 `nb` 在指定单面 `face`（含该面关联棱位）上的 `TransitionSpec` 变更是否权威无表面，
-    /// 避免被 `nb` 其余无关远端面的待更新 `spec` 误拦。
+    /// 避免被 `nb` 其余无关远端面的待更新 `spec` 或无关整块刷新误拦。
     fn is_delivered_spec_face_update_boundary_free(
         &self,
         nb: LodCoord,
@@ -5249,9 +5507,6 @@ impl WorldStreamer {
         if nb.level == 0 || !self.needs_delivered_spec_update(nb) {
             return true;
         }
-        if self.delivered_non_empty_lod.contains(&nb) && self.lod_overlay.has_refresh(nb) {
-            return false;
-        }
         let Some(&old_spec) = self.delivered_lod_specs.get(&nb) else {
             return false;
         };
@@ -5259,7 +5514,11 @@ impl WorldStreamer {
         if old_spec == new_spec {
             return true;
         }
+        let non_empty_on_screen = self.delivered_non_empty_lod.contains(&nb);
         if ((old_spec.faces ^ new_spec.faces) & face.bit()) != 0 {
+            if non_empty_on_screen && self.lod_overlay.has_refresh_on_face(nb, face.bit()) {
+                return false;
+            }
             let Some((min_v, max_excl_v)) = transition_face_influence_box(nb, face) else {
                 return false;
             };
@@ -5282,6 +5541,14 @@ impl WorldStreamer {
                 & face.bit()
                 & active_faces)
                 != 0;
+            if (edge_via_face_changed || edge_via_perp_changed)
+                && non_empty_on_screen
+                && self
+                    .lod_overlay
+                    .has_refresh_on_edge(nb, transition_edge_bit(face, perp))
+            {
+                return false;
+            }
             if edge_via_face_changed {
                 let Some((min_v, max_excl_v)) = transition_edge_influence_box(nb, perp, face)
                 else {
@@ -5305,7 +5572,7 @@ impl WorldStreamer {
     }
 
     /// 精准判定已在屏粗节点 `nb` 在共享棱 `(face_a, face_b)` 上的 `TransitionSpec` 棱位变更是否权威无表面，
-    /// 避免共棱对角邻居因自身无关面的 `spec` 更新错误否决本侧空祖先退场。
+    /// 避免共棱对角邻居因自身无关面的 `spec` 更新或无关整块刷新错误否决本侧空祖先退场。
     fn is_delivered_spec_edge_update_boundary_free(
         &self,
         nb: LodCoord,
@@ -5314,9 +5581,6 @@ impl WorldStreamer {
     ) -> bool {
         if nb.level == 0 || !self.needs_delivered_spec_update(nb) {
             return true;
-        }
-        if self.delivered_non_empty_lod.contains(&nb) && self.lod_overlay.has_refresh(nb) {
-            return false;
         }
         let Some(&old_spec) = self.delivered_lod_specs.get(&nb) else {
             return false;
@@ -5339,6 +5603,14 @@ impl WorldStreamer {
             & face_b.bit()
             & active_faces)
             != 0;
+        if (edge_a_changed || edge_b_changed)
+            && self.delivered_non_empty_lod.contains(&nb)
+            && self
+                .lod_overlay
+                .has_refresh_on_edge(nb, transition_edge_bit(face_a, face_b))
+        {
+            return false;
+        }
         if edge_a_changed {
             let Some((min_v, max_excl_v)) = transition_edge_influence_box(nb, face_a, face_b)
             else {
@@ -5570,13 +5842,27 @@ impl WorldStreamer {
         anc: LodCoord,
         events: &mut Vec<WorldEvent>,
         unloaded_non_empty: &mut Vec<LodCoord>,
+        unloaded_refreshes: &mut Vec<(LodCoord, LodRefreshState)>,
     ) {
-        self.release_staged_descendants_tracked(anc, events, unloaded_non_empty);
+        self.release_staged_descendants_tracked(
+            anc,
+            events,
+            unloaded_non_empty,
+            unloaded_refreshes,
+        );
         self.stale_delivered.remove(&anc);
         let was_non_empty = anc.level > 0 && self.delivered_non_empty_lod.contains(&anc);
+        let prev_refresh = if anc.level > 0 {
+            self.lod_overlay.refresh_state(anc)
+        } else {
+            None
+        };
         if self.remove_delivered(anc) {
             if was_non_empty {
                 unloaded_non_empty.push(anc);
+            }
+            if let Some(state) = prev_refresh {
+                unloaded_refreshes.push((anc, state));
             }
             self.push_mesh_unloaded_event(anc, events);
         }
@@ -5587,6 +5873,7 @@ impl WorldStreamer {
         lod: LodCoord,
         events: &mut Vec<WorldEvent>,
         unloaded_non_empty: &mut Vec<LodCoord>,
+        unloaded_refreshes: &mut Vec<(LodCoord, LodRefreshState)>,
     ) {
         if self.is_desired(lod) {
             if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
@@ -5607,7 +5894,12 @@ impl WorldStreamer {
                         .complete_refresh_if_matches(lod, staged_refresh_rev);
                 }
                 self.push_mesh_ready_event(lod, geom, events);
-                self.unload_stale_descendants_tracked(lod, events, unloaded_non_empty);
+                self.unload_stale_descendants_tracked(
+                    lod,
+                    events,
+                    unloaded_non_empty,
+                    unloaded_refreshes,
+                );
             }
             return;
         }
@@ -5615,13 +5907,19 @@ impl WorldStreamer {
             return;
         }
         for child in lod.children() {
-            self.release_staged_descendants_tracked(child, events, unloaded_non_empty);
+            self.release_staged_descendants_tracked(
+                child,
+                events,
+                unloaded_non_empty,
+                unloaded_refreshes,
+            );
         }
     }
 
     fn unload_stale_descendants(&mut self, anc: LodCoord, events: &mut Vec<WorldEvent>) {
         let mut ignored = Vec::new();
-        self.unload_stale_descendants_tracked(anc, events, &mut ignored);
+        let mut ignored_refreshes = Vec::new();
+        self.unload_stale_descendants_tracked(anc, events, &mut ignored, &mut ignored_refreshes);
     }
 
     fn unload_stale_descendants_tracked(
@@ -5629,6 +5927,7 @@ impl WorldStreamer {
         anc: LodCoord,
         events: &mut Vec<WorldEvent>,
         unloaded_non_empty: &mut Vec<LodCoord>,
+        unloaded_refreshes: &mut Vec<(LodCoord, LodRefreshState)>,
     ) {
         if self.stale_delivered.is_empty() || anc.level == 0 {
             return;
@@ -5650,9 +5949,17 @@ impl WorldStreamer {
         for d in descendants {
             self.stale_delivered.remove(&d);
             let was_non_empty = d.level > 0 && self.delivered_non_empty_lod.contains(&d);
+            let prev_refresh = if d.level > 0 {
+                self.lod_overlay.refresh_state(d)
+            } else {
+                None
+            };
             if self.remove_delivered(d) {
                 if was_non_empty {
                     unloaded_non_empty.push(d);
+                }
+                if let Some(state) = prev_refresh {
+                    unloaded_refreshes.push((d, state));
                 }
                 self.push_mesh_unloaded_event(d, events);
             }
@@ -5691,11 +5998,17 @@ impl WorldStreamer {
 
     fn push_mesh_unloaded_event(&mut self, lod: LodCoord, events: &mut Vec<WorldEvent>) {
         self.release_unloaded_l0(lod);
+        if lod.level > 0 {
+            self.lod_overlay.clear_refresh(lod);
+        }
         events.push(WorldEvent::MeshUnloaded(lod));
     }
 
     fn emit_mesh_unloaded_pending(&mut self, lod: LodCoord) {
         self.release_unloaded_l0(lod);
+        if lod.level > 0 {
+            self.lod_overlay.clear_refresh(lod);
+        }
         self.pending_events.push(WorldEvent::MeshUnloaded(lod));
     }
 
@@ -7019,7 +7332,7 @@ fn resolve_worker_threads(env_val: Option<&str>, available_cpus: usize) -> usize
 
 fn collect_undo_entry_impacts(
     entries: &[voxel::UndoEntry],
-) -> (Vec<ChunkCoord>, HashSet<ChunkCoord>) {
+) -> (Vec<ChunkCoord>, HashSet<ChunkCoord>, Vec<VoxelBox>) {
     let mut modified_coords = Vec::new();
     let mut dirty_set = HashSet::new();
     for entry in entries {
@@ -7034,9 +7347,11 @@ fn collect_undo_entry_impacts(
             dirty_set.extend(edit::natural_dirty_chunks(cc, lp));
         }
     }
+    let edited_boxes =
+        voxel_boxes_from_coords(entries.iter().map(|e| [e.world.x, e.world.y, e.world.z]));
     modified_coords.sort_unstable();
     modified_coords.dedup();
-    (modified_coords, dirty_set)
+    (modified_coords, dirty_set, edited_boxes)
 }
 
 fn load_or_generate_chunk(
@@ -16438,6 +16753,306 @@ mod tests {
             final_diag_spec.neighbor_faces[TransitionFace::NegZ.index()]
                 & TransitionFace::NegX.bit(),
             0
+        );
+        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    }
+
+    #[test]
+    fn non_seam_whole_node_refresh_does_not_block_first_brick_delivery() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig {
+            base_height: -64,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 1,
+        };
+        let view = LodViewParams {
+            camera_pos: [24.0, 8_008.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 45.0,
+            max_lod: 1,
+            quality: LodQuality::Low,
+            root_radius: 4,
+        };
+        let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
+        let nb_b = LodCoord::new(1, ChunkCoord::new(1, 250, 0));
+        let target_lod = LodCoord::l0(ChunkCoord::new(1, 500, 0));
+
+        // 子场景 A：稳态下 B 远端 (100,16016,16) 非空，直接于距相机 2m 的 (44,16016,16) 放首砖，
+        // 虽与 B 块级邻接但旧新 B.NegX 带 x=[59,72) 全空，A 必须退场且首砖当帧同步交付。
+        {
+            let mut streamer =
+                WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
+            streamer.update_view(view);
+            let mut ev = Vec::new();
+            streamer.wait_until_idle(&mut ev);
+
+            let _ = streamer.edit_block([100, 16_016, 16], brick);
+            ev.clear();
+            streamer.wait_until_idle(&mut ev);
+
+            assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
+            assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+            assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
+            assert!(streamer.delivered_non_empty_lod.contains(&nb_b));
+
+            let outcome = streamer.edit_block([44, 16_016, 16], brick);
+            assert_eq!(outcome.modified_voxels, 1);
+            assert!(
+                outcome
+                    .updated_meshes
+                    .iter()
+                    .any(|(c, g)| *c == target_lod && !g.is_empty()),
+                "旧新 B.NegX 采样带全空时，与 B 无关的首砖 (44,16016,16) 必须当帧同步交付，不得被块级粗刷误拦"
+            );
+            assert!(streamer.is_delivered(target_lod));
+            assert!(!streamer.staged_meshes.contains_key(&target_lod));
+            assert!(!streamer.is_delivered(anc_a));
+
+            ev.clear();
+            streamer.wait_until_idle(&mut ev);
+            assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+        }
+
+        // 子场景 B：即便非空 B 自身确有未交付的远端内部刷新义务 (108,16016,16)，只要该刷新未触及 B.NegX，
+        // 在 (44,16016,16) 放首砖仍应 1 帧上屏，且 B 自身仍保留内部刷新义务直至收敛交付第二块砖。
+        {
+            let mut streamer =
+                WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
+            streamer.update_view(view);
+            let mut ev = Vec::new();
+            streamer.wait_until_idle(&mut ev);
+
+            let _ = streamer.edit_block([100, 16_016, 16], brick);
+            ev.clear();
+            streamer.wait_until_idle(&mut ev);
+
+            streamer.set_in_flight_limits(1, 0);
+            let _ = streamer.edit_block([108, 16_016, 16], brick);
+            assert!(
+                streamer.lod_overlay.has_refresh(nb_b),
+                "前置条件：B 远端内部编辑必须建立内容刷新义务"
+            );
+            assert!(
+                !streamer
+                    .lod_overlay
+                    .has_refresh_on_face(nb_b, TransitionFace::NegX.bit()),
+                "远端内部编辑 (108,16016,16) 不得污染 B.NegX 接缝脏掩码"
+            );
+
+            let outcome = streamer.edit_block([44, 16_016, 16], brick);
+            assert_eq!(outcome.modified_voxels, 1);
+            assert!(
+                outcome
+                    .updated_meshes
+                    .iter()
+                    .any(|(c, g)| *c == target_lod && !g.is_empty()),
+                "B 仅存在未触及共享面的内部刷新义务时，首砖 (44,16016,16) 仍必须 1 帧上屏"
+            );
+            assert!(!streamer.is_delivered(anc_a));
+            assert!(
+                streamer.lod_overlay.has_refresh(nb_b),
+                "首砖上屏不得误消 B 自身的内部内容刷新义务"
+            );
+
+            streamer.set_in_flight_limits(8, 8);
+            ev.clear();
+            streamer.wait_until_idle(&mut ev);
+            assert!(!streamer.lod_overlay.has_refresh(nb_b));
+            assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+        }
+    }
+
+    #[test]
+    fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_second_brick() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig {
+            base_height: -64,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 1,
+        };
+        let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
+        let base_view = LodViewParams {
+            camera_pos: [24.0, 8_008.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 45.0,
+            max_lod: 1,
+            quality: LodQuality::Low,
+            root_radius: 4,
+        };
+        streamer.update_view(base_view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
+        let nb_b = LodCoord::new(1, ChunkCoord::new(1, 250, 0));
+
+        // 1. 稳态：仅放第一块砖 (100,16016,16)，记录单砖时 B 在屏几何基线。
+        let _ = streamer.edit_block([100, 16_016, 16], brick);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
+        assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+        assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
+        assert!(streamer.delivered_non_empty_lod.contains(&nb_b));
+
+        let mut single_brick_geom: Option<Arc<SurfaceGeometry>> = None;
+        for e in &ev {
+            match e {
+                WorldEvent::MeshReady { coord, geometry } if *coord == nb_b => {
+                    single_brick_geom = Some(Arc::clone(geometry));
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, geometry) in &batch.install {
+                        if *coord == nb_b {
+                            single_brick_geom = Some(Arc::clone(geometry));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let single_brick_geom = single_brick_geom.expect("第一块砖稳态必须交付 B 网格");
+        let single_max_x = single_brick_geom
+            .vertices
+            .iter()
+            .map(|v| v.position[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            single_max_x < 20.0,
+            "单砖基线 (100,16016,16) 在 B 局部粗坐标 X 应位于 [18,19]，实测 max_x={single_max_x}"
+        );
+
+        // 2. 暂停视觉派发，在 (108,16016,16) 加第二块砖，再移相机 x=32 使 B 裂分离开 desired 但仍在屏。
+        streamer.set_in_flight_limits(1, 0);
+        let outcome_second = streamer.edit_block([108, 16_016, 16], brick);
+        assert_eq!(outcome_second.modified_voxels, 1);
+        assert!(streamer.lod_overlay.has_refresh(nb_b));
+
+        let split_b_view = LodViewParams {
+            camera_pos: [32.0, 8_008.0, 8.0],
+            ..base_view
+        };
+        streamer.update_view(split_b_view);
+        assert!(!streamer.is_desired(nb_b));
+        assert!(
+            streamer.is_delivered(nb_b) && streamer.stale_delivered.contains(&nb_b),
+            "前置条件：派发暂停时 B 离开 desired 但仍停留在屏上"
+        );
+        assert!(
+            streamer.lod_overlay.has_refresh(nb_b),
+            "仍在屏（stale_delivered）的旧 B 严禁因离开 desired 而丢失未交付内容刷新义务"
+        );
+
+        // 3. 未 poll 在 (12,16016,16) 编辑使 A 裂开并安全退场，再折回 x=24 让 B 重回 desired（新增 NegX 面）。
+        let target_a_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
+        let outcome_a = streamer.edit_block([12, 16_016, 16], brick);
+        assert_eq!(outcome_a.modified_voxels, 1);
+        assert!(
+            outcome_a
+                .updated_meshes
+                .iter()
+                .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
+            "A 应裂开并当帧交付首砖"
+        );
+        assert!(!streamer.is_delivered(anc_a));
+        assert!(streamer.lod_overlay.has_refresh(nb_b));
+
+        streamer.update_view(base_view);
+        assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
+        assert!(
+            streamer.lod_overlay.has_refresh(nb_b),
+            "B 折返重入 desired 后必须完整保留第二块砖的未交付刷新义务"
+        );
+        assert!(
+            streamer.needs_delivered_spec_update(nb_b),
+            "含未交付内容刷新义务的 B 折返后严禁被空带零拷贝晋升撤销补算"
+        );
+
+        // 4. 恢复派发并收敛：严格核实最终交付的 B 几何包含第二块砖 (108,16016,16) 且与权威参考构网一致。
+        streamer.set_in_flight_limits(8, 8);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+
+        let final_b_spec = streamer.delivered_lod_specs[&nb_b];
+        assert_ne!(final_b_spec.faces & TransitionFace::NegX.bit(), 0);
+        assert!(!streamer.lod_overlay.has_refresh(nb_b));
+
+        let mut final_b_geom: Option<Arc<SurfaceGeometry>> = None;
+        for e in &ev {
+            match e {
+                WorldEvent::MeshReady { coord, geometry } if *coord == nb_b => {
+                    final_b_geom = Some(Arc::clone(geometry));
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, geometry) in &batch.install {
+                        if *coord == nb_b {
+                            final_b_geom = Some(Arc::clone(geometry));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let final_b_geom = final_b_geom.expect("收敛阶段必须实际交付刷新后的 B 网格");
+
+        // 核对最终 B 网格严格匹配权威数据现算参考网格，且实际包含第二块砖 (108,16016,16) 的局部粗坐标 X∈[22,23]。
+        let ref_job = streamer
+            .lod_overlay
+            .prepare_lod_job(nb_b, streamer.storage.as_ref());
+        let mut expected_b_geom = SurfaceGeometry::default();
+        let mut gs = WorldgenScratch::default();
+        let mut ms = SurfaceScratch::default();
+        let faulted = LodOverlayJob::run_or_procedural(
+            ref_job,
+            &streamer.generator,
+            nb_b,
+            &mut gs,
+            &mut ms,
+            final_b_spec,
+            &mut expected_b_geom,
+        );
+        assert!(faulted.is_empty());
+        assert_eq!(
+            final_b_geom.vertices.len(),
+            expected_b_geom.vertices.len(),
+            "最终交付 B 的顶点数必须与包含两块砖的权威参考网格一致"
+        );
+        assert_eq!(
+            final_b_geom.indices, expected_b_geom.indices,
+            "最终交付 B 的索引必须与包含两块砖的权威参考网格一致"
+        );
+        assert!(
+            final_b_geom.vertices.len() > single_brick_geom.vertices.len(),
+            "最终交付 B 必须包含第二块砖，顶点数应显著大于单砖基线 ({} vs {})",
+            final_b_geom.vertices.len(),
+            single_brick_geom.vertices.len()
+        );
+        let final_max_x = final_b_geom
+            .vertices
+            .iter()
+            .map(|v| v.position[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            final_max_x >= 22.0,
+            "最终交付 B 几何必须实际包含第二块砖 (108,16016,16)（局部粗坐标 X>=22），实测 max_x={final_max_x}"
         );
         assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
     }
