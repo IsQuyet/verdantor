@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::content::ContentRegistry;
 use crate::storage::{
     LEGACY_LOG_FILE, META_FILE as WORLD_META_FILE, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta,
-    WorldStorage,
+    WorldStorage, probe_authoritative_meta,
 };
 
 const MAX_WORLD_NAME_LEN: usize = 64;
@@ -25,10 +25,18 @@ const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// 世界存档目录健康状态（仅基于轻量元数据检查，绝不扫描区块正文）。
+/// 世界存档目录健康状态（健康路径仅校验旁侧摘要与主库存在性；摘要异常时仅对主库执行轻量只读表头体检，绝不扫描区块正文）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldHealth {
+    /// `world.meta` 与 `world.redb` 均处于健康可用状态（无锁快速路径，不打开 `world.redb`）。
     Healthy { seed: u64, format_version: u32 },
+    /// 权威主库 `world.redb` 只读体检完好，仅旁侧展示摘要 `world.meta` 缺失或损坏，可从主库重建摘要后打开。
+    Recoverable {
+        seed: u64,
+        format_version: u32,
+        reason: String,
+    },
+    /// 权威主库 `world.redb` 缺失、损坏、格式不兼容或元数据路径不可恢复，禁止打开。
     Faulted { reason: String },
 }
 
@@ -48,9 +56,19 @@ impl WorldSummary {
     }
 
     #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        matches!(self.health, WorldHealth::Recoverable { .. })
+    }
+
+    #[must_use]
+    pub const fn is_faulted(&self) -> bool {
+        matches!(self.health, WorldHealth::Faulted { .. })
+    }
+
+    #[must_use]
     pub const fn seed(&self) -> Option<u64> {
         match self.health {
-            WorldHealth::Healthy { seed, .. } => Some(seed),
+            WorldHealth::Healthy { seed, .. } | WorldHealth::Recoverable { seed, .. } => Some(seed),
             WorldHealth::Faulted { .. } => None,
         }
     }
@@ -58,15 +76,25 @@ impl WorldSummary {
     #[must_use]
     pub fn fault_reason(&self) -> Option<&str> {
         match &self.health {
-            WorldHealth::Healthy { .. } => None,
+            WorldHealth::Healthy { .. } | WorldHealth::Recoverable { .. } => None,
             WorldHealth::Faulted { reason } => Some(reason.as_str()),
+        }
+    }
+
+    #[must_use]
+    pub fn recovery_reason(&self) -> Option<&str> {
+        match &self.health {
+            WorldHealth::Recoverable { reason, .. } => Some(reason.as_str()),
+            WorldHealth::Healthy { .. } | WorldHealth::Faulted { .. } => None,
         }
     }
 }
 
-/// 无锁快速列举 `saves_root` 下的世界目录（仅读取 `world.meta` 与文件时间戳，绝不扫描区块日志）。
+/// 快速列举 `saves_root` 下的世界目录：健康档仅读取 `world.meta` 与文件时间戳（绝不打开 `world.redb`），
+/// 仅当 `world.meta` 缺失或损坏时对 `world.redb` 执行轻量只读表头体检以区分可恢复与主库故障。
 ///
-/// 缺失或损坏的坏档目录会以 [`WorldHealth::Faulted`] 保留在结果中；全局文件与非世界子目录（如 `diagnostics/`）会被忽略。
+/// 可恢复存档以 [`WorldHealth::Recoverable`]、主库坏档以 [`WorldHealth::Faulted`] 保留在结果中；
+/// 全局文件与非世界子目录（如 `diagnostics/`）会被忽略。
 #[must_use]
 pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
     let Ok(entries) = fs::read_dir(saves_root) else {
@@ -494,6 +522,104 @@ fn has_case_insensitive_entry(root: &Path, dir_name: &str) -> io::Result<bool> {
     Ok(false)
 }
 
+enum RedbPresence {
+    PresentNonEmpty(SystemTime),
+    MissingLegacyLog,
+    Missing,
+    EmptyOrInvalid,
+    AccessError(io::Error),
+}
+
+fn check_redb_presence(dir: &Path) -> RedbPresence {
+    let redb_path = dir.join(REDB_FILE);
+    let legacy_log_path = dir.join(LEGACY_LOG_FILE);
+    match fs::symlink_metadata(&redb_path) {
+        Ok(redb_fs) => {
+            if !redb_fs.is_file() || redb_fs.len() == 0 {
+                RedbPresence::EmptyOrInvalid
+            } else {
+                let mtime = redb_fs
+                    .modified()
+                    .unwrap_or_else(|_| fallback_dir_mtime(dir));
+                RedbPresence::PresentNonEmpty(mtime)
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(&legacy_log_path).is_ok_and(|m| m.is_file()) {
+                RedbPresence::MissingLegacyLog
+            } else {
+                RedbPresence::Missing
+            }
+        }
+        Err(err) => RedbPresence::AccessError(err),
+    }
+}
+
+fn classify_missing_or_corrupt_meta(
+    dir: &Path,
+    base_mtime: SystemTime,
+    meta_reason: String,
+    meta_present: bool,
+) -> (SystemTime, WorldHealth) {
+    match check_redb_presence(dir) {
+        RedbPresence::PresentNonEmpty(redb_mtime) => {
+            let mtime = if meta_present {
+                base_mtime.max(redb_mtime)
+            } else {
+                redb_mtime
+            };
+            match probe_authoritative_meta(dir) {
+                Ok(db_meta) => (
+                    mtime,
+                    WorldHealth::Recoverable {
+                        seed: db_meta.seed,
+                        format_version: db_meta.format_version,
+                        reason: meta_reason,
+                    },
+                ),
+                Err(err) => (
+                    mtime,
+                    WorldHealth::Faulted {
+                        reason: format_meta_error("Invalid or unreadable world.redb", &err),
+                    },
+                ),
+            }
+        }
+        RedbPresence::MissingLegacyLog => (
+            base_mtime.max(fallback_dir_mtime(dir)),
+            WorldHealth::Faulted {
+                reason: if meta_present {
+                    "Unsupported legacy chunks.log format".to_owned()
+                } else {
+                    "Missing world.meta (unsupported legacy chunks.log format)".to_owned()
+                },
+            },
+        ),
+        RedbPresence::Missing => (
+            base_mtime,
+            WorldHealth::Faulted {
+                reason: if meta_present {
+                    "Missing world.redb".to_owned()
+                } else {
+                    "Missing world.meta and world.redb".to_owned()
+                },
+            },
+        ),
+        RedbPresence::EmptyOrInvalid => (
+            base_mtime,
+            WorldHealth::Faulted {
+                reason: "Empty or invalid world.redb".to_owned(),
+            },
+        ),
+        RedbPresence::AccessError(err) => (
+            base_mtime,
+            WorldHealth::Faulted {
+                reason: format_meta_error("Cannot access world.redb", &err),
+            },
+        ),
+    }
+}
+
 fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
     let meta_path = dir.join(WORLD_META_FILE);
     match fs::symlink_metadata(&meta_path) {
@@ -510,67 +636,54 @@ fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
                 ));
             }
             match WorldStorage::read_meta(dir) {
-                Ok(meta) => {
-                    let redb_path = dir.join(REDB_FILE);
-                    let legacy_log_path = dir.join(LEGACY_LOG_FILE);
-                    match fs::symlink_metadata(&redb_path) {
-                        Ok(redb_fs) => {
-                            if !redb_fs.is_file() || redb_fs.len() == 0 {
-                                return Some((
-                                    mtime,
-                                    WorldHealth::Faulted {
-                                        reason: "Empty or invalid world.redb".to_owned(),
-                                    },
-                                ));
-                            }
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                            let reason = if fs::symlink_metadata(&legacy_log_path)
-                                .is_ok_and(|m| m.is_file())
-                            {
-                                "Unsupported legacy chunks.log format"
-                            } else {
-                                "Missing world.redb"
-                            };
-                            return Some((
-                                mtime.max(fallback_dir_mtime(dir)),
-                                WorldHealth::Faulted {
-                                    reason: reason.to_owned(),
-                                },
-                            ));
-                        }
-                        Err(err) => {
-                            return Some((
-                                mtime,
-                                WorldHealth::Faulted {
-                                    reason: format_meta_error("Cannot access world.redb", &err),
-                                },
-                            ));
-                        }
-                    }
-                    Some((
+                Ok(meta) => match check_redb_presence(dir) {
+                    RedbPresence::PresentNonEmpty(_) => Some((
                         mtime,
                         WorldHealth::Healthy {
                             seed: meta.seed,
                             format_version: meta.format_version,
                         },
-                    ))
-                }
-                Err(err) => Some((
+                    )),
+                    RedbPresence::MissingLegacyLog => Some((
+                        mtime.max(fallback_dir_mtime(dir)),
+                        WorldHealth::Faulted {
+                            reason: "Unsupported legacy chunks.log format".to_owned(),
+                        },
+                    )),
+                    RedbPresence::Missing => Some((
+                        mtime.max(fallback_dir_mtime(dir)),
+                        WorldHealth::Faulted {
+                            reason: "Missing world.redb".to_owned(),
+                        },
+                    )),
+                    RedbPresence::EmptyOrInvalid => Some((
+                        mtime,
+                        WorldHealth::Faulted {
+                            reason: "Empty or invalid world.redb".to_owned(),
+                        },
+                    )),
+                    RedbPresence::AccessError(err) => Some((
+                        mtime,
+                        WorldHealth::Faulted {
+                            reason: format_meta_error("Cannot access world.redb", &err),
+                        },
+                    )),
+                },
+                Err(err) => Some(classify_missing_or_corrupt_meta(
+                    dir,
                     mtime,
-                    WorldHealth::Faulted {
-                        reason: format_meta_error("Invalid or unreadable world.meta", &err),
-                    },
+                    format_meta_error("Invalid or unreadable world.meta", &err),
+                    true,
                 )),
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if has_world_artifacts(dir) {
-                Some((
+                Some(classify_missing_or_corrupt_meta(
+                    dir,
                     fallback_dir_mtime(dir),
-                    WorldHealth::Faulted {
-                        reason: "Missing world.meta".to_owned(),
-                    },
+                    "Missing world.meta".to_owned(),
+                    false,
                 ))
             } else {
                 None
@@ -1032,8 +1145,10 @@ mod tests {
                     "unexpected fault reason: {reason}"
                 );
             }
-            WorldHealth::Healthy { .. } => {
-                panic!("world missing world.redb must never be classified as Healthy");
+            WorldHealth::Healthy { .. } | WorldHealth::Recoverable { .. } => {
+                panic!(
+                    "world missing world.redb must never be classified as Healthy or Recoverable"
+                );
             }
         }
         let listed = list_worlds(&root.0);
@@ -1640,5 +1755,108 @@ mod tests {
         let storage_b = WorldStorage::open_existing(&dir_b).expect("world B stays intact");
         assert_eq!(storage_b.meta().seed, 2002);
         storage_b.flush_and_shutdown().unwrap();
+    }
+
+    #[test]
+    fn world_health_three_state_distinguishes_recoverable_meta_from_redb_faults() {
+        let root = TempSavesDir::new("three_state");
+        let reg = ContentRegistry::builtin_core();
+
+        // 1. 删除 world.meta 但 world.redb 完好 -> Recoverable（且 list_worlds 严格只读，绝不偷偷重建 world.meta）。
+        let missing_meta_dir =
+            create_world_dir(&root.0, "missing-meta-ok", 0x1111_2222, reg).unwrap();
+        let redb_before_missing = fs::read(missing_meta_dir.join(REDB_FILE)).unwrap();
+        fs::remove_file(missing_meta_dir.join(WORLD_META_FILE)).unwrap();
+
+        // 2. 损坏 world.meta 但 world.redb 完好 -> Recoverable（保留损坏原文件，绝不自动覆盖）。
+        let corrupt_meta_dir =
+            create_world_dir(&root.0, "corrupt-meta-ok", 0x3333_4444, reg).unwrap();
+        let corrupt_meta_bytes = b"CORRUPT_META_BYTES".to_vec();
+        fs::write(corrupt_meta_dir.join(WORLD_META_FILE), &corrupt_meta_bytes).unwrap();
+        let redb_before_corrupt = fs::read(corrupt_meta_dir.join(REDB_FILE)).unwrap();
+
+        // 3. world.meta 被目录占用（即使 world.redb 完好）-> Faulted（无法安全原子替换目录）。
+        let meta_dir_conflict =
+            create_world_dir(&root.0, "meta-dir-conflict", 0x5555_6666, reg).unwrap();
+        fs::remove_file(meta_dir_conflict.join(WORLD_META_FILE)).unwrap();
+        fs::create_dir(meta_dir_conflict.join(WORLD_META_FILE)).unwrap();
+
+        // 4. world.meta 损坏且 world.redb 头部损坏 -> Faulted（绝不误判为 Recoverable）。
+        let both_corrupt = create_world_dir(&root.0, "both-corrupt", 0x7777_8888, reg).unwrap();
+        fs::write(both_corrupt.join(WORLD_META_FILE), b"BAD_META").unwrap();
+        let mut bad_redb = fs::read(both_corrupt.join(REDB_FILE)).unwrap();
+        bad_redb[0] ^= 0xFF;
+        bad_redb[16] ^= 0xFF;
+        fs::write(both_corrupt.join(REDB_FILE), &bad_redb).unwrap();
+
+        let listed = list_worlds(&root.0);
+        assert_eq!(listed.len(), 4);
+
+        let missing_entry = listed
+            .iter()
+            .find(|w| w.dir_name == "missing-meta-ok")
+            .unwrap();
+        assert!(missing_entry.is_recoverable());
+        assert!(!missing_entry.is_healthy());
+        assert!(!missing_entry.is_faulted());
+        assert_eq!(missing_entry.seed(), Some(0x1111_2222));
+        assert_eq!(missing_entry.fault_reason(), None);
+        assert_eq!(missing_entry.recovery_reason(), Some("Missing world.meta"));
+        assert!(
+            !missing_meta_dir.join(WORLD_META_FILE).exists(),
+            "list_worlds must stay read-only and never recreate world.meta"
+        );
+        assert_eq!(
+            fs::read(missing_meta_dir.join(REDB_FILE)).unwrap(),
+            redb_before_missing
+        );
+
+        let corrupt_entry = listed
+            .iter()
+            .find(|w| w.dir_name == "corrupt-meta-ok")
+            .unwrap();
+        assert!(corrupt_entry.is_recoverable());
+        assert!(!corrupt_entry.is_healthy());
+        assert!(!corrupt_entry.is_faulted());
+        assert_eq!(corrupt_entry.seed(), Some(0x3333_4444));
+        assert_eq!(corrupt_entry.fault_reason(), None);
+        assert!(
+            corrupt_entry
+                .recovery_reason()
+                .is_some_and(|r| r.contains("Invalid or unreadable world.meta"))
+        );
+        assert_eq!(
+            fs::read(corrupt_meta_dir.join(WORLD_META_FILE)).unwrap(),
+            corrupt_meta_bytes
+        );
+        assert_eq!(
+            fs::read(corrupt_meta_dir.join(REDB_FILE)).unwrap(),
+            redb_before_corrupt
+        );
+
+        let dir_conflict_entry = listed
+            .iter()
+            .find(|w| w.dir_name == "meta-dir-conflict")
+            .unwrap();
+        assert!(dir_conflict_entry.is_faulted());
+        assert!(!dir_conflict_entry.is_recoverable());
+        assert_eq!(dir_conflict_entry.seed(), None);
+        assert_eq!(
+            dir_conflict_entry.fault_reason(),
+            Some("world.meta is not a regular file")
+        );
+
+        let both_corrupt_entry = listed
+            .iter()
+            .find(|w| w.dir_name == "both-corrupt")
+            .unwrap();
+        assert!(both_corrupt_entry.is_faulted());
+        assert!(!both_corrupt_entry.is_recoverable());
+        assert_eq!(both_corrupt_entry.seed(), None);
+        assert!(
+            both_corrupt_entry
+                .fault_reason()
+                .is_some_and(|r| r.contains("Invalid or unreadable world.redb"))
+        );
     }
 }

@@ -53,6 +53,7 @@ pub use meta::WorldMeta;
 pub(crate) use meta::{LEGACY_LOG_FILE, META_FILE, REDB_FILE, WORLD_ARTIFACT_FILES};
 #[cfg(test)]
 pub(crate) use redb_io::inject_corrupt_chunk_record_for_test;
+pub(crate) use redb_io::probe_authoritative_meta;
 
 /// 启动期对持久化历史脏块只读窥探得到的单态摘要（不触发故障登记与写盘）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

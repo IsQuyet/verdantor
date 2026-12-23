@@ -14,13 +14,13 @@ use redb::{
 };
 use voxel::ChunkCoord;
 
+#[cfg(test)]
+use super::codec::encode_chunk_key;
 use super::{
     WorldStorage,
     codec::{decode_chunk_key, decode_player_record_toml, encode_player_record},
-    meta::{META_FILE, WorldMeta, write_meta_atomic},
+    meta::{LEGACY_LOG_FILE, META_FILE, REDB_FILE, WorldMeta, write_meta_atomic},
 };
-#[cfg(test)]
-use super::{codec::encode_chunk_key, meta::REDB_FILE};
 use crate::{content::ContentRegistry, inventory::PlayerProfile};
 
 pub(super) const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -28,6 +28,7 @@ pub(super) const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("world_meta");
 pub(super) const META_RECORD_KEY: &str = "world_meta";
 pub(super) const WORLD_INSTANCE_ID_KEY: &str = "world_instance_id";
+pub(super) const WORLD_INSTANCE_ID_LEN: usize = 16;
 pub(super) const PLAYER_STATE_TABLE: TableDefinition<'_, &str, &[u8]> =
     TableDefinition::new("player_state");
 pub(super) const PLAYER_STATE_KEY: &str = "local";
@@ -105,13 +106,13 @@ pub(super) fn read_existing_meta(
     {
         Some(raw) => {
             let bytes = raw.value();
-            if bytes.len() != 16 {
+            if bytes.len() != WORLD_INSTANCE_ID_LEN {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid world_instance_id length in world_meta",
                 ));
             }
-            let mut arr = [0_u8; 16];
+            let mut arr = [0_u8; WORLD_INSTANCE_ID_LEN];
             arr.copy_from_slice(bytes);
             Some(arr)
         }
@@ -123,7 +124,7 @@ pub(super) fn read_existing_meta(
 fn validate_readable_schema(
     db: &impl ReadableDatabase,
     expected_identity: Option<(u64, [u8; 16])>,
-) -> io::Result<()> {
+) -> io::Result<WorldMeta> {
     let read_txn = db.begin_read().map_err(|e| redb_err_to_io(e.into()))?;
     let (db_meta, instance_id) = read_existing_meta(&read_txn)?;
     if let Some((seed, expected_id)) = expected_identity {
@@ -171,7 +172,44 @@ fn validate_readable_schema(
             ),
             other => redb_err_to_io(other.into()),
         })?;
-    Ok(())
+    Ok(db_meta)
+}
+
+/// 轻量只读体检主库 `world.redb` 表头与必选表结构（`world_meta`、16 字节 `world_instance_id`、`player_state` 与 `chunk_diffs`），
+/// 绝不修改数据库文件也不扫描区块正文；与打开路径共享同一 [`validate_readable_schema`] 校验口径。
+pub(crate) fn probe_authoritative_meta(dir: &Path) -> io::Result<WorldMeta> {
+    let db_path = dir.join(REDB_FILE);
+    let legacy_log_path = dir.join(LEGACY_LOG_FILE);
+
+    let fs_meta = match fs::symlink_metadata(&db_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(&legacy_log_path).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported legacy chunks.log save format",
+                ));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "missing world.redb",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    if !fs_meta.is_file() || fs_meta.len() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupted or empty world.redb",
+        ));
+    }
+
+    let ro_db = ReadOnlyDatabase::open(&db_path).map_err(|e| redb_err_to_io(e.into()))?;
+    let schema_res = validate_readable_schema(&ro_db, None);
+    let close_res = ro_db.close().map_err(|e| redb_err_to_io(e.into()));
+    let db_meta = schema_res?;
+    close_res?;
+    Ok(db_meta)
 }
 
 pub(super) fn open_validated_existing_db(
@@ -182,7 +220,7 @@ pub(super) fn open_validated_existing_db(
         Ok(ro_db) => {
             let schema_res = validate_readable_schema(&ro_db, expected_identity);
             let close_res = ro_db.close().map_err(|e| redb_err_to_io(e.into()));
-            schema_res?;
+            let _ = schema_res?;
             close_res?;
         }
         Err(redb::DatabaseError::RepairAborted) => {
@@ -196,7 +234,7 @@ pub(super) fn open_validated_existing_db(
         .set_check_integrity_on_open(true)
         .open(db_path)
         .map_err(|e| redb_err_to_io(e.into()))?;
-    validate_readable_schema(&db, expected_identity)?;
+    let _ = validate_readable_schema(&db, expected_identity)?;
     Ok(db)
 }
 

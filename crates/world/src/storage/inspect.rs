@@ -11,7 +11,8 @@ use super::{
     meta::{LEGACY_LOG_FILE, META_FILE, REDB_FILE, WorldMeta},
     redb_io::{
         CHUNK_DIFFS_TABLE, COARSE_LOD_CACHE_TABLE, META_RECORD_KEY, META_TABLE, PLAYER_STATE_KEY,
-        PLAYER_STATE_TABLE, REGION_ENTITIES_TABLE, redb_err_to_io,
+        PLAYER_STATE_TABLE, REGION_ENTITIES_TABLE, WORLD_INSTANCE_ID_KEY, WORLD_INSTANCE_ID_LEN,
+        redb_err_to_io,
     },
 };
 
@@ -113,6 +114,16 @@ pub(super) fn inspect_readable_db(
                     Err(err) => anomalies.push(format!("corrupt db world_meta record: {err}")),
                 },
                 None => anomalies.push("missing db world_meta record".to_owned()),
+            }
+            if let Some(raw_id) = table
+                .get(WORLD_INSTANCE_ID_KEY)
+                .map_err(|e| redb_err_to_io(e.into()))?
+                && raw_id.value().len() != WORLD_INSTANCE_ID_LEN
+            {
+                anomalies.push(format!(
+                    "invalid world_instance_id length in world_meta: {} bytes (expected {WORLD_INSTANCE_ID_LEN})",
+                    raw_id.value().len()
+                ));
             }
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {

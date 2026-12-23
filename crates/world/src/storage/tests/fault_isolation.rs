@@ -14,8 +14,8 @@ use super::{
             crc32_update, encode_chunk_key,
         },
         inject_corrupt_chunk_record_for_test, inspect_world_storage,
-        meta::write_meta_atomic,
-        redb_io::{PLAYER_STATE_KEY, PLAYER_STATE_TABLE},
+        meta::{META_FILE, write_meta_atomic},
+        redb_io::{META_TABLE, PLAYER_STATE_KEY, PLAYER_STATE_TABLE, WORLD_INSTANCE_ID_KEY},
     },
     fixtures::{
         TempWorldDir, brick_id, create_toggleable_file_storage, create_toggleable_memory_storage,
@@ -669,4 +669,140 @@ rotated = false
             .kind(),
         io::ErrorKind::InvalidData
     );
+    // 单库事务口径一致：缺少 world.meta 且 player_state 缺失/损坏时，目录健康体检必须判为 Faulted 而非 Recoverable。
+    fs::remove_file(dir.path.join(META_FILE)).unwrap();
+    let probe_err = crate::storage::probe_authoritative_meta(&dir.path)
+        .expect_err("missing player_state must fail lightweight probe");
+    assert_eq!(probe_err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn invalid_world_instance_id_length_fails_readonly_inspection_health_check_and_open() {
+    let saves_root = TempWorldDir::new("invalid_instance_id_root");
+    let reg = ContentRegistry::builtin_core();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let coord = ChunkCoord::new(0, 0, 0);
+    let voxel_idx = ChunkIndex::from_coords(6, 16, 6).unwrap();
+    let edited = edit_single_block(&generator.generate_chunk(coord), voxel_idx, brick_id());
+
+    let world_dir = crate::create_world_dir(&saves_root.path, "id-check-world", 0xABCD_EF01, reg)
+        .expect("create world dir");
+    {
+        let storage = WorldStorage::open_existing(&world_dir).unwrap();
+        storage.mark_dirty(coord, Arc::clone(&edited));
+        storage.flush_and_shutdown().unwrap();
+    }
+
+    let valid_id: [u8; 16] = {
+        let db = Database::open(world_dir.join(REDB_FILE)).unwrap();
+        let rtxn = db.begin_read().unwrap();
+        let table = rtxn.open_table(META_TABLE).unwrap();
+        let raw = table.get(WORLD_INSTANCE_ID_KEY).unwrap().unwrap();
+        raw.value().try_into().expect("initial id must be 16 bytes")
+    };
+
+    for bad_id in [&[][..], &b"SHORT_ID"[..], &[0xAB_u8; 20][..]] {
+        {
+            let db = Database::open(world_dir.join(REDB_FILE)).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(META_TABLE).unwrap();
+                table.insert(WORLD_INSTANCE_ID_KEY, bad_id).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let db_before = fs::read(world_dir.join(REDB_FILE)).unwrap();
+
+        // 1. 只读深度体检必须检出非法 world_instance_id 长度并记为异常。
+        let inspection = inspect_world_storage(&world_dir).expect("inspect redb container");
+        assert!(
+            inspection
+                .anomalies
+                .iter()
+                .any(|a| a.contains("world_instance_id")),
+            "expected world_instance_id anomaly for len={}, got {:?}",
+            bad_id.len(),
+            inspection.anomalies
+        );
+
+        // 2. 打开入口必须返回 InvalidData 拦截打开，且绝不改写原数据库文件。
+        let open_err = WorldStorage::open_existing(&world_dir)
+            .err()
+            .expect("invalid world_instance_id length must block open_existing");
+        assert_eq!(open_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            open_err.to_string().contains("world_instance_id"),
+            "open_err={open_err}"
+        );
+        assert_eq!(fs::read(world_dir.join(REDB_FILE)).unwrap(), db_before);
+
+        // 3. 即使 world.meta 缺失或损坏，目录体检也必须判为 Faulted 而非 Recoverable。
+        fs::write(world_dir.join(META_FILE), b"CORRUPT_META").unwrap();
+        let listed_corrupt = crate::list_worlds(&saves_root.path);
+        assert_eq!(listed_corrupt.len(), 1);
+        assert!(listed_corrupt[0].is_faulted());
+        assert!(!listed_corrupt[0].is_recoverable());
+        assert!(
+            listed_corrupt[0]
+                .fault_reason()
+                .is_some_and(|r| r.contains("world_instance_id")),
+            "fault_reason={:?}",
+            listed_corrupt[0].fault_reason()
+        );
+
+        fs::remove_file(world_dir.join(META_FILE)).unwrap();
+        let listed_missing = crate::list_worlds(&saves_root.path);
+        assert_eq!(listed_missing.len(), 1);
+        assert!(listed_missing[0].is_faulted());
+        assert!(!listed_missing[0].is_recoverable());
+        assert!(
+            listed_missing[0]
+                .fault_reason()
+                .is_some_and(|r| r.contains("world_instance_id")),
+            "fault_reason={:?}",
+            listed_missing[0].fault_reason()
+        );
+        assert_eq!(fs::read(world_dir.join(REDB_FILE)).unwrap(), db_before);
+    }
+
+    // 4. 恢复合法 16 字节 world_instance_id 后：无 world.meta 时判为 Recoverable，打开重建后回到 Healthy 且数据无损。
+    {
+        let db = Database::open(world_dir.join(REDB_FILE)).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(META_TABLE).unwrap();
+            table
+                .insert(WORLD_INSTANCE_ID_KEY, valid_id.as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let recoverable = crate::list_worlds(&saves_root.path);
+    assert_eq!(recoverable.len(), 1);
+    assert!(recoverable[0].is_recoverable());
+    assert_eq!(recoverable[0].seed(), Some(0xABCD_EF01));
+
+    let reopened =
+        WorldStorage::open_existing(&world_dir).expect("reopen after restoring valid id");
+    assert_eq!(
+        reopened
+            .load_chunk(coord)
+            .unwrap()
+            .unwrap()
+            .get(voxel_idx)
+            .block,
+        brick_id()
+    );
+    reopened.flush_and_shutdown().unwrap();
+
+    let clean_inspect = inspect_world_storage(&world_dir).unwrap();
+    assert!(
+        clean_inspect.anomalies.is_empty(),
+        "anomalies={:?}",
+        clean_inspect.anomalies
+    );
+    let healthy = crate::list_worlds(&saves_root.path);
+    assert_eq!(healthy.len(), 1);
+    assert!(healthy[0].is_healthy());
 }

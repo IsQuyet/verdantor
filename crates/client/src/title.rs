@@ -24,10 +24,10 @@ use crate::material::{
     refresh_terrain_material,
 };
 use crate::menu::{
-    ACCENT_BG, ACCENT_BORDER, BTN_BG, BTN_BORDER, BTN_HOVER_BORDER, ButtonTone, CARD_BG,
-    CARD_BORDER, MenuStep, OVERLAY_BG, PauseMenuState, PauseSaveError, QUIT_BG, QUIT_BORDER,
-    ROW_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_WARN, TitleAvailable, UiPage, UnloadToTitle,
-    apply_button_style, set_flex_vis, set_text,
+    ACCENT_BG, ACCENT_BORDER, BTN_BG, BTN_BORDER, BTN_HOVER_BORDER, BTN_PRESS_BG, ButtonTone,
+    CARD_BG, CARD_BORDER, MenuStep, OVERLAY_BG, PauseMenuState, PauseSaveError, QUIT_BG,
+    QUIT_BORDER, ROW_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_WARN, TitleAvailable, UiPage,
+    UnloadToTitle, apply_button_style, set_flex_vis, set_text,
 };
 use crate::persist::{
     format_io_save_error, open_world_storage, save_active_world, save_and_shutdown_streamer,
@@ -38,6 +38,9 @@ use crate::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, World
 const WORLDS_PER_PAGE: usize = 5;
 const MAX_INPUT_CHARS: usize = 48;
 const TEXT_ERROR: Color = Color::srgb(0.96, 0.48, 0.38);
+const RECOVER_BG: Color = Color::srgba(0.42, 0.28, 0.08, 0.96);
+const RECOVER_HOVER_BG: Color = Color::srgba(0.54, 0.36, 0.11, 0.98);
+const RECOVER_BORDER: Color = Color::srgba(0.92, 0.72, 0.30, 0.92);
 
 /// 启动期加载的只读基准内容包（永不被单世界调色板污染）。
 #[derive(Resource, Clone)]
@@ -123,6 +126,7 @@ impl TitleState {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TitleAction {
     PlayRow(usize),
+    RecoverRow(usize),
     DeleteRow(usize),
     PrevPage,
     NextPage,
@@ -377,6 +381,15 @@ fn spawn_list_page(card: &mut ChildSpawnerCommands, show_list: bool) {
                                 32.0,
                                 ACCENT_BG,
                                 ACCENT_BORDER,
+                            );
+                            spawn_title_button(
+                                btns,
+                                "Recover",
+                                TitleAction::RecoverRow(idx),
+                                Val::Px(84.0),
+                                32.0,
+                                RECOVER_BG,
+                                RECOVER_BORDER,
                             );
                             spawn_title_button(
                                 btns,
@@ -969,9 +982,37 @@ fn apply_title_action(
                             title.refresh_worlds(&lifecycle.saves_root.0);
                         }
                     }
+                    WorldHealth::Recoverable { reason, .. } => {
+                        title.error = Some(format!(
+                            "World '{}' needs metadata recovery before opening: {}",
+                            sanitize_ascii_display(&summary.dir_name),
+                            sanitize_ascii_display(reason),
+                        ));
+                    }
                     WorldHealth::Faulted { reason } => {
                         title.error = Some(format!(
                             "Cannot open faulted world '{}': {}",
+                            sanitize_ascii_display(&summary.dir_name),
+                            sanitize_ascii_display(reason),
+                        ));
+                    }
+                }
+            }
+        }
+        TitleAction::RecoverRow(row) => {
+            if let Some(summary) = title.row_world(row).cloned() {
+                title.pending_delete = None;
+                match &summary.health {
+                    WorldHealth::Recoverable { .. } | WorldHealth::Healthy { .. } => {
+                        title.error = None;
+                        if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held) {
+                            title.error = Some(err);
+                            title.refresh_worlds(&lifecycle.saves_root.0);
+                        }
+                    }
+                    WorldHealth::Faulted { reason } => {
+                        title.error = Some(format!(
+                            "Cannot recover faulted world '{}': {}",
                             sanitize_ascii_display(&summary.dir_name),
                             sanitize_ascii_display(reason),
                         ));
@@ -1273,6 +1314,9 @@ fn title_action_visible(page: UiPage, title: &TitleState, action: TitleAction) -
     match page {
         UiPage::TitleMain => match action {
             TitleAction::PlayRow(i) => title.row_world(i).is_some_and(WorldSummary::is_healthy),
+            TitleAction::RecoverRow(i) => {
+                title.row_world(i).is_some_and(WorldSummary::is_recoverable)
+            }
             TitleAction::DeleteRow(i) => title.row_world(i).is_some(),
             TitleAction::PrevPage | TitleAction::NextPage => title.worlds.len() > WORLDS_PER_PAGE,
             TitleAction::ConfirmDelete | TitleAction::CancelDelete => {
@@ -1348,12 +1392,19 @@ fn sync_title_ui(
                 TitleTextSlot::RowName(idx) => {
                     if let Some(w) = title.row_world(idx) {
                         let clean_name = sanitize_ascii_display(&w.dir_name);
-                        if w.is_healthy() {
-                            set_text(&mut text, &clean_name);
-                            color.0 = TEXT_PRIMARY;
-                        } else {
-                            set_text(&mut text, &format!("[FAULT] {clean_name}"));
-                            color.0 = TEXT_ERROR;
+                        match &w.health {
+                            WorldHealth::Healthy { .. } => {
+                                set_text(&mut text, &clean_name);
+                                color.0 = TEXT_PRIMARY;
+                            }
+                            WorldHealth::Recoverable { .. } => {
+                                set_text(&mut text, &format!("[RECOVER] {clean_name}"));
+                                color.0 = TEXT_WARN;
+                            }
+                            WorldHealth::Faulted { .. } => {
+                                set_text(&mut text, &format!("[FAULT] {clean_name}"));
+                                color.0 = TEXT_ERROR;
+                            }
                         }
                     }
                 }
@@ -1368,6 +1419,18 @@ fn sync_title_ui(
                                 );
                                 set_text(&mut text, &info);
                                 color.0 = TEXT_MUTED;
+                            }
+                            WorldHealth::Recoverable { seed, reason, .. } => {
+                                let clean_reason = truncate_ascii_with_ellipsis(
+                                    &sanitize_ascii_display(reason),
+                                    34,
+                                );
+                                let info = format!(
+                                    "Recoverable ({clean_reason}) | Seed #{:08x} | {time_str}",
+                                    (seed ^ (seed >> 32)) as u32
+                                );
+                                set_text(&mut text, &info);
+                                color.0 = TEXT_WARN;
                             }
                             WorldHealth::Faulted { reason } => {
                                 let clean_reason = truncate_ascii_with_ellipsis(
@@ -1427,10 +1490,20 @@ fn sync_title_ui(
     }
 
     for (btn, mut rel_cursor, mut bg, mut border, mut node, mut vis, field_box) in &mut ui.buttons {
-        if let TitleAction::PlayRow(idx) = btn.0 {
-            let show_play = active_page == Some(UiPage::TitleMain)
-                && title.row_world(idx).is_some_and(WorldSummary::is_healthy);
-            set_flex_vis(&mut node, &mut vis, show_play);
+        match btn.0 {
+            TitleAction::PlayRow(idx) => {
+                let show_play = active_page == Some(UiPage::TitleMain)
+                    && title.row_world(idx).is_some_and(WorldSummary::is_healthy);
+                set_flex_vis(&mut node, &mut vis, show_play);
+            }
+            TitleAction::RecoverRow(idx) => {
+                let show_recover = active_page == Some(UiPage::TitleMain)
+                    && title
+                        .row_world(idx)
+                        .is_some_and(WorldSummary::is_recoverable);
+                set_flex_vis(&mut node, &mut vis, show_recover);
+            }
+            _ => {}
         }
         let visible = active_page.is_some_and(|p| title_action_visible(p, title, btn.0));
         if route_changed || !visible {
@@ -1456,6 +1529,23 @@ fn sync_title_ui(
 
         let hovered = visible && rel_cursor.cursor_over;
         let pressed = hovered && left_held;
+        if matches!(btn.0, TitleAction::RecoverRow(_)) {
+            let next_bg = if pressed {
+                BTN_PRESS_BG
+            } else if hovered {
+                RECOVER_HOVER_BG
+            } else {
+                RECOVER_BG
+            };
+            if bg.0 != next_bg {
+                bg.0 = next_bg;
+            }
+            let next_border = BorderColor::all(RECOVER_BORDER);
+            if *border != next_border {
+                *border = next_border;
+            }
+            continue;
+        }
         let tone = match btn.0 {
             TitleAction::DeleteRow(_) | TitleAction::ConfirmDelete | TitleAction::Quit => {
                 ButtonTone::Danger
@@ -1536,7 +1626,7 @@ mod tests {
     use crate::camera::{CameraPlugin, PauseBackdropCamera};
     use crate::editing::{CrosshairRoot, EditingPlugin};
     use crate::hud::{HudPanel, HudPlugin};
-    use crate::menu::{BTN_PRESS_BG, GameMode, MenuAction, MenuButton, MenuPlugin};
+    use crate::menu::{GameMode, MenuAction, MenuButton, MenuPlugin};
     use crate::persist::PersistExitPlugin;
     use crate::player::PlayerPlugin;
     use crate::world_sync::WorldSyncPlugin;
@@ -2702,5 +2792,238 @@ mod tests {
             .unwrap();
         assert!(!refreshed.is_healthy());
         assert_eq!(refreshed.fault_reason(), Some("Missing world.redb"));
+    }
+
+    #[test]
+    fn title_ui_recovers_corrupt_or_missing_meta_from_intact_redb_and_blocks_corrupted_db() {
+        let guard = TempSavesGuard::new("recover_meta_ui");
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        // 1. 创建世界并写入真实地形编辑、玩家朝向与背包状态，随后 Save & Title 落盘。
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        app.world_mut().resource_mut::<TitleState>().seed_input = "a".to_owned();
+        click_title(&mut app, TitleAction::CreateAndPlay);
+        step_until_world_settled(&mut app);
+
+        let world_dir = guard.0.join("world-1");
+        let (edited_vox, brick_id) = {
+            let world = app.world_mut();
+            let reg = Arc::clone(&world.resource::<BaseContentRegistry>().0);
+            let mut inv = world.resource_mut::<PlayerInventory>();
+            inv.profile.play_mode = PlayMode::Creative;
+            assert_eq!(inv.profile.inventory.add_item("core:brick", 9, &reg), 0);
+            world.resource_mut::<CameraState>().yaw = 0.85;
+            world.resource_mut::<PlayerState>().mode = crate::player::MoveMode::Walk;
+
+            let hit = world
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                .unwrap();
+            let place = hit.place_voxel;
+            let brick_id = reg.block_id_by_name("core:brick").unwrap();
+            let out = world
+                .non_send_mut::<StreamerHost>()
+                .streamer
+                .as_mut()
+                .unwrap()
+                .edit_block(place, brick_id);
+            assert_eq!(out.modified_voxels, 1);
+            (place, brick_id)
+        };
+        let b_cc = ChunkCoord::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
+        let b_lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
+
+        press_key(&mut app, KeyCode::Escape);
+        click_menu(&mut app, MenuAction::SaveAndTitle);
+        assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
+        let expected_meta = world::WorldStorage::read_meta(&world_dir).unwrap();
+
+        // 2. 损坏 world.meta，刷新标题页：必须显示为 Recoverable，显示 Recover 按钮、隐藏 Play 按钮。
+        fs::write(world_dir.join("world.meta"), b"CORRUPT_SUMMARY_BYTES").unwrap();
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
+
+        {
+            let world = app.world_mut();
+            let worlds = &world.resource::<TitleState>().worlds;
+            assert_eq!(worlds.len(), 1);
+            assert!(worlds[0].is_recoverable());
+            assert!(!worlds[0].is_healthy());
+            assert!(!worlds[0].is_faulted());
+            assert_eq!(worlds[0].seed(), Some(expected_meta.seed));
+
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                assert!(text.0.is_ascii(), "Non-ASCII UI text: {:?}", text.0);
+                match *slot {
+                    TitleTextSlot::RowName(0) => assert_eq!(text.0, "[RECOVER] world-1"),
+                    TitleTextSlot::RowInfo(0) => {
+                        assert!(text.0.starts_with("Recoverable ("));
+                        assert!(text.0.contains("Seed #"));
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut btn_q = world.query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(world) {
+                match btn.0 {
+                    TitleAction::PlayRow(0) => {
+                        assert_eq!(node.display, Display::None);
+                        assert_eq!(*vis, Visibility::Hidden);
+                    }
+                    TitleAction::RecoverRow(0) => {
+                        assert_eq!(node.display, Display::Flex);
+                        assert_eq!(*vis, Visibility::Inherited);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 直接调用 PlayRow(0) 不应绕过恢复入口。
+        {
+            let mut sys = bevy::ecs::system::SystemState::<(
+                ResMut<TitleState>,
+                ResMut<PauseMenuState>,
+                WorldLifecycleParams,
+                MessageWriter<AppExit>,
+            )>::new(app.world_mut());
+            let (mut title, mut menu, mut lifecycle, mut exit) =
+                sys.get_mut(app.world_mut()).unwrap();
+            apply_title_action(
+                TitleAction::PlayRow(0),
+                &mut title,
+                &mut menu,
+                &mut lifecycle,
+                &mut exit,
+                false,
+            );
+            assert_eq!(menu.mode, GameMode::Title);
+            assert!(
+                title
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("recovery"))
+            );
+        }
+
+        // 点击 RecoverRow(0)：从完好主库重建 world.meta 并进入世界，原有地形与元数据不丢失。
+        click_title(&mut app, TitleAction::RecoverRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert_eq!(app.world().resource::<TitleState>().error, None);
+        step_until_world_settled(&mut app);
+        {
+            let world = app.world();
+            assert_eq!(
+                world
+                    .non_send::<StreamerHost>()
+                    .streamer
+                    .as_ref()
+                    .unwrap()
+                    .chunk(b_cc)
+                    .unwrap()
+                    .get(b_lp.index())
+                    .block,
+                brick_id
+            );
+            assert!((world.resource::<CameraState>().yaw - 0.85).abs() < 1e-5);
+            let inv = world.resource::<PlayerInventory>();
+            assert_eq!(inv.profile.play_mode, PlayMode::Creative);
+            assert_eq!(inv.profile.inventory.total_count("core:brick"), 9);
+            assert_eq!(
+                world::WorldStorage::read_meta(&world_dir).unwrap(),
+                expected_meta
+            );
+        }
+
+        // 退回标题页：重建后的世界已恢复为 Healthy。
+        press_key(&mut app, KeyCode::Escape);
+        click_menu(&mut app, MenuAction::SaveAndTitle);
+        assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
+
+        // 3. 删除 world.meta 后刷新标题页 -> 再次判为 Recoverable，点击 RecoverRow(0) 无损恢复并重建 world.meta。
+        fs::remove_file(world_dir.join("world.meta")).unwrap();
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
+        assert!(app.world().resource::<TitleState>().worlds[0].is_recoverable());
+        assert_eq!(
+            app.world().resource::<TitleState>().worlds[0].recovery_reason(),
+            Some("Missing world.meta")
+        );
+
+        click_title(&mut app, TitleAction::RecoverRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        step_until_world_settled(&mut app);
+        assert_eq!(
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .chunk(b_cc)
+                .unwrap()
+                .get(b_lp.index())
+                .block,
+            brick_id
+        );
+        assert!(world_dir.join("world.meta").is_file());
+
+        // 4. 退回标题页后删除 world.meta 使列表进入 Recoverable，再在点击前破坏 world.redb：
+        //    点击 RecoverRow(0) 必须拦截报错、留在标题页，并将列表刷新为 Faulted（隐藏 Recover）。
+        press_key(&mut app, KeyCode::Escape);
+        click_menu(&mut app, MenuAction::SaveAndTitle);
+        fs::remove_file(world_dir.join("world.meta")).unwrap();
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
+        assert!(app.world().resource::<TitleState>().worlds[0].is_recoverable());
+
+        let mut bad_db = fs::read(world_dir.join("world.redb")).unwrap();
+        bad_db[0] ^= 0xFF;
+        bad_db[16] ^= 0xFF;
+        fs::write(world_dir.join("world.redb"), &bad_db).unwrap();
+
+        click_title(&mut app, TitleAction::RecoverRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        assert!(app.world().resource::<TitleState>().error.is_some());
+        assert!(app.world().resource::<TitleState>().worlds[0].is_faulted());
+        let mut btn_q = app
+            .world_mut()
+            .query::<(&TitleButton, &Node, &Visibility)>();
+        for (btn, node, vis) in btn_q.iter(app.world()) {
+            if matches!(btn.0, TitleAction::PlayRow(0) | TitleAction::RecoverRow(0)) {
+                assert_eq!(node.display, Display::None);
+                assert_eq!(*vis, Visibility::Hidden);
+            }
+        }
     }
 }

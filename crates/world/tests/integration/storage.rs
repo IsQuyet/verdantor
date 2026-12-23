@@ -1,5 +1,5 @@
 use std::{
-    io,
+    fs, io,
     sync::{Arc, Barrier},
     thread,
     time::Instant,
@@ -7,8 +7,9 @@ use std::{
 
 use voxel::{BlockId, ChunkCoord, ChunkIndex, LocalPos, NaturalId};
 use world::{
-    BLOCK_AIR, TerrainConfig, TerrainGenerator, WorldEvent, WorldMeta, WorldStorage, WorldStreamer,
-    inspect_world_storage,
+    BLOCK_AIR, ContentRegistry, PlayMode, PlayerProfile, TerrainConfig, TerrainGenerator,
+    WorldEvent, WorldHealth, WorldMeta, WorldStorage, WorldStreamer, create_world_dir,
+    inspect_world_storage, list_worlds,
 };
 
 use super::fixtures::{TempWorldDir, brick_id, create_persisted_streamer, m1_config, wait_idle};
@@ -375,4 +376,134 @@ fn concurrent_and_duplicate_create_new_cannot_overwrite_or_delete_existing_redb(
     assert_eq!(verify.meta().seed, winning_seed);
     assert!(verify.load_chunk(coord).unwrap().is_some());
     verify.flush_and_shutdown().unwrap();
+}
+
+#[test]
+fn corrupt_or_deleted_world_meta_recovers_from_intact_redb_preserving_terrain_and_metadata() {
+    let saves_root = TempWorldDir::new("meta_recover_integration");
+    let reg = ContentRegistry::builtin_core();
+    let seed = 0x5EED_CAFE_1234_5678;
+    let world_dir = create_world_dir(saves_root.path(), "recover-world", seed, reg).unwrap();
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed,
+        ..TerrainConfig::default()
+    });
+    let coord = ChunkCoord::new(0, 0, 0);
+    let idx = ChunkIndex::from_coords(7, 16, 9).unwrap();
+    let mut edited_chunk = generator.generate_chunk(coord).edit();
+    edited_chunk.set_block(idx, brick_id());
+    let edited_chunk = Arc::new(edited_chunk.finish());
+
+    let expected_meta = WorldMeta {
+        format_version: 1,
+        seed,
+        player_pos: [18.25, 31.5, -14.75],
+        player_yaw_pitch: [1.12, -0.28],
+        walk_mode: true,
+        natural_palette: reg.natural_palette().to_vec(),
+        block_palette: reg.block_palette().to_vec(),
+    };
+    let mut expected_profile = PlayerProfile {
+        play_mode: PlayMode::Creative,
+        ..PlayerProfile::default()
+    };
+    assert_eq!(
+        expected_profile.inventory.add_item("core:brick", 12, reg),
+        0
+    );
+
+    {
+        let storage = WorldStorage::open_existing(&world_dir).unwrap();
+        storage.mark_dirty(coord, Arc::clone(&edited_chunk));
+        storage
+            .commit_snapshot(expected_meta.clone(), Some(&expected_profile))
+            .unwrap();
+        storage.flush_and_shutdown().unwrap();
+    }
+
+    // 场景 1：旁侧 world.meta 损坏 -> 列表判为 Recoverable，打开后重建 world.meta 且地形/元数据/背包无损。
+    let corrupt_bytes = b"BROKEN_SIDECAR_SUMMARY".to_vec();
+    fs::write(world_dir.join("world.meta"), &corrupt_bytes).unwrap();
+    let listed_corrupt = list_worlds(saves_root.path());
+    assert_eq!(listed_corrupt.len(), 1);
+    assert!(matches!(
+        listed_corrupt[0].health,
+        WorldHealth::Recoverable {
+            seed: s,
+            format_version: 1,
+            ..
+        } if s == seed
+    ));
+    assert_eq!(
+        fs::read(world_dir.join("world.meta")).unwrap(),
+        corrupt_bytes,
+        "list_worlds 只读体检不得擅自覆写损坏的 world.meta"
+    );
+
+    let inspect_before_recover = inspect_world_storage(&world_dir).unwrap();
+    assert!(inspect_before_recover.sidecar_meta.is_none());
+    assert_eq!(
+        inspect_before_recover.db_meta.as_ref(),
+        Some(&expected_meta)
+    );
+    assert!(inspect_before_recover.valid_player_state);
+
+    {
+        let recovered = WorldStorage::open_existing(&world_dir).expect("recover from intact redb");
+        assert_eq!(recovered.meta(), expected_meta);
+        assert_eq!(WorldStorage::read_meta(&world_dir).unwrap(), expected_meta);
+        assert_eq!(
+            recovered.load_player_profile(reg).unwrap(),
+            expected_profile
+        );
+        let loaded = recovered
+            .load_chunk(coord)
+            .unwrap()
+            .expect("chunk preserved");
+        assert_eq!(loaded.get(idx).block, brick_id());
+        recovered.flush_and_shutdown().unwrap();
+    }
+
+    let listed_after_corrupt_recover = list_worlds(saves_root.path());
+    assert_eq!(listed_after_corrupt_recover.len(), 1);
+    assert!(listed_after_corrupt_recover[0].is_healthy());
+    assert_eq!(listed_after_corrupt_recover[0].seed(), Some(seed));
+
+    // 场景 2：旁侧 world.meta 被彻底删除 -> 列表判为 Recoverable，打开后重建 world.meta 且数据继续无损。
+    fs::remove_file(world_dir.join("world.meta")).unwrap();
+    let listed_deleted = list_worlds(saves_root.path());
+    assert_eq!(listed_deleted.len(), 1);
+    assert!(listed_deleted[0].is_recoverable());
+    assert_eq!(
+        listed_deleted[0].recovery_reason(),
+        Some("Missing world.meta")
+    );
+    assert!(!world_dir.join("world.meta").exists());
+
+    {
+        let recovered = WorldStorage::open_existing(&world_dir).expect("recover missing meta");
+        assert_eq!(recovered.meta(), expected_meta);
+        assert_eq!(WorldStorage::read_meta(&world_dir).unwrap(), expected_meta);
+        assert_eq!(
+            recovered.load_player_profile(reg).unwrap(),
+            expected_profile
+        );
+        let loaded = recovered
+            .load_chunk(coord)
+            .unwrap()
+            .expect("chunk preserved");
+        assert_eq!(loaded.get(idx).block, brick_id());
+        recovered.flush_and_shutdown().unwrap();
+    }
+
+    let inspect_final = inspect_world_storage(&world_dir).unwrap();
+    assert!(
+        inspect_final.anomalies.is_empty(),
+        "anomalies={:?}",
+        inspect_final.anomalies
+    );
+    let listed_final = list_worlds(saves_root.path());
+    assert_eq!(listed_final.len(), 1);
+    assert!(listed_final[0].is_healthy());
 }
