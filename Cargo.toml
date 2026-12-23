@@ -27,7 +27,7 @@ all = { level = "warn", priority = -1 }
 allow_attributes_without_reason = "warn"
 dbg_macro = "warn"
 items_after_test_module = "warn"
-self_named_module_files = "warn"
+mod_module_files = "warn"
 
 # 仅对纯 Rust 体素/构网/光照/世界核心开启 opt-level=2（保留 debug_assertions 与溢出检查），
 # 避免把 400+ Bevy 第三方依赖全部重编导致 CI 45m 超时或磁盘耗尽，同时把体素与流式测试提速 5-10 倍。

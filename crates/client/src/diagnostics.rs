@@ -1,8 +1,3 @@
-#![allow(
-    clippy::self_named_module_files,
-    reason = "保留 diagnostics.rs 入口并以同名目录承载职责子模块"
-)]
-
 mod auto_freeze;
 mod hud;
 mod telemetry;
@@ -2061,5 +2056,4 @@ pub(crate) fn default_world_seed() -> u64 {
 }
 
 #[cfg(test)]
-#[path = "diagnostics/tests.rs"]
 mod tests;
