@@ -268,6 +268,7 @@ fn staged_player_profile_commits_atomically_with_background_chunk_flush() {
             WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
                 .unwrap();
         let initial_meta = storage.meta();
+        assert_eq!(initial_meta.seed, generator.config().seed);
         storage.set_test_pause_writer(true);
         storage.mark_dirty(coord, edited);
         storage.stage_player_profile(&profile).unwrap();

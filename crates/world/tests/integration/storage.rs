@@ -11,10 +11,7 @@ use world::{
     inspect_world_storage,
 };
 
-use super::fixtures::{
-    TempWorldDir, brick_id, create_persisted_streamer, m1_config, reopen_persisted_streamer,
-    wait_idle,
-};
+use super::fixtures::{TempWorldDir, brick_id, create_persisted_streamer, m1_config, wait_idle};
 
 #[test]
 fn edits_persist_across_restart_with_matching_voxels_mesh_raycast_and_collision() {
@@ -374,7 +371,7 @@ fn concurrent_and_duplicate_create_new_cannot_overwrite_or_delete_existing_redb(
         .expect("duplicate create_new must fail");
     assert_eq!(dup_err.kind(), io::ErrorKind::AlreadyExists);
 
-    let (verify, _streamer) = reopen_persisted_streamer(dir.path(), generator, m1_config(4, 0));
+    let verify = WorldStorage::open_existing(dir.path()).expect("reopen after rejected dup");
     assert_eq!(verify.meta().seed, winning_seed);
     assert!(verify.load_chunk(coord).unwrap().is_some());
     verify.flush_and_shutdown().unwrap();
