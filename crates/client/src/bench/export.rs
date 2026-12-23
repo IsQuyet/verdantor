@@ -61,24 +61,51 @@ pub(super) fn write_bench_artifacts(
         }
     }
 
-    let mut csv = String::with_capacity(samples.len() * 160 + 256);
-    csv.push_str("stage,phase,lap,frame_seq,diag_completed_seq,timestamp_ns,dt_ms,diag_first_interval_ms,diag_main_cpu_ms,pos_x,pos_y,pos_z,lap_distance_m,total_distance_m,overshoot_m,focused,installed_total,unloaded_total,visible_meshes,main_batches,shadow_batches\n");
+    let mut csv = String::with_capacity(samples.len() * 512 + 1024);
+    csv.push_str("stage,phase,lap,frame_seq,diag_completed_seq,timestamp_ns,dt_ms,diag_first_interval_ms,diag_main_cpu_ms,pos_x,pos_y,pos_z,lap_distance_m,total_distance_m,overshoot_m,focused,installed_total,unloaded_total,visible_meshes,main_batches,shadow_batches,main_update_ms,main_post_update_ms,bench_last_ms,inter_frame_gap_ms,wait_prev_render_ms,pre_extract_ms,extract_handoff_ms,post_extract_ms,gpu_geom_mib,ws_view_ms,ws_poll_ms,ws_poll_streamer_ms,ws_poll_light_ms,ws_poll_swap_merge_ms,ws_poll_other_ms,ws_pack_install_ms,ws_pack_dispatch_ms,ws_flush_despawns_ms,ws_install_ready_ms,ws_commit_swap_ms,ws_install_standalone_ms,ws_hide_cmd_ms,ws_despawn_cmd_ms,ws_mesh_remove_ms,ws_mesh_add_spawn_ms,ws_overlap_flush_ms,ws_gpu_lru_ops_ms,ws_events,ws_swap_recv,ws_swap_merged,ws_swap_overlap_scans,ws_unloads_req,ws_unloads_installed,ws_swaps_committed,ws_inst_fresh,ws_inst_restored,ws_lru_parked,ws_lru_evicted,ws_entities_hidden,ws_despawn_queued,ws_despawn_imm,ws_meshes_removed,q_pending_swaps,q_coord_to_swap,q_gpu_lru,q_pending_hide,q_pending_despawn,q_superseded,q_pending_pack,q_in_flight_pack,q_pending_install,render_cpu_ms,render_mesh_alloc_ms,render_swapchain_acq_ms,render_graph_encode_ms,render_queue_submit_ms,render_present_ms,render_slab_count,render_slabs_mib,render_displaced_keys,render_mesh_adds,render_mesh_removes,prev_render_cpu_ms,prev_render_mesh_alloc_ms,prev_render_swapchain_acq_ms,prev_render_graph_encode_ms,prev_render_queue_submit_ms,prev_render_present_ms,prev_render_displaced_keys,gpu_pass_ms,gpu_main_opaque_ms,gpu_depth_prepass_ms,gpu_shadow_ms,gpu_post_ui_ms,gpu_other_ms\n");
+    let fmt_opt_f32 = |v: Option<f32>| v.map_or_else(String::new, |x| format!("{x:.4}"));
+    let fmt_opt_ns_ms =
+        |ns: Option<u64>| ns.map_or_else(String::new, |x| format!("{:.4}", x as f64 / 1_000_000.0));
+    let fmt_opt_u32 = |v: Option<u32>| v.map_or_else(String::new, |x| x.to_string());
     for s in samples {
         let diag_seq = s
             .diag_completed_seq
             .map_or_else(String::new, |v| v.to_string());
-        let diag_dt = s
-            .diag_first_interval_ms
-            .map_or_else(String::new, |v| format!("{v:.4}"));
-        let diag_cpu = s
-            .diag_main_cpu_ms
-            .map_or_else(String::new, |v| format!("{v:.4}"));
+        let diag_dt = fmt_opt_f32(s.diag_first_interval_ms);
+        let diag_cpu = fmt_opt_f32(s.diag_main_cpu_ms);
         let focused_s = s.focused.map_or("", |b| if b { "true" } else { "false" });
         let main_batches_s = s.main_batches.map_or_else(String::new, |v| v.to_string());
         let shadow_batches_s = s.shadow_batches.map_or_else(String::new, |v| v.to_string());
-        let _ = writeln!(
+
+        let cur_r = s.render_timing;
+        let prev_r = s.prev_render_timing;
+        let inter_frame_gap_ns = (s.main_end_ns > 0 && s.first_next_ns >= s.main_end_ns)
+            .then(|| s.first_next_ns - s.main_end_ns);
+        let wait_prev_render_ns = prev_r.and_then(|pr| {
+            (s.main_end_ns > 0 && pr.render_end_ns > 0)
+                .then(|| pr.render_end_ns.saturating_sub(s.main_end_ns))
+        });
+        let pre_extract_ns = cur_r.and_then(|cr| {
+            (s.main_end_ns > 0 && cr.extract_enter_ns > 0)
+                .then(|| cr.extract_enter_ns.saturating_sub(s.main_end_ns))
+        });
+        let extract_handoff_ns = cur_r.and_then(|cr| {
+            (cr.extract_enter_ns > 0 && cr.render_start_ns >= cr.extract_enter_ns)
+                .then(|| cr.render_start_ns - cr.extract_enter_ns)
+        });
+        let post_extract_ns = cur_r.and_then(|cr| {
+            (cr.extract_enter_ns > 0 && s.first_next_ns >= cr.extract_enter_ns)
+                .then(|| s.first_next_ns - cr.extract_enter_ns)
+        });
+        let slabs_mib_s = cur_r.map_or_else(String::new, |r| {
+            format!("{:.3}", r.slabs_bytes as f64 / (1024.0 * 1024.0))
+        });
+        let p = &s.sync_profile;
+        let g = s.gpu_timing;
+
+        let _ = write!(
             csv,
-            "{},{},{},{},{},{},{:.6},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{:.6},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{},{},{},{},{},{:.4},{},{},{},{},{},{:.3},",
             s.stage.as_str(),
             s.phase.as_str(),
             s.lap,
@@ -100,6 +127,93 @@ pub(super) fn write_bench_artifacts(
             s.visible_meshes,
             main_batches_s,
             shadow_batches_s,
+            fmt_opt_f32(s.diag_main_update_ms),
+            fmt_opt_f32(s.diag_main_post_update_ms),
+            s.bench_last_ms,
+            fmt_opt_ns_ms(inter_frame_gap_ns),
+            fmt_opt_ns_ms(wait_prev_render_ns),
+            fmt_opt_ns_ms(pre_extract_ns),
+            fmt_opt_ns_ms(extract_handoff_ns),
+            fmt_opt_ns_ms(post_extract_ns),
+            s.gpu_geom_bytes as f64 / (1024.0 * 1024.0),
+        );
+        let _ = write!(
+            csv,
+            "{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},",
+            p.stream_view_ms,
+            p.stream_poll_ms,
+            p.poll_streamer_ms,
+            p.poll_light_ms,
+            p.poll_swap_merge_ms,
+            p.poll_other_events_ms,
+            p.pack_install_ms,
+            p.pack_recv_dispatch_ms,
+            p.flush_despawns_ms,
+            p.install_ready_ms,
+            p.commit_swap_ms,
+            p.install_standalone_ms,
+            p.hide_cmd_ms,
+            p.despawn_cmd_ms,
+            p.mesh_remove_ms,
+            p.mesh_add_spawn_ms,
+            p.overlap_flush_ms,
+            p.gpu_lru_ops_ms,
+        );
+        let _ = write!(
+            csv,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+            p.events_drained,
+            p.swap_batches_received,
+            p.swap_batches_merged,
+            p.swap_overlap_scans,
+            p.logical_unloads_req,
+            p.logical_unloads_installed,
+            p.swap_batches_committed,
+            p.chunks_installed_fresh,
+            p.chunks_installed_restored,
+            p.gpu_lru_parked,
+            p.gpu_lru_evicted,
+            p.entities_hidden,
+            p.entities_despawned_queued,
+            p.entities_despawned_immediate,
+            p.meshes_removed,
+            p.pending_swaps_len,
+            p.coord_to_swap_len,
+            p.gpu_lru_len,
+            p.pending_hide_len,
+            p.pending_despawn_len,
+            p.superseded,
+            p.pending_pack_len,
+            p.in_flight_pack_len,
+            p.pending_install_len,
+        );
+        let _ = writeln!(
+            csv,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            fmt_opt_ns_ms(cur_r.map(|r| r.render_cpu_ns)),
+            fmt_opt_ns_ms(cur_r.map(|r| r.mesh_alloc_ns)),
+            fmt_opt_ns_ms(cur_r.map(|r| r.swapchain_acquire_ns)),
+            fmt_opt_ns_ms(cur_r.map(|r| r.graph_encode_ns)),
+            fmt_opt_ns_ms(cur_r.map(|r| r.queue_submit_ns)),
+            fmt_opt_ns_ms(cur_r.map(|r| r.present_ns)),
+            fmt_opt_u32(cur_r.map(|r| r.slab_count)),
+            slabs_mib_s,
+            fmt_opt_u32(cur_r.map(|r| r.displaced_keys)),
+            fmt_opt_u32(cur_r.map(|r| r.extracted_mesh_adds)),
+            fmt_opt_u32(cur_r.map(|r| r.extracted_mesh_removes)),
+            fmt_opt_ns_ms(prev_r.map(|r| r.render_cpu_ns)),
+            fmt_opt_ns_ms(prev_r.map(|r| r.mesh_alloc_ns)),
+            fmt_opt_ns_ms(prev_r.map(|r| r.swapchain_acquire_ns)),
+            fmt_opt_ns_ms(prev_r.map(|r| r.graph_encode_ns)),
+            fmt_opt_ns_ms(prev_r.map(|r| r.queue_submit_ns)),
+            fmt_opt_ns_ms(prev_r.map(|r| r.present_ns)),
+            fmt_opt_u32(prev_r.map(|r| r.displaced_keys)),
+            fmt_opt_f32(g.map(|x| x.gpu_pass_ms)),
+            fmt_opt_f32(g.map(|x| x.main_opaque_ms)),
+            fmt_opt_f32(g.map(|x| x.depth_prepass_ms)),
+            fmt_opt_f32(g.map(|x| x.shadow_ms)),
+            fmt_opt_f32(g.map(|x| x.post_ui_ms)),
+            fmt_opt_f32(g.map(|x| x.other_ms)),
         );
     }
     fs::write(csv_path, csv)

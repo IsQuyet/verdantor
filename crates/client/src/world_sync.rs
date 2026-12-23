@@ -30,8 +30,11 @@ use crate::mesh_pack::CHUNK_SIZE_METERS;
 use gpu_cache::{GpuMeshLru, InstalledChunk, PendingDespawn, PendingInstallItem};
 use pack_install::PackDone;
 pub(crate) use render_telemetry::{
-    ExtractedTerrainMeshes, RENDER_CPU_RING_CAP, RenderCpuFrameTimer, mark_render_cpu_start,
-    record_render_cpu_end,
+    ExtractedTerrainMeshes, RENDER_CPU_RING_CAP, RenderCpuFrameTimer, RenderCpuSample,
+    mark_mesh_alloc_end, mark_mesh_alloc_start, mark_render_cpu_start, mark_render_graph_begin,
+    mark_render_graph_finish, mark_render_graph_submit_end, mark_render_graph_submit_start,
+    mark_render_system_end, mark_render_system_start, mark_swapchain_acquire_end,
+    mark_swapchain_acquire_start, record_render_cpu_end,
 };
 pub use render_telemetry::{RenderSnapshot, RenderTelemetry, SharedRenderTelemetry};
 use render_telemetry::{collect_render_metrics, extract_terrain_meshes, record_render_done};
@@ -57,6 +60,82 @@ pub struct SyncQueueSnapshot {
     pub stream_view_ms: f32,
     pub stream_poll_ms: f32,
     pub pack_install_ms: f32,
+}
+
+/// 单帧主线程 `drive_world_streaming` 分项耗时、事件计数与队列水位快照（零堆分配，供基准/诊断归因）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncFrameProfile {
+    pub stream_view_ms: f32,
+    pub stream_poll_ms: f32,
+    pub poll_streamer_ms: f32,
+    pub poll_light_ms: f32,
+    pub poll_swap_merge_ms: f32,
+    pub poll_other_events_ms: f32,
+    pub pack_install_ms: f32,
+    pub pack_recv_dispatch_ms: f32,
+    pub flush_despawns_ms: f32,
+    pub install_ready_ms: f32,
+    pub commit_swap_ms: f32,
+    pub install_standalone_ms: f32,
+    pub hide_cmd_ms: f32,
+    pub despawn_cmd_ms: f32,
+    pub mesh_remove_ms: f32,
+    pub mesh_add_spawn_ms: f32,
+    pub overlap_flush_ms: f32,
+    pub gpu_lru_ops_ms: f32,
+    pub events_drained: u32,
+    pub swap_batches_received: u32,
+    pub swap_batches_merged: u32,
+    pub swap_overlap_scans: u32,
+    pub logical_unloads_req: u32,
+    pub logical_unloads_installed: u32,
+    pub swap_batches_committed: u32,
+    pub chunks_installed_fresh: u32,
+    pub chunks_installed_restored: u32,
+    pub gpu_lru_parked: u32,
+    pub gpu_lru_evicted: u32,
+    pub entities_hidden: u32,
+    pub entities_despawned_queued: u32,
+    pub entities_despawned_immediate: u32,
+    pub meshes_removed: u32,
+    pub pending_swaps_len: u32,
+    pub coord_to_swap_len: u32,
+    pub gpu_lru_len: u32,
+    pub pending_hide_len: u32,
+    pub pending_despawn_len: u32,
+    pub superseded: u32,
+    pub pending_pack_len: u32,
+    pub in_flight_pack_len: u32,
+    pub pending_install_len: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SyncFrameProfileAccum {
+    pub(super) poll_swap_merge_ns: u64,
+    pub(super) poll_other_events_ns: u64,
+    pub(super) commit_swap_ns: u64,
+    pub(super) install_standalone_ns: u64,
+    pub(super) hide_cmd_ns: u64,
+    pub(super) despawn_cmd_ns: u64,
+    pub(super) mesh_remove_ns: u64,
+    pub(super) mesh_add_spawn_ns: u64,
+    pub(super) overlap_flush_ns: u64,
+    pub(super) gpu_lru_ops_ns: u64,
+    pub(super) events_drained: u32,
+    pub(super) swap_batches_received: u32,
+    pub(super) swap_batches_merged: u32,
+    pub(super) swap_overlap_scans: u32,
+    pub(super) logical_unloads_req: u32,
+    pub(super) logical_unloads_installed: u32,
+    pub(super) swap_batches_committed: u32,
+    pub(super) chunks_installed_fresh: u32,
+    pub(super) chunks_installed_restored: u32,
+    pub(super) gpu_lru_parked: u32,
+    pub(super) gpu_lru_evicted: u32,
+    pub(super) entities_hidden: u32,
+    pub(super) entities_despawned_queued: u32,
+    pub(super) entities_despawned_immediate: u32,
+    pub(super) meshes_removed: u32,
 }
 
 /// 基准阶段边界对固定空间参考点的覆盖分类结果（绝不进入生产热路径）。
@@ -120,6 +199,8 @@ pub struct WorldSyncState {
     last_stream_view_ms: f32,
     last_stream_poll_ms: f32,
     last_pack_install_ms: f32,
+    frame_profile_accum: SyncFrameProfileAccum,
+    last_frame_profile: SyncFrameProfile,
     active_seed: u64,
     active_world_name: Option<String>,
     world_epoch: u64,
@@ -275,6 +356,8 @@ impl WorldSyncState {
             last_stream_view_ms: 0.0,
             last_stream_poll_ms: 0.0,
             last_pack_install_ms: 0.0,
+            frame_profile_accum: SyncFrameProfileAccum::default(),
+            last_frame_profile: SyncFrameProfile::default(),
             active_seed: TerrainConfig::default().seed,
             active_world_name: None,
             world_epoch: 0,
@@ -292,6 +375,12 @@ impl WorldSyncState {
             stream_poll_ms: self.last_stream_poll_ms,
             pack_install_ms: self.last_pack_install_ms,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn last_frame_profile(&self) -> SyncFrameProfile {
+        self.last_frame_profile
     }
 
     pub fn active_seed(&self) -> u64 {
@@ -832,6 +921,8 @@ impl WorldSyncState {
         self.last_stream_view_ms = 0.0;
         self.last_stream_poll_ms = 0.0;
         self.last_pack_install_ms = 0.0;
+        self.frame_profile_accum = SyncFrameProfileAccum::default();
+        self.last_frame_profile = SyncFrameProfile::default();
         self.active_world_name = None;
         self.world_epoch = self.world_epoch.wrapping_add(1);
     }
@@ -878,6 +969,11 @@ impl Plugin for WorldSyncPlugin {
             );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            use bevy::render::mesh::{RenderMesh, allocator::allocate_and_free_meshes};
+            use bevy::render::render_asset::prepare_assets;
+            use bevy::render::renderer::{RenderGraph, RenderGraphSystems, render_system};
+            use bevy::render::view::window::prepare_windows;
+
             render_app
                 .insert_resource(SharedRenderTelemetry(telemetry))
                 .init_resource::<ExtractedTerrainMeshes>()
@@ -887,9 +983,41 @@ impl Plugin for WorldSyncPlugin {
                 .add_systems(
                     Render,
                     (
+                        mark_mesh_alloc_start
+                            .in_set(RenderSystems::PrepareAssets)
+                            .before(allocate_and_free_meshes),
+                        mark_mesh_alloc_end
+                            .in_set(RenderSystems::PrepareAssets)
+                            .after(allocate_and_free_meshes)
+                            .before(prepare_assets::<RenderMesh>),
+                        mark_swapchain_acquire_start
+                            .in_set(RenderSystems::PrepareViews)
+                            .before(prepare_windows),
+                        mark_swapchain_acquire_end
+                            .in_set(RenderSystems::PrepareViews)
+                            .after(prepare_windows),
                         collect_render_metrics.in_set(RenderSystems::PrepareBindGroups),
+                        mark_render_system_start
+                            .in_set(RenderSystems::Render)
+                            .before(render_system),
+                        mark_render_system_end
+                            .in_set(RenderSystems::Render)
+                            .after(render_system),
                         (record_render_done, record_render_cpu_end)
                             .in_set(RenderSystems::PostCleanup),
+                    ),
+                )
+                .add_systems(
+                    RenderGraph,
+                    (
+                        mark_render_graph_begin.in_set(RenderGraphSystems::Begin),
+                        mark_render_graph_submit_start
+                            .after(RenderGraphSystems::Render)
+                            .before(RenderGraphSystems::Submit),
+                        mark_render_graph_submit_end
+                            .after(RenderGraphSystems::Submit)
+                            .before(RenderGraphSystems::Finish),
+                        mark_render_graph_finish.in_set(RenderGraphSystems::Finish),
                     ),
                 );
         }

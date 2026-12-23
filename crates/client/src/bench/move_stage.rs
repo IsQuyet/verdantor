@@ -73,6 +73,7 @@ pub(super) fn step_benchmark_move(
     };
     let has_render_app = adapter_details.has_render_app();
     let render = telemetry.0.snapshot();
+    let gpu_geom_bytes = telemetry.0.effective_gpu_geom_bytes(&sync);
     let focused = windows.single().ok().map(|w| w.focused);
     let streamer_ref = streamer_host.as_deref().and_then(|h| h.streamer.as_ref());
 
@@ -101,6 +102,7 @@ pub(super) fn step_benchmark_move(
                 sync: &sync,
                 render: &render,
                 has_render_app,
+                gpu_geom_bytes,
             };
             runner.push_sample(stage, SamplePhase::Warmup, 0, 0.0, &ctx);
             let warmup_elapsed_ms = runner
@@ -139,6 +141,7 @@ pub(super) fn step_benchmark_move(
                 sync: &sync,
                 render: &render,
                 has_render_app,
+                gpu_geom_bytes,
             };
             runner.push_sample(stage, SamplePhase::Steady, 0, 0.0, &ctx);
             let steady_elapsed_ms = runner
@@ -249,6 +252,7 @@ pub(super) fn step_benchmark_move(
                 sync: &sync,
                 render: &render,
                 has_render_app,
+                gpu_geom_bytes,
             };
             runner.push_sample(stage, SamplePhase::Moving, lap, overshoot, &ctx);
             if stage == BenchStage::Explore {
@@ -323,6 +327,7 @@ pub(super) fn step_benchmark_move(
                 sync: &sync,
                 render: &render,
                 has_render_app,
+                gpu_geom_bytes,
             };
             runner.push_sample(stage, SamplePhase::Outbound, 1, overshoot, &ctx);
             if runner.outbound_mv.lap_distance_m >= TURNAROUND_LEG_DISTANCE_M {
@@ -385,6 +390,7 @@ pub(super) fn step_benchmark_move(
                 sync: &sync,
                 render: &render,
                 has_render_app,
+                gpu_geom_bytes,
             };
             runner.push_sample(stage, SamplePhase::Return, 1, overshoot, &ctx);
             if runner.return_mv.lap_distance_m >= TURNAROUND_LEG_DISTANCE_M {
@@ -431,6 +437,7 @@ pub(super) fn step_benchmark_move(
                 sync: &sync,
                 render: &render,
                 has_render_app,
+                gpu_geom_bytes,
             };
             runner.push_sample(stage, SamplePhase::CatchUp, 0, 0.0, &ctx);
 

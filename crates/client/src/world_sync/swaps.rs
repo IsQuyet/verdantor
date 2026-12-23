@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use bevy::prelude::{Assets, Commands, Mesh, Visibility};
 use mesher::SurfaceGeometry;
@@ -30,6 +31,10 @@ pub(super) struct PendingSwapBatch {
 
 impl WorldSyncState {
     pub(super) fn apply_swap_batch(&mut self, batch: MeshSwapBatch) {
+        self.frame_profile_accum.swap_batches_received = self
+            .frame_profile_accum
+            .swap_batches_received
+            .saturating_add(1);
         let mut merged = self.take_overlapping_swaps(&batch.install, &batch.unload);
 
         for (coord, geometry) in batch.install {
@@ -55,9 +60,18 @@ impl WorldSyncState {
                 merged.installs.insert(coord, SwapInstallSlot::Empty);
             } else {
                 let mut evicted = Vec::new();
+                let lru_t0 = Instant::now();
                 let hit = self
                     .gpu_lru
                     .try_take_matching(coord, &geometry, &mut evicted);
+                self.frame_profile_accum.gpu_lru_ops_ns = self
+                    .frame_profile_accum
+                    .gpu_lru_ops_ns
+                    .saturating_add(lru_t0.elapsed().as_nanos() as u64);
+                self.frame_profile_accum.gpu_lru_evicted = self
+                    .frame_profile_accum
+                    .gpu_lru_evicted
+                    .saturating_add(evicted.len() as u32);
                 for (ev_coord, old) in evicted {
                     self.push_raw_pending_despawn(ev_coord, old);
                 }
@@ -74,6 +88,10 @@ impl WorldSyncState {
 
         for coord in batch.unload {
             self.chunks_unloaded_total += 1;
+            self.frame_profile_accum.logical_unloads_req = self
+                .frame_profile_accum
+                .logical_unloads_req
+                .saturating_add(1);
             if let Some(prev_slot) = merged.installs.remove(&coord)
                 && matches!(prev_slot, SwapInstallSlot::Packing)
             {
@@ -81,6 +99,10 @@ impl WorldSyncState {
             }
             self.cancel_pending_pack(coord);
             if self.installed.contains_key(&coord) {
+                self.frame_profile_accum.logical_unloads_installed = self
+                    .frame_profile_accum
+                    .logical_unloads_installed
+                    .saturating_add(1);
                 merged.unloads.insert(coord);
             }
         }
@@ -96,9 +118,9 @@ impl WorldSyncState {
         }
     }
 
-    fn collect_overlapping_swap_ids(&self, coord: LodCoord, out: &mut Vec<u64>) {
+    fn collect_overlapping_swap_ids(&self, coord: LodCoord, out: &mut Vec<u64>) -> u32 {
         if self.pending_swaps.is_empty() {
-            return;
+            return 0;
         }
         let mut cur = coord;
         loop {
@@ -112,15 +134,19 @@ impl WorldSyncState {
             }
             cur = cur.parent();
         }
+        let mut scans = 0_u32;
         if coord.level > 0 {
+            scans = self.coord_to_swap.len() as u32;
             for (&other, &id) in &self.coord_to_swap {
                 if other.level < coord.level && other.has_ancestor(coord) && !out.contains(&id) {
                     out.push(id);
                 }
             }
         }
+        scans
     }
 
+    #[cfg(test)]
     pub(super) fn has_overlapping_pending_swap(&self, coord: LodCoord) -> bool {
         if self.pending_swaps.is_empty() {
             return false;
@@ -141,6 +167,40 @@ impl WorldSyncState {
                     return true;
                 }
             }
+        }
+        false
+    }
+
+    pub(super) fn has_overlapping_pending_swap_counted(&mut self, coord: LodCoord) -> bool {
+        if self.pending_swaps.is_empty() {
+            return false;
+        }
+        let mut cur = coord;
+        loop {
+            if self.coord_to_swap.contains_key(&cur) {
+                return true;
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+        if coord.level > 0 {
+            let mut scans = 0_u32;
+            for &other in self.coord_to_swap.keys() {
+                scans = scans.saturating_add(1);
+                if other.level < coord.level && other.has_ancestor(coord) {
+                    self.frame_profile_accum.swap_overlap_scans = self
+                        .frame_profile_accum
+                        .swap_overlap_scans
+                        .saturating_add(scans);
+                    return true;
+                }
+            }
+            self.frame_profile_accum.swap_overlap_scans = self
+                .frame_profile_accum
+                .swap_overlap_scans
+                .saturating_add(scans);
         }
         false
     }
@@ -168,15 +228,26 @@ impl WorldSyncState {
         unload: &[LodCoord],
     ) -> PendingSwapBatch {
         let mut touched_ids = Vec::new();
+        let mut scans = 0_u32;
         for &(coord, _) in install {
-            self.collect_overlapping_swap_ids(coord, &mut touched_ids);
+            scans =
+                scans.saturating_add(self.collect_overlapping_swap_ids(coord, &mut touched_ids));
         }
         for &coord in unload {
-            self.collect_overlapping_swap_ids(coord, &mut touched_ids);
+            scans =
+                scans.saturating_add(self.collect_overlapping_swap_ids(coord, &mut touched_ids));
         }
+        self.frame_profile_accum.swap_overlap_scans = self
+            .frame_profile_accum
+            .swap_overlap_scans
+            .saturating_add(scans);
         let mut merged = PendingSwapBatch::default();
         for id in touched_ids {
             if let Some(old) = self.take_swap_batch(id) {
+                self.frame_profile_accum.swap_batches_merged = self
+                    .frame_profile_accum
+                    .swap_batches_merged
+                    .saturating_add(1);
                 merged.installs.extend(old.installs);
                 merged.unloads.extend(old.unloads);
                 merged.remaining_packs += old.remaining_packs;
@@ -230,6 +301,10 @@ impl WorldSyncState {
         let Some(batch) = self.take_swap_batch(swap_id) else {
             return (0, 0);
         };
+        self.frame_profile_accum.swap_batches_committed = self
+            .frame_profile_accum
+            .swap_batches_committed
+            .saturating_add(1);
         let mut installed_count = 0_usize;
         let mut installed_bytes = 0_usize;
         for (coord, slot) in batch.installs {
@@ -253,9 +328,27 @@ impl WorldSyncState {
             if let Some(old) = self.installed.remove(&u) {
                 if GpuMeshLru::can_park(&old) {
                     self.subtract_installed_stats(u, &old);
+                    let hide_t0 = Instant::now();
                     commands.entity(old.entity).insert(Visibility::Hidden);
+                    self.frame_profile_accum.hide_cmd_ns = self
+                        .frame_profile_accum
+                        .hide_cmd_ns
+                        .saturating_add(hide_t0.elapsed().as_nanos() as u64);
+                    self.frame_profile_accum.entities_hidden =
+                        self.frame_profile_accum.entities_hidden.saturating_add(1);
                     let mut evicted = Vec::new();
+                    let lru_t0 = Instant::now();
                     self.gpu_lru.park(u, old, &mut evicted);
+                    self.frame_profile_accum.gpu_lru_ops_ns = self
+                        .frame_profile_accum
+                        .gpu_lru_ops_ns
+                        .saturating_add(lru_t0.elapsed().as_nanos() as u64);
+                    self.frame_profile_accum.gpu_lru_parked =
+                        self.frame_profile_accum.gpu_lru_parked.saturating_add(1);
+                    self.frame_profile_accum.gpu_lru_evicted = self
+                        .frame_profile_accum
+                        .gpu_lru_evicted
+                        .saturating_add(evicted.len() as u32);
                     for (ev_coord, ev) in evicted {
                         self.push_raw_pending_despawn(ev_coord, ev);
                     }

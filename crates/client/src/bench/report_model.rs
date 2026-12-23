@@ -1,7 +1,9 @@
 use world::LOD_LEVEL_COUNT;
 use world::serde::Serialize;
 
-use crate::world_sync::{SpatialDemandSnapshot, SyncQueueSnapshot, WorldSyncState};
+use crate::world_sync::{
+    RenderCpuSample, SpatialDemandSnapshot, SyncFrameProfile, SyncQueueSnapshot, WorldSyncState,
+};
 
 use super::config::{BenchStage, RunnerIdentity, TerminationStatus};
 use super::stats::summarize;
@@ -205,6 +207,16 @@ pub(crate) struct SevereFrame {
     pub(crate) main_cpu_ms: Option<f32>,
     pub(crate) render_cpu_ms: Option<f32>,
     pub(crate) gpu_pass_ms: Option<f32>,
+    pub(crate) main_update_ms: Option<f32>,
+    pub(crate) main_post_update_ms: Option<f32>,
+    pub(crate) prev_render_cpu_ms: Option<f32>,
+    pub(crate) wait_prev_render_ms: Option<f32>,
+    pub(crate) mesh_alloc_ms: Option<f32>,
+    pub(crate) swapchain_acquire_ms: Option<f32>,
+    pub(crate) present_ms: Option<f32>,
+    pub(crate) displaced_keys: Option<u32>,
+    pub(crate) stream_poll_ms: Option<f32>,
+    pub(crate) pack_install_ms: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -709,6 +721,16 @@ pub(crate) struct BenchReport {
     pub(crate) stages: StagesReport,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FrameGpuTiming {
+    pub(crate) gpu_pass_ms: f32,
+    pub(crate) main_opaque_ms: f32,
+    pub(crate) depth_prepass_ms: f32,
+    pub(crate) shadow_ms: f32,
+    pub(crate) post_ui_ms: f32,
+    pub(crate) other_ms: f32,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RawFrameSample {
     pub(crate) stage: BenchStage,
@@ -730,4 +752,14 @@ pub(crate) struct RawFrameSample {
     pub(crate) visible_meshes: usize,
     pub(crate) main_batches: Option<usize>,
     pub(crate) shadow_batches: Option<usize>,
+    pub(crate) diag_main_update_ms: Option<f32>,
+    pub(crate) diag_main_post_update_ms: Option<f32>,
+    pub(crate) main_end_ns: u64,
+    pub(crate) first_next_ns: u64,
+    pub(crate) bench_last_ms: f32,
+    pub(crate) gpu_geom_bytes: usize,
+    pub(crate) sync_profile: SyncFrameProfile,
+    pub(crate) render_timing: Option<RenderCpuSample>,
+    pub(crate) prev_render_timing: Option<RenderCpuSample>,
+    pub(crate) gpu_timing: Option<FrameGpuTiming>,
 }

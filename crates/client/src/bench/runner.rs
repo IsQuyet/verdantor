@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -8,11 +9,11 @@ use bevy_framepace::FramepaceSettings;
 use world::ContentRegistry;
 
 use crate::camera::{CameraState, RenderScalePresenter};
-use crate::diagnostics::MainCpuFrameTimer;
+use crate::diagnostics::{FrameDiagnostics, MainCpuFrameTimer};
 #[cfg(any(feature = "gpu-timing", test))]
-use crate::diagnostics::{collect_fresh_gpu_pass_batch, latest_gpu_batch_time};
+use crate::diagnostics::{GpuPassSample, collect_fresh_gpu_pass_batch, latest_gpu_batch_time};
 use crate::settings::scaled_3d_size;
-use crate::world_sync::{RenderSnapshot, SharedRenderTelemetry, WorldSyncState};
+use crate::world_sync::{RenderCpuSample, RenderSnapshot, SharedRenderTelemetry, WorldSyncState};
 
 use super::config::{BenchConfig, BenchOutcome, BenchStage};
 use super::edit_persist::{EditExecState, PersistExecState};
@@ -20,6 +21,8 @@ use super::render_bridge::{
     ResolvedPresentMode, effective_vsync_state, format_framepace_limiter_effective,
     framepace_limiter_is_capped,
 };
+#[cfg(any(feature = "gpu-timing", test))]
+use super::report_model::FrameGpuTiming;
 use super::report_model::{BenchPhase, ColdLoadReport, RawFrameSample, SamplePhase, StagesReport};
 #[cfg(any(feature = "gpu-timing", test))]
 use super::stats::encode_bench_gpu_phase_tag;
@@ -82,6 +85,11 @@ pub(super) struct BenchRunner {
     pub(super) audit: EnvAuditTracker,
     pub(super) last_render: Option<RenderSnapshot>,
     pub(super) raw_samples: Vec<RawFrameSample>,
+    pub(super) last_step_benchmark_ms: f32,
+    pub(super) recent_render_by_seq: VecDeque<RenderCpuSample>,
+    pub(super) render_samples_buf: Vec<RenderCpuSample>,
+    #[cfg(any(feature = "gpu-timing", test))]
+    pub(super) gpu_samples_buf: Vec<GpuPassSample>,
     pub(super) finalized: bool,
     pub(super) outcome_sink: Arc<Mutex<Option<BenchOutcome>>>,
     #[cfg(any(feature = "gpu-timing", test))]
@@ -162,6 +170,11 @@ impl BenchRunner {
             audit: EnvAuditTracker::default(),
             last_render: None,
             raw_samples: Vec::with_capacity(2048),
+            last_step_benchmark_ms: 0.0,
+            recent_render_by_seq: VecDeque::with_capacity(64),
+            render_samples_buf: Vec::with_capacity(16),
+            #[cfg(any(feature = "gpu-timing", test))]
+            gpu_samples_buf: Vec::with_capacity(16),
             finalized: false,
             outcome_sink,
             #[cfg(any(feature = "gpu-timing", test))]
@@ -480,6 +493,22 @@ impl BenchRunner {
             frame_seq,
             ctx.sync.world_epoch(),
         );
+        let render_timing = self
+            .recent_render_by_seq
+            .iter()
+            .rev()
+            .find(|r| r.frame_seq == frame_seq)
+            .copied();
+        let prev_seq = frame_seq.saturating_sub(1);
+        let prev_render_timing = (prev_seq > 0)
+            .then(|| {
+                self.recent_render_by_seq
+                    .iter()
+                    .rev()
+                    .find(|r| r.frame_seq == prev_seq)
+                    .copied()
+            })
+            .flatten();
         self.raw_samples.push(RawFrameSample {
             stage,
             phase,
@@ -502,7 +531,84 @@ impl BenchRunner {
             visible_meshes: ctx.sync.visible_mesh_count(),
             main_batches: exact_render_match.then_some(ctx.render.main_opaque_batches),
             shadow_batches: exact_render_match.then_some(ctx.render.shadow_batches),
+            diag_main_update_ms: ctx
+                .main_timer
+                .map(MainCpuFrameTimer::last_completed_update_ms),
+            diag_main_post_update_ms: ctx
+                .main_timer
+                .map(MainCpuFrameTimer::last_completed_post_update_ms),
+            main_end_ns: ctx
+                .main_timer
+                .map_or(0, MainCpuFrameTimer::last_main_end_telemetry_ns),
+            first_next_ns: ctx
+                .main_timer
+                .map_or(0, MainCpuFrameTimer::last_first_next_telemetry_ns),
+            bench_last_ms: self.last_step_benchmark_ms,
+            gpu_geom_bytes: ctx.gpu_geom_bytes,
+            sync_profile: ctx.sync.last_frame_profile(),
+            render_timing,
+            prev_render_timing,
+            gpu_timing: None,
         });
+    }
+
+    pub(super) fn drain_and_backfill_timings(&mut self, diag: Option<&mut FrameDiagnostics>) {
+        let Some(diag) = diag else {
+            return;
+        };
+        self.render_samples_buf.clear();
+        diag.drain_bench_render_samples(&mut self.render_samples_buf);
+        for i in 0..self.render_samples_buf.len() {
+            let sample = self.render_samples_buf[i];
+            if sample.frame_seq == 0 {
+                continue;
+            }
+            if self.recent_render_by_seq.len() >= 64 {
+                self.recent_render_by_seq.pop_front();
+            }
+            self.recent_render_by_seq.push_back(sample);
+            let next_seq = sample.frame_seq.saturating_add(1);
+            for row in self.raw_samples.iter_mut().rev().take(128) {
+                if row.frame_seq == sample.frame_seq {
+                    row.render_timing = Some(sample);
+                } else if row.frame_seq == next_seq {
+                    row.prev_render_timing = Some(sample);
+                } else if row.frame_seq < sample.frame_seq {
+                    break;
+                }
+            }
+        }
+        self.render_samples_buf.clear();
+
+        #[cfg(any(feature = "gpu-timing", test))]
+        {
+            self.gpu_samples_buf.clear();
+            diag.drain_bench_gpu_samples(&mut self.gpu_samples_buf);
+            for i in 0..self.gpu_samples_buf.len() {
+                let sample = self.gpu_samples_buf[i];
+                let Some(seq) = sample.frame_seq else {
+                    continue;
+                };
+                let timing = FrameGpuTiming {
+                    gpu_pass_ms: sample.gpu_pass_ms,
+                    main_opaque_ms: sample.main_opaque_ms,
+                    depth_prepass_ms: sample.depth_prepass_ms,
+                    shadow_ms: sample.shadow_ms,
+                    post_ui_ms: sample.post_ui_ms,
+                    other_ms: sample.other_ms,
+                };
+                for row in self.raw_samples.iter_mut().rev().take(128) {
+                    if row.frame_seq == seq {
+                        row.gpu_timing = Some(timing);
+                        break;
+                    }
+                    if row.frame_seq < seq {
+                        break;
+                    }
+                }
+            }
+            self.gpu_samples_buf.clear();
+        }
     }
 
     pub(super) fn begin_catch_up(
@@ -543,4 +649,5 @@ pub(super) struct MoveSampleCtx<'a> {
     pub(super) sync: &'a WorldSyncState,
     pub(super) render: &'a RenderSnapshot,
     pub(super) has_render_app: bool,
+    pub(super) gpu_geom_bytes: usize,
 }

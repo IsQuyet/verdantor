@@ -13,8 +13,8 @@ use super::{
     AUTO_PRESERVE_THRESHOLD_MS, BENCH_FREEZE_WARMUP_FRAMES, BenchActivity, CRASH_CONTEXT,
     CRASH_CTX_SYNC_INTERVAL, DebugViewMode, DiagnosticSources, FrameContextTag, FrameDiagnostics,
     FrameRuntimeState, FrameTimingSample, GameMode, MainCpuFrameTimer, PrevFrameTelemetry,
-    RENDER_CPU_RING_CAP, TRACE_MAX_SAMPLES, flush_trace_to_disk, format_repro_command,
-    step_auto_freeze_capture,
+    RENDER_CPU_RING_CAP, RenderCpuSample, TRACE_MAX_SAMPLES, flush_trace_to_disk,
+    format_repro_command, step_auto_freeze_capture,
 };
 
 #[cfg(any(feature = "gpu-timing", test))]
@@ -341,10 +341,15 @@ pub(crate) fn collect_fresh_gpu_pass_batch(
 }
 
 #[cfg(any(feature = "gpu-timing", test))]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct GpuPassSample {
-    pub(super) frame_seq: Option<u64>,
-    pub(super) gpu_pass_ms: f32,
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct GpuPassSample {
+    pub(crate) frame_seq: Option<u64>,
+    pub(crate) gpu_pass_ms: f32,
+    pub(crate) main_opaque_ms: f32,
+    pub(crate) depth_prepass_ms: f32,
+    pub(crate) shadow_ms: f32,
+    pub(crate) post_ui_ms: f32,
+    pub(crate) other_ms: f32,
 }
 
 #[cfg(any(feature = "gpu-timing", test))]
@@ -418,14 +423,29 @@ pub(super) fn collect_fresh_gpu_pass_samples(
     for batch_time in fresh_times {
         *last_batch_time = Some(batch_time);
         let mut sum = 0.0_f64;
+        let mut main_opaque = 0.0_f64;
+        let mut depth_prepass = 0.0_f64;
+        let mut shadow = 0.0_f64;
+        let mut post_ui = 0.0_f64;
+        let mut other = 0.0_f64;
         let mut any = false;
         for diag in store.iter() {
             if !is_top_level_gpu_pass_diag(diag) {
                 continue;
             }
+            let path = diag.path().as_str();
+            let pass = &path["render/".len()..path.len() - "/elapsed_gpu".len()];
+            let bucket = classify_top_level_gpu_pass(pass);
             for m in diag.measurements() {
                 if m.time == batch_time && m.value.is_finite() && m.value >= 0.0 {
                     sum += m.value;
+                    match bucket {
+                        GpuPassBucket::MainOpaque3d => main_opaque += m.value,
+                        GpuPassBucket::DepthPrepass => depth_prepass += m.value,
+                        GpuPassBucket::Shadow => shadow += m.value,
+                        GpuPassBucket::PostProcessUi => post_ui += m.value,
+                        GpuPassBucket::Other => other += m.value,
+                    }
                     any = true;
                 }
             }
@@ -434,6 +454,11 @@ pub(super) fn collect_fresh_gpu_pass_samples(
             out.push(GpuPassSample {
                 frame_seq: read_gpu_frame_seq_at(store, batch_time),
                 gpu_pass_ms: sum as f32,
+                main_opaque_ms: main_opaque as f32,
+                depth_prepass_ms: depth_prepass as f32,
+                shadow_ms: shadow as f32,
+                post_ui_ms: post_ui as f32,
+                other_ms: other as f32,
             });
         }
     }
@@ -633,13 +658,16 @@ pub(super) fn sample_frame_diagnostics(
         diag.trace_rows.push(recorded_row);
     }
 
-    let mut drained_render = [(0_u64, 0_u64); RENDER_CPU_RING_CAP];
+    let mut drained_render = [RenderCpuSample::default(); RENDER_CPU_RING_CAP];
     let drained_count = sources
         .telemetry
         .0
-        .drain_render_cpu_samples(&mut drained_render);
-    for &(seq, ns) in &drained_render[..drained_count] {
-        diag.backfill_render_cpu_ms(seq, ns as f32 / 1_000_000.0);
+        .drain_render_timing_samples(&mut drained_render);
+    for &sample in &drained_render[..drained_count] {
+        diag.backfill_render_cpu_ms(sample.frame_seq, sample.render_cpu_ns as f32 / 1_000_000.0);
+        if diag.bench_activity != BenchActivity::None && diag.bench_render_inbox.len() < 512 {
+            diag.bench_render_inbox.push(sample);
+        }
     }
 
     #[cfg(feature = "gpu-timing")]

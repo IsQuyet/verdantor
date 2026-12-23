@@ -18,6 +18,8 @@ pub(crate) use telemetry::BENCH_GPU_PHASE_TAG_NAME;
 #[cfg(test)]
 pub(crate) use telemetry::BENCH_GPU_PHASE_TAG_PATH;
 #[cfg(any(feature = "gpu-timing", test))]
+pub(crate) use telemetry::GpuPassSample;
+#[cfg(any(feature = "gpu-timing", test))]
 use telemetry::collect_fresh_gpu_pass_samples;
 use telemetry::sample_frame_diagnostics;
 #[cfg(test)]
@@ -58,7 +60,9 @@ use crate::pbr_atlas::PbrAtlasStats;
 use crate::player::{MoveMode, PlayerState};
 use crate::settings::SettingsState;
 use crate::title::SavesRoot;
-use crate::world_sync::{RENDER_CPU_RING_CAP, SharedRenderTelemetry, WorldSyncState};
+use crate::world_sync::{
+    RENDER_CPU_RING_CAP, RenderCpuSample, SharedRenderTelemetry, WorldSyncState,
+};
 
 pub(crate) const FRAME_HISTORY_LEN: usize = 240;
 /// 常驻定容事前历史环容量（3,600 帧：300 FPS 下覆盖 12 s，360 FPS 下覆盖 10 s，固定 ~0.8 MiB 零热路径堆分配）。
@@ -205,7 +209,8 @@ impl Plugin for DiagnosticsPlugin {
                     .chain()
                     .after(ClientStep::Edit)
                     .before(ClientStep::Hud),
-            );
+            )
+            .add_systems(Update, mark_main_update_end.after(ClientStep::Hud));
     }
 }
 
@@ -213,12 +218,17 @@ impl Plugin for DiagnosticsPlugin {
 pub(crate) struct MainCpuFrameTimer {
     clock_epoch: Instant,
     frame_start: Option<Instant>,
+    update_end: Option<Instant>,
     prev_first_ns: Option<u64>,
     last_interval_ms: Option<f32>,
     last_completed_mono_ms: f64,
     current_seq: u64,
     last_completed_seq: Option<u64>,
     last_completed_ms: f32,
+    last_completed_update_ms: f32,
+    last_completed_post_update_ms: f32,
+    last_main_end_telemetry_ns: u64,
+    last_first_next_telemetry_ns: u64,
     #[cfg(test)]
     test_clock_offset_ns: u64,
 }
@@ -228,12 +238,17 @@ impl Default for MainCpuFrameTimer {
         Self {
             clock_epoch: Instant::now(),
             frame_start: None,
+            update_end: None,
             prev_first_ns: None,
             last_interval_ms: None,
             last_completed_mono_ms: 0.0,
             current_seq: 0,
             last_completed_seq: None,
             last_completed_ms: 0.0,
+            last_completed_update_ms: 0.0,
+            last_completed_post_update_ms: 0.0,
+            last_main_end_telemetry_ns: 0,
+            last_first_next_telemetry_ns: 0,
             #[cfg(test)]
             test_clock_offset_ns: 0,
         }
@@ -275,6 +290,26 @@ impl MainCpuFrameTimer {
     }
 
     #[inline]
+    pub(crate) const fn last_completed_update_ms(&self) -> f32 {
+        self.last_completed_update_ms
+    }
+
+    #[inline]
+    pub(crate) const fn last_completed_post_update_ms(&self) -> f32 {
+        self.last_completed_post_update_ms
+    }
+
+    #[inline]
+    pub(crate) const fn last_main_end_telemetry_ns(&self) -> u64 {
+        self.last_main_end_telemetry_ns
+    }
+
+    #[inline]
+    pub(crate) const fn last_first_next_telemetry_ns(&self) -> u64 {
+        self.last_first_next_telemetry_ns
+    }
+
+    #[inline]
     pub(crate) const fn last_completed_mono_ms(&self) -> f64 {
         self.last_completed_mono_ms
     }
@@ -289,7 +324,10 @@ impl MainCpuFrameTimer {
     }
 }
 
-fn mark_main_cpu_start(mut timer: ResMut<MainCpuFrameTimer>) {
+fn mark_main_cpu_start(
+    mut timer: ResMut<MainCpuFrameTimer>,
+    telemetry: Option<Res<SharedRenderTelemetry>>,
+) {
     let now = Instant::now();
     let now_ns = timer.monotonic_ns_from(now);
     timer.last_interval_ms = timer
@@ -297,13 +335,34 @@ fn mark_main_cpu_start(mut timer: ResMut<MainCpuFrameTimer>) {
         .map(|prev| (now_ns.saturating_sub(prev) as f64 / 1_000_000.0) as f32);
     timer.prev_first_ns = Some(now_ns);
     timer.last_completed_mono_ms = now_ns as f64 / 1_000_000.0;
+    timer.last_first_next_telemetry_ns = telemetry.as_deref().map_or(0, |t| t.0.elapsed_ns());
     timer.frame_start = Some(now);
+    timer.update_end = None;
     timer.current_seq = timer.current_seq.wrapping_add(1).max(1);
 }
 
-fn record_main_cpu_end(mut timer: ResMut<MainCpuFrameTimer>) {
+fn mark_main_update_end(mut timer: ResMut<MainCpuFrameTimer>) {
+    timer.update_end = Some(Instant::now());
+}
+
+fn record_main_cpu_end(
+    mut timer: ResMut<MainCpuFrameTimer>,
+    telemetry: Option<Res<SharedRenderTelemetry>>,
+) {
     if let Some(start) = timer.frame_start.take() {
-        timer.last_completed_ms = (start.elapsed().as_secs_f64() * 1000.0) as f32;
+        let end = Instant::now();
+        let total_ms = (end.saturating_duration_since(start).as_secs_f64() * 1000.0) as f32;
+        let (update_ms, post_update_ms) = match timer.update_end.take() {
+            Some(upd) => (
+                (upd.saturating_duration_since(start).as_secs_f64() * 1000.0) as f32,
+                (end.saturating_duration_since(upd).as_secs_f64() * 1000.0) as f32,
+            ),
+            None => (total_ms, 0.0),
+        };
+        timer.last_completed_ms = total_ms;
+        timer.last_completed_update_ms = update_ms;
+        timer.last_completed_post_update_ms = post_update_ms;
+        timer.last_main_end_telemetry_ns = telemetry.as_deref().map_or(0, |t| t.0.elapsed_ns());
         timer.last_completed_seq = Some(timer.current_seq);
     }
 }
@@ -715,6 +774,9 @@ pub struct FrameDiagnostics {
     spike_cursor: usize,
     total_spikes: u64,
     max_render_acked_seq: u64,
+    bench_render_inbox: Vec<RenderCpuSample>,
+    #[cfg(any(feature = "gpu-timing", test))]
+    bench_gpu_inbox: Vec<GpuPassSample>,
     trace_recording: bool,
     trace_rows: Vec<TraceRow>,
     toast_message: Option<String>,
@@ -748,6 +810,9 @@ impl Default for FrameDiagnostics {
             spike_cursor: 0,
             total_spikes: 0,
             max_render_acked_seq: 0,
+            bench_render_inbox: Vec::new(),
+            #[cfg(any(feature = "gpu-timing", test))]
+            bench_gpu_inbox: Vec::new(),
             trace_recording: false,
             trace_rows: Vec::new(),
             toast_message: None,
@@ -923,8 +988,20 @@ impl FrameDiagnostics {
         for sample in samples {
             if let Some(seq) = sample.frame_seq {
                 self.backfill_gpu_pass_ms(seq, sample.gpu_pass_ms);
+                if self.bench_activity != BenchActivity::None && self.bench_gpu_inbox.len() < 512 {
+                    self.bench_gpu_inbox.push(sample);
+                }
             }
         }
+    }
+
+    pub(crate) fn drain_bench_render_samples(&mut self, out: &mut Vec<RenderCpuSample>) {
+        out.append(&mut self.bench_render_inbox);
+    }
+
+    #[cfg(any(feature = "gpu-timing", test))]
+    pub(crate) fn drain_bench_gpu_samples(&mut self, out: &mut Vec<GpuPassSample>) {
+        out.append(&mut self.bench_gpu_inbox);
     }
 
     fn total_dropped_captures(&self) -> u64 {
@@ -1039,6 +1116,11 @@ impl FrameDiagnostics {
     pub(crate) fn set_bench_activity(&mut self, activity: BenchActivity) {
         if activity != BenchActivity::Active {
             self.bench_active_frames = 0;
+        }
+        if activity == BenchActivity::None {
+            self.bench_render_inbox.clear();
+            #[cfg(any(feature = "gpu-timing", test))]
+            self.bench_gpu_inbox.clear();
         }
         self.bench_activity = activity;
     }

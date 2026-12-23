@@ -1,5 +1,6 @@
 use std::num::NonZeroU8;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use bevy::app::AppExit;
 use bevy::prelude::*;
@@ -47,6 +48,8 @@ pub(super) fn step_benchmark(
     if runner.finalized {
         return;
     }
+    let step_t0 = Instant::now();
+    runner.drain_and_backfill_timings(audit_env.diag.as_deref_mut());
 
     let now_ns = runner.current_monotonic_ns(&audit_env.telemetry);
     if runner.stage_failed_this_frame {
@@ -573,6 +576,7 @@ pub(super) fn step_benchmark(
     }
 
     update_bench_diag_activity(&runner, audit_env.diag.as_deref_mut());
+    runner.last_step_benchmark_ms = step_t0.elapsed().as_secs_f32() * 1000.0;
 }
 
 fn update_bench_diag_activity(runner: &BenchRunner, diag: Option<&mut FrameDiagnostics>) {

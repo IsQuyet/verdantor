@@ -11,8 +11,9 @@ use bevy::render::Extract;
 use bevy::render::batching::gpu_preprocessing::{
     GpuPreprocessingMode, GpuPreprocessingSupport, IndirectParametersBuffers,
 };
+use bevy::render::mesh::allocator::MeshAllocator;
 use bevy::render::mesh::{RenderMesh, RenderMeshBufferInfo};
-use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_asset::{ExtractedAssets, RenderAssets};
 use bevy::render::render_phase::ViewBinnedRenderPhases;
 use bevy::render::render_resource::{IndexFormat, WgpuFeatures};
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
@@ -23,10 +24,30 @@ use super::{TerrainChunk, WorldSyncState};
 
 pub(crate) const RENDER_CPU_RING_CAP: usize = 16;
 
-/// 预分配定容的渲染线程帧耗环形槽位，按 `(frame_seq, render_cpu_ns)` 跨线程回填主世界 `TraceRow`。
+/// 渲染线程单帧分段墙钟耗时与 `MeshAllocator` Slab 分配状态快照（零堆分配，按 `frame_seq` 回填）。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RenderCpuSample {
+    pub(crate) frame_seq: u64,
+    pub(crate) render_cpu_ns: u64,
+    pub(crate) extract_enter_ns: u64,
+    pub(crate) render_start_ns: u64,
+    pub(crate) render_end_ns: u64,
+    pub(crate) mesh_alloc_ns: u64,
+    pub(crate) swapchain_acquire_ns: u64,
+    pub(crate) graph_encode_ns: u64,
+    pub(crate) queue_submit_ns: u64,
+    pub(crate) present_ns: u64,
+    pub(crate) slab_count: u32,
+    pub(crate) slabs_bytes: u64,
+    pub(crate) displaced_keys: u32,
+    pub(crate) extracted_mesh_adds: u32,
+    pub(crate) extracted_mesh_removes: u32,
+}
+
+/// 预分配定容的渲染线程帧耗环形槽位，按 `frame_seq` 跨线程回填主世界 `TraceRow` 与基准样本。
 /// 全程零堆分配，容量满时覆盖最旧条目。
 pub(crate) struct RenderCpuRing {
-    entries: [(u64, u64); RENDER_CPU_RING_CAP],
+    entries: [RenderCpuSample; RENDER_CPU_RING_CAP],
     head: usize,
     len: usize,
 }
@@ -34,7 +55,7 @@ pub(crate) struct RenderCpuRing {
 impl Default for RenderCpuRing {
     fn default() -> Self {
         Self {
-            entries: [(0, 0); RENDER_CPU_RING_CAP],
+            entries: [RenderCpuSample::default(); RENDER_CPU_RING_CAP],
             head: 0,
             len: 0,
         }
@@ -42,18 +63,18 @@ impl Default for RenderCpuRing {
 }
 
 impl RenderCpuRing {
-    pub(crate) fn push(&mut self, frame_seq: u64, render_cpu_ns: u64) {
+    pub(crate) fn push(&mut self, sample: RenderCpuSample) {
         if self.len == RENDER_CPU_RING_CAP {
-            self.entries[self.head] = (frame_seq, render_cpu_ns);
+            self.entries[self.head] = sample;
             self.head = (self.head + 1) % RENDER_CPU_RING_CAP;
         } else {
             let tail = (self.head + self.len) % RENDER_CPU_RING_CAP;
-            self.entries[tail] = (frame_seq, render_cpu_ns);
+            self.entries[tail] = sample;
             self.len += 1;
         }
     }
 
-    pub(crate) fn drain_into(&mut self, out: &mut [(u64, u64); RENDER_CPU_RING_CAP]) -> usize {
+    pub(crate) fn drain_into(&mut self, out: &mut [RenderCpuSample; RENDER_CPU_RING_CAP]) -> usize {
         let count = self.len;
         for (i, slot) in out.iter_mut().enumerate().take(count) {
             *slot = self.entries[(self.head + i) % RENDER_CPU_RING_CAP];
@@ -186,23 +207,47 @@ impl RenderTelemetry {
     }
 
     #[inline]
-    pub(crate) fn push_render_cpu_sample(&self, frame_seq: u64, render_cpu_ns: u64) {
-        if frame_seq == 0 {
+    pub(crate) fn push_render_timing_sample(&self, sample: RenderCpuSample) {
+        if sample.frame_seq == 0 {
             return;
         }
         if let Ok(mut ring) = self.render_cpu_ring.lock() {
-            ring.push(frame_seq, render_cpu_ns);
+            ring.push(sample);
         }
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn push_render_cpu_sample(&self, frame_seq: u64, render_cpu_ns: u64) {
+        self.push_render_timing_sample(RenderCpuSample {
+            frame_seq,
+            render_cpu_ns,
+            ..RenderCpuSample::default()
+        });
+    }
+
+    #[inline]
+    pub(crate) fn drain_render_timing_samples(
+        &self,
+        out: &mut [RenderCpuSample; RENDER_CPU_RING_CAP],
+    ) -> usize {
+        self.render_cpu_ring
+            .lock()
+            .map_or(0, |mut ring| ring.drain_into(out))
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(crate) fn drain_render_cpu_samples(
         &self,
         out: &mut [(u64, u64); RENDER_CPU_RING_CAP],
     ) -> usize {
-        self.render_cpu_ring
-            .lock()
-            .map_or(0, |mut ring| ring.drain_into(out))
+        let mut samples = [RenderCpuSample::default(); RENDER_CPU_RING_CAP];
+        let count = self.drain_render_timing_samples(&mut samples);
+        for i in 0..count {
+            out[i] = (samples[i].frame_seq, samples[i].render_cpu_ns);
+        }
+        count
     }
 
     pub fn snapshot(&self) -> RenderSnapshot {
@@ -250,26 +295,143 @@ pub(crate) struct ExtractedTerrainMeshes {
     edit_seq: u64,
     pub(crate) frame_seq: u64,
     pub(crate) world_epoch: u64,
+    pub(crate) extract_enter_ns: u64,
 }
 
 #[derive(Resource, Default)]
-pub(crate) struct RenderCpuFrameTimer(Option<Instant>);
-
-pub(crate) fn mark_render_cpu_start(mut timer: ResMut<RenderCpuFrameTimer>) {
-    timer.0 = Some(Instant::now());
+pub(crate) struct RenderCpuFrameTimer {
+    frame_start: Option<Instant>,
+    render_start_ns: u64,
+    mesh_alloc_start: Option<Instant>,
+    mesh_alloc_ns: u64,
+    swapchain_acquire_start: Option<Instant>,
+    swapchain_acquire_ns: u64,
+    render_system_start: Option<Instant>,
+    graph_begin: Option<Instant>,
+    graph_submit_start: Option<Instant>,
+    graph_submit_end: Option<Instant>,
+    graph_finish: Option<Instant>,
+    render_system_end: Option<Instant>,
+    slab_count: u32,
+    slabs_bytes: u64,
+    displaced_keys: u32,
+    extracted_mesh_adds: u32,
+    extracted_mesh_removes: u32,
 }
 
-/// 量度 `RenderApp` 从 `First` 到 `RenderSystems::PostCleanup` 的调度墙钟耗时（含交换链/呈现等待），
+pub(crate) fn mark_render_cpu_start(
+    mut timer: ResMut<RenderCpuFrameTimer>,
+    telemetry: Option<Res<SharedRenderTelemetry>>,
+) {
+    *timer = RenderCpuFrameTimer {
+        frame_start: Some(Instant::now()),
+        render_start_ns: telemetry.as_deref().map_or(0, |t| t.0.elapsed_ns()),
+        ..RenderCpuFrameTimer::default()
+    };
+}
+
+pub(crate) fn mark_mesh_alloc_start(mut timer: ResMut<RenderCpuFrameTimer>) {
+    timer.mesh_alloc_start = Some(Instant::now());
+}
+
+pub(crate) fn mark_mesh_alloc_end(
+    mut timer: ResMut<RenderCpuFrameTimer>,
+    mesh_allocator: Option<Res<MeshAllocator>>,
+    extracted_meshes: Option<Res<ExtractedAssets<RenderMesh>>>,
+) {
+    if let Some(start) = timer.mesh_alloc_start.take() {
+        timer.mesh_alloc_ns = start.elapsed().as_nanos() as u64;
+    }
+    if let Some(alloc) = mesh_allocator {
+        timer.slab_count = alloc.slab_count() as u32;
+        timer.slabs_bytes = alloc.slabs_size();
+        timer.displaced_keys = alloc.keys_displaced_by_slab_growth().len() as u32;
+    }
+    if let Some(ext) = extracted_meshes {
+        timer.extracted_mesh_adds = ext.extracted.len() as u32;
+        timer.extracted_mesh_removes = ext.removed.len() as u32;
+    }
+}
+
+pub(crate) fn mark_swapchain_acquire_start(mut timer: ResMut<RenderCpuFrameTimer>) {
+    timer.swapchain_acquire_start = Some(Instant::now());
+}
+
+pub(crate) fn mark_swapchain_acquire_end(mut timer: ResMut<RenderCpuFrameTimer>) {
+    if let Some(start) = timer.swapchain_acquire_start.take() {
+        timer.swapchain_acquire_ns = start.elapsed().as_nanos() as u64;
+    }
+}
+
+pub(crate) fn mark_render_system_start(mut timer: ResMut<RenderCpuFrameTimer>) {
+    timer.render_system_start = Some(Instant::now());
+}
+
+pub(crate) fn mark_render_graph_begin(mut timer: ResMut<RenderCpuFrameTimer>) {
+    timer.graph_begin = Some(Instant::now());
+}
+
+pub(crate) fn mark_render_graph_submit_start(mut timer: ResMut<RenderCpuFrameTimer>) {
+    timer.graph_submit_start = Some(Instant::now());
+}
+
+pub(crate) fn mark_render_graph_submit_end(mut timer: ResMut<RenderCpuFrameTimer>) {
+    timer.graph_submit_end = Some(Instant::now());
+}
+
+pub(crate) fn mark_render_graph_finish(mut timer: ResMut<RenderCpuFrameTimer>) {
+    timer.graph_finish = Some(Instant::now());
+}
+
+pub(crate) fn mark_render_system_end(mut timer: ResMut<RenderCpuFrameTimer>) {
+    timer.render_system_end = Some(Instant::now());
+}
+
+/// 量度 `RenderApp` 从 `First` 到 `RenderSystems::PostCleanup` 的调度墙钟耗时（含分项拆分与交换链/呈现等待），
 /// 并按提取帧序号 `frame_seq` 写入定容环形槽位等待主世界按序号回填。
 pub(crate) fn record_render_cpu_end(
     mut timer: ResMut<RenderCpuFrameTimer>,
     extracted: Res<ExtractedTerrainMeshes>,
     telemetry: Res<SharedRenderTelemetry>,
 ) {
-    if let Some(start) = timer.0.take() {
-        telemetry
-            .0
-            .push_render_cpu_sample(extracted.frame_seq, start.elapsed().as_nanos() as u64);
+    if let Some(start) = timer.frame_start.take() {
+        let render_cpu_ns = start.elapsed().as_nanos() as u64;
+        let render_end_ns = telemetry.0.elapsed_ns();
+        let graph_encode_ns = match (
+            timer.graph_begin.or(timer.render_system_start),
+            timer.graph_submit_start,
+        ) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_nanos() as u64,
+            _ => 0,
+        };
+        let queue_submit_ns = match (timer.graph_submit_start, timer.graph_submit_end) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_nanos() as u64,
+            _ => 0,
+        };
+        let present_ns = match (
+            timer.graph_finish.or(timer.graph_submit_end),
+            timer.render_system_end,
+        ) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_nanos() as u64,
+            _ => 0,
+        };
+        telemetry.0.push_render_timing_sample(RenderCpuSample {
+            frame_seq: extracted.frame_seq,
+            render_cpu_ns,
+            extract_enter_ns: extracted.extract_enter_ns,
+            render_start_ns: timer.render_start_ns,
+            render_end_ns,
+            mesh_alloc_ns: timer.mesh_alloc_ns,
+            swapchain_acquire_ns: timer.swapchain_acquire_ns,
+            graph_encode_ns,
+            queue_submit_ns,
+            present_ns,
+            slab_count: timer.slab_count,
+            slabs_bytes: timer.slabs_bytes,
+            displaced_keys: timer.displaced_keys,
+            extracted_mesh_adds: timer.extracted_mesh_adds,
+            extracted_mesh_removes: timer.extracted_mesh_removes,
+        });
     }
 }
 
@@ -280,6 +442,7 @@ pub(super) fn extract_terrain_meshes(
     telemetry: Res<SharedRenderTelemetry>,
     mut extracted: ResMut<ExtractedTerrainMeshes>,
 ) {
+    extracted.extract_enter_ns = telemetry.0.elapsed_ns();
     let collect_inventory = telemetry.0.needs_mesh_inventory();
     extracted.collect_inventory = collect_inventory;
     extracted.meshes.clear();

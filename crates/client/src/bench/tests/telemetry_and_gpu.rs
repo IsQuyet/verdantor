@@ -595,3 +595,125 @@ fn delayed_render_telemetry_leaves_mismatched_steady_csv_batches_empty_instead_o
         "must observe matched (1, 4) batch columns once render telemetry catches up"
     );
 }
+
+#[test]
+fn render_stage_timings_backfill_current_and_prev_frame_into_csv_and_severe_frames() {
+    use crate::world_sync::RenderCpuSample;
+
+    let dir = TempBenchDir::new("render_stage_backfill");
+    let report_path = dir.join("stage_backfill.toml");
+    let outcome = Arc::new(Mutex::new(None));
+    let mut opts = BenchHarnessOpts::fast_render(Some(report_path.clone()));
+    opts.config.warmup_secs = 0.03;
+    opts.config.warmup_min_frames = 2;
+    opts.config.steady_secs = 0.12;
+
+    let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+    let mut steady_ticks = 0_usize;
+    let mut injected_stall_seq: Option<u64> = None;
+
+    for _ in 0..800 {
+        let (stage, phase, cur_seq) = {
+            let r = app.world().resource::<BenchRunner>();
+            (r.current_stage(), r.phase, r.current_frame_seq)
+        };
+        if phase == BenchPhase::Done {
+            break;
+        }
+        let dt = if stage == Some(BenchStage::Steady) && phase == BenchPhase::StableMeasure {
+            steady_ticks += 1;
+            if steady_ticks == 3 {
+                // 在第 3 个 Steady 采样帧之前，为上一帧注入一个 42ms 的渲染线程 Present/Alloc 卡顿样本。
+                let stall_seq = cur_seq;
+                injected_stall_seq = Some(stall_seq);
+                app.world()
+                    .resource::<SharedRenderTelemetry>()
+                    .0
+                    .push_render_timing_sample(RenderCpuSample {
+                        frame_seq: stall_seq,
+                        render_cpu_ns: 42_000_000,
+                        mesh_alloc_ns: 15_000_000,
+                        swapchain_acquire_ns: 3_000_000,
+                        graph_encode_ns: 4_000_000,
+                        queue_submit_ns: 2_000_000,
+                        present_ns: 18_000_000,
+                        slab_count: 4,
+                        slabs_bytes: 16 * 1024 * 1024,
+                        displaced_keys: 12,
+                        extracted_mesh_adds: 7,
+                        extracted_mesh_removes: 3,
+                        ..RenderCpuSample::default()
+                    });
+                55_000_000
+            } else {
+                DT_60
+            }
+        } else {
+            DT_60
+        };
+        step_dt(&mut app, dt);
+    }
+
+    let stall_seq = injected_stall_seq.expect("injected steady stall sample");
+    let out = outcome.lock().unwrap().take().unwrap();
+    assert!(out.is_valid && out.exit_success, "{:?}", out.failure_codes);
+
+    let csv_text = fs::read_to_string(out.raw_samples_path.unwrap()).unwrap();
+    let mut lines = csv_text.lines();
+    let header: Vec<&str> = lines.next().expect("csv header").split(',').collect();
+    let col_idx = |name: &str| {
+        header
+            .iter()
+            .position(|&h| h == name)
+            .unwrap_or_else(|| panic!("missing csv column {name}"))
+    };
+    let idx_seq = col_idx("frame_seq");
+    let idx_rcpu = col_idx("render_cpu_ms");
+    let idx_malloc = col_idx("render_mesh_alloc_ms");
+    let idx_pres = col_idx("render_present_ms");
+    let idx_disp = col_idx("render_displaced_keys");
+    let idx_prev_rcpu = col_idx("prev_render_cpu_ms");
+    let idx_prev_pres = col_idx("prev_render_present_ms");
+
+    let mut matched_cur = false;
+    let mut matched_next_prev = false;
+    for line in lines {
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols.len(), header.len(), "csv row column count mismatch");
+        let seq: u64 = cols[idx_seq].parse().unwrap();
+        if seq == stall_seq {
+            assert_eq!(cols[idx_rcpu], "42.0000");
+            assert_eq!(cols[idx_malloc], "15.0000");
+            assert_eq!(cols[idx_pres], "18.0000");
+            assert_eq!(cols[idx_disp], "12");
+            matched_cur = true;
+        }
+        if seq == stall_seq + 1 {
+            assert_eq!(cols[idx_prev_rcpu], "42.0000");
+            assert_eq!(cols[idx_prev_pres], "18.0000");
+            matched_next_prev = true;
+        }
+    }
+    assert!(
+        matched_cur,
+        "stall frame seq={stall_seq} must backfill render_* columns"
+    );
+    assert!(
+        matched_next_prev,
+        "next frame seq={} must backfill prev_render_* columns",
+        stall_seq + 1
+    );
+
+    let parsed = parse_toml(&report_path);
+    let severe = parsed["stages"]["steady"]["metrics"]["severe_long_frames"]
+        .as_array()
+        .expect("severe_long_frames array");
+    let hit = severe
+        .iter()
+        .find(|f| f["frame_seq"].as_integer() == Some(stall_seq as i64))
+        .expect("severe frame recorded for 55ms stall");
+    assert!((hit["render_cpu_ms"].as_float().unwrap() - 42.0).abs() < 1e-3);
+    assert!((hit["mesh_alloc_ms"].as_float().unwrap() - 15.0).abs() < 1e-3);
+    assert!((hit["present_ms"].as_float().unwrap() - 18.0).abs() < 1e-3);
+    assert_eq!(hit["displaced_keys"].as_integer(), Some(12));
+}
