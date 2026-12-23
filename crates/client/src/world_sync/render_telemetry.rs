@@ -24,10 +24,20 @@ use super::{TerrainChunk, WorldSyncState};
 
 pub(crate) const RENDER_CPU_RING_CAP: usize = 16;
 
-/// 渲染线程单帧分段墙钟耗时与 `MeshAllocator` Slab 分配状态快照（零堆分配，按 `frame_seq` 回填）。
+/// 渲染线程单帧分段墙钟耗时与 `MeshAllocator` Slab 分配状态快照（零堆分配，按 `frame_seq` + `world_epoch` 回填）。
+///
+/// # 口径说明（非可加窗口）
+/// - `render_cpu_ns` 覆盖 `RenderApp` 从 `First` 到 `RenderSystems::PostCleanup` 的完整墙钟区间；
+/// - `mesh_alloc_ns`、`swapchain_acquire_ns`、`graph_encode_ns`、`graph_submit_ns`、`post_graph_tail_ns`
+///   是关键检查点子区间，不含检查点之间其余 `RenderApp` 系统耗时，彼此之和不等于 `render_cpu_ns`；
+/// - `graph_submit_ns` 仅覆盖 `RenderGraphSystems::Submit`（图提交段）；
+/// - `post_graph_tail_ns` 覆盖 `RenderGraphSystems::Finish` 后至 `render_system` 结束的图后尾段
+///   （含 Bevy 读回解析、二次 `queue.submit` 与交换链呈现等）。
+/// - `gpu_geom_bytes` 仅在同帧执行 `collect_render_metrics` 盘点时为 `Some`，缺测为 `None`。
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RenderCpuSample {
     pub(crate) frame_seq: u64,
+    pub(crate) world_epoch: Option<u64>,
     pub(crate) render_cpu_ns: u64,
     pub(crate) extract_enter_ns: u64,
     pub(crate) render_start_ns: u64,
@@ -35,8 +45,9 @@ pub(crate) struct RenderCpuSample {
     pub(crate) mesh_alloc_ns: u64,
     pub(crate) swapchain_acquire_ns: u64,
     pub(crate) graph_encode_ns: u64,
-    pub(crate) queue_submit_ns: u64,
-    pub(crate) present_ns: u64,
+    pub(crate) graph_submit_ns: u64,
+    pub(crate) post_graph_tail_ns: u64,
+    pub(crate) gpu_geom_bytes: Option<u64>,
     pub(crate) slab_count: u32,
     pub(crate) slabs_bytes: u64,
     pub(crate) displaced_keys: u32,
@@ -111,6 +122,8 @@ pub struct RenderTelemetry {
     pub inventory_hud_visible: AtomicBool,
     pub inventory_bench_active: AtomicBool,
     pub inventory_diag_active: AtomicBool,
+    /// 仅在基准/精细剖析启用时置 `true`；默认游戏路径保持 `false` 以避免额外读钟与跨线程时间片开销。
+    pub detailed_profiling_active: AtomicBool,
     pub gpu_geom_bytes_fresh: AtomicBool,
     pub mesh_inventory_passes: AtomicUsize,
     /// 最近一次提交给渲染提取的全局编辑序号（与具体区块网格版本解耦）。
@@ -180,6 +193,18 @@ impl RenderTelemetry {
         if prev && !active && !self.needs_mesh_inventory() {
             self.gpu_geom_bytes_fresh.store(false, Ordering::Release);
         }
+    }
+
+    #[inline]
+    pub fn set_detailed_profiling_active(&self, active: bool) {
+        self.detailed_profiling_active
+            .store(active, Ordering::Release);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn detailed_profiling_active(&self) -> bool {
+        self.detailed_profiling_active.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -312,6 +337,7 @@ pub(crate) struct RenderCpuFrameTimer {
     graph_submit_end: Option<Instant>,
     graph_finish: Option<Instant>,
     render_system_end: Option<Instant>,
+    gpu_geom_bytes: Option<u64>,
     slab_count: u32,
     slabs_bytes: u64,
     displaced_keys: u32,
@@ -323,9 +349,13 @@ pub(crate) fn mark_render_cpu_start(
     mut timer: ResMut<RenderCpuFrameTimer>,
     telemetry: Option<Res<SharedRenderTelemetry>>,
 ) {
+    let render_start_ns = telemetry
+        .as_deref()
+        .filter(|t| t.0.detailed_profiling_active())
+        .map_or(0, |t| t.0.elapsed_ns());
     *timer = RenderCpuFrameTimer {
         frame_start: Some(Instant::now()),
-        render_start_ns: telemetry.as_deref().map_or(0, |t| t.0.elapsed_ns()),
+        render_start_ns,
         ..RenderCpuFrameTimer::default()
     };
 }
@@ -387,8 +417,8 @@ pub(crate) fn mark_render_system_end(mut timer: ResMut<RenderCpuFrameTimer>) {
     timer.render_system_end = Some(Instant::now());
 }
 
-/// 量度 `RenderApp` 从 `First` 到 `RenderSystems::PostCleanup` 的调度墙钟耗时（含分项拆分与交换链/呈现等待），
-/// 并按提取帧序号 `frame_seq` 写入定容环形槽位等待主世界按序号回填。
+/// 量度 `RenderApp` 从 `First` 到 `RenderSystems::PostCleanup` 的调度墙钟耗时（启用精细剖析时附带分段检查点与实测几何字节），
+/// 并按提取帧序号 `frame_seq` + `world_epoch` 写入定容环形槽位等待主世界精确回填。
 pub(crate) fn record_render_cpu_end(
     mut timer: ResMut<RenderCpuFrameTimer>,
     extracted: Res<ExtractedTerrainMeshes>,
@@ -396,7 +426,12 @@ pub(crate) fn record_render_cpu_end(
 ) {
     if let Some(start) = timer.frame_start.take() {
         let render_cpu_ns = start.elapsed().as_nanos() as u64;
-        let render_end_ns = telemetry.0.elapsed_ns();
+        let detailed = telemetry.0.detailed_profiling_active();
+        let render_end_ns = if detailed {
+            telemetry.0.elapsed_ns()
+        } else {
+            0
+        };
         let graph_encode_ns = match (
             timer.graph_begin.or(timer.render_system_start),
             timer.graph_submit_start,
@@ -404,11 +439,11 @@ pub(crate) fn record_render_cpu_end(
             (Some(a), Some(b)) => b.saturating_duration_since(a).as_nanos() as u64,
             _ => 0,
         };
-        let queue_submit_ns = match (timer.graph_submit_start, timer.graph_submit_end) {
+        let graph_submit_ns = match (timer.graph_submit_start, timer.graph_submit_end) {
             (Some(a), Some(b)) => b.saturating_duration_since(a).as_nanos() as u64,
             _ => 0,
         };
-        let present_ns = match (
+        let post_graph_tail_ns = match (
             timer.graph_finish.or(timer.graph_submit_end),
             timer.render_system_end,
         ) {
@@ -417,6 +452,7 @@ pub(crate) fn record_render_cpu_end(
         };
         telemetry.0.push_render_timing_sample(RenderCpuSample {
             frame_seq: extracted.frame_seq,
+            world_epoch: Some(extracted.world_epoch),
             render_cpu_ns,
             extract_enter_ns: extracted.extract_enter_ns,
             render_start_ns: timer.render_start_ns,
@@ -424,8 +460,9 @@ pub(crate) fn record_render_cpu_end(
             mesh_alloc_ns: timer.mesh_alloc_ns,
             swapchain_acquire_ns: timer.swapchain_acquire_ns,
             graph_encode_ns,
-            queue_submit_ns,
-            present_ns,
+            graph_submit_ns,
+            post_graph_tail_ns,
+            gpu_geom_bytes: timer.gpu_geom_bytes,
             slab_count: timer.slab_count,
             slabs_bytes: timer.slabs_bytes,
             displaced_keys: timer.displaced_keys,
@@ -442,7 +479,11 @@ pub(super) fn extract_terrain_meshes(
     telemetry: Res<SharedRenderTelemetry>,
     mut extracted: ResMut<ExtractedTerrainMeshes>,
 ) {
-    extracted.extract_enter_ns = telemetry.0.elapsed_ns();
+    extracted.extract_enter_ns = if telemetry.0.detailed_profiling_active() {
+        telemetry.0.elapsed_ns()
+    } else {
+        0
+    };
     let collect_inventory = telemetry.0.needs_mesh_inventory();
     extracted.collect_inventory = collect_inventory;
     extracted.meshes.clear();
@@ -493,6 +534,7 @@ pub(super) fn collect_render_metrics(
     telemetry: Res<SharedRenderTelemetry>,
     extracted: Res<ExtractedTerrainMeshes>,
     render_meshes: Res<RenderAssets<RenderMesh>>,
+    mut timer: Option<ResMut<RenderCpuFrameTimer>>,
     phases: RenderPhaseMetrics,
 ) {
     if let Some(info) = phases.adapter_info {
@@ -594,6 +636,10 @@ pub(super) fn collect_render_metrics(
         }
         (shadow_phases.len(), batches)
     });
+
+    if let Some(t) = timer.as_deref_mut() {
+        t.gpu_geom_bytes = inventory_sample.map(|(_, geom_bytes)| geom_bytes as u64);
+    }
 
     // 单锁整体发布同一提取帧的全部批次、网格与纪元/帧序号字段，消除跨线程撕裂快照。
     telemetry.0.update_published_metrics(|m| {

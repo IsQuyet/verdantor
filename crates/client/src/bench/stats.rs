@@ -376,7 +376,8 @@ impl PhaseAccum {
                     .and_then(|list| list.iter().find(|ev| ev.frame_index == s.frame_seq));
                 let cur_render = s.render_timing;
                 let prev_render = s.prev_render_timing;
-                let wait_prev_render_ms = prev_render.and_then(|pr| {
+                // Last(RecordFrameEnd) 至上一帧 RenderApp(PostCleanup) 的重叠窗（非可加窗口，可与 bench_last 重叠并包含在 pre_extract 内）。
+                let prev_render_overlap_ms = prev_render.and_then(|pr| {
                     (s.main_end_ns > 0 && pr.render_end_ns > 0).then(|| {
                         pr.render_end_ns.saturating_sub(s.main_end_ns) as f32 / 1_000_000.0
                     })
@@ -385,6 +386,7 @@ impl PhaseAccum {
                     frame_seq: s.frame_seq,
                     timestamp_ns: s.timestamp_ns,
                     frame_ms: s.dt_ms,
+                    diag_first_interval_ms: s.diag_first_interval_ms,
                     diag_spike_seq: matched.map(|ev| ev.frame_index),
                     main_cpu_ms: matched.map(|ev| ev.main_cpu_ms).or(s.diag_main_cpu_ms),
                     render_cpu_ms: matched
@@ -392,15 +394,17 @@ impl PhaseAccum {
                         .or_else(|| cur_render.map(|r| r.render_cpu_ns as f32 / 1_000_000.0)),
                     gpu_pass_ms: matched
                         .and_then(|ev| ev.gpu_pass_ms)
-                        .or_else(|| s.gpu_timing.map(|g| g.gpu_pass_ms)),
+                        .or_else(|| s.gpu_timing.and_then(|g| g.gpu_pass_ms)),
                     main_update_ms: s.diag_main_update_ms,
                     main_post_update_ms: s.diag_main_post_update_ms,
                     prev_render_cpu_ms: prev_render.map(|r| r.render_cpu_ns as f32 / 1_000_000.0),
-                    wait_prev_render_ms,
+                    prev_render_overlap_ms,
                     mesh_alloc_ms: cur_render.map(|r| r.mesh_alloc_ns as f32 / 1_000_000.0),
                     swapchain_acquire_ms: cur_render
                         .map(|r| r.swapchain_acquire_ns as f32 / 1_000_000.0),
-                    present_ms: cur_render.map(|r| r.present_ns as f32 / 1_000_000.0),
+                    graph_submit_ms: cur_render.map(|r| r.graph_submit_ns as f32 / 1_000_000.0),
+                    post_graph_tail_ms: cur_render
+                        .map(|r| r.post_graph_tail_ns as f32 / 1_000_000.0),
                     displaced_keys: cur_render.map(|r| r.displaced_keys),
                     stream_poll_ms: Some(s.sync_profile.stream_poll_ms),
                     pack_install_ms: Some(s.sync_profile.pack_install_ms),

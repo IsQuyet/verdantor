@@ -345,11 +345,11 @@ pub(crate) fn collect_fresh_gpu_pass_batch(
 pub(crate) struct GpuPassSample {
     pub(crate) frame_seq: Option<u64>,
     pub(crate) gpu_pass_ms: f32,
-    pub(crate) main_opaque_ms: f32,
-    pub(crate) depth_prepass_ms: f32,
-    pub(crate) shadow_ms: f32,
-    pub(crate) post_ui_ms: f32,
-    pub(crate) other_ms: f32,
+    pub(crate) main_opaque_ms: Option<f32>,
+    pub(crate) depth_prepass_ms: Option<f32>,
+    pub(crate) shadow_ms: Option<f32>,
+    pub(crate) post_ui_ms: Option<f32>,
+    pub(crate) other_ms: Option<f32>,
 }
 
 #[cfg(any(feature = "gpu-timing", test))]
@@ -423,11 +423,11 @@ pub(super) fn collect_fresh_gpu_pass_samples(
     for batch_time in fresh_times {
         *last_batch_time = Some(batch_time);
         let mut sum = 0.0_f64;
-        let mut main_opaque = 0.0_f64;
-        let mut depth_prepass = 0.0_f64;
-        let mut shadow = 0.0_f64;
-        let mut post_ui = 0.0_f64;
-        let mut other = 0.0_f64;
+        let mut main_opaque: Option<f64> = None;
+        let mut depth_prepass: Option<f64> = None;
+        let mut shadow: Option<f64> = None;
+        let mut post_ui: Option<f64> = None;
+        let mut other: Option<f64> = None;
         let mut any = false;
         for diag in store.iter() {
             if !is_top_level_gpu_pass_diag(diag) {
@@ -440,11 +440,11 @@ pub(super) fn collect_fresh_gpu_pass_samples(
                 if m.time == batch_time && m.value.is_finite() && m.value >= 0.0 {
                     sum += m.value;
                     match bucket {
-                        GpuPassBucket::MainOpaque3d => main_opaque += m.value,
-                        GpuPassBucket::DepthPrepass => depth_prepass += m.value,
-                        GpuPassBucket::Shadow => shadow += m.value,
-                        GpuPassBucket::PostProcessUi => post_ui += m.value,
-                        GpuPassBucket::Other => other += m.value,
+                        GpuPassBucket::MainOpaque3d => add_opt_ms(&mut main_opaque, m.value),
+                        GpuPassBucket::DepthPrepass => add_opt_ms(&mut depth_prepass, m.value),
+                        GpuPassBucket::Shadow => add_opt_ms(&mut shadow, m.value),
+                        GpuPassBucket::PostProcessUi => add_opt_ms(&mut post_ui, m.value),
+                        GpuPassBucket::Other => add_opt_ms(&mut other, m.value),
                     }
                     any = true;
                 }
@@ -454,11 +454,11 @@ pub(super) fn collect_fresh_gpu_pass_samples(
             out.push(GpuPassSample {
                 frame_seq: read_gpu_frame_seq_at(store, batch_time),
                 gpu_pass_ms: sum as f32,
-                main_opaque_ms: main_opaque as f32,
-                depth_prepass_ms: depth_prepass as f32,
-                shadow_ms: shadow as f32,
-                post_ui_ms: post_ui as f32,
-                other_ms: other as f32,
+                main_opaque_ms: main_opaque.map(|v| v as f32),
+                depth_prepass_ms: depth_prepass.map(|v| v as f32),
+                shadow_ms: shadow.map(|v| v as f32),
+                post_ui_ms: post_ui.map(|v| v as f32),
+                other_ms: other.map(|v| v as f32),
             });
         }
     }

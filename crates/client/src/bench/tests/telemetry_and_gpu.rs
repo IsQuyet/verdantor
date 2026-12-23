@@ -606,16 +606,34 @@ fn render_stage_timings_backfill_current_and_prev_frame_into_csv_and_severe_fram
     let mut opts = BenchHarnessOpts::fast_render(Some(report_path.clone()));
     opts.config.warmup_secs = 0.03;
     opts.config.warmup_min_frames = 2;
-    opts.config.steady_secs = 0.12;
+    opts.config.steady_secs = 0.14;
 
     let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+    assert!(
+        app.world()
+            .resource::<SharedRenderTelemetry>()
+            .0
+            .detailed_profiling_active()
+    );
+    assert!(
+        app.world()
+            .resource::<WorldSyncState>()
+            .detailed_profiling()
+    );
+
     let mut steady_ticks = 0_usize;
     let mut injected_stall_seq: Option<u64> = None;
 
     for _ in 0..800 {
-        let (stage, phase, cur_seq) = {
+        let (stage, phase, cur_seq, cur_epoch) = {
             let r = app.world().resource::<BenchRunner>();
-            (r.current_stage(), r.phase, r.current_frame_seq)
+            let sync = app.world().resource::<WorldSyncState>();
+            (
+                r.current_stage(),
+                r.phase,
+                r.current_frame_seq,
+                sync.world_epoch(),
+            )
         };
         if phase == BenchPhase::Done {
             break;
@@ -623,27 +641,35 @@ fn render_stage_timings_backfill_current_and_prev_frame_into_csv_and_severe_fram
         let dt = if stage == Some(BenchStage::Steady) && phase == BenchPhase::StableMeasure {
             steady_ticks += 1;
             if steady_ticks == 3 {
-                // 在第 3 个 Steady 采样帧之前，为上一帧注入一个 42ms 的渲染线程 Present/Alloc 卡顿样本。
+                // 在第 3 个 Steady 采样帧之前，为同纪元帧注入 42ms 渲染分段与 12 MiB 实测几何字节，
+                // 同时为 stall_seq + 2 注入错误纪元样本以验证跨纪元严格隔离（缺测留空）。
                 let stall_seq = cur_seq;
                 injected_stall_seq = Some(stall_seq);
-                app.world()
-                    .resource::<SharedRenderTelemetry>()
-                    .0
-                    .push_render_timing_sample(RenderCpuSample {
-                        frame_seq: stall_seq,
-                        render_cpu_ns: 42_000_000,
-                        mesh_alloc_ns: 15_000_000,
-                        swapchain_acquire_ns: 3_000_000,
-                        graph_encode_ns: 4_000_000,
-                        queue_submit_ns: 2_000_000,
-                        present_ns: 18_000_000,
-                        slab_count: 4,
-                        slabs_bytes: 16 * 1024 * 1024,
-                        displaced_keys: 12,
-                        extracted_mesh_adds: 7,
-                        extracted_mesh_removes: 3,
-                        ..RenderCpuSample::default()
-                    });
+                let tel = &app.world().resource::<SharedRenderTelemetry>().0;
+                tel.push_render_timing_sample(RenderCpuSample {
+                    frame_seq: stall_seq,
+                    world_epoch: Some(cur_epoch),
+                    render_cpu_ns: 42_000_000,
+                    mesh_alloc_ns: 15_000_000,
+                    swapchain_acquire_ns: 3_000_000,
+                    graph_encode_ns: 4_000_000,
+                    graph_submit_ns: 2_000_000,
+                    post_graph_tail_ns: 18_000_000,
+                    gpu_geom_bytes: Some(12 * 1024 * 1024),
+                    slab_count: 4,
+                    slabs_bytes: 16 * 1024 * 1024,
+                    displaced_keys: 12,
+                    extracted_mesh_adds: 7,
+                    extracted_mesh_removes: 3,
+                    ..RenderCpuSample::default()
+                });
+                tel.push_render_timing_sample(RenderCpuSample {
+                    frame_seq: stall_seq + 2,
+                    world_epoch: Some(cur_epoch.wrapping_add(99)),
+                    render_cpu_ns: 99_000_000,
+                    gpu_geom_bytes: Some(999 * 1024 * 1024),
+                    ..RenderCpuSample::default()
+                });
                 55_000_000
             } else {
                 DT_60
@@ -667,41 +693,88 @@ fn render_stage_timings_backfill_current_and_prev_frame_into_csv_and_severe_fram
             .position(|&h| h == name)
             .unwrap_or_else(|| panic!("missing csv column {name}"))
     };
+    assert!(
+        !header.contains(&"wait_prev_render_ms") && !header.contains(&"render_present_ms"),
+        "deprecated ambiguous column names must be replaced"
+    );
     let idx_seq = col_idx("frame_seq");
+    let idx_overlap = col_idx("prev_render_overlap_ms");
+    let idx_geom = col_idx("gpu_geom_mib");
+    let idx_geom_est = col_idx("gpu_geom_est_mib");
     let idx_rcpu = col_idx("render_cpu_ms");
     let idx_malloc = col_idx("render_mesh_alloc_ms");
-    let idx_pres = col_idx("render_present_ms");
+    let idx_gsub = col_idx("render_graph_submit_ms");
+    let idx_tail = col_idx("render_post_graph_tail_ms");
     let idx_disp = col_idx("render_displaced_keys");
     let idx_prev_rcpu = col_idx("prev_render_cpu_ms");
-    let idx_prev_pres = col_idx("prev_render_present_ms");
+    let idx_prev_gsub = col_idx("prev_render_graph_submit_ms");
+    let idx_prev_tail = col_idx("prev_render_post_graph_tail_ms");
+    let idx_gpu_pass = col_idx("gpu_pass_ms");
+    let idx_gpu_other = col_idx("gpu_other_ms");
 
     let mut matched_cur = false;
     let mut matched_next_prev = false;
+    let mut verified_wrong_epoch_rejected = false;
     for line in lines {
         let cols: Vec<&str> = line.split(',').collect();
         assert_eq!(cols.len(), header.len(), "csv row column count mismatch");
         let seq: u64 = cols[idx_seq].parse().unwrap();
+        // 无头测试未实测 GPU 耗时，必须保留为空而非输出 0。
+        assert!(
+            cols[idx_gpu_pass].is_empty() && cols[idx_gpu_other].is_empty(),
+            "unmeasured GPU columns must stay empty, got ({:?}, {:?})",
+            cols[idx_gpu_pass],
+            cols[idx_gpu_other]
+        );
+        assert!(
+            !cols[idx_geom_est].is_empty(),
+            "gpu_geom_est_mib must record main-world estimate separately"
+        );
         if seq == stall_seq {
+            assert_eq!(cols[idx_geom], "12.000");
             assert_eq!(cols[idx_rcpu], "42.0000");
             assert_eq!(cols[idx_malloc], "15.0000");
-            assert_eq!(cols[idx_pres], "18.0000");
+            assert_eq!(cols[idx_gsub], "2.0000");
+            assert_eq!(cols[idx_tail], "18.0000");
             assert_eq!(cols[idx_disp], "12");
+            let _ = cols[idx_overlap];
             matched_cur = true;
         }
         if seq == stall_seq + 1 {
             assert_eq!(cols[idx_prev_rcpu], "42.0000");
-            assert_eq!(cols[idx_prev_pres], "18.0000");
+            assert_eq!(cols[idx_prev_gsub], "2.0000");
+            assert_eq!(cols[idx_prev_tail], "18.0000");
+            assert!(
+                cols[idx_geom].is_empty(),
+                "next frame without measured inventory must leave gpu_geom_mib empty (no 1-frame lag), got {:?}",
+                cols[idx_geom]
+            );
             matched_next_prev = true;
+        }
+        if seq == stall_seq + 2 {
+            assert!(
+                cols[idx_rcpu].is_empty() && cols[idx_geom].is_empty(),
+                "wrong-epoch render sample must be rejected on seq={}, got ({:?}, {:?})",
+                seq,
+                cols[idx_rcpu],
+                cols[idx_geom]
+            );
+            verified_wrong_epoch_rejected = true;
         }
     }
     assert!(
         matched_cur,
-        "stall frame seq={stall_seq} must backfill render_* columns"
+        "stall frame seq={stall_seq} must backfill render_* and gpu_geom_mib columns"
     );
     assert!(
         matched_next_prev,
-        "next frame seq={} must backfill prev_render_* columns",
+        "next frame seq={} must backfill prev_render_* columns without lagging gpu_geom_mib",
         stall_seq + 1
+    );
+    assert!(
+        verified_wrong_epoch_rejected,
+        "wrong-epoch sample on seq={} must be rejected",
+        stall_seq + 2
     );
 
     let parsed = parse_toml(&report_path);
@@ -712,8 +785,82 @@ fn render_stage_timings_backfill_current_and_prev_frame_into_csv_and_severe_fram
         .iter()
         .find(|f| f["frame_seq"].as_integer() == Some(stall_seq as i64))
         .expect("severe frame recorded for 55ms stall");
+    assert!(
+        hit.get("diag_first_interval_ms")
+            .and_then(world::toml::Value::as_float)
+            .is_some(),
+        "severe_long_frames must expose First->First diag_first_interval_ms alongside Move->Move frame_ms"
+    );
     assert!((hit["render_cpu_ms"].as_float().unwrap() - 42.0).abs() < 1e-3);
     assert!((hit["mesh_alloc_ms"].as_float().unwrap() - 15.0).abs() < 1e-3);
-    assert!((hit["present_ms"].as_float().unwrap() - 18.0).abs() < 1e-3);
+    assert!((hit["graph_submit_ms"].as_float().unwrap() - 2.0).abs() < 1e-3);
+    assert!((hit["post_graph_tail_ms"].as_float().unwrap() - 18.0).abs() < 1e-3);
     assert_eq!(hit["displaced_keys"].as_integer(), Some(12));
+    assert!(hit.get("wait_prev_render_ms").is_none());
+    assert!(hit.get("present_ms").is_none());
+}
+
+#[test]
+fn default_world_sync_leaves_detailed_profiling_disabled_until_bench_enables_it() {
+    use bevy::app::SubApp;
+    use bevy::render::renderer::RenderGraph;
+
+    let mut app = App::new();
+    app.insert_sub_app(RenderApp, SubApp::new());
+    app.add_plugins(crate::world_sync::WorldSyncPlugin {
+        burst_load_budget: false,
+        lod_max: 0,
+        load_initial_world: false,
+        storage: None,
+        content: ContentRegistry::builtin_core_arc(),
+    });
+
+    {
+        let render_app = app.get_sub_app(RenderApp).expect("RenderApp present");
+        let schedules = render_app.world().resource::<Schedules>();
+        assert!(
+            schedules.get(RenderGraph).is_none(),
+            "WorldSyncPlugin must not register detailed RenderGraph probe systems in default gameplay"
+        );
+    }
+
+    app.add_plugins(crate::diagnostics::DiagnosticsPlugin);
+    assert!(
+        !app.world()
+            .resource::<SharedRenderTelemetry>()
+            .0
+            .detailed_profiling_active(),
+        "default gameplay path must leave detailed render profiling disabled"
+    );
+    assert!(
+        !app.world()
+            .resource::<WorldSyncState>()
+            .detailed_profiling(),
+        "default gameplay path must leave detailed world_sync profiling disabled"
+    );
+
+    app.add_plugins(BenchPlugin {
+        config: BenchConfig::for_suite(BenchSuite::Render, 0, None),
+        content: ContentRegistry::builtin_core_arc(),
+        outcome: Arc::new(Mutex::new(None)),
+    });
+    assert!(
+        app.world()
+            .resource::<SharedRenderTelemetry>()
+            .0
+            .detailed_profiling_active()
+    );
+    assert!(
+        app.world()
+            .resource::<WorldSyncState>()
+            .detailed_profiling()
+    );
+    {
+        let render_app = app.get_sub_app(RenderApp).expect("RenderApp present");
+        let schedules = render_app.world().resource::<Schedules>();
+        assert!(
+            schedules.get(RenderGraph).is_some(),
+            "BenchPlugin must register detailed RenderGraph probe systems"
+        );
+    }
 }

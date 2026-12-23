@@ -487,17 +487,18 @@ impl BenchRunner {
                 0.0
             }
         };
+        let world_epoch = ctx.sync.world_epoch();
         let exact_render_match = render_snapshot_matches_exact_frame(
             ctx.render,
             ctx.has_render_app,
             frame_seq,
-            ctx.sync.world_epoch(),
+            world_epoch,
         );
         let render_timing = self
             .recent_render_by_seq
             .iter()
             .rev()
-            .find(|r| r.frame_seq == frame_seq)
+            .find(|r| r.frame_seq == frame_seq && r.world_epoch.is_none_or(|e| e == world_epoch))
             .copied();
         let prev_seq = frame_seq.saturating_sub(1);
         let prev_render_timing = (prev_seq > 0)
@@ -505,7 +506,9 @@ impl BenchRunner {
                 self.recent_render_by_seq
                     .iter()
                     .rev()
-                    .find(|r| r.frame_seq == prev_seq)
+                    .find(|r| {
+                        r.frame_seq == prev_seq && r.world_epoch.is_none_or(|e| e == world_epoch)
+                    })
                     .copied()
             })
             .flatten();
@@ -514,6 +517,7 @@ impl BenchRunner {
             phase,
             lap,
             frame_seq,
+            world_epoch,
             diag_completed_seq: ctx
                 .main_timer
                 .and_then(MainCpuFrameTimer::last_completed_seq),
@@ -533,10 +537,10 @@ impl BenchRunner {
             shadow_batches: exact_render_match.then_some(ctx.render.shadow_batches),
             diag_main_update_ms: ctx
                 .main_timer
-                .map(MainCpuFrameTimer::last_completed_update_ms),
+                .and_then(MainCpuFrameTimer::last_completed_update_ms),
             diag_main_post_update_ms: ctx
                 .main_timer
-                .map(MainCpuFrameTimer::last_completed_post_update_ms),
+                .and_then(MainCpuFrameTimer::last_completed_post_update_ms),
             main_end_ns: ctx
                 .main_timer
                 .map_or(0, MainCpuFrameTimer::last_main_end_telemetry_ns),
@@ -544,7 +548,7 @@ impl BenchRunner {
                 .main_timer
                 .map_or(0, MainCpuFrameTimer::last_first_next_telemetry_ns),
             bench_last_ms: self.last_step_benchmark_ms,
-            gpu_geom_bytes: ctx.gpu_geom_bytes,
+            resident_gpu_bytes_est: ctx.resident_gpu_bytes_est,
             sync_profile: ctx.sync.last_frame_profile(),
             render_timing,
             prev_render_timing,
@@ -569,9 +573,10 @@ impl BenchRunner {
             self.recent_render_by_seq.push_back(sample);
             let next_seq = sample.frame_seq.saturating_add(1);
             for row in self.raw_samples.iter_mut().rev().take(128) {
-                if row.frame_seq == sample.frame_seq {
+                let epoch_matches = sample.world_epoch.is_none_or(|e| e == row.world_epoch);
+                if row.frame_seq == sample.frame_seq && epoch_matches {
                     row.render_timing = Some(sample);
-                } else if row.frame_seq == next_seq {
+                } else if row.frame_seq == next_seq && epoch_matches {
                     row.prev_render_timing = Some(sample);
                 } else if row.frame_seq < sample.frame_seq {
                     break;
@@ -590,7 +595,7 @@ impl BenchRunner {
                     continue;
                 };
                 let timing = FrameGpuTiming {
-                    gpu_pass_ms: sample.gpu_pass_ms,
+                    gpu_pass_ms: Some(sample.gpu_pass_ms),
                     main_opaque_ms: sample.main_opaque_ms,
                     depth_prepass_ms: sample.depth_prepass_ms,
                     shadow_ms: sample.shadow_ms,
@@ -649,5 +654,5 @@ pub(super) struct MoveSampleCtx<'a> {
     pub(super) sync: &'a WorldSyncState,
     pub(super) render: &'a RenderSnapshot,
     pub(super) has_render_app: bool,
-    pub(super) gpu_geom_bytes: usize,
+    pub(super) resident_gpu_bytes_est: usize,
 }

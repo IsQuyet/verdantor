@@ -126,7 +126,10 @@ pub(super) fn drive_world_streaming(
     };
 
     let frame_start = Instant::now();
-    sync.frame_profile_accum = SyncFrameProfileAccum::default();
+    let profiling = sync.detailed_profiling;
+    if profiling {
+        sync.frame_profile_accum = SyncFrameProfileAccum::default();
+    }
     let pack_backlog =
         sync.pending_pack.len() + sync.in_flight_pack.len() + sync.pending_install.len();
     let (gen_limit, mesh_limit) =
@@ -169,12 +172,15 @@ pub(super) fn drive_world_streaming(
     sync.last_stats = streamer.stats();
     sync.last_storage_stats = streamer.storage_stats();
     sync.streamer_idle = streamer.is_idle();
-    let after_streamer_poll = Instant::now();
-    let poll_streamer_ms = after_streamer_poll.duration_since(after_view).as_secs_f32() * 1000.0;
+    let poll_streamer_ms = if profiling {
+        Instant::now().duration_since(after_view).as_secs_f32() * 1000.0
+    } else {
+        0.0
+    };
 
     let mut poll_light_ns = 0_u64;
     if let Some(lv) = env.light_volume.as_deref_mut() {
-        let light_t0 = Instant::now();
+        let light_t0 = profiling.then(Instant::now);
         lv.sync_window(focus, streamer);
         let params = lv.uniform_params(env.camera_state.anchor);
         if sync.last_light_vol_params != Some(params) {
@@ -183,32 +189,42 @@ pub(super) fn drive_world_streaming(
             }
             sync.last_light_vol_params = Some(params);
         }
-        poll_light_ns = poll_light_ns.saturating_add(light_t0.elapsed().as_nanos() as u64);
+        if let Some(t0) = light_t0 {
+            poll_light_ns = poll_light_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
     }
 
-    sync.frame_profile_accum.events_drained = events.len() as u32;
+    if profiling {
+        sync.frame_profile_accum.events_drained = events.len() as u32;
+    }
     for ev in events.drain(..) {
         match ev {
             WorldEvent::LightUpdated(tile) => {
-                let light_t0 = Instant::now();
+                let light_t0 = profiling.then(Instant::now);
                 sync.apply_light_tile_state(&tile, &mut commands, env.light_volume.as_deref_mut());
-                poll_light_ns = poll_light_ns.saturating_add(light_t0.elapsed().as_nanos() as u64);
+                if let Some(t0) = light_t0 {
+                    poll_light_ns = poll_light_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                }
             }
             WorldEvent::LightUnloaded(coord) => {
-                let light_t0 = Instant::now();
+                let light_t0 = profiling.then(Instant::now);
                 sync.l0_skylight.remove(&coord);
                 if let Some(lv) = env.light_volume.as_deref_mut() {
                     lv.apply_light_unload(coord);
                 }
-                poll_light_ns = poll_light_ns.saturating_add(light_t0.elapsed().as_nanos() as u64);
+                if let Some(t0) = light_t0 {
+                    poll_light_ns = poll_light_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                }
             }
             other => sync.apply_world_event(other),
         }
     }
     if let Some(lv) = env.light_volume.as_deref_mut() {
-        let light_t0 = Instant::now();
+        let light_t0 = profiling.then(Instant::now);
         lv.flush_to_render_queue();
-        poll_light_ns = poll_light_ns.saturating_add(light_t0.elapsed().as_nanos() as u64);
+        if let Some(t0) = light_t0 {
+            poll_light_ns = poll_light_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
     }
     sync.events = events;
     let after_poll = Instant::now();
@@ -279,16 +295,10 @@ pub(super) fn drive_world_streaming(
                 .detach();
         }
     }
-    let after_pack_dispatch = Instant::now();
-    let pack_recv_dispatch_ms =
-        after_pack_dispatch.duration_since(after_poll).as_secs_f32() * 1000.0;
+    let after_pack_dispatch = profiling.then(Instant::now);
 
     sync.flush_pending_despawns(&mut commands, &mut meshes, frame_start);
-    let after_flush_despawns = Instant::now();
-    let flush_despawns_ms = after_flush_despawns
-        .duration_since(after_pack_dispatch)
-        .as_secs_f32()
-        * 1000.0;
+    let after_flush_despawns = profiling.then(Instant::now);
 
     sync.install_ready_meshes(
         &mut commands,
@@ -299,57 +309,64 @@ pub(super) fn drive_world_streaming(
         frame_start,
     );
     let after_install = Instant::now();
-    let install_ready_ms = after_install
-        .duration_since(after_flush_despawns)
-        .as_secs_f32()
-        * 1000.0;
     sync.last_pack_install_ms = after_install.duration_since(after_poll).as_secs_f32() * 1000.0;
 
-    let acc = sync.frame_profile_accum;
-    sync.last_frame_profile = SyncFrameProfile {
-        stream_view_ms: sync.last_stream_view_ms,
-        stream_poll_ms: sync.last_stream_poll_ms,
-        poll_streamer_ms,
-        poll_light_ms: poll_light_ns as f32 / 1_000_000.0,
-        poll_swap_merge_ms: acc.poll_swap_merge_ns as f32 / 1_000_000.0,
-        poll_other_events_ms: acc.poll_other_events_ns as f32 / 1_000_000.0,
-        pack_install_ms: sync.last_pack_install_ms,
-        pack_recv_dispatch_ms,
-        flush_despawns_ms,
-        install_ready_ms,
-        commit_swap_ms: acc.commit_swap_ns as f32 / 1_000_000.0,
-        install_standalone_ms: acc.install_standalone_ns as f32 / 1_000_000.0,
-        hide_cmd_ms: acc.hide_cmd_ns as f32 / 1_000_000.0,
-        despawn_cmd_ms: acc.despawn_cmd_ns as f32 / 1_000_000.0,
-        mesh_remove_ms: acc.mesh_remove_ns as f32 / 1_000_000.0,
-        mesh_add_spawn_ms: acc.mesh_add_spawn_ns as f32 / 1_000_000.0,
-        overlap_flush_ms: acc.overlap_flush_ns as f32 / 1_000_000.0,
-        gpu_lru_ops_ms: acc.gpu_lru_ops_ns as f32 / 1_000_000.0,
-        events_drained: acc.events_drained,
-        swap_batches_received: acc.swap_batches_received,
-        swap_batches_merged: acc.swap_batches_merged,
-        swap_overlap_scans: acc.swap_overlap_scans,
-        logical_unloads_req: acc.logical_unloads_req,
-        logical_unloads_installed: acc.logical_unloads_installed,
-        swap_batches_committed: acc.swap_batches_committed,
-        chunks_installed_fresh: acc.chunks_installed_fresh,
-        chunks_installed_restored: acc.chunks_installed_restored,
-        gpu_lru_parked: acc.gpu_lru_parked,
-        gpu_lru_evicted: acc.gpu_lru_evicted,
-        entities_hidden: acc.entities_hidden,
-        entities_despawned_queued: acc.entities_despawned_queued,
-        entities_despawned_immediate: acc.entities_despawned_immediate,
-        meshes_removed: acc.meshes_removed,
-        pending_swaps_len: sync.pending_swaps.len() as u32,
-        coord_to_swap_len: sync.coord_to_swap.len() as u32,
-        gpu_lru_len: sync.gpu_lru.entries.len() as u32,
-        pending_hide_len: sync.pending_hide.len() as u32,
-        pending_despawn_len: sync.pending_despawn.len() as u32,
-        superseded: sync.pending_swap_unloads as u32,
-        pending_pack_len: sync.pending_pack.len() as u32,
-        in_flight_pack_len: sync.in_flight_pack.len() as u32,
-        pending_install_len: sync.pending_install.len() as u32,
-    };
+    if profiling {
+        let pack_recv_dispatch_ms = after_pack_dispatch
+            .map_or(0.0, |t| t.duration_since(after_poll).as_secs_f32() * 1000.0);
+        let flush_despawns_ms = match (after_pack_dispatch, after_flush_despawns) {
+            (Some(a), Some(b)) => b.duration_since(a).as_secs_f32() * 1000.0,
+            _ => 0.0,
+        };
+        let install_ready_ms = after_flush_despawns.map_or(0.0, |t| {
+            after_install.duration_since(t).as_secs_f32() * 1000.0
+        });
+        let acc = sync.frame_profile_accum;
+        sync.last_frame_profile = SyncFrameProfile {
+            stream_view_ms: sync.last_stream_view_ms,
+            stream_poll_ms: sync.last_stream_poll_ms,
+            poll_streamer_ms,
+            poll_light_ms: poll_light_ns as f32 / 1_000_000.0,
+            poll_swap_merge_ms: acc.poll_swap_merge_ns as f32 / 1_000_000.0,
+            poll_other_events_ms: acc.poll_other_events_ns as f32 / 1_000_000.0,
+            pack_install_ms: sync.last_pack_install_ms,
+            pack_recv_dispatch_ms,
+            flush_despawns_ms,
+            install_ready_ms,
+            commit_swap_ms: acc.commit_swap_ns as f32 / 1_000_000.0,
+            install_standalone_ms: acc.install_standalone_ns as f32 / 1_000_000.0,
+            hide_cmd_ms: acc.hide_cmd_ns as f32 / 1_000_000.0,
+            despawn_cmd_ms: acc.despawn_cmd_ns as f32 / 1_000_000.0,
+            mesh_remove_ms: acc.mesh_remove_ns as f32 / 1_000_000.0,
+            mesh_add_spawn_ms: acc.mesh_add_spawn_ns as f32 / 1_000_000.0,
+            overlap_flush_ms: acc.overlap_flush_ns as f32 / 1_000_000.0,
+            gpu_lru_ops_ms: acc.gpu_lru_ops_ns as f32 / 1_000_000.0,
+            events_drained: acc.events_drained,
+            swap_batches_received: acc.swap_batches_received,
+            swap_batches_merged: acc.swap_batches_merged,
+            swap_overlap_scans: acc.swap_overlap_scans,
+            logical_unloads_req: acc.logical_unloads_req,
+            logical_unloads_installed: acc.logical_unloads_installed,
+            swap_batches_committed: acc.swap_batches_committed,
+            chunks_installed_fresh: acc.chunks_installed_fresh,
+            chunks_installed_restored: acc.chunks_installed_restored,
+            gpu_lru_parked: acc.gpu_lru_parked,
+            gpu_lru_evicted: acc.gpu_lru_evicted,
+            entities_hidden: acc.entities_hidden,
+            entities_despawned_queued: acc.entities_despawned_queued,
+            entities_despawned_immediate: acc.entities_despawned_immediate,
+            meshes_removed: acc.meshes_removed,
+            pending_swaps_len: sync.pending_swaps.len() as u32,
+            coord_to_swap_len: sync.coord_to_swap.len() as u32,
+            gpu_lru_len: sync.gpu_lru.entries.len() as u32,
+            pending_hide_len: sync.pending_hide.len() as u32,
+            pending_despawn_len: sync.pending_despawn.len() as u32,
+            superseded: sync.pending_swap_unloads as u32,
+            pending_pack_len: sync.pending_pack.len() as u32,
+            in_flight_pack_len: sync.in_flight_pack.len() as u32,
+            pending_install_len: sync.pending_install.len() as u32,
+        };
+    }
 }
 
 impl WorldSyncState {
@@ -445,18 +462,21 @@ impl WorldSyncState {
     }
 
     pub(super) fn apply_world_event(&mut self, ev: WorldEvent) {
+        let profiling = self.detailed_profiling;
         match ev {
             WorldEvent::MeshReady { coord, geometry } => {
-                let ev_t0 = Instant::now();
-                if self.has_overlapping_pending_swap_counted(coord) {
+                let ev_t0 = profiling.then(Instant::now);
+                if self.has_overlapping_pending_swap_profiled(coord) {
                     self.apply_swap_batch(MeshSwapBatch {
                         install: vec![(coord, geometry)],
                         unload: Vec::new(),
                     });
-                    self.frame_profile_accum.poll_swap_merge_ns = self
-                        .frame_profile_accum
-                        .poll_swap_merge_ns
-                        .saturating_add(ev_t0.elapsed().as_nanos() as u64);
+                    if let Some(t0) = ev_t0 {
+                        self.frame_profile_accum.poll_swap_merge_ns = self
+                            .frame_profile_accum
+                            .poll_swap_merge_ns
+                            .saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                     return;
                 }
                 self.cancel_pending_pack(coord);
@@ -465,18 +485,20 @@ impl WorldSyncState {
                     self.retire_live_chunk(coord);
                 } else {
                     let mut evicted = Vec::new();
-                    let lru_t0 = Instant::now();
+                    let lru_t0 = profiling.then(Instant::now);
                     let hit = self
                         .gpu_lru
                         .try_take_matching(coord, &geometry, &mut evicted);
-                    self.frame_profile_accum.gpu_lru_ops_ns = self
-                        .frame_profile_accum
-                        .gpu_lru_ops_ns
-                        .saturating_add(lru_t0.elapsed().as_nanos() as u64);
-                    self.frame_profile_accum.gpu_lru_evicted = self
-                        .frame_profile_accum
-                        .gpu_lru_evicted
-                        .saturating_add(evicted.len() as u32);
+                    if let Some(t0) = lru_t0 {
+                        self.frame_profile_accum.gpu_lru_ops_ns = self
+                            .frame_profile_accum
+                            .gpu_lru_ops_ns
+                            .saturating_add(t0.elapsed().as_nanos() as u64);
+                        self.frame_profile_accum.gpu_lru_evicted = self
+                            .frame_profile_accum
+                            .gpu_lru_evicted
+                            .saturating_add(evicted.len() as u32);
+                    }
                     for (ev_coord, old) in evicted {
                         self.push_raw_pending_despawn(ev_coord, old);
                     }
@@ -486,49 +508,61 @@ impl WorldSyncState {
                         self.insert_pending_pack(coord, geometry);
                     }
                 }
-                self.frame_profile_accum.poll_other_events_ns = self
-                    .frame_profile_accum
-                    .poll_other_events_ns
-                    .saturating_add(ev_t0.elapsed().as_nanos() as u64);
+                if let Some(t0) = ev_t0 {
+                    self.frame_profile_accum.poll_other_events_ns = self
+                        .frame_profile_accum
+                        .poll_other_events_ns
+                        .saturating_add(t0.elapsed().as_nanos() as u64);
+                }
             }
             WorldEvent::MeshUnloaded(coord) => {
-                let ev_t0 = Instant::now();
-                if self.has_overlapping_pending_swap_counted(coord) {
+                let ev_t0 = profiling.then(Instant::now);
+                if self.has_overlapping_pending_swap_profiled(coord) {
                     self.apply_swap_batch(MeshSwapBatch {
                         install: Vec::new(),
                         unload: vec![coord],
                     });
-                    self.frame_profile_accum.poll_swap_merge_ns = self
-                        .frame_profile_accum
-                        .poll_swap_merge_ns
-                        .saturating_add(ev_t0.elapsed().as_nanos() as u64);
+                    if let Some(t0) = ev_t0 {
+                        self.frame_profile_accum.poll_swap_merge_ns = self
+                            .frame_profile_accum
+                            .poll_swap_merge_ns
+                            .saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                     return;
                 }
                 self.cancel_pending_pack(coord);
                 self.chunks_unloaded_total += 1;
-                self.frame_profile_accum.logical_unloads_req = self
-                    .frame_profile_accum
-                    .logical_unloads_req
-                    .saturating_add(1);
-                if let Some(chunk) = self.installed.remove(&coord) {
-                    self.frame_profile_accum.logical_unloads_installed = self
+                if profiling {
+                    self.frame_profile_accum.logical_unloads_req = self
                         .frame_profile_accum
-                        .logical_unloads_installed
+                        .logical_unloads_req
                         .saturating_add(1);
+                }
+                if let Some(chunk) = self.installed.remove(&coord) {
+                    if profiling {
+                        self.frame_profile_accum.logical_unloads_installed = self
+                            .frame_profile_accum
+                            .logical_unloads_installed
+                            .saturating_add(1);
+                    }
                     self.retire_to_cache_or_despawn(coord, chunk);
                 }
-                self.frame_profile_accum.poll_other_events_ns = self
-                    .frame_profile_accum
-                    .poll_other_events_ns
-                    .saturating_add(ev_t0.elapsed().as_nanos() as u64);
+                if let Some(t0) = ev_t0 {
+                    self.frame_profile_accum.poll_other_events_ns = self
+                        .frame_profile_accum
+                        .poll_other_events_ns
+                        .saturating_add(t0.elapsed().as_nanos() as u64);
+                }
             }
             WorldEvent::MeshSwap(batch) => {
-                let swap_t0 = Instant::now();
+                let swap_t0 = profiling.then(Instant::now);
                 self.apply_swap_batch(batch);
-                self.frame_profile_accum.poll_swap_merge_ns = self
-                    .frame_profile_accum
-                    .poll_swap_merge_ns
-                    .saturating_add(swap_t0.elapsed().as_nanos() as u64);
+                if let Some(t0) = swap_t0 {
+                    self.frame_profile_accum.poll_swap_merge_ns = self
+                        .frame_profile_accum
+                        .poll_swap_merge_ns
+                        .saturating_add(t0.elapsed().as_nanos() as u64);
+                }
             }
             WorldEvent::LightUpdated(tile) => {
                 self.l0_skylight.insert(tile.coord, tile.has_skylight);

@@ -376,3 +376,41 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
     assert!(h.sync.pending_install.is_empty());
     assert!(h.sync.pending_despawn.is_empty());
 }
+
+#[test]
+fn empty_geom_evict_gpu_lru_counts_only_when_detailed_profiling_enabled() {
+    let mut h = SyncHarness::new(false);
+    let c_off = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+    let arc_off = sample_geometry();
+    h.finish_pack_arc(c_off, &arc_off);
+    h.step_ecs();
+    h.sync.apply_world_event(WorldEvent::MeshUnloaded(c_off));
+    h.step_ecs();
+    assert_eq!(h.sync.gpu_lru.entries.len(), 1);
+
+    // 默认关闭精细剖析时：空几何驱逐不得累积剖析计数。
+    assert!(!h.sync.detailed_profiling());
+    h.sync.apply_world_event(WorldEvent::MeshReady {
+        coord: c_off,
+        geometry: Arc::new(SurfaceGeometry::default()),
+    });
+    assert_eq!(h.sync.gpu_lru.entries.len(), 0);
+    assert_eq!(h.sync.frame_profile_accum.gpu_lru_evicted, 0);
+
+    // 开启精细剖析后：空几何驱逐必须补齐 gpu_lru_evicted 计数，不漏计。
+    h.sync.set_detailed_profiling(true);
+    let c_on = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
+    let arc_on = sample_geometry();
+    h.finish_pack_arc(c_on, &arc_on);
+    h.step_ecs();
+    h.sync.apply_world_event(WorldEvent::MeshUnloaded(c_on));
+    h.step_ecs();
+    assert_eq!(h.sync.gpu_lru.entries.len(), 1);
+    h.sync.frame_profile_accum = SyncFrameProfileAccum::default();
+    h.sync.apply_world_event(WorldEvent::MeshReady {
+        coord: c_on,
+        geometry: Arc::new(SurfaceGeometry::default()),
+    });
+    assert_eq!(h.sync.gpu_lru.entries.len(), 0);
+    assert_eq!(h.sync.frame_profile_accum.gpu_lru_evicted, 1);
+}

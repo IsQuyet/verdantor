@@ -197,12 +197,22 @@ pub(crate) struct ColdLoadReport {
     pub(crate) end_pipeline: PipelineEndSnapshot,
 }
 
+/// 单次严重长帧（`frame_ms >= 50ms`，按 `Move -> Move` 门禁口径判定）的跨线程归因摘要。
+///
+/// # 口径说明（非可加窗口）
+/// - `frame_ms` 保留基准门禁采用的 `Move -> Move` 帧间隔；`diag_first_interval_ms` 单列主循环 `First -> First` 间隔。
+/// - `prev_render_overlap_ms` 为本帧 `Last(RecordFrameEnd)` 至上一帧 `RenderApp(PostCleanup)` 的重叠窗，
+///   可与 `bench_last_ms` 重叠并包含在 `pre_extract_ms` 内，不可与其余窗口直接相加。
+/// - `mesh_alloc_ms`、`swapchain_acquire_ms`、`graph_submit_ms`（图提交段）与 `post_graph_tail_ms`
+///   （图后尾段：含 Bevy 读回、二次 `queue.submit` 与交换链呈现）为 `RenderApp` 内关键检查点子区间，
+///   彼此之和不等于 `render_cpu_ms`。
 #[derive(Debug, Clone, Serialize)]
 #[serde(crate = "world::serde")]
 pub(crate) struct SevereFrame {
     pub(crate) frame_seq: u64,
     pub(crate) timestamp_ns: u64,
     pub(crate) frame_ms: f64,
+    pub(crate) diag_first_interval_ms: Option<f32>,
     pub(crate) diag_spike_seq: Option<u64>,
     pub(crate) main_cpu_ms: Option<f32>,
     pub(crate) render_cpu_ms: Option<f32>,
@@ -210,10 +220,11 @@ pub(crate) struct SevereFrame {
     pub(crate) main_update_ms: Option<f32>,
     pub(crate) main_post_update_ms: Option<f32>,
     pub(crate) prev_render_cpu_ms: Option<f32>,
-    pub(crate) wait_prev_render_ms: Option<f32>,
+    pub(crate) prev_render_overlap_ms: Option<f32>,
     pub(crate) mesh_alloc_ms: Option<f32>,
     pub(crate) swapchain_acquire_ms: Option<f32>,
-    pub(crate) present_ms: Option<f32>,
+    pub(crate) graph_submit_ms: Option<f32>,
+    pub(crate) post_graph_tail_ms: Option<f32>,
     pub(crate) displaced_keys: Option<u32>,
     pub(crate) stream_poll_ms: Option<f32>,
     pub(crate) pack_install_ms: Option<f32>,
@@ -723,12 +734,12 @@ pub(crate) struct BenchReport {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FrameGpuTiming {
-    pub(crate) gpu_pass_ms: f32,
-    pub(crate) main_opaque_ms: f32,
-    pub(crate) depth_prepass_ms: f32,
-    pub(crate) shadow_ms: f32,
-    pub(crate) post_ui_ms: f32,
-    pub(crate) other_ms: f32,
+    pub(crate) gpu_pass_ms: Option<f32>,
+    pub(crate) main_opaque_ms: Option<f32>,
+    pub(crate) depth_prepass_ms: Option<f32>,
+    pub(crate) shadow_ms: Option<f32>,
+    pub(crate) post_ui_ms: Option<f32>,
+    pub(crate) other_ms: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -737,6 +748,7 @@ pub(crate) struct RawFrameSample {
     pub(crate) phase: SamplePhase,
     pub(crate) lap: usize,
     pub(crate) frame_seq: u64,
+    pub(crate) world_epoch: u64,
     pub(crate) diag_completed_seq: Option<u64>,
     pub(crate) timestamp_ns: u64,
     pub(crate) dt_ms: f64,
@@ -757,7 +769,8 @@ pub(crate) struct RawFrameSample {
     pub(crate) main_end_ns: u64,
     pub(crate) first_next_ns: u64,
     pub(crate) bench_last_ms: f32,
-    pub(crate) gpu_geom_bytes: usize,
+    /// 主世界当帧估算常驻几何字节（`installed + gpu_lru`）；渲染线程实测值由 `render_timing.gpu_geom_bytes` 按帧号精确回填。
+    pub(crate) resident_gpu_bytes_est: usize,
     pub(crate) sync_profile: SyncFrameProfile,
     pub(crate) render_timing: Option<RenderCpuSample>,
     pub(crate) prev_render_timing: Option<RenderCpuSample>,

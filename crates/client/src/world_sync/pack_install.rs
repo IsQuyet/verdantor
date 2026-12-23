@@ -108,18 +108,20 @@ impl WorldSyncState {
         if GpuMeshLru::can_park(&chunk) {
             let entity = chunk.entity;
             let mut evicted = Vec::new();
-            let lru_t0 = Instant::now();
+            let lru_t0 = self.detailed_profiling.then(Instant::now);
             self.gpu_lru.park(coord, chunk, &mut evicted);
-            self.frame_profile_accum.gpu_lru_ops_ns = self
-                .frame_profile_accum
-                .gpu_lru_ops_ns
-                .saturating_add(lru_t0.elapsed().as_nanos() as u64);
-            self.frame_profile_accum.gpu_lru_parked =
-                self.frame_profile_accum.gpu_lru_parked.saturating_add(1);
-            self.frame_profile_accum.gpu_lru_evicted = self
-                .frame_profile_accum
-                .gpu_lru_evicted
-                .saturating_add(evicted.len() as u32);
+            if let Some(t0) = lru_t0 {
+                self.frame_profile_accum.gpu_lru_ops_ns = self
+                    .frame_profile_accum
+                    .gpu_lru_ops_ns
+                    .saturating_add(t0.elapsed().as_nanos() as u64);
+                self.frame_profile_accum.gpu_lru_parked =
+                    self.frame_profile_accum.gpu_lru_parked.saturating_add(1);
+                self.frame_profile_accum.gpu_lru_evicted = self
+                    .frame_profile_accum
+                    .gpu_lru_evicted
+                    .saturating_add(evicted.len() as u32);
+            }
             self.pending_hide.push((coord, entity));
             for (ev_coord, old) in evicted {
                 self.push_raw_pending_despawn(ev_coord, old);
@@ -130,7 +132,19 @@ impl WorldSyncState {
     }
 
     pub(super) fn evict_gpu_lru_to_despawn(&mut self, coord: LodCoord) {
-        if let Some(old) = self.gpu_lru.remove(coord) {
+        let lru_t0 = self.detailed_profiling.then(Instant::now);
+        let removed = self.gpu_lru.remove(coord);
+        if let Some(t0) = lru_t0 {
+            self.frame_profile_accum.gpu_lru_ops_ns = self
+                .frame_profile_accum
+                .gpu_lru_ops_ns
+                .saturating_add(t0.elapsed().as_nanos() as u64);
+            if removed.is_some() {
+                self.frame_profile_accum.gpu_lru_evicted =
+                    self.frame_profile_accum.gpu_lru_evicted.saturating_add(1);
+            }
+        }
+        if let Some(old) = removed {
             self.push_raw_pending_despawn(coord, old);
         }
     }
@@ -142,10 +156,45 @@ impl WorldSyncState {
         coord: LodCoord,
     ) {
         self.pending_hide.retain(|&(c, _)| c != coord);
-        if let Some(old) = self.gpu_lru.remove(coord) {
-            commands.entity(old.entity).despawn();
-            self.resident_gpu_bytes -= old.gpu_bytes;
-            meshes.remove(&old.mesh);
+        let lru_t0 = self.detailed_profiling.then(Instant::now);
+        let removed = self.gpu_lru.remove(coord);
+        if let Some(t0) = lru_t0 {
+            self.frame_profile_accum.gpu_lru_ops_ns = self
+                .frame_profile_accum
+                .gpu_lru_ops_ns
+                .saturating_add(t0.elapsed().as_nanos() as u64);
+            if removed.is_some() {
+                self.frame_profile_accum.gpu_lru_evicted =
+                    self.frame_profile_accum.gpu_lru_evicted.saturating_add(1);
+            }
+        }
+        if let Some(old) = removed {
+            if self.detailed_profiling {
+                let despawn_t0 = Instant::now();
+                commands.entity(old.entity).despawn();
+                let after_despawn = Instant::now();
+                self.resident_gpu_bytes -= old.gpu_bytes;
+                meshes.remove(&old.mesh);
+                let after_remove = Instant::now();
+                self.frame_profile_accum.despawn_cmd_ns = self
+                    .frame_profile_accum
+                    .despawn_cmd_ns
+                    .saturating_add(after_despawn.duration_since(despawn_t0).as_nanos() as u64);
+                self.frame_profile_accum.mesh_remove_ns = self
+                    .frame_profile_accum
+                    .mesh_remove_ns
+                    .saturating_add(after_remove.duration_since(after_despawn).as_nanos() as u64);
+                self.frame_profile_accum.entities_despawned_immediate = self
+                    .frame_profile_accum
+                    .entities_despawned_immediate
+                    .saturating_add(1);
+                self.frame_profile_accum.meshes_removed =
+                    self.frame_profile_accum.meshes_removed.saturating_add(1);
+            } else {
+                commands.entity(old.entity).despawn();
+                self.resident_gpu_bytes -= old.gpu_bytes;
+                meshes.remove(&old.mesh);
+            }
         }
     }
 
@@ -158,21 +207,24 @@ impl WorldSyncState {
         if self.pending_hide.is_empty() && self.pending_despawn.is_empty() {
             return;
         }
-        let overlap_t0 = Instant::now();
+        let profiling = self.detailed_profiling;
+        let overlap_t0 = profiling.then(Instant::now);
         if !self.pending_hide.is_empty() {
             let mut idx = 0;
             while idx < self.pending_hide.len() {
                 if lod_overlaps(self.pending_hide[idx].0, coord) {
                     let (hidden_coord, entity) = self.pending_hide.swap_remove(idx);
                     if self.gpu_lru.contains_entity(hidden_coord, entity) {
-                        let hide_t0 = Instant::now();
+                        let hide_t0 = profiling.then(Instant::now);
                         commands.entity(entity).insert(Visibility::Hidden);
-                        self.frame_profile_accum.hide_cmd_ns = self
-                            .frame_profile_accum
-                            .hide_cmd_ns
-                            .saturating_add(hide_t0.elapsed().as_nanos() as u64);
-                        self.frame_profile_accum.entities_hidden =
-                            self.frame_profile_accum.entities_hidden.saturating_add(1);
+                        if let Some(t0) = hide_t0 {
+                            self.frame_profile_accum.hide_cmd_ns = self
+                                .frame_profile_accum
+                                .hide_cmd_ns
+                                .saturating_add(t0.elapsed().as_nanos() as u64);
+                            self.frame_profile_accum.entities_hidden =
+                                self.frame_profile_accum.entities_hidden.saturating_add(1);
+                        }
                     }
                 } else {
                     idx += 1;
@@ -186,35 +238,43 @@ impl WorldSyncState {
                     break;
                 };
                 if lod_overlaps(old.coord, coord) {
-                    let despawn_t0 = Instant::now();
-                    commands.entity(old.entity).despawn();
-                    let after_despawn = Instant::now();
-                    self.resident_gpu_bytes -= old.gpu_bytes;
-                    meshes.remove(&old.mesh);
-                    let after_remove = Instant::now();
-                    self.frame_profile_accum.despawn_cmd_ns = self
-                        .frame_profile_accum
-                        .despawn_cmd_ns
-                        .saturating_add(after_despawn.duration_since(despawn_t0).as_nanos() as u64);
-                    self.frame_profile_accum.mesh_remove_ns =
-                        self.frame_profile_accum.mesh_remove_ns.saturating_add(
-                            after_remove.duration_since(after_despawn).as_nanos() as u64,
-                        );
-                    self.frame_profile_accum.entities_despawned_immediate = self
-                        .frame_profile_accum
-                        .entities_despawned_immediate
-                        .saturating_add(1);
-                    self.frame_profile_accum.meshes_removed =
-                        self.frame_profile_accum.meshes_removed.saturating_add(1);
+                    if profiling {
+                        let despawn_t0 = Instant::now();
+                        commands.entity(old.entity).despawn();
+                        let after_despawn = Instant::now();
+                        self.resident_gpu_bytes -= old.gpu_bytes;
+                        meshes.remove(&old.mesh);
+                        let after_remove = Instant::now();
+                        self.frame_profile_accum.despawn_cmd_ns =
+                            self.frame_profile_accum.despawn_cmd_ns.saturating_add(
+                                after_despawn.duration_since(despawn_t0).as_nanos() as u64,
+                            );
+                        self.frame_profile_accum.mesh_remove_ns =
+                            self.frame_profile_accum.mesh_remove_ns.saturating_add(
+                                after_remove.duration_since(after_despawn).as_nanos() as u64,
+                            );
+                        self.frame_profile_accum.entities_despawned_immediate = self
+                            .frame_profile_accum
+                            .entities_despawned_immediate
+                            .saturating_add(1);
+                        self.frame_profile_accum.meshes_removed =
+                            self.frame_profile_accum.meshes_removed.saturating_add(1);
+                    } else {
+                        commands.entity(old.entity).despawn();
+                        self.resident_gpu_bytes -= old.gpu_bytes;
+                        meshes.remove(&old.mesh);
+                    }
                 } else {
                     self.pending_despawn.push_back(old);
                 }
             }
         }
-        self.frame_profile_accum.overlap_flush_ns = self
-            .frame_profile_accum
-            .overlap_flush_ns
-            .saturating_add(overlap_t0.elapsed().as_nanos() as u64);
+        if let Some(t0) = overlap_t0 {
+            self.frame_profile_accum.overlap_flush_ns = self
+                .frame_profile_accum
+                .overlap_flush_ns
+                .saturating_add(t0.elapsed().as_nanos() as u64);
+        }
     }
 
     pub(super) fn flush_pending_despawns(
@@ -223,29 +283,34 @@ impl WorldSyncState {
         meshes: &mut Assets<Mesh>,
         frame_start: Instant,
     ) {
+        let profiling = self.detailed_profiling;
         for (coord, entity) in self.pending_hide.drain(..) {
             if self.gpu_lru.contains_entity(coord, entity) {
-                let hide_t0 = Instant::now();
+                let hide_t0 = profiling.then(Instant::now);
                 commands.entity(entity).insert(Visibility::Hidden);
-                self.frame_profile_accum.hide_cmd_ns = self
-                    .frame_profile_accum
-                    .hide_cmd_ns
-                    .saturating_add(hide_t0.elapsed().as_nanos() as u64);
-                self.frame_profile_accum.entities_hidden =
-                    self.frame_profile_accum.entities_hidden.saturating_add(1);
+                if let Some(t0) = hide_t0 {
+                    self.frame_profile_accum.hide_cmd_ns = self
+                        .frame_profile_accum
+                        .hide_cmd_ns
+                        .saturating_add(t0.elapsed().as_nanos() as u64);
+                    self.frame_profile_accum.entities_hidden =
+                        self.frame_profile_accum.entities_hidden.saturating_add(1);
+                }
             }
         }
         let mut dead = Vec::new();
-        let lru_t0 = Instant::now();
+        let lru_t0 = profiling.then(Instant::now);
         self.gpu_lru.sweep_dead_front(4, &mut dead);
-        self.frame_profile_accum.gpu_lru_ops_ns = self
-            .frame_profile_accum
-            .gpu_lru_ops_ns
-            .saturating_add(lru_t0.elapsed().as_nanos() as u64);
-        self.frame_profile_accum.gpu_lru_evicted = self
-            .frame_profile_accum
-            .gpu_lru_evicted
-            .saturating_add(dead.len() as u32);
+        if let Some(t0) = lru_t0 {
+            self.frame_profile_accum.gpu_lru_ops_ns = self
+                .frame_profile_accum
+                .gpu_lru_ops_ns
+                .saturating_add(t0.elapsed().as_nanos() as u64);
+            self.frame_profile_accum.gpu_lru_evicted = self
+                .frame_profile_accum
+                .gpu_lru_evicted
+                .saturating_add(dead.len() as u32);
+        }
         for (dead_coord, old) in dead {
             self.push_raw_pending_despawn(dead_coord, old);
         }
@@ -269,26 +334,32 @@ impl WorldSyncState {
             let Some(old) = self.pending_despawn.pop_front() else {
                 break;
             };
-            let despawn_t0 = Instant::now();
-            commands.entity(old.entity).despawn();
-            let after_despawn = Instant::now();
-            self.resident_gpu_bytes -= old.gpu_bytes;
-            meshes.remove(&old.mesh);
-            let after_remove = Instant::now();
-            self.frame_profile_accum.despawn_cmd_ns = self
-                .frame_profile_accum
-                .despawn_cmd_ns
-                .saturating_add(after_despawn.duration_since(despawn_t0).as_nanos() as u64);
-            self.frame_profile_accum.mesh_remove_ns = self
-                .frame_profile_accum
-                .mesh_remove_ns
-                .saturating_add(after_remove.duration_since(after_despawn).as_nanos() as u64);
-            self.frame_profile_accum.entities_despawned_queued = self
-                .frame_profile_accum
-                .entities_despawned_queued
-                .saturating_add(1);
-            self.frame_profile_accum.meshes_removed =
-                self.frame_profile_accum.meshes_removed.saturating_add(1);
+            if profiling {
+                let despawn_t0 = Instant::now();
+                commands.entity(old.entity).despawn();
+                let after_despawn = Instant::now();
+                self.resident_gpu_bytes -= old.gpu_bytes;
+                meshes.remove(&old.mesh);
+                let after_remove = Instant::now();
+                self.frame_profile_accum.despawn_cmd_ns = self
+                    .frame_profile_accum
+                    .despawn_cmd_ns
+                    .saturating_add(after_despawn.duration_since(despawn_t0).as_nanos() as u64);
+                self.frame_profile_accum.mesh_remove_ns = self
+                    .frame_profile_accum
+                    .mesh_remove_ns
+                    .saturating_add(after_remove.duration_since(after_despawn).as_nanos() as u64);
+                self.frame_profile_accum.entities_despawned_queued = self
+                    .frame_profile_accum
+                    .entities_despawned_queued
+                    .saturating_add(1);
+                self.frame_profile_accum.meshes_removed =
+                    self.frame_profile_accum.meshes_removed.saturating_add(1);
+            } else {
+                commands.entity(old.entity).despawn();
+                self.resident_gpu_bytes -= old.gpu_bytes;
+                meshes.remove(&old.mesh);
+            }
             despawned += 1;
         }
     }
@@ -320,9 +391,11 @@ impl WorldSyncState {
         let mut installed_this_frame = 0_usize;
         let mut installed_bytes = 0_usize;
 
+        let profiling = self.detailed_profiling;
+
         // 1. 优先按距焦点由近到远提交打包全部就绪的权威原子换挡批次（单帧整批安装并退役旧网格）。
         if !self.pending_swaps.is_empty() {
-            let swap_t0 = Instant::now();
+            let swap_t0 = profiling.then(Instant::now);
             let mut ready_swaps: Vec<(bool, i128, u64)> = self
                 .pending_swaps
                 .iter()
@@ -361,15 +434,17 @@ impl WorldSyncState {
                 installed_this_frame += count;
                 installed_bytes += bytes;
             }
-            self.frame_profile_accum.commit_swap_ns = self
-                .frame_profile_accum
-                .commit_swap_ns
-                .saturating_add(swap_t0.elapsed().as_nanos() as u64);
+            if let Some(t0) = swap_t0 {
+                self.frame_profile_accum.commit_swap_ns = self
+                    .frame_profile_accum
+                    .commit_swap_ns
+                    .saturating_add(t0.elapsed().as_nanos() as u64);
+            }
         }
 
         // 2. 安装不隶属于换挡批次的独立新网格（如冷加载与远景新增块）。
         if !self.pending_install.is_empty() {
-            let standalone_t0 = Instant::now();
+            let standalone_t0 = profiling.then(Instant::now);
             let mut candidates = std::mem::take(&mut self.candidates);
             candidates.clear();
             for &coord in self.pending_install.keys() {
@@ -405,10 +480,12 @@ impl WorldSyncState {
 
             candidates.clear();
             self.candidates = candidates;
-            self.frame_profile_accum.install_standalone_ns = self
-                .frame_profile_accum
-                .install_standalone_ns
-                .saturating_add(standalone_t0.elapsed().as_nanos() as u64);
+            if let Some(t0) = standalone_t0 {
+                self.frame_profile_accum.install_standalone_ns = self
+                    .frame_profile_accum
+                    .install_standalone_ns
+                    .saturating_add(t0.elapsed().as_nanos() as u64);
+            }
         }
     }
 
@@ -455,10 +532,12 @@ impl WorldSyncState {
                 self.add_installed_chunk_stats(level, &chunk);
                 self.chunks_installed_total += 1;
                 self.gpu_lru_restores_total += 1;
-                self.frame_profile_accum.chunks_installed_restored = self
-                    .frame_profile_accum
-                    .chunks_installed_restored
-                    .saturating_add(1);
+                if self.detailed_profiling {
+                    self.frame_profile_accum.chunks_installed_restored = self
+                        .frame_profile_accum
+                        .chunks_installed_restored
+                        .saturating_add(1);
+                }
                 self.installed.insert(coord, chunk);
             }
         }
@@ -490,7 +569,7 @@ impl WorldSyncState {
             ((coord.coord.z << level) - anchor.z) as f32 * CHUNK_SIZE_METERS,
         );
         let scale = (1_u32 << level) as f32;
-        let spawn_t0 = Instant::now();
+        let spawn_t0 = self.detailed_profiling.then(Instant::now);
         let handle = meshes.add(packed.mesh);
         let mut entity_cmds = commands.spawn((
             TerrainChunk,
@@ -504,18 +583,20 @@ impl WorldSyncState {
             entity_cmds.insert(NotShadowCaster);
         }
         let entity = entity_cmds.id();
-        self.frame_profile_accum.mesh_add_spawn_ns = self
-            .frame_profile_accum
-            .mesh_add_spawn_ns
-            .saturating_add(spawn_t0.elapsed().as_nanos() as u64);
+        if let Some(t0) = spawn_t0 {
+            self.frame_profile_accum.mesh_add_spawn_ns = self
+                .frame_profile_accum
+                .mesh_add_spawn_ns
+                .saturating_add(t0.elapsed().as_nanos() as u64);
+            self.frame_profile_accum.chunks_installed_fresh = self
+                .frame_profile_accum
+                .chunks_installed_fresh
+                .saturating_add(1);
+        }
 
         self.add_installed_stats(level, &packed.stats);
         self.resident_gpu_bytes += packed.stats.gpu_bytes;
         self.chunks_installed_total += 1;
-        self.frame_profile_accum.chunks_installed_fresh = self
-            .frame_profile_accum
-            .chunks_installed_fresh
-            .saturating_add(1);
 
         self.installed.insert(
             coord,
@@ -764,26 +845,32 @@ impl WorldSyncState {
         prev: InstalledChunk,
     ) {
         self.subtract_installed_stats(coord, &prev);
-        let despawn_t0 = Instant::now();
-        commands.entity(prev.entity).despawn();
-        let after_despawn = Instant::now();
-        self.resident_gpu_bytes -= prev.gpu_bytes;
-        meshes.remove(&prev.mesh);
-        let after_remove = Instant::now();
-        self.frame_profile_accum.despawn_cmd_ns = self
-            .frame_profile_accum
-            .despawn_cmd_ns
-            .saturating_add(after_despawn.duration_since(despawn_t0).as_nanos() as u64);
-        self.frame_profile_accum.mesh_remove_ns = self
-            .frame_profile_accum
-            .mesh_remove_ns
-            .saturating_add(after_remove.duration_since(after_despawn).as_nanos() as u64);
-        self.frame_profile_accum.entities_despawned_immediate = self
-            .frame_profile_accum
-            .entities_despawned_immediate
-            .saturating_add(1);
-        self.frame_profile_accum.meshes_removed =
-            self.frame_profile_accum.meshes_removed.saturating_add(1);
+        if self.detailed_profiling {
+            let despawn_t0 = Instant::now();
+            commands.entity(prev.entity).despawn();
+            let after_despawn = Instant::now();
+            self.resident_gpu_bytes -= prev.gpu_bytes;
+            meshes.remove(&prev.mesh);
+            let after_remove = Instant::now();
+            self.frame_profile_accum.despawn_cmd_ns = self
+                .frame_profile_accum
+                .despawn_cmd_ns
+                .saturating_add(after_despawn.duration_since(despawn_t0).as_nanos() as u64);
+            self.frame_profile_accum.mesh_remove_ns = self
+                .frame_profile_accum
+                .mesh_remove_ns
+                .saturating_add(after_remove.duration_since(after_despawn).as_nanos() as u64);
+            self.frame_profile_accum.entities_despawned_immediate = self
+                .frame_profile_accum
+                .entities_despawned_immediate
+                .saturating_add(1);
+            self.frame_profile_accum.meshes_removed =
+                self.frame_profile_accum.meshes_removed.saturating_add(1);
+        } else {
+            commands.entity(prev.entity).despawn();
+            self.resident_gpu_bytes -= prev.gpu_bytes;
+            meshes.remove(&prev.mesh);
+        }
     }
 
     pub(super) fn insert_pending_pack(&mut self, coord: LodCoord, geometry: Arc<SurfaceGeometry>) {

@@ -31,13 +31,15 @@ use gpu_cache::{GpuMeshLru, InstalledChunk, PendingDespawn, PendingInstallItem};
 use pack_install::PackDone;
 pub(crate) use render_telemetry::{
     ExtractedTerrainMeshes, RENDER_CPU_RING_CAP, RenderCpuFrameTimer, RenderCpuSample,
-    mark_mesh_alloc_end, mark_mesh_alloc_start, mark_render_cpu_start, mark_render_graph_begin,
-    mark_render_graph_finish, mark_render_graph_submit_end, mark_render_graph_submit_start,
-    mark_render_system_end, mark_render_system_start, mark_swapchain_acquire_end,
-    mark_swapchain_acquire_start, record_render_cpu_end,
+    mark_render_cpu_start, record_render_cpu_end,
 };
 pub use render_telemetry::{RenderSnapshot, RenderTelemetry, SharedRenderTelemetry};
-use render_telemetry::{collect_render_metrics, extract_terrain_meshes, record_render_done};
+use render_telemetry::{
+    collect_render_metrics, extract_terrain_meshes, mark_mesh_alloc_end, mark_mesh_alloc_start,
+    mark_render_graph_begin, mark_render_graph_finish, mark_render_graph_submit_end,
+    mark_render_graph_submit_start, mark_render_system_end, mark_render_system_start,
+    mark_swapchain_acquire_end, mark_swapchain_acquire_start, record_render_done,
+};
 use swaps::{PendingSwapBatch, SwapInstallSlot};
 use view_stream::{drive_world_streaming, rebase_world_origin};
 
@@ -199,6 +201,7 @@ pub struct WorldSyncState {
     last_stream_view_ms: f32,
     last_stream_poll_ms: f32,
     last_pack_install_ms: f32,
+    detailed_profiling: bool,
     frame_profile_accum: SyncFrameProfileAccum,
     last_frame_profile: SyncFrameProfile,
     active_seed: u64,
@@ -356,6 +359,7 @@ impl WorldSyncState {
             last_stream_view_ms: 0.0,
             last_stream_poll_ms: 0.0,
             last_pack_install_ms: 0.0,
+            detailed_profiling: false,
             frame_profile_accum: SyncFrameProfileAccum::default(),
             last_frame_profile: SyncFrameProfile::default(),
             active_seed: TerrainConfig::default().seed,
@@ -381,6 +385,23 @@ impl WorldSyncState {
     #[must_use]
     pub const fn last_frame_profile(&self) -> SyncFrameProfile {
         self.last_frame_profile
+    }
+
+    /// 启用或停用流式同步的逐项读钟与扫描计数剖析（仅基准/剖析模式开启，默认生产路径保持关闭）。
+    #[inline]
+    pub(crate) fn set_detailed_profiling(&mut self, active: bool) {
+        self.detailed_profiling = active;
+        if !active {
+            self.frame_profile_accum = SyncFrameProfileAccum::default();
+            self.last_frame_profile = SyncFrameProfile::default();
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn detailed_profiling(&self) -> bool {
+        self.detailed_profiling
     }
 
     pub fn active_seed(&self) -> u64 {
@@ -969,11 +990,6 @@ impl Plugin for WorldSyncPlugin {
             );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            use bevy::render::mesh::{RenderMesh, allocator::allocate_and_free_meshes};
-            use bevy::render::render_asset::prepare_assets;
-            use bevy::render::renderer::{RenderGraph, RenderGraphSystems, render_system};
-            use bevy::render::view::window::prepare_windows;
-
             render_app
                 .insert_resource(SharedRenderTelemetry(telemetry))
                 .init_resource::<ExtractedTerrainMeshes>()
@@ -983,45 +999,61 @@ impl Plugin for WorldSyncPlugin {
                 .add_systems(
                     Render,
                     (
-                        mark_mesh_alloc_start
-                            .in_set(RenderSystems::PrepareAssets)
-                            .before(allocate_and_free_meshes),
-                        mark_mesh_alloc_end
-                            .in_set(RenderSystems::PrepareAssets)
-                            .after(allocate_and_free_meshes)
-                            .before(prepare_assets::<RenderMesh>),
-                        mark_swapchain_acquire_start
-                            .in_set(RenderSystems::PrepareViews)
-                            .before(prepare_windows),
-                        mark_swapchain_acquire_end
-                            .in_set(RenderSystems::PrepareViews)
-                            .after(prepare_windows),
                         collect_render_metrics.in_set(RenderSystems::PrepareBindGroups),
-                        mark_render_system_start
-                            .in_set(RenderSystems::Render)
-                            .before(render_system),
-                        mark_render_system_end
-                            .in_set(RenderSystems::Render)
-                            .after(render_system),
                         (record_render_done, record_render_cpu_end)
                             .in_set(RenderSystems::PostCleanup),
-                    ),
-                )
-                .add_systems(
-                    RenderGraph,
-                    (
-                        mark_render_graph_begin.in_set(RenderGraphSystems::Begin),
-                        mark_render_graph_submit_start
-                            .after(RenderGraphSystems::Render)
-                            .before(RenderGraphSystems::Submit),
-                        mark_render_graph_submit_end
-                            .after(RenderGraphSystems::Submit)
-                            .before(RenderGraphSystems::Finish),
-                        mark_render_graph_finish.in_set(RenderGraphSystems::Finish),
                     ),
                 );
         }
     }
+}
+
+/// 仅在基准/精细剖析启用时向 `RenderApp` 注册分段检查点探针，避免默认游戏路径承担额外调度与读钟开销。
+pub(crate) fn register_detailed_render_profiling(render_app: &mut bevy::app::SubApp) {
+    use bevy::render::mesh::{RenderMesh, allocator::allocate_and_free_meshes};
+    use bevy::render::render_asset::prepare_assets;
+    use bevy::render::renderer::{RenderGraph, RenderGraphSystems, render_system};
+    use bevy::render::view::window::prepare_windows;
+
+    render_app
+        .init_resource::<RenderCpuFrameTimer>()
+        .add_systems(
+            Render,
+            (
+                mark_mesh_alloc_start
+                    .in_set(RenderSystems::PrepareAssets)
+                    .before(allocate_and_free_meshes),
+                mark_mesh_alloc_end
+                    .in_set(RenderSystems::PrepareAssets)
+                    .after(allocate_and_free_meshes)
+                    .before(prepare_assets::<RenderMesh>),
+                mark_swapchain_acquire_start
+                    .in_set(RenderSystems::PrepareViews)
+                    .before(prepare_windows),
+                mark_swapchain_acquire_end
+                    .in_set(RenderSystems::PrepareViews)
+                    .after(prepare_windows),
+                mark_render_system_start
+                    .in_set(RenderSystems::Render)
+                    .before(render_system),
+                mark_render_system_end
+                    .in_set(RenderSystems::Render)
+                    .after(render_system),
+            ),
+        )
+        .add_systems(
+            RenderGraph,
+            (
+                mark_render_graph_begin.in_set(RenderGraphSystems::Begin),
+                mark_render_graph_submit_start
+                    .after(RenderGraphSystems::Render)
+                    .before(RenderGraphSystems::Submit),
+                mark_render_graph_submit_end
+                    .after(RenderGraphSystems::Submit)
+                    .before(RenderGraphSystems::Finish),
+                mark_render_graph_finish.in_set(RenderGraphSystems::Finish),
+            ),
+        );
 }
 
 #[cfg(test)]

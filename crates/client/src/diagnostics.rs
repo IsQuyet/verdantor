@@ -209,8 +209,7 @@ impl Plugin for DiagnosticsPlugin {
                     .chain()
                     .after(ClientStep::Edit)
                     .before(ClientStep::Hud),
-            )
-            .add_systems(Update, mark_main_update_end.after(ClientStep::Hud));
+            );
     }
 }
 
@@ -225,8 +224,8 @@ pub(crate) struct MainCpuFrameTimer {
     current_seq: u64,
     last_completed_seq: Option<u64>,
     last_completed_ms: f32,
-    last_completed_update_ms: f32,
-    last_completed_post_update_ms: f32,
+    last_completed_update_ms: Option<f32>,
+    last_completed_post_update_ms: Option<f32>,
     last_main_end_telemetry_ns: u64,
     last_first_next_telemetry_ns: u64,
     #[cfg(test)]
@@ -245,8 +244,8 @@ impl Default for MainCpuFrameTimer {
             current_seq: 0,
             last_completed_seq: None,
             last_completed_ms: 0.0,
-            last_completed_update_ms: 0.0,
-            last_completed_post_update_ms: 0.0,
+            last_completed_update_ms: None,
+            last_completed_post_update_ms: None,
             last_main_end_telemetry_ns: 0,
             last_first_next_telemetry_ns: 0,
             #[cfg(test)]
@@ -290,12 +289,12 @@ impl MainCpuFrameTimer {
     }
 
     #[inline]
-    pub(crate) const fn last_completed_update_ms(&self) -> f32 {
+    pub(crate) const fn last_completed_update_ms(&self) -> Option<f32> {
         self.last_completed_update_ms
     }
 
     #[inline]
-    pub(crate) const fn last_completed_post_update_ms(&self) -> f32 {
+    pub(crate) const fn last_completed_post_update_ms(&self) -> Option<f32> {
         self.last_completed_post_update_ms
     }
 
@@ -335,14 +334,20 @@ fn mark_main_cpu_start(
         .map(|prev| (now_ns.saturating_sub(prev) as f64 / 1_000_000.0) as f32);
     timer.prev_first_ns = Some(now_ns);
     timer.last_completed_mono_ms = now_ns as f64 / 1_000_000.0;
-    timer.last_first_next_telemetry_ns = telemetry.as_deref().map_or(0, |t| t.0.elapsed_ns());
+    timer.last_first_next_telemetry_ns = telemetry
+        .as_deref()
+        .filter(|t| t.0.detailed_profiling_active())
+        .map_or(0, |t| t.0.elapsed_ns());
     timer.frame_start = Some(now);
     timer.update_end = None;
     timer.current_seq = timer.current_seq.wrapping_add(1).max(1);
 }
 
-fn mark_main_update_end(mut timer: ResMut<MainCpuFrameTimer>) {
-    timer.update_end = Some(Instant::now());
+/// 仅在基准/精细剖析启用时挂载（由 `BenchPlugin` 注册），用于在 `Update` 尾部记录分段时间戳。
+pub(crate) fn mark_main_update_end(timer: Option<ResMut<MainCpuFrameTimer>>) {
+    if let Some(mut timer) = timer {
+        timer.update_end = Some(Instant::now());
+    }
 }
 
 fn record_main_cpu_end(
@@ -354,15 +359,18 @@ fn record_main_cpu_end(
         let total_ms = (end.saturating_duration_since(start).as_secs_f64() * 1000.0) as f32;
         let (update_ms, post_update_ms) = match timer.update_end.take() {
             Some(upd) => (
-                (upd.saturating_duration_since(start).as_secs_f64() * 1000.0) as f32,
-                (end.saturating_duration_since(upd).as_secs_f64() * 1000.0) as f32,
+                Some((upd.saturating_duration_since(start).as_secs_f64() * 1000.0) as f32),
+                Some((end.saturating_duration_since(upd).as_secs_f64() * 1000.0) as f32),
             ),
-            None => (total_ms, 0.0),
+            None => (None, None),
         };
         timer.last_completed_ms = total_ms;
         timer.last_completed_update_ms = update_ms;
         timer.last_completed_post_update_ms = post_update_ms;
-        timer.last_main_end_telemetry_ns = telemetry.as_deref().map_or(0, |t| t.0.elapsed_ns());
+        timer.last_main_end_telemetry_ns = telemetry
+            .as_deref()
+            .filter(|t| t.0.detailed_profiling_active())
+            .map_or(0, |t| t.0.elapsed_ns());
         timer.last_completed_seq = Some(timer.current_seq);
     }
 }

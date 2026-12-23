@@ -35,6 +35,11 @@ fn collect_fresh_gpu_pass_samples_handles_dual_cameras_excludes_stale_and_decode
         "got {:?}",
         batch1[0]
     );
+    assert!((batch1[0].main_opaque_ms.expect("main_opaque_ms") - 2.50).abs() < 1e-4);
+    assert!((batch1[0].post_ui_ms.expect("post_ui_ms") - 1.00).abs() < 1e-4);
+    assert_eq!(batch1[0].depth_prepass_ms, None);
+    assert_eq!(batch1[0].shadow_ms, None);
+    assert_eq!(batch1[0].other_ms, None);
 
     // 同一批次无新数据到达时不得重复回报旧值。
     assert!(collect_fresh_gpu_pass_samples(&store, &mut last_batch_time).is_empty());
@@ -51,6 +56,9 @@ fn collect_fresh_gpu_pass_samples_handles_dual_cameras_excludes_stale_and_decode
         "got {:?}",
         batch2[0]
     );
+    assert_eq!(batch2[0].main_opaque_ms, None);
+    assert!((batch2[0].post_ui_ms.expect("post_ui_ms") - 0.25).abs() < 1e-4);
+    assert_eq!(batch2[0].other_ms, None);
 }
 
 #[test]

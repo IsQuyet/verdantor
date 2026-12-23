@@ -27,12 +27,15 @@ use voxel::ChunkCoord;
 use world::ContentRegistry;
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
-use crate::diagnostics::{BenchActivity, DiagnosticStep, FrameDiagnostics};
+use crate::diagnostics::{BenchActivity, DiagnosticStep, FrameDiagnostics, mark_main_update_end};
 use crate::light_volume::LightVolumeState;
 use crate::material::TerrainGlobals;
 use crate::pbr_atlas::PbrAtlasStats;
 use crate::player::PlayerState;
-use crate::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState};
+use crate::world_sync::{
+    SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState,
+    register_detailed_render_profiling,
+};
 
 #[cfg(test)]
 pub use config::TerminationStatus;
@@ -93,6 +96,10 @@ impl Plugin for BenchPlugin {
         if let Some(telemetry) = app.world().get_resource::<SharedRenderTelemetry>() {
             telemetry.0.clock_epoch.get_or_init(Instant::now);
             telemetry.0.set_bench_inventory_active(true);
+            telemetry.0.set_detailed_profiling_active(true);
+        }
+        if let Some(mut sync) = app.world_mut().get_resource_mut::<WorldSyncState>() {
+            sync.set_detailed_profiling(true);
         }
         let adapter_shared = SharedGpuAdapterDetails::default();
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -100,6 +107,7 @@ impl Plugin for BenchPlugin {
                 .0
                 .has_render_app
                 .store(true, Ordering::Release);
+            register_detailed_render_profiling(render_app);
             render_app
                 .insert_resource(adapter_shared.clone())
                 .add_systems(ExtractSchedule, collect_bench_adapter_details);
@@ -137,6 +145,7 @@ impl Plugin for BenchPlugin {
                 (
                     step_benchmark_move.in_set(ClientStep::Move),
                     step_benchmark_edit.in_set(ClientStep::Edit),
+                    mark_main_update_end.after(ClientStep::Hud),
                 ),
             )
             .add_systems(
