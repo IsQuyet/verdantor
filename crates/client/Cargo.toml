@@ -24,5 +24,8 @@ mesher = { path = "../mesher" }
 voxel = { path = "../voxel" }
 world = { path = "../world" }
 
+[dev-dependencies]
+redb.workspace = true
+
 [lints]
 workspace = true

@@ -15,7 +15,7 @@ use voxel::ChunkCoord;
 use world::{
     ContentRegistry, PlayMode, WorldHealth, WorldSummary, create_world_dir, delete_world_dir,
     inspect_world_health, list_worlds, next_default_world_name, parse_seed_input,
-    sanitize_world_name, verify_world_health,
+    probe_world_db_fault, sanitize_world_name,
 };
 
 use crate::camera::{CameraState, FlyCamera, ViewConfig};
@@ -118,37 +118,20 @@ impl TitleState {
             let Some(recorded) = self.confirmed_db_faults.get(&summary.path).cloned() else {
                 continue;
             };
+            let current_fp = redb_file_fingerprint(&summary.path);
+            if current_fp != recorded.redb_fingerprint {
+                // 主库文件指纹已变更（或已被移除/替换）：仅清除过期缓存并沿用纯文件系统快路径结果，
+                // 绝不在列表刷新阶段打开 world.redb，留待下次显式 Play/Recover 时再验库。
+                self.confirmed_db_faults.remove(&summary.path);
+                continue;
+            }
             if summary.is_faulted() {
                 continue;
             }
-            let current_fp = redb_file_fingerprint(&summary.path);
-            if current_fp == recorded.redb_fingerprint {
-                // 主库文件指纹未变：直接保持已确认的 Faulted，绝不在列表刷新时重复开库。
-                summary.health = WorldHealth::Faulted {
-                    reason: recorded.reason,
-                };
-                continue;
-            }
-            // 主库文件大小或时间戳已变更（可能已由外部修复/替换）：单点只读复核决定是否解除 Faulted。
-            match verify_world_health(&summary.path) {
-                Some(WorldHealth::Faulted { reason }) => {
-                    self.confirmed_db_faults.insert(
-                        summary.path.clone(),
-                        ConfirmedDbFault {
-                            redb_fingerprint: current_fp,
-                            reason: reason.clone(),
-                        },
-                    );
-                    summary.health = WorldHealth::Faulted { reason };
-                }
-                Some(other) => {
-                    self.confirmed_db_faults.remove(&summary.path);
-                    summary.health = other;
-                }
-                None => {
-                    self.confirmed_db_faults.remove(&summary.path);
-                }
-            }
+            // 主库文件指纹未变：直接保持已确认的 Faulted，绝不在列表刷新时重复开库。
+            summary.health = WorldHealth::Faulted {
+                reason: recorded.reason,
+            };
         }
 
         self.worlds = worlds;
@@ -157,19 +140,18 @@ impl TitleState {
     }
 
     fn record_open_failure(&mut self, world_dir: &Path) {
-        match verify_world_health(world_dir) {
-            Some(WorldHealth::Faulted { reason }) => {
-                self.confirmed_db_faults.insert(
-                    world_dir.to_path_buf(),
-                    ConfirmedDbFault {
-                        redb_fingerprint: redb_file_fingerprint(world_dir),
-                        reason,
-                    },
-                );
-            }
-            _ => {
-                self.confirmed_db_faults.remove(world_dir);
-            }
+        // 仅缓存经主库内容/schema 验真确认的 world.redb 故障；world.meta 目录占位、缺失/空 world.redb
+        // 等路径类故障由纯文件系统无锁快判每次实时识别，绝不写入 confirmed_db_faults。
+        if let Some(reason) = probe_world_db_fault(world_dir) {
+            self.confirmed_db_faults.insert(
+                world_dir.to_path_buf(),
+                ConfirmedDbFault {
+                    redb_fingerprint: redb_file_fingerprint(world_dir),
+                    reason,
+                },
+            );
+        } else {
+            self.confirmed_db_faults.remove(world_dir);
         }
     }
 
@@ -3146,7 +3128,7 @@ mod tests {
 
     #[test]
     fn title_ui_marks_world_faulted_after_play_fails_on_invalid_instance_id_with_intact_meta() {
-        use world::redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+        use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
         const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("world_meta");
         const WORLD_INSTANCE_ID_KEY: &str = "world_instance_id";
@@ -3239,7 +3221,7 @@ mod tests {
             }
         }
 
-        // 4. 再次刷新列表时，合法 world.meta 不得把已确认坏库重新掩盖回 Healthy。
+        // 4. 再次刷新列表时（指纹未变），合法 world.meta 不得把已确认坏库重新掩盖回 Healthy。
         {
             let saves = app.world().resource::<SavesRoot>().0.clone();
             app.world_mut()
@@ -3249,7 +3231,48 @@ mod tests {
         app.update();
         assert!(app.world().resource::<TitleState>().worlds[0].is_faulted());
 
-        // 5. 外部修复 world_instance_id 回到合法 16 字节（更新文件指纹 mtime）后，刷新列表自动解除 Faulted 恢复 Healthy。
+        // 4b. 指纹变更但主库仍损坏时，refresh_worlds 绝不开库：仅清除旧缓存并回到纯文件系统快判 Healthy，
+        //     即使此时对 world.redb 加独占文件锁也不会受阻；待下次显式点击 Play 才重新验库并标回 Faulted。
+        let first_bumped =
+            fs::metadata(&redb_path).unwrap().modified().unwrap() + Duration::from_secs(2);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&redb_path)
+            .unwrap()
+            .set_modified(first_bumped)
+            .unwrap();
+        #[cfg(windows)]
+        let _exclusive_lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&redb_path)
+                .unwrap()
+        };
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
+        assert!(
+            app.world().resource::<TitleState>().worlds[0].is_healthy(),
+            "refresh_worlds 在指纹变更时必须仅清缓存并沿用纯文件系统快判，绝不开库"
+        );
+        #[cfg(windows)]
+        drop(_exclusive_lock);
+
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().resource::<TitleState>().worlds[0].is_faulted());
+
+        // 5. 外部修复 world_instance_id 回到合法 16 字节（更新文件指纹 mtime）后，刷新列表清除旧缓存回到 Healthy。
         {
             let db = Database::open(&redb_path).unwrap();
             let txn = db.begin_write().unwrap();
@@ -3262,7 +3285,7 @@ mod tests {
             txn.commit().unwrap();
         }
         let bumped_mtime =
-            fs::metadata(&redb_path).unwrap().modified().unwrap() + Duration::from_secs(2);
+            fs::metadata(&redb_path).unwrap().modified().unwrap() + Duration::from_secs(4);
         fs::OpenOptions::new()
             .write(true)
             .open(&redb_path)
@@ -3309,6 +3332,30 @@ mod tests {
             app.world().resource::<PauseMenuState>().mode,
             GameMode::Playing
         );
+
+        // 7. 退回标题页后把 world.redb 截断至仅剩 9 字节合法魔数（保留合法 world.meta）：
+        //    点击 Play 拒开后必须识别 UnexpectedEof 并标为 Faulted、隐藏 Play 与 Recover。
+        press_key(&mut app, KeyCode::Escape);
+        click_menu(&mut app, MenuAction::SaveAndTitle);
+        let magic_only = fs::read(&redb_path).unwrap()[..9].to_vec();
+        fs::write(&redb_path, &magic_only).unwrap();
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().resource::<TitleState>().worlds[0].is_faulted());
+        {
+            let mut btn_q = app
+                .world_mut()
+                .query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(app.world()) {
+                if matches!(btn.0, TitleAction::PlayRow(0) | TitleAction::RecoverRow(0)) {
+                    assert_eq!(node.display, Display::None);
+                    assert_eq!(*vis, Visibility::Hidden);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3433,6 +3480,102 @@ mod tests {
         assert_eq!(
             world::WorldStorage::read_meta(&world_dir).unwrap().seed,
             0x2468_ACE0
+        );
+    }
+
+    #[test]
+    fn title_ui_does_not_cache_world_meta_dir_fault_as_db_fault_and_restores_recover_when_cleared()
+    {
+        let guard = TempSavesGuard::new("meta_dir_no_db_fault_cache");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+        let world_dir =
+            world::create_world_dir(&guard.0, "meta-dir-world", 0xBEEF_4321, &base_reg).unwrap();
+        let redb_path = world_dir.join("world.redb");
+
+        // 1. 删除 world.meta，标题页列出为 Recoverable（[RECOVER] + Recover 按钮）。
+        fs::remove_file(world_dir.join("world.meta")).unwrap();
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+        assert!(app.world().resource::<TitleState>().worlds[0].is_recoverable());
+
+        // 2. 列表已显示 Recoverable 时，外部用目录占住 world.meta 并点击 RecoverRow(0)：
+        //    打开失败留在标题页，刷新后按纯文件系统实时显示 Faulted，但绝不写入 confirmed_db_faults。
+        fs::create_dir(world_dir.join("world.meta")).unwrap();
+        click_title(&mut app, TitleAction::RecoverRow(0));
+        let redb_fp_after_fail = redb_file_fingerprint(&world_dir);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        assert!(app.world().resource::<TitleState>().error.is_some());
+        {
+            let title = app.world().resource::<TitleState>();
+            assert!(title.worlds[0].is_faulted());
+            assert_eq!(
+                title.worlds[0].fault_reason(),
+                Some("world.meta is not a regular file")
+            );
+            assert!(
+                !title.confirmed_db_faults.contains_key(&world_dir),
+                "world.meta 路径冲突绝不可写入 confirmed_db_faults"
+            );
+        }
+
+        // 3. 移除 world.meta 占位目录（相对失败时刻不触碰 world.redb，文件指纹完全不变），刷新后必须立刻恢复 [RECOVER]。
+        fs::remove_dir(world_dir.join("world.meta")).unwrap();
+        assert_eq!(
+            redb_file_fingerprint(&world_dir),
+            redb_fp_after_fail,
+            "移除 world.meta 占位目录前后 world.redb 文件指纹完全不变"
+        );
+        assert!(redb_path.is_file());
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
+        {
+            let world = app.world_mut();
+            let entry = &world.resource::<TitleState>().worlds[0];
+            assert!(
+                entry.is_recoverable(),
+                "移除 world.meta 占位目录后必须立即恢复 Recoverable，实际={:?}",
+                entry.health
+            );
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                if *slot == TitleTextSlot::RowName(0) {
+                    assert_eq!(text.0, "[RECOVER] meta-dir-world");
+                }
+            }
+            let mut btn_q = world.query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(world) {
+                match btn.0 {
+                    TitleAction::RecoverRow(0) => {
+                        assert_eq!(node.display, Display::Flex);
+                        assert_eq!(*vis, Visibility::Inherited);
+                    }
+                    TitleAction::PlayRow(0) => {
+                        assert_eq!(node.display, Display::None);
+                        assert_eq!(*vis, Visibility::Hidden);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 4. 随后点击 RecoverRow(0) 正常从完好主库重建 world.meta 并进入世界。
+        click_title(&mut app, TitleAction::RecoverRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(world_dir.join("world.meta").is_file());
+        assert_eq!(
+            world::WorldStorage::read_meta(&world_dir).unwrap().seed,
+            0xBEEF_4321
         );
     }
 }

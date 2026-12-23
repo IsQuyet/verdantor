@@ -55,8 +55,24 @@ pub(super) fn redb_err_to_io(err: redb::Error) -> io::Error {
     match err {
         redb::Error::Io(io_err) => io_err,
         redb::Error::Corrupted(msg) => io::Error::new(io::ErrorKind::InvalidData, msg),
+        err @ (redb::Error::TableDoesNotExist(_)
+        | redb::Error::TableTypeMismatch(_)
+        | redb::Error::TableIsMultimap(_)
+        | redb::Error::TableIsNotMultimap(_)
+        | redb::Error::TypeDefinitionChanged(_)
+        | redb::Error::UpgradeRequired(_)) => {
+            io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+        }
         other => io::Error::other(other.to_string()),
     }
+}
+
+#[inline]
+fn is_db_format_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    )
 }
 
 #[inline]
@@ -209,7 +225,7 @@ fn classify_database_error(err: redb::DatabaseError) -> AuthoritativeDbProbe {
             redb::StorageError::Corrupted(msg) => {
                 AuthoritativeDbProbe::Faulted(format!("Invalid or unreadable world.redb: {msg}"))
             }
-            redb::StorageError::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidData => {
+            redb::StorageError::Io(io_err) if is_db_format_io_error(&io_err) => {
                 AuthoritativeDbProbe::Faulted(format_probe_io_error(
                     "Invalid or unreadable world.redb",
                     &io_err,
@@ -255,7 +271,7 @@ pub(crate) fn probe_authoritative_db(dir: &Path) -> AuthoritativeDbProbe {
             Ok(()) => AuthoritativeDbProbe::Intact,
             Err(err) => classify_database_error(err),
         },
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => AuthoritativeDbProbe::Faulted(
+        Err(err) if is_db_format_io_error(&err) => AuthoritativeDbProbe::Faulted(
             format_probe_io_error("Invalid or unreadable world.redb", &err),
         ),
         Err(_) => AuthoritativeDbProbe::TransientError,

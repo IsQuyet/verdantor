@@ -52,8 +52,8 @@ pub use placement::{
 };
 pub use saves::{
     WorldHealth, WorldSummary, create_world_dir, delete_world_dir, inspect_world_health,
-    list_worlds, next_default_world_name, parse_seed_input, sanitize_world_name,
-    verify_world_health,
+    list_worlds, next_default_world_name, parse_seed_input, probe_world_db_fault,
+    sanitize_world_name,
 };
 pub use sculpt::{
     MAX_SCULPT_RADIUS, MAX_SCULPT_STRENGTH_LEVEL, SCULPT_STRENGTH_VALUES, SculptContext,
@@ -71,4 +71,4 @@ pub use streamer::{
 pub use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette, WorldgenScratch};
 
 #[doc(hidden)]
-pub use {redb, serde, toml};
+pub use {serde, toml};

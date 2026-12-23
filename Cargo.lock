@@ -1772,6 +1772,7 @@ dependencies = [
  "bevy_framepace",
  "image",
  "mesher",
+ "redb",
  "voxel",
  "world",
 ]
