@@ -1,0 +1,597 @@
+use std::fs;
+use std::time::Duration;
+
+use bevy::diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath, DiagnosticsStore};
+
+use crate::diagnostics::MainCpuFrameTimer;
+
+use super::super::*;
+use super::harness::{
+    BenchHarnessOpts, DT_60, TempBenchDir, build_headless_bench_app, parse_toml, run_until_done,
+    step_dt,
+};
+
+#[test]
+fn diag_spike_seq_aligns_with_frame_diagnostics_and_destination_waits_for_render_ack() {
+    let dir = TempBenchDir::new("diag_align");
+    let report_path = dir.join("diag_align.toml");
+    let outcome = Arc::new(Mutex::new(None));
+    let mut opts = BenchHarnessOpts::default().with_report(report_path.clone());
+    opts.config.warmup_secs = 0.0;
+    opts.config.warmup_min_frames = 65;
+    let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+    app.world_mut()
+        .resource_mut::<BenchRunner>()
+        .test_require_render_ack = true;
+
+    let (mut injected_spike, mut waited_ack) = (false, false);
+    for _ in 0..1_200 {
+        let (phase, moving_samples) = {
+            let r = app.world().resource::<BenchRunner>();
+            (r.phase, r.moving_accum.sample_count)
+        };
+        if phase == BenchPhase::Done {
+            break;
+        }
+        if phase == BenchPhase::MovingMeasure && !injected_spike && moving_samples >= 65 {
+            app.world_mut()
+                .resource_mut::<MainCpuFrameTimer>()
+                .rewind_prev_first(Duration::from_millis(65));
+            step_dt(&mut app, 65_000_000);
+            injected_spike = true;
+            continue;
+        }
+        if phase == BenchPhase::SettlingDestination && !waited_ack {
+            waited_ack = true;
+            let (len, inst, seq) = {
+                let r = app.world().resource::<BenchRunner>();
+                (
+                    r.raw_samples.len(),
+                    r.moving_accum.accum_installed,
+                    r.dest_target_render_seq,
+                )
+            };
+            app.world_mut()
+                .resource_mut::<WorldSyncState>()
+                .chunks_installed_total += 3;
+            step_dt(&mut app, DT_60);
+            step_dt(&mut app, DT_60);
+            let r_wait = app.world().resource::<BenchRunner>();
+            assert_eq!(r_wait.phase, BenchPhase::SettlingDestination);
+            assert_eq!(
+                (
+                    r_wait.raw_samples.len(),
+                    r_wait.moving_accum.accum_installed
+                ),
+                (len, inst)
+            );
+            app.world()
+                .resource::<SharedRenderTelemetry>()
+                .0
+                .push_render_cpu_sample(seq, 4_200_000);
+        }
+        step_dt(&mut app, DT_60);
+    }
+    assert!(injected_spike && waited_ack);
+    assert!(outcome.lock().unwrap().take().unwrap().is_valid);
+    let parsed = parse_toml(&report_path);
+    let severe = parsed["stages"]["straight"]["moving"]["severe_long_frames"]
+        .as_array()
+        .unwrap();
+    assert_eq!(severe.len(), 1);
+    assert!(severe[0].get("diag_spike_seq").is_some());
+
+    // 渲染回签超等待上限 -> render_ack_timeout。
+    let outcome_ack_to = Arc::new(Mutex::new(None));
+    let mut opts_ack = BenchHarnessOpts::default();
+    opts_ack.config.steady_secs = 0.05;
+    opts_ack.config.timeout_secs = 30.0;
+    let mut app_ack = build_headless_bench_app(opts_ack, Arc::clone(&outcome_ack_to));
+    app_ack
+        .world_mut()
+        .resource_mut::<BenchRunner>()
+        .test_require_render_ack = true;
+    for _ in 0..800 {
+        let phase = app_ack.world().resource::<BenchRunner>().phase;
+        if phase == BenchPhase::Done {
+            break;
+        }
+        step_dt(
+            &mut app_ack,
+            if phase == BenchPhase::SettlingDestination {
+                5_100_000_000
+            } else {
+                DT_60
+            },
+        );
+    }
+    let out_ack = outcome_ack_to.lock().unwrap().take().unwrap();
+    assert_eq!(out_ack.termination, TerminationStatus::ControlledTimeout);
+    assert!(
+        out_ack
+            .failure_codes
+            .contains(&"render_ack_timeout".to_owned())
+    );
+
+    // 终点回签时 main_opaque_batches 跌为 0 -> correctness_failure。
+    let zero_path = dir.join("zero_ack.toml");
+    let outcome_zero = Arc::new(Mutex::new(None));
+    let mut opts_zero = BenchHarnessOpts::default().with_report(zero_path.clone());
+    opts_zero.config.steady_secs = 0.05;
+    let mut app_zero = build_headless_bench_app(opts_zero, Arc::clone(&outcome_zero));
+    app_zero
+        .world_mut()
+        .resource_mut::<BenchRunner>()
+        .test_require_render_ack = true;
+    let mut pushed_zero = false;
+    for _ in 0..800 {
+        let phase = app_zero.world().resource::<BenchRunner>().phase;
+        if phase == BenchPhase::Done {
+            break;
+        }
+        if phase == BenchPhase::SettlingDestination && !pushed_zero {
+            pushed_zero = true;
+            step_dt(&mut app_zero, DT_60);
+            let seq = app_zero
+                .world()
+                .resource::<BenchRunner>()
+                .dest_target_render_seq;
+            let t = &app_zero.world().resource::<SharedRenderTelemetry>().0;
+            t.update_published_metrics(|m| m.main_opaque_batches = 0);
+            t.push_render_cpu_sample(seq, 3_500_000);
+        }
+        step_dt(&mut app_zero, DT_60);
+    }
+    let out_zero = outcome_zero.lock().unwrap().take().unwrap();
+    assert!(!out_zero.is_valid && !out_zero.exit_success);
+    assert!(
+        out_zero
+            .failure_codes
+            .contains(&"correctness_failure".to_owned())
+    );
+    let parsed_zero = parse_toml(&zero_path);
+    assert_eq!(
+        parsed_zero["validity"]["render_batches_observed"].as_bool(),
+        Some(false)
+    );
+}
+
+#[test]
+fn gpu_pass_metrics_isolate_warmup_steady_and_moving_stages() {
+    let dir = TempBenchDir::new("gpu_pass_stages");
+    let prof_path = dir.join("profiled.toml");
+    let outcome_on = Arc::new(Mutex::new(None));
+    let mut opts_on = BenchHarnessOpts::default().with_report(prof_path.clone());
+    opts_on.config.steady_secs = 0.15;
+    let mut app_on = build_headless_bench_app(opts_on, Arc::clone(&outcome_on));
+    app_on
+        .world_mut()
+        .resource_mut::<BenchRunner>()
+        .test_gpu_timing_enabled = Some(true);
+    app_on.init_resource::<DiagnosticsStore>();
+    app_on
+        .world()
+        .resource::<SharedRenderTelemetry>()
+        .0
+        .timestamp_query_supported
+        .store(true, Ordering::Relaxed);
+
+    let push_batch = |app: &mut App,
+                      t: Instant,
+                      source_tag: Option<u32>,
+                      opaque: &[f64],
+                      depth: &[f64],
+                      shadow: &[f64],
+                      ui: f64| {
+        let mut store = app.world_mut().resource_mut::<DiagnosticsStore>();
+        let upsert = |store: &mut DiagnosticsStore, path: &'static str, vals: &[f64]| {
+            let dp = DiagnosticPath::new(path);
+            if store.get(&dp).is_none() {
+                store.add(Diagnostic::new(dp.clone()));
+            }
+            let d = store.get_mut(&dp).unwrap();
+            for &v in vals {
+                d.add_measurement(DiagnosticMeasurement { time: t, value: v });
+            }
+        };
+        if let Some(tag) = source_tag {
+            upsert(
+                &mut store,
+                crate::diagnostics::BENCH_GPU_PHASE_TAG_PATH,
+                &[tag as f64],
+            );
+        }
+        upsert(&mut store, "render/main_opaque_pass_3d/elapsed_gpu", opaque);
+        upsert(&mut store, "render/early prepass/elapsed_gpu", depth);
+        upsert(
+            &mut store,
+            "render/per_view_shadow_pass/elapsed_gpu",
+            shadow,
+        );
+        upsert(&mut store, "render/ui/elapsed_gpu", &[ui]);
+        upsert(&mut store, "render/auxiliary_views/elapsed_gpu", &[0.12]);
+    };
+
+    let warmup_tag = encode_bench_gpu_phase_tag(BenchStage::Warmup, SamplePhase::Warmup, 0);
+    let steady_tag = encode_bench_gpu_phase_tag(BenchStage::Steady, SamplePhase::Steady, 0);
+    let moving_lap1_tag = encode_bench_gpu_phase_tag(BenchStage::Straight, SamplePhase::Moving, 1);
+    let moving_lap2_tag = encode_bench_gpu_phase_tag(BenchStage::Straight, SamplePhase::Moving, 2);
+
+    let t_base = Instant::now();
+    let mut warmup_injected = false;
+    let mut steady_count = 0_usize;
+    let mut moving_count = 0_usize;
+    for step_idx in 0..900 {
+        let phase = app_on.world().resource::<BenchRunner>().phase;
+        if phase == BenchPhase::Done {
+            break;
+        }
+        let t = t_base + Duration::from_millis((step_idx as u64 + 1) * 16);
+        match phase {
+            BenchPhase::WarmupMeasure if !warmup_injected => {
+                assert_eq!(
+                    app_on
+                        .world()
+                        .resource::<BenchRunner>()
+                        .active_gpu_phase_tag(),
+                    warmup_tag
+                );
+                warmup_injected = true;
+                push_batch(
+                    &mut app_on,
+                    t,
+                    Some(warmup_tag),
+                    &[99.0],
+                    &[20.0],
+                    &[10.0],
+                    5.0,
+                );
+            }
+            BenchPhase::StableMeasure if steady_count < 8 => {
+                assert_eq!(
+                    app_on
+                        .world()
+                        .resource::<BenchRunner>()
+                        .active_gpu_phase_tag(),
+                    steady_tag
+                );
+                steady_count += 1;
+                if steady_count <= 4 {
+                    push_batch(
+                        &mut app_on,
+                        t,
+                        Some(warmup_tag),
+                        &[88.0],
+                        &[18.0],
+                        &[9.0],
+                        4.0,
+                    );
+                } else if steady_count == 5 {
+                    push_batch(&mut app_on, t, None, &[88.0], &[18.0], &[9.0], 4.0);
+                } else {
+                    let idx = steady_count - 5;
+                    push_batch(
+                        &mut app_on,
+                        t,
+                        Some(steady_tag),
+                        &[2.0 + idx as f64 * 0.1],
+                        &[0.5],
+                        &[0.45, 0.15],
+                        0.2,
+                    );
+                }
+            }
+            BenchPhase::MovingMeasure if moving_count < 8 => {
+                moving_count += 1;
+                if moving_count <= 4 {
+                    push_batch(
+                        &mut app_on,
+                        t,
+                        Some(steady_tag),
+                        &[77.0],
+                        &[15.0],
+                        &[8.0],
+                        3.0,
+                    );
+                } else if moving_count == 5 {
+                    push_batch(
+                        &mut app_on,
+                        t,
+                        Some(moving_lap2_tag),
+                        &[77.0],
+                        &[15.0],
+                        &[8.0],
+                        3.0,
+                    );
+                } else {
+                    let idx = moving_count - 5;
+                    push_batch(
+                        &mut app_on,
+                        t,
+                        Some(moving_lap1_tag),
+                        &[3.0 + idx as f64 * 0.2],
+                        &[0.8],
+                        &[0.50, 0.20],
+                        0.25,
+                    );
+                }
+            }
+            _ => {}
+        }
+        step_dt(&mut app_on, DT_60);
+    }
+
+    let out_on = outcome_on.lock().unwrap().take().unwrap();
+    assert!(out_on.is_valid && out_on.exit_success);
+    let parsed_on = parse_toml(&prof_path);
+    let wg = &parsed_on["stages"]["warmup"]["metrics"]["gpu_pass_ms"];
+    assert!((wg["main_opaque_pass"]["p50_ms"].as_float().unwrap() - 99.0).abs() < 1e-6);
+
+    let sg = &parsed_on["stages"]["steady"]["metrics"]["gpu_pass_ms"];
+    assert_eq!(sg["available"].as_bool(), Some(true));
+    assert_eq!(sg["discarded_transition_batches"].as_integer(), Some(5));
+    assert_eq!(sg["main_opaque_pass"]["samples"].as_integer(), Some(3));
+    assert!((sg["main_opaque_pass"]["p50_ms"].as_float().unwrap() - 2.2).abs() < 1e-6);
+
+    let mg = &parsed_on["stages"]["straight"]["moving"]["gpu_pass_ms"];
+    assert_eq!(mg["discarded_transition_batches"].as_integer(), Some(5));
+    assert_eq!(mg["main_opaque_pass"]["samples"].as_integer(), Some(3));
+    assert!((mg["main_opaque_pass"]["p50_ms"].as_float().unwrap() - 3.4).abs() < 1e-6);
+}
+
+#[test]
+fn gpu_timing_feature_decouples_build_features_and_default_runner_state_from_tracy() {
+    let identity = RunnerIdentity::from_process_env();
+    let has_gpu_timing = identity.build_features.iter().any(|f| f == "gpu-timing");
+    let has_profile_tracy = identity.build_features.iter().any(|f| f == "profile-tracy");
+    const {
+        assert!(
+            !cfg!(feature = "profile-tracy") || cfg!(feature = "gpu-timing"),
+            "profile-tracy must transitively enable gpu-timing"
+        );
+    }
+    assert_eq!(has_gpu_timing, cfg!(feature = "gpu-timing"));
+    assert_eq!(has_profile_tracy, cfg!(feature = "profile-tracy"));
+    if has_profile_tracy {
+        assert!(has_gpu_timing);
+    }
+
+    let dir = TempBenchDir::new("gpu_timing_default_cfg");
+    let report_path = dir.join("default_cfg.toml");
+    let mut opts = BenchHarnessOpts::default().with_report(report_path.clone());
+    opts.config.steady_secs = 0.1;
+    let outcome = Arc::new(Mutex::new(None));
+    let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+    assert_eq!(
+        app.world()
+            .resource::<BenchRunner>()
+            .is_gpu_timing_enabled(),
+        cfg!(feature = "gpu-timing")
+    );
+    run_until_done(&mut app, DT_60, 1_000);
+    let parsed = parse_toml(&report_path);
+    assert_eq!(
+        parsed["stages"]["steady"]["metrics"]["gpu_pass_ms"]["available"].as_bool(),
+        Some(false)
+    );
+    let expected_reason = if cfg!(feature = "gpu-timing") {
+        "timestamp_query_unsupported"
+    } else {
+        "gpu_timing_feature_disabled"
+    };
+    assert_eq!(
+        parsed["stages"]["steady"]["metrics"]["gpu_pass_ms"]["missing_reason"].as_str(),
+        Some(expected_reason)
+    );
+
+    #[cfg(feature = "gpu-timing")]
+    {
+        use bevy::app::SubApp;
+
+        let mut render_probe_app = App::new();
+        render_probe_app.insert_sub_app(RenderApp, SubApp::new());
+        render_probe_app.add_plugins(BenchPlugin {
+            config: BenchConfig::for_suite(BenchSuite::Render, 0, None),
+            content: ContentRegistry::builtin_core_arc(),
+            outcome: Arc::new(Mutex::new(None)),
+        });
+        let render_app = render_probe_app
+            .get_sub_app(RenderApp)
+            .expect("RenderApp present");
+        assert!(
+            render_app
+                .world()
+                .contains_resource::<ExtractedBenchGpuPhaseTag>()
+        );
+    }
+}
+
+#[test]
+fn render_batch_telemetry_epoch_and_frame_seq_gating_prevents_cross_stage_leakage() {
+    let dir = TempBenchDir::new("render_batch_epoch_gating");
+    let report_path = dir.join("epoch_gating.toml");
+    let outcome = Arc::new(Mutex::new(None));
+    let mut opts = BenchHarnessOpts::default().with_report(report_path.clone());
+    opts.config.steady_secs = 0.15;
+
+    let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+    // 模拟真实 RenderApp 激活状态（开启严格的 metrics_frame_seq 与 metrics_world_epoch 门禁）。
+    app.world()
+        .resource::<SharedGpuAdapterDetails>()
+        .0
+        .has_render_app
+        .store(true, Ordering::Release);
+
+    // 模拟流水线渲染线程 1 帧延迟回写：(last_frame_seq, last_world_epoch, last_batches)。
+    let mut pipelined_last: Option<(u64, u64, usize)> = None;
+    let mut warmup_spike_injected = false;
+
+    for _ in 0..1_200 {
+        let (stage, phase, sync_epoch) = {
+            let r = app.world().resource::<BenchRunner>();
+            let sync = app.world().resource::<WorldSyncState>();
+            (r.current_stage(), r.phase, sync.world_epoch())
+        };
+        if phase == BenchPhase::Done {
+            break;
+        }
+
+        // 本帧主世界执行前，RenderApp 刚完成“上一帧”的 collect_render_metrics 与 render_cpu 回签。
+        if let Some((prev_seq, prev_epoch, prev_batches)) = pipelined_last {
+            let t = &app.world().resource::<SharedRenderTelemetry>().0;
+            t.update_published_metrics(|m| {
+                m.main_opaque_batches = prev_batches;
+                m.metrics_world_epoch = prev_epoch;
+                m.metrics_frame_seq = prev_seq;
+            });
+            if prev_seq > 0 {
+                t.push_render_cpu_sample(prev_seq, 2_000_000);
+            }
+        }
+
+        // 在 Warmup 的测量帧注入 99 批次极端尖刺；由于 1 帧流水线延迟，该尖刺会在进入 Steady 的第一帧才出现在 telemetry 中。
+        let current_batches =
+            if stage == Some(BenchStage::Warmup) && phase == BenchPhase::WarmupMeasure {
+                warmup_spike_injected = true;
+                99
+            } else {
+                1
+            };
+
+        step_dt(&mut app, DT_60);
+
+        let current_seq = app.world().resource::<BenchRunner>().current_frame_seq;
+        pipelined_last = Some((current_seq, sync_epoch, current_batches));
+    }
+
+    assert!(warmup_spike_injected);
+    let out = outcome.lock().unwrap().take().unwrap();
+    assert!(out.is_valid && out.exit_success, "{:?}", out.failure_codes);
+
+    let parsed = parse_toml(&report_path);
+    assert_eq!(
+        parsed["stages"]["warmup"]["metrics"]["main_opaque_batches_max"].as_integer(),
+        Some(99),
+        "warmup must observe its own 99-batch spike"
+    );
+    assert_eq!(
+        parsed["stages"]["steady"]["metrics"]["main_opaque_batches_max"].as_integer(),
+        Some(1),
+        "steady must reject pipelined stale warmup 99-batch spike via metrics_frame_seq"
+    );
+    assert_eq!(
+        parsed["stages"]["straight"]["moving"]["main_opaque_batches_max"].as_integer(),
+        Some(1),
+        "straight must reject stale previous-epoch batches via metrics_world_epoch"
+    );
+}
+
+#[test]
+fn delayed_render_telemetry_leaves_mismatched_steady_csv_batches_empty_instead_of_copying_warmup() {
+    let dir = TempBenchDir::new("delayed_render_csv");
+    let report_path = dir.join("delayed_csv.toml");
+    let outcome = Arc::new(Mutex::new(None));
+    let mut opts = BenchHarnessOpts::fast_render(Some(report_path));
+    opts.config.warmup_secs = 0.05;
+    opts.config.warmup_min_frames = 3;
+    opts.config.steady_secs = 0.15;
+
+    let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+    app.world()
+        .resource::<SharedGpuAdapterDetails>()
+        .0
+        .has_render_app
+        .store(true, Ordering::Release);
+
+    // 构造一个 2 帧深度渲染管线延迟队列：当 Steady 首行（frame_seq = A）落盘时，
+    // telemetry 中仍是 Warmup 末帧（frame_seq = A - 1，99/77 批次），随后恢复到严格对齐（frame_seq == A+k）。
+    let mut pipelined_last: Option<(u64, u64, usize, usize)> = None;
+    let mut delayed_first_steady_row = false;
+    let mut held_steady_frame_seq: Option<u64> = None;
+
+    for _ in 0..800 {
+        let (stage, phase, sync_epoch) = {
+            let r = app.world().resource::<BenchRunner>();
+            let sync = app.world().resource::<WorldSyncState>();
+            (r.current_stage(), r.phase, sync.world_epoch())
+        };
+        if phase == BenchPhase::Done {
+            break;
+        }
+
+        // 在 Steady 首条测量帧（StableMeasure 第一帧）故意滞后 1 帧，不覆盖上一帧 Warmup 的 99/77 批次快照。
+        let hold_render_update = stage == Some(BenchStage::Steady)
+            && phase == BenchPhase::StableMeasure
+            && !delayed_first_steady_row;
+        if hold_render_update {
+            delayed_first_steady_row = true;
+            // 此时 runner.current_frame_seq 正好等于即将写入 Steady 首行的 diag_seq (= A)。
+            held_steady_frame_seq = Some(app.world().resource::<BenchRunner>().current_frame_seq);
+        } else if let Some((prev_seq, prev_epoch, prev_main, prev_shadow)) = pipelined_last {
+            let t = &app.world().resource::<SharedRenderTelemetry>().0;
+            t.update_published_metrics(|m| {
+                m.main_opaque_batches = prev_main;
+                m.shadow_batches = prev_shadow;
+                m.metrics_world_epoch = prev_epoch;
+                m.metrics_frame_seq = prev_seq;
+            });
+            if prev_seq > 0 {
+                t.push_render_cpu_sample(prev_seq, 2_000_000);
+            }
+        }
+
+        let (cur_main, cur_shadow) =
+            if stage == Some(BenchStage::Warmup) && phase == BenchPhase::WarmupMeasure {
+                (99, 77)
+            } else {
+                (1, 4)
+            };
+
+        step_dt(&mut app, DT_60);
+
+        let current_seq = app.world().resource::<BenchRunner>().current_frame_seq;
+        pipelined_last = Some((current_seq, sync_epoch, cur_main, cur_shadow));
+    }
+
+    assert!(delayed_first_steady_row);
+    let held_seq = held_steady_frame_seq.expect("captured delayed steady frame_seq");
+    let out = outcome.lock().unwrap().take().unwrap();
+    assert!(out.is_valid && out.exit_success, "{:?}", out.failure_codes);
+
+    let csv_text = fs::read_to_string(out.raw_samples_path.unwrap()).unwrap();
+    let mut saw_empty_delayed_row = false;
+    let mut saw_matched_steady_row = false;
+    for line in csv_text.lines().skip(1) {
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols[0] == "steady" {
+            let row_seq: u64 = cols[3].parse().unwrap();
+            let main_col = cols[19];
+            let shadow_col = cols[20];
+            assert_ne!(
+                main_col, "99",
+                "steady CSV row must NEVER inherit warmup 99-batch spike: {line}"
+            );
+            assert_ne!(
+                shadow_col, "77",
+                "steady CSV row must NEVER inherit warmup 77-shadow-batch spike: {line}"
+            );
+            if row_seq == held_seq {
+                assert!(
+                    main_col.is_empty() && shadow_col.is_empty(),
+                    "delayed steady row seq={row_seq} must leave main/shadow batches empty, got ({main_col:?}, {shadow_col:?})"
+                );
+                saw_empty_delayed_row = true;
+            } else if main_col == "1" && shadow_col == "4" {
+                saw_matched_steady_row = true;
+            }
+        }
+    }
+    assert!(
+        saw_empty_delayed_row,
+        "must observe empty batch columns on delayed steady row seq={held_seq}"
+    );
+    assert!(
+        saw_matched_steady_row,
+        "must observe matched (1, 4) batch columns once render telemetry catches up"
+    );
+}

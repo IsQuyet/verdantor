@@ -1,0 +1,380 @@
+use std::time::Duration;
+
+use bevy::app::TaskPoolPlugin;
+use bevy::camera::{Camera3d, RenderTarget};
+use bevy::light::NotShadowCaster;
+use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResolution};
+use world::{LightChunkUpdate, LodTree};
+
+use crate::camera::{
+    CameraState, FlyCamera, RenderScalePresenter, ViewConfig, sync_camera_render_pipeline,
+};
+use crate::material::SharedTerrainMaterial;
+use crate::settings::{RenderScale, scaled_3d_size};
+
+use super::super::view_stream::{INTERACTIVE_MAX_PENDING_INSTALL, streaming_in_flight_limits};
+use super::super::*;
+use super::harness::{SyncHarness, sample_enclosed_packed, sample_packed};
+
+#[test]
+fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
+    let mut streamer = WorldStreamer::new(
+        TerrainGenerator::new(TerrainConfig::default()),
+        StreamerConfig {
+            max_lod: 4,
+            ..StreamerConfig::default()
+        },
+    );
+    let mut sync = WorldSyncState::new(false);
+    let focus = ChunkCoord::new(0, 0, 0);
+    let cam_pos = [8.0, 15.5, 8.0];
+    let cam_fwd = [0.0, 0.0, -1.0];
+    let fov = std::f32::consts::FRAC_PI_4;
+
+    let cfg = |lod_max, lod_quality| ViewConfig {
+        radius_chunks: 2,
+        lod_max,
+        lod_quality,
+    };
+
+    sync.sync_streamer_view(
+        &mut streamer,
+        cfg(4, LodQuality::Medium),
+        focus,
+        cam_pos,
+        cam_fwd,
+        fov,
+        720.0,
+    );
+    assert_eq!(streamer.max_lod(), 4);
+    assert_eq!(streamer.lod_quality(), LodQuality::Medium);
+    assert_eq!(sync.last_lod_max, Some(4));
+    assert_eq!(sync.last_focus, Some(focus));
+
+    sync.sync_streamer_view(
+        &mut streamer,
+        cfg(1, LodQuality::High),
+        focus,
+        cam_pos,
+        cam_fwd,
+        fov,
+        720.0,
+    );
+    assert_eq!(streamer.max_lod(), 1);
+    assert_eq!(streamer.lod_quality(), LodQuality::High);
+    assert_eq!(sync.last_lod_max, Some(1));
+
+    let low_cfg = cfg(2, LodQuality::Low);
+    sync.sync_streamer_view(&mut streamer, low_cfg, focus, cam_pos, cam_fwd, fov, 720.0);
+    assert_eq!(streamer.max_lod(), 2);
+    assert_eq!(streamer.lod_quality(), LodQuality::Low);
+    assert_eq!(sync.last_lod_max, Some(2));
+
+    // 原地 360° 转向（即使已超过 33ms 节拍）不得触发 update_view。
+    let t0 = sync
+        .last_view_sync_at
+        .expect("view sync timestamp recorded");
+    let before_rot = sync.last_view;
+    for (i, fwd) in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]
+        .into_iter()
+        .enumerate()
+    {
+        sync.sync_streamer_view_at(
+            &mut streamer,
+            low_cfg,
+            focus,
+            cam_pos,
+            fwd,
+            fov,
+            720.0,
+            t0 + Duration::from_millis(50 * (i as u64 + 1)),
+        );
+        assert_eq!(sync.last_view, before_rot);
+    }
+
+    // 小于 1.5m 的微抖动（例如 0.2m root_jitter）即使已超过 33ms 也不触发 update_view。
+    let jitter_pos = [cam_pos[0] + 1.0, cam_pos[1], cam_pos[2]];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        jitter_pos,
+        cam_fwd,
+        fov,
+        720.0,
+        t0 + Duration::from_millis(100),
+    );
+    assert_eq!(sync.last_view, before_rot);
+
+    // 位移达到 1.5m 但间隔不足 33ms 时受 30Hz 节拍限流，暂不触发。
+    let shifted_pos = [cam_pos[0] + 1.5, cam_pos[1], cam_pos[2]];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        shifted_pos,
+        cam_fwd,
+        fov,
+        720.0,
+        t0 + Duration::from_millis(16),
+    );
+    assert_eq!(sync.last_view, before_rot);
+
+    // 位移 >= 1.5m 且间隔 >= 33ms 时立即触发增量视图同步。
+    let t1 = t0 + Duration::from_millis(33);
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        shifted_pos,
+        cam_fwd,
+        fov,
+        720.0,
+        t1,
+    );
+    assert_eq!(sync.last_view.map(|v| v.camera_pos), Some(shifted_pos));
+
+    // 瞬移 >= 16m 即使在 1ms 内也必须绕过 33ms 限频立即生效。
+    let teleport_pos = [shifted_pos[0] + 16.0, shifted_pos[1], shifted_pos[2]];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        cam_fwd,
+        fov,
+        720.0,
+        t1 + Duration::from_millis(1),
+    );
+    assert_eq!(sync.last_view.map(|v| v.camera_pos), Some(teleport_pos));
+}
+
+#[test]
+fn window_resize_and_borderless_keep_sse_view_and_lod_tree_invariant() {
+    let mut app = App::new();
+    app.add_plugins(TaskPoolPlugin::default())
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<RenderScalePresenter>()
+        .insert_resource(SharedTerrainMaterial(Handle::default()))
+        .insert_resource(CameraState::new(false))
+        .insert_resource(ViewConfig {
+            radius_chunks: 2,
+            lod_max: 4,
+            lod_quality: LodQuality::Medium,
+        })
+        .insert_resource(WorldSyncState::new(false))
+        .add_systems(
+            Update,
+            sync_camera_render_pipeline.before(drive_world_streaming),
+        )
+        .add_systems(Update, drive_world_streaming);
+
+    let streamer = WorldStreamer::new(
+        TerrainGenerator::new(TerrainConfig::default()),
+        StreamerConfig {
+            max_lod: 4,
+            ..StreamerConfig::default()
+        },
+    );
+    app.insert_non_send(StreamerHost::from_streamer(streamer));
+
+    let window_entity = app
+        .world_mut()
+        .spawn((
+            PrimaryWindow,
+            Window {
+                resolution: WindowResolution::new(1280, 720),
+                ..default()
+            },
+        ))
+        .id();
+    let cam_entity = app
+        .world_mut()
+        .spawn((
+            FlyCamera,
+            Camera3d::default(),
+            Transform::from_xyz(8.0, 15.5, 8.0),
+            Projection::Perspective(PerspectiveProjection::default()),
+        ))
+        .id();
+
+    app.update();
+    let baseline_view = app
+        .world()
+        .resource::<WorldSyncState>()
+        .last_view
+        .expect("首帧后必须记录 LodViewParams");
+    assert_eq!(baseline_view.viewport_height_px, SSE_REFERENCE_HEIGHT_PX);
+
+    let mut tree = LodTree::default();
+    let initial_diff = tree.update(
+        baseline_view,
+        world::LodContentBounds::default(),
+        |_, _, _| world::RegionClass::MaybeSurface,
+    );
+    assert!(!initial_diff.is_empty());
+
+    for (w, h, mode, scale) in [
+        (2560, 1334, WindowMode::Windowed, RenderScale::Scale85),
+        (3840, 2160, WindowMode::Windowed, RenderScale::Scale50),
+        (
+            2560,
+            1440,
+            WindowMode::BorderlessFullscreen(MonitorSelection::Current),
+            RenderScale::Scale75,
+        ),
+        (
+            2560,
+            1440,
+            WindowMode::BorderlessFullscreen(MonitorSelection::Current),
+            RenderScale::Scale100,
+        ),
+    ] {
+        app.world_mut().resource_mut::<RenderScalePresenter>().scale = scale;
+        {
+            let mut win = app.world_mut().entity_mut(window_entity);
+            let mut win = win.get_mut::<Window>().unwrap();
+            win.mode = mode;
+            win.resolution.set_physical_resolution(w, h);
+        }
+        app.update();
+
+        if scale == RenderScale::Scale100 {
+            assert!(
+                app.world()
+                    .entity(cam_entity)
+                    .get::<RenderTarget>()
+                    .unwrap()
+                    .as_image()
+                    .is_none()
+            );
+        } else {
+            let target_handle = app
+                .world()
+                .entity(cam_entity)
+                .get::<RenderTarget>()
+                .unwrap()
+                .as_image()
+                .cloned()
+                .expect("scaled 3D must target offscreen image");
+            let img = app
+                .world()
+                .resource::<Assets<Image>>()
+                .get(&target_handle)
+                .unwrap();
+            assert_eq!((img.width(), img.height()), scaled_3d_size((w, h), scale));
+        }
+
+        let current_view = app
+            .world()
+            .resource::<WorldSyncState>()
+            .last_view
+            .expect("view params present");
+        assert_eq!(current_view, baseline_view);
+        assert_eq!(current_view.viewport_height_px, 720.0);
+
+        let diff = tree.update(
+            current_view,
+            world::LodContentBounds::default(),
+            |_, _, _| world::RegionClass::MaybeSurface,
+        );
+        assert!(
+            diff.is_empty(),
+            "窗口/渲染缩放切换到 {w}x{h} ({}%) 不得触发 LodTree 变更: {diff:?}",
+            scale.percent()
+        );
+    }
+}
+
+#[test]
+fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
+    let mut h = SyncHarness::new(true);
+
+    let dark_coord = ChunkCoord::new(0, -3, 0);
+    let coord = LodCoord::l0(dark_coord);
+    h.sync.l0_skylight.insert(dark_coord, false);
+    h.install_fresh(coord, sample_packed());
+    h.step_ecs();
+    let entity = h.sync.installed[&coord].entity;
+    assert!(
+        h.world.entity(entity).contains::<NotShadowCaster>(),
+        "零天光地下 L0 块必须挂 NotShadowCaster"
+    );
+
+    // 模拟玩家挖穿洞顶后天光进入：仅通过解耦光照切片更新即可原位移除 NotShadowCaster，无需重建网格。
+    let lit_tile = LightChunkUpdate {
+        coord: dark_coord,
+        has_skylight: true,
+        data: world::LightTileData::Uniform {
+            rgba: [0, 0, 0, 153],
+            valid: 255,
+        },
+    };
+    h.apply_light_tile(&lit_tile);
+    assert!(
+        !h.world.entity(entity).contains::<NotShadowCaster>(),
+        "受天光照射后光照元数据更新必须立即原位移除 NotShadowCaster"
+    );
+
+    // 再次封顶至零天光后，仅通过光照切片即可恢复 NotShadowCaster。
+    let dark_tile = LightChunkUpdate {
+        coord: dark_coord,
+        has_skylight: false,
+        data: world::LightTileData::Uniform {
+            rgba: [0, 0, 0, 0],
+            valid: 0,
+        },
+    };
+    h.apply_light_tile(&dark_tile);
+    assert!(
+        h.world.entity(entity).contains::<NotShadowCaster>(),
+        "重新封闭为零天光后必须恢复 NotShadowCaster"
+    );
+
+    // L1 地下封闭洞穴块同样直接凭 enclosed_underground 免投射太阳阴影。
+    let l1_coord = LodCoord::new(1, ChunkCoord::new(0, -2, 0));
+    let l1_packed = sample_enclosed_packed();
+    assert!(l1_packed.enclosed_underground);
+    h.install_fresh(l1_coord, l1_packed);
+    h.step_ecs();
+    assert!(
+        h.world
+            .entity(h.sync.installed[&l1_coord].entity)
+            .contains::<NotShadowCaster>(),
+        "L1 地下封闭洞穴块必须挂 NotShadowCaster"
+    );
+
+    // 暴露在地表的 L2 粗块与 L0/L1 一样参与阴影投射，封闭地下 L2 则跳过阴影投射（阴影与 LOD 层级解耦）。
+    let l2_exposed = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
+    h.install_fresh(l2_exposed, sample_packed());
+    let l2_enclosed = LodCoord::new(2, ChunkCoord::new(1, -2, 0));
+    h.install_fresh(l2_enclosed, sample_enclosed_packed());
+    h.step_ecs();
+    assert!(
+        !h.world
+            .entity(h.sync.installed[&l2_exposed].entity)
+            .contains::<NotShadowCaster>(),
+        "地表暴露 L2 块必须参与阴影投射"
+    );
+    assert!(
+        h.world
+            .entity(h.sync.installed[&l2_enclosed].entity)
+            .contains::<NotShadowCaster>(),
+        "封闭地下 L2 块必须挂 NotShadowCaster"
+    );
+}
+
+#[test]
+fn streaming_in_flight_limits_scale_with_worker_count_and_respect_backpressure() {
+    assert_eq!(streaming_in_flight_limits(1, false, 0), (2, 2));
+    assert_eq!(streaming_in_flight_limits(6, false, 0), (6, 6));
+    assert_eq!(streaming_in_flight_limits(16, false, 0), (16, 16));
+    assert_eq!(
+        streaming_in_flight_limits(6, false, INTERACTIVE_MAX_PENDING_INSTALL),
+        (6, 0)
+    );
+    assert_eq!(streaming_in_flight_limits(1, true, 0), (64, 64));
+    assert_eq!(streaming_in_flight_limits(6, true, 0), (96, 96));
+    assert_eq!(streaming_in_flight_limits(20, true, 0), (256, 256));
+}
