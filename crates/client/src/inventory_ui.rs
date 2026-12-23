@@ -1310,8 +1310,11 @@ mod tests {
         let saves = TempSaves::new();
         let mut app = setup_app(saves.0.clone());
 
-        // 1. 新建世界 A：默认 Survival + Walk，按 F 不可切换飞行。
+        // 1. 新建世界 A：固定确定性地形种子，默认 Survival + Walk，按 F 不可切换飞行。
         click_title_or_menu(&mut app, Some(TitleAction::OpenNewWorld), None);
+        app.world_mut()
+            .resource_mut::<crate::title::TitleState>()
+            .seed_input = "inv-test-a".to_owned();
         click_title_or_menu(&mut app, Some(TitleAction::CreateAndPlay), None);
         settle_world(&mut app);
         assert_eq!(
@@ -1631,6 +1634,9 @@ mod tests {
         );
 
         click_title_or_menu(&mut app, Some(TitleAction::OpenNewWorld), None);
+        app.world_mut()
+            .resource_mut::<crate::title::TitleState>()
+            .seed_input = "inv-test-b".to_owned();
         click_title_or_menu(&mut app, Some(TitleAction::CreateAndPlay), None);
         assert_eq!(
             app.world()
