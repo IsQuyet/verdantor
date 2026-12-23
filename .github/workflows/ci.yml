@@ -4,11 +4,9 @@ on:
   push:
     paths-ignore:
       - '**.md'
-      - 'verdantor-book/**'
   pull_request:
     paths-ignore:
       - '**.md'
-      - 'verdantor-book/**'
   workflow_dispatch:
 
 concurrency:

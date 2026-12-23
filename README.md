@@ -1,25 +1,25 @@
 # Verdantor
 
-**Verdantor** 是一款用 **Rust + Bevy 0.20** 构建的高性能体素沙盒引擎与游戏，聚焦在同一 **`0.5m` 实时可编辑世界**中统一融合**平滑自然地形、人工硬方块与（演进中的）体素流体**。
+**Verdantor** 是一款用 **Rust + Bevy 0.20** 构建的高性能体素沙盒引擎，聚焦在同一 **`0.5m` 实时可编辑世界**中统一融合**平滑自然地形、人工硬方块与（演进中的）体素流体**。
 
-| 有效视距 | 原生 2K 稳态 / 移动 (`48 m/s`) | 实时编辑端到端 | 主 / 阴影批次 | 体素驻留内存 | 工作区体量 |
+| 有效视距 | 原生 2K 稳态 (`Borderless`) | 实时编辑端到端 (`P50`) | 主 / 阴影批次 | 体素驻留内存 | 工作区体量 |
 | --- | --- | --- | --- | --- | --- |
-| **`2,048 m`** (`L0–L4`) | **`212.3`** / **`219.3 FPS`** *(SMAA High)* | **`9.68` / `9.96 ms`** *(`< 16 ms`)* | **`1` / `4`** 批 | **`0.268 B/voxel`** *(`27.9 MiB`)* | **4 Crates · 0 `unsafe`** |
+| **`2,048 m`** (`L0–L4`) | **`178.4 FPS`** *(P50 `5.61 ms` · P99 `7.13 ms`)* | **`13.23` / `13.29 ms`** *(`< 16 ms`)* | **`1` / `4`** 批 | **`27.83 MiB`** *(稀疏 L0 池)* | **4 Crates · 0 `unsafe`** |
 
-> 从旧版 `v0`（`32 Crates` / `128m` / `28.8 FPS` / `417` 批 / `125.6 ms` 编辑）推倒重写至当前 **M8.3** 基线，全部实测数据见 [LEDGER.md](LEDGER.md)。
+> 以上为 **M8 封版（`605cdc8`）** 在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m` 水密 Transvoxel + VDB 稀疏目录 + 统一多尺度滤波金字塔下的 8 阶段硬件实测；从旧版 `v0`（`32 Crates` / `128m` / `28.8 FPS` / `417` 批 / `125.6 ms` 编辑）演进至 M8 的完整版本化记录见 [LEDGER.md](LEDGER.md)。
 
 ---
 
 ## 核心特性
 
 - **极简 4-Crate 架构，纯 Rust 引擎核**：`voxel`、`mesher`、`world` 零 Bevy 依赖、全仓零 `unsafe` 业务代码；单机唯一权威世界，线程间直接共享不可变 `Arc<ChunkData>` 与 `Arc<SurfaceGeometry>`。
-- **自然 + 硬边统一构网与共享碰撞**：唯一主线 `SurfaceNets`（自然曲面）+ `BlockMesh`（人工硬边）+ `ContactSurface`（交界裁剪）；渲染与物理碰撞严格复用同一份几何提取结果，绝不重复构网。
+- **水密多尺度构网与共享碰撞**：唯一表面重建主线 **Marching Cubes + Transvoxel**（自然曲面与 1:2 水密过渡，见 [ADR-0004](docs/adr/0004-mc-transvoxel-primary-mesher.md)）+ **BlockMesh**（人工硬边）+ **ContactSurface**（交界裁剪）；渲染与物理碰撞严格复用同一份几何提取结果，绝不重复构网。
+- **VDB 宽分支稀疏目录与单层原子换挡**：`32³` 写页宽分支稀疏目录与 O(1) 区间剪枝（见 [ADR-0005](docs/adr/0005-vdb32-simple-summary-and-o1-pruning.md)），配合统一多尺度滤波金字塔与 `MeshSwapBatch` 单层原子换挡（见 [ADR-0006](docs/adr/0006-unified-filter-pyramid-and-single-layer-swap.md)），支持 `2,048m (L0–L4)` 360° 旋转无关流式加载、`redb` 单文件 ACID 持久化（见 [ADR-0001](docs/adr/0001-redb-domain-agnostic-persistence.md)）与跨重启可见的稀疏脏块远景叠加。
 - **单批次 GPU 渲染管线与光照彻底解耦**：
-  - `24 B/vertex` 紧凑 GPU 打包（`Unorm16x4` 位置 + 八面体法线 + 材质权重）与 `u16` 索引，2,048m 几何显存恒定 **`216 MiB`**；
+  - `24 B/vertex` 紧凑 GPU 打包（`Unorm16x4` 位置 + 八面体法线 + 材质权重）与 `u16` 索引；
   - 独立 **GPU 3D 环形光照体**（`256×192×256` = `60 MiB`）与硬件三线性防漏采样，修改光源/地形光照零重构网；
   - 动态全局渲染参数经 Bevy 0.20 原生持久 **`ShaderBuffer`** 原地更新，零材质脏标、零 BindGroup 重建，搭配 `DepthPrepass + SMAA High / TAA+CAS + HDR Bloom` 与 12 分钟连续昼夜循环。
-- **2,048m 规范八叉树 LOD 与跨硬件流式**：360° 旋转无关无滞回规范 Render Cut + 定容 CPU/GPU LRU（漫游零显存膨胀），统一跨硬件线程池与低优先级后台调度，稀疏脏块远景叠加支持修改建筑跨重启可见。
-- **数据驱动内容包与运行时观测层**：`packs/core/` 零 Rust 改动扩展 15 种双形态 PBR 物质、配方与 10×8 空间背包 / Dock 轮盘；内置两态 `F3` 性能卡片、`F4` 地表 LOD/光照覆盖层、`F9` 连续帧 CSV 录制与 `F10`/Panic 诊断快照（含 `--repro-pose` 一键复现）。
+- **数据驱动内容包与三层可观测体系**：`packs/core/` 零 Rust 改动扩展 15 种双形态 PBR 物质、配方与 10×8 空间背包 / Dock 轮盘；内置两态 `F3` 性能卡片、`F4` 地表 LOD/光照覆盖层、`F9` 连续帧 CSV 录制、`F10`/自动冻结诊断包、诚实多阶段基准脚本与可选 Tracy / GPU Pass 时间戳剖析（见 [ADR-0004（可观测性）](docs/adr/0004-three-tier-observability-and-honest-benchmarks.md)）。
 
 ---
 
@@ -57,27 +57,30 @@ cargo run --release -p client
 
 ---
 
-## 实测性能基准（M8.3）
+## 实测性能基准（M8 封版 @ `605cdc8`）
 
-测试环境：`NVIDIA GeForce RTX 4060 Laptop GPU`（Vulkan）/ `Intel Core i7-12650H` / Windows 11 / `--release --locked` / `2,048m (L0–L4)` / `100%` 渲染比例 + `SMAA High` + `DepthPrepass` + `HDR Bloom` + 15 套 1K PBR。
+测试环境：`NVIDIA GeForce RTX 4060 Laptop GPU`（Vulkan，Driver `621.47`）/ `Intel Core i7-12650H` / Windows 11 / `--release` / `2560×1440 Borderless` / `2,048m (L0–L4)` / `lod-quality=med` + `100%` 渲染比例 + `SMAA` + `DepthPrepass` + `HDR Bloom` + 15 套 1K PBR（`54/54` 贴图，VSync/帧率上限全关）。
 
-| 基准项 | 窗口模式 | 核心实测结果 | 主 / 阴影批 | 内存与显存 |
-| --- | --- | --- | --- | --- |
-| 稳态场景 (`--bench-scene`) | `2560×1440 Borderless` | **`212.3 FPS`**（P50 `4.71 ms` · P99 `6.49 ms` · max `7.02 ms`） | `1 / 4` | 几何 `216 MiB` + PBR `256 MiB` + 光照体 `60 MiB` |
-| `48 m/s` 移动 (`--bench-scene`) | `2560×1440 Borderless` | **`219.3 FPS`**（P50 `4.56 ms` · P99 `6.65 ms` · max `10.38 ms`） | `1 / 4` | 体素驻留 `27.9 MiB`（`0.268 B/voxel`）· 几何峰 `220.4 MiB` |
-| 实时编辑 (`--bench-edit`) | `2560×1440 Borderless` | 硬砖 **`9.68 ms`**（CPU `0.79 ms`）· 雕刻 **`9.96 ms`**（CPU `2.17 ms`） | `1 / 4` | 端到端严守 `< 16 ms` |
+| 基准阶段（`scripts/bench_runner.ps1 -Suite full`） | P50 / P99 | 主 / 阴影批 | 备注 |
+| --- | --- | --- | --- |
+| `steady`（10s 稳态，1,759 帧） | **`5.61 ms` (`178.4 FPS`)** / **`7.13 ms`** | `1 / 4` | 0 严重掉帧；体素 `27.83 MiB`，几何显存 `317.69 MiB` |
+| `straight`（128m @ `48 m/s`） | `6.18 ms` / `15.68 ms` | `1 / 4` | 0 严重掉帧；`gpu_peak = 335.58 MiB` |
+| `turnaround`（768m 往返 @ `48 m/s`） | `7.42 ms` / `22.39 ms` | `1 / 4` | 0 严重掉帧；`cov_recovery = 259 ms` |
+| `root_jitter`（16 次跨界） | `5.61 ms` / `7.18 ms` | `1 / 4` | `cov_recovery = 0 ms`，零滞回抖动 |
+| `ex_moving`（1,500m 探索 @ `48 m/s`） | `7.55 ms` / `20.85 ms` | `1 / 4` | 0 严重掉帧；`p99_slope = -0.835 ms/km` |
+| `edit`（12 硬砖 + 6 雕刻） | 硬砖 **`13.23 ms`** / 雕刻 **`13.29 ms`** | `1 / 4` | CPU `0.79 / 2.64 ms`，`integrity_passed = true` |
+| `persist`（落盘 + 热重开 + 384m 淘汰） | `flush 109.6 ms` · `reopen 3.46 ms` | `1 / 4` | `redb = 86 KiB`，`l1 = true`，`integrity_passed = true` |
 
-完整纵向演进（`v0 → M8.3`）与活跃架构盯梢项详见 [LEDGER.md](LEDGER.md)。
+> 完整纵向演进（`v0 → M8.3 → M8 封版`，含 `ex_catch_up` 1.5 km 长飞后收敛阶段已知的大规模卸载尖峰记录）见 [LEDGER.md](LEDGER.md)。
 
 ```sh
-# 静态检查与全仓测试（162 tests）
+# 静态检查与全仓测试（419 tests）
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 
-# 前台真机基准（默认 2K Borderless + SMAA High）
-cargo run --release --locked -p client -- --bench-scene
-cargo run --release --locked -p client -- --bench-edit
+# 前台真机多阶段基准（2K Borderless 全显式参数，PowerShell）
+./scripts/bench_runner.ps1 -Suite full -WarmupSecs 3.0 -SteadySecs 10.0 -ExpectedRes "2560x1440" -LodMax 4 -ExtraArgs @("--lod-quality","med","--render-scale","100","--aa","smaa","--vsync","off","--max-fps","off")
 ```
 
 ---
@@ -86,9 +89,9 @@ cargo run --release --locked -p client -- --bench-edit
 
 ```mermaid
 flowchart LR
-    voxel["crates/voxel\n32³ Chunk / 8³ Brick 三列压缩"]
-    mesher["crates/mesher\nSurfaceNets + BlockMesh + ContactSurface"]
-    world["crates/world\n世界生成 · 八叉树 LOD · 光照 · 碰撞 · 编辑 · 持久化"]
+    voxel["crates/voxel\n32³ Chunk / 8³ Brick 三列压缩 · VDB 稀疏目录"]
+    mesher["crates/mesher\nMarching Cubes + Transvoxel + BlockMesh + ContactSurface"]
+    world["crates/world\n世界生成 · 多尺度 LOD · 光照 · 碰撞 · 编辑 · redb 持久化"]
     client["crates/client\nBevy 0.20 渲染 · 3D 光照体 · 昼夜 · UI · 观测"]
 
     voxel --> mesher
@@ -99,26 +102,11 @@ flowchart LR
     voxel --> client
 ```
 
-- [`crates/voxel`](crates/voxel)：`32³` Chunk / `8³` Brick 三列压缩体素内核（纯 Rust）。
-- [`crates/mesher`](crates/mesher)：自然曲面、人工硬边与交界裁剪统一表面重建（纯 Rust）。
-- [`crates/world`](crates/world)：世界生成、八叉树 SSE LOD、稀疏脏块叠加、体素光照、共享碰撞、编辑事务与持久化（纯 Rust）。
-- [`crates/client`](crates/client)：Bevy 0.20 单材质合批渲染管线、GPU 3D 环形光照体、持久 `ShaderBuffer` 全局参数、昼夜循环、交互编辑与诊断观测层。
+- [`crates/voxel`](crates/voxel)：`32³` Chunk / `8³` Brick 三列压缩体素内核与宽分支 VDB 稀疏目录（纯 Rust）。
+- [`crates/mesher`](crates/mesher)：Marching Cubes + Transvoxel（1:2 水密过渡）、BlockMesh 与 ContactSurface 统一表面重建（纯 Rust）。
+- [`crates/world`](crates/world)：世界生成、统一滤波金字塔与多尺度 LOD、稀疏脏块叠加、体素光照、共享碰撞、编辑事务与 `redb` ACID 持久化（纯 Rust）。
+- [`crates/client`](crates/client)：Bevy 0.20 单材质合批渲染管线、GPU 3D 环形光照体、持久 `ShaderBuffer` 全局参数、昼夜循环、交互编辑与三层诊断观测层。
 - [`packs/core`](packs/core)：官方核心内容包（`pack.toml` / `materials.toml` / `recipes.toml`）。
-
----
-
-## 演进路线（Roadmap）
-
-- **已完成（M1–M8.3）**：4-Crate 高性能引擎底座、2km 八叉树 LOD、三态编辑框架与空间背包、1K PBR 与单批次渲染、`F3/F4/F9/F10` 可观测层、GPU 3D 环形光照体解耦与持久 `ShaderBuffer`。
-- **进行中（M9-Pre 清债 & 撤温室架构实验）**：
-  - `redb` 单文件 ACID 持久化与会话数据安全；
-  - 零特权诚实基准校准 + Tier 1 环形回溯三段耗时 + Tier 2 Tracy / 硬件 GPU 时间戳剖析桥；
-  - 独立架构实验分支对照：**无裂缝水密主构网器（`Transvoxel` vs 无裙边 `SurfaceNets`）**与 **VDB 式宽分支稀疏空间目录 + 统一多尺度滤波金字塔**。
-- **后续里程碑（M9 → M11）**：
-  - **M9.1**：GPU Compute `0.5m` 两级 3D Clipmap 光照引擎（彻底解决 `0.5m` 薄墙漏光与深洞穴主线程尖刺）；
-  - **M9.2**：统一三态体素流体（活跃区 3D 细胞自动机模拟 + 连续平滑水岸等值面与深度融合渲染 + 游泳物理）；
-  - **M9.3**：GPU Hi-Z 深度金字塔遮挡剔除、物理大气天空、体素 AO、手持灯阴影与构网精修；
-  - **M10 / M11**：统一开发者调试面板与模块化收口 → 多群系史诗地形与手工建筑差分地标。
 
 ---
 
@@ -127,7 +115,7 @@ flowchart LR
 - **性能与架构账本**：[LEDGER.md](LEDGER.md)
 - **领域术语表**：[GLOSSARY.md](GLOSSARY.md)
 - **架构决策记录（ADR）**：[docs/adr/](docs/adr/)
-- **M9+ 重整规格书与并行工单**：[docs/specs/m9-architecture-reorg-spec.md](docs/specs/m9-architecture-reorg-spec.md) · [docs/work-orders/README.md](docs/work-orders/README.md)
-- **工程铁律与风格规范**：[AGENTS.md](AGENTS.md) · [STYLE.md](STYLE.md) · 长期愿景：[verdantor-book/](verdantor-book/)
+- **可复现架构实验报告**：[docs/experiments/](docs/experiments/)
+- **工程铁律与风格规范**：[AGENTS.md](AGENTS.md) · [STYLE.md](STYLE.md)
 
 代码采用 **Apache-2.0** 协议，详见 [LICENSE](LICENSE)；官方 1K PBR 素材采用 **CC0 1.0**，详见 [packs/core/textures/CREDITS.md](packs/core/textures/CREDITS.md)；重置前的旧版 `v0` 归档于只读标签 `archive/v0-20261206`。
