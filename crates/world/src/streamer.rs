@@ -130,50 +130,11 @@ const fn offset_to_face(dx: i64, dy: i64, dz: i64) -> Option<TransitionFace> {
     }
 }
 
-/// 权威世界体素坐标系下的半开轴对齐包围盒 `[min_v, max_excl_v)`。
-pub(crate) type VoxelBox = ([i128; 3], [i128; 3]);
-
-#[inline]
-const fn boxes_overlap(a: VoxelBox, b: VoxelBox) -> bool {
-    a.0[0] < b.1[0]
-        && b.0[0] < a.1[0]
-        && a.0[1] < b.1[1]
-        && b.0[1] < a.1[1]
-        && a.0[2] < b.1[2]
-        && b.0[2] < a.1[2]
-}
-
-#[inline]
-const fn single_voxel_box(v: [i64; 3]) -> VoxelBox {
-    let x = v[0] as i128;
-    let y = v[1] as i128;
-    let z = v[2] as i128;
-    ([x, y, z], [x + 1, y + 1, z + 1])
-}
-
-/// 将离散世界体素坐标列表压缩为紧凑的半开包围盒集合：
-/// 小批量（`<= 32`）逐格保留零膨胀，大批量按所在 `ChunkCoord` 分别收紧，避免跨块并集膨胀误伤无关边界。
-pub(crate) fn voxel_boxes_from_coords(
-    coords: impl ExactSizeIterator<Item = [i64; 3]>,
-) -> Vec<VoxelBox> {
-    if coords.len() <= 32 {
-        return coords.map(single_voxel_box).collect();
-    }
-    let mut per_chunk: HashMap<ChunkCoord, VoxelBox> = HashMap::new();
-    for v in coords {
-        let cc = ChunkCoord::from_world_voxel(v[0], v[1], v[2]);
-        let vb = single_voxel_box(v);
-        per_chunk
-            .entry(cc)
-            .and_modify(|cur| {
-                for i in 0..3 {
-                    cur.0[i] = cur.0[i].min(vb.0[i]);
-                    cur.1[i] = cur.1[i].max(vb.1[i]);
-                }
-            })
-            .or_insert(vb);
-    }
-    per_chunk.into_values().collect()
+/// 本次权威编辑实际修改的精确世界体素集合视图（逐格精确判定，严格与分批方式无关）。
+#[derive(Clone, Copy)]
+pub(crate) enum EditedVoxels<'a> {
+    Points(&'a [[i64; 3]]),
+    UndoEntries(&'a [voxel::UndoEntry]),
 }
 
 /// 将两条垂直面交棱规范映射为 12 位唯一棱掩码（对称且独立于顺序）。
@@ -198,72 +159,168 @@ const fn transition_edge_bit(face_a: TransitionFace, face_b: TransitionFace) -> 
     1_u16 << slot
 }
 
-/// 粗节点 `lod`（`level >= 1`）在 `36³` 自然场、`34³` 硬方块场及六面 `69×69×3` 过渡板条下
-/// 可能采样到的全部世界体素半开包围盒。
-fn lod_sampling_band_box(lod: LodCoord) -> Option<VoxelBox> {
-    if lod.level == 0 {
-        return None;
-    }
-    let (origin, step, span) = lod_voxel_span_i128(lod)?;
-    let half = step >> 1;
-    let fine_half = half >> 1;
-    let neg = 2 * step + half;
-    let pos = 3 * half + fine_half + 1;
-    Some((
-        [origin[0] - neg, origin[1] - neg, origin[2] - neg],
-        [
-            origin[0] + span + pos,
-            origin[1] + span + pos,
-            origin[2] + span + pos,
-        ],
-    ))
-}
-
 const ALL_TRANSITION_FACES_MASK: u8 = 0b0011_1111;
 const ALL_TRANSITION_EDGES_MASK: u16 = 0x0FFF;
 
-/// 计算本次体素编辑包围盒集合对粗节点 `lod` 的精确采样与接缝影响：
-/// - 若完全不与 `lod` 的实际采样带相交，返回 `None`（无需为该粗节点登记内容刷新）；
-/// - 否则返回 `Some((dirty_face_mask, dirty_edge_mask))`，仅标记被本次编辑实际触及的共享面与共享棱。
-fn compute_lod_edit_impact(lod: LodCoord, edited_boxes: &[VoxelBox]) -> Option<(u8, u16)> {
-    if edited_boxes.is_empty() {
-        return Some((ALL_TRANSITION_FACES_MASK, ALL_TRANSITION_EDGES_MASK));
-    }
-    let Some(band_box) = lod_sampling_band_box(lod) else {
-        return Some((ALL_TRANSITION_FACES_MASK, ALL_TRANSITION_EDGES_MASK));
-    };
-    if !edited_boxes.iter().any(|&eb| boxes_overlap(band_box, eb)) {
+/// 逐格精确计算本次体素编辑对粗节点 `lod` 的采样带与共享面/共享棱影响掩码：
+/// - 满足集合并同态 `impact(E1 ∪ E2) == impact(E1) | impact(E2)`，无任何批量压缩阈值或分批依赖；
+/// - 若没有任何修改体素落入 `lod` 的真实采样带，返回 `None`；
+/// - 否则返回 `Some((dirty_face_mask, dirty_edge_mask))`，与 `transition_face_influence_box` /
+///   `transition_edge_influence_box` 逐格严格等价。
+fn compute_lod_edit_impact(lod: LodCoord, edited: EditedVoxels<'_>) -> Option<(u8, u16)> {
+    if lod.level == 0 {
         return None;
     }
+    let Some((origin, step, span)) = lod_voxel_span_i128(lod) else {
+        return Some((ALL_TRANSITION_FACES_MASK, ALL_TRANSITION_EDGES_MASK));
+    };
+    let half = step >> 1;
+    let fine_half = half >> 1;
+    let inner = 3 * step + half;
+    let tang_neg = 2 * step + half;
+    let tang_pos = step + half + 1;
+    let outer_pos = 3 * half + fine_half + 1;
+
+    let band_lo = [
+        origin[0] - tang_neg,
+        origin[1] - tang_neg,
+        origin[2] - tang_neg,
+    ];
+    let band_hi = [
+        origin[0] + span + outer_pos,
+        origin[1] + span + outer_pos,
+        origin[2] + span + outer_pos,
+    ];
+    let tang_hi = [
+        origin[0] + span + tang_pos,
+        origin[1] + span + tang_pos,
+        origin[2] + span + tang_pos,
+    ];
+    let neg_hi = [
+        origin[0] + inner + 1,
+        origin[1] + inner + 1,
+        origin[2] + inner + 1,
+    ];
+    let pos_lo = [
+        origin[0] + span - inner,
+        origin[1] + span - inner,
+        origin[2] + span - inner,
+    ];
+
+    let mut touched_band = false;
     let mut face_mask = 0_u8;
-    for face in TransitionFace::ALL {
-        let touched = match transition_face_influence_box(lod, face) {
-            Some(fbox) => edited_boxes.iter().any(|&eb| boxes_overlap(fbox, eb)),
-            None => true,
-        };
-        if touched {
-            face_mask |= face.bit();
-        }
-    }
     let mut edge_mask = 0_u16;
-    for (idx_a, &fa) in TransitionFace::ALL.iter().enumerate() {
-        if (face_mask & fa.bit()) == 0 {
-            continue;
+
+    let mut visit = |v: [i64; 3]| -> bool {
+        let p = [i128::from(v[0]), i128::from(v[1]), i128::from(v[2])];
+        if p[0] < band_lo[0]
+            || p[0] >= band_hi[0]
+            || p[1] < band_lo[1]
+            || p[1] >= band_hi[1]
+            || p[2] < band_lo[2]
+            || p[2] >= band_hi[2]
+        {
+            return false;
         }
-        for &fb in &TransitionFace::ALL[(idx_a + 1)..] {
-            if (face_mask & fb.bit()) == 0 || face_axis(fa) == face_axis(fb) {
-                continue;
+        touched_band = true;
+
+        let in_tang = [p[0] < tang_hi[0], p[1] < tang_hi[1], p[2] < tang_hi[2]];
+        let in_neg = [p[0] < neg_hi[0], p[1] < neg_hi[1], p[2] < neg_hi[2]];
+        let in_pos = [p[0] >= pos_lo[0], p[1] >= pos_lo[1], p[2] >= pos_lo[2]];
+
+        if in_tang[1] && in_tang[2] {
+            if in_neg[0] {
+                face_mask |= TransitionFace::NegX.bit();
             }
-            let touched = match transition_edge_influence_box(lod, fa, fb) {
-                Some(ebox) => edited_boxes.iter().any(|&eb| boxes_overlap(ebox, eb)),
-                None => true,
-            };
-            if touched {
-                edge_mask |= transition_edge_bit(fa, fb);
+            if in_pos[0] {
+                face_mask |= TransitionFace::PosX.bit();
             }
         }
+        if in_tang[0] && in_tang[2] {
+            if in_neg[1] {
+                face_mask |= TransitionFace::NegY.bit();
+            }
+            if in_pos[1] {
+                face_mask |= TransitionFace::PosY.bit();
+            }
+        }
+        if in_tang[0] && in_tang[1] {
+            if in_neg[2] {
+                face_mask |= TransitionFace::NegZ.bit();
+            }
+            if in_pos[2] {
+                face_mask |= TransitionFace::PosZ.bit();
+            }
+        }
+
+        if in_tang[2] {
+            if in_neg[0] && in_neg[1] {
+                edge_mask |= transition_edge_bit(TransitionFace::NegX, TransitionFace::NegY);
+            }
+            if in_neg[0] && in_pos[1] {
+                edge_mask |= transition_edge_bit(TransitionFace::NegX, TransitionFace::PosY);
+            }
+            if in_pos[0] && in_neg[1] {
+                edge_mask |= transition_edge_bit(TransitionFace::PosX, TransitionFace::NegY);
+            }
+            if in_pos[0] && in_pos[1] {
+                edge_mask |= transition_edge_bit(TransitionFace::PosX, TransitionFace::PosY);
+            }
+        }
+        if in_tang[1] {
+            if in_neg[0] && in_neg[2] {
+                edge_mask |= transition_edge_bit(TransitionFace::NegX, TransitionFace::NegZ);
+            }
+            if in_neg[0] && in_pos[2] {
+                edge_mask |= transition_edge_bit(TransitionFace::NegX, TransitionFace::PosZ);
+            }
+            if in_pos[0] && in_neg[2] {
+                edge_mask |= transition_edge_bit(TransitionFace::PosX, TransitionFace::NegZ);
+            }
+            if in_pos[0] && in_pos[2] {
+                edge_mask |= transition_edge_bit(TransitionFace::PosX, TransitionFace::PosZ);
+            }
+        }
+        if in_tang[0] {
+            if in_neg[1] && in_neg[2] {
+                edge_mask |= transition_edge_bit(TransitionFace::NegY, TransitionFace::NegZ);
+            }
+            if in_neg[1] && in_pos[2] {
+                edge_mask |= transition_edge_bit(TransitionFace::NegY, TransitionFace::PosZ);
+            }
+            if in_pos[1] && in_neg[2] {
+                edge_mask |= transition_edge_bit(TransitionFace::PosY, TransitionFace::NegZ);
+            }
+            if in_pos[1] && in_pos[2] {
+                edge_mask |= transition_edge_bit(TransitionFace::PosY, TransitionFace::PosZ);
+            }
+        }
+
+        face_mask == ALL_TRANSITION_FACES_MASK && edge_mask == ALL_TRANSITION_EDGES_MASK
+    };
+
+    let any_input = match edited {
+        EditedVoxels::Points(pts) => {
+            for &v in pts {
+                if visit(v) {
+                    break;
+                }
+            }
+            !pts.is_empty()
+        }
+        EditedVoxels::UndoEntries(entries) => {
+            for e in entries {
+                if visit([e.world.x, e.world.y, e.world.z]) {
+                    break;
+                }
+            }
+            !entries.is_empty()
+        }
+    };
+    if !any_input {
+        return Some((ALL_TRANSITION_FACES_MASK, ALL_TRANSITION_EDGES_MASK));
     }
-    Some((face_mask, edge_mask))
+    touched_band.then_some((face_mask, edge_mask))
 }
 
 #[inline]
@@ -2243,7 +2300,7 @@ impl WorldStreamer {
             return Ok((EditOutcome::default(), undo));
         }
 
-        let (modified_coords, dirty_set, edited_boxes) = collect_undo_entry_impacts(undo.entries());
+        let (modified_coords, dirty_set) = collect_undo_entry_impacts(undo.entries());
         for cc in temp_materialized {
             if !modified_coords.contains(&cc) && !self.chunks.contains_key(&cc) {
                 self.vdb_cold_retained.remove(&cc);
@@ -2262,7 +2319,7 @@ impl WorldStreamer {
             modified_chunks,
             dirty_set,
             undo.entries().len(),
-            &edited_boxes,
+            EditedVoxels::UndoEntries(undo.entries()),
         );
         Ok((outcome, undo))
     }
@@ -2279,7 +2336,12 @@ impl WorldStreamer {
                 actual: self.vdb.volume_id(),
             }));
         }
-        let (modified_coords, dirty_set, edited_boxes) = collect_undo_entry_impacts(undo.entries());
+        let (modified_coords, dirty_set) = collect_undo_entry_impacts(undo.entries());
+        let edited_points: Vec<[i64; 3]> = undo
+            .entries()
+            .iter()
+            .map(|e| [e.world.x, e.world.y, e.world.z])
+            .collect();
         for &coord in &modified_coords {
             if let Some(reason) = self.chunk_fault_reason(coord) {
                 return Err(VdbUndoError::ChunkFaulted(ChunkFaultError {
@@ -2314,7 +2376,7 @@ impl WorldStreamer {
             modified_chunks,
             dirty_set,
             modified_voxels,
-            &edited_boxes,
+            EditedVoxels::Points(&edited_points),
         ))
     }
 
@@ -2361,14 +2423,14 @@ impl WorldStreamer {
         modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
-        edited_boxes: &[VoxelBox],
+        edited_voxels: EditedVoxels<'_>,
     ) -> EditOutcome {
         self.finalize_authoritative_chunk_edits(
             modified_chunks,
             dirty_set,
             modified_voxels,
             false,
-            edited_boxes,
+            edited_voxels,
         )
     }
 
@@ -2447,7 +2509,7 @@ impl WorldStreamer {
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
         write_to_vdb: bool,
-        edited_boxes: &[VoxelBox],
+        edited_voxels: EditedVoxels<'_>,
     ) -> EditOutcome {
         if modified_voxels == 0
             || modified_chunks.is_empty()
@@ -2472,7 +2534,7 @@ impl WorldStreamer {
 
         self.bump_surface_input_revs(dirty_set.iter().copied());
         let swap_affected = self.invalidate_dirty_l0_pending_and_detached(&dirty_set);
-        let dispatch_after_refresh = self.record_dirty_l0_chunks(&modified_chunks, edited_boxes);
+        let dispatch_after_refresh = self.record_dirty_l0_chunks(&modified_chunks, edited_voxels);
 
         // 先完成视图切面协调（含冷块首次变脏拆入 L0），再物化落入视觉 L0 的变更块及其必需光照邻域。
         let mut visual_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
@@ -2624,8 +2686,13 @@ impl WorldStreamer {
         let dirty_set = edit::block_dirty_chunks(center, local)
             .into_iter()
             .collect();
-        let edited_boxes = [single_voxel_box(world_voxel)];
-        self.commit_chunk_batch(vec![(center, updated)], dirty_set, 1, &edited_boxes)
+        let edited_points = [world_voxel];
+        self.commit_chunk_batch(
+            vec![(center, updated)],
+            dirty_set,
+            1,
+            EditedVoxels::Points(&edited_points),
+        )
     }
 
     /// 单格自然体素增量放置（仅在目标空气格且无硬方块时生效，绝不覆写原山坡实体，解耦于视觉 L0 切分）。
@@ -2645,12 +2712,12 @@ impl WorldStreamer {
         let dirty_set = edit::natural_dirty_chunks(center, local)
             .into_iter()
             .collect();
-        let edited_boxes = [single_voxel_box(world_voxel)];
+        let edited_points = [world_voxel];
         self.commit_chunk_batch(
             vec![(center, Arc::new(updated))],
             dirty_set,
             1,
-            &edited_boxes,
+            EditedVoxels::Points(&edited_points),
         )
     }
 
@@ -2672,12 +2739,12 @@ impl WorldStreamer {
             return (EditOutcome::default(), None);
         };
         let dirty_set = dirty.into_iter().collect();
-        let edited_boxes = [single_voxel_box(world_voxel)];
+        let edited_points = [world_voxel];
         let outcome = self.commit_chunk_batch(
             vec![(center, Arc::new(updated))],
             dirty_set,
             1,
-            &edited_boxes,
+            EditedVoxels::Points(&edited_points),
         );
         (outcome, Some(mined))
     }
@@ -2720,7 +2787,7 @@ impl WorldStreamer {
         };
         let mut modified_chunks = Vec::new();
         let mut dirty_set = HashSet::new();
-        let mut edited_boxes = Vec::new();
+        let mut edited_points = Vec::new();
         let mut modified_voxels = 0_usize;
 
         let default_material = self.generator.palette().rock;
@@ -2731,7 +2798,7 @@ impl WorldStreamer {
                     let Some(chunk) = self.resolve_chunk_for_edit(coord) else {
                         return EditOutcome::default();
                     };
-                    if let Some((updated, dmin, dmax, count)) = edit::apply_sphere_to_chunk(
+                    if let Some(chunk_edit) = edit::apply_sphere_to_chunk(
                         &chunk,
                         coord,
                         center_m,
@@ -2740,29 +2807,26 @@ impl WorldStreamer {
                         material,
                         default_material,
                     ) {
-                        modified_voxels += count;
-                        modified_chunks.push((coord, Arc::new(updated)));
-                        edit::insert_natural_dirty_neighbors(coord, dmin, dmax, &mut dirty_set);
-                        if let Some(origin) = coord.origin_voxel() {
-                            edited_boxes.push((
-                                [
-                                    i128::from(origin[0]) + i128::from(dmin[0]),
-                                    i128::from(origin[1]) + i128::from(dmin[1]),
-                                    i128::from(origin[2]) + i128::from(dmin[2]),
-                                ],
-                                [
-                                    i128::from(origin[0]) + i128::from(dmax[0]) + 1,
-                                    i128::from(origin[1]) + i128::from(dmax[1]) + 1,
-                                    i128::from(origin[2]) + i128::from(dmax[2]) + 1,
-                                ],
-                            ));
-                        }
+                        modified_voxels += chunk_edit.edited_points.len();
+                        edited_points.extend(chunk_edit.edited_points);
+                        modified_chunks.push((coord, Arc::new(chunk_edit.updated)));
+                        edit::insert_natural_dirty_neighbors(
+                            coord,
+                            chunk_edit.dirty_min,
+                            chunk_edit.dirty_max,
+                            &mut dirty_set,
+                        );
                     }
                 }
             }
         }
 
-        self.commit_chunk_batch(modified_chunks, dirty_set, modified_voxels, &edited_boxes)
+        self.commit_chunk_batch(
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            EditedVoxels::Points(&edited_points),
+        )
     }
 
     pub(crate) fn commit_chunk_batch(
@@ -2770,14 +2834,14 @@ impl WorldStreamer {
         modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
-        edited_boxes: &[VoxelBox],
+        edited_voxels: EditedVoxels<'_>,
     ) -> EditOutcome {
         self.finalize_authoritative_chunk_edits(
             modified_chunks,
             dirty_set,
             modified_voxels,
             true,
-            edited_boxes,
+            edited_voxels,
         )
     }
 
@@ -3329,14 +3393,24 @@ impl WorldStreamer {
         }
     }
 
+    #[inline]
+    fn highest_delivered_lod(&self) -> u8 {
+        (1..=MAX_LOD_LEVEL)
+            .rev()
+            .find(|&lvl| !self.delivered[lvl as usize].is_empty())
+            .unwrap_or(0)
+    }
+
     fn record_dirty_l0_chunks(
         &mut self,
         dirty: &[(ChunkCoord, Arc<ChunkData>)],
-        edited_boxes: &[VoxelBox],
+        edited_voxels: EditedVoxels<'_>,
     ) -> bool {
         let mut active_upsert: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         let mut affected: Vec<LodCoord> = Vec::new();
         let mut coverage_changed = false;
+        // 即使当前 config.max_lod 被临时降档，仍在屏的高层已交付粗节点也必须纳入影响枚举并登记刷新义务。
+        let affected_max_lod = self.config.max_lod.max(self.highest_delivered_lod());
 
         for (coord, chunk) in dirty {
             let coord = *coord;
@@ -3357,10 +3431,7 @@ impl WorldStreamer {
                 if self.active_dirty_l0.remove(&coord) {
                     coverage_changed = true;
                 }
-                for lod in self
-                    .lod_overlay
-                    .remove_dirty_coord(coord, self.config.max_lod)
-                {
+                for lod in self.lod_overlay.remove_dirty_coord(coord, affected_max_lod) {
                     if !affected.contains(&lod) {
                         affected.push(lod);
                     }
@@ -3383,7 +3454,7 @@ impl WorldStreamer {
         if !active_upsert.is_empty() {
             for lod in self
                 .lod_overlay
-                .upsert_dirty_batch(&active_upsert, self.config.max_lod)
+                .upsert_dirty_batch(&active_upsert, affected_max_lod)
             {
                 if !affected.contains(&lod) {
                     affected.push(lod);
@@ -3393,12 +3464,12 @@ impl WorldStreamer {
         let Some(view) = self.view else {
             return false;
         };
-        // 先按本次实际修改的精确体素包围盒，为采样带真正受影响的粗节点登记内容刷新义务与接缝脏掩码，
+        // 先按本次实际修改的精确体素坐标，为采样带真正受影响的粗节点登记内容刷新义务与接缝脏掩码，
         // 并失效旧暂存/在途任务，再执行切面协调；未触及粗节点实际采样带的远端编辑不制造伪刷新。
         let mut impacted_lods = Vec::new();
         for &lod in &affected {
             let Some((dirty_face_mask, dirty_edge_mask)) =
-                compute_lod_edit_impact(lod, edited_boxes)
+                compute_lod_edit_impact(lod, edited_voxels)
             else {
                 continue;
             };
@@ -7332,7 +7403,7 @@ fn resolve_worker_threads(env_val: Option<&str>, available_cpus: usize) -> usize
 
 fn collect_undo_entry_impacts(
     entries: &[voxel::UndoEntry],
-) -> (Vec<ChunkCoord>, HashSet<ChunkCoord>, Vec<VoxelBox>) {
+) -> (Vec<ChunkCoord>, HashSet<ChunkCoord>) {
     let mut modified_coords = Vec::new();
     let mut dirty_set = HashSet::new();
     for entry in entries {
@@ -7347,11 +7418,9 @@ fn collect_undo_entry_impacts(
             dirty_set.extend(edit::natural_dirty_chunks(cc, lp));
         }
     }
-    let edited_boxes =
-        voxel_boxes_from_coords(entries.iter().map(|e| [e.world.x, e.world.y, e.world.z]));
     modified_coords.sort_unstable();
     modified_coords.dedup();
-    (modified_coords, dirty_set, edited_boxes)
+    (modified_coords, dirty_set)
 }
 
 fn load_or_generate_chunk(
@@ -17055,5 +17124,249 @@ mod tests {
             "最终交付 B 几何必须实际包含第二块砖 (108,16016,16)（局部粗坐标 X>=22），实测 max_x={final_max_x}"
         );
         assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    }
+
+    #[test]
+    fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let generator = TerrainGenerator::new(TerrainConfig {
+            base_height: -64,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 1,
+        };
+        let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
+        let view = LodViewParams {
+            camera_pos: [24.0, 8_008.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 45.0,
+            max_lod: 1,
+            quality: LodQuality::Low,
+            root_radius: 4,
+        };
+        streamer.update_view(view);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
+        let nb_b = LodCoord::new(1, ChunkCoord::new(1, 250, 0));
+
+        // 1. 单砖稳态：B 在 (100,16016,16) 非空交付，A 为空。
+        let _ = streamer.edit_block([100, 16_016, 16], brick);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
+        assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+        assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
+        assert!(streamer.delivered_non_empty_lod.contains(&nb_b));
+
+        // 2. 暂停视觉派发并临时降档 set_max_lod(0)，使旧非空 B 离开 desired 但仍停留在屏上。
+        streamer.set_in_flight_limits(1, 0);
+        streamer.set_max_lod(0);
+        assert!(!streamer.is_desired(nb_b));
+        assert!(
+            streamer.is_delivered(nb_b) && streamer.stale_delivered.contains(&nb_b),
+            "前置条件：临时降档且暂停派发时旧非空 B 必须仍停留在屏上"
+        );
+
+        // 3. 在降档期间先给 B 加第二块砖 (108,16016,16)，再在 A 的 (44,16016,16) 放砖。
+        let out_b2 = streamer.edit_block([108, 16_016, 16], brick);
+        assert_eq!(out_b2.modified_voxels, 1);
+        assert!(
+            streamer.lod_overlay.has_refresh(nb_b),
+            "临时降档 set_max_lod(0) 期间编辑，仍在屏的高层已交付粗块 B 必须正确登记刷新义务"
+        );
+        let out_a = streamer.edit_block([44, 16_016, 16], brick);
+        assert_eq!(out_a.modified_voxels, 1);
+        assert!(streamer.lod_overlay.has_refresh(nb_b));
+
+        // 4. 不 poll 就升回 set_max_lod(1) 并恢复派发：B 重入 desired（新增 NegX 面）不得被空带零拷贝晋升撤销补算。
+        streamer.set_max_lod(1);
+        assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
+        assert!(
+            streamer.lod_overlay.has_refresh(nb_b),
+            "切回 max_lod=1 后 B 必须继续保有第二块砖的未交付刷新义务"
+        );
+        assert!(
+            streamer.needs_delivered_spec_update(nb_b),
+            "切回 max_lod=1 后含未交付内容刷新义务的 B 严禁被空带零拷贝晋升"
+        );
+
+        streamer.set_in_flight_limits(8, 8);
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+
+        let final_b_spec = streamer.delivered_lod_specs[&nb_b];
+        assert_ne!(final_b_spec.faces & TransitionFace::NegX.bit(), 0);
+        assert!(!streamer.lod_overlay.has_refresh(nb_b));
+
+        let mut final_b_geom: Option<Arc<SurfaceGeometry>> = None;
+        for e in &ev {
+            match e {
+                WorldEvent::MeshReady { coord, geometry } if *coord == nb_b => {
+                    final_b_geom = Some(Arc::clone(geometry));
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, geometry) in &batch.install {
+                        if *coord == nb_b {
+                            final_b_geom = Some(Arc::clone(geometry));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let final_b_geom = final_b_geom.expect("恢复派发收敛阶段必须交付刷新后的 B 网格");
+
+        let ref_job = streamer
+            .lod_overlay
+            .prepare_lod_job(nb_b, streamer.storage.as_ref());
+        let mut expected_b_geom = SurfaceGeometry::default();
+        let mut gs = WorldgenScratch::default();
+        let mut ms = SurfaceScratch::default();
+        let faulted = LodOverlayJob::run_or_procedural(
+            ref_job,
+            &streamer.generator,
+            nb_b,
+            &mut gs,
+            &mut ms,
+            final_b_spec,
+            &mut expected_b_geom,
+        );
+        assert!(faulted.is_empty());
+        assert_eq!(final_b_geom.vertices.len(), expected_b_geom.vertices.len());
+        assert_eq!(final_b_geom.indices, expected_b_geom.indices);
+        let final_max_x = final_b_geom
+            .vertices
+            .iter()
+            .map(|v| v.position[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            final_max_x >= 22.0,
+            "最终交付 B 必须实际包含降档期间写入的第二块砖 (108,16016,16)（X>=22），实测 max_x={final_max_x}"
+        );
+        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    }
+
+    #[test]
+    fn batch_size_invariant_edge_impact_does_not_block_first_brick_delivery() {
+        let content = ContentRegistry::builtin_core_arc();
+        let brick = content.block_id_by_name("core:brick").unwrap();
+        let brick_sample = VoxelSample {
+            block: brick,
+            ..VoxelSample::AIR
+        };
+        let generator = TerrainGenerator::new(TerrainConfig {
+            base_height: -64,
+            relief: 0.0,
+            caves: false,
+            ..TerrainConfig::default()
+        });
+        let cfg = StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 1,
+        };
+        let view = LodViewParams {
+            camera_pos: [-1.0, 8_008.0, 8.0],
+            camera_forward: [1.0, 0.0, 0.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 180.0,
+            max_lod: 1,
+            quality: LodQuality::Medium,
+            root_radius: 4,
+        };
+        let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
+        let nb_diag = LodCoord::new(1, ChunkCoord::new(1, 250, 1));
+        let target_a_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
+        let shared_edge_bit = transition_edge_bit(TransitionFace::NegX, TransitionFace::NegZ);
+
+        // 两列共 34 格位于同一 L0 块，分别落入 B.NegX (x=68,z=88) 与 B.NegZ (x=88,z=68)，
+        // 均不触及共享棱 (NegX,NegZ) 盒 x∈[59,72) ∧ z∈[59,72)。
+        let col1: Vec<(WorldVoxel, VoxelSample)> = (16_010..=16_026_i64)
+            .map(|y| (WorldVoxel::new(68, y, 88), brick_sample))
+            .collect();
+        let col2: Vec<(WorldVoxel, VoxelSample)> = (16_010..=16_026_i64)
+            .map(|y| (WorldVoxel::new(88, y, 68), brick_sample))
+            .collect();
+        assert_eq!(col1.len(), 17);
+        assert_eq!(col2.len(), 17);
+
+        let run_case = |split_batches: bool| -> (u8, u16) {
+            let mut streamer =
+                WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
+            streamer.update_view(view);
+            let mut ev = Vec::new();
+            streamer.wait_until_idle(&mut ev);
+
+            // 预置对角块 B 远端非空并等稳。
+            let _ = streamer.edit_block([100, 16_016, 100], brick);
+            ev.clear();
+            streamer.wait_until_idle(&mut ev);
+            assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
+            assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+            assert!(streamer.is_desired(nb_diag) && streamer.is_delivered(nb_diag));
+            assert!(streamer.delivered_non_empty_lod.contains(&nb_diag));
+
+            // 暂停视觉派发，以单批 34 格或分批 17+17 格提交完全相同的体素集合。
+            streamer.set_in_flight_limits(1, 0);
+            if split_batches {
+                let (o1, _) = streamer.commit_vdb_edits(&col1).unwrap();
+                let (o2, _) = streamer.commit_vdb_edits(&col2).unwrap();
+                assert_eq!(o1.modified_voxels + o2.modified_voxels, 34);
+            } else {
+                let mut combined = Vec::with_capacity(34);
+                combined.extend_from_slice(&col1);
+                combined.extend_from_slice(&col2);
+                let (o, _) = streamer.commit_vdb_edits(&combined).unwrap();
+                assert_eq!(o.modified_voxels, 34);
+            }
+
+            let state = streamer
+                .lod_overlay
+                .refresh_state(nb_diag)
+                .expect("B 必须登记未交付内容刷新义务");
+            assert_eq!(
+                state.dirty_edge_mask & shared_edge_bit,
+                0,
+                "34 格编辑均未触及 (NegX,NegZ) 共棱，严禁捏造共棱脏位 (split={split_batches})"
+            );
+
+            // 在 A 内 (12,16016,16) 放首砖：无论单批 34 格还是分批 17+17 格，A 均必须退场且首砖当帧同步交付。
+            let outcome = streamer.edit_block([12, 16_016, 16], brick);
+            assert_eq!(outcome.modified_voxels, 1);
+            assert!(
+                outcome
+                    .updated_meshes
+                    .iter()
+                    .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
+                "单批 34 格与分批 17+17 格语义必须严格一致，首砖均须当帧同步交付 (split={split_batches})"
+            );
+            assert!(streamer.is_delivered(target_a_lod));
+            assert!(!streamer.staged_meshes.contains_key(&target_a_lod));
+            assert!(!streamer.is_delivered(anc_a));
+
+            streamer.set_in_flight_limits(8, 8);
+            ev.clear();
+            streamer.wait_until_idle(&mut ev);
+            assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+            (state.dirty_face_mask, state.dirty_edge_mask)
+        };
+
+        let single_batch_masks = run_case(false);
+        let split_batch_masks = run_case(true);
+        assert_eq!(
+            single_batch_masks, split_batch_masks,
+            "一次性 34 格与分批 17+17 格产生的面/棱刷新掩码必须逐位完全一致"
+        );
     }
 }

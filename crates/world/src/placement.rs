@@ -1138,13 +1138,11 @@ pub fn execute_placement_transaction(
     let Some(batch) = build_batch_edits(streamer, &preview.effective_voxels, material) else {
         return PlacementOutcome::NothingToPlace;
     };
-    let edited_boxes =
-        crate::streamer::voxel_boxes_from_coords(preview.effective_voxels.iter().copied());
     let edit_outcome = streamer.commit_chunk_batch(
         batch.modified_chunks,
         batch.dirty_set,
         batch.modified_voxels,
-        &edited_boxes,
+        crate::streamer::EditedVoxels::Points(&preview.effective_voxels),
     );
     let placed = edit_outcome.modified_voxels as u32;
     if placed == 0 {

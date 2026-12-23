@@ -487,6 +487,13 @@ pub(crate) fn sphere_candidate_chunks(
     Some((min_c, max_c))
 }
 
+pub(crate) struct SphereChunkEdit {
+    pub(crate) updated: ChunkData,
+    pub(crate) dirty_min: [u8; 3],
+    pub(crate) dirty_max: [u8; 3],
+    pub(crate) edited_points: Vec<[i64; 3]>,
+}
+
 /// 将球形自然地形雕刻/填充通过 COW `ChunkEditor` 批量应用到单个 Chunk 的受影响 Brick。
 pub(crate) fn apply_sphere_to_chunk(
     chunk: &ChunkData,
@@ -496,7 +503,7 @@ pub(crate) fn apply_sphere_to_chunk(
     delta_density: i16,
     material: NaturalId,
     default_material: NaturalId,
-) -> Option<(ChunkData, [u8; 3], [u8; 3], usize)> {
+) -> Option<SphereChunkEdit> {
     let origin = coord.origin_voxel()?;
     let inv_f64 = 1.0 / f64::from(VOXEL_SIZE_METERS);
     let center_vox_f64 = [
@@ -543,7 +550,7 @@ pub(crate) fn apply_sphere_to_chunk(
     let mut editor = chunk.edit();
     let mut brick_buf = [NaturalSample::AIR; BRICK_VOLUME];
     let mut brick_edits: Vec<(BrickVoxel, NaturalSample)> = Vec::with_capacity(BRICK_VOLUME);
-    let mut modified_count = 0_usize;
+    let mut edited_points: Vec<[i64; 3]> = Vec::new();
     let mut dirty_min = [CHUNK_EDGE; 3];
     let mut dirty_max = [0_u8; 3];
 
@@ -636,13 +643,17 @@ pub(crate) fn apply_sphere_to_chunk(
 
                             if new_sample != old {
                                 brick_edits.push((bv, new_sample));
+                                edited_points.push([
+                                    origin[0] + i64::from(lx),
+                                    origin[1] + i64::from(ly),
+                                    origin[2] + i64::from(lz),
+                                ]);
                                 dirty_min[0] = dirty_min[0].min(lx);
                                 dirty_min[1] = dirty_min[1].min(ly);
                                 dirty_min[2] = dirty_min[2].min(lz);
                                 dirty_max[0] = dirty_max[0].max(lx);
                                 dirty_max[1] = dirty_max[1].max(ly);
                                 dirty_max[2] = dirty_max[2].max(lz);
-                                modified_count += 1;
                             }
                         }
                     }
@@ -655,15 +666,15 @@ pub(crate) fn apply_sphere_to_chunk(
         }
     }
 
-    if modified_count == 0 {
+    if edited_points.is_empty() {
         None
     } else {
-        Some((
-            editor.finish_compacted(),
+        Some(SphereChunkEdit {
+            updated: editor.finish_compacted(),
             dirty_min,
             dirty_max,
-            modified_count,
-        ))
+            edited_points,
+        })
     }
 }
 

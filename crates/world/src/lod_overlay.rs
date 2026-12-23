@@ -98,7 +98,7 @@ impl LodOverlay {
         }
         for (coord, _) in dirty {
             self.register_coord(*coord, target_lod);
-            for_each_affected_lod(*coord, max_lod, |lod| {
+            for_each_affected_lod(*coord, target_lod, |lod| {
                 if !affected.contains(&lod) {
                     affected.push(lod);
                 }
@@ -319,7 +319,7 @@ impl LodOverlay {
             }
         });
         let mut affected = Vec::new();
-        for_each_affected_lod(coord, max_lod, |lod| {
+        for_each_affected_lod(coord, clear_lod, |lod| {
             if !affected.contains(&lod) {
                 affected.push(lod);
             }
