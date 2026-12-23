@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::content::ContentRegistry;
 use crate::storage::{
-    LEGACY_LOG_FILE, META_FILE as WORLD_META_FILE, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta,
-    WorldStorage, probe_authoritative_meta,
+    AuthoritativeDbProbe, LEGACY_LOG_FILE, META_FILE as WORLD_META_FILE, REDB_FILE,
+    WORLD_ARTIFACT_FILES, WorldMeta, WorldStorage, probe_authoritative_db,
 };
 
 const MAX_WORLD_NAME_LEN: usize = 64;
@@ -25,18 +25,16 @@ const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// 世界存档目录健康状态（健康路径仅校验旁侧摘要与主库存在性；摘要异常时仅对主库执行轻量只读表头体检，绝不扫描区块正文）。
+/// 世界存档目录健康状态（列表选档阶段仅基于纯文件系统元数据检查，绝不打开 `world.redb` 或扫描区块正文）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldHealth {
-    /// `world.meta` 与 `world.redb` 均处于健康可用状态（无锁快速路径，不打开 `world.redb`）。
+    /// `world.meta` 可读且 `world.redb` 为非空常规文件（无锁快速路径，不打开 `world.redb`）。
     Healthy { seed: u64, format_version: u32 },
-    /// 权威主库 `world.redb` 只读体检完好，仅旁侧展示摘要 `world.meta` 缺失或损坏，可从主库重建摘要后打开。
-    Recoverable {
-        seed: u64,
-        format_version: u32,
-        reason: String,
-    },
-    /// 权威主库 `world.redb` 缺失、损坏、格式不兼容或元数据路径不可恢复，禁止打开。
+    /// 旁侧展示摘要 `world.meta` 缺失或损坏，但 `world.redb` 为非空常规文件，
+    /// 允许通过显式恢复入口尝试从主库重建摘要并打开。
+    Recoverable { reason: String },
+    /// `world.meta` 非常规文件（如目录占位）、`world.redb` 缺失/为空/非常规文件/不可访问/仅为旧版 `chunks.log`，
+    /// 或经单路径打开复核已确认主库格式/schema 故障，禁止打开。
     Faulted { reason: String },
 }
 
@@ -68,8 +66,8 @@ impl WorldSummary {
     #[must_use]
     pub const fn seed(&self) -> Option<u64> {
         match self.health {
-            WorldHealth::Healthy { seed, .. } | WorldHealth::Recoverable { seed, .. } => Some(seed),
-            WorldHealth::Faulted { .. } => None,
+            WorldHealth::Healthy { seed, .. } => Some(seed),
+            WorldHealth::Recoverable { .. } | WorldHealth::Faulted { .. } => None,
         }
     }
 
@@ -84,16 +82,43 @@ impl WorldSummary {
     #[must_use]
     pub fn recovery_reason(&self) -> Option<&str> {
         match &self.health {
-            WorldHealth::Recoverable { reason, .. } => Some(reason.as_str()),
+            WorldHealth::Recoverable { reason } => Some(reason.as_str()),
             WorldHealth::Healthy { .. } | WorldHealth::Faulted { .. } => None,
         }
     }
 }
 
-/// 快速列举 `saves_root` 下的世界目录：健康档仅读取 `world.meta` 与文件时间戳（绝不打开 `world.redb`），
-/// 仅当 `world.meta` 缺失或损坏时对 `world.redb` 执行轻量只读表头体检以区分可恢复与主库故障。
+/// 以与 [`list_worlds`] 相同的纯文件系统无锁快路径检查单个世界目录健康状态（绝不打开 `world.redb`）。
+#[must_use]
+pub fn inspect_world_health(dir: &Path) -> Option<WorldHealth> {
+    inspect_world_dir(dir).map(|(_, health)| health)
+}
+
+/// 单路径打开失败后的只读故障定性：对目标目录通过 `ReadOnlyDatabase` 执行无写、不扫描区块正文的
+/// 轻量表头与 schema 校验（含 16 字节 `world_instance_id`、`world_meta`、`player_state` 与 `chunk_diffs`）。
 ///
-/// 可恢复存档以 [`WorldHealth::Recoverable`]、主库坏档以 [`WorldHealth::Faulted`] 保留在结果中；
+/// 仅在确认主库格式/schema 故障时返回 [`WorldHealth::Faulted`]；遇到文件锁占用、崩溃待恢复或
+/// 瞬态 I/O 受阻时不将完好世界误标为故障，维持原快路径判定。
+#[must_use]
+pub fn verify_world_health(dir: &Path) -> Option<WorldHealth> {
+    let (_, fast_health) = inspect_world_dir(dir)?;
+    match fast_health {
+        WorldHealth::Faulted { .. } => Some(fast_health),
+        WorldHealth::Healthy { .. } | WorldHealth::Recoverable { .. } => {
+            match probe_authoritative_db(dir) {
+                AuthoritativeDbProbe::Faulted(reason) => Some(WorldHealth::Faulted { reason }),
+                AuthoritativeDbProbe::Intact
+                | AuthoritativeDbProbe::RepairRequired
+                | AuthoritativeDbProbe::TransientError => Some(fast_health),
+            }
+        }
+    }
+}
+
+/// 无锁快速列举 `saves_root` 下的世界目录（仅检查 `world.meta` 与文件系统元信息，绝不打开 `world.redb` 或扫描区块正文）。
+///
+/// 仅 `world.meta` 缺失或损坏而 `world.redb` 为非空常规文件时以 [`WorldHealth::Recoverable`] 保留；
+/// `world.meta` 非常规文件或 `world.redb` 缺失/为空/不兼容时以 [`WorldHealth::Faulted`] 保留；
 /// 全局文件与非世界子目录（如 `diagnostics/`）会被忽略。
 #[must_use]
 pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
@@ -568,22 +593,12 @@ fn classify_missing_or_corrupt_meta(
             } else {
                 redb_mtime
             };
-            match probe_authoritative_meta(dir) {
-                Ok(db_meta) => (
-                    mtime,
-                    WorldHealth::Recoverable {
-                        seed: db_meta.seed,
-                        format_version: db_meta.format_version,
-                        reason: meta_reason,
-                    },
-                ),
-                Err(err) => (
-                    mtime,
-                    WorldHealth::Faulted {
-                        reason: format_meta_error("Invalid or unreadable world.redb", &err),
-                    },
-                ),
-            }
+            (
+                mtime,
+                WorldHealth::Recoverable {
+                    reason: meta_reason,
+                },
+            )
         }
         RedbPresence::MissingLegacyLog => (
             base_mtime.max(fallback_dir_mtime(dir)),
@@ -924,10 +939,21 @@ mod tests {
         fs::create_dir_all(&missing_meta_log_dir).unwrap();
         fs::write(missing_meta_log_dir.join("chunks.log"), b"VDRC").unwrap();
 
-        // 4. 缺失 world.meta 但残留 player.toml / world.redb / world.meta.tmp 的世界目录。
+        // 4. 缺失 world.meta 但残留非空 world.redb -> 选档期绝不打开 world.redb，纯文件系统判为 Recoverable。
         let missing_meta_redb_dir = root.0.join("missing-meta-redb");
         fs::create_dir_all(&missing_meta_redb_dir).unwrap();
-        fs::write(missing_meta_redb_dir.join("world.redb"), b"redb").unwrap();
+        let missing_meta_redb_path = missing_meta_redb_dir.join("world.redb");
+        fs::write(&missing_meta_redb_path, b"redb").unwrap();
+        #[cfg(windows)]
+        let _exclusive_recoverable_lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&missing_meta_redb_path)
+                .unwrap()
+        };
 
         let meta_is_dir = root.0.join("meta-is-dir");
         fs::create_dir_all(meta_is_dir.join("world.meta")).unwrap();
@@ -1008,15 +1034,28 @@ mod tests {
         assert_eq!(healthy.seed(), Some(777));
         assert_eq!(healthy.modified_secs, 1_750_000_000);
 
+        let recoverable_redb = listed
+            .iter()
+            .find(|w| w.dir_name == "missing-meta-redb")
+            .unwrap();
+        assert!(recoverable_redb.is_recoverable());
+        assert!(!recoverable_redb.is_healthy());
+        assert!(!recoverable_redb.is_faulted());
+        assert_eq!(recoverable_redb.seed(), None);
+        assert_eq!(recoverable_redb.fault_reason(), None);
+        assert_eq!(
+            recoverable_redb.recovery_reason(),
+            Some("Missing world.meta")
+        );
+
         for fault_name in [
             "corrupt-meta",
             "missing-meta-log",
-            "missing-meta-redb",
             "meta-is-dir",
             "legacy-chunks-log",
         ] {
             let entry = listed.iter().find(|w| w.dir_name == fault_name).unwrap();
-            assert!(!entry.is_healthy(), "{fault_name} must be Faulted");
+            assert!(entry.is_faulted(), "{fault_name} must be Faulted");
             assert_eq!(entry.seed(), None);
             let reason = entry.fault_reason().expect("fault reason present");
             assert!(!reason.is_empty() && reason.is_ascii(), "reason={reason}");
@@ -1026,6 +1065,8 @@ mod tests {
         }
 
         // 坏档及旧版不兼容目录允许删除，但保留工具目录及非世界目录仍禁止删除。
+        #[cfg(windows)]
+        drop(_exclusive_recoverable_lock);
         delete_world_dir(&root.0, "corrupt-meta").unwrap();
         delete_world_dir(&root.0, "missing-meta-log").unwrap();
         delete_world_dir(&root.0, "missing-meta-redb").unwrap();
@@ -1762,13 +1803,13 @@ mod tests {
         let root = TempSavesDir::new("three_state");
         let reg = ContentRegistry::builtin_core();
 
-        // 1. 删除 world.meta 但 world.redb 完好 -> Recoverable（且 list_worlds 严格只读，绝不偷偷重建 world.meta）。
+        // 1. 删除 world.meta 但 world.redb 非空 -> list_worlds 纯文件系统判为 Recoverable（绝不开库、不重建 world.meta）。
         let missing_meta_dir =
             create_world_dir(&root.0, "missing-meta-ok", 0x1111_2222, reg).unwrap();
         let redb_before_missing = fs::read(missing_meta_dir.join(REDB_FILE)).unwrap();
         fs::remove_file(missing_meta_dir.join(WORLD_META_FILE)).unwrap();
 
-        // 2. 损坏 world.meta 但 world.redb 完好 -> Recoverable（保留损坏原文件，绝不自动覆盖）。
+        // 2. 损坏 world.meta 但 world.redb 非空 -> Recoverable（保留损坏原文件，绝不自动覆盖）。
         let corrupt_meta_dir =
             create_world_dir(&root.0, "corrupt-meta-ok", 0x3333_4444, reg).unwrap();
         let corrupt_meta_bytes = b"CORRUPT_META_BYTES".to_vec();
@@ -1781,7 +1822,13 @@ mod tests {
         fs::remove_file(meta_dir_conflict.join(WORLD_META_FILE)).unwrap();
         fs::create_dir(meta_dir_conflict.join(WORLD_META_FILE)).unwrap();
 
-        // 4. world.meta 损坏且 world.redb 头部损坏 -> Faulted（绝不误判为 Recoverable）。
+        // 4. world.meta 缺失且 world.redb 为 0 字节 -> Faulted。
+        let empty_redb_dir = create_world_dir(&root.0, "empty-redb", 0x6666_7777, reg).unwrap();
+        fs::remove_file(empty_redb_dir.join(WORLD_META_FILE)).unwrap();
+        fs::write(empty_redb_dir.join(REDB_FILE), b"").unwrap();
+
+        // 5. world.meta 损坏且 world.redb 头部损坏（非空常规文件）：
+        //    list_worlds 坚持不开库判为 Recoverable；单路径定性 verify_world_health 才开库判为 Faulted。
         let both_corrupt = create_world_dir(&root.0, "both-corrupt", 0x7777_8888, reg).unwrap();
         fs::write(both_corrupt.join(WORLD_META_FILE), b"BAD_META").unwrap();
         let mut bad_redb = fs::read(both_corrupt.join(REDB_FILE)).unwrap();
@@ -1789,8 +1836,17 @@ mod tests {
         bad_redb[16] ^= 0xFF;
         fs::write(both_corrupt.join(REDB_FILE), &bad_redb).unwrap();
 
+        // 6. 崩溃待恢复态（redb 头部 god byte 含 RECOVERY_REQUIRED 位）且 world.meta 缺失：
+        //    list_worlds 绝不开库且判为 Recoverable，显式 open_existing 后完成崩溃恢复并重建摘要。
+        let repair_dir = create_world_dir(&root.0, "repair-needed", 0x9999_AAAA, reg).unwrap();
+        fs::remove_file(repair_dir.join(WORLD_META_FILE)).unwrap();
+        let repair_redb_path = repair_dir.join(REDB_FILE);
+        let mut repair_bytes = fs::read(&repair_redb_path).unwrap();
+        repair_bytes[9] |= 0x02;
+        fs::write(&repair_redb_path, &repair_bytes).unwrap();
+
         let listed = list_worlds(&root.0);
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 6);
 
         let missing_entry = listed
             .iter()
@@ -1799,7 +1855,7 @@ mod tests {
         assert!(missing_entry.is_recoverable());
         assert!(!missing_entry.is_healthy());
         assert!(!missing_entry.is_faulted());
-        assert_eq!(missing_entry.seed(), Some(0x1111_2222));
+        assert_eq!(missing_entry.seed(), None);
         assert_eq!(missing_entry.fault_reason(), None);
         assert_eq!(missing_entry.recovery_reason(), Some("Missing world.meta"));
         assert!(
@@ -1818,7 +1874,7 @@ mod tests {
         assert!(corrupt_entry.is_recoverable());
         assert!(!corrupt_entry.is_healthy());
         assert!(!corrupt_entry.is_faulted());
-        assert_eq!(corrupt_entry.seed(), Some(0x3333_4444));
+        assert_eq!(corrupt_entry.seed(), None);
         assert_eq!(corrupt_entry.fault_reason(), None);
         assert!(
             corrupt_entry
@@ -1846,17 +1902,127 @@ mod tests {
             Some("world.meta is not a regular file")
         );
 
+        let empty_redb_entry = listed.iter().find(|w| w.dir_name == "empty-redb").unwrap();
+        assert!(empty_redb_entry.is_faulted());
+        assert_eq!(
+            empty_redb_entry.fault_reason(),
+            Some("Empty or invalid world.redb")
+        );
+
         let both_corrupt_entry = listed
             .iter()
             .find(|w| w.dir_name == "both-corrupt")
             .unwrap();
-        assert!(both_corrupt_entry.is_faulted());
-        assert!(!both_corrupt_entry.is_recoverable());
-        assert_eq!(both_corrupt_entry.seed(), None);
+        assert!(both_corrupt_entry.is_recoverable());
+        match verify_world_health(&both_corrupt) {
+            Some(WorldHealth::Faulted { reason }) => {
+                assert!(
+                    reason.contains("Invalid or unreadable world.redb"),
+                    "reason={reason}"
+                );
+            }
+            other => panic!("expected Faulted from verify_world_health, got {other:?}"),
+        }
+
+        let repair_entry = listed
+            .iter()
+            .find(|w| w.dir_name == "repair-needed")
+            .unwrap();
+        assert!(repair_entry.is_recoverable());
+        assert!(!repair_entry.is_faulted());
+        assert_eq!(repair_entry.seed(), None);
         assert!(
-            both_corrupt_entry
-                .fault_reason()
-                .is_some_and(|r| r.contains("Invalid or unreadable world.redb"))
+            !repair_dir.join(WORLD_META_FILE).exists(),
+            "list_worlds 必须保持只读，绝不重建 world.meta"
+        );
+        assert_eq!(
+            fs::read(&repair_redb_path).unwrap(),
+            repair_bytes,
+            "list_worlds 必须保持只读，绝不改写 world.redb"
+        );
+        assert!(
+            matches!(
+                verify_world_health(&repair_dir),
+                Some(WorldHealth::Recoverable { .. })
+            ),
+            "verify_world_health 不得将 RepairAborted 误标为 Faulted"
+        );
+        assert_eq!(fs::read(&repair_redb_path).unwrap(), repair_bytes);
+
+        let recovered =
+            WorldStorage::open_existing(&repair_dir).expect("explicit open recovers RepairAborted");
+        assert_eq!(recovered.meta().seed, 0x9999_AAAA);
+        recovered.flush_and_shutdown().unwrap();
+
+        let after_repair = inspect_world_health(&repair_dir).expect("healthy after repair");
+        assert_eq!(
+            after_repair,
+            WorldHealth::Healthy {
+                seed: 0x9999_AAAA,
+                format_version: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn verify_world_health_detects_schema_fault_behind_intact_meta_without_flagging_locks() {
+        let root = TempSavesDir::new("verify_health");
+        let reg = ContentRegistry::builtin_core();
+        let world_dir = create_world_dir(&root.0, "intact-meta-bad-id", 0x55AA_1234, reg).unwrap();
+        let meta_before = fs::read(world_dir.join(WORLD_META_FILE)).unwrap();
+
+        // 1. 合法 world.meta + 完好主库被另一打开句柄锁占用：verify_world_health 不得误判为 Faulted。
+        let locked_storage = WorldStorage::open_existing(&world_dir).unwrap();
+        assert_eq!(
+            verify_world_health(&world_dir),
+            Some(WorldHealth::Healthy {
+                seed: 0x55AA_1234,
+                format_version: 1,
+            })
+        );
+        locked_storage.flush_and_shutdown().unwrap();
+
+        // 2. 保留合法 world.meta，仅把 world_instance_id 篡改为非法 8 字节：
+        //    list_worlds / inspect_world_health 保持无锁快路径 Healthy；verify_world_health 必须检出 Faulted。
+        let redb_path = world_dir.join(REDB_FILE);
+        {
+            const META_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+                redb::TableDefinition::new("world_meta");
+            let db = redb::Database::open(&redb_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(META_TABLE).unwrap();
+                table.insert("world_instance_id", &b"12345678"[..]).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert_eq!(
+            fs::read(world_dir.join(WORLD_META_FILE)).unwrap(),
+            meta_before
+        );
+        let redb_before = fs::read(&redb_path).unwrap();
+
+        let fast_listed = list_worlds(&root.0);
+        assert_eq!(fast_listed.len(), 1);
+        assert!(fast_listed[0].is_healthy());
+        assert!(matches!(
+            inspect_world_health(&world_dir),
+            Some(WorldHealth::Healthy { .. })
+        ));
+
+        match verify_world_health(&world_dir) {
+            Some(WorldHealth::Faulted { reason }) => {
+                assert!(
+                    reason.contains("world_instance_id"),
+                    "unexpected verify fault reason: {reason}"
+                );
+            }
+            other => panic!("expected Faulted from verify_world_health, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&redb_path).unwrap(),
+            redb_before,
+            "verify_world_health 必须严格只读，绝不修改 world.redb"
         );
     }
 }

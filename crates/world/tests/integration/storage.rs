@@ -429,12 +429,9 @@ fn corrupt_or_deleted_world_meta_recovers_from_intact_redb_preserving_terrain_an
     assert_eq!(listed_corrupt.len(), 1);
     assert!(matches!(
         listed_corrupt[0].health,
-        WorldHealth::Recoverable {
-            seed: s,
-            format_version: 1,
-            ..
-        } if s == seed
+        WorldHealth::Recoverable { .. }
     ));
+    assert_eq!(listed_corrupt[0].seed(), None);
     assert_eq!(
         fs::read(world_dir.join("world.meta")).unwrap(),
         corrupt_bytes,

@@ -1,5 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use bevy::app::AppExit;
 use bevy::ecs::system::SystemParam;
@@ -12,7 +14,8 @@ use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
 use world::{
     ContentRegistry, PlayMode, WorldHealth, WorldSummary, create_world_dir, delete_world_dir,
-    list_worlds, next_default_world_name, parse_seed_input, sanitize_world_name,
+    inspect_world_health, list_worlds, next_default_world_name, parse_seed_input,
+    sanitize_world_name, verify_world_health,
 };
 
 use crate::camera::{CameraState, FlyCamera, ViewConfig};
@@ -68,6 +71,17 @@ pub(crate) enum InputField {
     Seed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfirmedDbFault {
+    redb_fingerprint: Option<(u64, Option<SystemTime>)>,
+    reason: String,
+}
+
+fn redb_file_fingerprint(world_dir: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::symlink_metadata(world_dir.join("world.redb")).ok()?;
+    meta.is_file().then(|| (meta.len(), meta.modified().ok()))
+}
+
 #[derive(Resource)]
 pub(crate) struct TitleState {
     pub(crate) worlds: Vec<WorldSummary>,
@@ -77,6 +91,7 @@ pub(crate) struct TitleState {
     pub(crate) name_input: String,
     pub(crate) seed_input: String,
     pub(crate) error: Option<String>,
+    confirmed_db_faults: HashMap<PathBuf, ConfirmedDbFault>,
 }
 
 impl TitleState {
@@ -89,13 +104,73 @@ impl TitleState {
             name_input: String::new(),
             seed_input: String::new(),
             error: None,
+            confirmed_db_faults: HashMap::new(),
         }
     }
 
     pub(crate) fn refresh_worlds(&mut self, saves_root: &Path) {
-        self.worlds = list_worlds(saves_root);
+        let mut worlds = list_worlds(saves_root);
+        let existing_paths: HashSet<PathBuf> = worlds.iter().map(|w| w.path.clone()).collect();
+        self.confirmed_db_faults
+            .retain(|path, _| existing_paths.contains(path));
+
+        for summary in &mut worlds {
+            let Some(recorded) = self.confirmed_db_faults.get(&summary.path).cloned() else {
+                continue;
+            };
+            if summary.is_faulted() {
+                continue;
+            }
+            let current_fp = redb_file_fingerprint(&summary.path);
+            if current_fp == recorded.redb_fingerprint {
+                // 主库文件指纹未变：直接保持已确认的 Faulted，绝不在列表刷新时重复开库。
+                summary.health = WorldHealth::Faulted {
+                    reason: recorded.reason,
+                };
+                continue;
+            }
+            // 主库文件大小或时间戳已变更（可能已由外部修复/替换）：单点只读复核决定是否解除 Faulted。
+            match verify_world_health(&summary.path) {
+                Some(WorldHealth::Faulted { reason }) => {
+                    self.confirmed_db_faults.insert(
+                        summary.path.clone(),
+                        ConfirmedDbFault {
+                            redb_fingerprint: current_fp,
+                            reason: reason.clone(),
+                        },
+                    );
+                    summary.health = WorldHealth::Faulted { reason };
+                }
+                Some(other) => {
+                    self.confirmed_db_faults.remove(&summary.path);
+                    summary.health = other;
+                }
+                None => {
+                    self.confirmed_db_faults.remove(&summary.path);
+                }
+            }
+        }
+
+        self.worlds = worlds;
         let max_page = self.total_pages().saturating_sub(1);
         self.page_index = self.page_index.min(max_page);
+    }
+
+    fn record_open_failure(&mut self, world_dir: &Path) {
+        match verify_world_health(world_dir) {
+            Some(WorldHealth::Faulted { reason }) => {
+                self.confirmed_db_faults.insert(
+                    world_dir.to_path_buf(),
+                    ConfirmedDbFault {
+                        redb_fingerprint: redb_file_fingerprint(world_dir),
+                        reason,
+                    },
+                );
+            }
+            _ => {
+                self.confirmed_db_faults.remove(world_dir);
+            }
+        }
     }
 
     #[inline]
@@ -975,14 +1050,45 @@ fn apply_title_action(
             if let Some(summary) = title.row_world(row).cloned() {
                 title.pending_delete = None;
                 match &summary.health {
-                    WorldHealth::Healthy { .. } => {
-                        title.error = None;
-                        if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held) {
-                            title.error = Some(err);
+                    WorldHealth::Healthy { .. } => match inspect_world_health(&summary.path) {
+                        Some(WorldHealth::Healthy { .. }) => {
+                            title.error = None;
+                            if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held)
+                            {
+                                title.error = Some(err);
+                                title.record_open_failure(&summary.path);
+                                title.refresh_worlds(&lifecycle.saves_root.0);
+                            } else {
+                                title.confirmed_db_faults.remove(&summary.path);
+                            }
+                        }
+                        Some(WorldHealth::Recoverable { reason }) => {
+                            title.confirmed_db_faults.remove(&summary.path);
+                            title.error = Some(format!(
+                                "World '{}' needs metadata recovery before opening ({}). Click Recover to rebuild world.meta.",
+                                sanitize_ascii_display(&summary.dir_name),
+                                sanitize_ascii_display(&reason),
+                            ));
                             title.refresh_worlds(&lifecycle.saves_root.0);
                         }
-                    }
-                    WorldHealth::Recoverable { reason, .. } => {
+                        Some(WorldHealth::Faulted { reason }) => {
+                            title.error = Some(format!(
+                                "Cannot open faulted world '{}': {}",
+                                sanitize_ascii_display(&summary.dir_name),
+                                sanitize_ascii_display(&reason),
+                            ));
+                            title.refresh_worlds(&lifecycle.saves_root.0);
+                        }
+                        None => {
+                            title.confirmed_db_faults.remove(&summary.path);
+                            title.error = Some(format!(
+                                "World '{}' is no longer available",
+                                sanitize_ascii_display(&summary.dir_name),
+                            ));
+                            title.refresh_worlds(&lifecycle.saves_root.0);
+                        }
+                    },
+                    WorldHealth::Recoverable { reason } => {
                         title.error = Some(format!(
                             "World '{}' needs metadata recovery before opening: {}",
                             sanitize_ascii_display(&summary.dir_name),
@@ -1007,7 +1113,10 @@ fn apply_title_action(
                         title.error = None;
                         if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held) {
                             title.error = Some(err);
+                            title.record_open_failure(&summary.path);
                             title.refresh_worlds(&lifecycle.saves_root.0);
+                        } else {
+                            title.confirmed_db_faults.remove(&summary.path);
                         }
                     }
                     WorldHealth::Faulted { reason } => {
@@ -1105,8 +1214,11 @@ fn submit_new_world(
     };
     if let Err(err) = load_world(&world_dir, menu, lifecycle, left_held) {
         title.error = Some(err);
+        title.record_open_failure(&world_dir);
+        title.refresh_worlds(&lifecycle.saves_root.0);
         return;
     }
+    title.confirmed_db_faults.remove(&world_dir);
     title.error = None;
 }
 
@@ -1420,15 +1532,12 @@ fn sync_title_ui(
                                 set_text(&mut text, &info);
                                 color.0 = TEXT_MUTED;
                             }
-                            WorldHealth::Recoverable { seed, reason, .. } => {
+                            WorldHealth::Recoverable { reason } => {
                                 let clean_reason = truncate_ascii_with_ellipsis(
                                     &sanitize_ascii_display(reason),
-                                    34,
+                                    44,
                                 );
-                                let info = format!(
-                                    "Recoverable ({clean_reason}) | Seed #{:08x} | {time_str}",
-                                    (seed ^ (seed >> 32)) as u32
-                                );
+                                let info = format!("Recoverable: {clean_reason} | {time_str}");
                                 set_text(&mut text, &info);
                                 color.0 = TEXT_WARN;
                             }
@@ -2859,7 +2968,7 @@ mod tests {
             assert!(worlds[0].is_recoverable());
             assert!(!worlds[0].is_healthy());
             assert!(!worlds[0].is_faulted());
-            assert_eq!(worlds[0].seed(), Some(expected_meta.seed));
+            assert_eq!(worlds[0].seed(), None);
 
             let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
             for (slot, text) in text_q.iter(world) {
@@ -2867,8 +2976,8 @@ mod tests {
                 match *slot {
                     TitleTextSlot::RowName(0) => assert_eq!(text.0, "[RECOVER] world-1"),
                     TitleTextSlot::RowInfo(0) => {
-                        assert!(text.0.starts_with("Recoverable ("));
-                        assert!(text.0.contains("Seed #"));
+                        assert!(text.0.starts_with("Recoverable: "), "info={}", text.0);
+                        assert!(!text.0.contains("Seed #"));
                     }
                     _ => {}
                 }
@@ -2989,11 +3098,16 @@ mod tests {
         );
         assert!(world_dir.join("world.meta").is_file());
 
-        // 4. 退回标题页后删除 world.meta 使列表进入 Recoverable，再在点击前破坏 world.redb：
-        //    点击 RecoverRow(0) 必须拦截报错、留在标题页，并将列表刷新为 Faulted（隐藏 Recover）。
+        // 4. 退回标题页后同时损坏 world.meta 与 world.redb：
+        //    初列保持无锁快路径判为 Recoverable；点击 RecoverRow(0) 拦截后转为 Faulted 并隐藏 Play/Recover，
+        //    且再次 refresh_worlds 后依然维持 Faulted。
         press_key(&mut app, KeyCode::Escape);
         click_menu(&mut app, MenuAction::SaveAndTitle);
-        fs::remove_file(world_dir.join("world.meta")).unwrap();
+        fs::write(world_dir.join("world.meta"), b"CORRUPT_SUMMARY_AND_DB").unwrap();
+        let mut bad_db = fs::read(world_dir.join("world.redb")).unwrap();
+        bad_db[0] ^= 0xFF;
+        bad_db[16] ^= 0xFF;
+        fs::write(world_dir.join("world.redb"), &bad_db).unwrap();
         {
             let saves = app.world().resource::<SavesRoot>().0.clone();
             app.world_mut()
@@ -3003,11 +3117,6 @@ mod tests {
         app.update();
         assert!(app.world().resource::<TitleState>().worlds[0].is_recoverable());
 
-        let mut bad_db = fs::read(world_dir.join("world.redb")).unwrap();
-        bad_db[0] ^= 0xFF;
-        bad_db[16] ^= 0xFF;
-        fs::write(world_dir.join("world.redb"), &bad_db).unwrap();
-
         click_title(&mut app, TitleAction::RecoverRow(0));
         assert_eq!(
             app.world().resource::<PauseMenuState>().mode,
@@ -3015,6 +3124,14 @@ mod tests {
         );
         assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
         assert!(app.world().resource::<TitleState>().error.is_some());
+        assert!(app.world().resource::<TitleState>().worlds[0].is_faulted());
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
         assert!(app.world().resource::<TitleState>().worlds[0].is_faulted());
         let mut btn_q = app
             .world_mut()
@@ -3025,5 +3142,297 @@ mod tests {
                 assert_eq!(*vis, Visibility::Hidden);
             }
         }
+    }
+
+    #[test]
+    fn title_ui_marks_world_faulted_after_play_fails_on_invalid_instance_id_with_intact_meta() {
+        use world::redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+
+        const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("world_meta");
+        const WORLD_INSTANCE_ID_KEY: &str = "world_instance_id";
+
+        let guard = TempSavesGuard::new("intact_meta_bad_id_ui");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+        let world_dir =
+            world::create_world_dir(&guard.0, "meta-ok-bad-id", 0xCAFE_1234, &base_reg).unwrap();
+        let meta_before = fs::read(world_dir.join("world.meta")).unwrap();
+
+        let redb_path = world_dir.join("world.redb");
+        let valid_id: [u8; 16] = {
+            let db = Database::open(&redb_path).unwrap();
+            let rtxn = db.begin_read().unwrap();
+            let table = rtxn.open_table(META_TABLE).unwrap();
+            let raw = table.get(WORLD_INSTANCE_ID_KEY).unwrap().unwrap();
+            raw.value().try_into().expect("initial id must be 16 bytes")
+        };
+
+        // 1. 保留合法 world.meta，仅把 world_instance_id 篡改为非法 8 字节。
+        {
+            let db = Database::open(&redb_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(META_TABLE).unwrap();
+                table
+                    .insert(WORLD_INSTANCE_ID_KEY, &b"BAD_ID_8"[..])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert_eq!(fs::read(world_dir.join("world.meta")).unwrap(), meta_before);
+
+        // 2. 初始标题页保持无锁快路径（Healthy + 显示 Play）。
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+        assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
+        {
+            let mut btn_q = app
+                .world_mut()
+                .query::<(&TitleButton, &Node, &Visibility)>();
+            let (_, node, vis) = btn_q
+                .iter(app.world())
+                .find(|(b, _, _)| b.0 == TitleAction::PlayRow(0))
+                .unwrap();
+            assert_eq!(node.display, Display::Flex);
+            assert_eq!(*vis, Visibility::Inherited);
+        }
+
+        // 3. 点击 Play 被拦截：定向只读复核确认 schema 故障 -> 转为 Faulted 且隐藏 Play 与 Recover。
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        assert!(
+            app.world()
+                .resource::<TitleState>()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("world_instance_id")),
+            "error={:?}",
+            app.world().resource::<TitleState>().error
+        );
+        {
+            let world = app.world_mut();
+            let entry = &world.resource::<TitleState>().worlds[0];
+            assert!(entry.is_faulted());
+            assert!(!entry.is_healthy());
+            assert!(
+                entry
+                    .fault_reason()
+                    .is_some_and(|r| r.contains("world_instance_id")),
+                "fault_reason={:?}",
+                entry.fault_reason()
+            );
+
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                if *slot == TitleTextSlot::RowName(0) {
+                    assert_eq!(text.0, "[FAULT] meta-ok-bad-id");
+                }
+            }
+            let mut btn_q = world.query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(world) {
+                if matches!(btn.0, TitleAction::PlayRow(0) | TitleAction::RecoverRow(0)) {
+                    assert_eq!(node.display, Display::None);
+                    assert_eq!(*vis, Visibility::Hidden);
+                }
+            }
+        }
+
+        // 4. 再次刷新列表时，合法 world.meta 不得把已确认坏库重新掩盖回 Healthy。
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
+        assert!(app.world().resource::<TitleState>().worlds[0].is_faulted());
+
+        // 5. 外部修复 world_instance_id 回到合法 16 字节（更新文件指纹 mtime）后，刷新列表自动解除 Faulted 恢复 Healthy。
+        {
+            let db = Database::open(&redb_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(META_TABLE).unwrap();
+                table
+                    .insert(WORLD_INSTANCE_ID_KEY, valid_id.as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let bumped_mtime =
+            fs::metadata(&redb_path).unwrap().modified().unwrap() + Duration::from_secs(2);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&redb_path)
+            .unwrap()
+            .set_modified(bumped_mtime)
+            .unwrap();
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
+        assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
+
+        // 6. 一般加载失败（如 world.redb 正被另一打开句柄锁占用）不得把完好世界误标为 Faulted。
+        let external_lock = world::WorldStorage::open_existing(&world_dir).unwrap();
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().resource::<TitleState>().error.is_some());
+        assert!(
+            app.world().resource::<TitleState>().worlds[0].is_healthy(),
+            "lock contention must not misclassify an intact world as Faulted"
+        );
+        {
+            let mut btn_q = app
+                .world_mut()
+                .query::<(&TitleButton, &Node, &Visibility)>();
+            let (_, node, vis) = btn_q
+                .iter(app.world())
+                .find(|(b, _, _)| b.0 == TitleAction::PlayRow(0))
+                .unwrap();
+            assert_eq!(node.display, Display::Flex);
+            assert_eq!(*vis, Visibility::Inherited);
+        }
+        external_lock.flush_and_shutdown().unwrap();
+
+        // 释放锁后再次点击 Play 正常进入世界。
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+    }
+
+    #[test]
+    fn title_ui_play_does_not_bypass_recover_when_meta_mutated_after_listing_and_handles_repair_aborted()
+     {
+        let guard = TempSavesGuard::new("play_boundary_and_repair");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+        let world_dir =
+            world::create_world_dir(&guard.0, "stale-play-world", 0x2468_ACE0, &base_reg).unwrap();
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+        assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
+
+        // 1. 列表列出后外部删除 world.meta，直接点击旧 PlayRow(0)：
+        //    不得绕过 Recover 静默重建 world.meta，必须转为 Recoverable 并提示通过 Recover 打开。
+        fs::remove_file(world_dir.join("world.meta")).unwrap();
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        assert!(
+            !world_dir.join("world.meta").exists(),
+            "PlayRow must not silently recreate deleted world.meta"
+        );
+        assert!(
+            app.world()
+                .resource::<TitleState>()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Recover")),
+            "error={:?}",
+            app.world().resource::<TitleState>().error
+        );
+        assert!(app.world().resource::<TitleState>().worlds[0].is_recoverable());
+        {
+            let mut btn_q = app
+                .world_mut()
+                .query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(app.world()) {
+                match btn.0 {
+                    TitleAction::PlayRow(0) => {
+                        assert_eq!(node.display, Display::None);
+                        assert_eq!(*vis, Visibility::Hidden);
+                    }
+                    TitleAction::RecoverRow(0) => {
+                        assert_eq!(node.display, Display::Flex);
+                        assert_eq!(*vis, Visibility::Inherited);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 点击 RecoverRow(0) 恢复并进入，随后 Save & Title 回到 Healthy。
+        click_title(&mut app, TitleAction::RecoverRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(world_dir.join("world.meta").is_file());
+        press_key(&mut app, KeyCode::Escape);
+        click_menu(&mut app, MenuAction::SaveAndTitle);
+        assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
+
+        // 2. 列表列出后外部损坏 world.meta，直接点击旧 PlayRow(0)：同样不覆写损坏摘要、转为 Recoverable。
+        let corrupt_meta = b"TAMPERED_AFTER_LISTING".to_vec();
+        fs::write(world_dir.join("world.meta"), &corrupt_meta).unwrap();
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert_eq!(
+            fs::read(world_dir.join("world.meta")).unwrap(),
+            corrupt_meta,
+            "PlayRow must not overwrite corrupted world.meta"
+        );
+        assert!(app.world().resource::<TitleState>().worlds[0].is_recoverable());
+
+        // 3. 崩溃待恢复态（RepairAborted）+ 缺失 world.meta：标题页绝不开库、只读展示 [RECOVER]，
+        //    点击 Recover 后走读写打开完成崩溃恢复、重建摘要并正常进入世界。
+        fs::remove_file(world_dir.join("world.meta")).unwrap();
+        let redb_path = world_dir.join("world.redb");
+        let mut repair_bytes = fs::read(&redb_path).unwrap();
+        repair_bytes[9] |= 0x02;
+        fs::write(&redb_path, &repair_bytes).unwrap();
+        {
+            let saves = app.world().resource::<SavesRoot>().0.clone();
+            app.world_mut()
+                .resource_mut::<TitleState>()
+                .refresh_worlds(&saves);
+        }
+        app.update();
+        {
+            let world = app.world_mut();
+            let entry = &world.resource::<TitleState>().worlds[0];
+            assert!(matches!(entry.health, WorldHealth::Recoverable { .. }));
+            assert_eq!(entry.seed(), None);
+            assert_eq!(fs::read(&redb_path).unwrap(), repair_bytes);
+
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                assert!(text.0.is_ascii(), "Non-ASCII UI text: {:?}", text.0);
+                match *slot {
+                    TitleTextSlot::RowName(0) => assert_eq!(text.0, "[RECOVER] stale-play-world"),
+                    TitleTextSlot::RowInfo(0) => {
+                        assert!(text.0.starts_with("Recoverable: "), "info={}", text.0);
+                        assert!(!text.0.contains("Seed #"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        click_title(&mut app, TitleAction::RecoverRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(world_dir.join("world.meta").is_file());
+        assert_eq!(
+            world::WorldStorage::read_meta(&world_dir).unwrap().seed,
+            0x2468_ACE0
+        );
     }
 }

@@ -671,9 +671,10 @@ rotated = false
     );
     // 单库事务口径一致：缺少 world.meta 且 player_state 缺失/损坏时，目录健康体检必须判为 Faulted 而非 Recoverable。
     fs::remove_file(dir.path.join(META_FILE)).unwrap();
-    let probe_err = crate::storage::probe_authoritative_meta(&dir.path)
-        .expect_err("missing player_state must fail lightweight probe");
-    assert_eq!(probe_err.kind(), io::ErrorKind::InvalidData);
+    assert!(matches!(
+        crate::storage::probe_authoritative_db(&dir.path),
+        crate::storage::AuthoritativeDbProbe::Faulted(_)
+    ));
 }
 
 #[test]
@@ -737,32 +738,36 @@ fn invalid_world_instance_id_length_fails_readonly_inspection_health_check_and_o
         );
         assert_eq!(fs::read(world_dir.join(REDB_FILE)).unwrap(), db_before);
 
-        // 3. 即使 world.meta 缺失或损坏，目录体检也必须判为 Faulted 而非 Recoverable。
+        // 3. list_worlds 严格遵守无锁快路径不开库：world.meta 损坏或缺失时仅按文件存在性标为 Recoverable；
+        //    单路径定性 verify_world_health 在任意 world.meta 状态（完好/损坏/缺失）下都必须判为 Faulted。
+        match crate::verify_world_health(&world_dir) {
+            Some(crate::WorldHealth::Faulted { reason }) => {
+                assert!(reason.contains("world_instance_id"), "reason={reason}");
+            }
+            other => panic!("expected Faulted from verify_world_health, got {other:?}"),
+        }
+
         fs::write(world_dir.join(META_FILE), b"CORRUPT_META").unwrap();
         let listed_corrupt = crate::list_worlds(&saves_root.path);
         assert_eq!(listed_corrupt.len(), 1);
-        assert!(listed_corrupt[0].is_faulted());
-        assert!(!listed_corrupt[0].is_recoverable());
-        assert!(
-            listed_corrupt[0]
-                .fault_reason()
-                .is_some_and(|r| r.contains("world_instance_id")),
-            "fault_reason={:?}",
-            listed_corrupt[0].fault_reason()
-        );
+        assert!(listed_corrupt[0].is_recoverable());
+        match crate::verify_world_health(&world_dir) {
+            Some(crate::WorldHealth::Faulted { reason }) => {
+                assert!(reason.contains("world_instance_id"), "reason={reason}");
+            }
+            other => panic!("expected Faulted from verify_world_health, got {other:?}"),
+        }
 
         fs::remove_file(world_dir.join(META_FILE)).unwrap();
         let listed_missing = crate::list_worlds(&saves_root.path);
         assert_eq!(listed_missing.len(), 1);
-        assert!(listed_missing[0].is_faulted());
-        assert!(!listed_missing[0].is_recoverable());
-        assert!(
-            listed_missing[0]
-                .fault_reason()
-                .is_some_and(|r| r.contains("world_instance_id")),
-            "fault_reason={:?}",
-            listed_missing[0].fault_reason()
-        );
+        assert!(listed_missing[0].is_recoverable());
+        match crate::verify_world_health(&world_dir) {
+            Some(crate::WorldHealth::Faulted { reason }) => {
+                assert!(reason.contains("world_instance_id"), "reason={reason}");
+            }
+            other => panic!("expected Faulted from verify_world_health, got {other:?}"),
+        }
         assert_eq!(fs::read(world_dir.join(REDB_FILE)).unwrap(), db_before);
     }
 
@@ -781,7 +786,7 @@ fn invalid_world_instance_id_length_fails_readonly_inspection_health_check_and_o
     let recoverable = crate::list_worlds(&saves_root.path);
     assert_eq!(recoverable.len(), 1);
     assert!(recoverable[0].is_recoverable());
-    assert_eq!(recoverable[0].seed(), Some(0xABCD_EF01));
+    assert_eq!(recoverable[0].seed(), None);
 
     let reopened =
         WorldStorage::open_existing(&world_dir).expect("reopen after restoring valid id");
