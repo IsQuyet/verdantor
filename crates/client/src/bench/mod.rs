@@ -1,8 +1,3 @@
-#![allow(
-    clippy::self_named_module_files,
-    reason = "保留 bench.rs 入口并以同名目录承载职责子模块"
-)]
-
 mod config;
 mod edit_persist;
 mod export;
@@ -215,5 +210,4 @@ struct BenchAuditEnv<'w, 's> {
 }
 
 #[cfg(test)]
-#[path = "bench/tests.rs"]
 mod tests;
