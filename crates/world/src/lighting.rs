@@ -267,6 +267,89 @@ impl ChunkLightSummary {
         }
     }
 
+    /// 提取单 Chunk 16×16（1.0m 单元）天光列遮挡位掩码（与 [`Self::extract`] 语义逐位一致，零堆分配）。
+    #[must_use]
+    pub fn extract_col_blocked(chunk: &ChunkData) -> [u64; 4] {
+        if let Some(uni) = chunk.uniform_value() {
+            let is_solid = uni.block.0 != 0 || uni.natural.is_inside();
+            return if is_solid { [u64::MAX; 4] } else { [0; 4] };
+        }
+        let mut col_blocked = [0_u64; 4];
+        let mut nat_buf = [NaturalSample::AIR; 512];
+        let mut blk_buf = [BlockId(0); 512];
+
+        for brick in BrickIndex::all() {
+            let [bx, _by, bz] = brick.coords().map(usize::from);
+            let nat_view = chunk.natural_brick(brick);
+            let blk_view = chunk.block_brick(brick);
+            if matches!(
+                (nat_view, blk_view),
+                (BrickView::Uniform(n), BrickView::Uniform(b)) if b.0 == 0 && !n.is_inside()
+            ) {
+                continue;
+            }
+            if matches!(
+                (nat_view, blk_view),
+                (BrickView::Uniform(n), BrickView::Uniform(b)) if b.0 != 0 || n.is_inside()
+            ) {
+                for cz in 0..4 {
+                    let lz = bz * 4 + cz;
+                    for cx in 0..4 {
+                        let lx = bx * 4 + cx;
+                        let cbit = lx + LIGHT_EDGE * lz;
+                        col_blocked[cbit >> 6] |= 1_u64 << (cbit & 63);
+                    }
+                }
+                continue;
+            }
+
+            match nat_view {
+                BrickView::Uniform(s) => nat_buf.fill(s),
+                BrickView::Mixed(m) => m.decode_into(&mut nat_buf),
+            }
+            match blk_view {
+                BrickView::Uniform(b) => blk_buf.fill(b),
+                BrickView::Mixed(m) => m.decode_into(&mut blk_buf),
+            }
+
+            for cz in 0..4 {
+                let lz = bz * 4 + cz;
+                let sub_vz = cz * 2;
+                for cx in 0..4 {
+                    let lx = bx * 4 + cx;
+                    let cbit = lx + LIGHT_EDGE * lz;
+                    let word = cbit >> 6;
+                    let mask = 1_u64 << (cbit & 63);
+                    if (col_blocked[word] & mask) != 0 {
+                        continue;
+                    }
+                    let sub_vx = cx * 2;
+                    'cy_loop: for cy in 0..4 {
+                        let sub_vy = cy * 2;
+                        let mut solid_count = 0_u8;
+                        for dz in 0..2 {
+                            let z_off = 8 * (sub_vz + dz);
+                            for dy in 0..2 {
+                                let yz_off = 8 * ((sub_vy + dy) + z_off);
+                                for dx in 0..2 {
+                                    let b_idx = (sub_vx + dx) + yz_off;
+                                    let is_solid =
+                                        blk_buf[b_idx].0 != 0 || nat_buf[b_idx].is_inside();
+                                    solid_count += u8::from(is_solid);
+                                }
+                            }
+                        }
+                        if solid_count == 8 {
+                            col_blocked[word] |= mask;
+                            break 'cy_loop;
+                        }
+                    }
+                }
+            }
+        }
+        col_blocked
+    }
+
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         self.opaque.heap_bytes() + self.emitters.capacity() * std::mem::size_of::<(u16, [u8; 3])>()
@@ -517,8 +600,32 @@ impl LightWorld {
         dirty
     }
 
-    /// 对受影响的区块列表执行列天光更新与有界 15 步 3D BFS，返回 `ChunkLight` 真实发生变化的区块坐标。
+    /// 判断当前已驻留光照列 `(coord.x, coord.z)` 中是否存在位于 `coord.y` 以下的区块（供非 L0 远端编辑触发下层天光重算）。
+    #[must_use]
+    pub fn has_column_below(&self, coord: ChunkCoord) -> bool {
+        self.columns
+            .get(&(coord.x, coord.z))
+            .is_some_and(|ys| ys.last().is_some_and(|&min_y| min_y < coord.y))
+    }
+
+    /// 对受影响的区块列表执行列天光更新与有界 15 步 3D BFS（无外部未驻留遮挡源；独立单测兼容入口）。
     pub fn relight_dirty(&mut self, dirty_coords: &[ChunkCoord]) -> Vec<ChunkCoord> {
+        self.relight_dirty_with_sky_occlusion(dirty_coords, |_, _, _, _, _| [0; 4])
+    }
+
+    /// 对受影响的区块列表执行列天光更新与有界 15 步 3D BFS，返回 `ChunkLight` 真实发生变化的区块坐标。
+    ///
+    /// `sky_occlusion(cx, cz, y_lo, y_hi_incl, remaining_beam)` 为未驻留于 `LightWorld` 的上方区块区间
+    /// `[y_lo, y_hi_incl]`（`None` 表示直至正无穷高空）提供由真 3D 宏壳与 `VdbVolume` 摘要共同决定的
+    /// 16×16 天光遮挡位掩码，彻底解耦天光基线与视觉 `L0` 驻留。
+    pub fn relight_dirty_with_sky_occlusion<F>(
+        &mut self,
+        dirty_coords: &[ChunkCoord],
+        mut sky_occlusion: F,
+    ) -> Vec<ChunkCoord>
+    where
+        F: FnMut(i64, i64, i64, Option<i64>, [u64; 4]) -> [u64; 4],
+    {
         if dirty_coords.is_empty() || self.entries.is_empty() {
             return Vec::new();
         }
@@ -534,13 +641,30 @@ impl LightWorld {
             }
         }
 
-        // 1. 仅对受影响的 (cx, cz) 垂直列自顶向下更新直接天光入射掩码。
+        // 1. 仅对受影响的 (cx, cz) 垂直列自顶向下更新直接天光入射掩码，并对未驻留空隙/列顶查外部权威遮挡。
         for (cx, cz) in touched_cols {
             let Some(ys) = self.columns.get(&(cx, cz)) else {
                 continue;
             };
             let mut beam = FULL_SKY_BEAM;
+            let mut prev_loaded_y: Option<i64> = None;
             for &cy in ys {
+                if beam != [0; 4] {
+                    let gap_lo = cy.saturating_add(1);
+                    let has_gap = match prev_loaded_y {
+                        None => cy < i64::MAX,
+                        Some(prev_y) => prev_y > gap_lo,
+                    };
+                    if has_gap {
+                        let gap_hi = prev_loaded_y.map(|prev_y| prev_y - 1);
+                        let blocked = sky_occlusion(cx, cz, gap_lo, gap_hi, beam);
+                        for (b, &blk) in beam.iter_mut().zip(blocked.iter()) {
+                            *b &= !blk;
+                        }
+                    }
+                }
+                prev_loaded_y = Some(cy);
+
                 let c = ChunkCoord::new(cx, cy, cz);
                 let Some(entry) = self.entries.get_mut(&c) else {
                     continue;

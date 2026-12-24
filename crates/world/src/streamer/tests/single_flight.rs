@@ -204,6 +204,7 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
                     ticket: 90_000 + idx as u64,
                     input_rev: 0,
                     fault_degraded: false,
+                    field_mode: crate::worldgen::TerrainFieldMode::Full,
                     physics_producer: true,
                 },
             );
@@ -740,6 +741,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
                 ticket: 91_000 + idx as u64,
                 input_rev: 0,
                 fault_degraded: false,
+                field_mode: crate::worldgen::TerrainFieldMode::Full,
                 physics_producer: true,
             },
         );

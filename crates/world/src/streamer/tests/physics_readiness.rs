@@ -57,6 +57,7 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
             ticket: 99_999,
             input_rev: local_rev,
             fault_degraded: false,
+            field_mode: crate::worldgen::TerrainFieldMode::Full,
             physics_producer: false,
         },
     );
@@ -236,6 +237,7 @@ fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_p
             ticket: 11,
             input_rev: left_rev,
             fault_degraded: false,
+            field_mode: crate::worldgen::TerrainFieldMode::Full,
             physics_producer: false,
         },
     );
@@ -265,6 +267,7 @@ fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_p
             ticket: 12,
             input_rev: right_rev,
             fault_degraded: false,
+            field_mode: crate::worldgen::TerrainFieldMode::Full,
             physics_producer: false,
         },
     );

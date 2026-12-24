@@ -20,7 +20,7 @@ use voxel::{
 
 use self::{scheduler::PendingLodQueue, transition::TransitionDirtyState};
 use crate::{
-    collision::{RaycastHit, WorldCollider},
+    collision::{CHUNK_SIZE_METERS, RaycastHit, WorldCollider},
     content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
@@ -30,7 +30,7 @@ use crate::{
         DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, L0GeometryStamp, MeshLruCache,
     },
     storage::{StorageStats, WorldStorage},
-    worldgen::{TerrainGenerator, WorldgenScratch},
+    worldgen::{TerrainFieldMode, TerrainGenerator, WorldgenScratch},
 };
 
 /// 交互游玩期主线程光照消费默认毫秒预算（跨硬件按时间限流，不写死机型块数）。
@@ -42,6 +42,10 @@ const INTERACTIVE_GEN_LIMIT_THRESHOLD: usize = 32;
 const MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH: usize = 256;
 /// 经典垂直有限世界沿 Y 轴在相机上下保留的最小根网格覆盖余量（米），保持既有地面/高空/深地垂直覆盖一致。
 const CAMERA_ROOT_VERT_MARGIN_M: f32 = 64.0;
+/// 玩家近身完整深洞域半径（米；360° 旋转不变，与锚点 8m 滞回结合保证玩家身周始终 >= 40m 全深洞覆盖）。
+const NEAR_FIELD_FULL_RADIUS_M: f32 = 48.0;
+/// 玩家近身完整域锚点重定位滞回死区（米；吸收 `root_jitter` 等跨界微动，避免深腹边界反复抖动）。
+const NEAR_FIELD_ANCHOR_HYSTERESIS_M: f32 = 8.0;
 const MAX_WORLD_WORKER_THREADS: usize = 32;
 /// 物理/交互消费者保活掩码位（允许手动保活、步行扫掠与瞄准射线并发持有同一 L0 区块而不互撤）。
 const PHYSICS_HOLD_MANUAL: u8 = 1 << 0;
@@ -292,12 +296,14 @@ enum WorkerDone {
         ticket: u64,
         input_rev: u64,
         fault_degraded: bool,
+        field_mode: TerrainFieldMode,
         geometry: Option<Arc<SurfaceGeometry>>,
     },
     LodMesh {
         coord: LodCoord,
         ticket: u64,
         spec: TransitionSpec,
+        field_mode: TerrainFieldMode,
         geometry: Option<Arc<SurfaceGeometry>>,
         faulted: Vec<(ChunkCoord, String)>,
     },
@@ -309,6 +315,7 @@ struct InFlightL0Mesh {
     ticket: u64,
     input_rev: u64,
     fault_degraded: bool,
+    field_mode: TerrainFieldMode,
     /// 该在途生产者是否已占用物理/交互保底构网槽位；持续占用至回包到达或因过期/故障显式移除，
     /// 绝不因消费者提前释放成为孤儿就返还配额，确保持续视觉背压下在途物理生产者严格有界。
     physics_producer: bool,
@@ -319,6 +326,7 @@ struct InFlightL0Mesh {
 struct InFlightLodMesh {
     ticket: u64,
     spec: TransitionSpec,
+    field_mode: TerrainFieldMode,
     refresh_rev: Option<u64>,
     /// 该在途任务是否服务于远景粗化或阻滞粗化的邻块 `TransitionSpec` 更新，用于粗化/细化公平槽位配比。
     is_coarsening: bool,
@@ -508,6 +516,7 @@ pub struct WorldStreamer {
     mixed_chunks: usize,
     total_chunk_bytes: usize,
     view: Option<LodViewParams>,
+    near_field_anchor: Option<[f32; 3]>,
     focus_chunk: ChunkCoord,
     lod_quality: LodQuality,
     lod_tree: LodTree,
@@ -538,7 +547,12 @@ pub struct WorldStreamer {
     in_flight_lod: HashMap<LodCoord, InFlightLodMesh>,
     delivered: [HashSet<ChunkCoord>; LOD_LEVEL_COUNT],
     delivered_lod_specs: HashMap<LodCoord, TransitionSpec>,
+    delivered_lod_modes: HashMap<LodCoord, TerrainFieldMode>,
     delivered_non_empty_lod: HashSet<LodCoord>,
+    /// 在 `desired_l0` 内被宏壳深腹剪枝为 `AlwaysSolid` 的纯视觉跳过集合（零生成、零构网、零显存）。
+    pruned_visual_l0: HashSet<ChunkCoord>,
+    /// 稀疏脏块 16×16 天光列遮挡缓存（供 `#76` 天光列顶解耦在未驻留脏块列上 O(1) 复用，编辑/撤销/折叠时失效）。
+    dirty_sky_col_blocked: HashMap<ChunkCoord, [u64; 4]>,
     /// 记录尚留在 `pending_events` 中未发出 `MeshSwap` 卸载列表里的原非空粗节点，供回滚时精确还原 `delivered_non_empty_lod`。
     pending_swap_unloaded_non_empty: HashSet<LodCoord>,
     /// 记录尚留在 `pending_events` 中未发出 `MeshSwap` 卸载列表里的粗节点原未完成刷新义务，供回滚时精确还原。
@@ -546,6 +560,7 @@ pub struct WorldStreamer {
     hysteresis_l0: HashSet<ChunkCoord>,
     staged_meshes: HashMap<LodCoord, Arc<SurfaceGeometry>>,
     staged_lod_specs: HashMap<LodCoord, TransitionSpec>,
+    staged_lod_modes: HashMap<LodCoord, TerrainFieldMode>,
     /// 记录暂存粗块网格构建时对应的内容刷新版本，保证未交付的内容刷新义务在派发、撤回与暂存期间绝不丢失。
     staged_lod_refresh_revs: HashMap<LodCoord, u64>,
     stale_delivered: HashSet<LodCoord>,
@@ -611,6 +626,7 @@ impl WorldStreamer {
             mixed_chunks: 0,
             total_chunk_bytes: 0,
             view: None,
+            near_field_anchor: None,
             focus_chunk: ChunkCoord::default(),
             lod_quality: LodQuality::default(),
             lod_tree: LodTree::default(),
@@ -634,12 +650,16 @@ impl WorldStreamer {
             in_flight_lod: HashMap::new(),
             delivered: std::array::from_fn(|_| HashSet::new()),
             delivered_lod_specs: HashMap::new(),
+            delivered_lod_modes: HashMap::new(),
             delivered_non_empty_lod: HashSet::new(),
+            pruned_visual_l0: HashSet::new(),
+            dirty_sky_col_blocked: HashMap::new(),
             pending_swap_unloaded_non_empty: HashSet::new(),
             pending_swap_unloaded_refreshes: HashMap::new(),
             hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
             staged_lod_specs: HashMap::new(),
+            staged_lod_modes: HashMap::new(),
             staged_lod_refresh_revs: HashMap::new(),
             stale_delivered: HashSet::new(),
             stale_ancestor_counts: HashMap::new(),
@@ -708,6 +728,7 @@ impl WorldStreamer {
     pub fn with_content(mut self, content: Arc<ContentRegistry>) -> Self {
         self.content = content;
         self.vdb.rebuild_summaries(self.content.emissive_rules());
+        self.dirty_sky_col_blocked.clear();
         if !self.chunks.is_empty() {
             let mut dirty = Vec::with_capacity(self.chunks.len());
             for (&coord, data) in &self.chunks {
@@ -716,12 +737,226 @@ impl WorldStreamer {
                     dirty.push(coord);
                 }
             }
-            let changed = self.light.relight_dirty(&dirty);
+            let changed = self.relight_dirty_chunks(&dirty);
             for tile in self.collect_light_tile_updates(&dirty, &changed) {
                 self.pending_events.push(WorldEvent::LightUpdated(tile));
             }
         }
         self
+    }
+
+    /// 统一天光求解入口：通过真 3D 宏壳与 `VdbVolume` 摘要共同计算未驻留上方列的天光遮挡基线，
+    /// 彻底解耦 `LightWorld` 列顶入射与视觉 `L0` 驻留。
+    pub(super) fn relight_dirty_chunks(&mut self, dirty_coords: &[ChunkCoord]) -> Vec<ChunkCoord> {
+        if dirty_coords.is_empty() {
+            return Vec::new();
+        }
+        let generator = self.generator;
+        let vdb = &self.vdb;
+        let vdb_present = &self.vdb_present;
+        let chunks = &self.chunks;
+        let supply = &self.l0_supply_chunks;
+        let storage = self.storage.as_deref();
+        let overlay = &self.lod_overlay;
+        let dirty_cache = &mut self.dirty_sky_col_blocked;
+
+        self.light.relight_dirty_with_sky_occlusion(
+            dirty_coords,
+            |cx, cz, y_lo, y_hi_incl, beam| {
+                let mut blocked = [0_u64; 4];
+                let dirty_ys = overlay.dirty_ys_in_col(cx, cz);
+
+                // 1. 先叠加未驻留区间内的 VdbVolume / 持久化脏块遮挡（命中 VDB 区域单态摘要 O(1) 短路）。
+                for &cy in dirty_ys {
+                    if cy < y_lo || y_hi_incl.is_some_and(|hi| cy > hi) {
+                        continue;
+                    }
+                    let c = ChunkCoord::new(cx, cy, cz);
+                    let mask = if let Some(&cached) = dirty_cache.get(&c) {
+                        cached
+                    } else if vdb_present.contains(&c) {
+                        let computed = if let Some(origin) = c.origin_voxel() {
+                            match vdb
+                                .query_region_summary(origin, voxel::CHUNK_EDGE.into())
+                                .state
+                            {
+                                voxel::RegionState::Empty => [0; 4],
+                                voxel::RegionState::Solid(sample) => {
+                                    if sample.block.0 != 0 || sample.natural.is_inside() {
+                                        [u64::MAX; 4]
+                                    } else {
+                                        [0; 4]
+                                    }
+                                }
+                                voxel::RegionState::Mixed => {
+                                    let data = vdb.get_chunk32(c);
+                                    ChunkLightSummary::extract_col_blocked(&data)
+                                }
+                            }
+                        } else {
+                            [0; 4]
+                        };
+                        dirty_cache.insert(c, computed);
+                        computed
+                    } else if let Some(data) = chunks.get(&c).or_else(|| supply.get(&c)) {
+                        let computed = ChunkLightSummary::extract_col_blocked(data);
+                        dirty_cache.insert(c, computed);
+                        computed
+                    } else if let Some(store) = storage {
+                        match store.load_chunk(c) {
+                            Ok(Some(data)) => {
+                                let computed = ChunkLightSummary::extract_col_blocked(&data);
+                                dirty_cache.insert(c, computed);
+                                computed
+                            }
+                            Ok(None) | Err(_) => [0; 4],
+                        }
+                    } else {
+                        [0; 4]
+                    };
+                    for (dst, &m) in blocked.iter_mut().zip(mask.iter()) {
+                        *dst |= m;
+                    }
+                    if (beam[0] & !blocked[0]) == 0
+                        && (beam[1] & !blocked[1]) == 0
+                        && (beam[2] & !blocked[2]) == 0
+                        && (beam[3] & !blocked[3]) == 0
+                    {
+                        return blocked;
+                    }
+                }
+
+                // 2. 对剩余仍透光的 1.0m 列，由消费方无关的真 3D 宏壳与程序化地形场计算未脏区间遮挡。
+                let remaining = [
+                    beam[0] & !blocked[0],
+                    beam[1] & !blocked[1],
+                    beam[2] & !blocked[2],
+                    beam[3] & !blocked[3],
+                ];
+                let proc_blocked = generator.column_procedural_sky_blocked_mask(
+                    cx, cz, y_lo, y_hi_incl, dirty_ys, remaining,
+                );
+                for (dst, &m) in blocked.iter_mut().zip(proc_blocked.iter()) {
+                    *dst |= m;
+                }
+                blocked
+            },
+        )
+    }
+
+    #[inline]
+    pub(super) fn update_near_field_anchor(&mut self, camera_pos: [f32; 3]) -> bool {
+        match self.near_field_anchor {
+            Some(anchor) => {
+                let dx = camera_pos[0] - anchor[0];
+                let dy = camera_pos[1] - anchor[1];
+                let dz = camera_pos[2] - anchor[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 > NEAR_FIELD_ANCHOR_HYSTERESIS_M * NEAR_FIELD_ANCHOR_HYSTERESIS_M {
+                    self.near_field_anchor = Some(camera_pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                self.near_field_anchor = Some(camera_pos);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_box_in_near_field(anchor: [f32; 3], min_m: [f32; 3], max_m: [f32; 3]) -> bool {
+        let mut d2 = 0.0_f32;
+        for axis in 0..3 {
+            let p = anchor[axis];
+            let delta = if p < min_m[axis] {
+                min_m[axis] - p
+            } else if p > max_m[axis] {
+                p - max_m[axis]
+            } else {
+                0.0
+            };
+            d2 += delta * delta;
+        }
+        d2 <= NEAR_FIELD_FULL_RADIUS_M * NEAR_FIELD_FULL_RADIUS_M
+    }
+
+    #[inline]
+    pub(super) fn lod_bounds_m(lod: LodCoord) -> ([f32; 3], [f32; 3]) {
+        let size = CHUNK_SIZE_METERS * (1_u32 << lod.level) as f32;
+        let min = [
+            lod.coord.x as f32 * size,
+            lod.coord.y as f32 * size,
+            lod.coord.z as f32 * size,
+        ];
+        (min, [min[0] + size, min[1] + size, min[2] + size])
+    }
+
+    #[inline]
+    pub(super) fn is_lod_in_near_field(&self, lod: LodCoord) -> bool {
+        let Some(anchor) = self.near_field_anchor else {
+            return true;
+        };
+        let (min_m, max_m) = Self::lod_bounds_m(lod);
+        Self::is_box_in_near_field(anchor, min_m, max_m)
+    }
+
+    /// 计算任意 LOD 节点当前应使用的地形场求值域：
+    /// - 仅玩家近身完整域（含物理需求）、`max_lod == 0` 模式或含 `VdbVolume` 脏块覆盖区使用 `Full`；
+    /// - 其余远景宏壳域全层 `L0..L4` 统一使用 `MacroShell`（深腹封洞）。
+    #[inline]
+    pub(super) fn desired_lod_field_mode(&self, lod: LodCoord) -> TerrainFieldMode {
+        let max_lod = self.view.map_or(self.config.max_lod, |v| v.max_lod);
+        if max_lod == 0 || !self.generator.config().caves {
+            return TerrainFieldMode::Full;
+        }
+        if self.lod_overlay.has_dirty_in_node(lod) || self.is_lod_in_near_field(lod) {
+            return TerrainFieldMode::Full;
+        }
+        if lod.level == 0
+            && (self.physics_l0_demand.contains_key(&lod.coord)
+                || self.lod_overlay.has_dirty_in_l0_neighborhood(lod.coord))
+        {
+            return TerrainFieldMode::Full;
+        }
+        TerrainFieldMode::default_macro_shell()
+    }
+
+    /// 判定视觉 `L0` 区块是否被远景宏壳深腹剪枝为 `AlwaysSolid`（零体素生成、零构网、零显存）。
+    #[inline]
+    pub(super) fn is_l0_deep_interior_pruned(&self, coord: ChunkCoord) -> bool {
+        let mode = self.desired_lod_field_mode(LodCoord::l0(coord));
+        if !matches!(mode, TerrainFieldMode::MacroShell { .. }) {
+            return false;
+        }
+        if self.is_chunk_faulted(coord) || self.physics_l0_demand.contains_key(&coord) {
+            return false;
+        }
+        self.generator
+            .classify_lod_node_in_mode(LodCoord::l0(coord), mode)
+            .is_solid()
+    }
+
+    /// 判定远景未编辑 `L0` 区块是否应走纯表壳视觉构网路径（`MacroShell` 域且确含被封死的深腹洞穴）。
+    #[inline]
+    pub(super) fn use_l0_macro_shell_mesh(&self, coord: ChunkCoord) -> bool {
+        let lod = LodCoord::l0(coord);
+        let TerrainFieldMode::MacroShell {
+            cave_mouth_depth_voxels,
+        } = self.desired_lod_field_mode(lod)
+        else {
+            return false;
+        };
+        if self.is_chunk_faulted(coord)
+            || self.physics_l0_demand.contains_key(&coord)
+            || self.neighborhood_faulted_mask(coord) != 0
+        {
+            return false;
+        }
+        self.generator
+            .may_have_deep_caves_beyond_mouth(lod, cave_mouth_depth_voxels)
     }
 
     /// 只读访问稀疏体素权威目录（用于查询 `memory_breakdown`、`generation`、`emissive_rules` 等）。

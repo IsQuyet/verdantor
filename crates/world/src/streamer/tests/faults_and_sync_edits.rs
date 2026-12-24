@@ -202,6 +202,7 @@ fn sync_edit_clears_in_flight_mesh_without_permanent_stall() {
             ticket: 77_777,
             input_rev: stale_rev,
             fault_degraded: false,
+            field_mode: crate::worldgen::TerrainFieldMode::Full,
             physics_producer: false,
         },
     );
@@ -226,6 +227,7 @@ fn sync_edit_clears_in_flight_mesh_without_permanent_stall() {
             ticket: 77_777,
             input_rev: stale_rev,
             fault_degraded: false,
+            field_mode: crate::worldgen::TerrainFieldMode::Full,
             geometry: None,
         },
         &mut ev,

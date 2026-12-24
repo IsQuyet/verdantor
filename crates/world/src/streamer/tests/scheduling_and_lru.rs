@@ -250,6 +250,7 @@ fn dirty_neighbor_during_in_flight_mesh_requeues_instead_of_dropping() {
             ticket: 42,
             input_rev: old_rev,
             fault_degraded: false,
+            field_mode: crate::worldgen::TerrainFieldMode::Full,
             physics_producer: false,
         },
     );
@@ -263,6 +264,7 @@ fn dirty_neighbor_during_in_flight_mesh_requeues_instead_of_dropping() {
             ticket: 42,
             input_rev: old_rev,
             fault_degraded: false,
+            field_mode: crate::worldgen::TerrainFieldMode::Full,
             geometry: None,
         },
         &mut ev,
@@ -1152,6 +1154,7 @@ fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
             ticket: 42_000,
             input_rev: 0,
             fault_degraded: false,
+            field_mode: crate::worldgen::TerrainFieldMode::Full,
             physics_producer: false,
         },
     );
@@ -1217,7 +1220,13 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
         .desired()
         .iter()
         .copied()
-        .filter(|n| n.level > 0)
+        .filter(|n| {
+            n.level > 0
+                && streamer
+                    .generator
+                    .classify_lod_node_in_mode(*n, streamer.desired_lod_field_mode(*n))
+                    .may_have_surface()
+        })
         .take(4)
         .collect();
     assert!(l0_candidates.len() >= 6 && lod_candidates.len() >= 3);
@@ -1245,6 +1254,7 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
                 ticket: 1_000 + idx as u64,
                 input_rev: streamer.surface_input_rev(cc),
                 fault_degraded: false,
+                field_mode: crate::worldgen::TerrainFieldMode::Full,
                 physics_producer: false,
             },
         );
@@ -1907,8 +1917,8 @@ fn cold_start_boundary_emissive_under_dy2_roof_pushes_point_light_without_sky_le
     let emit_out = streamer.edit_block([30, 16, 16], lantern);
     assert_eq!(emit_out.modified_voxels, 1);
     assert!(
-        streamer.chunks().contains_key(&roof1),
-        "新物化的非不透明邻块列必须回填 sky_cols 并在结算前物化 dy=+2 地表封顶 (1,2,0)"
+        !streamer.chunks().contains_key(&roof1),
+        "天光列顶遮挡解耦后，编辑热路径绝不得再通过 sky_cols 同步向上物化 dy=+2 地表封顶 (1,2,0)"
     );
 
     let c0_tile = emit_out
@@ -1963,5 +1973,260 @@ fn cold_start_boundary_emissive_under_dy2_roof_pushes_point_light_without_sky_le
         other => panic!("+X 邻块 (1,0,0) 应为 Dense 点光切片: {other:?}"),
     }
     assert!(!streamer.light.has_unpushed_tiles());
+    streamer.shutdown().unwrap();
+}
+
+#[test]
+fn macro_shell_prunes_distant_deep_interior_while_keeping_near_field_physics_and_vdb_breakthrough()
+{
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(
+        generator,
+        StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 4,
+        },
+    );
+    let mut events = Vec::new();
+    let surface_view = LodViewParams {
+        camera_pos: [8.0, 24.0, 8.0],
+        camera_forward: [0.0, 0.0, -1.0],
+        max_lod: 4,
+        quality: LodQuality::Medium,
+        root_radius: 2,
+        viewport_height_px: 720.0,
+        fov_y_rad: 60.0_f32.to_radians(),
+    };
+    streamer.update_view(surface_view);
+    streamer.wait_until_idle(&mut events);
+
+    // 1. 远距深腹节点（距相机 > NEAR_FIELD_FULL_RADIUS_M 且深埋于 -D_mouth 以下）必须被 MacroShell 剪枝：
+    //    不被细分为 L0，也不生成 L0 权威体素块或非空深洞网格。
+    let far_deep = ChunkCoord::new(6, -5, 6);
+    assert!(
+        !streamer.chunks().contains_key(&far_deep),
+        "远距深腹块 {far_deep:?} 未进入近身完整域也未编辑，不得生成 ChunkData"
+    );
+    assert!(
+        !streamer.lod_tree.contains_l0(far_deep),
+        "远距深腹块 {far_deep:?} 应被八叉树深腹剪枝拦截，不得细分为 L0"
+    );
+    let far_deep_l2 = LodCoord::new(2, ChunkCoord::new(2, -2, 2));
+    assert_eq!(
+        streamer.desired_lod_field_mode(far_deep_l2),
+        crate::worldgen::TerrainFieldMode::default_macro_shell()
+    );
+    assert_eq!(
+        generator.classify_lod_node_in_mode(
+            far_deep_l2,
+            crate::worldgen::TerrainFieldMode::default_macro_shell()
+        ),
+        crate::lod_tree::RegionClass::AlwaysSolid
+    );
+
+    // 2. 物理/交互独立性：对原本被深腹剪枝的块施加物理保活（retain_l0_collision）时，
+    //    必须立即跳过视觉宏壳剪枝、生成完整 Full L0 碰撞网格并注册 WorldCollider。
+    let phys_deep = ChunkCoord::new(6, -4, 0);
+    assert!(!streamer.chunks().contains_key(&phys_deep));
+    let _ = streamer.retain_l0_collision(phys_deep);
+    events.clear();
+    streamer.wait_until_idle(&mut events);
+    assert!(
+        streamer.is_chunk_collision_ready(phys_deep),
+        "物理需求必须独立于视觉 MacroShell 剪枝，按需完成深腹权威 Full L0 碰撞构建"
+    );
+    assert!(
+        streamer.is_l0_collision_retained(phys_deep),
+        "深腹物理保活必须保留完整权威碰撞槽"
+    );
+
+    // 3. VDB 编辑击穿：在远距深腹块 far_deep 内挖空一个洞室后，该块立即切回 Full 域并保持可交互与可构网。
+    let orig = far_deep.origin_voxel().unwrap();
+    let mut carve = Vec::new();
+    for dz in 10..22_i64 {
+        for dy in 10..22_i64 {
+            for dx in 10..22_i64 {
+                carve.push((
+                    voxel::WorldVoxel::new(orig[0] + dx, orig[1] + dy, orig[2] + dz),
+                    VoxelSample::AIR,
+                ));
+            }
+        }
+    }
+    let (edit_out, _undo) = streamer.commit_vdb_edits(&carve).unwrap();
+    assert_eq!(edit_out.modified_voxels, carve.len());
+    assert_eq!(
+        streamer.desired_lod_field_mode(LodCoord::l0(far_deep)),
+        crate::worldgen::TerrainFieldMode::Full,
+        "VDB 编辑后的深腹块必须自动切入 Full 域"
+    );
+    assert!(!streamer.is_l0_deep_interior_pruned(far_deep));
+    events.clear();
+    streamer.wait_until_idle(&mut events);
+    streamer.shutdown().unwrap();
+}
+
+#[test]
+fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_roof() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 42,
+        base_height: 32,
+        sea_level: 0,
+        relief: 0.0,
+        caves: false,
+    });
+    let mut streamer = WorldStreamer::new(
+        generator,
+        StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 0,
+        },
+    );
+
+    // 1. 深地下 y = -80m (cy = -5，地表在 y = 16m 即 cy = 1)，仅加载洞室所在块 (0, -5, 0)，
+    //    视觉未加载任何上方 L0 封顶块 (cy = -4..=1)。
+    //    在 cy = -5 挖出洞室：编辑热路径严禁向上同步物化 cy = -4..=1 封顶块，且洞室内天光必须严格为 0（0 漏光）。
+    let deep_cc = ChunkCoord::new(0, -5, 0);
+    let mut events = Vec::new();
+    streamer.update_focus(deep_cc, 0);
+    streamer.wait_until_idle(&mut events);
+    assert!(streamer.chunks().contains_key(&deep_cc));
+    for upper_cy in -4..=1_i64 {
+        assert!(
+            !streamer
+                .chunks()
+                .contains_key(&ChunkCoord::new(0, upper_cy, 0))
+        );
+    }
+    let deep_orig = deep_cc.origin_voxel().unwrap();
+    let mut deep_carve = Vec::new();
+    for dz in 8..24_i64 {
+        for dy in 8..24_i64 {
+            for dx in 8..24_i64 {
+                deep_carve.push((
+                    voxel::WorldVoxel::new(deep_orig[0] + dx, deep_orig[1] + dy, deep_orig[2] + dz),
+                    VoxelSample::AIR,
+                ));
+            }
+        }
+    }
+    let (deep_out, _undo) = streamer.commit_vdb_edits(&deep_carve).unwrap();
+    assert_eq!(deep_out.modified_voxels, deep_carve.len());
+    for upper_cy in -4..=1_i64 {
+        assert!(
+            !streamer
+                .chunks()
+                .contains_key(&ChunkCoord::new(0, upper_cy, 0)),
+            "编辑热路径严禁向上同步物化封顶块 (0, {upper_cy}, 0)"
+        );
+    }
+    assert_eq!(
+        streamer.light.sample_cell(deep_cc, [8, 8, 8]).unwrap()[3],
+        0,
+        "深地下 y=-80m 洞室在无视觉 L0 封顶时天光必须严格为 0（#76 零漏光）"
+    );
+    if let Some(deep_tile) = deep_out.updated_lights.iter().find(|t| t.coord == deep_cc) {
+        assert!(
+            !deep_tile.has_skylight,
+            "深地下洞室推送的光照切片绝不得含天光"
+        );
+    }
+
+    // 2. 山顶开窗 + 头顶封顶：
+    //    仅加载 (2, 0, 2)（地表在 y = 16m，即 cy = 0 顶面 y_voxel = 31 为最后一层实心，cy = 1 全空气）
+    //    下方 y = 8m (y_voxel = 16..24) 挖洞室，初始上方有 4m 实心岩封顶 -> 天光为 0。
+    let room_cc = ChunkCoord::new(2, 0, 2);
+    streamer.update_focus(room_cc, 0);
+    events.clear();
+    streamer.wait_until_idle(&mut events);
+    assert!(streamer.chunks().contains_key(&room_cc));
+    let r_orig = room_cc.origin_voxel().unwrap();
+    let mut room_edits = Vec::new();
+    for dz in 10..22_i64 {
+        for dy in 16..24_i64 {
+            for dx in 10..22_i64 {
+                room_edits.push((
+                    voxel::WorldVoxel::new(r_orig[0] + dx, r_orig[1] + dy, r_orig[2] + dz),
+                    VoxelSample::AIR,
+                ));
+            }
+        }
+    }
+    let _ = streamer.commit_vdb_edits(&room_edits).unwrap();
+    assert_eq!(
+        streamer.light.sample_cell(room_cc, [8, 10, 8]).unwrap()[3],
+        0,
+        "未开窗地下室内天光应为 0"
+    );
+
+    // 凿穿山顶封顶（y_voxel = 24..32）开 6x6 天窗 -> 室内天光立即变为 15。
+    let mut skylight_shaft = Vec::new();
+    for dz in 13..19_i64 {
+        for dy in 24..32_i64 {
+            for dx in 13..19_i64 {
+                skylight_shaft.push((
+                    voxel::WorldVoxel::new(r_orig[0] + dx, r_orig[1] + dy, r_orig[2] + dz),
+                    VoxelSample::AIR,
+                ));
+            }
+        }
+    }
+    let _ = streamer.commit_vdb_edits(&skylight_shaft).unwrap();
+    assert_eq!(
+        streamer.light.sample_cell(room_cc, [8, 10, 8]).unwrap()[3],
+        15,
+        "山顶开窗后室内正下方天光必须升至 15"
+    );
+
+    // 在高空块 (2, 3, 2)（不处于视觉 L0 内）搭建 32x32 封顶盖板 -> 虽非视觉 L0，VDB 摘要必须立即挡住下方室内天光。
+    let high_roof_cc = ChunkCoord::new(2, 3, 2);
+    assert!(
+        !streamer.chunks().contains_key(&high_roof_cc),
+        "高空封顶块应处于视觉 L0 之外"
+    );
+    let hr_orig = high_roof_cc.origin_voxel().unwrap();
+    let brick = VoxelSample {
+        natural: voxel::NaturalSample::AIR,
+        block: voxel::BlockId(1),
+        liquid: voxel::LiquidId(0),
+    };
+    // 1m 光照格要求 2×2×2 体素全不透明才挡光，因此搭建 1m 厚（dy = 0..2）高空封顶盖板。
+    let mut roof_edits = Vec::new();
+    for dy in 0..2_i64 {
+        for dz in 0..32_i64 {
+            for dx in 0..32_i64 {
+                roof_edits.push((
+                    voxel::WorldVoxel::new(hr_orig[0] + dx, hr_orig[1] + dy, hr_orig[2] + dz),
+                    brick,
+                ));
+            }
+        }
+    }
+    let _ = streamer.commit_vdb_edits(&roof_edits).unwrap();
+    assert!(
+        !streamer.chunks().contains_key(&high_roof_cc),
+        "冷高空封顶编辑不应强行加载视觉 L0 块"
+    );
+    assert_eq!(
+        streamer.light.sample_cell(room_cc, [8, 10, 8]).unwrap()[3],
+        0,
+        "头顶高空冷封顶盖板后，VDB 摘要必须立即使下方室内天光归 0"
+    );
+    // 再次重算下方洞室光照，确认卸载/未驻留状态下仍持续维持 0 漏光。
+    let _ = streamer.relight_dirty_chunks(&[room_cc]);
+    let tiles = streamer.light.drain_unpushed_tile_updates();
+    assert!(
+        tiles.iter().all(|t| t.coord != room_cc || !t.has_skylight),
+        "无视觉 L0 高空封顶块时，VDB 摘要仍必须保持下方洞室 0 漏光"
+    );
+    assert_eq!(
+        streamer.light.sample_cell(room_cc, [8, 10, 8]).unwrap()[3],
+        0,
+        "重算后室内天光仍必须严格为 0"
+    );
     streamer.shutdown().unwrap();
 }

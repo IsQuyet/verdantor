@@ -23,7 +23,7 @@ use crate::{
     lod_overlay::LodOverlayJob,
     lod_tree::{LodContentBounds, LodViewParams, RegionClass},
     mesh_cache::L0GeometryStamp,
-    worldgen::WorldgenScratch,
+    worldgen::{TerrainFieldMode, WorldgenScratch},
 };
 
 /// 粗节点 `TransitionSpec` 依赖半径（同层曼哈顿距离 `<= 2`）的全部 25 个偏移量。
@@ -293,6 +293,7 @@ impl WorldStreamer {
         let prev_max_lod = prev_view.map(|v| v.max_lod);
         let prev_focus_chunk = self.focus_chunk;
         let focus_chunk = view.focus_chunk();
+        let near_field_moved = self.update_near_field_anchor(view.camera_pos);
         self.view = Some(view);
         self.focus_chunk = focus_chunk;
 
@@ -335,15 +336,27 @@ impl WorldStreamer {
         };
         let overlay = &self.lod_overlay;
         let generator = &self.generator;
-        let diff = self.lod_tree.update(view, content, |node, _min_m, _max_m| {
+        let near_anchor = self.near_field_anchor;
+        let use_macro_shell = view.max_lod > 0 && generator.config().caves;
+        let shell_mode = TerrainFieldMode::default_macro_shell();
+        let diff = self.lod_tree.update(view, content, |node, min_m, max_m| {
             if overlay.has_dirty_in_node(node) {
                 RegionClass::MaybeSurface
+            } else if !use_macro_shell
+                || near_anchor.is_none_or(|a| Self::is_box_in_near_field(a, min_m, max_m))
+            {
+                generator.classify_lod_node_in_mode(node, TerrainFieldMode::Full)
             } else {
-                generator.classify_lod_node(node)
+                generator.classify_lod_node_in_mode(node, shell_mode)
             }
         });
         let cut_changed = !diff.is_empty();
-        if !cut_changed && !force && prev_view.is_some() && prev_focus_chunk == focus_chunk {
+        if !cut_changed
+            && !force
+            && !near_field_moved
+            && prev_view.is_some()
+            && prev_focus_chunk == focus_chunk
+        {
             return;
         }
 
@@ -365,18 +378,18 @@ impl WorldStreamer {
                 .wake_action_waiters(TransitionAction::UpdateSpec(lod));
             if lod.level == 0 {
                 let coord = lod.coord;
+                self.pruned_visual_l0.remove(&coord);
                 let phys_held = self.physics_l0_demand.contains_key(&coord);
                 if !phys_held {
                     self.cancel_l0_mesh(coord);
                 }
-                if self
-                    .in_flight_mesh
-                    .get(&coord)
-                    .is_some_and(|m| m.fault_degraded)
-                {
+                if self.in_flight_mesh.get(&coord).is_some_and(|m| {
+                    m.fault_degraded || matches!(m.field_mode, TerrainFieldMode::MacroShell { .. })
+                }) {
                     self.in_flight_mesh.remove(&coord);
                 }
                 if self.staged_meshes.remove(&lod).is_some() {
+                    self.staged_lod_modes.remove(&lod);
                     self.release_visual_l0_geometry(coord);
                 }
 
@@ -419,6 +432,7 @@ impl WorldStreamer {
                 self.in_flight_lod.remove(&lod);
                 self.staged_meshes.remove(&lod);
                 self.staged_lod_specs.remove(&lod);
+                self.staged_lod_modes.remove(&lod);
                 self.staged_lod_refresh_revs.remove(&lod);
                 if self.is_delivered(lod) {
                     let has_replacement = self.find_desired_ancestor(lod).is_some()
@@ -578,6 +592,20 @@ impl WorldStreamer {
             if lod.level == 0 {
                 let coord = lod.coord;
                 self.hysteresis_l0.remove(&coord);
+
+                if self.is_l0_deep_interior_pruned(coord) {
+                    self.pruned_visual_l0.insert(coord);
+                    self.cancel_l0_mesh(coord);
+                    let _ = self.deliver_l0_visual_event_in_mode(
+                        coord,
+                        TerrainFieldMode::default_macro_shell(),
+                        Arc::clone(&self.empty_geometry),
+                        &mut flushed,
+                    );
+                    continue;
+                }
+                self.pruned_visual_l0.remove(&coord);
+
                 if !self.chunks.contains_key(&coord)
                     && let Some(supply) = self.l0_supply_chunks.remove(&coord)
                 {
@@ -614,10 +642,50 @@ impl WorldStreamer {
                     self.enqueue_gen(coord, false);
                 }
 
+                if self.use_l0_macro_shell_mesh(coord) {
+                    let shell_mode = TerrainFieldMode::default_macro_shell();
+                    let already_shell = (self.delivered[0].contains(&coord)
+                        && self.delivered_lod_modes.get(&lod) == Some(&shell_mode))
+                        || (self.staged_meshes.contains_key(&lod)
+                            && self.staged_lod_modes.get(&lod) == Some(&shell_mode));
+                    if already_shell {
+                        continue;
+                    }
+                    if let Some(geom) = self.mesh_cache.get_l0_shell(coord, shell_mode) {
+                        self.cancel_l0_mesh(coord);
+                        self.in_flight_mesh.remove(&coord);
+                        let _ = self.deliver_l0_visual_event_in_mode(
+                            coord,
+                            shell_mode,
+                            geom,
+                            &mut flushed,
+                        );
+                        continue;
+                    }
+                    if self
+                        .in_flight_mesh
+                        .get(&coord)
+                        .is_some_and(|m| m.field_mode == shell_mode)
+                    {
+                        continue;
+                    }
+                    self.in_flight_mesh.remove(&coord);
+                    self.needs_mesh.remove(&coord);
+                    self.ready_mesh.insert(coord);
+                    continue;
+                }
+
                 let fault_degraded = self.neighborhood_faulted_mask(coord) != 0;
                 if !fault_degraded {
                     let expected = L0GeometryStamp::new(self.surface_input_rev(coord));
-                    if is_visual_active && self.is_l0_slot_complete_and_valid(coord) {
+                    let active_full = self
+                        .delivered_lod_modes
+                        .get(&lod)
+                        .copied()
+                        .unwrap_or(TerrainFieldMode::Full)
+                        == TerrainFieldMode::Full;
+                    if is_visual_active && active_full && self.is_l0_slot_complete_and_valid(coord)
+                    {
                         continue;
                     }
                     if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
@@ -629,11 +697,11 @@ impl WorldStreamer {
                         let _ = self.deliver_l0_visual_event(coord, geom, &mut flushed);
                         continue;
                     }
-                    if self
-                        .in_flight_mesh
-                        .get(&coord)
-                        .is_some_and(|m| m.input_rev == expected.input_rev && !m.fault_degraded)
-                    {
+                    if self.in_flight_mesh.get(&coord).is_some_and(|m| {
+                        m.input_rev == expected.input_rev
+                            && !m.fault_degraded
+                            && m.field_mode == TerrainFieldMode::Full
+                    }) {
                         continue;
                     }
                     self.in_flight_mesh.remove(&coord);
@@ -668,9 +736,13 @@ impl WorldStreamer {
                 } else {
                     false
                 };
+                let desired_mode = self.desired_lod_field_mode(lod);
+                let needs_mode_remesh = self.is_delivered(lod)
+                    && self.delivered_lod_modes.get(&lod) != Some(&desired_mode);
                 if (!self.is_delivered(lod)
                     || self.lod_overlay.has_refresh(lod)
-                    || needs_spec_remesh)
+                    || needs_spec_remesh
+                    || needs_mode_remesh)
                     && !self.staged_meshes.contains_key(&lod)
                     && !self.in_flight_lod.contains_key(&lod)
                 {
@@ -852,6 +924,11 @@ impl WorldStreamer {
             }
         }
 
+        // 当玩家近身完整域锚点移动或强制刷新时，协调已驻留在 desired 中但跨过近身边界的叶节点求值域。
+        if (near_field_moved || force) && use_macro_shell {
+            self.reconcile_near_field_mode_flips(focus_chunk, &mut flushed);
+        }
+
         // 升序排列 (priority, Reverse(dist2))，使 pop() 优先弹出高优先级且距焦点最近的区块。
         if !self.pending_gen.is_empty() {
             self.sort_pending_gen();
@@ -978,9 +1055,9 @@ impl WorldStreamer {
         }
         if budget.is_none() {
             let mut seeds = std::mem::take(&mut self.pending_light_dirty);
-            seeds.retain(|c| self.chunks.contains_key(c));
+            seeds.retain(|c| self.chunks.contains_key(c) || self.light.has_column_below(*c));
             if !seeds.is_empty() {
-                let changed = self.light.relight_dirty(&seeds);
+                let changed = self.relight_dirty_chunks(&seeds);
                 for tile in self.collect_light_tile_updates(&seeds, &changed) {
                     events.push(WorldEvent::LightUpdated(tile));
                 }
@@ -998,8 +1075,9 @@ impl WorldStreamer {
         // 交互期按距焦点从近到远消费，并以墙钟微批时间预算限流（每帧至少消化 1 批保证前向推进）。
         let center = self.focus_chunk;
         let mut seen = HashSet::with_capacity(self.pending_light_dirty.len());
-        self.pending_light_dirty
-            .retain(|c| self.chunks.contains_key(c) && seen.insert(*c));
+        self.pending_light_dirty.retain(|c| {
+            (self.chunks.contains_key(c) || self.light.has_column_below(*c)) && seen.insert(*c)
+        });
         if self.pending_light_dirty.is_empty() {
             return;
         }
@@ -1015,14 +1093,14 @@ impl WorldStreamer {
                 let Some(coord) = self.pending_light_dirty.pop() else {
                     break;
                 };
-                if self.chunks.contains_key(&coord) {
+                if self.chunks.contains_key(&coord) || self.light.has_column_below(coord) {
                     batch.push(coord);
                 }
             }
             if batch.is_empty() {
                 break;
             }
-            let changed = self.light.relight_dirty(&batch);
+            let changed = self.relight_dirty_chunks(&batch);
             for tile in self.collect_light_tile_updates(&batch, &changed) {
                 events.push(WorldEvent::LightUpdated(tile));
             }
@@ -1139,6 +1217,7 @@ impl WorldStreamer {
                 ticket,
                 input_rev,
                 fault_degraded,
+                field_mode,
                 geometry,
             } => {
                 let Some(&in_flight) = self.in_flight_mesh.get(&coord) else {
@@ -1148,6 +1227,37 @@ impl WorldStreamer {
                     return false;
                 }
                 self.in_flight_mesh.remove(&coord);
+
+                if matches!(field_mode, TerrainFieldMode::MacroShell { .. }) {
+                    let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
+                    if !self.is_chunk_faulted(coord)
+                        && self.neighborhood_faulted_mask(coord) == 0
+                        && !self.lod_overlay.has_dirty_in_l0_neighborhood(coord)
+                    {
+                        self.mesh_cache
+                            .insert_l0_shell(coord, field_mode, Arc::clone(&geom));
+                    }
+                    let need_visual = self.lod_tree.contains_l0(coord);
+                    if !need_visual {
+                        return false;
+                    }
+                    if self.is_l0_deep_interior_pruned(coord) {
+                        self.pruned_visual_l0.insert(coord);
+                        return self.deliver_l0_visual_event_in_mode(
+                            coord,
+                            field_mode,
+                            Arc::clone(&self.empty_geometry),
+                            events,
+                        );
+                    }
+                    if self.use_l0_macro_shell_mesh(coord) {
+                        return self
+                            .deliver_l0_visual_event_in_mode(coord, field_mode, geom, events);
+                    }
+                    // 在途期间已切回完整权威域（如进入近身域、出现物理需求或发生编辑），立刻转调度 Full L0 构网。
+                    self.schedule_l0_mesh(coord, self.physics_l0_demand.contains_key(&coord));
+                    return false;
+                }
 
                 let need_visual = self.lod_tree.contains_l0(coord);
                 let need_physics = self.physics_l0_demand.contains_key(&coord);
@@ -1217,13 +1327,17 @@ impl WorldStreamer {
                 coord,
                 ticket,
                 spec,
+                field_mode,
                 geometry,
                 faulted,
             } => {
                 let Some(&in_flight) = self.in_flight_lod.get(&coord) else {
                     return false;
                 };
-                if in_flight.ticket != ticket || in_flight.spec != spec {
+                if in_flight.ticket != ticket
+                    || in_flight.spec != spec
+                    || in_flight.field_mode != field_mode
+                {
                     return false;
                 }
                 let job_refresh_rev = in_flight.refresh_rev;
@@ -1241,7 +1355,8 @@ impl WorldStreamer {
                 }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                 if !has_faulted {
-                    self.mesh_cache.insert(coord, spec, Arc::clone(&geom));
+                    self.mesh_cache
+                        .insert_in_mode(coord, spec, field_mode, Arc::clone(&geom));
                 }
                 if !self.is_desired(coord) {
                     if !self.is_delivered(coord) {
@@ -1252,7 +1367,11 @@ impl WorldStreamer {
                 if self.lod_tree.transition_spec(coord) != spec {
                     return false;
                 }
-                self.deliver_lod_mesh(coord, spec, job_refresh_rev, geom, events)
+                if self.desired_lod_field_mode(coord) != field_mode {
+                    self.enqueue_pending_lod(coord, self.focus_chunk, true);
+                    return false;
+                }
+                self.deliver_lod_mesh(coord, spec, field_mode, job_refresh_rev, geom, events)
             }
         }
     }
@@ -1396,6 +1515,151 @@ impl WorldStreamer {
         self.pending_lod = pending;
     }
 
+    fn reconcile_near_field_mode_flips(
+        &mut self,
+        focus_chunk: ChunkCoord,
+        events: &mut Vec<WorldEvent>,
+    ) {
+        let desired_l0: Vec<ChunkCoord> = self.lod_tree.desired_l0().iter().copied().collect();
+        for coord in desired_l0 {
+            let lod = LodCoord::l0(coord);
+            let now_pruned = self.is_l0_deep_interior_pruned(coord);
+            let was_pruned = self.pruned_visual_l0.contains(&coord);
+            if now_pruned {
+                if !was_pruned {
+                    self.pruned_visual_l0.insert(coord);
+                    if !self.physics_l0_demand.contains_key(&coord) {
+                        self.cancel_l0_mesh(coord);
+                        self.in_flight_mesh.remove(&coord);
+                        self.release_visual_l0_geometry(coord);
+                        if let Some(prev) = self.remove_chunk(coord)
+                            && self.supply_refcounts.contains_key(&coord)
+                            && !self.vdb_present.contains(&coord)
+                            && !self.is_chunk_faulted(coord)
+                            && self.clean_uniform_baseline_chunk(coord).is_none()
+                        {
+                            self.l0_supply_chunks.insert(coord, prev);
+                        }
+                    }
+                    self.staged_meshes.remove(&lod);
+                    self.staged_lod_modes.remove(&lod);
+                    let _ = self.deliver_l0_visual_event_in_mode(
+                        coord,
+                        TerrainFieldMode::default_macro_shell(),
+                        Arc::clone(&self.empty_geometry),
+                        events,
+                    );
+                }
+                continue;
+            }
+            if was_pruned {
+                self.pruned_visual_l0.remove(&coord);
+                self.staged_meshes.remove(&lod);
+                self.staged_lod_modes.remove(&lod);
+                if !self.chunks.contains_key(&coord) {
+                    self.enqueue_gen(coord, false);
+                }
+            }
+            let want_shell = self.use_l0_macro_shell_mesh(coord);
+            let want_mode = if want_shell {
+                TerrainFieldMode::default_macro_shell()
+            } else {
+                TerrainFieldMode::Full
+            };
+            let current_mode = self
+                .staged_lod_modes
+                .get(&lod)
+                .or_else(|| self.delivered_lod_modes.get(&lod))
+                .copied();
+            if !was_pruned && current_mode == Some(want_mode) {
+                continue;
+            }
+            if want_shell {
+                if !self.chunks.contains_key(&coord) {
+                    self.enqueue_gen(coord, false);
+                }
+                if let Some(geom) = self.mesh_cache.get_l0_shell(coord, want_mode) {
+                    self.cancel_l0_mesh(coord);
+                    self.in_flight_mesh.remove(&coord);
+                    self.staged_meshes.remove(&lod);
+                    self.staged_lod_modes.remove(&lod);
+                    let _ = self.deliver_l0_visual_event_in_mode(coord, want_mode, geom, events);
+                } else if !self
+                    .in_flight_mesh
+                    .get(&coord)
+                    .is_some_and(|m| m.field_mode == want_mode)
+                {
+                    self.cancel_l0_mesh(coord);
+                    self.in_flight_mesh.remove(&coord);
+                    self.staged_meshes.remove(&lod);
+                    self.staged_lod_modes.remove(&lod);
+                    self.ready_mesh.insert(coord);
+                }
+            } else {
+                if !self.chunks.contains_key(&coord) {
+                    self.enqueue_gen(coord, false);
+                }
+                let fault_degraded = self.neighborhood_faulted_mask(coord) != 0;
+                if !fault_degraded {
+                    if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
+                        self.cancel_l0_mesh(coord);
+                        self.in_flight_mesh.remove(&coord);
+                        self.staged_meshes.remove(&lod);
+                        self.staged_lod_modes.remove(&lod);
+                        let phys_held = self.physics_l0_demand.contains_key(&coord);
+                        self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
+                        let _ = self.deliver_l0_visual_event(coord, geom, events);
+                    } else if !self.in_flight_mesh.get(&coord).is_some_and(|m| {
+                        m.field_mode == TerrainFieldMode::Full && !m.fault_degraded
+                    }) {
+                        self.in_flight_mesh.remove(&coord);
+                        self.staged_meshes.remove(&lod);
+                        self.staged_lod_modes.remove(&lod);
+                        let _ = self.schedule_l0_mesh_deferred(
+                            coord,
+                            self.physics_l0_demand.contains_key(&coord),
+                        );
+                    }
+                }
+            }
+        }
+
+        let desired_coarse: Vec<LodCoord> = self
+            .lod_tree
+            .desired()
+            .iter()
+            .copied()
+            .filter(|n| n.level > 0)
+            .collect();
+        for lod in desired_coarse {
+            let desired_mode = self.desired_lod_field_mode(lod);
+            let current_mode = self
+                .staged_lod_modes
+                .get(&lod)
+                .or_else(|| self.delivered_lod_modes.get(&lod))
+                .copied();
+            if current_mode == Some(desired_mode) {
+                continue;
+            }
+            if !self.generator.may_have_deep_caves_beyond_mouth(
+                lod,
+                crate::worldgen::DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
+            ) {
+                if self.is_delivered(lod) {
+                    self.delivered_lod_modes.insert(lod, desired_mode);
+                }
+                continue;
+            }
+            let spec = self.lod_tree.transition_spec(lod);
+            self.in_flight_lod.remove(&lod);
+            self.staged_meshes.remove(&lod);
+            self.staged_lod_specs.remove(&lod);
+            self.staged_lod_modes.remove(&lod);
+            self.staged_lod_refresh_revs.remove(&lod);
+            self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, events);
+        }
+    }
+
     fn enqueue_or_deliver_cached_lod(
         &mut self,
         lod: LodCoord,
@@ -1403,16 +1667,18 @@ impl WorldStreamer {
         focus_chunk: ChunkCoord,
         events: &mut Vec<WorldEvent>,
     ) {
+        let field_mode = self.desired_lod_field_mode(lod);
         if self.is_delivered(lod)
             && self.delivered_lod_specs.get(&lod) == Some(&spec)
+            && self.delivered_lod_modes.get(&lod) == Some(&field_mode)
             && !self.lod_overlay.has_refresh(lod)
         {
             return;
         }
         if !self.lod_overlay.has_refresh(lod)
-            && let Some(geom) = self.mesh_cache.get(lod, spec)
+            && let Some(geom) = self.mesh_cache.get_in_mode(lod, spec, field_mode)
         {
-            let _ = self.deliver_lod_mesh(lod, spec, None, geom, events);
+            let _ = self.deliver_lod_mesh(lod, spec, field_mode, None, geom, events);
         } else if !self.in_flight_lod.contains_key(&lod) {
             self.enqueue_pending_lod(lod, focus_chunk, false);
         }
@@ -1422,6 +1688,7 @@ impl WorldStreamer {
         &mut self,
         lod: LodCoord,
         spec: TransitionSpec,
+        field_mode: TerrainFieldMode,
         refresh_rev: Option<u64>,
         geom: Arc<SurfaceGeometry>,
         events: &mut Vec<WorldEvent>,
@@ -1433,6 +1700,7 @@ impl WorldStreamer {
             if self.is_desired(lod) {
                 self.remove_stale_delivered(lod);
             }
+            self.delivered_lod_modes.insert(lod, field_mode);
             self.lod_overlay
                 .complete_refresh_if_matches(lod, refresh_rev);
             self.push_mesh_ready_event(lod, geom, events);
@@ -1440,7 +1708,7 @@ impl WorldStreamer {
             self.on_lod_refresh_completed(lod);
             return false;
         }
-        self.stage_lod_mesh(lod, spec, refresh_rev, geom);
+        self.stage_lod_mesh_in_mode(lod, spec, field_mode, refresh_rev, geom);
         true
     }
 
@@ -1450,11 +1718,22 @@ impl WorldStreamer {
         geom: Arc<SurfaceGeometry>,
         events: &mut Vec<WorldEvent>,
     ) -> bool {
+        self.deliver_l0_visual_event_in_mode(coord, TerrainFieldMode::Full, geom, events)
+    }
+
+    pub(super) fn deliver_l0_visual_event_in_mode(
+        &mut self,
+        coord: ChunkCoord,
+        field_mode: TerrainFieldMode,
+        geom: Arc<SurfaceGeometry>,
+        events: &mut Vec<WorldEvent>,
+    ) -> bool {
         let lod = LodCoord::l0(coord);
         if self.is_delivered(lod) && !self.staged_meshes.contains_key(&lod) {
             if self.is_desired(lod) {
                 self.remove_stale_delivered(lod);
             }
+            self.delivered_lod_modes.insert(lod, field_mode);
             self.push_mesh_ready_event(lod, geom, events);
             return false;
         }
@@ -1464,15 +1743,17 @@ impl WorldStreamer {
             if !blocked {
                 self.staged_meshes.remove(&lod);
                 self.staged_lod_specs.remove(&lod);
+                self.staged_lod_modes.remove(&lod);
                 if self.is_desired(lod) {
                     self.remove_stale_delivered(lod);
                 }
                 self.insert_delivered(lod);
+                self.delivered_lod_modes.insert(lod, field_mode);
                 self.push_mesh_ready_event(lod, geom, events);
                 return false;
             }
         }
-        self.stage_l0_mesh(lod, geom);
+        self.stage_l0_mesh_in_mode(lod, field_mode, geom);
         true
     }
 
@@ -1635,6 +1916,17 @@ impl WorldStreamer {
                     self.cancel_l0_mesh(coord);
                     continue;
                 }
+                if !need_physics && self.is_l0_deep_interior_pruned(coord) {
+                    self.cancel_l0_mesh(coord);
+                    self.pruned_visual_l0.insert(coord);
+                    need_transition_flush |= self.deliver_l0_visual_event_in_mode(
+                        coord,
+                        TerrainFieldMode::default_macro_shell(),
+                        Arc::clone(&self.empty_geometry),
+                        events,
+                    );
+                    continue;
+                }
                 if !need_physics && visual_l0_budget == 0 {
                     continue;
                 }
@@ -1642,6 +1934,77 @@ impl WorldStreamer {
                 if fault_degraded && !need_visual {
                     self.cleanup_faulted_physics_demand(coord);
                     self.cancel_l0_mesh(coord);
+                    continue;
+                }
+
+                // 远景未编辑且含被封死深腹洞穴的 L0 区块直接走 MacroShell 表壳视觉构网（无需 3×3×3 供给闭包，绝不唤醒 cy=-2 废块）。
+                if !need_physics && !fault_degraded && self.use_l0_macro_shell_mesh(coord) {
+                    let shell_mode = TerrainFieldMode::default_macro_shell();
+                    if let Some(geom) = self.mesh_cache.get_l0_shell(coord, shell_mode) {
+                        self.cancel_l0_mesh(coord);
+                        need_transition_flush |=
+                            self.deliver_l0_visual_event_in_mode(coord, shell_mode, geom, events);
+                        continue;
+                    }
+                    if spawned_visual_l0 >= visual_l0_budget {
+                        break;
+                    }
+                    self.cancel_l0_mesh(coord);
+                    self.next_ticket += 1;
+                    let ticket = self.next_ticket;
+                    let input_rev = self.surface_input_rev(coord);
+                    self.in_flight_mesh.insert(
+                        coord,
+                        InFlightL0Mesh {
+                            ticket,
+                            input_rev,
+                            fault_degraded: false,
+                            field_mode: shell_mode,
+                            physics_producer: false,
+                        },
+                    );
+                    let generator = self.generator;
+                    let tx = self.done_tx.clone();
+                    streamer_pool().spawn(move || {
+                        let out = GEN_SCRATCH.with(|gen_cell| {
+                            MESH_SCRATCH.with(|mesh_cell| {
+                                let mut out = SurfaceGeometry::default();
+                                let mut build =
+                                    |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
+                                        generator.generate_lod_mesh_in_mode_into(
+                                            LodCoord::l0(coord),
+                                            shell_mode,
+                                            gs,
+                                            ms,
+                                            TransitionSpec::NONE,
+                                            &mut out,
+                                        );
+                                    };
+                                match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut()) {
+                                    (Ok(mut gs), Ok(mut ms)) => build(&mut gs, &mut ms),
+                                    _ => build(
+                                        &mut WorldgenScratch::default(),
+                                        &mut SurfaceScratch::default(),
+                                    ),
+                                }
+                                out
+                            })
+                        });
+                        let geometry = if out.is_empty() {
+                            None
+                        } else {
+                            Some(Arc::new(out))
+                        };
+                        let _ = tx.send(WorkerDone::Mesh {
+                            coord,
+                            ticket,
+                            input_rev,
+                            fault_degraded: false,
+                            field_mode: shell_mode,
+                            geometry,
+                        });
+                    });
+                    spawned_visual_l0 += 1;
                     continue;
                 }
 
@@ -1723,6 +2086,7 @@ impl WorldStreamer {
                         ticket,
                         input_rev,
                         fault_degraded,
+                        field_mode: TerrainFieldMode::Full,
                         physics_producer: need_physics,
                     },
                 );
@@ -1756,6 +2120,7 @@ impl WorldStreamer {
                         ticket,
                         input_rev,
                         fault_degraded,
+                        field_mode: TerrainFieldMode::Full,
                         geometry,
                     });
                     #[cfg(test)]
@@ -1805,10 +2170,14 @@ impl WorldStreamer {
             let refresh_rev = self.lod_overlay.refresh_rev(coord);
             let force_refresh = refresh_rev.is_some();
             let spec = self.lod_tree.transition_spec(coord);
+            let field_mode = self.desired_lod_field_mode(coord);
             let needs_spec_remesh =
                 self.is_delivered(coord) && self.delivered_lod_specs.get(&coord) != Some(&spec);
+            let needs_mode_remesh = self.is_delivered(coord)
+                && self.delivered_lod_modes.get(&coord) != Some(&field_mode);
             let has_current_staged = self.staged_meshes.contains_key(&coord)
                 && self.staged_lod_specs.get(&coord) == Some(&spec)
+                && self.staged_lod_modes.get(&coord) == Some(&field_mode)
                 && self.is_staged_lod_content_current(coord);
             if has_current_staged {
                 continue;
@@ -1816,10 +2185,28 @@ impl WorldStreamer {
             if force_refresh {
                 self.staged_meshes.remove(&coord);
                 self.staged_lod_specs.remove(&coord);
+                self.staged_lod_modes.remove(&coord);
                 self.staged_lod_refresh_revs.remove(&coord);
-            } else if (self.is_delivered(coord) && !needs_spec_remesh)
+            } else if (self.is_delivered(coord) && !needs_spec_remesh && !needs_mode_remesh)
                 || self.staged_meshes.contains_key(&coord)
             {
+                continue;
+            }
+            if !force_refresh
+                && !self.lod_overlay.has_dirty_in_node(coord)
+                && !self
+                    .generator
+                    .classify_lod_node_in_mode(coord, field_mode)
+                    .may_have_surface()
+            {
+                need_transition_flush |= self.deliver_lod_mesh(
+                    coord,
+                    spec,
+                    field_mode,
+                    refresh_rev,
+                    Arc::clone(&self.empty_geometry),
+                    events,
+                );
                 continue;
             }
             self.next_ticket += 1;
@@ -1830,6 +2217,7 @@ impl WorldStreamer {
                 InFlightLodMesh {
                     ticket,
                     spec,
+                    field_mode,
                     refresh_rev,
                     is_coarsening,
                 },
@@ -1851,10 +2239,11 @@ impl WorldStreamer {
                     MESH_SCRATCH.with(|mesh_cell| {
                         let mut out = SurfaceGeometry::default();
                         let build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
-                            LodOverlayJob::run_or_procedural(
+                            LodOverlayJob::run_or_procedural_in_mode(
                                 overlay_job,
                                 &generator,
                                 coord,
+                                field_mode,
                                 gs,
                                 ms,
                                 spec,
@@ -1881,6 +2270,7 @@ impl WorldStreamer {
                     coord,
                     ticket,
                     spec,
+                    field_mode,
                     geometry: payload,
                     faulted,
                 });
@@ -1922,6 +2312,7 @@ impl WorldStreamer {
     }
 
     pub(super) fn remove_delivered(&mut self, lod: LodCoord) -> bool {
+        self.delivered_lod_modes.remove(&lod);
         if lod.level > 0 {
             self.delivered_lod_specs.remove(&lod);
             self.delivered_non_empty_lod.remove(&lod);

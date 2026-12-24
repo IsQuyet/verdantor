@@ -67,7 +67,10 @@ pub use streamer::{
     ThreadBudget, VdbUndoError, WorldEvent, WorldStats, WorldStreamer, active_thread_budget,
     compute_thread_budget, world_worker_threads,
 };
-pub use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette, WorldgenScratch};
+pub use worldgen::{
+    DEFAULT_CAVE_MOUTH_DEPTH_VOXELS, MacroShellClass, TerrainConfig, TerrainFieldMode,
+    TerrainGenerator, TerrainPalette, WorldgenScratch,
+};
 
 #[doc(hidden)]
 pub use {serde, toml};

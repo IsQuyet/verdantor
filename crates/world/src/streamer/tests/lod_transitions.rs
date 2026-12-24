@@ -408,11 +408,15 @@ fn dynamic_transition_face_mask_remeshes_boundary_coarse_chunks_and_isolates_cac
     assert_ne!(old_spec, new_spec);
 
     // 验证 MeshLruCache 按 TransitionSpec 隔离：即使新掩码已写入缓存，查询其他掩码不得误命中。
-    let cached_new = streamer.mesh_cache.get(lod, new_spec);
+    let mode = streamer.desired_lod_field_mode(lod);
+    let cached_new = streamer.mesh_cache.get_in_mode(lod, new_spec, mode);
     assert!(cached_new.is_some(), "新 TransitionSpec 粗网格应已入缓存");
     let diff_spec = TransitionSpec::uniform(old_spec.faces ^ 0b0011_1111);
     assert!(
-        streamer.mesh_cache.get(lod, diff_spec).is_none(),
+        streamer
+            .mesh_cache
+            .get_in_mode(lod, diff_spec, mode)
+            .is_none(),
         "不同 TransitionSpec 不得命中错误掩码的缓存粗网格"
     );
 }
@@ -498,17 +502,22 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
     probe.wait_until_idle(&mut ev);
     let anc_spec = probe.lod_tree.transition_spec(anc);
 
+    let nb_mode = probe.desired_lod_field_mode(nb);
+    let anc_mode = probe.desired_lod_field_mode(anc);
     let nb_new_geom = probe
         .mesh_cache
-        .get(nb, new_nb_spec)
+        .get_in_mode(nb, new_nb_spec, nb_mode)
+        .or_else(|| probe.mesh_cache.get(nb, new_nb_spec))
         .expect("probe nb new_spec 必在缓存");
     let nb_old_geom = probe
         .mesh_cache
-        .get(nb, old_nb_spec)
+        .get_in_mode(nb, old_nb_spec, nb_mode)
+        .or_else(|| probe.mesh_cache.get(nb, old_nb_spec))
         .expect("probe nb old_spec 必在缓存");
     let anc_geom = probe
         .mesh_cache
-        .get(anc, anc_spec)
+        .get_in_mode(anc, anc_spec, anc_mode)
+        .or_else(|| probe.mesh_cache.get(anc, anc_spec))
         .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
 
     let verify_step_atomic = |mut streamer: WorldStreamer,
@@ -530,6 +539,9 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
             } else {
                 Arc::clone(&nb_old_geom)
             };
+            streamer
+                .mesh_cache
+                .insert_in_mode(nb, target_spec, nb_mode, Arc::clone(&target_geom));
             streamer.mesh_cache.insert(nb, target_spec, target_geom);
         }
         if cache_side_other {
@@ -537,8 +549,16 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
                 for (c, g) in &anc_l0_geoms {
                     let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
                     streamer.mesh_cache.insert_l0(c.coord, stamp, Arc::clone(g));
+                    streamer.mesh_cache.insert_l0_shell(
+                        c.coord,
+                        crate::worldgen::TerrainFieldMode::default_macro_shell(),
+                        Arc::clone(g),
+                    );
                 }
             } else {
+                streamer
+                    .mesh_cache
+                    .insert_in_mode(anc, anc_spec, anc_mode, Arc::clone(&anc_geom));
                 streamer
                     .mesh_cache
                     .insert(anc, anc_spec, Arc::clone(&anc_geom));
@@ -1143,25 +1163,41 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
     let (pose_coarse, pose_fine, anc, nb, new_nb_spec) =
         scenario.expect("必须能找到含非空 L0 子块的 L1->L0 细化场景");
 
-    let anc_l0_geoms: Vec<(LodCoord, Arc<SurfaceGeometry>)> = probe
+    let desired_l0s: Vec<LodCoord> = probe
         .lod_tree
         .desired()
         .iter()
         .copied()
         .filter(|lod| lod.level == 0)
+        .collect();
+    let anc_l0_geoms: Vec<(LodCoord, Arc<SurfaceGeometry>)> = desired_l0s
+        .into_iter()
         .filter_map(|c| {
             probe
                 .shared_l0_geometry(c.coord)
-                .map(|g| (c, Arc::clone(g)))
+                .map(Arc::clone)
+                .or_else(|| {
+                    probe.mesh_cache.get_l0_shell(
+                        c.coord,
+                        crate::worldgen::TerrainFieldMode::default_macro_shell(),
+                    )
+                })
+                .map(|g| (c, g))
         })
         .collect();
-    let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = probe
+    let delivered_specs: Vec<(LodCoord, TransitionSpec)> = probe
         .delivered_lod_specs
         .iter()
-        .map(|(&lod, &spec)| {
+        .map(|(&lod, &spec)| (lod, spec))
+        .collect();
+    let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = delivered_specs
+        .into_iter()
+        .map(|(lod, spec)| {
+            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .mesh_cache
-                .get(lod, spec)
+                .get_in_mode(lod, spec, mode)
+                .or_else(|| probe.mesh_cache.get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -1180,10 +1216,21 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
         if !streamer.is_delivered(*c) {
             let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
             streamer.mesh_cache.insert_l0(c.coord, stamp, Arc::clone(g));
+            streamer.mesh_cache.insert_l0_shell(
+                c.coord,
+                crate::worldgen::TerrainFieldMode::default_macro_shell(),
+                Arc::clone(g),
+            );
         }
     }
     for (lod, spec, geom) in fine_lod_geoms {
         if !streamer.is_delivered(lod) || streamer.delivered_lod_specs.get(&lod) != Some(&spec) {
+            streamer.mesh_cache.insert_in_mode(
+                lod,
+                spec,
+                crate::worldgen::TerrainFieldMode::default_macro_shell(),
+                Arc::clone(&geom),
+            );
             streamer.mesh_cache.insert(lod, spec, geom);
         }
     }
@@ -1385,25 +1432,41 @@ fn rollback_pending_mesh_swap_preserves_l1_neighbor_edit_refresh_geometry() {
     let (pose_coarse, pose_fine, anc, nb, dir, new_nb_spec) =
         scenario.expect("必须能找到含接壤冷 L0 子块的 L1->L0 细化场景");
 
-    let anc_l0_geoms: Vec<(LodCoord, Arc<SurfaceGeometry>)> = probe
+    let desired_l0s: Vec<LodCoord> = probe
         .lod_tree
         .desired()
         .iter()
         .copied()
         .filter(|lod| lod.level == 0)
+        .collect();
+    let anc_l0_geoms: Vec<(LodCoord, Arc<SurfaceGeometry>)> = desired_l0s
+        .into_iter()
         .filter_map(|c| {
             probe
                 .shared_l0_geometry(c.coord)
-                .map(|g| (c, Arc::clone(g)))
+                .map(Arc::clone)
+                .or_else(|| {
+                    probe.mesh_cache.get_l0_shell(
+                        c.coord,
+                        crate::worldgen::TerrainFieldMode::default_macro_shell(),
+                    )
+                })
+                .map(|g| (c, g))
         })
         .collect();
-    let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = probe
+    let delivered_specs: Vec<(LodCoord, TransitionSpec)> = probe
         .delivered_lod_specs
         .iter()
-        .map(|(&lod, &spec)| {
+        .map(|(&lod, &spec)| (lod, spec))
+        .collect();
+    let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = delivered_specs
+        .into_iter()
+        .map(|(lod, spec)| {
+            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .mesh_cache
-                .get(lod, spec)
+                .get_in_mode(lod, spec, mode)
+                .or_else(|| probe.mesh_cache.get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -1421,10 +1484,21 @@ fn rollback_pending_mesh_swap_preserves_l1_neighbor_edit_refresh_geometry() {
         if !streamer.is_delivered(*c) {
             let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
             streamer.mesh_cache.insert_l0(c.coord, stamp, Arc::clone(g));
+            streamer.mesh_cache.insert_l0_shell(
+                c.coord,
+                crate::worldgen::TerrainFieldMode::default_macro_shell(),
+                Arc::clone(g),
+            );
         }
     }
     for (lod, spec, geom) in fine_lod_geoms {
         if !streamer.is_delivered(lod) || streamer.delivered_lod_specs.get(&lod) != Some(&spec) {
+            streamer.mesh_cache.insert_in_mode(
+                lod,
+                spec,
+                crate::worldgen::TerrainFieldMode::default_macro_shell(),
+                Arc::clone(&geom),
+            );
             streamer.mesh_cache.insert(lod, spec, geom);
         }
     }

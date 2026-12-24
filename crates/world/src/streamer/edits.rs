@@ -797,15 +797,20 @@ impl WorldStreamer {
         let swap_affected = self.invalidate_dirty_l0_pending_and_detached(&dirty_set);
         let dispatch_after_refresh = self.record_dirty_l0_chunks(&modified_chunks, edited_voxels);
 
-        // 先完成视图切面协调（含冷块首次变脏拆入 L0），再物化落入视觉 L0 的变更块及其必需光照邻域。
+        // 先完成视图切面协调（含冷块首次变脏拆入 L0），再物化落入视觉 L0 的变更块及其必需发光邻域。
         let mut visual_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         for (coord, chunk) in &modified_chunks {
+            self.dirty_sky_col_blocked.remove(coord);
+            self.pruned_visual_l0.remove(coord);
             if self.chunks.contains_key(coord) {
                 visual_modified.push((*coord, Arc::clone(chunk)));
             } else if self.is_visual_l0_target(*coord) {
                 self.insert_chunk(*coord, Arc::clone(chunk));
                 self.wake_waiting_l0_meshes_for_data(*coord);
                 visual_modified.push((*coord, Arc::clone(chunk)));
+            } else if self.light.has_column_below(*coord) {
+                // 非视觉 L0 远端编辑（如挖穿山顶或高空封顶）仍须刷新下方已驻留光照列的天光基线。
+                self.pending_light_dirty.push(*coord);
             }
         }
 
@@ -827,28 +832,20 @@ impl WorldStreamer {
                 })
             };
             let mut emissive_centers: Vec<ChunkCoord> = Vec::new();
-            let mut sky_cols: HashMap<(i64, i64), i64> = HashMap::new();
             for (coord, summary) in summaries {
                 let needs_rgb_neighbors =
                     summary.has_emitters() || self.light.chunk_has_rgb_or_emitters(coord);
-                let needs_sky_roof = !summary.is_all_opaque();
                 if self.light.upsert_summary(coord, summary) {
                     self.pending_light_dirty.push(coord);
                 }
                 if needs_rgb_neighbors {
                     emissive_centers.push(coord);
                 }
-                if needs_sky_roof {
-                    sky_cols
-                        .entry((coord.x, coord.z))
-                        .and_modify(|min_y| *min_y = (*min_y).min(coord.y))
-                        .or_insert(coord.y);
-                }
             }
 
             // 仅当变更块涉及发光体或既有 RGB 光照时，提前物化其未加载期望 L0 3×3×3 邻域，
-            // 避免非发光编辑强行把冷邻块拖入 chunks，同时确保冷启动边界发光块点光直达邻块；
-            // 新物化的非全不透明邻块须并入 `sky_cols`，避免其上方 dy>=2 地表封顶未物化导致天光泄漏。
+            // 确保冷启动边界发光块点光直达邻块；天光列顶遮挡已由真 3D 宏壳与 VDB 摘要权威解耦，
+            // 彻底移除向上同步批量物化最多 +64 块的 `sky_cols` 补丁。
             for coord in emissive_centers {
                 for dz in -1_i64..=1 {
                     for dy in -1_i64..=1 {
@@ -856,33 +853,10 @@ impl WorldStreamer {
                             if dx == 0 && dy == 0 && dz == 0 {
                                 continue;
                             }
-                            if let Some(nb) = coord.offset(dx, dy, dz)
-                                && self.materialize_desired_l0_chunk_for_edit(nb)
-                            {
-                                sky_cols
-                                    .entry((nb.x, nb.z))
-                                    .and_modify(|min_y| *min_y = (*min_y).min(nb.y))
-                                    .or_insert(nb.y);
+                            if let Some(nb) = coord.offset(dx, dy, dz) {
+                                let _ = self.materialize_desired_l0_chunk_for_edit(nb);
                             }
                         }
-                    }
-                }
-            }
-            if !sky_cols.is_empty()
-                && let Some((_, max_ry)) = self.lod_tree.root_y_span()
-            {
-                let top_bound = (i128::from(max_ry) + 1) << self.config.max_lod;
-                for ((cx, cz), min_y) in sky_cols {
-                    let max_y = top_bound
-                        .min(i128::from(min_y) + 64)
-                        .min(i128::from(i64::MAX)) as i64;
-                    let mut cy = min_y.saturating_add(1);
-                    while cy <= max_y {
-                        self.materialize_desired_l0_chunk_for_edit(ChunkCoord::new(cx, cy, cz));
-                        if cy == i64::MAX {
-                            break;
-                        }
-                        cy += 1;
                     }
                 }
             }
@@ -894,9 +868,9 @@ impl WorldStreamer {
             dispatch_after_refresh,
         );
 
-        // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，避免冷启动漏推邻块点光或深岩暗瓦片。
+        // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，通过宏壳 + VDB 权威列顶遮挡保证 0 漏光。
         let light_seeds = std::mem::take(&mut self.pending_light_dirty);
-        let light_changed = self.light.relight_dirty(&light_seeds);
+        let light_changed = self.relight_dirty_chunks(&light_seeds);
         let updated_lights = self.collect_light_tile_updates(&light_seeds, &light_changed);
 
         EditOutcome {
@@ -1414,6 +1388,7 @@ impl WorldStreamer {
             && self.chunk_matches_uniform_baseline(coord, chunk)
         {
             self.active_dirty_l0.remove(&coord);
+            self.dirty_sky_col_blocked.remove(&coord);
             let _ = self
                 .lod_overlay
                 .remove_dirty_coord(coord, self.config.max_lod);
@@ -1508,6 +1483,7 @@ impl WorldStreamer {
             self.in_flight_lod.remove(&lod);
             if self.staged_meshes.remove(&lod).is_some() {
                 self.staged_lod_specs.remove(&lod);
+                self.staged_lod_modes.remove(&lod);
                 self.staged_lod_refresh_revs.remove(&lod);
             }
             let _ = self

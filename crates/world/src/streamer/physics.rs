@@ -55,6 +55,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(super) fn add_physics_hold(&mut self, coord: ChunkCoord, mask: u8) {
+        self.pruned_visual_l0.remove(&coord);
         *self.physics_l0_demand.entry(coord).or_insert(0) |= mask;
     }
 
@@ -74,7 +75,10 @@ impl WorldStreamer {
 
         let expected = L0GeometryStamp::new(self.surface_input_rev(coord));
         if let Some(&in_flight) = self.in_flight_mesh.get(&coord) {
-            if in_flight.input_rev == expected.input_rev && !in_flight.fault_degraded {
+            if in_flight.input_rev == expected.input_rev
+                && !in_flight.fault_degraded
+                && in_flight.field_mode == crate::worldgen::TerrainFieldMode::Full
+            {
                 return AabbCollisionReadiness::Loading;
             }
             self.in_flight_mesh.remove(&coord);
@@ -660,6 +664,19 @@ impl WorldStreamer {
 
     /// 校验暂存在 `staged_meshes` 中的 `L0` 网格在放行前是否仍未因编辑或故障而过期。
     pub(super) fn is_staged_l0_valid(&self, coord: ChunkCoord) -> bool {
+        if self.pruned_visual_l0.contains(&coord) {
+            return self.is_l0_deep_interior_pruned(coord);
+        }
+        let lod = LodCoord::l0(coord);
+        if let Some(&mode @ crate::worldgen::TerrainFieldMode::MacroShell { .. }) =
+            self.staged_lod_modes.get(&lod)
+        {
+            return self.desired_lod_field_mode(lod) == mode
+                && self.use_l0_macro_shell_mesh(coord)
+                && !self.needs_mesh.contains(&coord)
+                && !self.ready_mesh.contains(&coord)
+                && !self.in_flight_mesh.contains_key(&coord);
+        }
         let current_visual = if self.neighborhood_faulted_mask(coord) != 0 {
             self.fault_degraded_visual_revs.get(&coord) == Some(&self.surface_input_rev(coord))
         } else {

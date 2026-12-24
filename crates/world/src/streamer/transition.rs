@@ -809,7 +809,8 @@ impl WorldStreamer {
                             requeued_lod = true;
                         }
                     } else if !self.in_flight_lod.contains_key(&lod) {
-                        self.stage_lod_mesh(lod, spec, None, geom);
+                        let mode = self.desired_lod_field_mode(lod);
+                        self.stage_lod_mesh_in_mode(lod, spec, mode, None, geom);
                     }
                 }
                 continue;
@@ -820,6 +821,7 @@ impl WorldStreamer {
             } else {
                 None
             };
+            let prev_mode = self.delivered_lod_modes.get(&lod).copied();
             let _ = self.remove_delivered(lod);
             self.remove_stale_delivered(lod);
             rolled_back_lods.insert(lod);
@@ -855,20 +857,26 @@ impl WorldStreamer {
                         }
                     }
                 } else {
-                    self.stage_l0_mesh(lod, geom);
+                    self.stage_l0_mesh_in_mode(
+                        lod,
+                        prev_mode.unwrap_or(crate::worldgen::TerrainFieldMode::Full),
+                        geom,
+                    );
                 }
             } else {
                 let spec = prev_spec.unwrap_or_else(|| self.lod_tree.transition_spec(lod));
                 if self.lod_overlay.has_refresh(lod) {
                     self.staged_meshes.remove(&lod);
                     self.staged_lod_specs.remove(&lod);
+                    self.staged_lod_modes.remove(&lod);
                     self.staged_lod_refresh_revs.remove(&lod);
                     if !self.in_flight_lod.contains_key(&lod) && !self.pending_lod.contains(lod) {
                         self.enqueue_pending_lod(lod, self.focus_chunk, false);
                         requeued_lod = true;
                     }
                 } else if !self.in_flight_lod.contains_key(&lod) {
-                    self.stage_lod_mesh(lod, spec, None, geom);
+                    let mode = prev_mode.unwrap_or_else(|| self.desired_lod_field_mode(lod));
+                    self.stage_lod_mesh_in_mode(lod, spec, mode, None, geom);
                 }
             }
         }
@@ -948,12 +956,23 @@ impl WorldStreamer {
     }
 
     pub(super) fn stage_l0_mesh(&mut self, lod: LodCoord, geom: Arc<SurfaceGeometry>) {
+        self.stage_l0_mesh_in_mode(lod, crate::worldgen::TerrainFieldMode::Full, geom);
+    }
+
+    pub(super) fn stage_l0_mesh_in_mode(
+        &mut self,
+        lod: LodCoord,
+        field_mode: crate::worldgen::TerrainFieldMode,
+        geom: Arc<SurfaceGeometry>,
+    ) {
         debug_assert_eq!(lod.level, 0);
         self.staged_meshes.insert(lod, geom);
         self.staged_lod_specs.remove(&lod);
+        self.staged_lod_modes.insert(lod, field_mode);
         self.on_mesh_staged(lod);
     }
 
+    #[cfg(test)]
     pub(super) fn stage_lod_mesh(
         &mut self,
         lod: LodCoord,
@@ -961,9 +980,22 @@ impl WorldStreamer {
         refresh_rev: Option<u64>,
         geom: Arc<SurfaceGeometry>,
     ) {
+        let mode = self.desired_lod_field_mode(lod);
+        self.stage_lod_mesh_in_mode(lod, spec, mode, refresh_rev, geom);
+    }
+
+    pub(super) fn stage_lod_mesh_in_mode(
+        &mut self,
+        lod: LodCoord,
+        spec: TransitionSpec,
+        field_mode: crate::worldgen::TerrainFieldMode,
+        refresh_rev: Option<u64>,
+        geom: Arc<SurfaceGeometry>,
+    ) {
         debug_assert!(lod.level > 0);
         self.staged_meshes.insert(lod, geom);
         self.staged_lod_specs.insert(lod, spec);
+        self.staged_lod_modes.insert(lod, field_mode);
         if let Some(rev) = refresh_rev {
             self.staged_lod_refresh_revs.insert(lod, rev);
         } else {
@@ -1291,17 +1323,22 @@ impl WorldStreamer {
                 TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
                     if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
                         self.staged_meshes.remove(&lod);
+                        self.staged_lod_modes.remove(&lod);
                         self.release_visual_l0_geometry(lod.coord);
                         continue;
                     }
                     if let Some(geom) = self.staged_meshes.remove(&lod) {
                         let staged_spec = self.staged_lod_specs.remove(&lod);
+                        let staged_mode = self.staged_lod_modes.remove(&lod);
                         let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
                         self.remove_stale_delivered(lod);
                         self.insert_delivered(lod);
                         if let Some(spec) = staged_spec {
                             self.delivered_lod_specs.insert(lod, spec);
                             let _ = self.sync_pending_spec_update(lod);
+                        }
+                        if let Some(mode) = staged_mode {
+                            self.delivered_lod_modes.insert(lod, mode);
                         }
                         if lod.level > 0 {
                             self.lod_overlay
@@ -2291,17 +2328,22 @@ impl WorldStreamer {
         if self.is_desired(lod) {
             if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
                 self.staged_meshes.remove(&lod);
+                self.staged_lod_modes.remove(&lod);
                 self.release_visual_l0_geometry(lod.coord);
                 return;
             }
             if let Some(geom) = self.staged_meshes.remove(&lod) {
                 let staged_spec = self.staged_lod_specs.remove(&lod);
+                let staged_mode = self.staged_lod_modes.remove(&lod);
                 let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
                 self.remove_stale_delivered(lod);
                 self.insert_delivered(lod);
                 if let Some(spec) = staged_spec {
                     self.delivered_lod_specs.insert(lod, spec);
                     let _ = self.sync_pending_spec_update(lod);
+                }
+                if let Some(mode) = staged_mode {
+                    self.delivered_lod_modes.insert(lod, mode);
                 }
                 if lod.level > 0 {
                     self.lod_overlay

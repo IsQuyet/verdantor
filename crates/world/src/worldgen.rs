@@ -142,6 +142,103 @@ const CAVE_MAX_REL_Y: f32 = -6.0;
 const CAVE_THRESHOLD: f32 = 0.022;
 const CAVE_DIST_SCALE: f32 = 52.0;
 
+/// 默认浅表洞口窄带埋深（体素；`24` 体素 = `12.0m`）。
+///
+/// 密度编码饱和半宽为 `2.0` 体素，因此在距真 3D 宏壳外表面 `0..11.0m` 埋深内，
+/// 表壳场 `F_shell` 与完整场 `F_full` 逐位完全一致，完整保留可见洞口与浅层凹陷；
+/// 在 `11.0..12.0m` 埋深处通过宏壳有符号距离平滑封为水密实岩后壁，深腹跳过洞穴噪声。
+pub const DEFAULT_CAVE_MOUTH_DEPTH_VOXELS: u16 = 24;
+
+/// 消费方无关的真 3D 宏壳（Macro Shell）保守区域分类结果。
+///
+/// 将“宏壳外表面与 3D 埋深”和“内部洞穴网络”显式解耦为真 3D 场语义（不假设 2D 高度图，
+/// 兼容未来真 3D 悬崖、浮岛与巨型洞窟扩展），供 `LodTree`、天光列顶遮挡以及未来粗光照剪裁图等
+/// 下游消费方统一查询，不把特定消费方策略写死在地形生成器内。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MacroShellClass {
+    /// 区域（含可选构网边带）严格位于宏壳之外且全为均匀空气。
+    OutsideAir,
+    /// 区域（含可选构网边带）严格位于宏壳之外且全为均匀水体。
+    OutsideWater,
+    /// 区域可能触及宏壳外表面或海面。
+    SurfaceBand,
+    /// 区域严格埋藏于宏壳实体内部，任意采样点到宏壳外表面的 3D 保守最小埋深不小于
+    /// `min_burial_voxels`（体素，>= 0，1 体素 = 0.5m）。
+    DeepInterior { min_burial_voxels: f32 },
+}
+
+impl MacroShellClass {
+    #[inline]
+    #[must_use]
+    pub const fn is_outside_air(self) -> bool {
+        matches!(self, Self::OutsideAir)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_outside_water(self) -> bool {
+        matches!(self, Self::OutsideWater)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_surface_band(self) -> bool {
+        matches!(self, Self::SurfaceBand)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_deep_interior(self) -> bool {
+        matches!(self, Self::DeepInterior { .. })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn min_burial_voxels(self) -> Option<f32> {
+        match self {
+            Self::DeepInterior { min_burial_voxels } => Some(min_burial_voxels),
+            Self::OutsideAir | Self::OutsideWater | Self::SurfaceBand => None,
+        }
+    }
+}
+
+/// 地形场求值域：显式区分完整内部洞穴场（`F_full`）与深腹封洞宏壳场（`F_shell`）。
+///
+/// 同一求值域内全层 `L0..=L4` 共享逐格位级一致的有效 L0 符号与 1:2 过渡二分，保证严格 0 开放边水密。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TerrainFieldMode {
+    /// 完整权威场（`F_full`）：宏壳外表面 + 全深度内部洞穴网络（用于玩家近身完整域、物理碰撞与 VDB 脏块区）。
+    #[default]
+    Full,
+    /// 远景宏壳表壳场（`F_shell`）：宏壳外表面 + 埋深 `<= cave_mouth_depth_voxels` 的浅表洞口窄带；
+    /// 凡 3D 宏壳有符号距离 `d_macro < -cave_mouth_depth_voxels` 的深腹区域封为实心岩并跳过洞穴噪声。
+    MacroShell { cave_mouth_depth_voxels: u16 },
+}
+
+impl TerrainFieldMode {
+    /// 返回默认浅表洞口窄带宽度（`DEFAULT_CAVE_MOUTH_DEPTH_VOXELS`）的宏壳表壳场模式。
+    #[inline]
+    #[must_use]
+    pub const fn default_macro_shell() -> Self {
+        Self::MacroShell {
+            cave_mouth_depth_voxels: DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
+        }
+    }
+}
+
+/// 计算指定场求值域下当前点的有效洞穴上界（返回 `None` 表示深腹已饱和封死为实心岩，可跳过洞穴噪声求值）。
+#[inline]
+fn cave_cap_for_mode(terrain_dist: f32, rel_y: f32, mode: TerrainFieldMode) -> Option<f32> {
+    let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
+    let cap = match mode {
+        TerrainFieldMode::Full => roof_cap,
+        TerrainFieldMode::MacroShell {
+            cave_mouth_depth_voxels,
+        } => roof_cap.min(f32::from(cave_mouth_depth_voxels) + terrain_dist),
+    };
+    if cap > -2.5 { Some(cap) } else { None }
+}
+
 #[derive(Clone, Copy)]
 struct HeightOctave {
     shift: u8,
@@ -254,19 +351,27 @@ struct CaveGridMeta {
     nz: usize,
 }
 
-/// 轻量栈上程序化 L0 采样器（含 1-slot 高度列与 1-slot 4×4×4 洞穴格缓存，与 `sample_l0_voxel` 逐位一致）。
+/// 轻量栈上程序化 L0 采样器（含 1-slot 高度列与 1-slot 4×4×4 洞穴格缓存，与 `sample_l0_voxel_in_mode` 逐位一致）。
 pub(crate) struct ProceduralL0Sampler<'a> {
     generator: &'a TerrainGenerator,
+    mode: TerrainFieldMode,
     cached_col: Option<(i128, i128, f32, f32)>,
     cave_grid: Option<CaveGridView<'a>>,
     cached_cave_cell: Option<([i128; 3], [f32; 8])>,
 }
 
 impl<'a> ProceduralL0Sampler<'a> {
+    #[cfg(test)]
     #[inline]
     pub(crate) fn new(generator: &'a TerrainGenerator) -> Self {
+        Self::new_in_mode(generator, TerrainFieldMode::Full)
+    }
+
+    #[inline]
+    pub(crate) fn new_in_mode(generator: &'a TerrainGenerator, mode: TerrainFieldMode) -> Self {
         Self {
             generator,
+            mode,
             cached_col: None,
             cave_grid: None,
             cached_cave_cell: None,
@@ -274,12 +379,14 @@ impl<'a> ProceduralL0Sampler<'a> {
     }
 
     #[inline]
-    fn with_cave_grid(
+    fn with_cave_grid_in_mode(
         generator: &'a TerrainGenerator,
+        mode: TerrainFieldMode,
         cave_grid: Option<CaveGridView<'a>>,
     ) -> Self {
         Self {
             generator,
+            mode,
             cached_col: None,
             cave_grid,
             cached_cave_cell: None,
@@ -291,7 +398,17 @@ impl<'a> ProceduralL0Sampler<'a> {
         let base_i = i128::from(self.generator.config.base_height);
         let sea_i = i128::from(self.generator.config.sea_level);
         let rel_y = (wy - base_i) as f32 + 0.5;
-        let deep_below = rel_y <= -self.generator.max_relief - 4.0 * self.generator.max_normalizer;
+        let deep_rock_margin = match self.mode {
+            TerrainFieldMode::Full => 4.0 * self.generator.max_normalizer,
+            TerrainFieldMode::MacroShell {
+                cave_mouth_depth_voxels,
+            } => (f32::from(cave_mouth_depth_voxels) + 4.0) * self.generator.max_normalizer,
+        };
+        let deep_below = rel_y <= -self.generator.max_relief - deep_rock_margin;
+
+        if deep_below && matches!(self.mode, TerrainFieldMode::MacroShell { .. }) {
+            return NaturalSample::from_density(0, self.generator.nz.rock);
+        }
 
         let (terrain_dist, inv_norm) = if deep_below {
             (-4.0_f32, 1.0_f32)
@@ -310,10 +427,9 @@ impl<'a> ProceduralL0Sampler<'a> {
         let mut dist = terrain_dist;
         let in_cave_y =
             self.generator.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
-        if in_cave_y {
+        if in_cave_y && let Some(cap) = cave_cap_for_mode(terrain_dist, rel_y, self.mode) {
             let cave_dist = self.eval_cave_cached(wx, wy, wz);
-            let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
-            dist = dist.max(cave_dist.min(roof_cap));
+            dist = dist.max(cave_dist.min(cap));
         }
 
         let density = encode_distance_f32(dist);
@@ -481,11 +597,22 @@ impl TerrainGenerator {
         self.generate_chunk_with(coord, &mut scratch)
     }
 
-    /// 复用工作缓冲生成确定性 32³ Chunk。
+    /// 复用工作缓冲生成确定性 32³ Chunk（完整权威场 `TerrainFieldMode::Full`）。
     #[must_use]
     pub fn generate_chunk_with(
         &self,
         coord: ChunkCoord,
+        scratch: &mut WorldgenScratch,
+    ) -> ChunkData {
+        self.generate_chunk_in_mode_with(coord, TerrainFieldMode::Full, scratch)
+    }
+
+    /// 按指定场求值域（`Full` 或 `MacroShell`）复用工作缓冲生成确定性 32³ Chunk。
+    #[must_use]
+    pub fn generate_chunk_in_mode_with(
+        &self,
+        coord: ChunkCoord,
+        mode: TerrainFieldMode,
         scratch: &mut WorldgenScratch,
     ) -> ChunkData {
         let Some([ox, oy, oz]) = coord.origin_voxel() else {
@@ -504,7 +631,18 @@ impl TerrainGenerator {
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
-        let deep_below_surface = rel_max_y <= -self.max_relief - 4.0 * self.max_normalizer;
+        let rock_depth_voxels = match mode {
+            TerrainFieldMode::Full => 4.0,
+            TerrainFieldMode::MacroShell {
+                cave_mouth_depth_voxels,
+            } => f32::from(cave_mouth_depth_voxels) + 4.0,
+        };
+        let deep_below_surface =
+            rel_max_y <= -self.max_relief - rock_depth_voxels * self.max_normalizer;
+        if deep_below_surface && matches!(mode, TerrainFieldMode::MacroShell { .. }) {
+            return ChunkData::uniform(self.rock_sample());
+        }
+
         let (min_rel_h, max_rel_h, max_norm) = if deep_below_surface {
             (-self.max_relief, self.max_relief, self.max_normalizer)
         } else {
@@ -521,8 +659,10 @@ impl TerrainGenerator {
             }
         }
 
-        // 局部地表远高于当前块且不在洞穴层：O(1) 深岩快路径。
-        if !in_cave_band && (deep_below_surface || rel_max_y <= min_rel_h - 4.0 * max_norm) {
+        // 局部地表远高于当前块：无洞穴或 MacroShell 深腹超过洞口窄带时 O(1) 深岩快路径。
+        if (!in_cave_band || matches!(mode, TerrainFieldMode::MacroShell { .. }))
+            && (deep_below_surface || rel_max_y <= min_rel_h - rock_depth_voxels * max_norm)
+        {
             return ChunkData::uniform(self.rock_sample());
         }
 
@@ -533,7 +673,7 @@ impl TerrainGenerator {
                 if c_max <= -2.2 {
                     return ChunkData::uniform(self.rock_sample());
                 }
-                if c_min >= 2.2 {
+                if c_min >= 2.2 && matches!(mode, TerrainFieldMode::Full) {
                     return ChunkData::uniform(VoxelSample::AIR);
                 }
             }
@@ -575,11 +715,13 @@ impl TerrainGenerator {
             let terrain_dist = (rel_y - rel_h) * inv_norm;
 
             let mut dist = terrain_dist;
-            if cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y) {
+            if cave_active
+                && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y)
+                && let Some(cap) = cave_cap_for_mode(terrain_dist, rel_y, mode)
+            {
                 let cave_dist =
                     sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
-                let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
-                dist = dist.max(cave_dist.min(roof_cap));
+                dist = dist.max(cave_dist.min(cap));
             }
 
             let density = encode_distance_f32(dist);
@@ -613,20 +755,38 @@ impl TerrainGenerator {
         surf_scratch: &mut SurfaceScratch,
     ) -> bool {
         !matches!(
-            self.fill_lod_halo_impl(lod, scratch, surf_scratch, false, false)
-                .0,
+            self.fill_lod_halo_impl(
+                lod,
+                TerrainFieldMode::Full,
+                scratch,
+                surf_scratch,
+                false,
+                false
+            )
+            .0,
             LodHaloFill::EmptyNoBuffers | LodHaloFill::EmptyWithBuffers(_)
         )
     }
 
     /// 始终将 36³ 密度与材料边带填充为确定性程序化有效 L0 基线（即使处于纯天空/深岩早退区也会写入均匀值，供稀疏脏块覆写）。
+    #[cfg(test)]
     pub(crate) fn fill_lod_halo_full(
         &self,
         lod: LodCoord,
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
     ) {
-        let _ = self.fill_lod_halo_impl(lod, scratch, surf_scratch, true, false);
+        self.fill_lod_halo_full_in_mode(lod, TerrainFieldMode::Full, scratch, surf_scratch);
+    }
+
+    pub(crate) fn fill_lod_halo_full_in_mode(
+        &self,
+        lod: LodCoord,
+        mode: TerrainFieldMode,
+        scratch: &mut WorldgenScratch,
+        surf_scratch: &mut SurfaceScratch,
+    ) {
+        let _ = self.fill_lod_halo_impl(lod, mode, scratch, surf_scratch, true, false);
     }
 
     /// 统一填充 `L0..=L4` 的 `36³` 共享有效 L0 符号边带（彻底移除 27-tap 滤波与 `73³` 半步长滚动缓冲）。
@@ -636,6 +796,7 @@ impl TerrainGenerator {
     fn fill_lod_halo_impl(
         &self,
         lod: LodCoord,
+        mode: TerrainFieldMode,
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         fill_uniform: bool,
@@ -669,15 +830,24 @@ impl TerrainGenerator {
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
         let mat_rock = self.palette.rock;
+        let rock_depth_voxels = match mode {
+            TerrainFieldMode::Full => 4.0,
+            TerrainFieldMode::MacroShell {
+                cave_mouth_depth_voxels,
+            } => f32::from(cave_mouth_depth_voxels) + 4.0,
+        };
         let rock_margin = 4.0 * self.max_normalizer;
+        let mode_rock_margin = rock_depth_voxels * self.max_normalizer;
         let air_margin = 2.5 * self.max_normalizer;
 
         // 1. 解析全局高度早退：全部采用相对 base_height 的 i128 差值，消除大绝对高度下 f32 舍入失真。
         if rel_min_y >= self.max_relief + air_margin {
             return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
         }
-        let deep_below_surface = rel_max_y <= -self.max_relief - rock_margin;
-        if !in_cave_band && deep_below_surface {
+        let deep_below_surface = rel_max_y <= -self.max_relief - mode_rock_margin;
+        if (!in_cave_band || matches!(mode, TerrainFieldMode::MacroShell { .. }))
+            && deep_below_surface
+        {
             return fill_uniform_state(surf_scratch, 0, mat_rock);
         }
 
@@ -690,18 +860,20 @@ impl TerrainGenerator {
         } else {
             0.0
         };
-        let (min_rel_h, _max_rel_h) = if deep_below_surface {
-            (-self.max_relief, self.max_relief)
+        let (min_rel_h, _max_rel_h, local_max_norm) = if deep_below_surface {
+            (-self.max_relief, self.max_relief, self.max_normalizer)
         } else {
             let (min_rel_h, max_rel_h, max_norm) = self
                 .eval_height_columns_grid(halo_ox, halo_oz, step, half_voxel, FIELD_EDGE, scratch);
             if rel_min_y >= max_rel_h + 2.5 * max_norm + sub_margin {
                 return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
             }
-            if !in_cave_band && rel_max_y <= min_rel_h - 4.0 * max_norm - sub_margin {
+            if (!in_cave_band || matches!(mode, TerrainFieldMode::MacroShell { .. }))
+                && rel_max_y <= min_rel_h - rock_depth_voxels * max_norm - sub_margin
+            {
                 return fill_uniform_state(surf_scratch, 0, mat_rock);
             }
-            (min_rel_h, max_rel_h)
+            (min_rel_h, max_rel_h, max_norm)
         };
 
         // 3. 洞穴网格预处理：
@@ -710,7 +882,19 @@ impl TerrainGenerator {
         let mut cave_active = false;
         let mut cave_meta: Option<CaveGridMeta> = None;
         if in_cave_band {
-            let cave_y_lo = base_i + CAVE_MIN_REL_Y.floor() as i128 - 1;
+            let mut cave_y_lo = base_i + CAVE_MIN_REL_Y.floor() as i128 - 1;
+            if let TerrainFieldMode::MacroShell {
+                cave_mouth_depth_voxels,
+            } = mode
+            {
+                // MacroShell 模式下低于 `min_rel_h - (mouth_depth + 3.0) * local_max_norm` 的体素必为纯实心岩，
+                // 跳过其 L0/L1 洞穴子网格采样。
+                let shell_floor = base_i
+                    + (min_rel_h - (f32::from(cave_mouth_depth_voxels) + 3.0) * local_max_norm)
+                        .floor() as i128
+                    - 1;
+                cave_y_lo = cave_y_lo.max(shell_floor);
+            }
             let cave_y_hi = base_i + CAVE_MAX_REL_Y.ceil() as i128 + 1;
             let eff_y_lo = min_y_i.max(cave_y_lo);
             let eff_y_hi = max_y_i.min(cave_y_hi);
@@ -752,7 +936,7 @@ impl TerrainGenerator {
                         if c_max <= -2.2 {
                             return fill_uniform_state(surf_scratch, 0, mat_rock);
                         }
-                        if c_min >= 2.2 {
+                        if c_min >= 2.2 && matches!(mode, TerrainFieldMode::Full) {
                             return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
                         }
                     }
@@ -786,7 +970,6 @@ impl TerrainGenerator {
                 let rel_y = (wy - base_i) as f32 + half_voxel;
                 let rel_sea_y = (wy - sea_i) as f32 + half_voxel;
                 let in_cave_y = cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
-                let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
                 let row = z_off + fy * FIELD_EDGE;
 
                 if deep_below_surface && !in_cave_y {
@@ -804,7 +987,7 @@ impl TerrainGenerator {
                         (rel_y - h_row[fx]) * n_row[fx]
                     };
                     let mut dist = terrain_dist;
-                    if in_cave_y {
+                    if in_cave_y && let Some(cap) = cave_cap_for_mode(terrain_dist, rel_y, mode) {
                         let cave_dist = if let Some(meta) = cave_meta {
                             sample_l0_cave_grid(
                                 &scratch.cave_l0_grid,
@@ -820,7 +1003,7 @@ impl TerrainGenerator {
                         } else {
                             eval_cave_raw(seed, wx, wy, wz)
                         };
-                        dist = dist.max(cave_dist.min(roof_cap));
+                        dist = dist.max(cave_dist.min(cap));
                     }
                     let density = encode_distance_f32(dist);
                     or_acc |= density;
@@ -859,16 +1042,51 @@ impl TerrainGenerator {
         (fill, cave_meta)
     }
 
+    /// 采样指定 L0 体素处的真 3D 宏壳有符号距离（体素；`< 0` 表示位于宏壳实体内部，埋深为 `-sdf`；`> 0` 表示位于宏壳之外）。
+    #[inline]
+    #[must_use]
+    pub fn eval_macro_shell_sdf_at(&self, wx: i64, wy: i64, wz: i64) -> f32 {
+        let base_i = i128::from(self.config.base_height);
+        let rel_y = (i128::from(wy) - base_i) as f32 + 0.5;
+        let (rel_h, inv_norm) = self.eval_height_at_i128(i128::from(wx), i128::from(wz));
+        (rel_y - rel_h) * inv_norm
+    }
+
     /// 采样 L0 精确程序化三列体素（含自然密度/材质与海平面以下水体，与 `generate_chunk_with` 逐比特一致）。
     #[inline]
     #[must_use]
     pub fn sample_l0_voxel(&self, wx: i64, wy: i64, wz: i64) -> VoxelSample {
-        self.sample_l0_voxel_i128(i128::from(wx), i128::from(wy), i128::from(wz))
+        self.sample_l0_voxel_in_mode(wx, wy, wz, TerrainFieldMode::Full)
+    }
+
+    /// 按指定场求值域（`Full` 或 `MacroShell`）采样 L0 精确程序化三列体素。
+    #[inline]
+    #[must_use]
+    pub fn sample_l0_voxel_in_mode(
+        &self,
+        wx: i64,
+        wy: i64,
+        wz: i64,
+        mode: TerrainFieldMode,
+    ) -> VoxelSample {
+        self.sample_l0_voxel_i128_in_mode(i128::from(wx), i128::from(wy), i128::from(wz), mode)
     }
 
     #[inline]
     #[must_use]
     pub(crate) fn sample_l0_voxel_i128(&self, wx: i128, wy: i128, wz: i128) -> VoxelSample {
+        self.sample_l0_voxel_i128_in_mode(wx, wy, wz, TerrainFieldMode::Full)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn sample_l0_voxel_i128_in_mode(
+        &self,
+        wx: i128,
+        wy: i128,
+        wz: i128,
+        mode: TerrainFieldMode,
+    ) -> VoxelSample {
         let base_i = i128::from(self.config.base_height);
         let sea_i = i128::from(self.config.sea_level);
         let rel_y = (wy - base_i) as f32 + 0.5;
@@ -877,10 +1095,9 @@ impl TerrainGenerator {
         let mut dist = terrain_dist;
 
         let in_cave_y = self.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
-        if in_cave_y {
+        if in_cave_y && let Some(cap) = cave_cap_for_mode(terrain_dist, rel_y, mode) {
             let cave_dist = self.eval_cave_at_l0_i128(wx, wy, wz);
-            let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
-            dist = dist.max(cave_dist.min(roof_cap));
+            dist = dist.max(cave_dist.min(cap));
         }
 
         let density = encode_distance_f32(dist);
@@ -909,13 +1126,33 @@ impl TerrainGenerator {
         }
     }
 
-    /// 生成指定 LOD 区块的自然曲面网格（共享有效 L0 符号 + 异号粗边 1:2 二分定位）。
+    /// 生成指定 LOD 区块的自然曲面网格（完整权威场 `TerrainFieldMode::Full`，共享有效 L0 符号 + 异号粗边 1:2 二分定位）。
     ///
     /// 对完整埋藏于程序化地表高程带以下的未编辑地下粗块（`EnclosedUnderground`），将 `enclosed_underground` 置 `true`，
     /// 使其与 L0 零天光块统一走物理完备的零天光免阴影投射路径。
     pub fn generate_lod_mesh_into(
         &self,
         lod: LodCoord,
+        gen_scratch: &mut WorldgenScratch,
+        surf_scratch: &mut SurfaceScratch,
+        spec: TransitionSpec,
+        out: &mut SurfaceGeometry,
+    ) {
+        self.generate_lod_mesh_in_mode_into(
+            lod,
+            TerrainFieldMode::Full,
+            gen_scratch,
+            surf_scratch,
+            spec,
+            out,
+        );
+    }
+
+    /// 按指定场求值域（`Full` 或 `MacroShell`）生成指定 LOD 区块的自然曲面网格。
+    pub fn generate_lod_mesh_in_mode_into(
+        &self,
+        lod: LodCoord,
+        mode: TerrainFieldMode,
         gen_scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
@@ -931,7 +1168,7 @@ impl TerrainGenerator {
         let has_transitions = lod.level > 0 && spec.faces != 0;
 
         let (fill, cave_meta) =
-            self.fill_lod_halo_impl(lod, gen_scratch, surf_scratch, false, has_transitions);
+            self.fill_lod_halo_impl(lod, mode, gen_scratch, surf_scratch, false, has_transitions);
         let cave_view = cave_meta.map(|meta| CaveGridView {
             grid: &gen_scratch.cave_l0_grid,
             cx0: meta.cx0,
@@ -941,7 +1178,7 @@ impl TerrainGenerator {
             ny: meta.ny,
             nz: meta.nz,
         });
-        let mut sampler = ProceduralL0Sampler::with_cave_grid(self, cave_view);
+        let mut sampler = ProceduralL0Sampler::with_cave_grid_in_mode(self, mode, cave_view);
 
         let fill_slabs = |surf: &mut SurfaceScratch, sampler: &mut ProceduralL0Sampler<'_>| {
             if has_transitions {
@@ -1067,30 +1304,92 @@ impl TerrainGenerator {
         self.uniform_sample_for_class(self.classify_lod_node(LodCoord::l0(coord)))
     }
 
-    /// 直接按精确整数体素坐标对任意 LOD 节点执行保守单态/表面分类，避免大绝对坐标下经 `f32` 米制转换失精。
+    /// 直接按精确整数体素坐标对任意 LOD 节点执行保守单态/表面分类（完整权威场 `TerrainFieldMode::Full`）。
     #[must_use]
     pub(crate) fn classify_lod_node(&self, node: LodCoord) -> RegionClass {
-        let Some(origin) = node.origin_voxel() else {
-            return RegionClass::MaybeSurface;
-        };
-        let Some(span) = i128::from(CHUNK_EDGE).checked_shl(u32::from(node.level)) else {
-            return RegionClass::MaybeSurface;
-        };
-        let min_v = [
-            i128::from(origin[0]),
-            i128::from(origin[1]),
-            i128::from(origin[2]),
-        ];
-        self.classify_voxel_box(min_v, [min_v[0] + span, min_v[1] + span, min_v[2] + span])
+        self.classify_lod_node_in_mode(node, TerrainFieldMode::Full)
     }
 
-    /// 直接按精确整数体素半开包围盒 `[min_voxel, max_excl_voxel)` 执行保守单态/表面分类。
+    /// 按指定场求值域（`Full` 或 `MacroShell`）对任意 LOD 节点执行精确整数保守单态/表面分类。
     #[must_use]
-    pub(crate) fn classify_voxel_box(
+    pub(crate) fn classify_lod_node_in_mode(
+        &self,
+        node: LodCoord,
+        mode: TerrainFieldMode,
+    ) -> RegionClass {
+        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
+            return RegionClass::MaybeSurface;
+        };
+        self.classify_voxel_box_in_mode(min_v, max_excl, mode)
+    }
+
+    /// 按精确整数体素坐标对任意 LOD 节点执行消费方无关的真 3D 宏壳分类（含构网 Halo 边带）。
+    #[must_use]
+    pub fn classify_macro_shell_lod_node(&self, node: LodCoord) -> MacroShellClass {
+        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
+            return MacroShellClass::SurfaceBand;
+        };
+        self.classify_macro_shell_voxel_box(min_v, max_excl, true)
+    }
+
+    /// 判断指定 LOD 节点在 `MacroShell { cave_mouth_depth_voxels }` 域下的构网结果是否可能与 `Full` 域不同。
+    ///
+    /// 返回 `false` 表示该节点（含构网边带）无深腹洞穴被封死，两种场求值域逐位完全等价（例如纯地表 `cy = 0` 块），
+    /// 下游可免于在跨近身域边界时做无意义的双模式重网。
+    #[must_use]
+    pub(crate) fn may_have_deep_caves_beyond_mouth(
+        &self,
+        node: LodCoord,
+        cave_mouth_depth_voxels: u16,
+    ) -> bool {
+        if !self.config.caves {
+            return false;
+        }
+        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
+            return true;
+        };
+        if !self.has_interior_caves_in_voxel_box(min_v, max_excl, true) {
+            return false;
+        }
+        let (halo_min_y, _, _, _) = voxel_box_halo_y(min_v, max_excl, true);
+        let base_i = i128::from(self.config.base_height);
+        let rel_min_y = (halo_min_y - base_i) as f32;
+        // 埋深 d = (rel_h - rel_y) * inv_norm <= max_relief - rel_min_y；
+        // 当最大可能埋深 <= cave_mouth_depth_voxels - 2.5 时，mouth_cap >= 2.5，F_shell 与 F_full 逐位一致。
+        let max_possible_burial = self.max_relief - rel_min_y;
+        max_possible_burial > f32::from(cave_mouth_depth_voxels) - 2.5
+    }
+
+    /// 判断体素半开包围盒（可选含构网 Halo 边带）是否可能与内部洞穴网络带相交。
+    #[must_use]
+    pub(crate) fn has_interior_caves_in_voxel_box(
         &self,
         min_voxel: [i128; 3],
         max_excl_voxel: [i128; 3],
-    ) -> RegionClass {
+        include_halo: bool,
+    ) -> bool {
+        if !self.config.caves {
+            return false;
+        }
+        let (halo_min_y, halo_max_y, _, _) =
+            voxel_box_halo_y(min_voxel, max_excl_voxel, include_halo);
+        let base_i = i128::from(self.config.base_height);
+        let rel_min_y = (halo_min_y - base_i) as f32;
+        let rel_max_y = (halo_max_y - base_i) as f32;
+        rel_max_y >= CAVE_MIN_REL_Y - 4.0 && rel_min_y <= CAVE_MAX_REL_Y + 4.0
+    }
+
+    /// 直接按精确整数体素半开包围盒 `[min_voxel, max_excl_voxel)` 执行消费方无关的真 3D 宏壳保守分类。
+    ///
+    /// - `include_halo = true`：扩充与 `fill_lod_halo_impl` 严格对齐的构网 Halo 边带（供 `LodTree`/构网剪枝）；
+    /// - `include_halo = false`：仅检查精确体素本体（供天光列顶遮挡等无 Halo 消费者）。
+    #[must_use]
+    pub(crate) fn classify_macro_shell_voxel_box(
+        &self,
+        min_voxel: [i128; 3],
+        max_excl_voxel: [i128; 3],
+        include_halo: bool,
+    ) -> MacroShellClass {
         let ox = min_voxel[0].min(max_excl_voxel[0]);
         let oy = min_voxel[1].min(max_excl_voxel[1]);
         let oz = min_voxel[2].min(max_excl_voxel[2]);
@@ -1102,31 +1401,126 @@ impl TerrainGenerator {
         let span_y = (y1 - oy).max(0);
         let span_z = (z1 - oz).max(0);
 
-        // 与 `fill_lod_halo_impl` 实际采样范围严格对齐的构网 Halo 边带（体素）：
-        // 任意层级 `step = 1 << level` 直接采样 `[oy - 2*step, oy + 33*step]`（体素中心 `+0.5`），
-        // 相对本体 `[oy, oy + 32*step)` 覆盖 `(-2*step, +(step + 1))`（L0 为 `(-2, +2)`）。
-        let max_span = span_x.max(span_y).max(span_z);
-        let step = (max_span / i128::from(CHUNK_EDGE)).max(1);
-        let halo_neg = 2 * step;
-        let halo_pos = step + 1;
+        let (halo_neg, halo_pos) = if include_halo {
+            let max_span = span_x.max(span_y).max(span_z);
+            let step = (max_span / i128::from(CHUNK_EDGE)).max(1);
+            (2 * step, step + 1)
+        } else {
+            (0, 0)
+        };
         let halo_min_y = oy - halo_neg;
         let halo_max_y = oy + span_y + halo_pos;
         let base_i = i128::from(self.config.base_height);
         let sea_i = i128::from(self.config.sea_level);
         let rel_min_y = (halo_min_y - base_i) as f32;
         let rel_max_y = (halo_max_y - base_i) as f32;
-        let in_cave_band = self.config.caves
-            && rel_max_y >= CAVE_MIN_REL_Y - 4.0
-            && rel_min_y <= CAVE_MAX_REL_Y + 4.0;
 
-        // O(1) 全局高度早退仅在 Halo 扩充之后执行，并统一以相对 base_height 的整数差值比较，消除大绝对高度下 f32 舍入失真。
+        // 1. O(1) 全局高空纯空天早退（相对 base_height 整数差值，避免大绝对高度 f32 舍入失精）。
         if rel_min_y >= self.max_relief + 2.5 * self.max_normalizer && halo_min_y >= sea_i {
-            return RegionClass::AlwaysAir;
+            return MacroShellClass::OutsideAir;
         }
-        if !in_cave_band && rel_max_y <= -self.max_relief - 4.0 * self.max_normalizer {
-            return RegionClass::AlwaysSolid;
+        // 2. O(1) 全局极深内部早退：当全局最浅可能埋深已 >= 64 体素（32m）时免算 5×5 局部高度包络。
+        let global_min_burial = (-self.max_relief - rel_max_y) / self.max_normalizer;
+        if global_min_burial >= 64.0 {
+            return MacroShellClass::DeepInterior {
+                min_burial_voxels: global_min_burial,
+            };
         }
 
+        // 3. 局部 5×5 宏观倍频 + 高频解析幅值包络，计算保守局部宏壳边界。
+        let (local_min_rel_h, local_max_rel_h) = self.local_macro_height_bounds(
+            ox - halo_neg,
+            oz - halo_neg,
+            span_x + halo_neg + halo_pos,
+            span_z + halo_neg + halo_pos,
+        );
+
+        // 严格位于宏壳外表面之外：全在海平面以上为纯空天，全在海平面以下为均匀纯水体。
+        if rel_min_y >= local_max_rel_h + 2.5 * self.max_normalizer {
+            if halo_min_y >= sea_i {
+                return MacroShellClass::OutsideAir;
+            }
+            if halo_max_y <= sea_i {
+                return MacroShellClass::OutsideWater;
+            }
+        }
+
+        // 严格埋藏于宏壳实体内部：按最大法向归一化系数换算保守 3D 欧氏最小埋深（体素）。
+        if rel_max_y < local_min_rel_h {
+            let min_burial_voxels = (local_min_rel_h - rel_max_y) / self.max_normalizer;
+            return MacroShellClass::DeepInterior { min_burial_voxels };
+        }
+
+        MacroShellClass::SurfaceBand
+    }
+
+    /// 直接按精确整数体素半开包围盒 `[min_voxel, max_excl_voxel)` 执行保守单态/表面分类（完整权威场 `Full`）。
+    #[must_use]
+    pub(crate) fn classify_voxel_box(
+        &self,
+        min_voxel: [i128; 3],
+        max_excl_voxel: [i128; 3],
+    ) -> RegionClass {
+        self.classify_voxel_box_in_mode(min_voxel, max_excl_voxel, TerrainFieldMode::Full)
+    }
+
+    /// 按指定场求值域（`Full` 或 `MacroShell`）对精确整数体素半开包围盒执行保守单态/表面分类。
+    #[must_use]
+    pub(crate) fn classify_voxel_box_in_mode(
+        &self,
+        min_voxel: [i128; 3],
+        max_excl_voxel: [i128; 3],
+        mode: TerrainFieldMode,
+    ) -> RegionClass {
+        self.classify_voxel_box_in_mode_opt_halo(min_voxel, max_excl_voxel, mode, true)
+    }
+
+    #[must_use]
+    fn classify_voxel_box_in_mode_opt_halo(
+        &self,
+        min_voxel: [i128; 3],
+        max_excl_voxel: [i128; 3],
+        mode: TerrainFieldMode,
+        include_halo: bool,
+    ) -> RegionClass {
+        match self.classify_macro_shell_voxel_box(min_voxel, max_excl_voxel, include_halo) {
+            MacroShellClass::OutsideAir => RegionClass::AlwaysAir,
+            MacroShellClass::OutsideWater => RegionClass::AlwaysWater,
+            MacroShellClass::SurfaceBand => RegionClass::MaybeSurface,
+            MacroShellClass::DeepInterior { min_burial_voxels } => {
+                let in_cave_band =
+                    self.has_interior_caves_in_voxel_box(min_voxel, max_excl_voxel, include_halo);
+                if !in_cave_band {
+                    if min_burial_voxels >= 4.0 {
+                        RegionClass::AlwaysSolid
+                    } else {
+                        RegionClass::MaybeSurface
+                    }
+                } else {
+                    match mode {
+                        TerrainFieldMode::Full => RegionClass::MaybeSurface,
+                        TerrainFieldMode::MacroShell {
+                            cave_mouth_depth_voxels,
+                        } => {
+                            if min_burial_voxels >= f32::from(cave_mouth_depth_voxels) + 4.0 {
+                                RegionClass::AlwaysSolid
+                            } else {
+                                RegionClass::MaybeSurface
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_macro_height_bounds(
+        &self,
+        x0: i128,
+        z0: i128,
+        total_span_x: i128,
+        total_span_z: i128,
+    ) -> (f32, f32) {
         // 宏观倍频（Octave 0，占总起伏 16/21）在 5×5 均匀格点上采样，高频倍频（Octave 1..）直接用解析幅值包络（<= 0.75 * amp）界定，
         // 避免高频倍频双向加倍；单层 2D 五次平滑梯度噪声在全部 8×8 单位梯度对上满足 |noise| < 0.75 且 |d(noise)/du| < 3.8（单测穷举验证）。
         let relief_abs = self.config.relief.abs();
@@ -1139,16 +1533,12 @@ impl TerrainGenerator {
             .sum();
 
         const GRID_STEPS: i128 = 4; // 5x5 采样点，覆盖含 Halo 的 X/Z 包围范围
-        let total_span_x = span_x + halo_neg + halo_pos;
-        let total_span_z = span_z + halo_neg + halo_pos;
         let hw_x = total_span_x as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
         let hw_z = total_span_z as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
         let macro_lip = macro_amp * (3.8 * (hw_x + hw_z) / macro_cell).min(1.5);
         let local_half_band = macro_lip + detail_amp_bound;
 
-        let (local_min_rel_h, local_max_rel_h) = if local_half_band < self.max_relief {
-            let x0 = ox - halo_neg;
-            let z0 = oz - halo_neg;
+        if local_half_band < self.max_relief {
             let mut s_min = f32::INFINITY;
             let mut s_max = f32::NEG_INFINITY;
             for iz in 0..=GRID_STEPS {
@@ -1168,66 +1558,199 @@ impl TerrainGenerator {
             )
         } else {
             (-self.max_relief, self.max_relief)
-        };
-
-        // 1. 严格高于局部地表：全在海平面以上为纯空天，全在海平面以下为均匀纯水体（均无实体表面，但语义严格区分）。
-        if rel_min_y >= local_max_rel_h + 2.5 * self.max_normalizer {
-            if halo_min_y >= sea_i {
-                return RegionClass::AlwaysAir;
-            }
-            if halo_max_y <= sea_i {
-                return RegionClass::AlwaysWater;
-            }
         }
-
-        // 2. 严格低于局部地表且不触及洞穴带：保证为均匀纯实心岩石。
-        if !in_cave_band && rel_max_y <= local_min_rel_h - 4.0 * self.max_normalizer {
-            return RegionClass::AlwaysSolid;
-        }
-
-        RegionClass::MaybeSurface
     }
 
-    /// 对任意 3D 世界空间包围盒 `[min_m, max_m)`（米）执行保守单态/表面分类。
+    /// 对任意 3D 世界空间包围盒 `[min_m, max_m)`（米）执行消费方无关的真 3D 宏壳保守分类（含构网 Halo 边带）。
+    ///
+    /// 当 `f32` 输入边界超出逐整数体素可精确分辨的范围（`|v_voxel| > 2^24`）时，保守退回 [`MacroShellClass::SurfaceBand`]。
+    #[must_use]
+    pub fn classify_macro_shell_region(&self, min_m: [f32; 3], max_m: [f32; 3]) -> MacroShellClass {
+        let Some((min_v, max_excl)) = meters_box_to_exact_voxels(min_m, max_m) else {
+            return MacroShellClass::SurfaceBand;
+        };
+        self.classify_macro_shell_voxel_box(min_v, max_excl, true)
+    }
+
+    /// 对任意 3D 世界空间包围盒 `[min_m, max_m)`（米）执行保守单态/表面分类（完整权威场 `Full`）。
     ///
     /// 当 `f32` 输入边界超出逐整数体素可精确分辨的范围（`|v_voxel| > 2^24`）时，保守退回 [`RegionClass::MaybeSurface`]，
     /// 避免大绝对坐标下因 `f32` 舍入丢失区块跨度而误剪混合地表。
     #[must_use]
     pub fn classify_region(&self, min_m: [f32; 3], max_m: [f32; 3]) -> RegionClass {
-        if !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
-            return RegionClass::MaybeSurface;
-        }
-        let lo_m = [
-            min_m[0].min(max_m[0]),
-            min_m[1].min(max_m[1]),
-            min_m[2].min(max_m[2]),
-        ];
-        let hi_m = [
-            min_m[0].max(max_m[0]),
-            min_m[1].max(max_m[1]),
-            min_m[2].max(max_m[2]),
-        ];
+        self.classify_region_in_mode(min_m, max_m, TerrainFieldMode::Full)
+    }
 
-        let inv_voxel = 1.0_f32 / crate::collision::VOXEL_SIZE_METERS;
-        let vx0_f = (lo_m[0] * inv_voxel).floor();
-        let vx1_f = (hi_m[0] * inv_voxel).ceil();
-        let vy0_f = (lo_m[1] * inv_voxel).floor();
-        let vy1_f = (hi_m[1] * inv_voxel).ceil();
-        let vz0_f = (lo_m[2] * inv_voxel).floor();
-        let vz1_f = (hi_m[2] * inv_voxel).ceil();
-        // `f32` 仅在 `[-2^24, 2^24]` 内能逐整数体素精确分辨；超出后单个体素或整块宽度可能已被舍入吞噬，必须保守放行。
-        const MAX_EXACT_VOXEL_F: f32 = 16_777_216.0;
-        if [vx0_f, vx1_f, vy0_f, vy1_f, vz0_f, vz1_f]
-            .iter()
-            .any(|v| v.abs() > MAX_EXACT_VOXEL_F)
-        {
+    /// 按指定场求值域（`Full` 或 `MacroShell`）对任意 3D 世界空间包围盒执行保守单态/表面分类。
+    #[must_use]
+    pub fn classify_region_in_mode(
+        &self,
+        min_m: [f32; 3],
+        max_m: [f32; 3],
+        mode: TerrainFieldMode,
+    ) -> RegionClass {
+        let Some((min_v, max_excl)) = meters_box_to_exact_voxels(min_m, max_m) else {
             return RegionClass::MaybeSurface;
+        };
+        self.classify_voxel_box_in_mode(min_v, max_excl, mode)
+    }
+
+    /// 按真 3D 宏壳与权威程序化体素场计算垂直区块列 `(cx, cz)` 在未驻留区块区间 `[cy_lo, cy_hi_incl]`
+    /// （跳过 `dirty_ys` 中已由 `VdbVolume` 覆写的区块）上的 16×16（1.0m 单元）天光遮挡位掩码。
+    ///
+    /// 用于将 `LightWorld` 列顶天光入射基线彻底解耦于视觉 `L0` 驻留，同时保持与 `ChunkLightSummary::extract`
+    /// 逐位等价的精确不透明语义（程序化体素中自然实心 `natural.is_inside()` 为不透明，液体透明）。
+    #[must_use]
+    pub fn column_procedural_sky_blocked_mask(
+        &self,
+        cx: i64,
+        cz: i64,
+        cy_lo: i64,
+        cy_hi_incl: Option<i64>,
+        dirty_ys: &[i64],
+        remaining_beam: [u64; 4],
+    ) -> [u64; 4] {
+        if remaining_beam == [0; 4] {
+            return [0; 4];
+        }
+        let edge = i128::from(CHUNK_EDGE);
+        let base_i = i128::from(self.config.base_height);
+        let max_solid_v = base_i + (self.max_relief + 2.5 * self.max_normalizer).ceil() as i128;
+        let proc_top_cy = max_solid_v
+            .div_euclid(edge)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        let eff_hi = cy_hi_incl.map_or(proc_top_cy, |hi| hi.min(proc_top_cy));
+        if cy_lo > eff_hi {
+            return [0; 4];
         }
 
-        self.classify_voxel_box(
-            [vx0_f as i128, vy0_f as i128, vz0_f as i128],
-            [vx1_f as i128, vy1_f as i128, vz1_f as i128],
-        )
+        let ox = i128::from(cx) * edge;
+        let oz = i128::from(cz) * edge;
+
+        // 1. O(1) 宏壳快路径：找到区间内最底部的未脏区块；若整块（或底板 2 体素岩层）严格位于宏壳深腹且无洞穴，直接全遮断。
+        let mut probe_cy = cy_lo;
+        while probe_cy <= eff_hi && dirty_ys.contains(&probe_cy) {
+            if probe_cy == eff_hi {
+                return [0; 4];
+            }
+            probe_cy += 1;
+        }
+        if probe_cy <= eff_hi {
+            let oy = i128::from(probe_cy) * edge;
+            let full_class = self.classify_voxel_box_in_mode_opt_halo(
+                [ox, oy, oz],
+                [ox + edge, oy + edge, oz + edge],
+                TerrainFieldMode::Full,
+                false,
+            );
+            if full_class.is_solid() {
+                return [u64::MAX; 4];
+            }
+            let slab_class = self.classify_voxel_box_in_mode_opt_halo(
+                [ox, oy, oz],
+                [ox + edge, oy + 2, oz + edge],
+                TerrainFieldMode::Full,
+                false,
+            );
+            if slab_class.is_solid() {
+                return [u64::MAX; 4];
+            }
+        }
+
+        // 2. 16×16 精确 1.0m 列判定：仅检查 remaining_beam 仍透光的列，且跳过 dirty_ys 脏块。
+        let mut blocked = [0_u64; 4];
+        let cave_min_wy = base_i + CAVE_MIN_REL_Y.floor() as i128;
+        let cave_max_wy = base_i + CAVE_MAX_REL_Y.ceil() as i128;
+
+        let is_cell_opaque = |wx0: i128, wy0: i128, wz0: i128| -> bool {
+            for dz in 0..2_i128 {
+                for dy in 0..2_i128 {
+                    for dx in 0..2_i128 {
+                        if !self
+                            .sample_l0_voxel_i128(wx0 + dx, wy0 + dy, wz0 + dz)
+                            .natural
+                            .is_inside()
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+
+        for lz in 0..16_usize {
+            let wz0 = oz + (lz as i128) * 2;
+            for lx in 0..16_usize {
+                let bit = lx + 16 * lz;
+                let word = bit >> 6;
+                let mask = 1_u64 << (bit & 63);
+                if (remaining_beam[word] & mask) == 0 {
+                    continue;
+                }
+                let wx0 = ox + (lx as i128) * 2;
+                let h00 = self.eval_height_at_i128(wx0, wz0).0;
+                let h10 = self.eval_height_at_i128(wx0 + 1, wz0).0;
+                let h01 = self.eval_height_at_i128(wx0, wz0 + 1).0;
+                let h11 = self.eval_height_at_i128(wx0 + 1, wz0 + 1).0;
+                let min_rel_h = h00.min(h10).min(h01).min(h11);
+                let col_top_wy = base_i + (min_rel_h - 1.5).floor() as i128;
+                let col_top_even = col_top_wy - col_top_wy.rem_euclid(2);
+                let min_allowed_wy = i128::from(cy_lo) * edge;
+                if col_top_even < min_allowed_wy {
+                    continue;
+                }
+                let col_top_cy = col_top_even
+                    .div_euclid(edge)
+                    .clamp(i128::from(i64::MIN), i128::from(eff_hi))
+                    as i64;
+
+                let mut cy = col_top_cy;
+                let mut hit = false;
+                while cy >= cy_lo {
+                    if !dirty_ys.contains(&cy) {
+                        let chunk_wy0 = i128::from(cy) * edge;
+                        let chunk_top_even = (chunk_wy0 + edge - 2).min(col_top_even);
+                        if chunk_top_even >= chunk_wy0 {
+                            if !self.config.caves
+                                || chunk_top_even > cave_max_wy
+                                || chunk_wy0 + 1 < cave_min_wy
+                            {
+                                let test_wy = if !self.config.caves || chunk_top_even > cave_max_wy
+                                {
+                                    chunk_top_even
+                                } else {
+                                    chunk_wy0
+                                };
+                                if is_cell_opaque(wx0, test_wy, wz0) {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                            let mut wy0 = chunk_top_even;
+                            while wy0 >= chunk_wy0 {
+                                if is_cell_opaque(wx0, wy0, wz0) {
+                                    hit = true;
+                                    break;
+                                }
+                                wy0 -= 2;
+                            }
+                            if hit {
+                                break;
+                            }
+                        }
+                    }
+                    if cy == cy_lo {
+                        break;
+                    }
+                    cy -= 1;
+                }
+                if hit {
+                    blocked[word] |= mask;
+                }
+            }
+        }
+        blocked
     }
 
     #[inline]
@@ -1616,6 +2139,80 @@ fn eval_cave_raw(seed: u64, wx: i128, wy: i128, wz: i128) -> f32 {
     let n3 = noise3(seed, CAVE_DOMAIN_C, 4, wx, wy, wz);
     let r2 = n1 * n1 + n2 * n2 + 0.04 * n3;
     (CAVE_THRESHOLD - r2) * CAVE_DIST_SCALE
+}
+
+#[inline]
+fn lod_node_voxel_box(node: LodCoord) -> Option<([i128; 3], [i128; 3])> {
+    let origin = node.origin_voxel()?;
+    let span = i128::from(CHUNK_EDGE).checked_shl(u32::from(node.level))?;
+    let min_v = [
+        i128::from(origin[0]),
+        i128::from(origin[1]),
+        i128::from(origin[2]),
+    ];
+    Some((min_v, [min_v[0] + span, min_v[1] + span, min_v[2] + span]))
+}
+
+#[inline]
+fn voxel_box_halo_y(
+    min_voxel: [i128; 3],
+    max_excl_voxel: [i128; 3],
+    include_halo: bool,
+) -> (i128, i128, i128, i128) {
+    let ox = min_voxel[0].min(max_excl_voxel[0]);
+    let oy = min_voxel[1].min(max_excl_voxel[1]);
+    let oz = min_voxel[2].min(max_excl_voxel[2]);
+    let x1 = min_voxel[0].max(max_excl_voxel[0]);
+    let y1 = min_voxel[1].max(max_excl_voxel[1]);
+    let z1 = min_voxel[2].max(max_excl_voxel[2]);
+    let span_x = (x1 - ox).max(0);
+    let span_y = (y1 - oy).max(0);
+    let span_z = (z1 - oz).max(0);
+    let (halo_neg, halo_pos) = if include_halo {
+        let max_span = span_x.max(span_y).max(span_z);
+        let step = (max_span / i128::from(CHUNK_EDGE)).max(1);
+        (2 * step, step + 1)
+    } else {
+        (0, 0)
+    };
+    (oy - halo_neg, oy + span_y + halo_pos, halo_neg, halo_pos)
+}
+
+#[inline]
+fn meters_box_to_exact_voxels(min_m: [f32; 3], max_m: [f32; 3]) -> Option<([i128; 3], [i128; 3])> {
+    if !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
+        return None;
+    }
+    let lo_m = [
+        min_m[0].min(max_m[0]),
+        min_m[1].min(max_m[1]),
+        min_m[2].min(max_m[2]),
+    ];
+    let hi_m = [
+        min_m[0].max(max_m[0]),
+        min_m[1].max(max_m[1]),
+        min_m[2].max(max_m[2]),
+    ];
+
+    let inv_voxel = 1.0_f32 / crate::collision::VOXEL_SIZE_METERS;
+    let vx0_f = (lo_m[0] * inv_voxel).floor();
+    let vx1_f = (hi_m[0] * inv_voxel).ceil();
+    let vy0_f = (lo_m[1] * inv_voxel).floor();
+    let vy1_f = (hi_m[1] * inv_voxel).ceil();
+    let vz0_f = (lo_m[2] * inv_voxel).floor();
+    let vz1_f = (hi_m[2] * inv_voxel).ceil();
+    // `f32` 仅在 `[-2^24, 2^24]` 内能逐整数体素精确分辨；超出后单个体素或整块宽度可能已被舍入吞噬，必须保守放行。
+    const MAX_EXACT_VOXEL_F: f32 = 16_777_216.0;
+    if [vx0_f, vx1_f, vy0_f, vy1_f, vz0_f, vz1_f]
+        .iter()
+        .any(|v| v.abs() > MAX_EXACT_VOXEL_F)
+    {
+        return None;
+    }
+    Some((
+        [vx0_f as i128, vy0_f as i128, vz0_f as i128],
+        [vx1_f as i128, vy1_f as i128, vz1_f as i128],
+    ))
 }
 
 #[inline]
@@ -2690,6 +3287,222 @@ mod tests {
         assert!(
             !tree.desired().is_empty(),
             "大 base_height 平地配置下 LodTree 必须保留地表根节点，不得因 bounds 坍缩为空而漏根"
+        );
+    }
+
+    #[test]
+    fn macro_shell_field_preserves_shallow_mouth_and_seals_deep_interior() {
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let shell_mode = TerrainFieldMode::default_macro_shell();
+        let mouth_depth = f32::from(DEFAULT_CAVE_MOUTH_DEPTH_VOXELS);
+
+        // 1. 深腹远低于宏壳洞口封口带（默认 base_height=16、relief=22，y=-120..-64 远深于 -24 体素）必须归类为 DeepInterior，
+        //    在 MacroShell 模式下被判定为 AlwaysSolid（L0..L4 零子节点、零体素生成、零构网），而在 Full 模式下仍保留深层洞穴。
+        let deep_l0 = LodCoord::l0(ChunkCoord::new(0, -4, 0));
+        assert!(matches!(
+            generator.classify_macro_shell_lod_node(deep_l0),
+            MacroShellClass::DeepInterior { .. }
+        ));
+        assert_eq!(
+            generator.classify_lod_node_in_mode(deep_l0, shell_mode),
+            RegionClass::AlwaysSolid
+        );
+        assert_eq!(
+            generator.classify_lod_node_in_mode(deep_l0, TerrainFieldMode::Full),
+            RegionClass::MaybeSurface
+        );
+        let deep_l2 = LodCoord::new(2, ChunkCoord::new(0, -2, 0));
+        assert!(matches!(
+            generator.classify_macro_shell_lod_node(deep_l2),
+            MacroShellClass::DeepInterior { .. }
+        ));
+        assert_eq!(
+            generator.classify_lod_node_in_mode(deep_l2, shell_mode),
+            RegionClass::AlwaysSolid
+        );
+
+        // 2. 逐体素验证：浅表洞口窄带（d_macro >= -D_mouth + 2.0）与 Full 逐位一致；
+        //    深腹内部（d_macro <= -D_mouth - 2.5）即便 Full 有洞穴，MacroShell 也严格封死为饱和实心岩。
+        let mut saw_shallow_mouth_air = false;
+        let mut saw_sealed_deep_cave = false;
+        for wz in -24..24_i64 {
+            for wx in -24..24_i64 {
+                for wy in -96..32_i64 {
+                    let d_macro = generator.eval_macro_shell_sdf_at(wx, wy, wz);
+                    let full =
+                        generator.sample_l0_voxel_in_mode(wx, wy, wz, TerrainFieldMode::Full);
+                    let shell = generator.sample_l0_voxel_in_mode(wx, wy, wz, shell_mode);
+                    if d_macro >= -mouth_depth + 2.0 {
+                        assert_eq!(
+                            shell, full,
+                            "浅表洞口窄带 ({wx},{wy},{wz}) d_macro={d_macro:.2} 必须与 Full 逐位一致"
+                        );
+                        if d_macro <= -3.0 && !full.natural.is_inside() {
+                            saw_shallow_mouth_air = true;
+                        }
+                    } else if d_macro <= -mouth_depth - 2.5 {
+                        assert_eq!(
+                            shell.natural.density(),
+                            0,
+                            "深腹 ({wx},{wy},{wz}) d_macro={d_macro:.2} 在 MacroShell 下必须严格封死为饱和实心岩"
+                        );
+                        if !full.natural.is_inside() {
+                            saw_sealed_deep_cave = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_shallow_mouth_air,
+            "测试区域应命中至少一个浅表暴露洞口空气体素（验证洞口自然保留）"
+        );
+        assert!(
+            saw_sealed_deep_cave,
+            "测试区域应命中至少一个 Full 存在但 MacroShell 封死的深腹洞穴体素"
+        );
+    }
+
+    #[test]
+    fn macro_shell_l0_to_l4_watertight_and_seals_mixed_coarse_deep_caves() {
+        use std::collections::HashMap;
+
+        let generator = TerrainGenerator::new(TerrainConfig::default());
+        let shell_mode = TerrainFieldMode::default_macro_shell();
+        let mut gs = WorldgenScratch::default();
+        let mut ss = SurfaceScratch::default();
+
+        // 1. 跨地表与深腹的混合 L1 粗块（cy = -1 覆盖 y = [-32m, 0m]，既含低谷地表/浅表洞口又含深腹洞穴）：
+        //    MacroShell 必须封死下层深腹洞穴，三角形数严格少于 Full，且生成稳定无 NaN。
+        let mut total_full_tris = 0_usize;
+        let mut total_shell_tris = 0_usize;
+        for cz in -1..=1_i64 {
+            for cx in -1..=1_i64 {
+                let lod = LodCoord::new(1, ChunkCoord::new(cx, -1, cz));
+                let mut g_full = SurfaceGeometry::default();
+                let mut g_shell = SurfaceGeometry::default();
+                generator.generate_lod_mesh_in_mode_into(
+                    lod,
+                    TerrainFieldMode::Full,
+                    &mut gs,
+                    &mut ss,
+                    TransitionSpec::NONE,
+                    &mut g_full,
+                );
+                generator.generate_lod_mesh_in_mode_into(
+                    lod,
+                    shell_mode,
+                    &mut gs,
+                    &mut ss,
+                    TransitionSpec::NONE,
+                    &mut g_shell,
+                );
+                total_full_tris += g_full.indices.len() / 3;
+                total_shell_tris += g_shell.indices.len() / 3;
+            }
+        }
+        assert!(
+            total_shell_tris < total_full_tris,
+            "混合地表+深腹 L1 粗块在 MacroShell 下必须封死深腹废洞三角形: shell={total_shell_tris}, full={total_full_tris}"
+        );
+
+        // 2. 跨 LOD 水密性：验证 L0 与 L1 在共享边界 x = 0（L1(0,0,0) NegX 过渡面 vs L0(-1, 0..2, 0..2)）
+        //    使用统一 MacroShell 场时内部接缝严格 0 条开放边（无洞、无裂缝）。
+        let l1 = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+        let mut meshes: Vec<(LodCoord, SurfaceGeometry)> = Vec::new();
+        let mut g_l1 = SurfaceGeometry::default();
+        generator.generate_lod_mesh_in_mode_into(
+            l1,
+            shell_mode,
+            &mut gs,
+            &mut ss,
+            TransitionSpec::uniform(TransitionFace::NegX.bit()),
+            &mut g_l1,
+        );
+        meshes.push((l1, g_l1));
+        for ly in 0..2_i64 {
+            for lz in 0..2_i64 {
+                let l0 = LodCoord::l0(ChunkCoord::new(-1, ly, lz));
+                let mut g_l0 = SurfaceGeometry::default();
+                generator.generate_lod_mesh_in_mode_into(
+                    l0,
+                    shell_mode,
+                    &mut gs,
+                    &mut ss,
+                    TransitionSpec::NONE,
+                    &mut g_l0,
+                );
+                meshes.push((l0, g_l0));
+            }
+        }
+
+        // 将顶点量化到 1e-3m 格点并统计接缝盒内每条无向边出现次数，检查 x=0 共享面内部 0 开放边。
+        let quant = |p: [f32; 3]| -> [i64; 3] {
+            [
+                (f64::from(p[0]) * 1000.0).round() as i64,
+                (f64::from(p[1]) * 1000.0).round() as i64,
+                (f64::from(p[2]) * 1000.0).round() as i64,
+            ]
+        };
+        let mut edge_counts: HashMap<([i64; 3], [i64; 3]), usize> = HashMap::new();
+        let mut total_seam_verts = 0_usize;
+        for (lod, geom) in &meshes {
+            let orig = lod.origin_voxel().unwrap();
+            let step_m = lod.step() as f32 * 0.5;
+            let origin_m = [
+                orig[0] as f32 * 0.5,
+                orig[1] as f32 * 0.5,
+                orig[2] as f32 * 0.5,
+            ];
+            let world_p = |v: [f32; 3]| -> [f32; 3] {
+                [
+                    origin_m[0] + v[0] * step_m,
+                    origin_m[1] + v[1] * step_m,
+                    origin_m[2] + v[2] * step_m,
+                ]
+            };
+            for tri in geom.indices.chunks_exact(3) {
+                let pts = [
+                    world_p(geom.vertices[tri[0] as usize].position),
+                    world_p(geom.vertices[tri[1] as usize].position),
+                    world_p(geom.vertices[tri[2] as usize].position),
+                ];
+                let qs = [quant(pts[0]), quant(pts[1]), quant(pts[2])];
+                for &(i, j) in &[(0, 1), (1, 2), (2, 0)] {
+                    if qs[i] == qs[j] {
+                        continue;
+                    }
+                    let key = if qs[i] < qs[j] {
+                        (qs[i], qs[j])
+                    } else {
+                        (qs[j], qs[i])
+                    };
+                    *edge_counts.entry(key).or_insert(0) += 1;
+                }
+                if pts.iter().any(|p| p[0].abs() < 0.05) {
+                    total_seam_verts += 1;
+                }
+            }
+        }
+        assert!(
+            total_seam_verts > 0,
+            "L0-L1 共享面 x=0 上必须存在地表/宏壳表面三角形"
+        );
+        let open_edges = edge_counts
+            .iter()
+            .filter(|&(&(a, b), &cnt)| {
+                if cnt != 1 {
+                    return false;
+                }
+                let mx = (a[0] + b[0]) as f64 * 0.0005;
+                let my = (a[1] + b[1]) as f64 * 0.0005;
+                let mz = (a[2] + b[2]) as f64 * 0.0005;
+                mx.abs() < 0.05 && my > 1.0 && my < 31.0 && mz > 1.0 && mz < 31.0
+            })
+            .count();
+        assert_eq!(
+            open_edges, 0,
+            "MacroShell 模式下 L0-L1 过渡接缝必须严格水密（0 open edges）"
         );
     }
 }
