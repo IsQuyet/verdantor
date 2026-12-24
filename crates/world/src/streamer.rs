@@ -549,6 +549,8 @@ pub struct WorldStreamer {
     delivered_lod_specs: HashMap<LodCoord, TransitionSpec>,
     delivered_lod_modes: HashMap<LodCoord, TerrainFieldMode>,
     delivered_non_empty_lod: HashSet<LodCoord>,
+    /// 已在 `MacroShell` 视觉路径交付非空表面三角形的远景 `L0` 区块集合（未入 `collider`，供覆盖率探针准确识别）。
+    delivered_non_empty_l0_shell: HashSet<ChunkCoord>,
     /// 在 `desired_l0` 内被宏壳深腹剪枝为 `AlwaysSolid` 的纯视觉跳过集合（零生成、零构网、零显存）。
     pruned_visual_l0: HashSet<ChunkCoord>,
     /// 稀疏脏块 16×16 天光列遮挡缓存（供 `#76` 天光列顶解耦在未驻留脏块列上 O(1) 复用，编辑/撤销/折叠时失效）。
@@ -652,6 +654,7 @@ impl WorldStreamer {
             delivered_lod_specs: HashMap::new(),
             delivered_lod_modes: HashMap::new(),
             delivered_non_empty_lod: HashSet::new(),
+            delivered_non_empty_l0_shell: HashSet::new(),
             pruned_visual_l0: HashSet::new(),
             dirty_sky_col_blocked: HashMap::new(),
             pending_swap_unloaded_non_empty: HashSet::new(),
@@ -1278,8 +1281,18 @@ impl WorldStreamer {
             let c = lod.coord;
             let current_visual = if self.neighborhood_faulted_mask(c) != 0 {
                 self.fault_degraded_visual_revs.get(&c) == Some(&self.surface_input_rev(c))
+            } else if self.pruned_visual_l0.contains(&c) {
+                self.is_l0_deep_interior_pruned(c)
+            } else if self.use_l0_macro_shell_mesh(c) {
+                self.delivered_lod_modes.get(&lod) == Some(&TerrainFieldMode::default_macro_shell())
             } else {
                 self.is_l0_slot_complete_and_valid(c)
+                    && self
+                        .delivered_lod_modes
+                        .get(&lod)
+                        .copied()
+                        .unwrap_or(TerrainFieldMode::Full)
+                        == TerrainFieldMode::Full
             };
             current_visual
                 && !self.needs_mesh.contains(&c)
@@ -1287,6 +1300,7 @@ impl WorldStreamer {
                 && !self.in_flight_mesh.contains_key(&c)
         } else {
             self.delivered_lod_specs.get(&lod) == Some(&self.lod_tree.transition_spec(lod))
+                && self.delivered_lod_modes.get(&lod) == Some(&self.desired_lod_field_mode(lod))
                 && !self.in_flight_lod.contains_key(&lod)
         }
     }
@@ -1331,6 +1345,7 @@ impl WorldStreamer {
         let target_has_geometry = desired.is_some_and(|d| {
             if d.level == 0 {
                 self.collider.contains(d.coord)
+                    || self.delivered_non_empty_l0_shell.contains(&d.coord)
             } else {
                 self.delivered_non_empty_lod.contains(&d)
             }

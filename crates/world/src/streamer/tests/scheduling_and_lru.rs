@@ -2001,6 +2001,11 @@ fn macro_shell_prunes_distant_deep_interior_while_keeping_near_field_physics_and
     };
     streamer.update_view(surface_view);
     streamer.wait_until_idle(&mut events);
+    let (desired_cnt, delivered_cnt) = streamer.spatial_demand_counts();
+    assert_eq!(
+        desired_cnt, delivered_cnt,
+        "稳态收敛后含 MacroShell 与深腹剪枝 L0 的 spatial_demand_counts 必须 100% 计为已交付"
+    );
 
     // 1. 远距深腹节点（距相机 > NEAR_FIELD_FULL_RADIUS_M 且深埋于 -D_mouth 以下）必须被 MacroShell 剪枝：
     //    不被细分为 L0，也不生成 L0 权威体素块或非空深洞网格。

@@ -2444,6 +2444,14 @@ impl WorldStreamer {
                 self.delivered_non_empty_lod.insert(lod);
                 self.empty_stale_refine_candidates.remove(&lod);
             }
+        } else if matches!(
+            self.delivered_lod_modes.get(&lod),
+            Some(crate::worldgen::TerrainFieldMode::MacroShell { .. })
+        ) && !geom.is_empty()
+        {
+            self.delivered_non_empty_l0_shell.insert(lod.coord);
+        } else {
+            self.delivered_non_empty_l0_shell.remove(&lod.coord);
         }
         events.push(WorldEvent::MeshReady {
             coord: lod,

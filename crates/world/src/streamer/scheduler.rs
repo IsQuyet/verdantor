@@ -2320,6 +2320,8 @@ impl WorldStreamer {
                 self.coarsening_priorities_dirty = true;
             }
             self.empty_stale_refine_candidates.remove(&lod);
+        } else {
+            self.delivered_non_empty_l0_shell.remove(&lod.coord);
         }
         let removed = self.delivered[lod.level as usize].remove(&lod.coord);
         if removed {
