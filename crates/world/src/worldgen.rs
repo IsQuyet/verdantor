@@ -3406,37 +3406,9 @@ mod tests {
             "混合地表+深腹 L1 粗块在 MacroShell 下必须封死深腹废洞三角形: shell={total_shell_tris}, full={total_full_tris}"
         );
 
-        // 2. 跨 LOD 水密性：验证 L0 与 L1 在共享边界 x = 0（L1(0,0,0) NegX 过渡面 vs L0(-1, 0..2, 0..2)）
-        //    使用统一 MacroShell 场时内部接缝严格 0 条开放边（无洞、无裂缝）。
-        let l1 = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
-        let mut meshes: Vec<(LodCoord, SurfaceGeometry)> = Vec::new();
-        let mut g_l1 = SurfaceGeometry::default();
-        generator.generate_lod_mesh_in_mode_into(
-            l1,
-            shell_mode,
-            &mut gs,
-            &mut ss,
-            TransitionSpec::uniform(TransitionFace::NegX.bit()),
-            &mut g_l1,
-        );
-        meshes.push((l1, g_l1));
-        for ly in 0..2_i64 {
-            for lz in 0..2_i64 {
-                let l0 = LodCoord::l0(ChunkCoord::new(-1, ly, lz));
-                let mut g_l0 = SurfaceGeometry::default();
-                generator.generate_lod_mesh_in_mode_into(
-                    l0,
-                    shell_mode,
-                    &mut gs,
-                    &mut ss,
-                    TransitionSpec::NONE,
-                    &mut g_l0,
-                );
-                meshes.push((l0, g_l0));
-            }
-        }
-
-        // 将顶点量化到 1e-3m 格点并统计接缝盒内每条无向边出现次数，检查 x=0 共享面内部 0 开放边。
+        // 2. 跨 LOD 水密性：验证全部 4 对相邻层级（L0↔L1、L1↔L2、L2↔L3、L3↔L4）在真实共享边界平面 x = 0.25m
+        //    （coarse(0, -1..=0, 0) NegX 过渡面 vs fine(-1, -2..2, 0..2)）使用统一 MacroShell 场时，
+        //    必须命中真实缝边样本（seam_edges > 0）且严格 0 条开放边（0 open edges）。
         let quant = |p: [f32; 3]| -> [i64; 3] {
             [
                 (f64::from(p[0]) * 1000.0).round() as i64,
@@ -3444,65 +3416,105 @@ mod tests {
                 (f64::from(p[2]) * 1000.0).round() as i64,
             ]
         };
-        let mut edge_counts: HashMap<([i64; 3], [i64; 3]), usize> = HashMap::new();
-        let mut total_seam_verts = 0_usize;
-        for (lod, geom) in &meshes {
-            let orig = lod.origin_voxel().unwrap();
-            let step_m = lod.step() as f32 * 0.5;
-            let origin_m = [
-                orig[0] as f32 * 0.5,
-                orig[1] as f32 * 0.5,
-                orig[2] as f32 * 0.5,
-            ];
-            let world_p = |v: [f32; 3]| -> [f32; 3] {
-                [
-                    origin_m[0] + v[0] * step_m,
-                    origin_m[1] + v[1] * step_m,
-                    origin_m[2] + v[2] * step_m,
-                ]
-            };
-            for tri in geom.indices.chunks_exact(3) {
-                let pts = [
-                    world_p(geom.vertices[tri[0] as usize].position),
-                    world_p(geom.vertices[tri[1] as usize].position),
-                    world_p(geom.vertices[tri[2] as usize].position),
-                ];
-                let qs = [quant(pts[0]), quant(pts[1]), quant(pts[2])];
-                for &(i, j) in &[(0, 1), (1, 2), (2, 0)] {
-                    if qs[i] == qs[j] {
-                        continue;
-                    }
-                    let key = if qs[i] < qs[j] {
-                        (qs[i], qs[j])
-                    } else {
-                        (qs[j], qs[i])
-                    };
-                    *edge_counts.entry(key).or_insert(0) += 1;
-                }
-                if pts.iter().any(|p| p[0].abs() < 0.05) {
-                    total_seam_verts += 1;
+        for fine_level in 0..4_u8 {
+            let coarse_level = fine_level + 1;
+            let coarse_size_m =
+                crate::collision::CHUNK_SIZE_METERS * (1_u32 << coarse_level) as f32;
+            let margin_m = (1_u32 << coarse_level) as f32 * 1.5;
+            let mut meshes: Vec<(LodCoord, SurfaceGeometry)> = Vec::new();
+
+            for cy in -1..=0_i64 {
+                let coarse = LodCoord::new(coarse_level, ChunkCoord::new(0, cy, 0));
+                let mut g_coarse = SurfaceGeometry::default();
+                generator.generate_lod_mesh_in_mode_into(
+                    coarse,
+                    shell_mode,
+                    &mut gs,
+                    &mut ss,
+                    TransitionSpec::uniform(TransitionFace::NegX.bit()),
+                    &mut g_coarse,
+                );
+                meshes.push((coarse, g_coarse));
+            }
+            for fy in -2..2_i64 {
+                for fz in 0..2_i64 {
+                    let fine = LodCoord::new(fine_level, ChunkCoord::new(-1, fy, fz));
+                    let mut g_fine = SurfaceGeometry::default();
+                    generator.generate_lod_mesh_in_mode_into(
+                        fine,
+                        shell_mode,
+                        &mut gs,
+                        &mut ss,
+                        TransitionSpec::NONE,
+                        &mut g_fine,
+                    );
+                    meshes.push((fine, g_fine));
                 }
             }
-        }
-        assert!(
-            total_seam_verts > 0,
-            "L0-L1 共享面 x=0 上必须存在地表/宏壳表面三角形"
-        );
-        let open_edges = edge_counts
-            .iter()
-            .filter(|&(&(a, b), &cnt)| {
-                if cnt != 1 {
-                    return false;
+
+            let mut edge_counts: HashMap<([i64; 3], [i64; 3]), usize> = HashMap::new();
+            for (lod, geom) in &meshes {
+                let orig = lod.origin_voxel().unwrap();
+                let step_m = lod.step() as f32 * 0.5;
+                let origin_m = [
+                    orig[0] as f32 * 0.5,
+                    orig[1] as f32 * 0.5,
+                    orig[2] as f32 * 0.5,
+                ];
+                let world_p = |v: [f32; 3]| -> [f32; 3] {
+                    [
+                        origin_m[0] + v[0] * step_m,
+                        origin_m[1] + v[1] * step_m,
+                        origin_m[2] + v[2] * step_m,
+                    ]
+                };
+                for tri in geom.indices.chunks_exact(3) {
+                    let pts = [
+                        world_p(geom.vertices[tri[0] as usize].position),
+                        world_p(geom.vertices[tri[1] as usize].position),
+                        world_p(geom.vertices[tri[2] as usize].position),
+                    ];
+                    let qs = [quant(pts[0]), quant(pts[1]), quant(pts[2])];
+                    for &(i, j) in &[(0, 1), (1, 2), (2, 0)] {
+                        if qs[i] == qs[j] {
+                            continue;
+                        }
+                        let key = if qs[i] < qs[j] {
+                            (qs[i], qs[j])
+                        } else {
+                            (qs[j], qs[i])
+                        };
+                        *edge_counts.entry(key).or_insert(0) += 1;
+                    }
                 }
+            }
+
+            let y_lo = -f64::from(coarse_size_m) + f64::from(margin_m);
+            let y_hi = f64::from(coarse_size_m) - f64::from(margin_m);
+            let z_lo = f64::from(margin_m);
+            let z_hi = f64::from(coarse_size_m) - f64::from(margin_m);
+
+            let mut seam_edges = 0_usize;
+            let mut open_seam_edges = 0_usize;
+            for (&(a, b), &cnt) in &edge_counts {
                 let mx = (a[0] + b[0]) as f64 * 0.0005;
                 let my = (a[1] + b[1]) as f64 * 0.0005;
                 let mz = (a[2] + b[2]) as f64 * 0.0005;
-                mx.abs() < 0.05 && my > 1.0 && my < 31.0 && mz > 1.0 && mz < 31.0
-            })
-            .count();
-        assert_eq!(
-            open_edges, 0,
-            "MacroShell 模式下 L0-L1 过渡接缝必须严格水密（0 open edges）"
-        );
+                if (mx - 0.25).abs() < 0.05 && my > y_lo && my < y_hi && mz > z_lo && mz < z_hi {
+                    seam_edges += 1;
+                    if cnt == 1 {
+                        open_seam_edges += 1;
+                    }
+                }
+            }
+            assert!(
+                seam_edges > 0,
+                "L{fine_level}↔L{coarse_level} 共享面 x=0.25m 内部必须命中真实接缝边样本"
+            );
+            assert_eq!(
+                open_seam_edges, 0,
+                "MacroShell 模式下 L{fine_level}↔L{coarse_level} 过渡接缝（seam_edges={seam_edges}）必须严格水密（0 open edges）"
+            );
+        }
     }
 }

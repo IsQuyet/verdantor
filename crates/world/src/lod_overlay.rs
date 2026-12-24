@@ -213,6 +213,15 @@ impl LodOverlay {
         }
     }
 
+    /// 只读查询热缓存中的脏块载荷（不触发磁盘 I/O）。
+    #[must_use]
+    pub(crate) fn get_cached_chunk(&self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        self.chunk_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&coord).cloned())
+    }
+
     #[cfg(test)]
     pub(crate) fn cached_chunk_count(&self) -> usize {
         self.chunk_cache.read().map_or(0, |g| g.len())

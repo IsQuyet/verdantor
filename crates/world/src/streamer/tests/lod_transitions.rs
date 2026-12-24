@@ -488,11 +488,22 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
         .children()
         .into_iter()
         .map(|c| {
-            let geom = Arc::clone(
-                probe
-                    .shared_l0_geometry(c.coord)
-                    .expect("G->D 闭包下 probe L0 子块必具备完整有效共享几何"),
-            );
+            let geom = probe
+                .shared_l0_geometry(c.coord)
+                .map(Arc::clone)
+                .or_else(|| {
+                    probe.mesh_cache.get_l0_shell(
+                        c.coord,
+                        crate::worldgen::TerrainFieldMode::default_macro_shell(),
+                    )
+                })
+                .or_else(|| {
+                    probe
+                        .pruned_visual_l0
+                        .contains(&c.coord)
+                        .then(|| Arc::clone(&probe.empty_geometry))
+                })
+                .expect("G->D 闭包下 probe L0 子块必具备有效共享/表壳/剪枝几何");
             (c, geom)
         })
         .collect();

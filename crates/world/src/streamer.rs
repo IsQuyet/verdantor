@@ -759,23 +759,31 @@ impl WorldStreamer {
         let vdb_present = &self.vdb_present;
         let chunks = &self.chunks;
         let supply = &self.l0_supply_chunks;
+        let faulted_chunks = &self.faulted_chunks;
         let storage = self.storage.as_deref();
         let overlay = &self.lod_overlay;
         let dirty_cache = &mut self.dirty_sky_col_blocked;
+        let mut newly_faulted: Vec<(ChunkCoord, String)> = Vec::new();
 
-        self.light.relight_dirty_with_sky_occlusion(
+        let relit = self.light.relight_dirty_with_sky_occlusion(
             dirty_coords,
             |cx, cz, y_lo, y_hi_incl, beam| {
                 let mut blocked = [0_u64; 4];
                 let dirty_ys = overlay.dirty_ys_in_col(cx, cz);
+                let mut unbacked_dirty_ys: Vec<i64> = Vec::new();
 
-                // 1. 先叠加未驻留区间内的 VdbVolume / 持久化脏块遮挡（命中 VDB 区域单态摘要 O(1) 短路）。
+                // 1. 先叠加未驻留区间内的 VdbVolume / 热缓存 / 持久化脏块遮挡：
+                //    优先 O(1) 复用缓存与 VdbVolume 区域单态摘要；故障块一律保守按全不透明遮挡并保留故障语义。
                 for &cy in dirty_ys {
                     if cy < y_lo || y_hi_incl.is_some_and(|hi| cy > hi) {
                         continue;
                     }
                     let c = ChunkCoord::new(cx, cy, cz);
-                    let mask = if let Some(&cached) = dirty_cache.get(&c) {
+                    let mask = if faulted_chunks.contains_key(&c)
+                        || storage.is_some_and(|s| s.is_chunk_faulted(c))
+                    {
+                        [u64::MAX; 4]
+                    } else if let Some(&cached) = dirty_cache.get(&c) {
                         cached
                     } else if vdb_present.contains(&c) {
                         let computed = if let Some(origin) = c.origin_voxel() {
@@ -805,6 +813,10 @@ impl WorldStreamer {
                         let computed = ChunkLightSummary::extract_col_blocked(data);
                         dirty_cache.insert(c, computed);
                         computed
+                    } else if let Some(data) = overlay.get_cached_chunk(c) {
+                        let computed = ChunkLightSummary::extract_col_blocked(&data);
+                        dirty_cache.insert(c, computed);
+                        computed
                     } else if let Some(store) = storage {
                         match store.load_chunk(c) {
                             Ok(Some(data)) => {
@@ -812,9 +824,18 @@ impl WorldStreamer {
                                 dirty_cache.insert(c, computed);
                                 computed
                             }
-                            Ok(None) | Err(_) => [0; 4],
+                            Ok(None) => {
+                                // 盘上无该脏块覆写：交由下方程序化地形遮挡判定，绝不静默跳过该层。
+                                unbacked_dirty_ys.push(cy);
+                                [0; 4]
+                            }
+                            Err(err) => {
+                                newly_faulted.push((c, err.to_string()));
+                                [u64::MAX; 4]
+                            }
                         }
                     } else {
+                        unbacked_dirty_ys.push(cy);
                         [0; 4]
                     };
                     for (dst, &m) in blocked.iter_mut().zip(mask.iter()) {
@@ -836,15 +857,36 @@ impl WorldStreamer {
                     beam[2] & !blocked[2],
                     beam[3] & !blocked[3],
                 ];
+                let effective_dirty_storage: Vec<i64>;
+                let effective_dirty_ys: &[i64] = if unbacked_dirty_ys.is_empty() {
+                    dirty_ys
+                } else {
+                    effective_dirty_storage = dirty_ys
+                        .iter()
+                        .copied()
+                        .filter(|y| !unbacked_dirty_ys.contains(y))
+                        .collect();
+                    &effective_dirty_storage
+                };
                 let proc_blocked = generator.column_procedural_sky_blocked_mask(
-                    cx, cz, y_lo, y_hi_incl, dirty_ys, remaining,
+                    cx,
+                    cz,
+                    y_lo,
+                    y_hi_incl,
+                    effective_dirty_ys,
+                    remaining,
                 );
                 for (dst, &m) in blocked.iter_mut().zip(proc_blocked.iter()) {
                     *dst |= m;
                 }
                 blocked
             },
-        )
+        );
+        for (fc, reason) in newly_faulted {
+            self.dirty_sky_col_blocked.remove(&fc);
+            self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
+        }
+        relit
     }
 
     #[inline]

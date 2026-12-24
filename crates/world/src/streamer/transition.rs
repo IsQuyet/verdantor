@@ -1257,9 +1257,13 @@ impl WorldStreamer {
                         && self.is_staged_lod_content_current(lod);
                     let staged_geom = self.staged_meshes.remove(&lod);
                     self.staged_lod_specs.remove(&lod);
+                    let staged_mode = self.staged_lod_modes.remove(&lod);
                     let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
                     if is_fresh_refresh && let Some(geom) = staged_geom {
                         self.remove_stale_delivered(lod);
+                        if let Some(mode) = staged_mode {
+                            self.delivered_lod_modes.insert(lod, mode);
+                        }
                         self.lod_overlay
                             .complete_refresh_if_matches(lod, staged_refresh_rev);
                         self.push_mesh_ready_event(lod, geom, events);

@@ -165,24 +165,34 @@ impl WorldStreamer {
             // 使跨消费者接手时可直接复用同一单飞生产者，到包时若仍无需求则在 handle_done 中自然落缓存/丢弃。
             self.cancel_l0_mesh(coord);
         }
-        let Some(slot) = self.l0_geometries.get_mut(&coord) else {
-            return;
-        };
-        if !slot.physics_held {
-            return;
+        if let Some(slot) = self.l0_geometries.get_mut(&coord)
+            && slot.physics_held
+        {
+            slot.physics_held = false;
+            if !slot.visual_held {
+                let removed = self
+                    .l0_geometries
+                    .remove(&coord)
+                    .expect("方才已确认存在该共享几何槽位");
+                let _ = self.collider.remove_geometry(coord);
+                if self.authoritative_complete_stamp(coord) == Some(removed.stamp) {
+                    self.mesh_cache
+                        .insert_l0(coord, removed.stamp, removed.geometry);
+                }
+            }
         }
-        slot.physics_held = false;
-        if slot.visual_held {
-            return;
-        }
-        let removed = self
-            .l0_geometries
-            .remove(&coord)
-            .expect("方才已确认存在该共享几何槽位");
-        let _ = self.collider.remove_geometry(coord);
-        if self.authoritative_complete_stamp(coord) == Some(removed.stamp) {
-            self.mesh_cache
-                .insert_l0(coord, removed.stamp, removed.geometry);
+        // 释放最后一份远端物理保活后，若该 L0 仍在视觉 Cut 且当前视觉目标已转为深腹剪枝或 MacroShell，
+        // 须立刻清掉旧 Full 碰撞槽并切回目标场求值域，防止假收敛与残留 Full 槽。
+        if self.lod_tree.contains_l0(coord)
+            && (self.is_l0_deep_interior_pruned(coord) || self.use_l0_macro_shell_mesh(coord))
+        {
+            let mut pending = std::mem::take(&mut self.pending_events);
+            self.reconcile_single_l0_field_mode(coord, &mut pending);
+            self.flush_ready_transitions(&mut pending);
+            if !self.pending_events.is_empty() {
+                pending.append(&mut self.pending_events);
+            }
+            self.pending_events = pending;
         }
     }
 
@@ -776,6 +786,12 @@ impl WorldStreamer {
         {
             return;
         }
+        self.release_visual_full_l0_slot(coord);
+    }
+
+    /// 显式解除视觉侧对 `Full` L0 共享槽位（`l0_geometries` 与 `collider`）的持有。
+    /// 用于视觉卸载，以及 `L0` 仍留在 Cut 但切换至深腹剪枝空壳或 `MacroShell` 视觉路径时清理旧 `Full` 碰撞槽。
+    pub(super) fn release_visual_full_l0_slot(&mut self, coord: ChunkCoord) {
         self.fault_degraded_visual_revs.remove(&coord);
         let Some(slot) = self.l0_geometries.get_mut(&coord) else {
             let _ = self.collider.remove_geometry(coord);
