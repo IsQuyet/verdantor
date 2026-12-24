@@ -625,18 +625,8 @@ impl WorldStreamer {
         {
             return false;
         }
-        let chunk_m = crate::collision::CHUNK_SIZE_METERS;
-        let min_m = [
-            coord.x as f32 * chunk_m,
-            coord.y as f32 * chunk_m,
-            coord.z as f32 * chunk_m,
-        ];
-        let max_m = [min_m[0] + chunk_m, min_m[1] + chunk_m, min_m[2] + chunk_m];
-        if !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
-            return false;
-        }
         matches!(
-            self.generator.classify_region(min_m, max_m),
+            self.generator.classify_lod_node(LodCoord::l0(coord)),
             RegionClass::AlwaysAir | RegionClass::AlwaysWater
         )
     }

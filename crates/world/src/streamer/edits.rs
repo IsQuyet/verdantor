@@ -272,20 +272,14 @@ impl WorldStreamer {
             .generator
             .coarse_uniform_y_range(min_voxel[1], max_incl[1]);
         if base_uniform.is_none() && !out_of_world_air {
-            let vs = crate::collision::VOXEL_SIZE_METERS;
-            let min_m = [
-                min_voxel[0] as f32 * vs,
-                min_voxel[1] as f32 * vs,
-                min_voxel[2] as f32 * vs,
-            ];
-            let max_m = [
-                max_excl[0] as f32 * vs,
-                max_excl[1] as f32 * vs,
-                max_excl[2] as f32 * vs,
+            let min_v = [
+                i128::from(min_voxel[0]),
+                i128::from(min_voxel[1]),
+                i128::from(min_voxel[2]),
             ];
             base_uniform = self
                 .generator
-                .uniform_sample_for_class(self.generator.classify_region(min_m, max_m));
+                .uniform_sample_for_class(self.generator.classify_voxel_box(min_v, max_excl));
         }
 
         let active_hits = self.intersecting_active_dirty(cmin, cmax);

@@ -2165,28 +2165,9 @@ impl WorldStreamer {
             .generator
             .coarse_uniform_y_range(min_v[1] as i64, max_incl_v[1] as i64);
         if base_uniform.is_none() {
-            const MAX_EXACT_F32_VOXEL: i128 = 1 << 23;
-            if min_v
-                .iter()
-                .chain(max_excl_v.iter())
-                .any(|&v| v.abs() > MAX_EXACT_F32_VOXEL)
-            {
-                return false;
-            }
-            let vs = crate::collision::VOXEL_SIZE_METERS;
-            let min_m = [
-                min_v[0] as f32 * vs,
-                min_v[1] as f32 * vs,
-                min_v[2] as f32 * vs,
-            ];
-            let max_m = [
-                max_excl_v[0] as f32 * vs,
-                max_excl_v[1] as f32 * vs,
-                max_excl_v[2] as f32 * vs,
-            ];
             base_uniform = self
                 .generator
-                .uniform_sample_for_class(self.generator.classify_region(min_m, max_m));
+                .uniform_sample_for_class(self.generator.classify_voxel_box(min_v, max_excl_v));
         }
         let Some(base_sample) = base_uniform else {
             return false;

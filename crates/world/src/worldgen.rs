@@ -1012,22 +1012,29 @@ impl TerrainGenerator {
 
     /// 返回程序化地形可能包含非均匀体素（地表、海面或洞穴）的解析世界垂直包围区间（米）。
     /// 严格处于该区间之外的未编辑区域保证为均匀纯空天或均匀深岩。
+    ///
+    /// 以 `f64` 求值并向两侧外扩取整到 `f32`，防止大绝对 `base_height` 下 `f32` 尾数舍入将上下界压成空区间。
     #[must_use]
     pub fn non_uniform_y_bounds_m(&self) -> (f32, f32) {
-        let base = self.config.base_height as f32;
-        let sea = self.config.sea_level as f32;
-        let surface_min_v = base - self.max_relief - 4.0 * self.max_normalizer;
+        let base = self.config.base_height as f64;
+        let sea = self.config.sea_level as f64;
+        let max_relief = f64::from(self.max_relief);
+        let max_norm = f64::from(self.max_normalizer);
+        let surface_min_v = base - max_relief - 4.0 * max_norm;
         let min_v = if self.config.caves {
-            surface_min_v.min(base + CAVE_MIN_REL_Y - 4.0)
+            surface_min_v.min(base + f64::from(CAVE_MIN_REL_Y) - 4.0)
         } else {
             surface_min_v
         };
-        let surface_max_v = base + self.max_relief + 2.5 * self.max_normalizer;
+        let surface_max_v = base + max_relief + 2.5 * max_norm;
         let max_v = surface_max_v.max(sea + 1.0);
-        (
-            min_v * crate::collision::VOXEL_SIZE_METERS,
-            max_v * crate::collision::VOXEL_SIZE_METERS,
-        )
+        let voxel_m = f64::from(crate::collision::VOXEL_SIZE_METERS);
+        let min_m = round_f64_down_to_f32(min_v * voxel_m);
+        let mut max_m = round_f64_up_to_f32(max_v * voxel_m);
+        if min_m.is_finite() && max_m.is_finite() && max_m <= min_m {
+            max_m = min_m.next_up();
+        }
+        (min_m, max_m)
     }
 
     /// 返回当前程序化地形生成器的 3D 每轴内容边界（水平 X/Z 无界，垂直 Y 收缩到解析非均匀带）。
@@ -1057,24 +1064,134 @@ impl TerrainGenerator {
         if let Some(sample) = self.coarse_uniform_chunk(oy) {
             return Some(sample);
         }
-        let chunk_m = crate::collision::CHUNK_SIZE_METERS;
-        let min_m = [
-            coord.x as f32 * chunk_m,
-            coord.y as f32 * chunk_m,
-            coord.z as f32 * chunk_m,
+        self.uniform_sample_for_class(self.classify_lod_node(LodCoord::l0(coord)))
+    }
+
+    /// 直接按精确整数体素坐标对任意 LOD 节点执行保守单态/表面分类，避免大绝对坐标下经 `f32` 米制转换失精。
+    #[must_use]
+    pub(crate) fn classify_lod_node(&self, node: LodCoord) -> RegionClass {
+        let Some(origin) = node.origin_voxel() else {
+            return RegionClass::MaybeSurface;
+        };
+        let Some(span) = i128::from(CHUNK_EDGE).checked_shl(u32::from(node.level)) else {
+            return RegionClass::MaybeSurface;
+        };
+        let min_v = [
+            i128::from(origin[0]),
+            i128::from(origin[1]),
+            i128::from(origin[2]),
         ];
-        let max_m = [min_m[0] + chunk_m, min_m[1] + chunk_m, min_m[2] + chunk_m];
-        self.uniform_sample_for_class(self.classify_region(min_m, max_m))
+        self.classify_voxel_box(min_v, [min_v[0] + span, min_v[1] + span, min_v[2] + span])
+    }
+
+    /// 直接按精确整数体素半开包围盒 `[min_voxel, max_excl_voxel)` 执行保守单态/表面分类。
+    #[must_use]
+    pub(crate) fn classify_voxel_box(
+        &self,
+        min_voxel: [i128; 3],
+        max_excl_voxel: [i128; 3],
+    ) -> RegionClass {
+        let ox = min_voxel[0].min(max_excl_voxel[0]);
+        let oy = min_voxel[1].min(max_excl_voxel[1]);
+        let oz = min_voxel[2].min(max_excl_voxel[2]);
+        let x1 = min_voxel[0].max(max_excl_voxel[0]);
+        let y1 = min_voxel[1].max(max_excl_voxel[1]);
+        let z1 = min_voxel[2].max(max_excl_voxel[2]);
+
+        let span_x = (x1 - ox).max(0);
+        let span_y = (y1 - oy).max(0);
+        let span_z = (z1 - oz).max(0);
+
+        // 与 `fill_lod_halo_impl` 实际采样范围严格对齐的构网 Halo 边带（体素）：
+        // 任意层级 `step = 1 << level` 直接采样 `[oy - 2*step, oy + 33*step]`（体素中心 `+0.5`），
+        // 相对本体 `[oy, oy + 32*step)` 覆盖 `(-2*step, +(step + 1))`（L0 为 `(-2, +2)`）。
+        let max_span = span_x.max(span_y).max(span_z);
+        let step = (max_span / i128::from(CHUNK_EDGE)).max(1);
+        let halo_neg = 2 * step;
+        let halo_pos = step + 1;
+        let halo_min_y = oy - halo_neg;
+        let halo_max_y = oy + span_y + halo_pos;
+        let base_i = i128::from(self.config.base_height);
+        let sea_i = i128::from(self.config.sea_level);
+        let rel_min_y = (halo_min_y - base_i) as f32;
+        let rel_max_y = (halo_max_y - base_i) as f32;
+        let in_cave_band = self.config.caves
+            && rel_max_y >= CAVE_MIN_REL_Y - 4.0
+            && rel_min_y <= CAVE_MAX_REL_Y + 4.0;
+
+        // O(1) 全局高度早退仅在 Halo 扩充之后执行，并统一以相对 base_height 的整数差值比较，消除大绝对高度下 f32 舍入失真。
+        if rel_min_y >= self.max_relief + 2.5 * self.max_normalizer && halo_min_y >= sea_i {
+            return RegionClass::AlwaysAir;
+        }
+        if !in_cave_band && rel_max_y <= -self.max_relief - 4.0 * self.max_normalizer {
+            return RegionClass::AlwaysSolid;
+        }
+
+        // 宏观倍频（Octave 0，占总起伏 16/21）在 5×5 均匀格点上采样，高频倍频（Octave 1..）直接用解析幅值包络（<= 0.75 * amp）界定，
+        // 避免高频倍频双向加倍；单层 2D 五次平滑梯度噪声在全部 8×8 单位梯度对上满足 |noise| < 0.75 且 |d(noise)/du| < 3.8（单测穷举验证）。
+        let relief_abs = self.config.relief.abs();
+        let macro_spec = HEIGHT_OCTAVES[0];
+        let macro_amp = relief_abs * macro_spec.weight * 1.4;
+        let macro_cell = f32::from(1_u16 << macro_spec.shift);
+        let detail_amp_bound: f32 = HEIGHT_OCTAVES[1..]
+            .iter()
+            .map(|o| relief_abs * o.weight * 1.4 * 0.75)
+            .sum();
+
+        const GRID_STEPS: i128 = 4; // 5x5 采样点，覆盖含 Halo 的 X/Z 包围范围
+        let total_span_x = span_x + halo_neg + halo_pos;
+        let total_span_z = span_z + halo_neg + halo_pos;
+        let hw_x = total_span_x as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
+        let hw_z = total_span_z as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
+        let macro_lip = macro_amp * (3.8 * (hw_x + hw_z) / macro_cell).min(1.5);
+        let local_half_band = macro_lip + detail_amp_bound;
+
+        let (local_min_rel_h, local_max_rel_h) = if local_half_band < self.max_relief {
+            let x0 = ox - halo_neg;
+            let z0 = oz - halo_neg;
+            let mut s_min = f32::INFINITY;
+            let mut s_max = f32::NEG_INFINITY;
+            for iz in 0..=GRID_STEPS {
+                let dz = (total_span_z * iz) / GRID_STEPS;
+                let wz = (z0 + dz).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                for ix in 0..=GRID_STEPS {
+                    let dx = (total_span_x * ix) / GRID_STEPS;
+                    let wx = (x0 + dx).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                    let h0 = self.eval_height_octave_at(0, wx, wz);
+                    s_min = s_min.min(h0);
+                    s_max = s_max.max(h0);
+                }
+            }
+            (
+                (s_min - local_half_band).max(-self.max_relief),
+                (s_max + local_half_band).min(self.max_relief),
+            )
+        } else {
+            (-self.max_relief, self.max_relief)
+        };
+
+        // 1. 严格高于局部地表：全在海平面以上为纯空天，全在海平面以下为均匀纯水体（均无实体表面，但语义严格区分）。
+        if rel_min_y >= local_max_rel_h + 2.5 * self.max_normalizer {
+            if halo_min_y >= sea_i {
+                return RegionClass::AlwaysAir;
+            }
+            if halo_max_y <= sea_i {
+                return RegionClass::AlwaysWater;
+            }
+        }
+
+        // 2. 严格低于局部地表且不触及洞穴带：保证为均匀纯实心岩石。
+        if !in_cave_band && rel_max_y <= local_min_rel_h - 4.0 * self.max_normalizer {
+            return RegionClass::AlwaysSolid;
+        }
+
+        RegionClass::MaybeSurface
     }
 
     /// 对任意 3D 世界空间包围盒 `[min_m, max_m)`（米）执行保守单态/表面分类。
     ///
-    /// 复用 O(1) 全局高度早退 + 宏观倍频 5×5 局部采样 ± 解析 Lipschitz 斜率界 +
-    /// 高频倍频幅值包络 + 洞穴/海面带判定：
-    /// - [`RegionClass::AlwaysAir`]：区域内（含构网边带）保证全为均匀空气；
-    /// - [`RegionClass::AlwaysWater`]：区域内（含构网边带）保证全为均匀纯水体（非实心岩）；
-    /// - [`RegionClass::AlwaysSolid`]：区域内（含构网边带）保证全为均匀实心岩石；
-    /// - [`RegionClass::MaybeSurface`]：可能包含地表、海面、洞穴等非均匀几何。
+    /// 当 `f32` 输入边界超出逐整数体素可精确分辨的范围（`|v_voxel| > 2^24`）时，保守退回 [`RegionClass::MaybeSurface`]，
+    /// 避免大绝对坐标下因 `f32` 舍入丢失区块跨度而误剪混合地表。
     #[must_use]
     pub fn classify_region(&self, min_m: [f32; 3], max_m: [f32; 3]) -> RegionClass {
         if !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
@@ -1098,108 +1215,19 @@ impl TerrainGenerator {
         let vy1_f = (hi_m[1] * inv_voxel).ceil();
         let vz0_f = (lo_m[2] * inv_voxel).floor();
         let vz1_f = (hi_m[2] * inv_voxel).ceil();
-        const MAX_SAFE_VOXEL_F: f32 = 1.0e15;
+        // `f32` 仅在 `[-2^24, 2^24]` 内能逐整数体素精确分辨；超出后单个体素或整块宽度可能已被舍入吞噬，必须保守放行。
+        const MAX_EXACT_VOXEL_F: f32 = 16_777_216.0;
         if [vx0_f, vx1_f, vy0_f, vy1_f, vz0_f, vz1_f]
             .iter()
-            .any(|v| v.abs() > MAX_SAFE_VOXEL_F)
+            .any(|v| v.abs() > MAX_EXACT_VOXEL_F)
         {
             return RegionClass::MaybeSurface;
         }
 
-        let ox = vx0_f as i64;
-        let oy = vy0_f as i64;
-        let oz = vz0_f as i64;
-        let span_x = (vx1_f as i64).saturating_sub(ox).max(0);
-        let span_y = (vy1_f as i64).saturating_sub(oy).max(0);
-        let span_z = (vz1_f as i64).saturating_sub(oz).max(0);
-
-        // 与 `fill_lod_halo_impl` 实际采样范围严格对齐的构网 Halo 边带（体素）：
-        // 任意层级 `step = 1 << level` 直接采样 `[oy - 2*step, oy + 33*step]`（体素中心 `+0.5`），
-        // 相对本体 `[oy, oy + 32*step)` 覆盖 `(-2*step, +(step + 1))`（L0 为 `(-2, +2)`）。
-        let max_span = span_x.max(span_y).max(span_z);
-        let step = (max_span / i64::from(CHUNK_EDGE)).max(1);
-        let halo_neg = 2 * step;
-        let halo_pos = step + 1;
-        let halo_min_y = oy.saturating_sub(halo_neg);
-        let halo_max_y = oy.saturating_add(span_y).saturating_add(halo_pos);
-        let base_i = i128::from(self.config.base_height);
-        let rel_min_y = (i128::from(halo_min_y) - base_i) as f32;
-        let rel_max_y = (i128::from(halo_max_y) - base_i) as f32;
-        let in_cave_band = self.config.caves
-            && rel_max_y >= CAVE_MIN_REL_Y - 4.0
-            && rel_min_y <= CAVE_MAX_REL_Y + 4.0;
-
-        // O(1) 全局高度早退仅在 Halo 扩充之后执行，并统一以相对 base_height 的整数差值比较，消除大绝对高度下 f32 舍入失真。
-        if rel_min_y >= self.max_relief + 2.5 * self.max_normalizer
-            && halo_min_y >= self.config.sea_level
-        {
-            return RegionClass::AlwaysAir;
-        }
-        if !in_cave_band && rel_max_y <= -self.max_relief - 4.0 * self.max_normalizer {
-            return RegionClass::AlwaysSolid;
-        }
-
-        // 宏观倍频（Octave 0，占总起伏 16/21）在 5×5 均匀格点上采样，高频倍频（Octave 1..）直接用解析幅值包络（<= 0.75 * amp）界定，
-        // 避免高频倍频双向加倍；单层 2D 五次平滑梯度噪声在全部 8×8 单位梯度对上满足 |noise| < 0.75 且 |d(noise)/du| < 3.8（单测穷举验证）。
-        let relief_abs = self.config.relief.abs();
-        let macro_spec = HEIGHT_OCTAVES[0];
-        let macro_amp = relief_abs * macro_spec.weight * 1.4;
-        let macro_cell = f32::from(1_u16 << macro_spec.shift);
-        let detail_amp_bound: f32 = HEIGHT_OCTAVES[1..]
-            .iter()
-            .map(|o| relief_abs * o.weight * 1.4 * 0.75)
-            .sum();
-
-        const GRID_STEPS: i64 = 4; // 5x5 采样点，覆盖含 Halo 的 X/Z 包围范围
-        let total_span_x = span_x.saturating_add(halo_neg).saturating_add(halo_pos);
-        let total_span_z = span_z.saturating_add(halo_neg).saturating_add(halo_pos);
-        let hw_x = total_span_x as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
-        let hw_z = total_span_z as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
-        let macro_lip = macro_amp * (3.8 * (hw_x + hw_z) / macro_cell).min(1.5);
-        let local_half_band = macro_lip + detail_amp_bound;
-
-        let (local_min_rel_h, local_max_rel_h) = if local_half_band < self.max_relief {
-            let x0 = ox.saturating_sub(halo_neg);
-            let z0 = oz.saturating_sub(halo_neg);
-            let mut s_min = f32::INFINITY;
-            let mut s_max = f32::NEG_INFINITY;
-            for iz in 0..=GRID_STEPS {
-                let dz = (i128::from(total_span_z) * i128::from(iz)) / i128::from(GRID_STEPS);
-                let wz =
-                    (i128::from(z0) + dz).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-                for ix in 0..=GRID_STEPS {
-                    let dx = (i128::from(total_span_x) * i128::from(ix)) / i128::from(GRID_STEPS);
-                    let wx = (i128::from(x0) + dx).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-                        as i64;
-                    let h0 = self.eval_height_octave_at(0, wx, wz);
-                    s_min = s_min.min(h0);
-                    s_max = s_max.max(h0);
-                }
-            }
-            (
-                (s_min - local_half_band).max(-self.max_relief),
-                (s_max + local_half_band).min(self.max_relief),
-            )
-        } else {
-            (-self.max_relief, self.max_relief)
-        };
-
-        // 1. 严格高于局部地表：全在海平面以上为纯空天，全在海平面以下为均匀纯水体（均无实体表面，但语义严格区分）。
-        if rel_min_y >= local_max_rel_h + 2.5 * self.max_normalizer {
-            if halo_min_y >= self.config.sea_level {
-                return RegionClass::AlwaysAir;
-            }
-            if halo_max_y <= self.config.sea_level {
-                return RegionClass::AlwaysWater;
-            }
-        }
-
-        // 2. 严格低于局部地表且不触及洞穴带：保证为均匀纯实心岩石。
-        if !in_cave_band && rel_max_y <= local_min_rel_h - 4.0 * self.max_normalizer {
-            return RegionClass::AlwaysSolid;
-        }
-
-        RegionClass::MaybeSurface
+        self.classify_voxel_box(
+            [vx0_f as i128, vy0_f as i128, vz0_f as i128],
+            [vx1_f as i128, vy1_f as i128, vz1_f as i128],
+        )
     }
 
     #[inline]
@@ -1588,6 +1616,26 @@ fn eval_cave_raw(seed: u64, wx: i128, wy: i128, wz: i128) -> f32 {
     let n3 = noise3(seed, CAVE_DOMAIN_C, 4, wx, wy, wz);
     let r2 = n1 * n1 + n2 * n2 + 0.04 * n3;
     (CAVE_THRESHOLD - r2) * CAVE_DIST_SCALE
+}
+
+#[inline]
+fn round_f64_down_to_f32(v: f64) -> f32 {
+    let f = v as f32;
+    if f.is_finite() && f64::from(f) > v {
+        f.next_down()
+    } else {
+        f
+    }
+}
+
+#[inline]
+fn round_f64_up_to_f32(v: f64) -> f32 {
+    let f = v as f32;
+    if f.is_finite() && f64::from(f) < v {
+        f.next_up()
+    } else {
+        f
+    }
 }
 
 #[inline]
@@ -2552,5 +2600,96 @@ mod tests {
             &mut geom,
         );
         let _ = generator.sample_l0_voxel(-5, 100_663_288, 64);
+    }
+
+    #[test]
+    fn extreme_base_height_classify_and_non_uniform_bounds_stay_conservative() {
+        // 1. 问题 A 回归：base_height = 536_870_928, relief = 0, caves = false, sea_level = 0，
+        //    L0 (0, 16_777_216, 0) 跨越真实地表 [536_870_912, 536_870_944)；
+        //    整数分类接口绝不可误判为 AlwaysSolid，且 f32 classify_region 在超出逐体素分辨域时必须保守退回 MaybeSurface。
+        let high_gen = TerrainGenerator::new(TerrainConfig {
+            seed: 42,
+            base_height: 536_870_928,
+            sea_level: 0,
+            relief: 0.0,
+            caves: false,
+        });
+        let surface_cc = ChunkCoord::new(0, 16_777_216, 0);
+        let below_cc = ChunkCoord::new(0, 16_777_215, 0);
+        let above_cc = ChunkCoord::new(0, 16_777_217, 0);
+
+        let surface_chunk = high_gen.generate_chunk(surface_cc);
+        assert!(
+            surface_chunk.uniform_value().is_none(),
+            "前置条件：L0 (0, 16_777_216, 0) 必为含地表的混合块"
+        );
+        assert_eq!(
+            high_gen.classify_lod_node(LodCoord::l0(surface_cc)),
+            RegionClass::MaybeSurface,
+            "整数节点分类不得把大高度混合地表块误判为均匀单态"
+        );
+        assert_eq!(
+            high_gen.classify_chunk_uniform(surface_cc),
+            None,
+            "classify_chunk_uniform 不得用纯岩替代大高度混合地表块"
+        );
+        assert_eq!(
+            high_gen.classify_chunk_uniform(below_cc),
+            Some(high_gen.rock_sample()),
+            "地表下方深岩块应精确折叠为均匀岩石"
+        );
+        assert_eq!(
+            high_gen.classify_chunk_uniform(above_cc),
+            Some(VoxelSample::AIR),
+            "地表上方纯空块应精确折叠为均匀空气"
+        );
+        let chunk_m = crate::collision::CHUNK_SIZE_METERS;
+        let min_m = [0.0_f32, surface_cc.y as f32 * chunk_m, 0.0];
+        let max_m = [min_m[0] + chunk_m, min_m[1] + chunk_m, min_m[2] + chunk_m];
+        assert_eq!(
+            high_gen.classify_region(min_m, max_m),
+            RegionClass::MaybeSurface,
+            "当 f32 米制边界丧失逐体素分辨精度时，classify_region 必须保守退回 MaybeSurface"
+        );
+
+        // 2. 问题 B 回归：base_height = 100_663_296 平地配置下，non_uniform_y_bounds_m 必须向外保守取整、
+        //    严格满足 min_m < max_m 并覆盖真实体素带，确保 LodTree 不会视为空区间漏掉地表根。
+        let flat_high_gen = TerrainGenerator::new(TerrainConfig {
+            seed: 42,
+            base_height: 100_663_296,
+            sea_level: 0,
+            relief: 0.0,
+            caves: false,
+        });
+        let (min_band_m, max_band_m) = flat_high_gen.non_uniform_y_bounds_m();
+        let exact_surface_m = 100_663_296.0_f64 * f64::from(crate::collision::VOXEL_SIZE_METERS);
+        assert!(
+            min_band_m.is_finite() && max_band_m.is_finite() && min_band_m < max_band_m,
+            "大 base_height 下 non_uniform_y_bounds_m 必须严格满足 min < max，got ({min_band_m}, {max_band_m})"
+        );
+        assert!(
+            f64::from(min_band_m) <= exact_surface_m - 2.25
+                && f64::from(max_band_m) >= exact_surface_m + 1.5,
+            "non_uniform_y_bounds_m 必须向外完整覆盖真实地表区间，got ({min_band_m}, {max_band_m})"
+        );
+
+        let mut tree = crate::lod_tree::LodTree::default();
+        let cam_y = exact_surface_m as f32 + 8.0;
+        let view = crate::lod_tree::LodViewParams {
+            camera_pos: [8.0, cam_y, 8.0],
+            camera_forward: [0.0, 0.0, -1.0],
+            max_lod: 4,
+            quality: crate::lod_tree::LodQuality::Medium,
+            root_radius: 2,
+            viewport_height_px: 720.0,
+            fov_y_rad: 45.0_f32.to_radians(),
+        };
+        let _ = tree.update(view, flat_high_gen.content_bounds(), |node, _, _| {
+            flat_high_gen.classify_lod_node(node)
+        });
+        assert!(
+            !tree.desired().is_empty(),
+            "大 base_height 平地配置下 LodTree 必须保留地表根节点，不得因 bounds 坍缩为空而漏根"
+        );
     }
 }

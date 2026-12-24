@@ -305,14 +305,44 @@ fn max_seam_gap_along_plane(
     plane_max: f32,
     tol: f32,
 ) -> f32 {
+    max_seam_gap_along_plane_uv(
+        fine_meshes,
+        coarse,
+        axis,
+        seam_coord,
+        plane_min,
+        plane_max,
+        plane_min,
+        plane_max,
+        tol,
+    )
+    .0
+}
+
+/// 支持分轴 `(u_min..u_max, v_min..v_max)` 的接缝裂缝统计，同时返回命中的接缝净边界边数量。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "测试辅助函数直接接收分轴接缝过滤区间与容差参数"
+)]
+fn max_seam_gap_along_plane_uv(
+    fine_meshes: &[WorldMesh],
+    coarse: &WorldMesh,
+    axis: usize,
+    seam_coord: f32,
+    u_min: f32,
+    u_max: f32,
+    v_min: f32,
+    v_max: f32,
+    tol: f32,
+) -> (f32, usize) {
     let u_ax = (axis + 1) % 3;
     let v_ax = (axis + 2) % 3;
     let on_seam = |p: [f32; 3]| {
         (p[axis] - seam_coord).abs() <= tol
-            && p[u_ax] > plane_min + tol
-            && p[u_ax] < plane_max - tol
-            && p[v_ax] > plane_min + tol
-            && p[v_ax] < plane_max - tol
+            && p[u_ax] > u_min + tol
+            && p[u_ax] < u_max - tol
+            && p[v_ax] > v_min + tol
+            && p[v_ax] < v_max - tol
     };
     struct SeamEdge {
         count: i32,
@@ -354,10 +384,12 @@ fn max_seam_gap_along_plane(
         }
     }
     let mut max_gap = 0.0_f32;
+    let mut sampled_edges = 0_usize;
     for edge in seam_edges.values() {
         if edge.count == 0 {
             continue;
         }
+        sampled_edges += 1;
         let a = edge.a;
         let b = edge.b;
         let mid = [
@@ -383,7 +415,7 @@ fn max_seam_gap_along_plane(
             }
         }
     }
-    max_gap
+    (max_gap, sampled_edges)
 }
 
 fn sdf_plane(p: [f32; 3]) -> (f32, NaturalId) {
@@ -2343,10 +2375,24 @@ fn shared_l0_bisect_l4_l3_cross_origin_matches_seam_bit_exact() {
         open, 0,
         "[L4<->L3 cross-origin] 接缝必须严格 0 开放边，got {open}"
     );
-    let gap = max_seam_gap_along_plane(&fine_l3, &coarse_l4_w, 0, 0.5, 16.5, 496.5, 1e-3);
+    let (gap, sampled_edges) = max_seam_gap_along_plane_uv(
+        &fine_l3,
+        &coarse_l4_w,
+        0,
+        0.5,
+        -500.0,
+        -1.0,
+        16.5,
+        496.5,
+        1e-3,
+    );
+    assert!(
+        sampled_edges > 0,
+        "[L4<->L3 cross-origin] 接缝裂缝检查必须命中非空净接缝边样本"
+    );
     assert!(
         gap < 1e-6,
-        "[L4<->L3 cross-origin] 接缝间隙应为 0（无跨块舍入偏差），got {gap}"
+        "[L4<->L3 cross-origin] 接缝间隙应为 0（无跨块舍入偏差），got {gap} (sampled_edges={sampled_edges})"
     );
 }
 

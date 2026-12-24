@@ -335,11 +335,11 @@ impl WorldStreamer {
         };
         let overlay = &self.lod_overlay;
         let generator = &self.generator;
-        let diff = self.lod_tree.update(view, content, |node, min_m, max_m| {
+        let diff = self.lod_tree.update(view, content, |node, _min_m, _max_m| {
             if overlay.has_dirty_in_node(node) {
                 RegionClass::MaybeSurface
             } else {
-                generator.classify_region(min_m, max_m)
+                generator.classify_lod_node(node)
             }
         });
         let cut_changed = !diff.is_empty();
