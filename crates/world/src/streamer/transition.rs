@@ -1034,6 +1034,9 @@ impl WorldStreamer {
     }
 
     pub(super) fn on_lod_delivered(&mut self, lod: LodCoord) {
+        if lod.level > 0 && !self.stale_ancestor_counts.is_empty() {
+            self.coarsening_priorities_dirty = true;
+        }
         self.transitions.wake_lod(lod);
         self.transitions
             .wake_action_waiters(TransitionAction::Deliver(lod));

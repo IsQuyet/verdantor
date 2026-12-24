@@ -682,6 +682,11 @@ impl WorldStreamer {
         // 当邻近细化/粗化改变了留在 Cut 中粗块的 TransitionSpec 时，失效在途/暂存旧版并触发重构或缓存热替换。
         // 常规相机移动（max_lod 未变且 !force）仅增量检查切面变化集合 2 跳曼哈顿邻域内的粗节点，避免每步全表扫描 delivered_lod_specs。
         if cut_changed || force {
+            if !self.stale_ancestor_counts.is_empty() {
+                // 切面变化可能改变粗化根的边界依赖或仍 eligible 的 Refine 子树目标叶；
+                // 此处仅置脏，统一由批末 `reclassify_and_sort_pending_lod` 单次传播刷新。
+                self.coarsening_priorities_dirty = true;
+            }
             if force || prev_max_lod != Some(view.max_lod) {
                 let stale_staged: Vec<LodCoord> = self
                     .staged_lod_specs

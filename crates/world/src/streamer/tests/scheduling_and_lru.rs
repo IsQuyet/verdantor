@@ -994,6 +994,110 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
 }
 
 #[test]
+fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propagation() {
+    use super::super::transition::TransitionAction;
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 11,
+        base_height: 8,
+        relief: 0.0,
+        sea_level: 0,
+        caves: false,
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(2, 4, 0));
+    let content = streamer.generator.content_bounds();
+
+    let make_view = |cam_x: f32| LodViewParams {
+        camera_pos: [cam_x, 4.0, 16.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: 120.0,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 3,
+    };
+
+    // 1. x=4 建切面，仅标记 L1(1,0,0) 与非空 R=L2(1,0,0) 已交付并填当前 spec。
+    let v0 = make_view(4.0);
+    let _ = streamer.lod_tree.update(v0, content, |_, min_m, max_m| {
+        streamer.generator.classify_region(min_m, max_m)
+    });
+    streamer.view = Some(v0);
+    streamer.focus_chunk = ChunkCoord::new(0, 0, 1);
+
+    let stale_child = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
+    let refine_r = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
+    let coarsen_c = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
+    let target_d = LodCoord::new(1, ChunkCoord::new(3, 0, 0));
+    assert!(streamer.is_desired(stale_child) && streamer.is_desired(refine_r));
+
+    for lod in [stale_child, refine_r] {
+        streamer.insert_delivered(lod);
+        let spec = streamer.lod_tree.transition_spec(lod);
+        streamer.delivered_lod_specs.insert(lod, spec);
+        streamer.delivered_non_empty_lod.insert(lod);
+    }
+
+    // 2. 冻结派发依次增量移至 x=124、x=151：
+    //    C=L2(0,0,0) 两次均需粗化且 Deliver(C)->Refine(R) 持续成立，
+    //    而第二次移动中 R 内 D=L1(3,0,0) 由分裂变为目标粗叶（既无 stale 增删也无在屏改面）。
+    streamer.set_in_flight_limits(0, 0);
+    streamer.coarsening_priority_rebuilds = 0;
+    streamer.reconcile_view_inner(make_view(124.0), false, false);
+    assert_eq!(streamer.coarsening_priority_rebuilds, 1);
+    assert!(streamer.is_desired(coarsen_c) && streamer.stale_ancestor_count(coarsen_c) > 0);
+    assert!(streamer.stale_delivered.contains(&refine_r) && streamer.is_eligible_refine(refine_r));
+    assert!(!streamer.is_desired(target_d));
+
+    streamer.coarsening_priority_rebuilds = 0;
+    streamer.reconcile_view_inner(make_view(151.0), false, false);
+    assert_eq!(
+        streamer.coarsening_priority_rebuilds, 1,
+        "Refine 子树换叶批次仍须保持批末严格 1 次粗化优先级重建"
+    );
+
+    let mut c_deps = Vec::new();
+    streamer.push_action_dependencies(TransitionAction::Deliver(coarsen_c), &mut |dep| {
+        c_deps.push(dep);
+    });
+    assert!(
+        c_deps.contains(&TransitionAction::Refine(refine_r)),
+        "前置拓扑校验：x=151 下 Deliver(C) 必须继续依赖 Refine(R)"
+    );
+    assert!(
+        streamer.is_desired(target_d) && target_d.has_ancestor(refine_r),
+        "前置拓扑校验：x=151 下 D=L1(3,0,0) 必须转为 Refine(R) 的目标粗叶"
+    );
+    assert_eq!(
+        streamer.coarsening_priority_level(target_d),
+        Some(2),
+        "Refine(R) 子树换叶产生的新目标粗叶 D 必须立即获得粗化优先级 Some(2)"
+    );
+    assert!(streamer.pending_lod.contains(target_d));
+
+    let mut probe = streamer.pending_lod.clone();
+    let mut found_in_coarsen = false;
+    while probe.coarsen_len() > 0 {
+        if probe.pop_fair(true) == Some(target_d) {
+            found_in_coarsen = true;
+            break;
+        }
+    }
+    assert!(
+        found_in_coarsen,
+        "Refine(R) 新目标粗叶 D 必须归类进 coarsen 队列而非留在 regular 队列"
+    );
+
+    // 验证增量路径得到的整张 coarsening_priorities 与全量重算完全一致。
+    let incremental_priorities = streamer.coarsening_priorities.clone();
+    streamer.refresh_coarsening_priorities();
+    assert_eq!(
+        incremental_priorities, streamer.coarsening_priorities,
+        "三视点增量路径的粗化优先级映射必须与全量传播结果逐项一致"
+    );
+}
+
+#[test]
 fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 4, 2));
