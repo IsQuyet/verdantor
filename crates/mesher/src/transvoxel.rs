@@ -318,12 +318,19 @@ pub fn extract_mc_transvoxel_into(
     }
 }
 
+pub(crate) struct BisectContext<'a> {
+    pub(crate) origin_l0: [i128; 3],
+    pub(crate) lod_level: u8,
+    pub(crate) sample_l0: &'a mut dyn FnMut(i128, i128, i128) -> NaturalSample,
+}
+
 pub(crate) fn extract_mc_transvoxel_from_halo(
     densities: &[u8; FIELD_VOLUME],
     materials: &[NaturalId; FIELD_VOLUME],
     mc: &mut McScratch,
     lod_level: u8,
     spec: TransitionSpec,
+    mut bisect: Option<BisectContext<'_>>,
     out: &mut SurfaceGeometry,
 ) {
     out.vertices.clear();
@@ -415,6 +422,7 @@ pub(crate) fn extract_mc_transvoxel_from_halo(
                             db,
                             grid_offset,
                             spec,
+                            bisect.as_mut(),
                             out,
                         );
                         *regular_edge_slot_mut(mc, ei, x, y) = id;
@@ -456,6 +464,7 @@ pub(crate) fn extract_mc_transvoxel_from_halo(
                     face,
                     spec,
                     grid_offset,
+                    bisect.as_mut(),
                     &mut regular_index_end,
                     out,
                 );
@@ -755,6 +764,178 @@ fn record_coarse_face_edge(
     }
 }
 
+/// 对异号粗边 `[world_a, world_a + (1 << level) * e_axis]` 执行 1:2 层级中点递归定位至原生 L0 子边，
+/// 并在距等值面最近的原生端点处采样 6 邻域中心差分法线与交点附近表层材质。
+///
+/// 同一世界空间有向边在相邻同级粗块及 1:2 过渡面细边中产生完全一致的 `(world_a, axis, level)`，
+/// 保证跨块与跨层级 1:2 过渡水密对齐（0 开放边）。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "1:2 粗边二分定位直接复用端点密度/材质、回调与材质累加缓冲，避免中间堆分配"
+)]
+fn bisect_edge_vertex_attrs(
+    world_a: [i128; 3],
+    axis: usize,
+    level: u8,
+    da: u8,
+    db: u8,
+    ma: NaturalId,
+    mb: NaturalId,
+    sample_l0: &mut dyn FnMut(i128, i128, i128) -> NaturalSample,
+    mat_accum: &mut Vec<(NaturalId, f32)>,
+) -> (f32, [f32; 3], [NaturalId; 4], [f32; 4]) {
+    let step = 1_i128 << level;
+    let mut lo_off = 0_i128;
+    let mut span = step;
+    let mut d_lo = da;
+    let mut d_hi = db;
+    let mut m_lo = ma;
+    let mut m_hi = mb;
+
+    while span > 1 {
+        let half = span >> 1;
+        let mid_off = lo_off + half;
+        let mut mid_w = world_a;
+        mid_w[axis] += mid_off;
+        let s_mid = sample_l0(mid_w[0], mid_w[1], mid_w[2]);
+        let d_mid = s_mid.density();
+        let m_mid = if s_mid.is_inside() {
+            s_mid.material()
+        } else {
+            NaturalId(0)
+        };
+        if (d_lo < NaturalSample::SURFACE) != (d_mid < NaturalSample::SURFACE) {
+            d_hi = d_mid;
+            m_hi = m_mid;
+        } else {
+            lo_off = mid_off;
+            d_lo = d_mid;
+            m_lo = m_mid;
+        }
+        span = half;
+    }
+
+    let denom = f32::from(d_hi) - f32::from(d_lo);
+    let t_sub = if denom.abs() > 0.0 {
+        ((SURFACE_F32 - f32::from(d_lo)) / denom).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let t = (lo_off as f32 + t_sub) / (step as f32);
+
+    let mut p_lo = world_a;
+    p_lo[axis] += lo_off;
+    let mut p_hi = p_lo;
+    p_hi[axis] += 1;
+
+    let dist_lo = (i16::from(d_lo) - i16::from(NaturalSample::SURFACE)).abs();
+    let dist_hi = (i16::from(d_hi) - i16::from(NaturalSample::SURFACE)).abs();
+    let near_is_lo = dist_lo <= dist_hi;
+    let p_near = if near_is_lo { p_lo } else { p_hi };
+
+    let mut sample_at = |dx: i128, dy: i128, dz: i128| -> (u8, NaturalId) {
+        let s = sample_l0(p_near[0] + dx, p_near[1] + dy, p_near[2] + dz);
+        let m = if s.is_inside() {
+            s.material()
+        } else {
+            NaturalId(0)
+        };
+        (s.density(), m)
+    };
+
+    // 沿 axis 的一侧即是原生子边的另一端，仅需补采反侧与 4 个切向邻点（共 5 次 L0 采样）。
+    let mut extra_neighbors = [(0_u8, NaturalId(0)); 5];
+    let mut extra_len = 0_usize;
+    let mut push_extra = |dm: (u8, NaturalId)| {
+        extra_neighbors[extra_len] = dm;
+        extra_len += 1;
+        dm
+    };
+
+    let (dxm, dxp) = if axis == 0 {
+        if near_is_lo {
+            (push_extra(sample_at(-1, 0, 0)), (d_hi, m_hi))
+        } else {
+            ((d_lo, m_lo), push_extra(sample_at(1, 0, 0)))
+        }
+    } else {
+        (
+            push_extra(sample_at(-1, 0, 0)),
+            push_extra(sample_at(1, 0, 0)),
+        )
+    };
+    let (dym, dyp) = if axis == 1 {
+        if near_is_lo {
+            (push_extra(sample_at(0, -1, 0)), (d_hi, m_hi))
+        } else {
+            ((d_lo, m_lo), push_extra(sample_at(0, 1, 0)))
+        }
+    } else {
+        (
+            push_extra(sample_at(0, -1, 0)),
+            push_extra(sample_at(0, 1, 0)),
+        )
+    };
+    let (dzm, dzp) = if axis == 2 {
+        if near_is_lo {
+            (push_extra(sample_at(0, 0, -1)), (d_hi, m_hi))
+        } else {
+            ((d_lo, m_lo), push_extra(sample_at(0, 0, 1)))
+        }
+    } else {
+        (
+            push_extra(sample_at(0, 0, -1)),
+            push_extra(sample_at(0, 0, 1)),
+        )
+    };
+
+    let gx = f32::from(dxp.0) - f32::from(dxm.0);
+    let gy = f32::from(dyp.0) - f32::from(dym.0);
+    let gz = f32::from(dzp.0) - f32::from(dzm.0);
+    let len_sq = gx * gx + gy * gy + gz * gz;
+    let normal = if len_sq > 1e-8 {
+        let inv = 1.0 / len_sq.sqrt();
+        [gx * inv, gy * inv, gz * inv]
+    } else {
+        let mut fallback = [0.0_f32; 3];
+        fallback[axis] = if d_lo < d_hi { 1.0 } else { -1.0 };
+        fallback
+    };
+
+    let solid_mat = if d_lo < NaturalSample::SURFACE {
+        m_lo
+    } else {
+        m_hi
+    };
+    mat_accum.clear();
+    let mut dom = solid_mat;
+    let mut uniform_ok = dom.0 != 0;
+    if solid_mat.0 != 0 {
+        add_material(mat_accum, solid_mat, 4.0);
+    }
+    for &(d, m) in &extra_neighbors[..extra_len] {
+        if d < NaturalSample::SURFACE && m.0 != 0 {
+            if dom.0 == 0 {
+                dom = m;
+                uniform_ok = true;
+            } else if m != dom {
+                uniform_ok = false;
+            }
+            add_material(mat_accum, m, 1.0);
+        }
+    }
+    let (mats, weights) = if uniform_ok {
+        (
+            [dom, NaturalId(0), NaturalId(0), NaturalId(0)],
+            [1.0, 0.0, 0.0, 0.0],
+        )
+    } else {
+        finalize_materials(mat_accum)
+    };
+
+    (t, normal, mats, weights)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "常规 MC 边顶点生成直接使用邻域密度、材质与工作缓冲引用，避免中间封装"
@@ -770,34 +951,59 @@ fn create_regular_edge_vertex(
     db: u8,
     grid_offset: f32,
     spec: TransitionSpec,
+    bisect: Option<&mut BisectContext<'_>>,
     out: &mut SurfaceGeometry,
 ) -> u32 {
-    let denom = f32::from(db) - f32::from(da);
-    let t = if denom.abs() > 0.0 {
-        ((SURFACE_F32 - f32::from(da)) / denom).clamp(0.0, 1.0)
+    let (t, normal, mats, weights) = if let Some(ctx) = bisect
+        && ctx.lod_level > 0
+    {
+        let step = 1_i128 << ctx.lod_level;
+        let world_a = [
+            ctx.origin_l0[0] + pa[0] as i128 * step,
+            ctx.origin_l0[1] + pa[1] as i128 * step,
+            ctx.origin_l0[2] + pa[2] as i128 * step,
+        ];
+        let ma = materials[field_idx(pa[0] + HALO, pa[1] + HALO, pa[2] + HALO)];
+        let mb = materials[field_idx(pb[0] + HALO, pb[1] + HALO, pb[2] + HALO)];
+        bisect_edge_vertex_attrs(
+            world_a,
+            axis,
+            ctx.lod_level,
+            da,
+            db,
+            ma,
+            mb,
+            ctx.sample_l0,
+            mat_accum,
+        )
     } else {
-        0.5
+        let denom = f32::from(db) - f32::from(da);
+        let t = if denom.abs() > 0.0 {
+            ((SURFACE_F32 - f32::from(da)) / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let normal = edge_normal_3d(
+            densities,
+            field_idx(pa[0] + HALO, pa[1] + HALO, pa[2] + HALO),
+            field_idx(pb[0] + HALO, pb[1] + HALO, pb[2] + HALO),
+            axis,
+            da,
+            db,
+            t,
+        );
+        let (mats, weights) = edge_materials_3d(
+            materials,
+            mat_accum,
+            [pa[0] + HALO, pa[1] + HALO, pa[2] + HALO],
+            axis,
+            t,
+        );
+        (t, normal, mats, weights)
     };
 
     let mut pos = [pa[0] as f32, pa[1] as f32, pa[2] as f32];
     pos[axis] += t;
-
-    let normal = edge_normal_3d(
-        densities,
-        field_idx(pa[0] + HALO, pa[1] + HALO, pa[2] + HALO),
-        field_idx(pb[0] + HALO, pb[1] + HALO, pb[2] + HALO),
-        axis,
-        da,
-        db,
-        t,
-    );
-    let (mats, weights) = edge_materials_3d(
-        materials,
-        mat_accum,
-        [pa[0] + HALO, pa[1] + HALO, pa[2] + HALO],
-        axis,
-        t,
-    );
 
     if spec.faces != 0 {
         let [px, py, pz] = pos;
@@ -1643,6 +1849,7 @@ fn emit_transition_face(
     face: TransitionFace,
     spec: TransitionSpec,
     grid_offset: f32,
+    mut bisect: Option<&mut BisectContext<'_>>,
     regular_index_end: &mut usize,
     out: &mut SurfaceGeometry,
 ) {
@@ -1836,6 +2043,7 @@ fn emit_transition_face(
                             s[usize::from(ca)],
                             s[usize::from(cb)],
                             grid_offset,
+                            bisect.as_deref_mut(),
                             out,
                         );
                         fine_rows[av_off][slot_idx] = id;
@@ -2543,15 +2751,9 @@ fn create_transition_fine_vertex(
     da: u8,
     db: u8,
     grid_offset: f32,
+    bisect: Option<&mut BisectContext<'_>>,
     out: &mut SurfaceGeometry,
 ) -> u32 {
-    let denom = f32::from(db) - f32::from(da);
-    let t = if denom.abs() > 0.0 {
-        ((SURFACE_F32 - f32::from(da)) / denom).clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-
     let su = fu + 2;
     let sv = fv + 2;
     let sw = 1;
@@ -2561,99 +2763,146 @@ fn create_transition_fine_vertex(
     } else {
         transition_slab_index(su, sv + 1, sw)
     };
-
-    let grad_slab = |idx: usize| -> [f32; 3] {
-        let gu = f32::from(slab_d[idx + 1]) - f32::from(slab_d[idx - 1]);
-        let gv = f32::from(slab_d[idx + TRANSITION_SLAB_UV_EDGE])
-            - f32::from(slab_d[idx - TRANSITION_SLAB_UV_EDGE]);
-        let gw = f32::from(slab_d[idx + TRANSITION_SLAB_UV_EDGE * TRANSITION_SLAB_UV_EDGE])
-            - f32::from(slab_d[idx - TRANSITION_SLAB_UV_EDGE * TRANSITION_SLAB_UV_EDGE]);
-        [
-            gu * basis.u_dir[0] as f32 + gv * basis.v_dir[0] as f32 + gw * basis.w_dir[0] as f32,
-            gu * basis.u_dir[1] as f32 + gv * basis.v_dir[1] as f32 + gw * basis.w_dir[1] as f32,
-            gu * basis.u_dir[2] as f32 + gv * basis.v_dir[2] as f32 + gw * basis.w_dir[2] as f32,
-        ]
-    };
-
-    let ga = grad_slab(idx_a);
-    let gb = grad_slab(idx_b);
-    let inv_t = 1.0 - t;
-    let gx = inv_t * ga[0] + t * gb[0];
-    let gy = inv_t * ga[1] + t * gb[1];
-    let gz = inv_t * ga[2] + t * gb[2];
-    let len_sq = gx * gx + gy * gy + gz * gz;
-    let normal = if len_sq > 1e-8 {
-        let inv = 1.0 / len_sq.sqrt();
-        [gx * inv, gy * inv, gz * inv]
-    } else {
-        let dir = if axis_v == 0 {
-            basis.u_dir
-        } else {
-            basis.v_dir
-        };
-        let sign = if da < db { 1.0 } else { -1.0 };
-        [
-            dir[0] as f32 * sign,
-            dir[1] as f32 * sign,
-            dir[2] as f32 * sign,
-        ]
-    };
-
-    let ma = slab_m[idx_a];
-    let mb = slab_m[idx_b];
-    let dom = if ma.0 != 0 { ma } else { mb };
-    let u_range = if axis_v == 0 {
-        [su - 1, su, su + 1, su + 2]
-    } else {
-        [su - 1, su, su + 1, su]
-    };
-    let v_range = if axis_v == 1 {
-        [sv - 1, sv, sv + 1, sv + 2]
-    } else {
-        [sv - 1, sv, sv + 1, sv]
-    };
-    let w_range = [sw - 1, sw, sw + 1];
-    let wt = bspline_weights(t);
-    let w_int = [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0, 0.0];
-    let wu = if axis_v == 0 { wt } else { w_int };
-    let wv = if axis_v == 1 { wt } else { w_int };
-    let nu = if axis_v == 0 { 4 } else { 3 };
-    let nv = if axis_v == 1 { 4 } else { 3 };
-
-    mat_accum.clear();
-    let mut uniform_ok = dom.0 != 0;
-    for ow in 0..3 {
-        let ww = w_int[ow];
-        let w_off = w_range[ow] * TRANSITION_SLAB_UV_EDGE * TRANSITION_SLAB_UV_EDGE;
-        for ov in 0..nv {
-            let wvw = wv[ov] * ww;
-            let v_off = w_off + v_range[ov] * TRANSITION_SLAB_UV_EDGE;
-            for ou in 0..nu {
-                let m = slab_m[v_off + u_range[ou]];
-                if m.0 != 0 {
-                    if m != dom {
-                        uniform_ok = false;
-                    }
-                    add_material(mat_accum, m, wu[ou] * wvw);
-                }
-            }
-        }
-    }
-    let (materials, weights) = if uniform_ok {
-        (
-            [dom, NaturalId(0), NaturalId(0), NaturalId(0)],
-            [1.0, 0.0, 0.0, 0.0],
-        )
-    } else {
-        finalize_materials(mat_accum)
-    };
-
-    let base_pos = basis.map_fine_offset(fu as i32, fv as i32, 0);
     let step_dir = if axis_v == 0 {
         basis.u_dir
     } else {
         basis.v_dir
     };
+
+    let (t, normal, materials, weights) = if let Some(ctx) = bisect
+        && ctx.lod_level > 1
+    {
+        let fine_level = ctx.lod_level - 1;
+        let fine_step = 1_i128 << fine_level;
+        let base_fine = [
+            basis.origin[0] * 2,
+            basis.origin[1] * 2,
+            basis.origin[2] * 2,
+        ];
+        let dx = base_fine[0] + fu as i32 * basis.u_dir[0] + fv as i32 * basis.v_dir[0];
+        let dy = base_fine[1] + fu as i32 * basis.u_dir[1] + fv as i32 * basis.v_dir[1];
+        let dz = base_fine[2] + fu as i32 * basis.u_dir[2] + fv as i32 * basis.v_dir[2];
+        let world_a = [
+            ctx.origin_l0[0] + i128::from(dx) * fine_step,
+            ctx.origin_l0[1] + i128::from(dy) * fine_step,
+            ctx.origin_l0[2] + i128::from(dz) * fine_step,
+        ];
+        let axis = if step_dir[0] != 0 {
+            0
+        } else if step_dir[1] != 0 {
+            1
+        } else {
+            2
+        };
+        bisect_edge_vertex_attrs(
+            world_a,
+            axis,
+            fine_level,
+            da,
+            db,
+            slab_m[idx_a],
+            slab_m[idx_b],
+            ctx.sample_l0,
+            mat_accum,
+        )
+    } else {
+        let denom = f32::from(db) - f32::from(da);
+        let t = if denom.abs() > 0.0 {
+            ((SURFACE_F32 - f32::from(da)) / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+
+        let grad_slab = |idx: usize| -> [f32; 3] {
+            let gu = f32::from(slab_d[idx + 1]) - f32::from(slab_d[idx - 1]);
+            let gv = f32::from(slab_d[idx + TRANSITION_SLAB_UV_EDGE])
+                - f32::from(slab_d[idx - TRANSITION_SLAB_UV_EDGE]);
+            let gw = f32::from(slab_d[idx + TRANSITION_SLAB_UV_EDGE * TRANSITION_SLAB_UV_EDGE])
+                - f32::from(slab_d[idx - TRANSITION_SLAB_UV_EDGE * TRANSITION_SLAB_UV_EDGE]);
+            [
+                gu * basis.u_dir[0] as f32
+                    + gv * basis.v_dir[0] as f32
+                    + gw * basis.w_dir[0] as f32,
+                gu * basis.u_dir[1] as f32
+                    + gv * basis.v_dir[1] as f32
+                    + gw * basis.w_dir[1] as f32,
+                gu * basis.u_dir[2] as f32
+                    + gv * basis.v_dir[2] as f32
+                    + gw * basis.w_dir[2] as f32,
+            ]
+        };
+
+        let ga = grad_slab(idx_a);
+        let gb = grad_slab(idx_b);
+        let inv_t = 1.0 - t;
+        let gx = inv_t * ga[0] + t * gb[0];
+        let gy = inv_t * ga[1] + t * gb[1];
+        let gz = inv_t * ga[2] + t * gb[2];
+        let len_sq = gx * gx + gy * gy + gz * gz;
+        let normal = if len_sq > 1e-8 {
+            let inv = 1.0 / len_sq.sqrt();
+            [gx * inv, gy * inv, gz * inv]
+        } else {
+            let sign = if da < db { 1.0 } else { -1.0 };
+            [
+                step_dir[0] as f32 * sign,
+                step_dir[1] as f32 * sign,
+                step_dir[2] as f32 * sign,
+            ]
+        };
+
+        let ma = slab_m[idx_a];
+        let mb = slab_m[idx_b];
+        let dom = if ma.0 != 0 { ma } else { mb };
+        let u_range = if axis_v == 0 {
+            [su - 1, su, su + 1, su + 2]
+        } else {
+            [su - 1, su, su + 1, su]
+        };
+        let v_range = if axis_v == 1 {
+            [sv - 1, sv, sv + 1, sv + 2]
+        } else {
+            [sv - 1, sv, sv + 1, sv]
+        };
+        let w_range = [sw - 1, sw, sw + 1];
+        let wt = bspline_weights(t);
+        let w_int = [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0, 0.0];
+        let wu = if axis_v == 0 { wt } else { w_int };
+        let wv = if axis_v == 1 { wt } else { w_int };
+        let nu = if axis_v == 0 { 4 } else { 3 };
+        let nv = if axis_v == 1 { 4 } else { 3 };
+
+        mat_accum.clear();
+        let mut uniform_ok = dom.0 != 0;
+        for ow in 0..3 {
+            let ww = w_int[ow];
+            let w_off = w_range[ow] * TRANSITION_SLAB_UV_EDGE * TRANSITION_SLAB_UV_EDGE;
+            for ov in 0..nv {
+                let wvw = wv[ov] * ww;
+                let v_off = w_off + v_range[ov] * TRANSITION_SLAB_UV_EDGE;
+                for ou in 0..nu {
+                    let m = slab_m[v_off + u_range[ou]];
+                    if m.0 != 0 {
+                        if m != dom {
+                            uniform_ok = false;
+                        }
+                        add_material(mat_accum, m, wu[ou] * wvw);
+                    }
+                }
+            }
+        }
+        let (materials, weights) = if uniform_ok {
+            (
+                [dom, NaturalId(0), NaturalId(0), NaturalId(0)],
+                [1.0, 0.0, 0.0, 0.0],
+            )
+        } else {
+            finalize_materials(mat_accum)
+        };
+        (t, normal, materials, weights)
+    };
+
+    let base_pos = basis.map_fine_offset(fu as i32, fv as i32, 0);
     let delta = 0.5 * t;
     let position = [
         base_pos[0] + delta * step_dir[0] as f32 + grid_offset,

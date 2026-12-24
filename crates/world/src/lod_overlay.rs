@@ -5,8 +5,7 @@ use std::{
 
 use mesher::{
     BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, FIELD_EDGE, HALO, SurfaceGeometry, SurfaceScratch,
-    TRANSITION_SLAB_UV_EDGE, TRANSITION_SLAB_W_LAYERS, TransitionFace, TransitionSpec,
-    transition_slab_index,
+    TransitionFace, TransitionSpec,
 };
 use voxel::{
     BRICK_EDGE, BRICK_VOLUME, BRICKS_PER_AXIS, BlockId, BrickIndex, BrickView, ChunkCoord,
@@ -16,7 +15,7 @@ use voxel::{
 use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
     storage::WorldStorage,
-    worldgen::{MaterialVoteCounter, TerrainGenerator, WorldgenScratch, filter_natural_27tap},
+    worldgen::{MaterialVoteCounter, ProceduralL0Sampler, TerrainGenerator, WorldgenScratch},
 };
 
 const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
@@ -427,20 +426,26 @@ impl LodOverlayJob {
 
         {
             let (densities, materials) = surf_scratch.halo_buffers_mut();
-            apply_natural_overlay_filtered(
-                self.coord, lod_origin, &resolved, generator, densities, materials,
-            );
+            apply_natural_overlay(self.coord, lod_origin, &resolved, densities, materials);
         }
 
+        let origin_l0 = [
+            i128::from(lod_origin[0]),
+            i128::from(lod_origin[1]),
+            i128::from(lod_origin[2]),
+        ];
+        let mut sampler = OverlayL0Sampler::new(&resolved, generator);
         if self.coord.level > 0 && spec.faces != 0 {
             for face in TransitionFace::ALL {
                 if (spec.faces & face.bit()) == 0 {
                     continue;
                 }
-                generator.fill_transition_slab_for_face(self.coord, face, surf_scratch);
-                let (slab_d, slab_m) = surf_scratch.transition_slab_mut(face);
-                apply_natural_overlay_to_slab_filtered(
-                    self.coord, lod_origin, face, &resolved, generator, slab_d, slab_m,
+                fill_transition_slab_with_overlay(
+                    self.coord,
+                    lod_origin,
+                    face,
+                    &mut sampler,
+                    surf_scratch,
                 );
             }
         }
@@ -458,7 +463,13 @@ impl LodOverlayJob {
                 && spec.faces != 0
                 && surf_scratch.any_transition_slab_has_surface(spec.faces, coarse_side_is_air))
         {
-            surf_scratch.extract_mc_transvoxel_decoded(self.coord.level, spec, out);
+            surf_scratch.extract_mc_transvoxel_bisected(
+                self.coord.level,
+                origin_l0,
+                spec,
+                |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
+                out,
+            );
         }
         if halo_has_blocks {
             surf_scratch.apply_block_halo_to_surface(center_has_blocks, halo_has_blocks, out);
@@ -507,9 +518,8 @@ const fn max_lod_halo_chunk_margins(max_lod: u8) -> (i64, i64) {
         return (0, 0);
     }
     let step = 1_i64 << limit;
-    let half = step >> 1;
-    let margin_neg = (2 * step + half + 31) / 32;
-    let margin_pos = (step + half + 31) / 32;
+    let margin_neg = (2 * step + 31) / 32;
+    let margin_pos = (step + 31) / 32;
     (margin_pos, margin_neg)
 }
 
@@ -528,11 +538,10 @@ fn for_each_affected_lod_range(
     let limit = max_lod.min(MAX_LOD_LEVEL);
     for level in start..=limit {
         let step = 1_i128 << level;
-        let half = step >> 1;
-        // 粗节点 `36³` 边带覆盖 `[P*32*step - 2*step - half, P*32*step + 33*step + half]`，
-        // L4 (`step=16`) 负侧外溢 40 体素跨越 2 个 L0 块，正侧外溢 25 体素跨越 1 个 L0 块。
-        let margin_neg = (2 * step + half + 31) / 32;
-        let margin_pos = (step + half + 31) / 32;
+        // 粗节点 `36³` 边带、过渡板条与粗边二分/法线采样严格落在 `[P*32*step - 2*step, P*32*step + 33*step]`，
+        // 清除原 27-tap 半步长 Halo 扩充后，L1..=L4 负侧与正侧至多各跨越 1 个 L0 块。
+        let margin_neg = (2 * step + 31) / 32;
+        let margin_pos = (step + 31) / 32;
         let x0 = (i128::from(coord.x) - margin_pos).div_euclid(step) as i64;
         let x1 = (i128::from(coord.x) + margin_neg).div_euclid(step) as i64;
         let y0 = (i128::from(coord.y) - margin_pos).div_euclid(step) as i64;
@@ -585,31 +594,50 @@ fn find_resolved_chunk(
         .map(|idx| resolved[idx].1.as_ref())
 }
 
-#[inline]
-fn sample_l0_natural_with_overlay(
-    resolved: &[(ChunkCoord, Arc<ChunkData>)],
-    generator: &TerrainGenerator,
-    wx: i128,
-    wy: i128,
-    wz: i128,
-) -> NaturalSample {
-    if let (Ok(ix), Ok(iy), Ok(iz)) = (i64::try_from(wx), i64::try_from(wy), i64::try_from(wz)) {
-        let coord = ChunkCoord::from_world_voxel(ix, iy, iz);
-        if let Some(chunk) = find_resolved_chunk(resolved, coord) {
-            let local = LocalPos::from_world_voxel(ix, iy, iz);
-            return chunk.get(local.index()).natural;
-        }
-    }
-    generator.sample_l0_natural_point_i128(wx, wy, wz)
+/// 编辑覆写与程序化基线统一的有效 L0 自然体素采样器（带 1-slot 脏块缓存）。
+struct OverlayL0Sampler<'a> {
+    resolved: &'a [(ChunkCoord, Arc<ChunkData>)],
+    last_chunk: Option<(ChunkCoord, Option<&'a ChunkData>)>,
+    procedural: ProceduralL0Sampler<'a>,
 }
 
-/// 与 `TerrainGenerator::fill_lod_halo_impl` 共用同一 27 点中心对齐二项式滤波算子
-///（`filter_natural_27tap`），彻底消除程序化与编辑区双轨远景定义（`N1`）与仅编辑保细柱（`L5`）。
-fn apply_natural_overlay_filtered(
+impl<'a> OverlayL0Sampler<'a> {
+    #[inline]
+    fn new(resolved: &'a [(ChunkCoord, Arc<ChunkData>)], generator: &'a TerrainGenerator) -> Self {
+        Self {
+            resolved,
+            last_chunk: None,
+            procedural: ProceduralL0Sampler::new(generator),
+        }
+    }
+
+    #[inline]
+    fn sample_natural(&mut self, wx: i128, wy: i128, wz: i128) -> NaturalSample {
+        if let (Ok(ix), Ok(iy), Ok(iz)) = (i64::try_from(wx), i64::try_from(wy), i64::try_from(wz))
+        {
+            let coord = ChunkCoord::from_world_voxel(ix, iy, iz);
+            let chunk_opt = match self.last_chunk {
+                Some((last_c, cached)) if last_c == coord => cached,
+                _ => {
+                    let found = find_resolved_chunk(self.resolved, coord);
+                    self.last_chunk = Some((coord, found));
+                    found
+                }
+            };
+            if let Some(chunk) = chunk_opt {
+                let local = LocalPos::from_world_voxel(ix, iy, iz);
+                return chunk.get(local.index()).natural;
+            }
+        }
+        self.procedural.sample_natural(wx, wy, wz)
+    }
+}
+
+/// 将稀疏脏 L0 块直接按共享有效 L0 符号覆写到粗块 `36³` 边带中（与 `TerrainGenerator::fill_lod_halo_impl` 同源、零 27-tap、零临时堆分配）。
+fn apply_natural_overlay(
     lod: LodCoord,
     lod_origin: [i64; 3],
     resolved: &[(ChunkCoord, Arc<ChunkData>)],
-    generator: &TerrainGenerator,
     densities: &mut [u8],
     materials: &mut [NaturalId],
 ) {
@@ -617,28 +645,18 @@ fn apply_natural_overlay_filtered(
         return;
     }
     let step = 1_i128 << lod.level;
-    let step_f = step as f32;
-    let half = step >> 1;
     let halo_ox = i128::from(lod_origin[0]) - (HALO as i128) * step;
     let halo_oy = i128::from(lod_origin[1]) - (HALO as i128) * step;
     let halo_oz = i128::from(lod_origin[2]) - (HALO as i128) * step;
 
-    let mut touched = vec![false; FIELD_EDGE * FIELD_EDGE * FIELD_EDGE];
-    let mut surface_votes = MaterialVoteCounter::default();
-    let mut solid_votes = MaterialVoteCounter::default();
-
-    for &(chunk_coord, _) in resolved {
+    for &(chunk_coord, ref chunk) in resolved {
         let Some(c_origin) = chunk_coord.origin_voxel() else {
             continue;
         };
         let axis_range = |c0: i64, h0: i128| -> (usize, usize) {
-            // 粗格点 w = h0 + f * step 的 27 点窗 [w - half, w + half] 与 [c0, c0 + 31] 相交的条件：
-            // h0 + f * step >= c0 - half 且 h0 + f * step <= c0 + 31 + half
             let c0 = i128::from(c0);
-            let min_w = c0 - half;
-            let max_w = c0 + 31 + half;
-            let f_lo = (min_w - h0 + step - 1).div_euclid(step).max(0);
-            let f_hi = (max_w - h0).div_euclid(step).min(FIELD_EDGE as i128 - 1);
+            let f_lo = (c0 - h0 + step - 1).div_euclid(step).max(0);
+            let f_hi = (c0 + 31 - h0).div_euclid(step).min(FIELD_EDGE as i128 - 1);
             if f_lo > f_hi {
                 (1, 0)
             } else {
@@ -651,54 +669,27 @@ fn apply_natural_overlay_filtered(
         if fx_lo > fx_hi || fy_lo > fy_hi || fz_lo > fz_hi {
             continue;
         }
+        let cx0 = i128::from(c_origin[0]);
+        let cy0 = i128::from(c_origin[1]);
+        let cz0 = i128::from(c_origin[2]);
 
         for fz in fz_lo..=fz_hi {
-            let wz = halo_oz + fz as i128 * step;
+            let lz = (halo_oz + fz as i128 * step - cz0) as u8;
             let z_off = fz * FIELD_EDGE * FIELD_EDGE;
             for fy in fy_lo..=fy_hi {
-                let wy = halo_oy + fy as i128 * step;
+                let ly = (halo_oy + fy as i128 * step - cy0) as u8;
                 let row = z_off + fy * FIELD_EDGE;
                 for fx in fx_lo..=fx_hi {
+                    let lx = (halo_ox + fx as i128 * step - cx0) as u8;
+                    let local = LocalPos::new(lx, ly, lz).expect("命中范围内的局部体素坐标必合法");
+                    let s = chunk.get(local.index()).natural;
                     let dst = row + fx;
-                    if touched[dst] {
-                        continue;
-                    }
-                    touched[dst] = true;
-                    let wx = halo_ox + fx as i128 * step;
-
-                    if lod.level == 0 {
-                        let s = sample_l0_natural_with_overlay(resolved, generator, wx, wy, wz);
-                        densities[dst] = s.density();
-                        materials[dst] = if s.is_inside() {
-                            s.material()
-                        } else {
-                            NaturalId(0)
-                        };
-                        continue;
-                    }
-
-                    let mut samples = [NaturalSample::AIR; 27];
-                    let mut idx = 0_usize;
-                    for dz in -1_i128..=1 {
-                        let pz = wz + dz * half;
-                        for dy in -1_i128..=1 {
-                            let py = wy + dy * half;
-                            for dx in -1_i128..=1 {
-                                let px = wx + dx * half;
-                                samples[idx] =
-                                    sample_l0_natural_with_overlay(resolved, generator, px, py, pz);
-                                idx += 1;
-                            }
-                        }
-                    }
-                    let (cd, mat) = filter_natural_27tap(
-                        step_f,
-                        &samples,
-                        &mut surface_votes,
-                        &mut solid_votes,
-                    );
-                    densities[dst] = cd;
-                    materials[dst] = mat;
+                    densities[dst] = s.density();
+                    materials[dst] = if s.is_inside() {
+                        s.material()
+                    } else {
+                        NaturalId(0)
+                    };
                 }
             }
         }
@@ -718,187 +709,29 @@ fn brick_cell_overlap(
     (f0, lo, hi)
 }
 
-fn slab_axis_overlap(
-    slab_origin_axis: i128,
-    dir_axis: i128,
-    c_min: i128,
-    c_max: i128,
-    fine_step: i128,
-    bias: i128,
-    limit: usize,
-) -> (usize, usize) {
-    debug_assert_ne!(dir_axis, 0);
-    let rel_lo = c_min - slab_origin_axis;
-    let rel_hi = c_max - slab_origin_axis;
-    let (num_lo, num_hi) = if dir_axis > 0 {
-        (rel_lo, rel_hi)
-    } else {
-        (-rel_hi, -rel_lo)
-    };
-    let k_min = -num_lo.div_euclid(-fine_step);
-    let k_max = num_hi.div_euclid(fine_step);
-    let lo = (k_min + bias).max(0);
-    let hi = (k_max + bias).min(limit as i128 - 1);
-    if lo > hi {
-        (1, 0)
-    } else {
-        (lo as usize, hi as usize)
-    }
-}
-
-fn apply_natural_overlay_to_slab_filtered(
+fn fill_transition_slab_with_overlay(
     lod: LodCoord,
     lod_origin: [i64; 3],
     face: TransitionFace,
-    resolved: &[(ChunkCoord, Arc<ChunkData>)],
-    generator: &TerrainGenerator,
-    slab_d: &mut [u8],
-    slab_m: &mut [NaturalId],
+    sampler: &mut OverlayL0Sampler<'_>,
+    surf_scratch: &mut SurfaceScratch,
 ) {
-    if lod.level == 0 || resolved.is_empty() {
+    if lod.level == 0 {
         return;
     }
     let fine_level = lod.level - 1;
     let fine_step = 1_i128 << fine_level;
-    let fine_step_f = fine_step as f32;
-    let fine_half = fine_step >> 1;
-
-    let (origin_c, u_dir, v_dir, w_dir) = match face {
-        TransitionFace::NegX => (
-            [0_i128, 0, 0],
-            [0_i128, 1, 0],
-            [0_i128, 0, 1],
-            [1_i128, 0, 0],
-        ),
-        TransitionFace::PosX => ([64, 0, 0], [0, 0, 1], [0, 1, 0], [-1, 0, 0]),
-        TransitionFace::NegY => ([0, 0, 0], [0, 0, 1], [1, 0, 0], [0, 1, 0]),
-        TransitionFace::PosY => ([0, 64, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0]),
-        TransitionFace::NegZ => ([0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]),
-        TransitionFace::PosZ => ([0, 0, 64], [0, 1, 0], [1, 0, 0], [0, 0, -1]),
-    };
-    let slab_o = [
-        i128::from(lod_origin[0]) + origin_c[0] * fine_step,
-        i128::from(lod_origin[1]) + origin_c[1] * fine_step,
-        i128::from(lod_origin[2]) + origin_c[2] * fine_step,
+    let origin_l0 = [
+        i128::from(lod_origin[0]),
+        i128::from(lod_origin[1]),
+        i128::from(lod_origin[2]),
     ];
-
-    let mut touched = vec![false; slab_d.len()];
-    let mut surface_votes = MaterialVoteCounter::default();
-    let mut solid_votes = MaterialVoteCounter::default();
-
-    for &(chunk_coord, _) in resolved {
-        let Some(c_origin) = chunk_coord.origin_voxel() else {
-            continue;
-        };
-        let c_min = [
-            i128::from(c_origin[0]) - fine_half,
-            i128::from(c_origin[1]) - fine_half,
-            i128::from(c_origin[2]) - fine_half,
-        ];
-        let c_max = [
-            i128::from(c_origin[0]) + 31 + fine_half,
-            i128::from(c_origin[1]) + 31 + fine_half,
-            i128::from(c_origin[2]) + 31 + fine_half,
-        ];
-
-        let mut u_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
-        let mut v_range = (0_usize, TRANSITION_SLAB_UV_EDGE - 1);
-        let mut w_range = (0_usize, TRANSITION_SLAB_W_LAYERS - 1);
-        for axis in 0..3 {
-            if u_dir[axis] != 0 {
-                let ur = slab_axis_overlap(
-                    slab_o[axis],
-                    u_dir[axis],
-                    c_min[axis],
-                    c_max[axis],
-                    fine_step,
-                    2,
-                    TRANSITION_SLAB_UV_EDGE,
-                );
-                u_range = (u_range.0.max(ur.0), u_range.1.min(ur.1));
-            } else if v_dir[axis] != 0 {
-                let vr = slab_axis_overlap(
-                    slab_o[axis],
-                    v_dir[axis],
-                    c_min[axis],
-                    c_max[axis],
-                    fine_step,
-                    2,
-                    TRANSITION_SLAB_UV_EDGE,
-                );
-                v_range = (v_range.0.max(vr.0), v_range.1.min(vr.1));
-            } else if w_dir[axis] != 0 {
-                let wr = slab_axis_overlap(
-                    slab_o[axis],
-                    w_dir[axis],
-                    c_min[axis],
-                    c_max[axis],
-                    fine_step,
-                    1,
-                    TRANSITION_SLAB_W_LAYERS,
-                );
-                w_range = (w_range.0.max(wr.0), w_range.1.min(wr.1));
-            }
-        }
-        if u_range.0 > u_range.1 || v_range.0 > v_range.1 || w_range.0 > w_range.1 {
-            continue;
-        }
-
-        for w in w_range.0..=w_range.1 {
-            let dw = w as i128 - 1;
-            for v in v_range.0..=v_range.1 {
-                let dv = v as i128 - 2;
-                for u in u_range.0..=u_range.1 {
-                    let idx = transition_slab_index(u, v, w);
-                    if touched[idx] {
-                        continue;
-                    }
-                    touched[idx] = true;
-                    let du = u as i128 - 2;
-                    let wx =
-                        slab_o[0] + (du * u_dir[0] + dv * v_dir[0] + dw * w_dir[0]) * fine_step;
-                    let wy =
-                        slab_o[1] + (du * u_dir[1] + dv * v_dir[1] + dw * w_dir[1]) * fine_step;
-                    let wz =
-                        slab_o[2] + (du * u_dir[2] + dv * v_dir[2] + dw * w_dir[2]) * fine_step;
-
-                    if fine_level == 0 {
-                        let s = sample_l0_natural_with_overlay(resolved, generator, wx, wy, wz);
-                        slab_d[idx] = s.density();
-                        slab_m[idx] = if s.is_inside() {
-                            s.material()
-                        } else {
-                            NaturalId(0)
-                        };
-                    } else {
-                        let mut samples = [NaturalSample::AIR; 27];
-                        let mut k = 0_usize;
-                        for dz in -1_i128..=1 {
-                            let pz = wz + dz * fine_half;
-                            for dy in -1_i128..=1 {
-                                let py = wy + dy * fine_half;
-                                for dx in -1_i128..=1 {
-                                    let px = wx + dx * fine_half;
-                                    samples[k] = sample_l0_natural_with_overlay(
-                                        resolved, generator, px, py, pz,
-                                    );
-                                    k += 1;
-                                }
-                            }
-                        }
-                        let (cd, mat) = filter_natural_27tap(
-                            fine_step_f,
-                            &samples,
-                            &mut surface_votes,
-                            &mut solid_votes,
-                        );
-                        slab_d[idx] = cd;
-                        slab_m[idx] = mat;
-                    }
-                }
-            }
-        }
-    }
+    surf_scratch.fill_transition_slab_shared_l0(face, fine_level, |dx, dy, dz| {
+        let wx = origin_l0[0] + i128::from(dx) * fine_step;
+        let wy = origin_l0[1] + i128::from(dy) * fine_step;
+        let wz = origin_l0[2] + i128::from(dz) * fine_step;
+        sampler.sample_natural(wx, wy, wz)
+    });
 }
 
 fn apply_block_chunk(
@@ -1668,8 +1501,8 @@ mod tests {
         let mut ss = SurfaceScratch::default();
         let rock = core_rock();
 
-        // 1. N1 统一滤波金字塔核心不变量：未改动的程序化 L0 块作为脏块注入 LodOverlay 后，
-        //    L1–L4 输出的表面几何（顶点、法线、材质、索引）必须与纯程序化路径逐位完全一致。
+        // 1. 共享有效 L0 符号 + 1:2 二分同源核心不变量：未改动的程序化 L0 块作为脏块注入 LodOverlay 后，
+        //    L1–L4（含 1:2 过渡面）输出的表面几何（顶点、法线、材质、权重、索引）必须与纯程序化路径逐位完全一致。
         let hill_coord = ChunkCoord::new(0, 0, 0);
         let hill_chunk = Arc::new(generator.generate_chunk(hill_coord));
         let mut overlay_clean = LodOverlay::default();
@@ -1680,7 +1513,7 @@ mod tests {
             for _ in 0..level {
                 lod = lod.parent();
             }
-            let spec = if level == 1 {
+            let spec = if level <= 2 {
                 TransitionSpec::uniform(TransitionFace::PosX.bit())
             } else {
                 TransitionSpec::NONE
@@ -1699,15 +1532,15 @@ mod tests {
             );
             assert_eq!(
                 overlay_geom.vertices, base_geom.vertices,
-                "L{level} 未改动程序化块经 LodOverlay 滤波后顶点必须与纯程序化路径逐位一致"
+                "L{level} 未改动程序化块经 LodOverlay 后顶点必须与纯程序化路径逐位一致"
             );
             assert_eq!(
                 overlay_geom.indices, base_geom.indices,
-                "L{level} 未改动程序化块经 LodOverlay 滤波后索引必须与纯程序化路径逐位一致"
+                "L{level} 未改动程序化块经 LodOverlay 后索引必须与纯程序化路径逐位一致"
             );
         }
 
-        // 2. 移除 L5 后，真实尺度的 2×2 粗柱在 L1 (step=2) 下仍自然通过统一 27 点滤波保留。
+        // 2. 真实尺度的 2×2 粗柱在 L1 (step=2) 下必然命中粗格点并保留可见顶点。
         let mut streamer = WorldStreamer::new(
             generator,
             StreamerConfig {
@@ -1843,34 +1676,17 @@ mod tests {
         assert_eq!(tie_a.majority_id(), 18);
         assert_eq!(tie_b.majority_id(), 18);
 
-        // 2. 通过真实 apply_natural_overlay_filtered (L1 27 点回文对称核) 与 apply_block_chunk (L2 64 体素)
-        //    验证超过 16 种材质时，第 19+/24+ 种多数材质在正序与倒序空间布局下都能胜出。
-        let generator = TerrainGenerator::new(TerrainConfig::default());
-        let build_and_eval = |reverse_layout: bool| -> (NaturalId, BlockId) {
+        // 2. 通过真实 apply_block_chunk (L2 64 体素) 验证超过 16 种材质时，
+        //    第 24+ 种多数材质在正序与倒序空间布局下都能确定性胜出。
+        let build_and_eval = |reverse_layout: bool| -> BlockId {
             let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
-            let mut nat_ids: Vec<u16> = (1..=18).chain(std::iter::repeat_n(24, 9)).collect();
             let mut blk_ids = Vec::with_capacity(64);
             for i in 0..64_u16 {
                 let blk_mat = if i >= 56 { 30_u16 } else { (i % 23) + 1 };
                 blk_ids.push(blk_mat);
             }
             if reverse_layout {
-                nat_ids.reverse();
                 blk_ids.reverse();
-            }
-            // 自然体素填在 [1..=3]³，中心为 L1 粗格点 (2, 2, 2)（f = HALO + 1）。
-            let mut nat_cursor = 0_usize;
-            for lz in 1..=3_u8 {
-                for ly in 1..=3_u8 {
-                    for lx in 1..=3_u8 {
-                        let idx = voxel::LocalPos::new(lx, ly, lz).unwrap().index();
-                        editor.set_natural(
-                            idx,
-                            NaturalSample::saturated(NaturalId(nat_ids[nat_cursor])),
-                        );
-                        nat_cursor += 1;
-                    }
-                }
             }
             let mut blk_cursor = 0_usize;
             for lz in 0..4_u8 {
@@ -1884,21 +1700,6 @@ mod tests {
             }
             let chunk = Arc::new(editor.finish());
             let mut ss = SurfaceScratch::default();
-            let nat_lod = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
-            let nat_origin = nat_lod.origin_voxel().unwrap();
-            let resolved = [(ChunkCoord::new(0, 0, 0), Arc::clone(&chunk))];
-            {
-                let (densities, materials) = ss.halo_buffers_mut();
-                densities.fill(u8::MAX);
-                materials.fill(NaturalId(0));
-                apply_natural_overlay_filtered(
-                    nat_lod, nat_origin, &resolved, &generator, densities, materials,
-                );
-            }
-            let nat_winner = {
-                let (_, materials) = ss.halo_buffers_mut();
-                materials[(HALO + 1) * (1 + FIELD_EDGE + FIELD_EDGE * FIELD_EDGE)]
-            };
             let blk_lod = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
             let blk_origin = blk_lod.origin_voxel().unwrap();
             let blocks = ss.block_halo_buffer_mut();
@@ -1914,14 +1715,11 @@ mod tests {
                 &mut c_blk,
                 &mut h_blk,
             );
-            let blk_winner = blocks[BLOCK_HALO * (1 + BLOCK_EDGE + BLOCK_EDGE2)];
-            (nat_winner, blk_winner)
+            blocks[BLOCK_HALO * (1 + BLOCK_EDGE + BLOCK_EDGE2)]
         };
 
-        let (nat_fwd, blk_fwd) = build_and_eval(false);
-        let (nat_rev, blk_rev) = build_and_eval(true);
-        assert_eq!(nat_fwd, NaturalId(24));
-        assert_eq!(nat_rev, NaturalId(24));
+        let blk_fwd = build_and_eval(false);
+        let blk_rev = build_and_eval(true);
         assert_eq!(blk_fwd, BlockId(30));
         assert_eq!(blk_rev, BlockId(30));
     }
@@ -1933,88 +1731,100 @@ mod tests {
         let lod_origin = lod.origin_voxel().unwrap();
         let rock = core_rock();
 
-        // 在 L1(0,0,0) 的六个过渡面各自的“非原点远端象限”放置 1 格实心岩（不触碰 slab_o），
-        // 验证 apply_natural_overlay_to_slab_filtered 精确映射非零轴并写入细过渡板条。
-        let cases: [(TransitionFace, ChunkCoord, [u8; 3], usize, usize, usize); 6] = [
-            // NegX: x=0, u=Y(0..64), v=Z(0..64), w=+X -> 非原点块 (0,0,1) 内 (0, 8, 40) => u=10, v=42, w=1
+        // 在 L1(0,0,0) 的六个过渡面各自的“非原点远端象限”同时放置 1 个偶数共享粗角点与 1 个奇数细格点，
+        // 验证统一共享 L0 覆写路径（粗边带复用偶数点 + 奇数点直采）精确写入细过渡板条。
+        let cases = [
+            // NegX: x=0, u=Y, v=Z -> (0, 8, 40) 偶数 (u=10, v=42) 与 (0, 9, 40) 奇数 (u=11, v=42)
             (
                 TransitionFace::NegX,
                 ChunkCoord::new(0, 0, 1),
                 [0, 8, 8],
-                10,
-                42,
-                1,
+                [0, 9, 8],
+                (10, 42),
+                (11, 42),
             ),
-            // PosX: x=64, u=Z(0..64), v=Y(0..64), w=-X -> 邻块 (2,1,1) 内 (0, 8, 8) => (64, 40, 40) => u=42, v=42, w=1
+            // PosX: x=64, u=Z, v=Y -> (64, 40, 40) 偶数 (u=42, v=42) 与 (64, 40, 41) 奇数 (u=43, v=42)
             (
                 TransitionFace::PosX,
                 ChunkCoord::new(2, 1, 1),
                 [0, 8, 8],
-                42,
-                42,
-                1,
+                [0, 8, 9],
+                (42, 42),
+                (43, 42),
             ),
-            // NegY: y=0, u=Z(0..64), v=X(0..64), w=+Y -> 块 (1,0,1) 内 (8, 0, 8) => (40, 0, 40) => u=42, v=42, w=1
+            // NegY: y=0, u=Z, v=X -> (40, 0, 40) 偶数 (u=42, v=42) 与 (40, 0, 41) 奇数 (u=43, v=42)
             (
                 TransitionFace::NegY,
                 ChunkCoord::new(1, 0, 1),
                 [8, 0, 8],
-                42,
-                42,
-                1,
+                [8, 0, 9],
+                (42, 42),
+                (43, 42),
             ),
-            // PosY: y=64, u=X(0..64), v=Z(0..64), w=-Y -> 邻块 (1,2,1) 内 (8, 0, 8) => (40, 64, 40) => u=42, v=42, w=1
+            // PosY: y=64, u=X, v=Z -> (40, 64, 40) 偶数 (u=42, v=42) 与 (41, 64, 40) 奇数 (u=43, v=42)
             (
                 TransitionFace::PosY,
                 ChunkCoord::new(1, 2, 1),
                 [8, 0, 8],
-                42,
-                42,
-                1,
+                [9, 0, 8],
+                (42, 42),
+                (43, 42),
             ),
-            // NegZ: z=0, u=X(0..64), v=Y(0..64), w=+Z -> 块 (1,1,0) 内 (8, 8, 0) => (40, 40, 0) => u=42, v=42, w=1
+            // NegZ: z=0, u=X, v=Y -> (40, 40, 0) 偶数 (u=42, v=42) 与 (41, 40, 0) 奇数 (u=43, v=42)
             (
                 TransitionFace::NegZ,
                 ChunkCoord::new(1, 1, 0),
                 [8, 8, 0],
-                42,
-                42,
-                1,
+                [9, 8, 0],
+                (42, 42),
+                (43, 42),
             ),
-            // PosZ: z=64, u=Y(0..64), v=X(0..64), w=-Z -> 邻块 (1,1,2) 内 (8, 8, 0) => (40, 40, 64) => u=42, v=42, w=1
+            // PosZ: z=64, u=Y, v=X -> (40, 40, 64) 偶数 (u=42, v=42) 与 (40, 41, 64) 奇数 (u=43, v=42)
             (
                 TransitionFace::PosZ,
                 ChunkCoord::new(1, 1, 2),
                 [8, 8, 0],
-                42,
-                42,
-                1,
+                [8, 9, 0],
+                (42, 42),
+                (43, 42),
             ),
         ];
 
-        for (face, dirty_coord, [lx, ly, lz], u, v, w) in cases {
+        for (face, dirty_coord, even_l, odd_l, (eu, ev), (ou, ov)) in cases {
             let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
-            let idx = voxel::LocalPos::new(lx, ly, lz).unwrap().index();
-            editor.set_natural(idx, NaturalSample::saturated(rock));
+            let even_idx = voxel::LocalPos::new(even_l[0], even_l[1], even_l[2])
+                .unwrap()
+                .index();
+            let odd_idx = voxel::LocalPos::new(odd_l[0], odd_l[1], odd_l[2])
+                .unwrap()
+                .index();
+            editor.set_natural(even_idx, NaturalSample::saturated(rock));
+            editor.set_natural(odd_idx, NaturalSample::saturated(rock));
             let dirty_chunk = Arc::new(editor.finish());
             let resolved = [(dirty_coord, dirty_chunk)];
 
             let mut ss = SurfaceScratch::default();
+            {
+                let (densities, materials) = ss.halo_buffers_mut();
+                densities.fill(u8::MAX);
+                materials.fill(NaturalId(0));
+                apply_natural_overlay(lod, lod_origin, &resolved, densities, materials);
+            }
+            let mut sampler = OverlayL0Sampler::new(&resolved, &generator);
+            fill_transition_slab_with_overlay(lod, lod_origin, face, &mut sampler, &mut ss);
+
             let (slab_d, slab_m) = ss.transition_slab_mut(face);
-            slab_d.fill(u8::MAX);
-            slab_m.fill(NaturalId(0));
-            apply_natural_overlay_to_slab_filtered(
-                lod, lod_origin, face, &resolved, &generator, slab_d, slab_m,
-            );
-            let s_idx = transition_slab_index(u, v, w);
-            assert_eq!(
-                slab_d[s_idx], 0,
-                "{face:?} 非原点象限脏块 {dirty_coord:?} 必须覆写过渡板条密度"
-            );
-            assert_eq!(
-                slab_m[s_idx], rock,
-                "{face:?} 非原点象限脏块 {dirty_coord:?} 必须覆写过渡板条材质"
-            );
+            for (tag, u, v) in [("偶数共享角点", eu, ev), ("奇数细格点", ou, ov)] {
+                let s_idx = mesher::transition_slab_index(u, v, 1);
+                assert_eq!(
+                    slab_d[s_idx], 0,
+                    "{face:?} 非原点象限脏块 {dirty_coord:?} ({tag}) 必须覆写过渡板条密度"
+                );
+                assert_eq!(
+                    slab_m[s_idx], rock,
+                    "{face:?} 非原点象限脏块 {dirty_coord:?} ({tag}) 必须覆写过渡板条材质"
+                );
+            }
         }
     }
 }

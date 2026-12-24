@@ -65,21 +65,12 @@ impl TerrainNz {
 
 pub(crate) const WATER_ID: LiquidId = LiquidId(1);
 const FIELD_AREA: usize = FIELD_EDGE * FIELD_EDGE;
-const HALF_EDGE: usize = 2 * FIELD_EDGE + 1; // 73：覆盖 36 粗格中心对齐 [-half, 0, +half] 的半步长网格
-const HALF_AREA: usize = HALF_EDGE * HALF_EDGE;
 const COARSE_STEP: usize = 4;
 const COARSE_EDGE: usize = CHUNK_EDGE_USIZE / COARSE_STEP + 1; // 9
 const LOD_CAVE_EDGE: usize = FIELD_EDGE / COARSE_STEP + 1; // 10
 const LOD_CAVE_VOLUME: usize = LOD_CAVE_EDGE * LOD_CAVE_EDGE * LOD_CAVE_EDGE; // 1000
 
-/// 统一多尺度 3×3×3 中心对齐二项式滤波核权重（`[1, 2, 1]³`，总权重 `64`，零相位偏移）。
-const FILTER_WEIGHTS_27: [u32; 27] = [
-    1, 2, 1, 2, 4, 2, 1, 2, 1, // dz = -1
-    2, 4, 2, 4, 8, 4, 2, 4, 2, // dz = 0
-    1, 2, 1, 2, 4, 2, 1, 2, 1, // dz = +1
-];
-
-/// 支持超过 16 种材质且与遍历顺序无关的确定性材质计票器（供程序化与编辑滤波金字塔共用）。
+/// 支持超过 16 种材质且与遍历顺序无关的确定性材质计票器（供硬方块粗层多数投票使用）。
 #[derive(Default)]
 pub(crate) struct MaterialVoteCounter {
     inline: [(u16, u32); 16],
@@ -139,68 +130,6 @@ impl MaterialVoteCounter {
         }
         best_id
     }
-}
-
-/// 统一多尺度 3×3×3 中心对齐二项式滤波算子（零相位偏移体积密度均值 + 表层实体材质覆盖率优先投票）。
-///
-/// 无论样本来自程序化生成器还是手工编辑的 `ChunkData`，在同一滤波核下产出完全一致的 L1–L4
-/// 远景密度与表层材质（消除 `L3` 禁洞、`L4` 粗格地层加厚、`L5` 仅编辑保细柱与 `N1` 双标）。
-#[inline]
-pub(crate) fn filter_natural_27tap(
-    step_f: f32,
-    samples: &[NaturalSample; 27],
-    surface_votes: &mut MaterialVoteCounter,
-    solid_votes: &mut MaterialVoteCounter,
-) -> (u8, NaturalId) {
-    let mut weighted_d = 0_u32;
-    let mut all_air = true;
-    let mut all_sat_solid = true;
-    for (&s, &w) in samples.iter().zip(FILTER_WEIGHTS_27.iter()) {
-        let d = s.density();
-        weighted_d += w * u32::from(d);
-        all_air &= d == u8::MAX;
-        all_sat_solid &= d == 0;
-    }
-
-    if all_air {
-        let cd = encode_distance_f32((127.0 / 64.0) / step_f);
-        return (cd, NaturalId(0));
-    }
-
-    let avg_dist_l0 = (weighted_d as f32 * (1.0 / 64.0) - 128.0) * (1.0 / 64.0);
-    let cd = encode_distance_f32(avg_dist_l0 / step_f);
-    if cd >= NaturalSample::SURFACE {
-        return (cd, NaturalId(0));
-    }
-
-    if all_sat_solid {
-        let first_mat = samples[13].material();
-        if samples.iter().all(|s| s.material() == first_mat) {
-            return (cd, first_mat);
-        }
-    }
-
-    surface_votes.clear();
-    solid_votes.clear();
-    for (&s, &w) in samples.iter().zip(FILTER_WEIGHTS_27.iter()) {
-        let d = s.density();
-        if d < NaturalSample::SURFACE {
-            let m = s.material().0;
-            if m != 0 {
-                if d > 0 {
-                    surface_votes.add_weighted(m, w);
-                }
-                solid_votes.add_weighted(m, w);
-            }
-        }
-    }
-    let mat_id = surface_votes.majority_id();
-    let winner = if mat_id != 0 {
-        mat_id
-    } else {
-        solid_votes.majority_id()
-    };
-    (cd, NaturalId(winner))
 }
 
 const HEIGHT_DOMAIN: u64 = 0x4845_4947_4854_3031;
@@ -264,13 +193,7 @@ pub struct WorldgenScratch {
     grad_x: [f32; FIELD_AREA],
     grad_z: [f32; FIELD_AREA],
     cave_coarse: [f32; LOD_CAVE_VOLUME],
-    /// 统一多尺度滤波金字塔使用的半步长（`73×73`）2D 高度列与 3 层滚动 Z 平面缓冲（按需懒初始化）。
-    half_heights: Vec<f32>,
-    half_inv_normals: Vec<f32>,
-    half_grad_x: Vec<f32>,
-    half_grad_z: Vec<f32>,
-    half_planes: Vec<NaturalSample>,
-    /// L0 对齐 4 格洞穴缓存（供 L1/L2 半步长过滤复用，按需扩容）。
+    /// L0/L1 对齐 4 格洞穴缓存（供 36³ 边带填充与粗边二分复用，按需扩容）。
     cave_l0_grid: Vec<f32>,
 }
 
@@ -282,25 +205,204 @@ impl Default for WorldgenScratch {
             grad_x: [0.0; FIELD_AREA],
             grad_z: [0.0; FIELD_AREA],
             cave_coarse: [-16.0; LOD_CAVE_VOLUME],
-            half_heights: Vec::new(),
-            half_inv_normals: Vec::new(),
-            half_grad_x: Vec::new(),
-            half_grad_z: Vec::new(),
-            half_planes: Vec::new(),
             cave_l0_grid: Vec::new(),
         }
     }
 }
 
-impl WorldgenScratch {
-    fn ensure_half_buffers(&mut self) {
-        if self.half_heights.len() < HALF_AREA {
-            self.half_heights.resize(HALF_AREA, 0.0);
-            self.half_inv_normals.resize(HALF_AREA, 1.0);
-            self.half_grad_x.resize(HALF_AREA, 0.0);
-            self.half_grad_z.resize(HALF_AREA, 0.0);
-            self.half_planes.resize(3 * HALF_AREA, NaturalSample::AIR);
+#[derive(Clone, Copy)]
+struct CaveGridView<'a> {
+    grid: &'a [f32],
+    cx0: i128,
+    cy0: i128,
+    cz0: i128,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+}
+
+impl CaveGridView<'_> {
+    #[inline]
+    fn sample_if_in_bounds(&self, wx: i128, wy: i128, wz: i128) -> Option<f32> {
+        let gs = COARSE_STEP as i128;
+        let max_x = self.cx0 + (self.nx as i128 - 1) * gs;
+        let max_y = self.cy0 + (self.ny as i128 - 1) * gs;
+        let max_z = self.cz0 + (self.nz as i128 - 1) * gs;
+        if wx >= self.cx0
+            && wx < max_x
+            && wy >= self.cy0
+            && wy < max_y
+            && wz >= self.cz0
+            && wz < max_z
+        {
+            Some(sample_l0_cave_grid(
+                self.grid, self.cx0, self.cy0, self.cz0, self.nx, self.ny, wx, wy, wz,
+            ))
+        } else {
+            None
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CaveGridMeta {
+    cx0: i128,
+    cy0: i128,
+    cz0: i128,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+}
+
+/// 轻量栈上程序化 L0 采样器（含 1-slot 高度列与 1-slot 4×4×4 洞穴格缓存，与 `sample_l0_voxel` 逐位一致）。
+pub(crate) struct ProceduralL0Sampler<'a> {
+    generator: &'a TerrainGenerator,
+    cached_col: Option<(i128, i128, f32, f32)>,
+    cave_grid: Option<CaveGridView<'a>>,
+    cached_cave_cell: Option<([i128; 3], [f32; 8])>,
+}
+
+impl<'a> ProceduralL0Sampler<'a> {
+    #[inline]
+    pub(crate) fn new(generator: &'a TerrainGenerator) -> Self {
+        Self {
+            generator,
+            cached_col: None,
+            cave_grid: None,
+            cached_cave_cell: None,
+        }
+    }
+
+    #[inline]
+    fn with_cave_grid(
+        generator: &'a TerrainGenerator,
+        cave_grid: Option<CaveGridView<'a>>,
+    ) -> Self {
+        Self {
+            generator,
+            cached_col: None,
+            cave_grid,
+            cached_cave_cell: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sample_natural(&mut self, wx: i128, wy: i128, wz: i128) -> NaturalSample {
+        let wy_f = wy as f32 + 0.5;
+        let base_i = i128::from(self.generator.config.base_height);
+        let base_f = self.generator.config.base_height as f32;
+        let deep_below =
+            wy_f <= base_f - self.generator.max_relief - 4.0 * self.generator.max_normalizer;
+
+        let (terrain_dist, inv_norm) = if deep_below {
+            (-4.0_f32, 1.0_f32)
+        } else {
+            let (h, inv_n) = match self.cached_col {
+                Some((cx, cz, ch, cn)) if cx == wx && cz == wz => (ch, cn),
+                _ => {
+                    let (ch, cn) = self.generator.eval_height_at_i128(wx, wz);
+                    self.cached_col = Some((wx, wz, ch, cn));
+                    (ch, cn)
+                }
+            };
+            ((wy_f - h) * inv_n, inv_n)
+        };
+
+        let mut dist = terrain_dist;
+        let rel_y = (wy - base_i) as f32 + 0.5;
+        let in_cave_y =
+            self.generator.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
+        if in_cave_y {
+            let cave_dist = self.eval_cave_cached(wx, wy, wz);
+            let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
+            dist = dist.max(cave_dist.min(roof_cap));
+        }
+
+        let density = encode_distance_f32(dist);
+        if density < NaturalSample::SURFACE {
+            let mat = if deep_below {
+                self.generator.nz.rock
+            } else {
+                classify_material(
+                    &self.generator.nz,
+                    terrain_dist,
+                    wy_f,
+                    self.generator.config.sea_level as f32,
+                    inv_norm,
+                    in_cave_y && dist > terrain_dist + 0.01,
+                )
+            };
+            NaturalSample::from_density(density, mat)
+        } else {
+            NaturalSample::from_density(density, self.generator.nz.rock)
+        }
+    }
+
+    #[inline]
+    fn eval_cave_cached(&mut self, wx: i128, wy: i128, wz: i128) -> f32 {
+        if let Some(view) = self.cave_grid
+            && let Some(val) = view.sample_if_in_bounds(wx, wy, wz)
+        {
+            return val;
+        }
+        let gs = COARSE_STEP as i128;
+        let gx0 = wx.div_euclid(gs) * gs;
+        let gy0 = wy.div_euclid(gs) * gs;
+        let gz0 = wz.div_euclid(gs) * gs;
+        let fx = (wx - gx0) as f32 * (1.0 / COARSE_STEP as f32);
+        let fy = (wy - gy0) as f32 * (1.0 / COARSE_STEP as f32);
+        let fz = (wz - gz0) as f32 * (1.0 / COARSE_STEP as f32);
+
+        let vals = match self.cached_cave_cell {
+            Some((key, cached)) if key == [gx0, gy0, gz0] => cached,
+            _ => {
+                let seed = self.generator.config.seed;
+                let v = [
+                    eval_cave_raw(seed, gx0, gy0, gz0),
+                    eval_cave_raw(seed, gx0 + gs, gy0, gz0),
+                    eval_cave_raw(seed, gx0, gy0 + gs, gz0),
+                    eval_cave_raw(seed, gx0 + gs, gy0 + gs, gz0),
+                    eval_cave_raw(seed, gx0, gy0, gz0 + gs),
+                    eval_cave_raw(seed, gx0 + gs, gy0, gz0 + gs),
+                    eval_cave_raw(seed, gx0, gy0 + gs, gz0 + gs),
+                    eval_cave_raw(seed, gx0 + gs, gy0 + gs, gz0 + gs),
+                ];
+                self.cached_cave_cell = Some(([gx0, gy0, gz0], v));
+                v
+            }
+        };
+
+        let x00 = if fx > 0.0 {
+            vals[0] + fx * (vals[1] - vals[0])
+        } else {
+            vals[0]
+        };
+        let x10 = if fx > 0.0 {
+            vals[2] + fx * (vals[3] - vals[2])
+        } else {
+            vals[2]
+        };
+        let x01 = if fx > 0.0 {
+            vals[4] + fx * (vals[5] - vals[4])
+        } else {
+            vals[4]
+        };
+        let x11 = if fx > 0.0 {
+            vals[6] + fx * (vals[7] - vals[6])
+        } else {
+            vals[6]
+        };
+        let y0 = if fy > 0.0 {
+            x00 + fy * (x10 - x00)
+        } else {
+            x00
+        };
+        let y1 = if fy > 0.0 {
+            x01 + fy * (x11 - x01)
+        } else {
+            x01
+        };
+        if fz > 0.0 { y0 + fz * (y1 - y0) } else { y0 }
     }
 }
 
@@ -514,7 +616,7 @@ impl TerrainGenerator {
         })
     }
 
-    /// 按 LOD 步长直接填充 `SurfaceScratch` 的 36³ 密度与材料边带（纯天空/深岩 O(1) 早退，零 `ChunkData` 分配）。
+    /// 按 LOD 步长直接填充 `SurfaceScratch` 的 36³ 有效 L0 密度与材料边带（纯天空/深岩 O(1) 早退，零 `ChunkData` 分配）。
     pub fn fill_lod_halo(
         &self,
         lod: LodCoord,
@@ -522,71 +624,58 @@ impl TerrainGenerator {
         surf_scratch: &mut SurfaceScratch,
     ) -> bool {
         !matches!(
-            self.fill_lod_halo_impl(lod, scratch, surf_scratch, false),
+            self.fill_lod_halo_impl(lod, scratch, surf_scratch, false, false)
+                .0,
             LodHaloFill::EmptyNoBuffers | LodHaloFill::EmptyWithBuffers(_)
         )
     }
 
-    /// 始终将 36³ 密度与材料边带填充为确定性程序化基线（即使处于纯天空/深岩早退区也会写入均匀值，供稀疏脏块覆写）。
+    /// 始终将 36³ 密度与材料边带填充为确定性程序化有效 L0 基线（即使处于纯天空/深岩早退区也会写入均匀值，供稀疏脏块覆写）。
     pub(crate) fn fill_lod_halo_full(
         &self,
         lod: LodCoord,
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
     ) {
-        let _ = self.fill_lod_halo_impl(lod, scratch, surf_scratch, true);
+        let _ = self.fill_lod_halo_impl(lod, scratch, surf_scratch, true, false);
     }
 
+    /// 统一填充 `L0..=L4` 的 `36³` 共享有效 L0 符号边带（彻底移除 27-tap 滤波与 `73³` 半步长滚动缓冲）。
+    ///
+    /// 每个格点 `(fx, fy, fz)` 直接取世界 L0 整数坐标 `origin + (f - 2) * step` 的精确程序化 L0 样本，
+    /// 从源头保证跨层级共享角点逐位同号且与 `LodOverlay` 编辑覆写路径同源。
     fn fill_lod_halo_impl(
         &self,
         lod: LodCoord,
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         fill_uniform: bool,
-    ) -> LodHaloFill {
+        has_transitions: bool,
+    ) -> (LodHaloFill, Option<CaveGridMeta>) {
         let fill_uniform_state = |surf: &mut SurfaceScratch, density: u8, mat: NaturalId| {
             if fill_uniform {
                 let (densities, materials) = surf.halo_buffers_mut();
                 densities.fill(density);
                 materials.fill(mat);
             }
-            LodHaloFill::EmptyNoBuffers
+            (LodHaloFill::EmptyNoBuffers, None)
         };
 
         let Some([ox, oy, oz]) = lod.origin_voxel() else {
             return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
         };
         let step = i128::from(lod.step());
-        let step_f = step as f32;
         let half_voxel = 0.5_f32;
         let halo_ox = i128::from(ox) - 2 * step;
         let halo_oy = i128::from(oy) - 2 * step;
         let halo_oz = i128::from(oz) - 2 * step;
 
-        if lod.level == 0 {
-            return self.fill_l0_halo_impl(
-                halo_ox,
-                halo_oy,
-                halo_oz,
-                scratch,
-                surf_scratch,
-                fill_uniform,
-            );
-        }
-
-        let half = step >> 1;
-        let half_ox = halo_ox - half;
-        let half_oy = halo_oy - half;
-        let half_oz = halo_oz - half;
-
         let base_i = i128::from(self.config.base_height);
         let base_f = self.config.base_height as f32;
-        let min_y_i = half_oy;
-        let max_y_i = half_oy + (HALF_EDGE as i128 - 1) * half;
+        let min_y_i = halo_oy;
+        let max_y_i = halo_oy + (FIELD_EDGE as i128 - 1) * step;
         let min_y_f = min_y_i as f32 + half_voxel;
         let max_y_f = max_y_i as f32 + half_voxel;
-
-        // 彻底移除 L3（粗层按级禁洞）：L1..L4 统一保留原生洞穴场，小细洞由统一 27 点低通滤波自然消隐，大溶洞与石拱自然保留。
         let rel_min_y = (min_y_i - base_i) as f32 + half_voxel;
         let rel_max_y = (max_y_i - base_i) as f32 + half_voxel;
         let in_cave_band =
@@ -595,60 +684,59 @@ impl TerrainGenerator {
         let mat_rock = self.palette.rock;
         let rock_margin = 4.0 * self.max_normalizer;
         let air_margin = 2.5 * self.max_normalizer;
-        let sat_solid_coarse = encode_distance_f32(-2.0 / step_f);
-        let sat_air_coarse = encode_distance_f32((127.0 / 64.0) / step_f);
 
+        // 1. 解析全局高度早退：对任意粗格点与细过渡中间点均严格成立。
         if min_y_f >= base_f + self.max_relief + air_margin {
-            return fill_uniform_state(surf_scratch, sat_air_coarse, NaturalId(0));
+            return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
         }
         let deep_below_surface = max_y_f <= base_f - self.max_relief - rock_margin;
         if !in_cave_band && deep_below_surface {
-            return fill_uniform_state(surf_scratch, sat_solid_coarse, mat_rock);
+            return fill_uniform_state(surf_scratch, 0, mat_rock);
         }
 
-        scratch.ensure_half_buffers();
+        // 2. 局部 36×36 高度柱早退：若激活 1:2 过渡面，额外计入半步长最大斜率余量以防漏检细面中间点。
+        let sub_margin = if has_transitions && lod.level > 0 {
+            let max_slope = (self.max_normalizer * self.max_normalizer - 1.0)
+                .max(0.0)
+                .sqrt();
+            (step as f32) * 0.5 * max_slope
+        } else {
+            0.0
+        };
         let (min_h, _max_h) = if deep_below_surface {
             (base_f - self.max_relief, base_f + self.max_relief)
         } else {
-            let (min_h, max_h, max_norm) = self.eval_height_columns_into(
-                half_ox,
-                half_oz,
-                half,
-                half_voxel,
-                HALF_EDGE,
-                &mut scratch.half_heights,
-                &mut scratch.half_inv_normals,
-                &mut scratch.half_grad_x,
-                &mut scratch.half_grad_z,
-            );
-            if min_y_f >= max_h + 2.5 * max_norm {
-                return fill_uniform_state(surf_scratch, sat_air_coarse, NaturalId(0));
+            let (min_h, max_h, max_norm) = self
+                .eval_height_columns_grid(halo_ox, halo_oz, step, half_voxel, FIELD_EDGE, scratch);
+            if min_y_f >= max_h + 2.5 * max_norm + sub_margin {
+                return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
             }
-            if !in_cave_band && max_y_f <= min_h - 4.0 * max_norm {
-                return fill_uniform_state(surf_scratch, sat_solid_coarse, mat_rock);
+            if !in_cave_band && max_y_f <= min_h - 4.0 * max_norm - sub_margin {
+                return fill_uniform_state(surf_scratch, 0, mat_rock);
             }
             (min_h, max_h)
         };
 
-        // 为 L1/L2 (half < 4) 预建对齐 4 格的 L0 洞穴子网格，确保与 L0 generate_chunk_with 逐比特一致；
-        // L3/L4 (half >= 4) 每个半步长格点本身即为 4 的倍数，可直接精确求值 eval_cave_raw。
+        // 3. 洞穴网格预处理：
+        //    - L0/L1 (step < 4)：预建对齐 4 格的 L0 洞穴子网格，与 `generate_chunk_with` 逐位一致；
+        //    - L2..L4 (step >= 4)：每个粗格点天然是 4 的倍数，直接在 36³ 循环内精确求值 `eval_cave_raw`。
         let mut cave_active = false;
-        let mut cave_grid_info = (0_i128, 0_i128, 0_i128, 0_usize, 0_usize);
+        let mut cave_meta: Option<CaveGridMeta> = None;
         if in_cave_band {
             let cave_y_lo = base_i + CAVE_MIN_REL_Y.floor() as i128 - 1;
             let cave_y_hi = base_i + CAVE_MAX_REL_Y.ceil() as i128 + 1;
             let eff_y_lo = min_y_i.max(cave_y_lo);
             let eff_y_hi = max_y_i.min(cave_y_hi);
             if eff_y_lo <= eff_y_hi {
-                if half < COARSE_STEP as i128 {
+                if step < COARSE_STEP as i128 {
                     let gs = COARSE_STEP as i128;
-                    let max_x_i = half_ox + (HALF_EDGE as i128 - 1) * half;
-                    let max_z_i = half_oz + (HALF_EDGE as i128 - 1) * half;
-                    let cx0 = half_ox.div_euclid(gs) * gs;
+                    let max_x_i = halo_ox + (FIELD_EDGE as i128 - 1) * step;
+                    let max_z_i = halo_oz + (FIELD_EDGE as i128 - 1) * step;
+                    let cx0 = halo_ox.div_euclid(gs) * gs;
                     let cx1 = max_x_i.div_euclid(gs) * gs + gs;
                     let cy0 = eff_y_lo.div_euclid(gs) * gs;
                     let cy1 = eff_y_hi.div_euclid(gs) * gs + gs;
-                    let cz0 = half_oz.div_euclid(gs) * gs;
+                    let cz0 = halo_oz.div_euclid(gs) * gs;
                     let cz1 = max_z_i.div_euclid(gs) * gs + gs;
                     let nx = ((cx1 - cx0) / gs + 1) as usize;
                     let ny = ((cy1 - cy0) / gs + 1) as usize;
@@ -673,18 +761,24 @@ impl TerrainGenerator {
                             }
                         }
                     }
-                    if deep_below_surface || max_y_f <= min_h - rock_margin {
+                    if deep_below_surface || max_y_f <= min_h - rock_margin - sub_margin {
                         if c_max <= -2.2 {
-                            return fill_uniform_state(surf_scratch, sat_solid_coarse, mat_rock);
+                            return fill_uniform_state(surf_scratch, 0, mat_rock);
                         }
                         if c_min >= 2.2 {
-                            return fill_uniform_state(surf_scratch, sat_air_coarse, NaturalId(0));
+                            return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
                         }
                     }
                     cave_active = c_max > -2.2;
-                    cave_grid_info = (cx0, cy0, cz0, nx, ny);
+                    cave_meta = Some(CaveGridMeta {
+                        cx0,
+                        cy0,
+                        cz0,
+                        nx,
+                        ny,
+                        nz,
+                    });
                 } else {
-                    // L3/L4：半步长格点已是 4 的倍数，按需逐层精确采样。
                     cave_active = true;
                 }
             }
@@ -693,276 +787,31 @@ impl TerrainGenerator {
         let (densities, materials) = surf_scratch.halo_buffers_mut();
         let sea_f = self.config.sea_level as f32;
         let seed = self.config.seed;
-        let nz_palette = self.nz;
-        let half_heights = &scratch.half_heights[..HALF_AREA];
-        let half_inv_normals = &scratch.half_inv_normals[..HALF_AREA];
-        let cave_l0_grid = &scratch.cave_l0_grid;
-        let (cx0, cy0, cz0, c_nx, c_ny) = cave_grid_info;
-        let use_cave_grid = cave_active && half < COARSE_STEP as i128;
-
-        let fill_half_z_plane = |hz: usize, dst_plane: &mut [NaturalSample]| {
-            let wz = half_oz + hz as i128 * half;
-            let h_row = &half_heights[hz * HALF_EDGE..(hz + 1) * HALF_EDGE];
-            let n_row = &half_inv_normals[hz * HALF_EDGE..(hz + 1) * HALF_EDGE];
-            for hy in 0..HALF_EDGE {
-                let wy = half_oy + hy as i128 * half;
-                let wy_f = wy as f32 + half_voxel;
-                let rel_y = (wy - base_i) as f32 + half_voxel;
-                let in_cave_y = cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
-                let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
-                let row_off = hy * HALF_EDGE;
-
-                if deep_below_surface && !in_cave_y {
-                    dst_plane[row_off..row_off + HALF_EDGE]
-                        .fill(NaturalSample::saturated(mat_rock));
-                    continue;
-                }
-
-                for hx in 0..HALF_EDGE {
-                    let wx = half_ox + hx as i128 * half;
-                    let terrain_dist = if deep_below_surface {
-                        -4.0
-                    } else {
-                        (wy_f - h_row[hx]) * n_row[hx]
-                    };
-                    let mut dist = terrain_dist;
-                    if in_cave_y {
-                        let cave_dist = if use_cave_grid {
-                            sample_l0_cave_grid(cave_l0_grid, cx0, cy0, cz0, c_nx, c_ny, wx, wy, wz)
-                        } else {
-                            eval_cave_raw(seed, wx, wy, wz)
-                        };
-                        dist = dist.max(cave_dist.min(roof_cap));
-                    }
-                    let d = encode_distance_f32(dist);
-                    dst_plane[row_off + hx] = if d < NaturalSample::SURFACE {
-                        // 彻底移除 L4（粗格地层加厚）：始终使用真实 L0 物理深度 terrain_dist 分类材质。
-                        let mat = if deep_below_surface {
-                            nz_palette.rock
-                        } else {
-                            classify_material(
-                                &nz_palette,
-                                terrain_dist,
-                                wy_f,
-                                sea_f,
-                                n_row[hx],
-                                in_cave_y && dist > terrain_dist + 0.01,
-                            )
-                        };
-                        NaturalSample::from_density(d, mat)
-                    } else {
-                        NaturalSample::from_density(d, nz_palette.rock)
-                    };
-                }
-            }
-        };
-
-        let planes = &mut scratch.half_planes[..3 * HALF_AREA];
-        let (p0, rest) = planes.split_at_mut(HALF_AREA);
-        let (p1, p2) = rest.split_at_mut(HALF_AREA);
-        let plane_slots = [p0, p1, p2];
-        fill_half_z_plane(0, plane_slots[0]);
-
-        let mut surface_votes = MaterialVoteCounter::default();
-        let mut solid_votes = MaterialVoteCounter::default();
         let mut or_acc = 0_u8;
         let mut and_acc = u8::MAX;
 
         for fz in 0..FIELD_EDGE {
-            let hz_mid = 2 * fz + 1;
-            let hz_hi = hz_mid + 1;
-            let slot_lo = (hz_mid - 1) % 3;
-            let slot_mid = hz_mid % 3;
-            let slot_hi = hz_hi % 3;
-            fill_half_z_plane(hz_mid, plane_slots[slot_mid]);
-            fill_half_z_plane(hz_hi, plane_slots[slot_hi]);
-
-            let z_off = fz * FIELD_EDGE2;
-            let pl_lo = &*plane_slots[slot_lo];
-            let pl_mid = &*plane_slots[slot_mid];
-            let pl_hi = &*plane_slots[slot_hi];
-
-            for fy in 0..FIELD_EDGE {
-                let hy0 = 2 * fy;
-                let y_lo = hy0 * HALF_EDGE;
-                let y_mid = (hy0 + 1) * HALF_EDGE;
-                let y_hi = (hy0 + 2) * HALF_EDGE;
-                let row = z_off + fy * FIELD_EDGE;
-
-                for fx in 0..FIELD_EDGE {
-                    let hx0 = 2 * fx;
-                    let samples = [
-                        pl_lo[y_lo + hx0],
-                        pl_lo[y_lo + hx0 + 1],
-                        pl_lo[y_lo + hx0 + 2],
-                        pl_lo[y_mid + hx0],
-                        pl_lo[y_mid + hx0 + 1],
-                        pl_lo[y_mid + hx0 + 2],
-                        pl_lo[y_hi + hx0],
-                        pl_lo[y_hi + hx0 + 1],
-                        pl_lo[y_hi + hx0 + 2],
-                        pl_mid[y_lo + hx0],
-                        pl_mid[y_lo + hx0 + 1],
-                        pl_mid[y_lo + hx0 + 2],
-                        pl_mid[y_mid + hx0],
-                        pl_mid[y_mid + hx0 + 1],
-                        pl_mid[y_mid + hx0 + 2],
-                        pl_mid[y_hi + hx0],
-                        pl_mid[y_hi + hx0 + 1],
-                        pl_mid[y_hi + hx0 + 2],
-                        pl_hi[y_lo + hx0],
-                        pl_hi[y_lo + hx0 + 1],
-                        pl_hi[y_lo + hx0 + 2],
-                        pl_hi[y_mid + hx0],
-                        pl_hi[y_mid + hx0 + 1],
-                        pl_hi[y_mid + hx0 + 2],
-                        pl_hi[y_hi + hx0],
-                        pl_hi[y_hi + hx0 + 1],
-                        pl_hi[y_hi + hx0 + 2],
-                    ];
-                    let (density, mat) = filter_natural_27tap(
-                        step_f,
-                        &samples,
-                        &mut surface_votes,
-                        &mut solid_votes,
-                    );
-                    or_acc |= density;
-                    and_acc &= density;
-                    densities[row + fx] = density;
-                    materials[row + fx] = mat;
-                }
-            }
-        }
-
-        let has_inside = (and_acc & 0x80) == 0;
-        let has_outside = (or_acc & 0x80) != 0;
-        if !(has_inside && has_outside) {
-            return LodHaloFill::EmptyWithBuffers(!has_inside);
-        }
-        if deep_below_surface || max_y_f <= min_h - rock_margin {
-            LodHaloFill::EnclosedUnderground
-        } else {
-            LodHaloFill::SunlitSurface
-        }
-    }
-
-    fn fill_l0_halo_impl(
-        &self,
-        halo_ox: i128,
-        halo_oy: i128,
-        halo_oz: i128,
-        scratch: &mut WorldgenScratch,
-        surf_scratch: &mut SurfaceScratch,
-        fill_uniform: bool,
-    ) -> LodHaloFill {
-        let fill_uniform_state = |surf: &mut SurfaceScratch, density: u8, mat: NaturalId| {
-            if fill_uniform {
-                let (densities, materials) = surf.halo_buffers_mut();
-                densities.fill(density);
-                materials.fill(mat);
-            }
-            LodHaloFill::EmptyNoBuffers
-        };
-
-        let half_voxel = 0.5_f32;
-        let base_i = i128::from(self.config.base_height);
-        let base_f = self.config.base_height as f32;
-        let min_y_f = halo_oy as f32 + half_voxel;
-        let max_y_f = (halo_oy + (FIELD_EDGE as i128 - 1)) as f32 + half_voxel;
-        let rel_min_y = (halo_oy - base_i) as f32 + half_voxel;
-        let rel_max_y = (halo_oy + (FIELD_EDGE as i128 - 1) - base_i) as f32 + half_voxel;
-        let in_cave_band =
-            self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
-
-        let mat_rock = self.palette.rock;
-        let rock_margin = 4.0 * self.max_normalizer;
-        if min_y_f >= base_f + self.max_relief + 2.5 * self.max_normalizer {
-            return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
-        }
-        let deep_below_surface = max_y_f <= base_f - self.max_relief - rock_margin;
-        if !in_cave_band && deep_below_surface {
-            return fill_uniform_state(surf_scratch, 0, mat_rock);
-        }
-
-        let (min_h, _max_h) = if deep_below_surface {
-            (base_f - self.max_relief, base_f + self.max_relief)
-        } else {
-            let (min_h, max_h, max_norm) =
-                self.eval_height_columns_grid(halo_ox, halo_oz, 1, half_voxel, FIELD_EDGE, scratch);
-            if min_y_f >= max_h + 2.5 * max_norm {
-                return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
-            }
-            if !in_cave_band && max_y_f <= min_h - 4.0 * max_norm {
-                return fill_uniform_state(surf_scratch, 0, mat_rock);
-            }
-            (min_h, max_h)
-        };
-
-        let mut cave_active = false;
-        let mut cave_grid_info = (0_i128, 0_i128, 0_i128, 0_usize, 0_usize);
-        if in_cave_band {
-            let gs = COARSE_STEP as i128;
-            let cx0 = halo_ox.div_euclid(gs) * gs;
-            let cx1 = (halo_ox + (FIELD_EDGE as i128 - 1) + (gs - 1)).div_euclid(gs) * gs;
-            let cy0 = halo_oy.div_euclid(gs) * gs;
-            let cy1 = (halo_oy + (FIELD_EDGE as i128 - 1) + (gs - 1)).div_euclid(gs) * gs;
-            let cz0 = halo_oz.div_euclid(gs) * gs;
-            let cz1 = (halo_oz + (FIELD_EDGE as i128 - 1) + (gs - 1)).div_euclid(gs) * gs;
-            let nx = ((cx1 - cx0) / gs + 1) as usize;
-            let ny = ((cy1 - cy0) / gs + 1) as usize;
-            let nz = ((cz1 - cz0) / gs + 1) as usize;
-            let needed = nx * ny * nz;
-            if scratch.cave_l0_grid.len() < needed {
-                scratch.cave_l0_grid.resize(needed, -16.0);
-            }
-            let mut c_min = f32::INFINITY;
-            let mut c_max = f32::NEG_INFINITY;
-            for gz in 0..nz {
-                let wz = cz0 + gz as i128 * gs;
-                for gy in 0..ny {
-                    let wy = cy0 + gy as i128 * gs;
-                    let base_idx = nx * (gy + ny * gz);
-                    for gx in 0..nx {
-                        let wx = cx0 + gx as i128 * gs;
-                        let dist = eval_cave_raw(self.config.seed, wx, wy, wz);
-                        c_min = c_min.min(dist);
-                        c_max = c_max.max(dist);
-                        scratch.cave_l0_grid[base_idx + gx] = dist;
-                    }
-                }
-            }
-            if deep_below_surface || max_y_f <= min_h - rock_margin {
-                if c_max <= -2.2 {
-                    return fill_uniform_state(surf_scratch, 0, mat_rock);
-                }
-                if c_min >= 2.2 {
-                    return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
-                }
-            }
-            cave_active = c_max > -2.2;
-            cave_grid_info = (cx0, cy0, cz0, nx, ny);
-        }
-
-        let (densities, materials) = surf_scratch.halo_buffers_mut();
-        let sea_f = self.config.sea_level as f32;
-        let (cx0, cy0, cz0, c_nx, c_ny) = cave_grid_info;
-        let mut or_acc = 0_u8;
-        let mut and_acc = u8::MAX;
-
-        for fz in 0..FIELD_EDGE {
-            let wz = halo_oz + fz as i128;
+            let wz = halo_oz + fz as i128 * step;
             let z_off = fz * FIELD_EDGE2;
             let h_row = &scratch.heights[fz * FIELD_EDGE..(fz + 1) * FIELD_EDGE];
             let n_row = &scratch.inv_normals[fz * FIELD_EDGE..(fz + 1) * FIELD_EDGE];
             for fy in 0..FIELD_EDGE {
-                let wy = halo_oy + fy as i128;
+                let wy = halo_oy + fy as i128 * step;
                 let wy_f = wy as f32 + half_voxel;
                 let rel_y = (wy - base_i) as f32 + half_voxel;
                 let in_cave_y = cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
                 let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
                 let row = z_off + fy * FIELD_EDGE;
+
+                if deep_below_surface && !in_cave_y {
+                    and_acc = 0;
+                    densities[row..row + FIELD_EDGE].fill(0);
+                    materials[row..row + FIELD_EDGE].fill(mat_rock);
+                    continue;
+                }
+
                 for fx in 0..FIELD_EDGE {
-                    let wx = halo_ox + fx as i128;
+                    let wx = halo_ox + fx as i128 * step;
                     let terrain_dist = if deep_below_surface {
                         -4.0
                     } else {
@@ -970,17 +819,21 @@ impl TerrainGenerator {
                     };
                     let mut dist = terrain_dist;
                     if in_cave_y {
-                        let cave_dist = sample_l0_cave_grid(
-                            &scratch.cave_l0_grid,
-                            cx0,
-                            cy0,
-                            cz0,
-                            c_nx,
-                            c_ny,
-                            wx,
-                            wy,
-                            wz,
-                        );
+                        let cave_dist = if let Some(meta) = cave_meta {
+                            sample_l0_cave_grid(
+                                &scratch.cave_l0_grid,
+                                meta.cx0,
+                                meta.cy0,
+                                meta.cz0,
+                                meta.nx,
+                                meta.ny,
+                                wx,
+                                wy,
+                                wz,
+                            )
+                        } else {
+                            eval_cave_raw(seed, wx, wy, wz)
+                        };
                         dist = dist.max(cave_dist.min(roof_cap));
                     }
                     let density = encode_distance_f32(dist);
@@ -1011,25 +864,14 @@ impl TerrainGenerator {
         let has_inside = (and_acc & 0x80) == 0;
         let has_outside = (or_acc & 0x80) != 0;
         if !(has_inside && has_outside) {
-            return LodHaloFill::EmptyWithBuffers(!has_inside);
+            return (LodHaloFill::EmptyWithBuffers(!has_inside), cave_meta);
         }
-        if deep_below_surface || max_y_f <= min_h - rock_margin {
+        let fill = if deep_below_surface || max_y_f <= min_h - rock_margin {
             LodHaloFill::EnclosedUnderground
         } else {
             LodHaloFill::SunlitSurface
-        }
-    }
-
-    /// 采样 L0 精确程序化自然体素（与 `generate_chunk_with` 逐比特一致，支持扩展 `i128` 边带坐标）。
-    #[inline]
-    #[must_use]
-    pub(crate) fn sample_l0_natural_point_i128(
-        &self,
-        wx: i128,
-        wy: i128,
-        wz: i128,
-    ) -> NaturalSample {
-        self.sample_l0_voxel_i128(wx, wy, wz).natural
+        };
+        (fill, cave_meta)
     }
 
     /// 采样 L0 精确程序化三列体素（含自然密度/材质与海平面以下水体，与 `generate_chunk_with` 逐比特一致）。
@@ -1084,89 +926,7 @@ impl TerrainGenerator {
         }
     }
 
-    /// 采样指定 `fine_level`（`0..=3`）在世界 L0 体素点 `(wx, wy, wz)` 处的统一多尺度滤波自然体素
-    ///（与 `fill_lod_halo_impl` 严格逐比特一致，确保所有 `L0↔L1..L3↔L4` 过渡板条水密对齐）。
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn sample_lod_natural_point(
-        &self,
-        fine_level: u8,
-        wx: i64,
-        wy: i64,
-        wz: i64,
-    ) -> NaturalSample {
-        self.sample_lod_natural_point_i128(
-            fine_level,
-            i128::from(wx),
-            i128::from(wy),
-            i128::from(wz),
-        )
-    }
-
-    #[must_use]
-    pub(crate) fn sample_lod_natural_point_i128(
-        &self,
-        fine_level: u8,
-        wx: i128,
-        wy: i128,
-        wz: i128,
-    ) -> NaturalSample {
-        if fine_level == 0 {
-            return self.sample_l0_natural_point_i128(wx, wy, wz);
-        }
-        let step = 1_i128 << fine_level;
-        let half = step >> 1;
-        let mut samples = [NaturalSample::AIR; 27];
-        let mut idx = 0_usize;
-        for dz in -1_i128..=1 {
-            for dy in -1_i128..=1 {
-                for dx in -1_i128..=1 {
-                    samples[idx] = self.sample_l0_natural_point_i128(
-                        wx + dx * half,
-                        wy + dy * half,
-                        wz + dz * half,
-                    );
-                    idx += 1;
-                }
-            }
-        }
-        let mut surface_votes = MaterialVoteCounter::default();
-        let mut solid_votes = MaterialVoteCounter::default();
-        let (density, mat) =
-            filter_natural_27tap(step as f32, &samples, &mut surface_votes, &mut solid_votes);
-        if density < NaturalSample::SURFACE
-            && let Some(nz) = NonZeroU16::new(mat.0)
-        {
-            NaturalSample::from_density(density, nz)
-        } else {
-            NaturalSample::from_density(density, self.nz.rock)
-        }
-    }
-
-    /// 为指定粗 LOD 区块的激活 1:2 过渡面稀疏填充细分辨率板条。
-    pub(crate) fn fill_transition_slab_for_face(
-        &self,
-        lod: LodCoord,
-        face: TransitionFace,
-        surf_scratch: &mut SurfaceScratch,
-    ) {
-        if lod.level == 0 {
-            return;
-        }
-        let Some([ox, oy, oz]) = lod.origin_voxel() else {
-            return;
-        };
-        let fine_level = lod.level - 1;
-        let fine_step = 1_i128 << fine_level;
-        surf_scratch.fill_transition_slab_sparse(face, |dx, dy, dz| {
-            let wx = i128::from(ox) + i128::from(dx) * fine_step;
-            let wy = i128::from(oy) + i128::from(dy) * fine_step;
-            let wz = i128::from(oz) + i128::from(dz) * fine_step;
-            self.sample_lod_natural_point_i128(fine_level, wx, wy, wz)
-        });
-    }
-
-    /// 生成指定 LOD 区块的自然曲面网格（仅在等值面穿越边带或细过渡面存在穿越时写入 `out`）。
+    /// 生成指定 LOD 区块的自然曲面网格（共享有效 L0 符号 + 异号粗边 1:2 二分定位）。
     ///
     /// 对完整埋藏于程序化地表高程带以下的未编辑地下粗块（`EnclosedUnderground`），将 `enclosed_underground` 置 `true`，
     /// 使其与 L0 零天光块统一走物理完备的零天光免阴影投射路径。
@@ -1181,33 +941,78 @@ impl TerrainGenerator {
         out.vertices.clear();
         out.indices.clear();
         out.enclosed_underground = false;
-        let fill_slabs = |surf: &mut SurfaceScratch| {
-            if lod.level > 0 && spec.faces != 0 {
+        let Some([ox, oy, oz]) = lod.origin_voxel() else {
+            return;
+        };
+        let origin_l0 = [i128::from(ox), i128::from(oy), i128::from(oz)];
+        let has_transitions = lod.level > 0 && spec.faces != 0;
+
+        let (fill, cave_meta) =
+            self.fill_lod_halo_impl(lod, gen_scratch, surf_scratch, false, has_transitions);
+        let cave_view = cave_meta.map(|meta| CaveGridView {
+            grid: &gen_scratch.cave_l0_grid,
+            cx0: meta.cx0,
+            cy0: meta.cy0,
+            cz0: meta.cz0,
+            nx: meta.nx,
+            ny: meta.ny,
+            nz: meta.nz,
+        });
+        let mut sampler = ProceduralL0Sampler::with_cave_grid(self, cave_view);
+
+        let fill_slabs = |surf: &mut SurfaceScratch, sampler: &mut ProceduralL0Sampler<'_>| {
+            if has_transitions {
+                let fine_level = lod.level - 1;
+                let fine_step = 1_i128 << fine_level;
                 for face in TransitionFace::ALL {
                     if (spec.faces & face.bit()) != 0 {
-                        self.fill_transition_slab_for_face(lod, face, surf);
+                        surf.fill_transition_slab_shared_l0(face, fine_level, |dx, dy, dz| {
+                            let wx = origin_l0[0] + i128::from(dx) * fine_step;
+                            let wy = origin_l0[1] + i128::from(dy) * fine_step;
+                            let wz = origin_l0[2] + i128::from(dz) * fine_step;
+                            sampler.sample_natural(wx, wy, wz)
+                        });
                     }
                 }
             }
         };
-        match self.fill_lod_halo_impl(lod, gen_scratch, surf_scratch, false) {
+
+        match fill {
             LodHaloFill::EmptyNoBuffers => {}
             LodHaloFill::EmptyWithBuffers(coarse_side_is_air) => {
-                if lod.level > 0 && spec.faces != 0 {
-                    fill_slabs(surf_scratch);
+                if has_transitions {
+                    fill_slabs(surf_scratch, &mut sampler);
                     if surf_scratch.any_transition_slab_has_surface(spec.faces, coarse_side_is_air)
                     {
-                        surf_scratch.extract_mc_transvoxel_decoded(lod.level, spec, out);
+                        surf_scratch.extract_mc_transvoxel_bisected(
+                            lod.level,
+                            origin_l0,
+                            spec,
+                            |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
+                            out,
+                        );
                     }
                 }
             }
             LodHaloFill::SunlitSurface => {
-                fill_slabs(surf_scratch);
-                surf_scratch.extract_mc_transvoxel_decoded(lod.level, spec, out);
+                fill_slabs(surf_scratch, &mut sampler);
+                surf_scratch.extract_mc_transvoxel_bisected(
+                    lod.level,
+                    origin_l0,
+                    spec,
+                    |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
+                    out,
+                );
             }
             LodHaloFill::EnclosedUnderground => {
-                fill_slabs(surf_scratch);
-                surf_scratch.extract_mc_transvoxel_decoded(lod.level, spec, out);
+                fill_slabs(surf_scratch, &mut sampler);
+                surf_scratch.extract_mc_transvoxel_bisected(
+                    lod.level,
+                    origin_l0,
+                    spec,
+                    |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
+                    out,
+                );
                 out.enclosed_underground = true;
             }
         }
@@ -1325,18 +1130,13 @@ impl TerrainGenerator {
         let span_y = (vy1_f as i64).saturating_sub(oy).max(0);
         let span_z = (vz1_f as i64).saturating_sub(oz).max(0);
 
-        // 与 `fill_l0_halo_impl` / `fill_lod_halo_impl` 实际采样范围严格对齐的构网 Halo 边带（体素）：
-        // - L0 (`step == 1`)：`oy - 2 ..= oy + 33`（中心 `+0.5`），覆盖 `(-2, +2)`；
-        // - L1..=L4 (`step > 1`)：`half = step >> 1`，采样 `[oy - 2*step - half, oy + 32*step + step + half]`
-        //   （体素中心 `+0.5`），覆盖 `(-(2*step + half), +(step + half + 1))`。
+        // 与 `fill_lod_halo_impl` 实际采样范围严格对齐的构网 Halo 边带（体素）：
+        // 任意层级 `step = 1 << level` 直接采样 `[oy - 2*step, oy + 33*step]`（体素中心 `+0.5`），
+        // 相对本体 `[oy, oy + 32*step)` 覆盖 `(-2*step, +(step + 1))`（L0 为 `(-2, +2)`）。
         let max_span = span_x.max(span_y).max(span_z);
         let step = (max_span / i64::from(CHUNK_EDGE)).max(1);
-        let (halo_neg, halo_pos) = if step == 1 {
-            (2_i64, 2_i64)
-        } else {
-            let half = step >> 1;
-            (2 * step + half, step + half + 1)
-        };
+        let halo_neg = 2 * step;
+        let halo_pos = step + 1;
         let halo_min_y = oy.saturating_sub(halo_neg);
         let halo_max_y = oy.saturating_add(span_y).saturating_add(halo_pos);
         let node_min_y_v = halo_min_y as f32;
@@ -1528,7 +1328,7 @@ impl TerrainGenerator {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "通用 2D 高度与法向网格求值，供 32/36/73 三种网格复用缓冲"
+        reason = "通用 2D 高度与法向网格求值，供 32/36 两种网格复用缓冲"
     )]
     fn eval_height_columns_into(
         &self,
@@ -2160,7 +1960,7 @@ mod tests {
         }
         assert_eq!(surf_scratch.memory_bytes(), 0);
 
-        // 移除 L3（按层关洞）后：L2 不再强制关闭洞穴，大洞穴在粗尺度通过 27 点滤波自然保留，
+        // 移除 L3（按层关洞）后：L2 不再强制关闭洞穴，大洞穴在粗尺度直接共享有效 L0 符号自然保留，
         // 同时完整埋藏于地表以下的深层 L2 洞穴块仍标记 enclosed_underground=true。
         let no_caves = TerrainGenerator::new(TerrainConfig {
             caves: false,
@@ -2271,9 +2071,10 @@ mod tests {
             "应能定位至少一个非空深层地下 L1 洞穴块用于回归验证"
         );
 
-        // 验证 sample_lod_natural_point(level) 与 fill_lod_halo_full(level) 在 L1/L2 逐格位级一致，
-        // 保证 Transvoxel 1:2 过渡板条与细邻块体素域零缝对齐。
-        for level in 1..=2_u8 {
+        // 验证 fill_lod_halo_full(level) 在 L1..=L4 均与 sample_l0_voxel 共享逐格位级一致的有效 L0 样本，
+        // 保证跨层级共享角点严格同号、从源头消除 1:2 过渡面角点异号撕裂。
+        let mut cached_sampler = ProceduralL0Sampler::new(&generator);
+        for level in 1..=4_u8 {
             let lod = LodCoord::new(level, ChunkCoord::new(0, 0, 0));
             let origin = lod.origin_voxel().unwrap();
             let step = 1_i64 << level;
@@ -2287,11 +2088,20 @@ mod tests {
                         let wx = origin[0] + (fx as i64 - halo) * step;
                         let wy = origin[1] + (fy as i64 - halo) * step;
                         let wz = origin[2] + (fz as i64 - halo) * step;
-                        let sampled = generator.sample_lod_natural_point(level, wx, wy, wz);
+                        let sampled = generator.sample_l0_voxel(wx, wy, wz).natural;
+                        let cached = cached_sampler.sample_natural(
+                            i128::from(wx),
+                            i128::from(wy),
+                            i128::from(wz),
+                        );
+                        assert_eq!(
+                            cached, sampled,
+                            "ProceduralL0Sampler 必须与 sample_l0_voxel 逐位一致 ({wx},{wy},{wz})"
+                        );
                         assert_eq!(
                             sampled.density(),
                             densities[idx],
-                            "L{level} sample_lod_natural_point 与 fill_lod_halo_full 密度失配 ({fx},{fy},{fz})"
+                            "L{level} fill_lod_halo_full 密度必须与有效 L0 样本逐位一致 ({fx},{fy},{fz})"
                         );
                         let expected_mat = if sampled.is_inside() {
                             sampled.material()
@@ -2300,7 +2110,7 @@ mod tests {
                         };
                         assert_eq!(
                             expected_mat, materials[idx],
-                            "L{level} sample_lod_natural_point 与 fill_lod_halo_full 材质失配 ({fx},{fy},{fz})"
+                            "L{level} fill_lod_halo_full 材质必须与有效 L0 样本逐位一致 ({fx},{fy},{fz})"
                         );
                     }
                 }
@@ -2324,22 +2134,28 @@ mod tests {
         );
         assert!(!l1_geom.is_empty());
 
-        // 验证 sample_lod_natural_point(0, ...) 与 generate_chunk_with(...) 在 L0 边界 x=0 面逐体素位级一致
+        // 验证 L1 PosX 过渡板条交界面 w=1 与 L0 边界 x=0 面逐体素位级一致
+        let (slab_d, slab_m) = ss.transition_slab_mut(TransitionFace::PosX);
         let l0_chunk = generator.generate_chunk_with(ChunkCoord::new(0, 0, 0), &mut gs);
-        for z in 0..32_u8 {
-            for y in 0..32_u8 {
+        for z in 0..32_usize {
+            for y in 0..32_usize {
                 let expected = l0_chunk
-                    .get(voxel::LocalPos::new(0, y, z).unwrap().index())
+                    .get(voxel::LocalPos::new(0, y as u8, z as u8).unwrap().index())
                     .natural;
-                let sampled = generator.sample_lod_natural_point(0, 0, i64::from(y), i64::from(z));
+                // PosX: u=+Z, v=+Y
+                let s_idx = mesher::transition_slab_index(z + 2, y + 2, 1);
                 assert_eq!(
-                    sampled.density(),
+                    slab_d[s_idx],
                     expected.density(),
                     "L1 TransitionSlab (0,{y},{z}) 密度必须与 L0 块逐位一致"
                 );
+                let expected_mat = if expected.is_inside() {
+                    expected.material()
+                } else {
+                    NaturalId(0)
+                };
                 assert_eq!(
-                    sampled.material(),
-                    expected.material(),
+                    slab_m[s_idx], expected_mat,
                     "L1 TransitionSlab (0,{y},{z}) 材质必须与 L0 块逐位一致"
                 );
             }
@@ -2574,7 +2390,7 @@ mod tests {
         let mut ss = SurfaceScratch::default();
 
         // 审计反例：base_height=-4, relief=0, sea_level=-64, caves=false 下，
-        // L4(0,0,0) ([0, 256)³) 本体虽在 max_band (-0.75m) 之上，但其 -40 体素 (-20m) 负侧 Halo 穿过地表。
+        // L4(0,0,0) ([0, 256)³) 本体虽在 max_band (-0.75m) 之上，但其 -32 体素 (-16m) 负侧 Halo 穿过地表。
         let counter_gen = TerrainGenerator::new(TerrainConfig {
             seed: 42,
             base_height: -4,
@@ -2593,16 +2409,14 @@ mod tests {
             "Halo 扩充后执行早退，反例 L4(0,0,0) 必须保守返回 MaybeSurface"
         );
 
-        // 覆盖 L1..=L4 负侧 (-2.5*step) 与正侧 (+1.5*step) Halo 边界：
+        // 覆盖 L1..=L4 负侧 (-2*step) 与正侧 (+step) 精确 Halo 边界（已清除多余半步长扩充）：
         // 只要 fill_lod_halo 存在表面，classify_region 绝不可返回 AlwaysAir / AlwaysSolid；
         // 安全退离 Halo 范围外则正确剪枝为 AlwaysAir / AlwaysSolid。
         for level in 1..=4_u8 {
             let step = 1_i64 << level;
-            let half = step >> 1;
             let size_m = crate::collision::CHUNK_SIZE_METERS * step as f32;
 
-            // (a) 负侧 Halo：节点 [0, size_m)³ 下沿位于 y=0，经 27-tap 滤波后最低格中心位于 -2*step，
-            // 半步采样下探至 -(2*step + half)。
+            // (a) 负侧 Halo：节点 [0, size_m)³ 下沿位于 y=0，最低采样格点位于 -2*step。
             let neg_inside_gen = TerrainGenerator::new(TerrainConfig {
                 seed: 7,
                 base_height: -(2 * step) + 1,
@@ -2623,7 +2437,7 @@ mod tests {
 
             let neg_outside_gen = TerrainGenerator::new(TerrainConfig {
                 seed: 7,
-                base_height: -(2 * step + half) - 8,
+                base_height: -(2 * step) - 8,
                 relief: 0.0,
                 sea_level: -2048,
                 caves: false,
@@ -2635,8 +2449,7 @@ mod tests {
                 "L{level} 负侧 Halo 安全脱离地表上方后应正确判为 AlwaysAir"
             );
 
-            // (b) 正侧 Halo：节点 [-size_m, 0) 上沿位于 y=0，经 27-tap 滤波后最高格中心位于 +step，
-            // 半步采样上探至 +(step + half)。
+            // (b) 正侧 Halo：节点 [-size_m, 0) 上沿位于 y=0，最高采样格点位于 +step。
             let pos_inside_gen = TerrainGenerator::new(TerrainConfig {
                 seed: 7,
                 base_height: step,
@@ -2657,7 +2470,7 @@ mod tests {
 
             let pos_outside_gen = TerrainGenerator::new(TerrainConfig {
                 seed: 7,
-                base_height: (step + half) + 12,
+                base_height: step + 12,
                 relief: 0.0,
                 sea_level: -2048,
                 caves: false,
@@ -2755,6 +2568,6 @@ mod tests {
             TransitionSpec::NONE,
             &mut geom,
         );
-        let _ = generator.sample_lod_natural_point(1, -5, 100_663_288, 64);
+        let _ = generator.sample_l0_voxel(-5, 100_663_288, 64);
     }
 }

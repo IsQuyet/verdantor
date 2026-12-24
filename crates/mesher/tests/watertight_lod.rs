@@ -295,7 +295,7 @@ fn point_to_tri_dist(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 
     dot(d, d).sqrt()
 }
 
-/// 以完全一致的接缝选边与容差计算细网格接缝边中/端点到粗网格表面的最大几何裂缝（单位：L0 体素）。
+/// 以完全一致的接缝选边与容差计算细网格暴露在接缝平面上的净边界边到粗网格表面的最大几何裂缝（单位：L0 体素）。
 fn max_seam_gap_along_plane(
     fine_meshes: &[WorldMesh],
     coarse: &WorldMesh,
@@ -314,7 +314,12 @@ fn max_seam_gap_along_plane(
             && p[v_ax] > plane_min + tol
             && p[v_ax] < plane_max - tol
     };
-    let mut max_gap = 0.0_f32;
+    struct SeamEdge {
+        count: i32,
+        a: [f32; 3],
+        b: [f32; 3],
+    }
+    let mut seam_edges: BTreeMap<(QuantPos, QuantPos), SeamEdge> = BTreeMap::new();
     for (fverts, ftris) in fine_meshes {
         for &[i0, i1, i2] in ftris {
             let tri = [
@@ -326,29 +331,55 @@ fn max_seam_gap_along_plane(
                 let a = tri[k];
                 let b = tri[(k + 1) % 3];
                 if on_seam(a) && on_seam(b) {
-                    let mid = [
-                        0.5 * (a[0] + b[0]),
-                        0.5 * (a[1] + b[1]),
-                        0.5 * (a[2] + b[2]),
-                    ];
-                    for pt in [a, mid, b] {
-                        let mut best = f32::INFINITY;
-                        for &[c0, c1, c2] in &coarse.1 {
-                            let d = point_to_tri_dist(
-                                pt,
-                                coarse.0[c0 as usize],
-                                coarse.0[c1 as usize],
-                                coarse.0[c2 as usize],
-                            );
-                            if d < best {
-                                best = d;
-                            }
-                        }
-                        if best > max_gap {
-                            max_gap = best;
-                        }
+                    let qa = qpos(a);
+                    let qb = qpos(b);
+                    if qa == qb {
+                        continue;
                     }
+                    let (lo, hi, dir, pa, pb) = if qa < qb {
+                        (qa, qb, 1, a, b)
+                    } else {
+                        (qb, qa, -1, b, a)
+                    };
+                    seam_edges
+                        .entry((lo, hi))
+                        .and_modify(|e| e.count += dir)
+                        .or_insert(SeamEdge {
+                            count: dir,
+                            a: pa,
+                            b: pb,
+                        });
                 }
+            }
+        }
+    }
+    let mut max_gap = 0.0_f32;
+    for edge in seam_edges.values() {
+        if edge.count == 0 {
+            continue;
+        }
+        let a = edge.a;
+        let b = edge.b;
+        let mid = [
+            0.5 * (a[0] + b[0]),
+            0.5 * (a[1] + b[1]),
+            0.5 * (a[2] + b[2]),
+        ];
+        for pt in [a, mid, b] {
+            let mut best = f32::INFINITY;
+            for &[c0, c1, c2] in &coarse.1 {
+                let d = point_to_tri_dist(
+                    pt,
+                    coarse.0[c0 as usize],
+                    coarse.0[c1 as usize],
+                    coarse.0[c2 as usize],
+                );
+                if d < best {
+                    best = d;
+                }
+            }
+            if best > max_gap {
+                max_gap = best;
             }
         }
     }
@@ -1695,4 +1726,543 @@ fn assert_no_3d_triangle_intersections(label: &str, mesh: &WorldMesh) {
             }
         }
     }
+}
+
+/// 共享有效 L0 符号 + 异号粗边 1:2 二分定位通用构网夹具（覆盖 L0..=L4 及 1:2 过渡面）。
+fn extract_shared_l0_chunk(
+    origin_l0: [i128; 3],
+    lod_level: u8,
+    spec: TransitionSpec,
+    mut sample_l0: impl FnMut(i128, i128, i128) -> NaturalSample,
+    scratch: &mut SurfaceScratch,
+) -> SurfaceGeometry {
+    let step = 1_i128 << lod_level;
+    {
+        let (densities, materials) = scratch.halo_buffers_mut();
+        for fz in 0..FIELD_EDGE {
+            let wz = origin_l0[2] + (fz as i128 - HALO as i128) * step;
+            for fy in 0..FIELD_EDGE {
+                let wy = origin_l0[1] + (fy as i128 - HALO as i128) * step;
+                let row = FIELD_EDGE * fy + FIELD_EDGE2 * fz;
+                for fx in 0..FIELD_EDGE {
+                    let wx = origin_l0[0] + (fx as i128 - HALO as i128) * step;
+                    let s = sample_l0(wx, wy, wz);
+                    densities[row + fx] = s.density();
+                    materials[row + fx] = if s.is_inside() {
+                        s.material()
+                    } else {
+                        NaturalId(0)
+                    };
+                }
+            }
+        }
+    }
+    if lod_level > 0 && spec.faces != 0 {
+        let fine_level = lod_level - 1;
+        let fine_step = 1_i128 << fine_level;
+        for face in TransitionFace::ALL {
+            if (spec.faces & face.bit()) != 0 {
+                scratch.fill_transition_slab_shared_l0(face, fine_level, |dx, dy, dz| {
+                    let wx = origin_l0[0] + i128::from(dx) * fine_step;
+                    let wy = origin_l0[1] + i128::from(dy) * fine_step;
+                    let wz = origin_l0[2] + i128::from(dz) * fine_step;
+                    sample_l0(wx, wy, wz)
+                });
+            }
+        }
+    }
+    let mut out = SurfaceGeometry::default();
+    scratch.extract_mc_transvoxel_bisected(lod_level, origin_l0, spec, sample_l0, &mut out);
+    out
+}
+
+fn natural_from_dist(dist: f32, mat: NaturalId) -> NaturalSample {
+    let density = NaturalSample::encode_distance(f64::from(dist));
+    let nz = NonZeroU16::new(mat.0.max(1)).unwrap();
+    NaturalSample::from_density(density, nz)
+}
+
+#[test]
+fn shared_l0_sign_and_bisect_eliminates_27tap_corner_sign_divergence_and_stays_watertight() {
+    // 复现旧 27-tap 重采样在粗/细共享角点造成双向异号分歧（撕裂过渡面）的高对比反例：
+    // 在共享交界面 x=0 附近，斜坡上同时叠加一处 1 格尖脊 (0, 20, 20)（L0 实心、周围多数空气）
+    // 与一处紧邻 1 格深凹 (0, 22, 20)（L0 空气、周围多数实心），同一粗格内同时发生双向符号翻转。
+    let high_contrast_l0 = |wx: i128, wy: i128, wz: i128| -> NaturalSample {
+        if wx == 0 && wy == 20 && wz == 20 {
+            return NaturalSample::saturated(NaturalId(1));
+        }
+        if wx == 0 && wy == 22 && wz == 20 {
+            return NaturalSample::AIR;
+        }
+        // 在 (0, 20, 20) 周围制造窄空气槽、在 (0, 22, 20) 周围制造窄实心壳，
+        // 同时叠加真实起伏斜坡与穿界溶洞。
+        let px = wx as f32 + 0.5;
+        let py = wy as f32 + 0.5;
+        let pz = wz as f32 + 0.5;
+        if (wx.abs() <= 1) && (wy - 20).abs() <= 1 && (wz - 20).abs() <= 1 {
+            return NaturalSample::AIR;
+        }
+        if (wx.abs() <= 1) && (wy - 22).abs() <= 1 && (wz - 20).abs() <= 1 {
+            return NaturalSample::saturated(NaturalId(2));
+        }
+        let (d_hill, m) = sdf_hill_45([px, py, pz]);
+        let (d_cav, _) = sdf_cave_overhang([px, py, pz]);
+        natural_from_dist(d_hill.max(d_cav * 0.5), m)
+    };
+
+    // 前置证明：旧 27-tap [1,2,1]^3 加权平均确实会在 (0,20,20) 与 (0,22,20) 上产生与 L0 相反的双向符号翻转。
+    let avg_27_is_inside = |cx: i128, cy: i128, cz: i128| -> bool {
+        let mut sum = 0_u32;
+        for dz in -1_i128..=1 {
+            let wz = if dz == 0 { 2_u32 } else { 1 };
+            for dy in -1_i128..=1 {
+                let wy = if dy == 0 { 2_u32 } else { 1 };
+                for dx in -1_i128..=1 {
+                    let wx = if dx == 0 { 2_u32 } else { 1 };
+                    let w = wx * wy * wz;
+                    sum += w * u32::from(high_contrast_l0(cx + dx, cy + dy, cz + dz).density());
+                }
+            }
+        }
+        sum < 64 * u32::from(NaturalSample::SURFACE)
+    };
+    assert!(high_contrast_l0(0, 20, 20).is_inside());
+    assert!(
+        !avg_27_is_inside(0, 20, 20),
+        "前置条件：旧 27-tap 在尖脊角点 (0,20,20) 会翻为空气造成异号分歧"
+    );
+    assert!(!high_contrast_l0(0, 22, 20).is_inside());
+    assert!(
+        avg_27_is_inside(0, 22, 20),
+        "前置条件：旧 27-tap 在深凹角点 (0,22,20) 会翻为实心造成反向异号分歧"
+    );
+
+    // 1. 验证 L1 ↔ L0（PosX 过渡面）严格 0 开放边与 0 裂缝
+    let mut scratch = SurfaceScratch::default();
+    let mut fine_l0 = Vec::new();
+    for oz in [0_i128, 32] {
+        for oy in [0_i128, 32] {
+            let g = extract_shared_l0_chunk(
+                [0, oy, oz],
+                0,
+                TransitionSpec::NONE,
+                high_contrast_l0,
+                &mut scratch,
+            );
+            assert_valid_vertices(&g, 0.5, CHUNK_EDGE_USIZE as f32 + 0.5);
+            fine_l0.push(transform_mesh_world(&g, [0.0, oy as f32, oz as f32], 1.0));
+        }
+    }
+    let coarse_l1 = extract_shared_l0_chunk(
+        [-64, 0, 0],
+        1,
+        TransitionSpec::uniform(TransitionFace::PosX.bit()),
+        high_contrast_l0,
+        &mut scratch,
+    );
+    assert_valid_vertices(&coarse_l1, 0.25, CHUNK_EDGE_USIZE as f32 + 0.25);
+    let coarse_l1_w = transform_mesh_world(&coarse_l1, [-64.0, 0.0, 0.0], 2.0);
+    let mut all_l1_l0 = fine_l0.clone();
+    all_l1_l0.push(coarse_l1_w.clone());
+    let open_l1_l0 =
+        count_all_open_edges_strict(&all_l1_l0, [-10.0, 1.5, 1.5], [10.0, 63.5, 63.5], 1e-3);
+    let gap_l1_l0 = max_seam_gap_along_plane(&fine_l0, &coarse_l1_w, 0, 0.5, 1.5, 63.5, 1e-3);
+    assert_eq!(
+        open_l1_l0, 0,
+        "[high_contrast L1<->L0] 共享 L0 符号 + 1:2 二分必须严格 0 开放边，got {open_l1_l0}"
+    );
+    assert!(
+        gap_l1_l0 < 1e-3,
+        "[high_contrast L1<->L0] 接缝裂缝必须 < 1e-3，got {gap_l1_l0}"
+    );
+
+    // 2. 验证 L2 ↔ L1（PosX 过渡面，检验 fine_level=1 过渡细边二分与相邻 L1 常规边二分严格逐位对齐）
+    let mut fine_l1 = Vec::new();
+    for oz in [0_i128, 64] {
+        for oy in [0_i128, 64] {
+            let g = extract_shared_l0_chunk(
+                [0, oy, oz],
+                1,
+                TransitionSpec::NONE,
+                high_contrast_l0,
+                &mut scratch,
+            );
+            assert_valid_vertices(&g, 0.25, CHUNK_EDGE_USIZE as f32 + 0.25);
+            fine_l1.push(transform_mesh_world(&g, [0.0, oy as f32, oz as f32], 2.0));
+        }
+    }
+    let coarse_l2 = extract_shared_l0_chunk(
+        [-128, 0, 0],
+        2,
+        TransitionSpec::uniform(TransitionFace::PosX.bit()),
+        high_contrast_l0,
+        &mut scratch,
+    );
+    assert_valid_vertices(&coarse_l2, 0.125, CHUNK_EDGE_USIZE as f32 + 0.125);
+    let coarse_l2_w = transform_mesh_world(&coarse_l2, [-128.0, 0.0, 0.0], 4.0);
+    let mut all_l2_l1 = fine_l1.clone();
+    all_l2_l1.push(coarse_l2_w.clone());
+    let open_l2_l1 =
+        count_all_open_edges_strict(&all_l2_l1, [-20.0, 2.5, 2.5], [20.0, 126.5, 126.5], 1e-3);
+    let gap_l2_l1 = max_seam_gap_along_plane(&fine_l1, &coarse_l2_w, 0, 0.5, 2.5, 126.5, 1e-3);
+    assert_eq!(
+        open_l2_l1, 0,
+        "[high_contrast L2<->L1] 跨粗层级 1:2 二分过渡必须严格 0 开放边，got {open_l2_l1}"
+    );
+    assert!(
+        gap_l2_l1 < 1e-3,
+        "[high_contrast L2<->L1] 接缝裂缝必须 < 1e-3，got {gap_l2_l1}"
+    );
+}
+
+#[test]
+fn shared_l0_bisect_multi_face_shared_edges_corners_and_full_wrap_are_watertight() {
+    // 1. 7 粗围 1 细八叉树多面共享棱/角（覆盖 L1↔L0 与 L2↔L1 两个跨尺度层级）
+    let slanted_wave_l0 = |wx: i128, wy: i128, wz: i128| -> NaturalSample {
+        let px = wx as f32 + 0.5;
+        let py = wy as f32 + 0.5;
+        let pz = wz as f32 + 0.5;
+        let d = (pz - (1.25 + 0.25 * py + 4.5 * (px * 0.08).sin())) * 0.85;
+        natural_from_dist(d, NaturalId(1))
+    };
+
+    let mut scratch = SurfaceScratch::default();
+    for coarse_level in [1_u8, 2_u8] {
+        let fine_level = coarse_level - 1;
+        let coarse_step = 1_i128 << coarse_level;
+        let fine_step = 1_i128 << fine_level;
+        let coarse_span = 32 * coarse_step;
+        let fine_span = 32 * fine_step;
+        let mut all_meshes: Vec<WorldMesh> = Vec::new();
+
+        // (+X,+Y,+Z) 象限 8 个细块
+        for cz in [0_i128, fine_span] {
+            for cy in [0_i128, fine_span] {
+                for cx in [0_i128, fine_span] {
+                    let g = extract_shared_l0_chunk(
+                        [cx, cy, cz],
+                        fine_level,
+                        TransitionSpec::NONE,
+                        slanted_wave_l0,
+                        &mut scratch,
+                    );
+                    all_meshes.push(transform_mesh_world(
+                        &g,
+                        [cx as f32, cy as f32, cz as f32],
+                        fine_step as f32,
+                    ));
+                }
+            }
+        }
+
+        // 其余 7 个粗块象限（共享 3 条正交棱与原点角）
+        let coarse_octants: [([i128; 3], u8); 7] = [
+            ([-coarse_span, 0, 0], TransitionFace::PosX.bit()),
+            ([0, -coarse_span, 0], TransitionFace::PosY.bit()),
+            ([0, 0, -coarse_span], TransitionFace::PosZ.bit()),
+            ([-coarse_span, -coarse_span, 0], 0),
+            ([-coarse_span, 0, -coarse_span], 0),
+            ([0, -coarse_span, -coarse_span], 0),
+            ([-coarse_span, -coarse_span, -coarse_span], 0),
+        ];
+        let mask_for = |o: [i128; 3]| -> u8 {
+            coarse_octants
+                .iter()
+                .find(|&&(co, _)| co == o)
+                .map_or(0, |&(_, m)| m)
+        };
+        let dirs = [
+            (TransitionFace::NegX, [-coarse_span, 0, 0]),
+            (TransitionFace::PosX, [coarse_span, 0, 0]),
+            (TransitionFace::NegY, [0, -coarse_span, 0]),
+            (TransitionFace::PosY, [0, coarse_span, 0]),
+            (TransitionFace::NegZ, [0, 0, -coarse_span]),
+            (TransitionFace::PosZ, [0, 0, coarse_span]),
+        ];
+        for &(origin, faces) in &coarse_octants {
+            let mut neighbor_faces = [0_u8; 6];
+            for (face, d) in dirs {
+                let nb_o = [origin[0] + d[0], origin[1] + d[1], origin[2] + d[2]];
+                let in_2x2x2 = [0, -coarse_span].contains(&nb_o[0])
+                    && [0, -coarse_span].contains(&nb_o[1])
+                    && [0, -coarse_span].contains(&nb_o[2]);
+                neighbor_faces[face.index()] = if in_2x2x2 { mask_for(nb_o) } else { faces };
+            }
+            let g = extract_shared_l0_chunk(
+                origin,
+                coarse_level,
+                TransitionSpec::with_neighbors(faces, neighbor_faces),
+                slanted_wave_l0,
+                &mut scratch,
+            );
+            all_meshes.push(transform_mesh_world(
+                &g,
+                [origin[0] as f32, origin[1] as f32, origin[2] as f32],
+                coarse_step as f32,
+            ));
+        }
+
+        let half_box = (coarse_span / 2) as f32;
+        let open = count_all_open_edges_strict(
+            &all_meshes,
+            [-half_box, -half_box, -half_box],
+            [half_box, half_box, half_box],
+            1e-3,
+        );
+        assert_eq!(
+            open, 0,
+            "[bisect octree L{coarse_level}<->L{fine_level}] 7 粗围 1 细共享棱/角必须 0 开放边，got {open}"
+        );
+    }
+
+    // 2. 6 面 + 12 外棱全包裹（L2 粗块 [0..128]³ 被 56 个 L1 细块全包裹，椭球横穿全部 6 面与 12 条外棱）
+    let ellipsoid_l2 = |wx: i128, wy: i128, wz: i128| -> NaturalSample {
+        let dx = wx as f32 + 0.5 - 64.5;
+        let dy = wy as f32 + 0.5 - 64.5;
+        let dz = wz as f32 + 0.5 - 64.5;
+        let d = (dx * dx + 0.96 * dy * dy + 0.98 * dz * dz).sqrt() - 96.0;
+        natural_from_dist(d, NaturalId(1))
+    };
+    let all_faces = 0b0011_1111_u8;
+    let center_l2 = extract_shared_l0_chunk(
+        [0, 0, 0],
+        2,
+        TransitionSpec::uniform(all_faces),
+        ellipsoid_l2,
+        &mut scratch,
+    );
+    assert!(!center_l2.is_empty());
+    let mut wrap_meshes = vec![transform_mesh_world(&center_l2, [0.0, 0.0, 0.0], 4.0)];
+    for cz in [-64_i128, 0, 64, 128] {
+        for cy in [-64_i128, 0, 64, 128] {
+            for cx in [-64_i128, 0, 64, 128] {
+                if (0..128).contains(&cx) && (0..128).contains(&cy) && (0..128).contains(&cz) {
+                    continue;
+                }
+                let g = extract_shared_l0_chunk(
+                    [cx, cy, cz],
+                    1,
+                    TransitionSpec::NONE,
+                    ellipsoid_l2,
+                    &mut scratch,
+                );
+                wrap_meshes.push(transform_mesh_world(
+                    &g,
+                    [cx as f32, cy as f32, cz as f32],
+                    2.0,
+                ));
+            }
+        }
+    }
+    let wrap_open = count_all_open_edges_strict(
+        &wrap_meshes,
+        [-32.0, -32.0, -32.0],
+        [160.0, 160.0, 160.0],
+        1e-3,
+    );
+    assert_eq!(
+        wrap_open, 0,
+        "[bisect L2 6-face+12-edge wrap] 全包裹 6 面 12 棱必须 0 开放边，got {wrap_open}"
+    );
+}
+
+#[test]
+fn shared_l0_bisect_preserves_surface_material_accuracy_and_overlay_parity() {
+    // 分层地层场：表层草 (mat=1, depth > -1.2)、次层土 (mat=2, -3.5 < depth <= -1.2)、深层岩 (mat=3, depth <= -3.5)。
+    // 地表高度 h = 29.25 + 0.15*x + 2.5*sin(z*0.07)（故意不落在粗格点上，检验 L4 step=16 二分精度与表层草材质）。
+    let layered_proc = |wx: i128, wy: i128, wz: i128| -> NaturalSample {
+        let px = wx as f32 + 0.5;
+        let py = wy as f32 + 0.5;
+        let pz = wz as f32 + 0.5;
+        let h = 29.25 + 0.15 * px + 2.5 * (pz * 0.07).sin();
+        let dist = (py - h) * 0.95;
+        let mat = if dist <= -3.5 {
+            NaturalId(3)
+        } else if dist <= -1.2 {
+            NaturalId(2)
+        } else {
+            NaturalId(1)
+        };
+        natural_from_dist(dist, mat)
+    };
+
+    // 1. L4 (step=16) 粗边二分定位精度与表层材质验收：
+    //    粗角点大多深埋岩层 (mat=3)，二分至原生 L0 子边后必须精确落在真实地表并取得表层草 (mat=1)。
+    let mut scratch = SurfaceScratch::default();
+    let l4_geom = extract_shared_l0_chunk(
+        [0, 0, 0],
+        4,
+        TransitionSpec::NONE,
+        layered_proc,
+        &mut scratch,
+    );
+    assert!(!l4_geom.is_empty());
+    let mut grass_dom = 0_usize;
+    let mut max_surface_err = 0.0_f32;
+    for v in &l4_geom.vertices {
+        let wx = v.position[0] * 16.0;
+        let wy = v.position[1] * 16.0;
+        let wz = v.position[2] * 16.0;
+        let h = 29.25 + 0.15 * wx + 2.5 * (wz * 0.07).sin();
+        max_surface_err = max_surface_err.max((wy - h).abs());
+        if v.materials[0] == NaturalId(1) {
+            grass_dom += 1;
+        }
+    }
+    assert!(
+        max_surface_err < 0.25,
+        "L4 异号粗边 1:2 二分定位后交点应贴合真实 L0 等值面 (< 0.25 L0 格)，实测 max_err={max_surface_err}"
+    );
+    assert!(
+        grass_dom * 100 >= l4_geom.vertices.len() * 90,
+        "L4 二分交点附近表层材质应以草 (mat=1) 为主，实测 {grass_dom}/{}",
+        l4_geom.vertices.len()
+    );
+
+    // 2. 未改动 ChunkData 覆写与纯程序化路径在 L1..=L4（含 1:2 过渡面）逐位完全一致
+    let chunk_origin = [0_i128, 0, 0];
+    let unmodified_chunk = ChunkData::from_fn(|idx| {
+        let [lx, ly, lz] = idx.coords().map(i128::from);
+        VoxelSample {
+            natural: layered_proc(
+                chunk_origin[0] + lx,
+                chunk_origin[1] + ly,
+                chunk_origin[2] + lz,
+            ),
+            ..VoxelSample::AIR
+        }
+    });
+    let overlay_clean = |wx: i128, wy: i128, wz: i128| -> NaturalSample {
+        if (0..32).contains(&wx) && (0..32).contains(&wy) && (0..32).contains(&wz) {
+            let local = voxel::LocalPos::new(wx as u8, wy as u8, wz as u8).unwrap();
+            return unmodified_chunk.get(local.index()).natural;
+        }
+        layered_proc(wx, wy, wz)
+    };
+    for level in 1..=4_u8 {
+        let spec = if level <= 2 {
+            TransitionSpec::uniform(TransitionFace::PosX.bit())
+        } else {
+            TransitionSpec::NONE
+        };
+        let proc_g = extract_shared_l0_chunk([0, 0, 0], level, spec, layered_proc, &mut scratch);
+        let ov_g = extract_shared_l0_chunk([0, 0, 0], level, spec, overlay_clean, &mut scratch);
+        assert_eq!(
+            ov_g.vertices, proc_g.vertices,
+            "L{level} 未改动编辑覆写路径顶点必须与纯程序化路径逐位一致"
+        );
+        assert_eq!(
+            ov_g.indices, proc_g.indices,
+            "L{level} 未改动编辑覆写路径索引必须与纯程序化路径逐位一致"
+        );
+    }
+
+    // 3. 真实跨界编辑（在 x=0 交界面附近挖坑 + 堆柱）后，L1↔L0 与 L2↔L1 过渡面仍严格 0 开放边
+    let mut edited_chunks: BTreeMap<[i128; 3], ChunkData> = BTreeMap::new();
+    for cx in [-1_i128, 0] {
+        for cy in [0_i128, 1] {
+            for cz in [0_i128, 1] {
+                let ox = cx * 32;
+                let oy = cy * 32;
+                let oz = cz * 32;
+                let chunk = ChunkData::from_fn(|idx| {
+                    let [lx, ly, lz] = idx.coords().map(i128::from);
+                    let wx = ox + lx;
+                    let wy = oy + ly;
+                    let wz = oz + lz;
+                    let mut nat = layered_proc(wx, wy, wz);
+                    // 跨 x=0 交界面的 r=3.5 球形挖坑
+                    let dx = (wx as f32 + 0.5) - 0.5;
+                    let dy = (wy as f32 + 0.5) - 29.5;
+                    let dz = (wz as f32 + 0.5) - 20.5;
+                    if dx * dx + dy * dy + dz * dz <= 3.5 * 3.5 {
+                        nat = NaturalSample::AIR;
+                    }
+                    // 跨 x=0 交界面的 2×8×2 实心岩柱（覆盖奇数与偶数格点）
+                    if (-1..=0).contains(&wx) && (26..=33).contains(&wy) && (36..=37).contains(&wz)
+                    {
+                        nat = NaturalSample::saturated(NaturalId(3));
+                    }
+                    VoxelSample {
+                        natural: nat,
+                        ..VoxelSample::AIR
+                    }
+                });
+                edited_chunks.insert([cx, cy, cz], chunk);
+            }
+        }
+    }
+    let edited_sample = |wx: i128, wy: i128, wz: i128| -> NaturalSample {
+        let cc = [wx.div_euclid(32), wy.div_euclid(32), wz.div_euclid(32)];
+        if let Some(chunk) = edited_chunks.get(&cc) {
+            let lx = wx.rem_euclid(32) as u8;
+            let ly = wy.rem_euclid(32) as u8;
+            let lz = wz.rem_euclid(32) as u8;
+            let local = voxel::LocalPos::new(lx, ly, lz).unwrap();
+            return chunk.get(local.index()).natural;
+        }
+        layered_proc(wx, wy, wz)
+    };
+
+    let mut fine_l0 = Vec::new();
+    for oz in [0_i128, 32] {
+        for oy in [0_i128, 32] {
+            let g = extract_shared_l0_chunk(
+                [0, oy, oz],
+                0,
+                TransitionSpec::NONE,
+                edited_sample,
+                &mut scratch,
+            );
+            fine_l0.push(transform_mesh_world(&g, [0.0, oy as f32, oz as f32], 1.0));
+        }
+    }
+    let coarse_l1 = extract_shared_l0_chunk(
+        [-64, 0, 0],
+        1,
+        TransitionSpec::uniform(TransitionFace::PosX.bit()),
+        edited_sample,
+        &mut scratch,
+    );
+    let mut edited_all = fine_l0;
+    edited_all.push(transform_mesh_world(&coarse_l1, [-64.0, 0.0, 0.0], 2.0));
+    let edited_open =
+        count_all_open_edges_strict(&edited_all, [-10.0, 1.5, 1.5], [10.0, 63.5, 63.5], 1e-3);
+    assert_eq!(
+        edited_open, 0,
+        "[edited overlay L1<->L0] 跨界编辑后 1:2 过渡面必须保持严格 0 开放边，got {edited_open}"
+    );
+
+    let mut fine_l1 = Vec::new();
+    for oz in [0_i128, 64] {
+        for oy in [0_i128, 64] {
+            let g = extract_shared_l0_chunk(
+                [0, oy, oz],
+                1,
+                TransitionSpec::NONE,
+                edited_sample,
+                &mut scratch,
+            );
+            fine_l1.push(transform_mesh_world(&g, [0.0, oy as f32, oz as f32], 2.0));
+        }
+    }
+    let coarse_l2 = extract_shared_l0_chunk(
+        [-128, 0, 0],
+        2,
+        TransitionSpec::uniform(TransitionFace::PosX.bit()),
+        edited_sample,
+        &mut scratch,
+    );
+    let mut edited_l2_all = fine_l1;
+    edited_l2_all.push(transform_mesh_world(&coarse_l2, [-128.0, 0.0, 0.0], 4.0));
+    let edited_l2_open = count_all_open_edges_strict(
+        &edited_l2_all,
+        [-20.0, 2.5, 2.5],
+        [20.0, 126.5, 126.5],
+        1e-3,
+    );
+    assert_eq!(
+        edited_l2_open, 0,
+        "[edited overlay L2<->L1] 跨界编辑后 L2↔L1 过渡面必须保持严格 0 开放边，got {edited_l2_open}"
+    );
 }

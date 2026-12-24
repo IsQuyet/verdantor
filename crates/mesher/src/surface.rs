@@ -6,8 +6,8 @@ use crate::block_mesh::append_block_mesh;
 use crate::contact_surface::{ClipTriangle, SolidBox, clip_contact_surface};
 use crate::neighborhood::{BLOCK_VOLUME, ChunkNeighborhood, FIELD_EDGE, FIELD_VOLUME, HALO};
 use crate::transvoxel::{
-    FaceBasis, McScratch, TRANSITION_SLAB_LEN, TRANSITION_SLAB_UV_EDGE, TransitionFace,
-    TransitionFaceMask, TransitionSpec, extract_mc_transvoxel_from_halo,
+    BisectContext, FaceBasis, McScratch, TRANSITION_SLAB_LEN, TRANSITION_SLAB_UV_EDGE,
+    TransitionFace, TransitionFaceMask, TransitionSpec, extract_mc_transvoxel_from_halo,
     extract_mc_transvoxel_into, transition_slab_index,
 };
 
@@ -269,6 +269,161 @@ impl SurfaceScratch {
         sampled_points
     }
 
+    /// 基于共享有效 L0 符号填充指定 1:2 过渡面细板条：
+    /// - 共享偶数角点直接从已填充的 `36³` 粗边带复用（严格同号、零重复采样）；
+    /// - 交界面 `w = 1` 全部奇数细点完整采样（不依赖可能漏检粗格内细特征的 `0/255` 剪枝）；
+    /// - 当 `fine_level == 0`（`L1 ↔ L0`）时，仅对存在异号细边穿越的邻域补采 `w = 0/2` 与外围 2 格边带；
+    /// - 当 `fine_level > 0`（`L2..L4`）时，细边顶点由 1:2 二分定位直接求值，跳过 `w = 0/2` 与外围边带。
+    pub fn fill_transition_slab_shared_l0(
+        &mut self,
+        face: TransitionFace,
+        fine_level: u8,
+        mut sample_fine: impl FnMut(i32, i32, i32) -> NaturalSample,
+    ) -> usize {
+        debug_assert_eq!(self.densities.len(), FIELD_VOLUME);
+        debug_assert_eq!(self.materials.len(), FIELD_VOLUME);
+
+        let basis = FaceBasis::for_face(face);
+        let base_fine = [
+            basis.origin[0] * 2,
+            basis.origin[1] * 2,
+            basis.origin[2] * 2,
+        ];
+        let uv_area = TRANSITION_SLAB_UV_EDGE * TRANSITION_SLAB_UV_EDGE;
+        let active_edge = 2 * CHUNK_EDGE_USIZE + 1;
+
+        let coarse_densities = &self.densities;
+        let coarse_materials = &self.materials;
+        let (slab_d, slab_m) = self.mc.transition_slab_mut(face);
+        slab_d.fill(u8::MAX);
+        slab_m.fill(NaturalId(0));
+
+        let mut sampled_points = 0_usize;
+        let w1_off = uv_area;
+        for fv in 0..active_edge {
+            let v = fv + 2;
+            let row_off = w1_off + v * TRANSITION_SLAB_UV_EDGE;
+            for fu in 0..active_edge {
+                let u = fu + 2;
+                let idx = row_off + u;
+                if (fu & 1) == 0 && (fv & 1) == 0 {
+                    let cu = (fu >> 1) as i32;
+                    let cv = (fv >> 1) as i32;
+                    let fx = (basis.origin[0] + cu * basis.u_dir[0] + cv * basis.v_dir[0]) as usize
+                        + HALO;
+                    let fy = (basis.origin[1] + cu * basis.u_dir[1] + cv * basis.v_dir[1]) as usize
+                        + HALO;
+                    let fz = (basis.origin[2] + cu * basis.u_dir[2] + cv * basis.v_dir[2]) as usize
+                        + HALO;
+                    let cidx = fx + FIELD_EDGE * (fy + FIELD_EDGE * fz);
+                    slab_d[idx] = coarse_densities[cidx];
+                    slab_m[idx] = coarse_materials[cidx];
+                } else {
+                    let dx = base_fine[0] + fu as i32 * basis.u_dir[0] + fv as i32 * basis.v_dir[0];
+                    let dy = base_fine[1] + fu as i32 * basis.u_dir[1] + fv as i32 * basis.v_dir[1];
+                    let dz = base_fine[2] + fu as i32 * basis.u_dir[2] + fv as i32 * basis.v_dir[2];
+                    let s = sample_fine(dx, dy, dz);
+                    slab_d[idx] = s.density();
+                    slab_m[idx] = if s.is_inside() {
+                        s.material()
+                    } else {
+                        NaturalId(0)
+                    };
+                    sampled_points += 1;
+                }
+            }
+        }
+
+        if fine_level > 0 {
+            return sampled_points;
+        }
+
+        let mut need_uv = [0_u8; TRANSITION_SLAB_UV_EDGE * TRANSITION_SLAB_UV_EDGE];
+        let mut any_crossing = false;
+        for fv in 0..active_edge {
+            let v = fv + 2;
+            let row_w1 = w1_off + v * TRANSITION_SLAB_UV_EDGE;
+            for fu in 0..active_edge {
+                let u = fu + 2;
+                let d0 = slab_d[row_w1 + u];
+                let s0 = d0 < NaturalSample::SURFACE;
+                if fu + 1 < active_edge {
+                    let s1 = slab_d[row_w1 + u + 1] < NaturalSample::SURFACE;
+                    if s0 != s1 {
+                        any_crossing = true;
+                        let u_lo = fu + 1;
+                        let u_hi = fu + 4;
+                        let v_lo = fv + 1;
+                        let v_hi = fv + 3;
+                        for nv in v_lo..=v_hi {
+                            let nr = nv * TRANSITION_SLAB_UV_EDGE;
+                            need_uv[nr + u_lo..=nr + u_hi].fill(1);
+                        }
+                    }
+                }
+                if fv + 1 < active_edge {
+                    let s2 = slab_d[row_w1 + TRANSITION_SLAB_UV_EDGE + u] < NaturalSample::SURFACE;
+                    if s0 != s2 {
+                        any_crossing = true;
+                        let u_lo = fu + 1;
+                        let u_hi = fu + 3;
+                        let v_lo = fv + 1;
+                        let v_hi = fv + 4;
+                        for nv in v_lo..=v_hi {
+                            let nr = nv * TRANSITION_SLAB_UV_EDGE;
+                            need_uv[nr + u_lo..=nr + u_hi].fill(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !any_crossing {
+            return sampled_points;
+        }
+
+        for w in 0..3_usize {
+            let dw = w as i32 - 1;
+            let w_off = w * uv_area;
+            for v in 0..TRANSITION_SLAB_UV_EDGE {
+                let dv = v as i32 - 2;
+                let uv_row = v * TRANSITION_SLAB_UV_EDGE;
+                let v_interior = (2..=66).contains(&v);
+                for u in 0..TRANSITION_SLAB_UV_EDGE {
+                    if need_uv[uv_row + u] == 0 {
+                        continue;
+                    }
+                    if w == 1 && v_interior && (2..=66).contains(&u) {
+                        continue;
+                    }
+                    let du = u as i32 - 2;
+                    let dx = base_fine[0]
+                        + du * basis.u_dir[0]
+                        + dv * basis.v_dir[0]
+                        + dw * basis.w_dir[0];
+                    let dy = base_fine[1]
+                        + du * basis.u_dir[1]
+                        + dv * basis.v_dir[1]
+                        + dw * basis.w_dir[1];
+                    let dz = base_fine[2]
+                        + du * basis.u_dir[2]
+                        + dv * basis.v_dir[2]
+                        + dw * basis.w_dir[2];
+                    let s = sample_fine(dx, dy, dz);
+                    let idx = w_off + uv_row + u;
+                    slab_d[idx] = s.density();
+                    slab_m[idx] = if s.is_inside() {
+                        s.material()
+                    } else {
+                        NaturalId(0)
+                    };
+                    sampled_points += 1;
+                }
+            }
+        }
+        sampled_points
+    }
+
     /// 使用 Marching Cubes + Transvoxel 从已解包的 36³ 边带提取自然曲面几何。
     pub fn extract_mc_transvoxel_decoded(
         &mut self,
@@ -289,7 +444,61 @@ impl SurfaceScratch {
             out.indices.clear();
             return;
         };
-        extract_mc_transvoxel_from_halo(densities, materials, &mut self.mc, lod_level, spec, out);
+        extract_mc_transvoxel_from_halo(
+            densities,
+            materials,
+            &mut self.mc,
+            lod_level,
+            spec,
+            None,
+            out,
+        );
+    }
+
+    /// 使用共享有效 L0 符号与异号粗边 1:2 二分定位提取 `lod_level` 层自然曲面几何。
+    ///
+    /// 当 `lod_level == 0` 时直接退化为标准 L0 线性插值且不调用 `sample_l0`；
+    /// 当 `lod_level > 0` 时，异号粗边按 1:2 中点递归定位至原生 L0 子边并在交点附近取法线与表层材质；
+    /// 当 `lod_level > 1` 时，激活过渡面的细边同步按 `lod_level - 1` 级二分定位，确保 1:2 接缝水密对齐。
+    pub fn extract_mc_transvoxel_bisected(
+        &mut self,
+        lod_level: u8,
+        origin_l0: [i128; 3],
+        spec: TransitionSpec,
+        mut sample_l0: impl FnMut(i128, i128, i128) -> NaturalSample,
+        out: &mut SurfaceGeometry,
+    ) {
+        let Ok(densities): Result<&[u8; FIELD_VOLUME], _> = self.densities.as_slice().try_into()
+        else {
+            out.vertices.clear();
+            out.indices.clear();
+            return;
+        };
+        let Ok(materials): Result<&[NaturalId; FIELD_VOLUME], _> =
+            self.materials.as_slice().try_into()
+        else {
+            out.vertices.clear();
+            out.indices.clear();
+            return;
+        };
+        let bisect = if lod_level > 0 {
+            Some(BisectContext {
+                origin_l0,
+                lod_level,
+                sample_l0: &mut sample_l0,
+            })
+        } else {
+            None
+        };
+        extract_mc_transvoxel_from_halo(
+            densities,
+            materials,
+            &mut self.mc,
+            lod_level,
+            spec,
+            bisect,
+            out,
+        );
     }
 
     /// 准备并返回可写的 36³ 密度与材料边带缓冲，供 LOD 粗采样直接填充。
