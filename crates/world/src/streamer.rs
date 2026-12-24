@@ -559,6 +559,8 @@ pub struct WorldStreamer {
     coarsening_priorities: HashMap<LodCoord, u8>,
     /// 粗化优先级映射脏标志；仅在 `stale_ancestor_counts` 或 `pending_spec_updates` 变化时按需重算。
     coarsening_priorities_dirty: bool,
+    #[cfg(test)]
+    coarsening_priority_rebuilds: usize,
     /// `coarsen` 与 `regular` 在途数相等时的轮转偏好位，确保单槽/小并发下双队列交替推进不饿死任一侧。
     next_lod_prefer_coarsen: bool,
     /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
@@ -645,6 +647,8 @@ impl WorldStreamer {
             pending_spec_updates: HashSet::new(),
             coarsening_priorities: HashMap::new(),
             coarsening_priorities_dirty: false,
+            #[cfg(test)]
+            coarsening_priority_rebuilds: 0,
             next_lod_prefer_coarsen: true,
             transitions: TransitionDirtyState::default(),
             pending_events: Vec::new(),
@@ -862,6 +866,10 @@ impl WorldStreamer {
         self.pending_spec_updates.clear();
         self.coarsening_priorities.clear();
         self.coarsening_priorities_dirty = false;
+        #[cfg(test)]
+        {
+            self.coarsening_priority_rebuilds = 0;
+        }
         self.next_lod_prefer_coarsen = true;
         self.transitions.clear();
         self.pending_light_dirty.clear();

@@ -793,7 +793,12 @@ fn coarsening_work_makes_progress_under_near_backlog_and_cold_load_stays_nearest
         camera_pos: [320.0, 16.0, 8.0],
         ..initial_view
     };
+    streamer.coarsening_priority_rebuilds = 0;
     streamer.reconcile_view_inner(moved_view, false, false);
+    assert_eq!(
+        streamer.coarsening_priority_rebuilds, 1,
+        "多层级大步前移整批仅允许触发 1 次粗化优先级依赖传播"
+    );
     streamer.assert_transition_index_consistent();
 
     assert!(
@@ -945,7 +950,19 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
     }
 
     streamer.set_in_flight_limits(0, 0);
+    streamer.coarsening_priority_rebuilds = 0;
     streamer.reconcile_view_inner(view2, false, false);
+
+    // 验证同批存在多个（K >= 3）失配待改面粗块时，整批仅触发常数次（严格 1 次）粗化优先级全图重建，绝不随 K 线性膨胀。
+    let batch_mismatched = streamer.pending_spec_updates.len();
+    assert!(
+        batch_mismatched >= 3,
+        "回归场景同批应包含多个失配粗块以覆盖批量入队路径，实得 {batch_mismatched}"
+    );
+    assert_eq!(
+        streamer.coarsening_priority_rebuilds, 1,
+        "同批 {batch_mismatched} 个失配粗块入队仅允许在批末触发 1 次粗化优先级依赖传播，不得逐块重建"
+    );
 
     // 验证真实换挡依赖链确为 2-hop：Deliver(C) -> UpdateSpec(B) -> UpdateSpec(D)（D 非 C 直接邻居）。
     let mut c_deps = Vec::new();

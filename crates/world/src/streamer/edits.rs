@@ -1526,6 +1526,9 @@ impl WorldStreamer {
                 self.transitions.mark_spec_promote_dirty(lod);
             }
         }
+        if !self.stale_ancestor_counts.is_empty() && !impacted_lods.is_empty() {
+            self.coarsening_priorities_dirty = true;
+        }
         if coverage_changed {
             // 先更新切面与队列，暂缓后台异步派发，避免与随后的同步编辑构建并发重算同一新版本。
             self.reconcile_view_inner(view, true, false);
@@ -1546,7 +1549,11 @@ impl WorldStreamer {
             }
         }
         if queued > 0 {
-            self.pending_lod.sort_all();
+            if self.coarsening_priorities_dirty {
+                self.reclassify_and_sort_pending_lod(center);
+            } else {
+                self.pending_lod.sort_all();
+            }
         }
         coverage_changed || queued > 0
     }

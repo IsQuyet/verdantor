@@ -659,6 +659,9 @@ impl WorldStreamer {
                     let _ = self.schedule_l0_mesh_deferred(coord, false);
                 }
             } else {
+                if self.stale_ancestor_count(lod) > 0 {
+                    self.coarsening_priorities_dirty = true;
+                }
                 let spec = self.lod_tree.transition_spec(lod);
                 let needs_spec_remesh = if self.is_delivered(lod) {
                     self.sync_pending_spec_update(lod)
@@ -1269,6 +1272,10 @@ impl WorldStreamer {
         if self.stale_ancestor_counts.is_empty() {
             return;
         }
+        #[cfg(test)]
+        {
+            self.coarsening_priority_rebuilds += 1;
+        }
         let mut best_act: HashMap<TransitionAction, u8> = HashMap::new();
         let mut queue: Vec<(TransitionAction, u8)> = Vec::new();
         for &anc in self.stale_ancestor_counts.keys() {
@@ -1344,19 +1351,33 @@ impl WorldStreamer {
         if self.pending_lod.contains(lod) {
             return;
         }
-        self.refresh_coarsening_priorities_if_dirty();
         let dist2 = world_distance_sq(focus_chunk, lod);
+        if !sort_immediately {
+            // 批量入队路径仅做去重入队，绝不在循环内抢先清脏并重建整张粗化依赖图；
+            // 统一由批末 `reclassify_and_sort_pending_lod` 或 `dispatch_pending` 按脏标单次传播分类。
+            if let Some(lvl) = self.coarsening_priority_level(lod) {
+                self.pending_lod.push_coarsen(lvl, dist2, lod);
+            } else {
+                self.pending_lod.push_regular(dist2, lod);
+            }
+            return;
+        }
+        if self.coarsening_priorities_dirty {
+            self.pending_lod.push_regular(dist2, lod);
+            self.reclassify_and_sort_pending_lod(focus_chunk);
+            return;
+        }
         if let Some(lvl) = self.coarsening_priority_level(lod) {
-            if self.pending_lod.push_coarsen(lvl, dist2, lod) && sort_immediately {
+            if self.pending_lod.push_coarsen(lvl, dist2, lod) {
                 self.pending_lod.sort_coarsen();
             }
-        } else if self.pending_lod.push_regular(dist2, lod) && sort_immediately {
+        } else if self.pending_lod.push_regular(dist2, lod) {
             self.pending_lod.sort_regular();
         }
     }
 
     pub(super) fn reclassify_and_sort_pending_lod(&mut self, focus_chunk: ChunkCoord) {
-        self.refresh_coarsening_priorities();
+        self.refresh_coarsening_priorities_if_dirty();
         if self.pending_lod.is_empty() {
             return;
         }
