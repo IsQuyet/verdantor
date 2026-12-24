@@ -802,7 +802,7 @@ impl WorldStreamer {
         let mut visual_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         for (coord, chunk) in &modified_chunks {
             self.dirty_sky_col_blocked.remove(coord);
-            if self.is_l0_deep_interior_pruned(*coord) {
+            if self.lod_tree.contains_l0(*coord) && self.is_l0_deep_interior_pruned(*coord) {
                 let mut pending = std::mem::take(&mut self.pending_events);
                 self.reconcile_single_l0_field_mode(*coord, &mut pending);
                 self.flush_ready_transitions(&mut pending);

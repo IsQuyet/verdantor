@@ -1786,6 +1786,15 @@ impl WorldStreamer {
                 }
                 continue;
             }
+            if self.is_coarse_in_flight_current(lod, spec, desired_mode) {
+                // 已有与当前 (field_mode, spec, refresh_rev) 完全匹配的在途生产者：
+                // 仅清理可能残留的异模式暂存网格，保留有效在途票据维持同输入单飞。
+                self.staged_meshes.remove(&lod);
+                self.staged_lod_specs.remove(&lod);
+                self.staged_lod_modes.remove(&lod);
+                self.staged_lod_refresh_revs.remove(&lod);
+                continue;
+            }
             self.in_flight_lod.remove(&lod);
             self.staged_meshes.remove(&lod);
             self.staged_lod_specs.remove(&lod);

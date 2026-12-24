@@ -2946,3 +2946,175 @@ fn vdb_undo_folding_back_to_baseline_restores_macro_shell_and_clears_full_slot()
     );
     streamer.shutdown().unwrap();
 }
+
+#[test]
+fn out_of_view_deep_interior_undo_never_prunes_or_emits_phantom_mesh() {
+    // 复现路径：对视距外纯岩块 L0(100,-10,0) 的世界体素 (3216,-304,16) 写入 AIR 后立即 apply_vdb_undo；
+    // 折叠回干净基线时绝不得对非 desired L0 触发 reconcile_single_l0_field_mode，
+    // 严禁写入 pruned_visual_l0 / delivered 或发出幽灵空 MeshReady。
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 42,
+        base_height: -4,
+        sea_level: -64,
+        relief: 0.0,
+        caves: true,
+    });
+    let mut streamer = WorldStreamer::new(
+        generator,
+        StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 2,
+        },
+    );
+    let view = LodViewParams {
+        camera_pos: [72.0, 8.0, 8.0],
+        camera_forward: [0.0, 0.0, -1.0],
+        max_lod: 2,
+        quality: LodQuality::High,
+        root_radius: 2,
+        viewport_height_px: 2160.0,
+        fov_y_rad: 30.0_f32.to_radians(),
+    };
+    let cold_coord = ChunkCoord::new(100, -10, 0);
+    let cold_lod = LodCoord::l0(cold_coord);
+    let mut events = Vec::new();
+    streamer.update_view(view);
+    streamer.wait_until_idle(&mut events);
+    assert!(
+        !streamer.lod_tree.contains_l0(cold_coord),
+        "前置条件：L0(100,-10,0) 必须位于当前视距外"
+    );
+
+    let (_, undo) = streamer
+        .commit_vdb_edits(&[(voxel::WorldVoxel::new(3216, -304, 16), VoxelSample::AIR)])
+        .expect("视距外纯岩块写入 AIR 应成功");
+    events.clear();
+    streamer.wait_until_idle(&mut events);
+
+    events.clear();
+    let outcome = streamer
+        .apply_vdb_undo(undo)
+        .expect("视距外 apply_vdb_undo 应成功");
+    streamer.wait_until_idle(&mut events);
+
+    assert!(
+        !streamer.pruned_visual_l0.contains(&cold_coord),
+        "视距外纯岩块撤销折叠后绝不得进入 pruned_visual_l0"
+    );
+    assert!(
+        !streamer.is_delivered(cold_lod),
+        "视距外纯岩块撤销折叠后绝不得进入 delivered"
+    );
+    assert!(
+        !outcome
+            .updated_meshes
+            .iter()
+            .any(|(lod, _)| *lod == cold_lod),
+        "视距外纯岩块撤销折叠后 updated_meshes 不得包含幽灵网格"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, WorldEvent::MeshReady { coord, .. } if *coord == cold_lod)),
+        "视距外纯岩块撤销折叠后不得发出幽灵 MeshReady"
+    );
+    let (desired, delivered) = streamer.spatial_demand_counts();
+    assert_eq!(
+        desired, delivered,
+        "视距外撤销后 spatial_demand_counts 必须保持严格 0 欠账"
+    );
+    streamer.shutdown().unwrap();
+}
+
+#[test]
+fn cold_load_matching_in_flight_coarse_ticket_is_preserved_across_anchor_move() {
+    // 复现路径：冷加载 x=100 派发 L1(0,-1,0) 的 (MacroShell, NONE) 在途任务后，
+    // 不 poll 即移至 x=110（触发 near_field_moved）；因目标仍为 (MacroShell, NONE) 且无刷新，
+    // reconcile_near_field_mode_flips 必须保留原有效在途票据，不得因 current_mode == None 重复撤派。
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 42,
+        base_height: -4,
+        sea_level: -64,
+        relief: 0.0,
+        caves: true,
+    });
+    let mut streamer = WorldStreamer::new(
+        generator,
+        StreamerConfig {
+            max_in_flight_gen: 16,
+            max_in_flight_mesh: 1024,
+            unload_hysteresis: 0,
+            max_lod: 1,
+        },
+    );
+    let make_view = |cam_x: f32| LodViewParams {
+        camera_pos: [cam_x, -1.0, 8.0],
+        camera_forward: [0.0, 0.0, -1.0],
+        max_lod: 1,
+        quality: LodQuality::Medium,
+        root_radius: 3,
+        viewport_height_px: 350.0,
+        fov_y_rad: 90.0_f32.to_radians(),
+    };
+    let target = LodCoord::new(1, ChunkCoord::new(0, -1, 0));
+
+    streamer.update_view(make_view(100.0));
+    assert!(
+        streamer.is_desired(target),
+        "前置条件：x=100 时 L1(0,-1,0) 必须在 desired 中"
+    );
+    assert_eq!(
+        streamer.lod_tree.transition_spec(target),
+        mesher::TransitionSpec::NONE,
+        "前置条件：x=100 时 L1(0,-1,0) 的 spec 应为 NONE"
+    );
+    assert_eq!(
+        streamer.desired_lod_field_mode(target),
+        crate::worldgen::TerrainFieldMode::default_macro_shell(),
+        "前置条件：x=100 时 L1(0,-1,0) 应为 MacroShell 模式"
+    );
+    assert!(!streamer.lod_overlay.has_refresh(target));
+    let initial_ticket = streamer
+        .in_flight_lod
+        .get(&target)
+        .expect("前置条件：充足构网槽下 x=100 必须已为 L1(0,-1,0) 派发在途任务")
+        .ticket;
+
+    // 不 poll 直接移至 x=110（超过 8m 滞回，触发 near_field_moved）。
+    streamer.update_view(make_view(110.0));
+    assert!(
+        streamer.is_desired(target),
+        "前置条件：x=110 时 L1(0,-1,0) 仍必须在 desired 中"
+    );
+    assert_eq!(
+        streamer.lod_tree.transition_spec(target),
+        mesher::TransitionSpec::NONE,
+        "前置条件：x=110 时 L1(0,-1,0) 的 spec 仍应为 NONE"
+    );
+    assert_eq!(
+        streamer.desired_lod_field_mode(target),
+        crate::worldgen::TerrainFieldMode::default_macro_shell(),
+        "前置条件：x=110 时 L1(0,-1,0) 仍应为 MacroShell 模式"
+    );
+    assert!(!streamer.lod_overlay.has_refresh(target));
+    let after_move_ticket = streamer
+        .in_flight_lod
+        .get(&target)
+        .expect("有效匹配在途任务不得在跨锚点移动时被撤销")
+        .ticket;
+    assert_eq!(
+        after_move_ticket, initial_ticket,
+        "冷加载未交付但 (field_mode, spec, refresh_rev) 完全匹配的在途票据必须严格保持不变，严禁重复撤派"
+    );
+
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&mut events);
+    let (desired, delivered) = streamer.spatial_demand_counts();
+    assert_eq!(
+        desired, delivered,
+        "收敛后 spatial_demand_counts 必须严格 0 欠账"
+    );
+    streamer.shutdown().unwrap();
+}
