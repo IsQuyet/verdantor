@@ -802,6 +802,7 @@ impl WorldStreamer {
                         // 维持 delivered_lod_specs 移除后的换批栅栏并确保刷新任务在队列中。
                         self.staged_meshes.remove(&lod);
                         self.staged_lod_specs.remove(&lod);
+                        self.staged_lod_modes.remove(&lod);
                         self.staged_lod_refresh_revs.remove(&lod);
                         if !self.in_flight_lod.contains_key(&lod) && !self.pending_lod.contains(lod)
                         {
@@ -1218,6 +1219,7 @@ impl WorldStreamer {
                 if !self.is_desired(lod) {
                     self.staged_meshes.remove(&lod);
                     self.staged_lod_specs.remove(&lod);
+                    self.staged_lod_modes.remove(&lod);
                     self.staged_lod_refresh_revs.remove(&lod);
                     if lod.level == 0 {
                         self.release_visual_l0_geometry(lod.coord);
@@ -1226,6 +1228,7 @@ impl WorldStreamer {
                 }
                 if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
                     self.staged_meshes.remove(&lod);
+                    self.staged_lod_modes.remove(&lod);
                     self.release_visual_l0_geometry(lod.coord);
                     if !self.is_chunk_faulted(lod.coord) {
                         let prio = self.physics_l0_demand.contains_key(&lod.coord);
@@ -1259,7 +1262,14 @@ impl WorldStreamer {
                     self.staged_lod_specs.remove(&lod);
                     let staged_mode = self.staged_lod_modes.remove(&lod);
                     let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
-                    if is_fresh_refresh && let Some(geom) = staged_geom {
+                    let is_fresh_mode_flip = lod.level > 0
+                        && staged_mode.is_some_and(|mode| {
+                            mode == self.desired_lod_field_mode(lod)
+                                && self.delivered_lod_modes.get(&lod) != Some(&mode)
+                        });
+                    if (is_fresh_refresh || is_fresh_mode_flip)
+                        && let Some(geom) = staged_geom
+                    {
                         self.remove_stale_delivered(lod);
                         if let Some(mode) = staged_mode {
                             self.delivered_lod_modes.insert(lod, mode);
@@ -1765,12 +1775,23 @@ impl WorldStreamer {
         if !self.is_transition_spec_change_surface_free(lod, old_spec, new_spec) {
             return false;
         }
+        let desired_mode = self.desired_lod_field_mode(lod);
+        if self.delivered_lod_modes.get(&lod) != Some(&desired_mode) {
+            if self.generator.may_have_deep_caves_beyond_mouth(
+                lod,
+                crate::worldgen::DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
+            ) {
+                return false;
+            }
+            self.delivered_lod_modes.insert(lod, desired_mode);
+        }
         self.delivered_lod_specs.insert(lod, new_spec);
         if self.pending_spec_updates.remove(&lod) {
             self.coarsening_priorities_dirty = true;
         }
         self.staged_meshes.remove(&lod);
         self.staged_lod_specs.remove(&lod);
+        self.staged_lod_modes.remove(&lod);
         self.staged_lod_refresh_revs.remove(&lod);
         self.in_flight_lod.remove(&lod);
         self.pending_lod.remove(lod);

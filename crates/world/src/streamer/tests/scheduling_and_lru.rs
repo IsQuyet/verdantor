@@ -2662,21 +2662,21 @@ fn turnaround_flight_converges_with_zero_undelivered_target_chunks() {
     let dir = [0.2474_f32, 0.0, -0.9689];
     streamer.update_view(make_view(start));
     streamer.wait_until_idle(&mut events);
-    for step in 1..=192 {
-        let dist = step as f32 * 2.0;
+    // 0.5m 细步进单向飞行 + 折返（覆盖 8m 死区内外切换、staged_lod_modes 清理与表面免重构 spec 晋升），
+    // 收敛后必须严格满足 undelivered_target_chunks == 0。
+    for step in 1..=400 {
+        let dist = step as f32 * 0.5;
         let pos = [start[0] + dir[0] * dist, start[1], start[2] + dir[2] * dist];
         streamer.update_view(make_view(pos));
         events.clear();
         streamer.poll(&mut events);
-        std::thread::sleep(Duration::from_millis(1));
     }
-    for step in (0..192).rev() {
-        let dist = step as f32 * 2.0;
+    for step in (0..400).rev() {
+        let dist = step as f32 * 0.5;
         let pos = [start[0] + dir[0] * dist, start[1], start[2] + dir[2] * dist];
         streamer.update_view(make_view(pos));
         events.clear();
         streamer.poll(&mut events);
-        std::thread::sleep(Duration::from_millis(1));
     }
     events.clear();
     streamer.wait_until_idle(&mut events);

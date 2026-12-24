@@ -794,6 +794,7 @@ impl WorldStreamer {
                 for lod in stale_staged {
                     self.staged_meshes.remove(&lod);
                     self.staged_lod_specs.remove(&lod);
+                    self.staged_lod_modes.remove(&lod);
                     self.staged_lod_refresh_revs.remove(&lod);
                     let spec = self.lod_tree.transition_spec(lod);
                     self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, &mut flushed);
