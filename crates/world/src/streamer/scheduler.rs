@@ -239,8 +239,7 @@ impl WorldStreamer {
         if !self.pending_events.is_empty() {
             events.append(&mut self.pending_events);
         }
-        self.pending_swap_unloaded_non_empty.clear();
-        self.pending_swap_unloaded_refreshes.clear();
+        self.pending_swap_rollbacks.clear();
         while let Ok(done) = self.done_rx.try_recv() {
             need_transition_flush |= self.handle_done(done, events);
         }
@@ -250,8 +249,7 @@ impl WorldStreamer {
             self.flush_ready_transitions(events);
         }
         if self.pending_events.is_empty() {
-            self.pending_swap_unloaded_non_empty.clear();
-            self.pending_swap_unloaded_refreshes.clear();
+            self.pending_swap_rollbacks.clear();
         }
         if let Some(storage) = self.storage.as_deref() {
             let flushed_seq = storage.flushed_seq();
@@ -269,8 +267,7 @@ impl WorldStreamer {
         while !self.is_idle() {
             if !self.pending_events.is_empty() {
                 events.append(&mut self.pending_events);
-                self.pending_swap_unloaded_non_empty.clear();
-                self.pending_swap_unloaded_refreshes.clear();
+                self.pending_swap_rollbacks.clear();
                 if self.is_idle() {
                     break;
                 }
@@ -289,8 +286,7 @@ impl WorldStreamer {
                     events.append(&mut self.pending_events);
                 }
                 if self.pending_events.is_empty() {
-                    self.pending_swap_unloaded_non_empty.clear();
-                    self.pending_swap_unloaded_refreshes.clear();
+                    self.pending_swap_rollbacks.clear();
                 }
                 if self.is_idle() {
                     break;

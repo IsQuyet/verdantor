@@ -55,9 +55,9 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
         local_coord,
         InFlightL0Mesh {
             ticket: 99_999,
-            input_rev: local_rev,
-            fault_degraded: false,
-            field_mode: crate::worldgen::TerrainFieldMode::Full,
+            key: DeliveryKey::L0Full {
+                input_rev: local_rev,
+            },
             physics_producer: false,
         },
     );
@@ -235,9 +235,9 @@ fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_p
         left,
         InFlightL0Mesh {
             ticket: 11,
-            input_rev: left_rev,
-            fault_degraded: false,
-            field_mode: crate::worldgen::TerrainFieldMode::Full,
+            key: DeliveryKey::L0Full {
+                input_rev: left_rev,
+            },
             physics_producer: false,
         },
     );
@@ -265,9 +265,9 @@ fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_p
         right,
         InFlightL0Mesh {
             ticket: 12,
-            input_rev: right_rev,
-            fault_degraded: false,
-            field_mode: crate::worldgen::TerrainFieldMode::Full,
+            key: DeliveryKey::L0Full {
+                input_rev: right_rev,
+            },
             physics_producer: false,
         },
     );

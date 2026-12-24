@@ -15,7 +15,7 @@ use voxel::{
 use super::{
     ChunkFaultError, DirtyL0Refresh, EditedVoxels, GEN_SCRATCH, L0NeighborSlots, MESH_SCRATCH,
     ReadySyncL0Neighborhood, VdbUndoError, WorldEvent, WorldStreamer, build_l0_mesh,
-    is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
+    delivery_key::DeliveryKey, is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
     transition::compute_lod_edit_impact,
 };
 use crate::{
@@ -24,7 +24,7 @@ use crate::{
     lighting::ChunkLightSummary,
     lod::{LodCoord, MAX_LOD_LEVEL},
     mesh_cache::L0GeometryStamp,
-    worldgen::{TerrainFieldMode, WorldgenScratch},
+    worldgen::WorldgenScratch,
 };
 
 impl WorldStreamer {
@@ -752,7 +752,7 @@ impl WorldStreamer {
                 let mut pending = std::mem::take(&mut self.pending_events);
                 let need_flush = self.install_loaded_l0_chunk(coord, data, summary, &mut pending);
                 if need_flush {
-                    self.flush_ready_transitions(&mut pending);
+                    self.flush_ready_transitions_tracked(&mut pending, true);
                 }
                 self.pending_events = pending;
                 needs_sky_roof
@@ -805,14 +805,13 @@ impl WorldStreamer {
             if self.lod_tree.contains_l0(*coord) && self.is_l0_deep_interior_pruned(*coord) {
                 let mut pending = std::mem::take(&mut self.pending_events);
                 self.reconcile_single_l0_field_mode(*coord, &mut pending);
-                self.flush_ready_transitions(&mut pending);
+                self.flush_ready_transitions_tracked(&mut pending, true);
                 self.pending_events = pending;
                 if self.light.has_column_below(*coord) {
                     self.pending_light_dirty.push(*coord);
                 }
                 continue;
             }
-            self.pruned_visual_l0.remove(coord);
             if self.chunks.contains_key(coord) {
                 visual_modified.push((*coord, Arc::clone(chunk)));
             } else if self.is_visual_l0_target(*coord) {
@@ -1117,7 +1116,7 @@ impl WorldStreamer {
         if dispatch_after_refresh {
             let mut pending = std::mem::take(&mut self.pending_events);
             if self.dispatch_pending(&mut pending) {
-                self.flush_ready_transitions(&mut pending);
+                self.flush_ready_transitions_tracked(&mut pending, true);
             }
             self.pending_events = pending;
         }
@@ -1157,20 +1156,19 @@ impl WorldStreamer {
             self.in_flight_mesh.remove(&coord);
             self.cancel_l0_mesh(coord);
             self.staged_meshes.remove(&lod);
-            self.staged_lod_modes.remove(&lod);
-            self.fault_degraded_visual_revs.remove(&coord);
             let physics_held = self.physics_l0_demand.contains_key(&coord);
             if !physics_held {
                 self.l0_geometries.remove(&coord);
                 let _ = self.collider.remove_geometry(coord);
             }
             if self.is_desired(lod) && !self.is_chunk_faulted(coord) {
-                if !physics_held && self.is_l0_deep_interior_pruned(coord) {
+                let target = self.desired_delivery_key(lod);
+                if !physics_held && target.is_l0_pruned() {
                     continue;
                 }
                 requeued_gen |= self.enqueue_gen(coord, false);
                 if !physics_held {
-                    if self.use_l0_macro_shell_mesh(coord) {
+                    if target.is_l0_macro_shell() {
                         self.ready_mesh.insert(coord);
                     } else {
                         requeued_gen |= self.schedule_l0_mesh_deferred(coord, false);
@@ -1196,21 +1194,24 @@ impl WorldStreamer {
             }
             let lod = LodCoord::l0(coord);
             let physics_active = self.physics_l0_demand.contains_key(&coord);
-            // 编辑或撤销将区块折叠回干净基线后，无物理保活的期望 L0 必须严格遵循目标场模式
+            let target_key = self.desired_delivery_key(lod);
+            // 编辑或撤销将区块折叠回干净基线后，无物理保活的期望 L0 必须严格遵循目标交付键
             // （深腹剪枝或 MacroShell），严禁撤掉 Shell 工作后误交付 Full 并残留旧 Full 碰撞槽。
-            if !physics_active && self.is_desired(lod) && self.is_l0_deep_interior_pruned(coord) {
+            if !physics_active && self.is_desired(lod) && target_key.is_l0_pruned() {
                 let mut pending = std::mem::take(&mut self.pending_events);
                 self.reconcile_single_l0_field_mode(coord, &mut pending);
-                self.flush_ready_transitions(&mut pending);
+                self.flush_ready_transitions_tracked(&mut pending, true);
                 self.pending_events = pending;
                 let empty = Arc::clone(&self.empty_geometry);
-                fresh_visuals.insert(coord, Arc::clone(&empty));
+                fresh_visuals.insert(coord, (target_key, Arc::clone(&empty)));
                 candidates.push((lod, empty));
                 continue;
             }
-            if !physics_active && self.is_desired(lod) && self.use_l0_macro_shell_mesh(coord) {
-                let shell_mode = TerrainFieldMode::default_macro_shell();
-                let geom = if let Some(cached) = self.mesh_cache.get_l0_shell(coord, shell_mode) {
+            if !physics_active
+                && self.is_desired(lod)
+                && let DeliveryKey::L0MacroShell { field_mode } = target_key
+            {
+                let geom = if let Some(cached) = self.mesh_cache.get_l0_shell(coord, field_mode) {
                     cached
                 } else {
                     let generator = self.generator;
@@ -1220,7 +1221,7 @@ impl WorldStreamer {
                             let mut build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
                                 generator.generate_lod_mesh_in_mode_into(
                                     lod,
-                                    shell_mode,
+                                    field_mode,
                                     gs,
                                     ms,
                                     TransitionSpec::NONE,
@@ -1243,26 +1244,24 @@ impl WorldStreamer {
                         Arc::new(built)
                     };
                     self.mesh_cache
-                        .insert_l0_shell(coord, shell_mode, Arc::clone(&geom));
+                        .insert_l0_shell(coord, field_mode, Arc::clone(&geom));
                     geom
                 };
                 self.cancel_l0_mesh(coord);
                 self.in_flight_mesh.remove(&coord);
                 self.staged_meshes.remove(&lod);
-                self.staged_lod_modes.remove(&lod);
-                self.fault_degraded_visual_revs.remove(&coord);
                 self.release_visual_full_l0_slot(coord);
                 let mut pending = std::mem::take(&mut self.pending_events);
-                if self.deliver_l0_visual_event_in_mode(
+                if self.deliver_l0_visual_event_with_key(
                     coord,
-                    shell_mode,
+                    target_key,
                     Arc::clone(&geom),
                     &mut pending,
                 ) {
-                    self.flush_ready_transitions(&mut pending);
+                    self.flush_ready_transitions_tracked(&mut pending, true);
                 }
                 self.pending_events = pending;
-                fresh_visuals.insert(coord, Arc::clone(&geom));
+                fresh_visuals.insert(coord, (target_key, Arc::clone(&geom)));
                 candidates.push((lod, geom));
                 continue;
             }
@@ -1273,8 +1272,6 @@ impl WorldStreamer {
                     self.in_flight_mesh.remove(&coord);
                     self.cancel_l0_mesh(coord);
                     self.staged_meshes.remove(&lod);
-                    self.staged_lod_modes.remove(&lod);
-                    self.fault_degraded_visual_revs.remove(&coord);
                     self.l0_geometries.remove(&coord);
                     let _ = self.collider.remove_geometry(coord);
                 }
@@ -1283,7 +1280,6 @@ impl WorldStreamer {
             self.in_flight_mesh.remove(&coord);
             self.cancel_l0_mesh(coord);
             self.staged_meshes.remove(&lod);
-            self.staged_lod_modes.remove(&lod);
             targets.push(coord);
         }
 
@@ -1303,7 +1299,7 @@ impl WorldStreamer {
                 let lod = LodCoord::l0(coord);
                 let visual_active = self.chunks.contains_key(&coord)
                     || self.is_desired(lod)
-                    || self.delivered[0].contains(&coord);
+                    || self.is_delivered(lod);
                 if neighbor_faulted && !visual_active {
                     // 仅有物理需求但邻域出现故障：直接清除物理保活与碰撞体，无需构网。
                     self.cleanup_faulted_physics_demand(coord);
@@ -1358,7 +1354,7 @@ impl WorldStreamer {
                 let visual_resident_active = self.chunks.contains_key(&coord)
                     && (self.view.is_none() || self.is_desired(lod) || self.is_delivered(lod));
                 let visual_desired = self.is_desired(lod);
-                let visual_delivered = self.delivered[0].contains(&coord);
+                let visual_delivered = self.is_delivered(lod);
                 let visual_active = visual_resident_active || visual_desired || visual_delivered;
                 let need_physics = self.physics_l0_demand.contains_key(&coord);
 
@@ -1366,14 +1362,20 @@ impl WorldStreamer {
                     self.cleanup_faulted_physics_demand(coord);
                     self.cancel_l0_mesh(coord);
                     if visual_active && !self.is_chunk_faulted(coord) {
-                        self.fault_degraded_visual_revs
-                            .insert(coord, self.surface_input_rev(coord));
+                        let degraded_key = DeliveryKey::L0FaultDegraded {
+                            input_rev: self.surface_input_rev(coord),
+                        };
                         let mut pending = std::mem::take(&mut self.pending_events);
-                        if self.deliver_l0_visual_degraded(coord, Arc::clone(&geom), &mut pending) {
-                            self.flush_ready_transitions(&mut pending);
+                        if self.deliver_l0_visual_event_with_key(
+                            coord,
+                            degraded_key,
+                            Arc::clone(&geom),
+                            &mut pending,
+                        ) {
+                            self.flush_ready_transitions_tracked(&mut pending, true);
                         }
                         self.pending_events = pending;
-                        fresh_visuals.insert(coord, Arc::clone(&geom));
+                        fresh_visuals.insert(coord, (degraded_key, Arc::clone(&geom)));
                         if visual_resident_active {
                             candidates.push((lod, geom));
                         }
@@ -1381,18 +1383,24 @@ impl WorldStreamer {
                     continue;
                 }
 
-                let stamp = L0GeometryStamp::new(self.surface_input_rev(coord));
-                self.fault_degraded_visual_revs.remove(&coord);
+                let input_rev = self.surface_input_rev(coord);
+                let full_key = DeliveryKey::L0Full { input_rev };
+                let stamp = L0GeometryStamp::new(input_rev);
                 let visual_held = visual_active || self.staged_meshes.contains_key(&lod);
                 self.install_complete_l0_slot(coord, &geom, stamp, visual_held, need_physics);
 
                 if visual_active {
                     let mut pending = std::mem::take(&mut self.pending_events);
-                    if self.deliver_l0_visual_event(coord, Arc::clone(&geom), &mut pending) {
-                        self.flush_ready_transitions(&mut pending);
+                    if self.deliver_l0_visual_event_with_key(
+                        coord,
+                        full_key,
+                        Arc::clone(&geom),
+                        &mut pending,
+                    ) {
+                        self.flush_ready_transitions_tracked(&mut pending, true);
                     }
                     self.pending_events = pending;
-                    fresh_visuals.insert(coord, Arc::clone(&geom));
+                    fresh_visuals.insert(coord, (full_key, Arc::clone(&geom)));
                     if visual_resident_active {
                         candidates.push((lod, geom));
                     }
@@ -1571,11 +1579,7 @@ impl WorldStreamer {
             };
             impacted_lods.push(lod);
             self.in_flight_lod.remove(&lod);
-            if self.staged_meshes.remove(&lod).is_some() {
-                self.staged_lod_specs.remove(&lod);
-                self.staged_lod_modes.remove(&lod);
-                self.staged_lod_refresh_revs.remove(&lod);
-            }
+            self.staged_meshes.remove(&lod);
             let _ = self
                 .lod_overlay
                 .mark_refresh(lod, dirty_face_mask, dirty_edge_mask);

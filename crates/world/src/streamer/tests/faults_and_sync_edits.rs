@@ -200,9 +200,9 @@ fn sync_edit_clears_in_flight_mesh_without_permanent_stall() {
         coord,
         InFlightL0Mesh {
             ticket: 77_777,
-            input_rev: stale_rev,
-            fault_degraded: false,
-            field_mode: crate::worldgen::TerrainFieldMode::Full,
+            key: DeliveryKey::L0Full {
+                input_rev: stale_rev,
+            },
             physics_producer: false,
         },
     );
@@ -225,9 +225,9 @@ fn sync_edit_clears_in_flight_mesh_without_permanent_stall() {
         WorkerDone::Mesh {
             coord,
             ticket: 77_777,
-            input_rev: stale_rev,
-            fault_degraded: false,
-            field_mode: crate::worldgen::TerrainFieldMode::Full,
+            key: DeliveryKey::L0Full {
+                input_rev: stale_rev,
+            },
             geometry: None,
         },
         &mut ev,
@@ -692,15 +692,20 @@ fn persisted_evicted_cold_neighbor_matches_resident_geometry_and_culls_seam_bric
     // flush_ready_transitions 绝不得放行过期暂存网格。
     let stale_geom = Arc::clone(&rebuilt_with_cold_b);
     let edge_lod = LodCoord::l0(hot_a);
+    let stale_key = streamer.desired_delivery_key(edge_lod);
     streamer.delivered[0].remove(&hot_a);
-    streamer
-        .staged_meshes
-        .insert(edge_lod, Arc::clone(&stale_geom));
+    streamer.staged_meshes.insert(
+        edge_lod,
+        StagedNode {
+            geometry: Arc::clone(&stale_geom),
+            key: stale_key,
+        },
+    );
     streamer.bump_surface_input_revs([hot_a]);
     ev.clear();
     streamer.flush_ready_transitions(&mut ev);
     assert!(
-        !streamer.delivered[0].contains(&hot_a),
+        !streamer.delivered[0].contains_key(&hot_a),
         "过期暂存 L0 网格绝不得被 flush_ready_transitions 放行交付"
     );
     assert!(

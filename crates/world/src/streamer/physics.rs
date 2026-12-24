@@ -7,7 +7,7 @@ use voxel::ChunkCoord;
 
 use super::{
     AabbCollisionReadiness, AimRaycastOutcome, L0GeometrySlot, PHYSICS_HOLD_MANUAL,
-    PHYSICS_HOLD_RAYCAST, PHYSICS_HOLD_WALK, WorldEvent, WorldStreamer,
+    PHYSICS_HOLD_RAYCAST, PHYSICS_HOLD_WALK, WorldEvent, WorldStreamer, delivery_key::DeliveryKey,
 };
 use crate::{
     collision::{
@@ -55,7 +55,6 @@ impl WorldStreamer {
 
     #[inline]
     pub(super) fn add_physics_hold(&mut self, coord: ChunkCoord, mask: u8) {
-        self.pruned_visual_l0.remove(&coord);
         *self.physics_l0_demand.entry(coord).or_insert(0) |= mask;
     }
 
@@ -74,11 +73,11 @@ impl WorldStreamer {
         self.add_physics_hold(coord, mask);
 
         let expected = L0GeometryStamp::new(self.surface_input_rev(coord));
+        let expected_full = DeliveryKey::L0Full {
+            input_rev: expected.input_rev,
+        };
         if let Some(&in_flight) = self.in_flight_mesh.get(&coord) {
-            if in_flight.input_rev == expected.input_rev
-                && !in_flight.fault_degraded
-                && in_flight.field_mode == crate::worldgen::TerrainFieldMode::Full
-            {
+            if in_flight.key == expected_full {
                 return AabbCollisionReadiness::Loading;
             }
             self.in_flight_mesh.remove(&coord);
@@ -125,7 +124,7 @@ impl WorldStreamer {
         }
         let mut pending = std::mem::take(&mut self.pending_events);
         if self.dispatch_pending(&mut pending) {
-            self.flush_ready_transitions(&mut pending);
+            self.flush_ready_transitions_tracked(&mut pending, true);
         }
         self.pending_events = pending;
 
@@ -188,7 +187,7 @@ impl WorldStreamer {
         {
             let mut pending = std::mem::take(&mut self.pending_events);
             self.reconcile_single_l0_field_mode(coord, &mut pending);
-            self.flush_ready_transitions(&mut pending);
+            self.flush_ready_transitions_tracked(&mut pending, true);
             if !self.pending_events.is_empty() {
                 pending.append(&mut self.pending_events);
             }
@@ -672,32 +671,6 @@ impl WorldStreamer {
             .is_some_and(|slot| self.is_l0_stamp_complete_and_valid(coord, slot.stamp))
     }
 
-    /// 校验暂存在 `staged_meshes` 中的 `L0` 网格在放行前是否仍未因编辑或故障而过期。
-    pub(super) fn is_staged_l0_valid(&self, coord: ChunkCoord) -> bool {
-        if self.pruned_visual_l0.contains(&coord) {
-            return self.is_l0_deep_interior_pruned(coord);
-        }
-        let lod = LodCoord::l0(coord);
-        if let Some(&mode @ crate::worldgen::TerrainFieldMode::MacroShell { .. }) =
-            self.staged_lod_modes.get(&lod)
-        {
-            return self.desired_lod_field_mode(lod) == mode
-                && self.use_l0_macro_shell_mesh(coord)
-                && !self.needs_mesh.contains(&coord)
-                && !self.ready_mesh.contains(&coord)
-                && !self.in_flight_mesh.contains_key(&coord);
-        }
-        let current_visual = if self.neighborhood_faulted_mask(coord) != 0 {
-            self.fault_degraded_visual_revs.get(&coord) == Some(&self.surface_input_rev(coord))
-        } else {
-            self.is_l0_slot_complete_and_valid(coord)
-        };
-        current_visual
-            && !self.needs_mesh.contains(&coord)
-            && !self.ready_mesh.contains(&coord)
-            && !self.in_flight_mesh.contains_key(&coord)
-    }
-
     pub(super) fn has_valid_physics_l0(&self, coord: ChunkCoord) -> bool {
         self.physics_l0_demand.contains_key(&coord)
             && self.l0_geometries.get(&coord).is_some_and(|slot| {
@@ -752,16 +725,17 @@ impl WorldStreamer {
         stamp: L0GeometryStamp,
     ) {
         let lod = LodCoord::l0(coord);
+        let key = DeliveryKey::L0Full {
+            input_rev: stamp.input_rev,
+        };
         let prev_visual_same = self.l0_geometries.get(&coord).is_some_and(|slot| {
             slot.visual_held && slot.stamp == stamp && Arc::ptr_eq(&slot.geometry, geom)
-        });
-        let needs_visual = self.is_desired(lod)
-            || self.delivered[0].contains(&coord)
-            || self.staged_meshes.contains_key(&lod);
+        }) && self.is_delivered_or_staged_matching(lod, key);
+        let needs_visual =
+            self.is_desired(lod) || self.is_delivered(lod) || self.staged_meshes.contains_key(&lod);
 
         self.cancel_l0_mesh(coord);
         self.in_flight_mesh.remove(&coord);
-        self.fault_degraded_visual_revs.remove(&coord);
         self.install_complete_l0_slot(coord, geom, stamp, prev_visual_same || needs_visual, true);
 
         if !needs_visual || prev_visual_same {
@@ -774,16 +748,15 @@ impl WorldStreamer {
             );
         }
         let mut pending = std::mem::take(&mut self.pending_events);
-        if self.deliver_l0_visual_event(coord, Arc::clone(geom), &mut pending) {
-            self.flush_ready_transitions(&mut pending);
+        if self.deliver_l0_visual_event_with_key(coord, key, Arc::clone(geom), &mut pending) {
+            self.flush_ready_transitions_tracked(&mut pending, true);
         }
         self.pending_events = pending;
     }
 
     pub(super) fn release_visual_l0_geometry(&mut self, coord: ChunkCoord) {
-        if self.delivered[0].contains(&coord)
-            || self.staged_meshes.contains_key(&LodCoord::l0(coord))
-        {
+        let lod = LodCoord::l0(coord);
+        if self.is_delivered(lod) || self.staged_meshes.contains_key(&lod) {
             return;
         }
         self.release_visual_full_l0_slot(coord);
@@ -792,7 +765,6 @@ impl WorldStreamer {
     /// 显式解除视觉侧对 `Full` L0 共享槽位（`l0_geometries` 与 `collider`）的持有。
     /// 用于视觉卸载，以及 `L0` 仍留在 Cut 但切换至深腹剪枝空壳或 `MacroShell` 视觉路径时清理旧 `Full` 碰撞槽。
     pub(super) fn release_visual_full_l0_slot(&mut self, coord: ChunkCoord) {
-        self.fault_degraded_visual_revs.remove(&coord);
         let Some(slot) = self.l0_geometries.get_mut(&coord) else {
             let _ = self.collider.remove_geometry(coord);
             return;

@@ -1,3 +1,4 @@
+mod delivery_key;
 mod edits;
 mod physics;
 mod scheduler;
@@ -13,18 +14,22 @@ use std::{
     time::Duration,
 };
 
-use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, TransitionSpec};
+use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch};
 use voxel::{
     BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, MemoryBreakdown, UndoConflict, VdbVolume,
 };
 
-use self::{scheduler::PendingLodQueue, transition::TransitionDirtyState};
+use self::{
+    delivery_key::{DeliveredNode, DeliveryKey, PendingSwapRollback, StagedNode},
+    scheduler::PendingLodQueue,
+    transition::TransitionDirtyState,
+};
 use crate::{
     collision::{CHUNK_SIZE_METERS, RaycastHit, WorldCollider},
     content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
-    lod_overlay::{LodOverlay, LodRefreshState},
+    lod_overlay::LodOverlay,
     lod_tree::{LodQuality, LodTree, LodViewParams},
     mesh_cache::{
         DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, L0GeometryStamp, MeshLruCache,
@@ -294,16 +299,13 @@ enum WorkerDone {
     Mesh {
         coord: ChunkCoord,
         ticket: u64,
-        input_rev: u64,
-        fault_degraded: bool,
-        field_mode: TerrainFieldMode,
+        key: DeliveryKey,
         geometry: Option<Arc<SurfaceGeometry>>,
     },
     LodMesh {
         coord: LodCoord,
         ticket: u64,
-        spec: TransitionSpec,
-        field_mode: TerrainFieldMode,
+        key: DeliveryKey,
         geometry: Option<Arc<SurfaceGeometry>>,
         faulted: Vec<(ChunkCoord, String)>,
     },
@@ -313,9 +315,7 @@ enum WorkerDone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InFlightL0Mesh {
     ticket: u64,
-    input_rev: u64,
-    fault_degraded: bool,
-    field_mode: TerrainFieldMode,
+    key: DeliveryKey,
     /// 该在途生产者是否已占用物理/交互保底构网槽位；持续占用至回包到达或因过期/故障显式移除，
     /// 绝不因消费者提前释放成为孤儿就返还配额，确保持续视觉背压下在途物理生产者严格有界。
     physics_producer: bool,
@@ -325,9 +325,7 @@ struct InFlightL0Mesh {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InFlightLodMesh {
     ticket: u64,
-    spec: TransitionSpec,
-    field_mode: TerrainFieldMode,
-    refresh_rev: Option<u64>,
+    key: DeliveryKey,
     /// 该在途任务是否服务于远景粗化或阻滞粗化的邻块 `TransitionSpec` 更新，用于粗化/细化公平槽位配比。
     is_coarsening: bool,
 }
@@ -343,7 +341,7 @@ struct ReadySyncL0Neighborhood {
 
 struct DirtyL0Refresh {
     updated_meshes: Vec<(LodCoord, Arc<SurfaceGeometry>)>,
-    fresh_visuals: HashMap<ChunkCoord, Arc<SurfaceGeometry>>,
+    fresh_visuals: HashMap<ChunkCoord, (DeliveryKey, Arc<SurfaceGeometry>)>,
 }
 
 /// 单个 `L0` 区块的跨消费者共享几何槽位（仅存放完整 `3×3×3` 健康邻域认证通过的有效 `Arc<SurfaceGeometry>`，
@@ -534,8 +532,6 @@ pub struct WorldStreamer {
     priority_l0_mesh: HashSet<ChunkCoord>,
     /// 跨视觉渲染与物理碰撞的唯一完整有效 `L0` 共享几何表（仅完整 27 邻域认证结果，与 `collider` 1:1 同步）。
     l0_geometries: HashMap<ChunkCoord, L0GeometrySlot>,
-    /// 仅追踪故障块或邻接故障块的降级视觉渲染版本（绝不入 `l0_geometries`、`collider` 或 `mesh_cache`）。
-    fault_degraded_visual_revs: HashMap<ChunkCoord, u64>,
     pending_gen: Vec<(bool, i128, ChunkCoord)>,
     pending_gen_set: HashSet<ChunkCoord>,
     priority_gen: HashSet<ChunkCoord>,
@@ -545,32 +541,21 @@ pub struct WorldStreamer {
     in_flight_mesh: HashMap<ChunkCoord, InFlightL0Mesh>,
     pending_lod: PendingLodQueue,
     in_flight_lod: HashMap<LodCoord, InFlightLodMesh>,
-    delivered: [HashSet<ChunkCoord>; LOD_LEVEL_COUNT],
-    delivered_lod_specs: HashMap<LodCoord, TransitionSpec>,
-    delivered_lod_modes: HashMap<LodCoord, TerrainFieldMode>,
-    delivered_non_empty_lod: HashSet<LodCoord>,
-    /// 已在 `MacroShell` 视觉路径交付非空表面三角形的远景 `L0` 区块集合（未入 `collider`，供覆盖率探针准确识别）。
-    delivered_non_empty_l0_shell: HashSet<ChunkCoord>,
-    /// 在 `desired_l0` 内被宏壳深腹剪枝为 `AlwaysSolid` 的纯视觉跳过集合（零生成、零构网、零显存）。
-    pruned_visual_l0: HashSet<ChunkCoord>,
+    /// 按 LOD 层级分桶的唯一权威已交付节点表（统一封装 `DeliveryKey` 与 `non_empty` 标记）。
+    delivered: [HashMap<ChunkCoord, DeliveredNode>; LOD_LEVEL_COUNT],
     /// 稀疏脏块 16×16 天光列遮挡缓存（供 `#76` 天光列顶解耦在未驻留脏块列上 O(1) 复用，编辑/撤销/折叠时失效）。
     dirty_sky_col_blocked: HashMap<ChunkCoord, [u64; 4]>,
-    /// 记录尚留在 `pending_events` 中未发出 `MeshSwap` 卸载列表里的原非空粗节点，供回滚时精确还原 `delivered_non_empty_lod`。
-    pending_swap_unloaded_non_empty: HashSet<LodCoord>,
-    /// 记录尚留在 `pending_events` 中未发出 `MeshSwap` 卸载列表里的粗节点原未完成刷新义务，供回滚时精确还原。
-    pending_swap_unloaded_refreshes: HashMap<LodCoord, LodRefreshState>,
+    /// 记录尚留在 `pending_events` 中未发出 `MeshSwap` 的完整回滚快照（含原交付键、非空标记与刷新义务）。
+    pending_swap_rollbacks: Vec<PendingSwapRollback>,
     hysteresis_l0: HashSet<ChunkCoord>,
-    staged_meshes: HashMap<LodCoord, Arc<SurfaceGeometry>>,
-    staged_lod_specs: HashMap<LodCoord, TransitionSpec>,
-    staged_lod_modes: HashMap<LodCoord, TerrainFieldMode>,
-    /// 记录暂存粗块网格构建时对应的内容刷新版本，保证未交付的内容刷新义务在派发、撤回与暂存期间绝不丢失。
-    staged_lod_refresh_revs: HashMap<LodCoord, u64>,
+    /// 等待原子换挡栅栏的唯一权威暂存网格表（网格与完整 `DeliveryKey` 不可分割）。
+    staged_meshes: HashMap<LodCoord, StagedNode>,
     stale_delivered: HashSet<LodCoord>,
     /// 每个粗祖先当前覆盖的 `stale_delivered` 严格后代计数（替代每帧全表重建 `stale_ancestors`）。
     stale_ancestor_counts: HashMap<LodCoord, u32>,
-    /// `stale_delivered` 中当前处于空覆盖（`!delivered_non_empty_lod`）的粗节点候选子集，供空祖先退场增量检查。
+    /// `stale_delivered` 中当前处于空覆盖（`!delivered_non_empty`）的粗节点候选子集，供空祖先退场增量检查。
     empty_stale_refine_candidates: HashSet<LodCoord>,
-    /// 当前在屏且期望 `TransitionSpec` 与 `delivered_lod_specs` 不一致的粗节点增量集合（替代每帧全表扫描 `delivered_lod_specs`）。
+    /// 当前在屏且期望 `TransitionSpec` 与已交付 `DeliveryKey` 不一致的粗节点增量集合。
     pending_spec_updates: HashSet<LodCoord>,
     /// 由真实换挡依赖图前向传播得到的粗化优先级映射（覆盖直接粗化节点及多跳传递 `UpdateSpec` 依赖）。
     coarsening_priorities: HashMap<LodCoord, u8>,
@@ -640,7 +625,6 @@ impl WorldStreamer {
             raycast_l0_demand: HashSet::new(),
             priority_l0_mesh: HashSet::new(),
             l0_geometries: HashMap::new(),
-            fault_degraded_visual_revs: HashMap::new(),
             pending_gen: Vec::new(),
             pending_gen_set: HashSet::new(),
             priority_gen: HashSet::new(),
@@ -650,20 +634,11 @@ impl WorldStreamer {
             in_flight_mesh: HashMap::new(),
             pending_lod: PendingLodQueue::default(),
             in_flight_lod: HashMap::new(),
-            delivered: std::array::from_fn(|_| HashSet::new()),
-            delivered_lod_specs: HashMap::new(),
-            delivered_lod_modes: HashMap::new(),
-            delivered_non_empty_lod: HashSet::new(),
-            delivered_non_empty_l0_shell: HashSet::new(),
-            pruned_visual_l0: HashSet::new(),
+            delivered: std::array::from_fn(|_| HashMap::new()),
             dirty_sky_col_blocked: HashMap::new(),
-            pending_swap_unloaded_non_empty: HashSet::new(),
-            pending_swap_unloaded_refreshes: HashMap::new(),
+            pending_swap_rollbacks: Vec::new(),
             hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
-            staged_lod_specs: HashMap::new(),
-            staged_lod_modes: HashMap::new(),
-            staged_lod_refresh_revs: HashMap::new(),
             stale_delivered: HashSet::new(),
             stale_ancestor_counts: HashMap::new(),
             empty_stale_refine_candidates: HashSet::new(),
@@ -976,7 +951,10 @@ impl WorldStreamer {
         if !matches!(mode, TerrainFieldMode::MacroShell { .. }) {
             return false;
         }
-        if self.is_chunk_faulted(coord) || self.physics_l0_demand.contains_key(&coord) {
+        if self.is_chunk_faulted(coord)
+            || self.neighborhood_faulted_mask(coord) != 0
+            || self.physics_l0_demand.contains_key(&coord)
+        {
             return false;
         }
         self.generator
@@ -1133,13 +1111,11 @@ impl WorldStreamer {
         self.in_flight_mesh.clear();
         self.pending_lod.clear();
         self.in_flight_lod.clear();
-        self.delivered_lod_specs.clear();
-        self.delivered_non_empty_lod.clear();
-        self.pending_swap_unloaded_non_empty.clear();
-        self.pending_swap_unloaded_refreshes.clear();
+        for bucket in &mut self.delivered {
+            bucket.clear();
+        }
+        self.pending_swap_rollbacks.clear();
         self.staged_meshes.clear();
-        self.staged_lod_specs.clear();
-        self.staged_lod_refresh_revs.clear();
         self.stale_delivered.clear();
         self.stale_ancestor_counts.clear();
         self.empty_stale_refine_candidates.clear();
@@ -1155,7 +1131,6 @@ impl WorldStreamer {
         self.pending_light_dirty.clear();
         self.pending_events.clear();
         self.l0_geometries.clear();
-        self.fault_degraded_visual_revs.clear();
         self.collider.clear();
         self.mesh_cache.clear();
         self.surface_input_revs.clear();
@@ -1313,37 +1288,16 @@ impl WorldStreamer {
 
     #[inline]
     fn is_target_delivered(&self, lod: LodCoord) -> bool {
-        if !self.is_delivered(lod)
-            || self.staged_meshes.contains_key(&lod)
-            || self.lod_overlay.has_refresh(lod)
-        {
+        if self.staged_meshes.contains_key(&lod) || !self.is_delivered_key_current(lod) {
             return false;
         }
         if lod.level == 0 {
             let c = lod.coord;
-            let current_visual = if self.neighborhood_faulted_mask(c) != 0 {
-                self.fault_degraded_visual_revs.get(&c) == Some(&self.surface_input_rev(c))
-            } else if self.pruned_visual_l0.contains(&c) {
-                self.is_l0_deep_interior_pruned(c)
-            } else if self.use_l0_macro_shell_mesh(c) {
-                self.delivered_lod_modes.get(&lod) == Some(&TerrainFieldMode::default_macro_shell())
-            } else {
-                self.is_l0_slot_complete_and_valid(c)
-                    && self
-                        .delivered_lod_modes
-                        .get(&lod)
-                        .copied()
-                        .unwrap_or(TerrainFieldMode::Full)
-                        == TerrainFieldMode::Full
-            };
-            current_visual
-                && !self.needs_mesh.contains(&c)
+            !self.needs_mesh.contains(&c)
                 && !self.ready_mesh.contains(&c)
                 && !self.in_flight_mesh.contains_key(&c)
         } else {
-            self.delivered_lod_specs.get(&lod) == Some(&self.lod_tree.transition_spec(lod))
-                && self.delivered_lod_modes.get(&lod) == Some(&self.desired_lod_field_mode(lod))
-                && !self.in_flight_lod.contains_key(&lod)
+            !self.in_flight_lod.contains_key(&lod)
         }
     }
 
@@ -1387,9 +1341,11 @@ impl WorldStreamer {
         let target_has_geometry = desired.is_some_and(|d| {
             if d.level == 0 {
                 self.collider.contains(d.coord)
-                    || self.delivered_non_empty_l0_shell.contains(&d.coord)
+                    || self
+                        .delivered_node(d)
+                        .is_some_and(|n| n.key.is_l0_macro_shell() && n.non_empty)
             } else {
-                self.delivered_non_empty_lod.contains(&d)
+                self.delivered_non_empty(d)
             }
         });
 

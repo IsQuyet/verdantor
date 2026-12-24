@@ -12,10 +12,10 @@ use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
     mesh_cache::L0GeometryStamp,
     streamer::{
-        L0NeighborSlots, ReadySyncL0Neighborhood, WorldEvent, WorldStreamer, distance_sq,
-        load_or_generate_chunk,
+        L0NeighborSlots, ReadySyncL0Neighborhood, WorldEvent, WorldStreamer,
+        delivery_key::{DeliveredNode, DeliveryKey},
+        distance_sq, load_or_generate_chunk,
     },
-    worldgen::TerrainFieldMode,
 };
 
 impl WorldStreamer {
@@ -26,7 +26,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(in crate::streamer) fn is_delivered(&self, lod: LodCoord) -> bool {
-        self.delivered[lod.level as usize].contains(&lod.coord)
+        self.delivered[lod.level as usize].contains_key(&lod.coord)
     }
 
     pub(in crate::streamer) fn find_delivered_ancestor(&self, lod: LodCoord) -> Option<LodCoord> {
@@ -45,26 +45,44 @@ impl WorldStreamer {
             .find_desired_ancestor(lod, self.config.max_lod)
     }
 
-    pub(in crate::streamer) fn insert_delivered(&mut self, lod: LodCoord) {
-        if self.delivered[lod.level as usize].insert(lod.coord) {
+    /// 唯一写入在屏 `delivered` 表的权威入口，同步维护 `empty_stale_refine_candidates` 与 `pending_spec_updates`。
+    pub(in crate::streamer) fn upsert_delivered(
+        &mut self,
+        lod: LodCoord,
+        node: DeliveredNode,
+    ) -> Option<DeliveredNode> {
+        debug_assert!(
+            (lod.level == 0) == !matches!(node.key, DeliveryKey::Coarse { .. }),
+            "DeliveryKey 变体必须与 LodCoord 层级一致: {lod:?} vs {:?}",
+            node.key
+        );
+        if lod.level > 0 {
+            if node.non_empty {
+                self.empty_stale_refine_candidates.remove(&lod);
+            } else if self.stale_delivered.contains(&lod) {
+                self.empty_stale_refine_candidates.insert(lod);
+                self.transitions.empty_retire_dirty = true;
+            }
+        }
+        let prev = self.delivered[lod.level as usize].insert(lod.coord, node);
+        if prev.is_none() {
             self.on_lod_delivered(lod);
         }
+        if lod.level > 0 {
+            let _ = self.sync_pending_spec_update(lod);
+        }
+        prev
     }
 
-    pub(in crate::streamer) fn remove_delivered(&mut self, lod: LodCoord) -> bool {
-        self.delivered_lod_modes.remove(&lod);
+    pub(in crate::streamer) fn remove_delivered(&mut self, lod: LodCoord) -> Option<DeliveredNode> {
         if lod.level > 0 {
-            self.delivered_lod_specs.remove(&lod);
-            self.delivered_non_empty_lod.remove(&lod);
             if self.pending_spec_updates.remove(&lod) {
                 self.coarsening_priorities_dirty = true;
             }
             self.empty_stale_refine_candidates.remove(&lod);
-        } else {
-            self.delivered_non_empty_l0_shell.remove(&lod.coord);
         }
         let removed = self.delivered[lod.level as usize].remove(&lod.coord);
-        if removed {
+        if removed.is_some() {
             self.on_lod_unloaded(lod);
         }
         removed
@@ -293,29 +311,21 @@ impl WorldStreamer {
         }
         let mut need_transition_flush = false;
         if self.lod_tree.contains_l0(coord) {
-            if !self.physics_l0_demand.contains_key(&coord) {
-                if self.is_l0_deep_interior_pruned(coord) {
+            let lod = LodCoord::l0(coord);
+            let target = self.desired_delivery_key(lod);
+            match target {
+                DeliveryKey::L0Pruned { .. } => {
                     return false;
                 }
-                if self.use_l0_macro_shell_mesh(coord) {
-                    let lod = LodCoord::l0(coord);
-                    let shell_mode = TerrainFieldMode::default_macro_shell();
-                    let already_shell = (self.delivered[0].contains(&coord)
-                        && self.delivered_lod_modes.get(&lod) == Some(&shell_mode))
-                        || (self.staged_meshes.contains_key(&lod)
-                            && self.staged_lod_modes.get(&lod) == Some(&shell_mode));
-                    if !already_shell {
-                        if let Some(geom) = self.mesh_cache.get_l0_shell(coord, shell_mode) {
+                DeliveryKey::L0MacroShell { field_mode } => {
+                    if !self.is_delivered_or_staged_matching(lod, target) {
+                        if let Some(geom) = self.mesh_cache.get_l0_shell(coord, field_mode) {
                             self.cancel_l0_mesh(coord);
                             self.in_flight_mesh.remove(&coord);
                             self.release_visual_full_l0_slot(coord);
-                            need_transition_flush |= self
-                                .deliver_l0_visual_event_in_mode(coord, shell_mode, geom, events);
-                        } else if !self
-                            .in_flight_mesh
-                            .get(&coord)
-                            .is_some_and(|m| m.field_mode == shell_mode)
-                        {
+                            need_transition_flush |=
+                                self.deliver_l0_visual_event_with_key(coord, target, geom, events);
+                        } else if !self.is_in_flight_key_current(lod) {
                             self.in_flight_mesh.remove(&coord);
                             self.needs_mesh.remove(&coord);
                             self.ready_mesh.insert(coord);
@@ -324,55 +334,47 @@ impl WorldStreamer {
                     self.wake_waiting_l0_meshes_for_data(coord);
                     return need_transition_flush;
                 }
-            }
-            let fault_degraded = self.neighborhood_faulted_mask(coord) != 0;
-            if !fault_degraded {
-                let expected = L0GeometryStamp::new(self.surface_input_rev(coord));
-                let slot_state = self.l0_geometries.get(&coord).map(|slot| {
-                    (
-                        slot.visual_held,
-                        slot.stamp == expected,
-                        Arc::clone(&slot.geometry),
-                        slot.stamp,
-                    )
-                });
-                match slot_state {
-                    Some((true, true, _, _)) => {}
-                    Some((false, true, geom, stamp)) => {
-                        self.cancel_l0_mesh(coord);
-                        self.in_flight_mesh.remove(&coord);
-                        self.fault_degraded_visual_revs.remove(&coord);
-                        let phys_held = self.physics_l0_demand.contains_key(&coord);
-                        self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
-                        need_transition_flush |= self.deliver_l0_visual_event(coord, geom, events);
-                    }
-                    _ => {
-                        let in_flight_matches = self.in_flight_mesh.get(&coord).is_some_and(|m| {
-                            m.input_rev == expected.input_rev && !m.fault_degraded
-                        });
-                        if !in_flight_matches {
+                DeliveryKey::L0Full { input_rev } => {
+                    let expected = L0GeometryStamp::new(input_rev);
+                    let slot_state = self.l0_geometries.get(&coord).map(|slot| {
+                        (
+                            slot.visual_held,
+                            slot.stamp == expected,
+                            Arc::clone(&slot.geometry),
+                            slot.stamp,
+                        )
+                    });
+                    match slot_state {
+                        Some((true, true, _, _))
+                            if self.is_delivered_or_staged_matching(lod, target) => {}
+                        Some((_, true, geom, stamp)) => {
+                            self.cancel_l0_mesh(coord);
                             self.in_flight_mesh.remove(&coord);
-                            self.schedule_l0_mesh(
-                                coord,
-                                self.physics_l0_demand.contains_key(&coord),
-                            );
+                            let phys_held = self.physics_l0_demand.contains_key(&coord);
+                            self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
+                            need_transition_flush |=
+                                self.deliver_l0_visual_event_with_key(coord, target, geom, events);
+                        }
+                        _ => {
+                            if !self.is_in_flight_key_current(lod) {
+                                self.in_flight_mesh.remove(&coord);
+                                self.schedule_l0_mesh(
+                                    coord,
+                                    self.physics_l0_demand.contains_key(&coord),
+                                );
+                            }
                         }
                     }
                 }
-            } else {
-                let current_rev = self.surface_input_rev(coord);
-                let already_delivered = self.fault_degraded_visual_revs.get(&coord)
-                    == Some(&current_rev)
-                    && (self.delivered[0].contains(&coord)
-                        || self.staged_meshes.contains_key(&LodCoord::l0(coord)));
-                let in_flight_matches = self
-                    .in_flight_mesh
-                    .get(&coord)
-                    .is_some_and(|m| m.input_rev == current_rev && m.fault_degraded);
-                if !already_delivered && !in_flight_matches {
-                    self.in_flight_mesh.remove(&coord);
-                    self.schedule_l0_mesh(coord, false);
+                DeliveryKey::L0FaultDegraded { .. } => {
+                    if !self.is_delivered_or_staged_matching(lod, target)
+                        && !self.is_in_flight_key_current(lod)
+                    {
+                        self.in_flight_mesh.remove(&coord);
+                        self.schedule_l0_mesh(coord, false);
+                    }
                 }
+                DeliveryKey::Coarse { .. } => unreachable!("L0 节点的 DeliveryKey 必为 L0 变体"),
             }
         }
         self.wake_waiting_l0_meshes_for_data(coord);
@@ -402,8 +404,6 @@ impl WorldStreamer {
         for (coord, reason) in newly_faulted {
             self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
             if self.is_desired(LodCoord::l0(coord)) {
-                self.fault_degraded_visual_revs
-                    .insert(coord, self.surface_input_rev(coord));
                 need_transition_flush |= self.deliver_l0_visual_degraded(
                     coord,
                     Arc::clone(&self.empty_geometry),
@@ -462,8 +462,6 @@ impl WorldStreamer {
         self.cancel_l0_mesh(coord);
         self.in_flight_mesh.remove(&coord);
         self.staged_meshes.remove(&LodCoord::l0(coord));
-        self.staged_lod_modes.remove(&LodCoord::l0(coord));
-        self.fault_degraded_visual_revs.remove(&coord);
         self.vdb_cold_retained.remove(&coord);
         if self.vdb_present.remove(&coord) {
             self.vdb
@@ -481,8 +479,6 @@ impl WorldStreamer {
             self.cleanup_faulted_physics_demand(nb);
             self.in_flight_mesh.remove(&nb);
             self.staged_meshes.remove(&LodCoord::l0(nb));
-            self.staged_lod_modes.remove(&LodCoord::l0(nb));
-            self.fault_degraded_visual_revs.remove(&nb);
             if self.lod_tree.contains_l0(nb) && !self.is_chunk_faulted(nb) {
                 requeued_gen |= self.schedule_l0_mesh_deferred(nb, false);
             } else {
@@ -588,22 +584,20 @@ impl WorldStreamer {
         self.cancel_l0_mesh(coord);
         self.in_flight_mesh.remove(&coord);
         let lod = LodCoord::l0(coord);
-        let visual_active = self.chunks.contains_key(&coord)
-            || self.is_desired(lod)
-            || self.delivered[0].contains(&coord);
+        let visual_active =
+            self.chunks.contains_key(&coord) || self.is_desired(lod) || self.is_delivered(lod);
         if !visual_active {
             return;
         }
-        let rev = self.surface_input_rev(coord);
-        if self.fault_degraded_visual_revs.get(&coord) == Some(&rev)
-            && (self.delivered[0].contains(&coord) || self.staged_meshes.contains_key(&lod))
-        {
+        let target = DeliveryKey::L0FaultDegraded {
+            input_rev: self.surface_input_rev(coord),
+        };
+        if self.is_delivered_or_staged_matching(lod, target) {
             return;
         }
-        self.fault_degraded_visual_revs.insert(coord, rev);
         let mut pending = std::mem::take(&mut self.pending_events);
         if self.deliver_l0_visual_degraded(coord, Arc::clone(&self.empty_geometry), &mut pending) {
-            self.flush_ready_transitions(&mut pending);
+            self.flush_ready_transitions_tracked(&mut pending, true);
         }
         self.pending_events = pending;
     }

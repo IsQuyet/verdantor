@@ -1,6 +1,8 @@
 //! 原子换挡簇释放状态机与闭环依赖收集。
 
-use mesher::TransitionSpec;
+use std::sync::Arc;
+
+use mesher::{SurfaceGeometry, TransitionSpec};
 
 use super::{
     ClusterAttempt, ClusterScratch, LocalReadiness, TransitionAction, geometry::opposite_face,
@@ -8,11 +10,25 @@ use super::{
 use crate::{
     lod::LodCoord,
     lod_tree::TRANSITION_FACE_DIRS,
-    streamer::{MeshSwapBatch, WorldEvent, WorldStreamer},
+    streamer::{
+        MeshSwapBatch, WorldEvent, WorldStreamer,
+        delivery_key::{
+            DeliveredNode, DeliveryKey, PendingSwapRollback, SwapInstallRollback,
+            SwapUnloadRollback,
+        },
+    },
 };
 
 impl WorldStreamer {
     pub(in crate::streamer) fn flush_ready_transitions(&mut self, events: &mut Vec<WorldEvent>) {
+        self.flush_ready_transitions_tracked(events, false);
+    }
+
+    pub(in crate::streamer) fn flush_ready_transitions_tracked(
+        &mut self,
+        events: &mut Vec<WorldEvent>,
+        record_rollback: bool,
+    ) {
         if self.staged_meshes.is_empty() && self.stale_delivered.is_empty() {
             self.transitions.clear_when_idle();
             return;
@@ -47,7 +63,7 @@ impl WorldStreamer {
                 if let Some(anc) = self.find_desired_ancestor(stale) {
                     if self.is_delivered(anc) {
                         self.remove_stale_delivered(stale);
-                        if self.remove_delivered(stale) {
+                        if self.remove_delivered(stale).is_some() {
                             self.push_mesh_unloaded_event(stale, events);
                             scratch.known_blocked.clear();
                             progressed = true;
@@ -58,7 +74,7 @@ impl WorldStreamer {
                         .mark_action_dirty(TransitionAction::Refine(stale));
                 } else {
                     self.remove_stale_delivered(stale);
-                    if self.remove_delivered(stale) {
+                    if self.remove_delivered(stale).is_some() {
                         self.push_mesh_unloaded_event(stale, events);
                         scratch.known_blocked.clear();
                         progressed = true;
@@ -71,29 +87,36 @@ impl WorldStreamer {
                     continue;
                 }
                 if !self.is_desired(lod) {
-                    self.staged_meshes.remove(&lod);
-                    self.staged_lod_specs.remove(&lod);
-                    self.staged_lod_modes.remove(&lod);
-                    self.staged_lod_refresh_revs.remove(&lod);
-                    if lod.level == 0 {
-                        self.release_visual_l0_geometry(lod.coord);
-                    }
+                    self.remove_staged_and_release_l0(lod);
                     continue;
                 }
-                if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
-                    self.staged_meshes.remove(&lod);
-                    self.staged_lod_modes.remove(&lod);
-                    self.release_visual_l0_geometry(lod.coord);
-                    if !self.is_chunk_faulted(lod.coord) {
-                        let prio = self.physics_l0_demand.contains_key(&lod.coord);
-                        let mut need_sort = false;
-                        if !self.chunks.contains_key(&lod.coord) {
-                            need_sort |= self.enqueue_gen(lod.coord, prio);
+                if !self.is_staged_current(lod) {
+                    self.remove_staged_and_release_l0(lod);
+                    if lod.level == 0 && !self.is_chunk_faulted(lod.coord) {
+                        let target = self.desired_delivery_key(lod);
+                        if matches!(target, DeliveryKey::L0Pruned { .. }) {
+                            self.reconcile_single_l0_field_mode(lod.coord, events);
+                        } else if !self.is_in_flight_key_current(lod) {
+                            let prio = self.physics_l0_demand.contains_key(&lod.coord);
+                            let mut need_sort = false;
+                            if !self.chunks.contains_key(&lod.coord) {
+                                need_sort |= self.enqueue_gen(lod.coord, prio);
+                            }
+                            if target.is_l0_macro_shell() {
+                                self.ready_mesh.insert(lod.coord);
+                            } else {
+                                need_sort |= self.schedule_l0_mesh_deferred(lod.coord, prio);
+                            }
+                            if need_sort {
+                                self.sort_pending_gen();
+                            }
                         }
-                        need_sort |= self.schedule_l0_mesh_deferred(lod.coord, prio);
-                        if need_sort {
-                            self.sort_pending_gen();
-                        }
+                    } else if lod.level > 0
+                        && !self.is_delivered_key_current(lod)
+                        && !self.is_in_flight_key_current(lod)
+                        && !self.pending_lod.contains(lod)
+                    {
+                        self.enqueue_pending_lod(lod, self.focus_chunk, true);
                     }
                     continue;
                 }
@@ -109,30 +132,12 @@ impl WorldStreamer {
                     self.transitions
                         .mark_action_dirty(TransitionAction::UpdateSpec(lod));
                 } else {
-                    let is_fresh_refresh = lod.level > 0
-                        && self.lod_overlay.has_refresh(lod)
-                        && self.is_staged_lod_content_current(lod);
-                    let staged_geom = self.staged_meshes.remove(&lod);
-                    self.staged_lod_specs.remove(&lod);
-                    let staged_mode = self.staged_lod_modes.remove(&lod);
-                    let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
-                    let is_fresh_mode_flip = lod.level > 0
-                        && staged_mode.is_some_and(|mode| {
-                            mode == self.desired_lod_field_mode(lod)
-                                && self.delivered_lod_modes.get(&lod) != Some(&mode)
-                        });
-                    if (is_fresh_refresh || is_fresh_mode_flip)
-                        && let Some(geom) = staged_geom
-                    {
-                        self.remove_stale_delivered(lod);
-                        if let Some(mode) = staged_mode {
-                            self.delivered_lod_modes.insert(lod, mode);
-                        }
-                        self.lod_overlay
-                            .complete_refresh_if_matches(lod, staged_refresh_rev);
-                        self.push_mesh_ready_event(lod, geom, events);
-                        self.unload_stale_descendants(lod, events);
-                        self.on_lod_refresh_completed(lod);
+                    let staged = self
+                        .staged_meshes
+                        .remove(&lod)
+                        .expect("方才已确认存在暂存网格");
+                    if !self.is_delivered_key_current(lod) {
+                        self.commit_direct_delivery(lod, staged.key, staged.geometry, events);
                         scratch.known_blocked.clear();
                         progressed = true;
                     }
@@ -144,7 +149,7 @@ impl WorldStreamer {
                 {
                     self.transitions.flush_action_checks += 1;
                 }
-                if self.try_release_cluster(act, &mut scratch, events) {
+                if self.try_release_cluster(act, &mut scratch, events, record_rollback) {
                     scratch.known_blocked.clear();
                     progressed = true;
                 }
@@ -166,6 +171,7 @@ impl WorldStreamer {
         root: TransitionAction,
         scratch: &mut ClusterScratch,
         events: &mut Vec<WorldEvent>,
+        record_rollback: bool,
     ) -> bool {
         let attempt = self.try_collect_ready_cluster(root, scratch);
         if attempt != ClusterAttempt::Ready {
@@ -173,54 +179,49 @@ impl WorldStreamer {
                 .record_failed_attempt(attempt, &scratch.blocked_waiter_edges);
             return false;
         }
-        let mut batch_events = Vec::new();
-        let mut unloaded_non_empty = Vec::new();
-        let mut unloaded_refreshes = Vec::new();
+        let mut install_entries: Vec<(LodCoord, Arc<SurfaceGeometry>, SwapInstallRollback)> =
+            Vec::new();
+        let mut unload_entries: Vec<(LodCoord, SwapUnloadRollback)> = Vec::new();
+
         for act in scratch.cluster.drain(..) {
             match act {
                 TransitionAction::Refine(anc) => {
-                    self.release_refinement_tracked(
-                        anc,
-                        &mut batch_events,
-                        &mut unloaded_non_empty,
-                        &mut unloaded_refreshes,
-                    );
+                    self.release_refinement_tracked(anc, &mut install_entries, &mut unload_entries);
                     self.transitions
                         .wake_action_waiters(TransitionAction::Refine(anc));
                 }
                 TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
-                    if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
-                        self.staged_meshes.remove(&lod);
-                        self.staged_lod_modes.remove(&lod);
-                        self.release_visual_l0_geometry(lod.coord);
+                    if !self.is_staged_current(lod) {
+                        self.remove_staged_and_release_l0(lod);
                         continue;
                     }
-                    if let Some(geom) = self.staged_meshes.remove(&lod) {
-                        let staged_spec = self.staged_lod_specs.remove(&lod);
-                        let staged_mode = self.staged_lod_modes.remove(&lod);
-                        let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
+                    if let Some(staged) = self.staged_meshes.remove(&lod) {
+                        let prev_delivered = self.delivered_node(lod).map(|delivered| {
+                            let refresh = (lod.level > 0)
+                                .then(|| self.lod_overlay.refresh_state(lod))
+                                .flatten();
+                            SwapUnloadRollback { delivered, refresh }
+                        });
                         self.remove_stale_delivered(lod);
-                        self.insert_delivered(lod);
-                        if let Some(spec) = staged_spec {
-                            self.delivered_lod_specs.insert(lod, spec);
-                            let _ = self.sync_pending_spec_update(lod);
-                        }
-                        if let Some(mode) = staged_mode {
-                            self.delivered_lod_modes.insert(lod, mode);
-                        }
+                        self.upsert_delivered(
+                            lod,
+                            DeliveredNode::new(staged.key, !staged.geometry.is_empty()),
+                        );
                         if lod.level > 0 {
                             self.lod_overlay
-                                .complete_refresh_if_matches(lod, staged_refresh_rev);
+                                .complete_refresh_if_matches(lod, staged.key.refresh_rev());
                             self.on_lod_refresh_completed(lod);
                         }
-                        self.push_mesh_ready_event(lod, geom, &mut batch_events);
+                        install_entries.push((
+                            lod,
+                            staged.geometry,
+                            SwapInstallRollback {
+                                key: staged.key,
+                                prev_delivered,
+                            },
+                        ));
                         if matches!(act, TransitionAction::Deliver(_)) {
-                            self.unload_stale_descendants_tracked(
-                                lod,
-                                &mut batch_events,
-                                &mut unloaded_non_empty,
-                                &mut unloaded_refreshes,
-                            );
+                            self.unload_stale_descendants_tracked(lod, &mut unload_entries);
                         }
                         self.transitions.wake_lod(lod);
                         self.transitions.wake_action_waiters(act);
@@ -228,26 +229,47 @@ impl WorldStreamer {
                 }
             }
         }
-        if batch_events.len() <= 1 {
-            events.extend(batch_events);
+
+        let total_events = install_entries.len() + unload_entries.len();
+        if total_events <= 1 {
+            for (coord, geometry, _) in install_entries {
+                self.push_mesh_ready_event(coord, geometry, events);
+            }
+            for (coord, _) in unload_entries {
+                events.push(WorldEvent::MeshUnloaded(coord));
+            }
         } else {
-            let mut install = Vec::new();
-            let mut unload = Vec::new();
-            for ev in batch_events {
-                match ev {
-                    WorldEvent::MeshReady { coord, geometry } => install.push((coord, geometry)),
-                    WorldEvent::MeshUnloaded(coord) => unload.push(coord),
-                    other => events.push(other),
+            let mut install = Vec::with_capacity(install_entries.len());
+            let mut unload = Vec::with_capacity(unload_entries.len());
+            let mut rollback_install = if record_rollback {
+                Vec::with_capacity(install_entries.len())
+            } else {
+                Vec::new()
+            };
+            let mut rollback_unload = if record_rollback {
+                Vec::with_capacity(unload_entries.len())
+            } else {
+                Vec::new()
+            };
+            for (coord, geometry, meta) in install_entries {
+                install.push((coord, geometry));
+                if record_rollback {
+                    rollback_install.push((coord, meta));
                 }
             }
-            if !install.is_empty() || !unload.is_empty() {
-                self.pending_swap_unloaded_non_empty
-                    .extend(unloaded_non_empty);
-                for (u, state) in unloaded_refreshes {
-                    self.pending_swap_unloaded_refreshes.insert(u, state);
+            for (coord, meta) in unload_entries {
+                unload.push(coord);
+                if record_rollback {
+                    rollback_unload.push((coord, meta));
                 }
-                events.push(WorldEvent::MeshSwap(MeshSwapBatch { install, unload }));
             }
+            if record_rollback {
+                self.pending_swap_rollbacks.push(PendingSwapRollback {
+                    unload: rollback_unload,
+                    install: rollback_install,
+                });
+            }
+            events.push(WorldEvent::MeshSwap(MeshSwapBatch { install, unload }));
         }
         true
     }
@@ -356,7 +378,7 @@ impl WorldStreamer {
         lod.level > 0
             && self.is_desired(lod)
             && self.is_delivered(lod)
-            && self.delivered_lod_specs.get(&lod) != Some(&self.lod_tree.transition_spec(lod))
+            && self.delivered_spec(lod) != Some(self.lod_tree.transition_spec(lod))
     }
 
     pub(in crate::streamer) fn for_each_desired_leaf(
@@ -373,14 +395,6 @@ impl WorldStreamer {
         }
         for child in node.children() {
             self.for_each_desired_leaf(child, f);
-        }
-    }
-
-    #[inline]
-    pub(in crate::streamer) fn is_staged_lod_content_current(&self, lod: LodCoord) -> bool {
-        match self.lod_overlay.refresh_rev(lod) {
-            None => true,
-            Some(rev) => self.staged_lod_refresh_revs.get(&lod) == Some(&rev),
         }
     }
 
@@ -402,17 +416,7 @@ impl WorldStreamer {
                 if let Some(anc) = self.find_delivered_ancestor(lod) {
                     return LocalReadiness::BlockedOnLod(anc);
                 }
-                if !self.staged_meshes.contains_key(&lod) {
-                    return LocalReadiness::BlockedOnLod(lod);
-                }
-                let ready = if lod.level == 0 {
-                    self.is_staged_l0_valid(lod.coord)
-                } else {
-                    self.is_staged_lod_content_current(lod)
-                        && self.staged_lod_specs.get(&lod).copied()
-                            == Some(self.lod_tree.transition_spec(lod))
-                };
-                if ready {
+                if self.is_staged_current(lod) {
                     LocalReadiness::Ready
                 } else {
                     LocalReadiness::BlockedOnLod(lod)
@@ -422,11 +426,7 @@ impl WorldStreamer {
                 if !self.needs_delivered_spec_update(lod) {
                     return LocalReadiness::Irrelevant;
                 }
-                let ready = self.is_staged_lod_content_current(lod)
-                    && self.staged_meshes.contains_key(&lod)
-                    && self.staged_lod_specs.get(&lod).copied()
-                        == Some(self.lod_tree.transition_spec(lod));
-                if ready {
+                if self.is_staged_current(lod) {
                     LocalReadiness::Ready
                 } else {
                     LocalReadiness::BlockedOnLod(lod)
@@ -453,11 +453,7 @@ impl WorldStreamer {
                 }
             }
             TransitionAction::UpdateSpec(lod) => {
-                let old_spec = self
-                    .delivered_lod_specs
-                    .get(&lod)
-                    .copied()
-                    .unwrap_or(TransitionSpec::NONE);
+                let old_spec = self.delivered_spec(lod).unwrap_or(TransitionSpec::NONE);
                 let new_spec = self.lod_tree.transition_spec(lod);
                 for (face, dir) in TRANSITION_FACE_DIRS {
                     let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) else {
@@ -537,11 +533,7 @@ impl WorldStreamer {
             if !self.needs_delivered_spec_update(nb) {
                 return;
             }
-            let delivered_spec = self
-                .delivered_lod_specs
-                .get(&nb)
-                .copied()
-                .unwrap_or(TransitionSpec::NONE);
+            let delivered_spec = self.delivered_spec(nb).unwrap_or(TransitionSpec::NONE);
             let desired_spec = self.lod_tree.transition_spec(nb);
             if (delivered_spec.faces & opp_face.bit()) != (desired_spec.faces & opp_face.bit())
                 || delivered_spec.neighbor_faces[opp_face.index()]

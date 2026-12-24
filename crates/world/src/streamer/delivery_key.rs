@@ -1,0 +1,431 @@
+//! 节点视觉交付版本键（`DeliveryKey`）与单一权威对账判定。
+//!
+//! # Why / Purpose
+//! 取代原先分散在 `WorldStreamer` 中的多张平行 `HashMap`/`HashSet`（`delivered_lod_specs`、
+//! `delivered_lod_modes`、`delivered_non_empty_lod`、`delivered_non_empty_l0_shell`、
+//! `pruned_visual_l0`、`fault_degraded_visual_revs`、`staged_lod_specs`、`staged_lod_modes`、
+//! `staged_lod_refresh_revs` 及回滚附表），将每个节点（视觉 `L0` 或粗尺度 `L1..=L4`）的有效视觉版本
+//! 收束为不可分割的 [`DeliveryKey`]，使调度、原子换挡放行/回滚、编辑同步折叠与空间探针共用
+//! 同一份目标键计算与匹配条件，从数据结构上消除状态失步与漏清。
+
+use std::sync::Arc;
+
+use mesher::{SurfaceGeometry, TransitionSpec};
+use voxel::ChunkCoord;
+
+use super::{MeshSwapBatch, WorldStreamer};
+use crate::{
+    lod::LodCoord, lod_overlay::LodRefreshState, mesh_cache::L0GeometryStamp,
+    worldgen::TerrainFieldMode,
+};
+
+/// 单个 LOD 节点（视觉 `L0` 或粗尺度 `L1..=L4`）的不可分割视觉交付版本键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::streamer) enum DeliveryKey {
+    /// 视觉 `L0` 深腹剪枝纯视觉跳过态（零生成、零构网、零碰撞槽，恒定空网格）。
+    L0Pruned { field_mode: TerrainFieldMode },
+    /// 视觉 `L0` 远景宏壳纯表壳构网态（无 3×3×3 供给闭包，不入共享碰撞槽）。
+    L0MacroShell { field_mode: TerrainFieldMode },
+    /// 视觉 `L0` 完整 `3×3×3` 健康权威邻域共享几何态（与 `l0_geometries` / `WorldCollider` 同步）。
+    L0Full { input_rev: u64 },
+    /// 视觉 `L0` 自身故障或邻域故障降级视觉态（绝不入 `l0_geometries` / `WorldCollider` / `mesh_cache`）。
+    L0FaultDegraded { input_rev: u64 },
+    /// 粗尺度节点（`L1..=L4`）的完整交付键：场求值域、过渡面规格与内容刷新版本不可分割。
+    Coarse {
+        field_mode: TerrainFieldMode,
+        spec: TransitionSpec,
+        refresh_rev: Option<u64>,
+    },
+}
+
+impl DeliveryKey {
+    #[inline]
+    pub(in crate::streamer) const fn coarse(
+        field_mode: TerrainFieldMode,
+        spec: TransitionSpec,
+        refresh_rev: Option<u64>,
+    ) -> Self {
+        Self::Coarse {
+            field_mode,
+            spec,
+            refresh_rev,
+        }
+    }
+
+    /// 规范化为写入 `delivered` 表的在屏交付键（粗节点完成交付时会同步消费对应 `refresh_rev`，
+    /// 因此在屏键统一记录 `refresh_rev: None`；若后续产生新刷新，目标键带 `Some(new_rev)` 自动失配）。
+    #[inline]
+    pub(in crate::streamer) const fn for_delivered(self) -> Self {
+        match self {
+            Self::Coarse {
+                field_mode, spec, ..
+            } => Self::Coarse {
+                field_mode,
+                spec,
+                refresh_rev: None,
+            },
+            other => other,
+        }
+    }
+
+    /// 全系统唯一交付键匹配判定（共用覆盖 `delivered`、`staged`、`in_flight` 与回滚条目）：
+    /// - 粗节点要求场求值域与过渡面规格逐位一致，且若目标存在未决刷新 `Some(rev)` 则必须精确命中该版本；
+    /// - 视觉 `L0` 节点要求变体（剪枝/宏壳/完整/故障降级）及其场模式或输入版本号完全一致。
+    #[inline]
+    pub(in crate::streamer) fn satisfies(self, target: Self) -> bool {
+        match (self, target) {
+            (
+                Self::Coarse {
+                    field_mode: actual_mode,
+                    spec: actual_spec,
+                    refresh_rev: actual_rev,
+                },
+                Self::Coarse {
+                    field_mode: target_mode,
+                    spec: target_spec,
+                    refresh_rev: target_rev,
+                },
+            ) => {
+                actual_mode == target_mode
+                    && actual_spec == target_spec
+                    && (target_rev.is_none() || actual_rev == target_rev)
+            }
+            _ => self == target,
+        }
+    }
+
+    #[inline]
+    pub(in crate::streamer) const fn field_mode(self) -> TerrainFieldMode {
+        match self {
+            Self::L0Pruned { field_mode }
+            | Self::L0MacroShell { field_mode }
+            | Self::Coarse { field_mode, .. } => field_mode,
+            Self::L0Full { .. } | Self::L0FaultDegraded { .. } => TerrainFieldMode::Full,
+        }
+    }
+
+    #[inline]
+    pub(in crate::streamer) const fn coarse_spec(self) -> Option<TransitionSpec> {
+        match self {
+            Self::Coarse { spec, .. } => Some(spec),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(in crate::streamer) const fn refresh_rev(self) -> Option<u64> {
+        match self {
+            Self::Coarse { refresh_rev, .. } => refresh_rev,
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(in crate::streamer) const fn is_l0_pruned(self) -> bool {
+        matches!(self, Self::L0Pruned { .. })
+    }
+
+    #[inline]
+    pub(in crate::streamer) const fn is_l0_macro_shell(self) -> bool {
+        matches!(self, Self::L0MacroShell { .. })
+    }
+
+    #[inline]
+    pub(in crate::streamer) const fn is_l0_fault_degraded(self) -> bool {
+        matches!(self, Self::L0FaultDegraded { .. })
+    }
+
+    #[inline]
+    pub(in crate::streamer) const fn with_coarse_field_mode(
+        self,
+        field_mode: TerrainFieldMode,
+    ) -> Self {
+        match self {
+            Self::Coarse {
+                spec, refresh_rev, ..
+            } => Self::Coarse {
+                field_mode,
+                spec,
+                refresh_rev,
+            },
+            other => other,
+        }
+    }
+
+    #[inline]
+    pub(in crate::streamer) const fn with_coarse_spec_and_mode(
+        self,
+        spec: TransitionSpec,
+        field_mode: TerrainFieldMode,
+    ) -> Self {
+        match self {
+            Self::Coarse { refresh_rev, .. } => Self::Coarse {
+                field_mode,
+                spec,
+                refresh_rev,
+            },
+            other => other,
+        }
+    }
+}
+
+/// 单个已在屏（`delivered`）节点的权威视觉状态条目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::streamer) struct DeliveredNode {
+    pub(in crate::streamer) key: DeliveryKey,
+    pub(in crate::streamer) non_empty: bool,
+}
+
+impl DeliveredNode {
+    #[inline]
+    pub(in crate::streamer) const fn new(key: DeliveryKey, non_empty: bool) -> Self {
+        Self {
+            key: key.for_delivered(),
+            non_empty,
+        }
+    }
+}
+
+/// 单个等待原子换挡栅栏（`staged_meshes`）的暂存网格条目（网格与完整交付键不可分割）。
+#[derive(Debug, Clone)]
+pub(in crate::streamer) struct StagedNode {
+    pub(in crate::streamer) geometry: Arc<SurfaceGeometry>,
+    pub(in crate::streamer) key: DeliveryKey,
+}
+
+/// `MeshSwap` 卸载或覆盖原在屏节点时的完整交付前快照，供未发出批次原样回滚。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::streamer) struct SwapUnloadRollback {
+    pub(in crate::streamer) delivered: DeliveredNode,
+    pub(in crate::streamer) refresh: Option<LodRefreshState>,
+}
+
+/// `MeshSwap` 安装项的完整构建交付键，以及（若是原地更新，如 `UpdateSpec`）覆盖前的旧在屏快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::streamer) struct SwapInstallRollback {
+    pub(in crate::streamer) key: DeliveryKey,
+    pub(in crate::streamer) prev_delivered: Option<SwapUnloadRollback>,
+}
+
+/// 单笔滞留在 `pending_events` 中尚未发给客户端的 `MeshSwap` 的完整回滚记录。
+#[derive(Debug, Clone)]
+pub(in crate::streamer) struct PendingSwapRollback {
+    pub(in crate::streamer) unload: Vec<(LodCoord, SwapUnloadRollback)>,
+    pub(in crate::streamer) install: Vec<(LodCoord, SwapInstallRollback)>,
+}
+
+impl PendingSwapRollback {
+    pub(in crate::streamer) fn matches_batch(&self, batch: &MeshSwapBatch) -> bool {
+        self.unload.len() == batch.unload.len()
+            && self.install.len() == batch.install.len()
+            && self
+                .unload
+                .iter()
+                .zip(&batch.unload)
+                .all(|((a, _), b)| a == b)
+            && self
+                .install
+                .iter()
+                .zip(&batch.install)
+                .all(|((a, _), (b, _))| a == b)
+    }
+}
+
+impl WorldStreamer {
+    /// 全系统唯一权威的目标交付键计算入口：调度、过渡放行/回滚、编辑折叠与探针共用同一定义。
+    #[inline]
+    pub(in crate::streamer) fn desired_delivery_key(&self, lod: LodCoord) -> DeliveryKey {
+        if lod.level == 0 {
+            let coord = lod.coord;
+            if self.neighborhood_faulted_mask(coord) != 0 {
+                return DeliveryKey::L0FaultDegraded {
+                    input_rev: self.surface_input_rev(coord),
+                };
+            }
+            if self.is_l0_deep_interior_pruned(coord) {
+                return DeliveryKey::L0Pruned {
+                    field_mode: TerrainFieldMode::default_macro_shell(),
+                };
+            }
+            if self.use_l0_macro_shell_mesh(coord) {
+                return DeliveryKey::L0MacroShell {
+                    field_mode: TerrainFieldMode::default_macro_shell(),
+                };
+            }
+            DeliveryKey::L0Full {
+                input_rev: self.surface_input_rev(coord),
+            }
+        } else {
+            DeliveryKey::coarse(
+                self.desired_lod_field_mode(lod),
+                self.lod_tree.transition_spec(lod),
+                self.lod_overlay.refresh_rev(lod),
+            )
+        }
+    }
+
+    #[inline]
+    pub(in crate::streamer) fn delivered_node(&self, lod: LodCoord) -> Option<DeliveredNode> {
+        self.delivered[lod.level as usize].get(&lod.coord).copied()
+    }
+
+    #[inline]
+    pub(in crate::streamer) fn delivered_key(&self, lod: LodCoord) -> Option<DeliveryKey> {
+        self.delivered_node(lod).map(|n| n.key)
+    }
+
+    #[inline]
+    pub(in crate::streamer) fn delivered_spec(&self, lod: LodCoord) -> Option<TransitionSpec> {
+        self.delivered_key(lod).and_then(DeliveryKey::coarse_spec)
+    }
+
+    #[inline]
+    pub(in crate::streamer) fn delivered_field_mode(
+        &self,
+        lod: LodCoord,
+    ) -> Option<TerrainFieldMode> {
+        self.delivered_key(lod).map(DeliveryKey::field_mode)
+    }
+
+    #[inline]
+    pub(in crate::streamer) fn delivered_non_empty(&self, lod: LodCoord) -> bool {
+        self.delivered_node(lod).is_some_and(|n| n.non_empty)
+    }
+
+    #[inline]
+    pub(in crate::streamer) fn staged_key(&self, lod: LodCoord) -> Option<DeliveryKey> {
+        self.staged_meshes.get(&lod).map(|s| s.key)
+    }
+
+    #[inline]
+    pub(in crate::streamer) fn in_flight_key(&self, lod: LodCoord) -> Option<DeliveryKey> {
+        if lod.level == 0 {
+            self.in_flight_mesh.get(&lod.coord).map(|m| m.key)
+        } else {
+            self.in_flight_lod.get(&lod).map(|m| m.key)
+        }
+    }
+
+    /// 校验 `L0Full` 交付键在共享几何槽位中仍有完整未过期印记支撑（其他变体不依赖共享槽位）。
+    #[inline]
+    pub(in crate::streamer) fn is_key_backed(&self, lod: LodCoord, key: DeliveryKey) -> bool {
+        match key {
+            DeliveryKey::L0Full { input_rev } => self
+                .l0_geometries
+                .get(&lod.coord)
+                .is_some_and(|slot| slot.stamp == L0GeometryStamp::new(input_rev)),
+            _ => true,
+        }
+    }
+
+    /// 判定节点已在屏的交付键是否严格满足当前目标键（含 `L0Full` 共享槽印记校验）。
+    #[inline]
+    pub(in crate::streamer) fn is_delivered_key_current(&self, lod: LodCoord) -> bool {
+        let target = self.desired_delivery_key(lod);
+        self.delivered_key(lod)
+            .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k))
+    }
+
+    /// 判定节点暂存网格的交付键是否严格满足当前目标键（含 `L0Full` 共享槽印记校验）。
+    #[inline]
+    pub(in crate::streamer) fn is_staged_key_current(&self, lod: LodCoord) -> bool {
+        let target = self.desired_delivery_key(lod);
+        self.staged_key(lod)
+            .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k))
+    }
+
+    /// 统一放行校验：暂存网格不仅交付键匹配当前目标，且非剪枝 `L0` 不存在排队/在途重算。
+    #[inline]
+    pub(in crate::streamer) fn is_staged_current(&self, lod: LodCoord) -> bool {
+        let Some(staged_key) = self.staged_key(lod) else {
+            return false;
+        };
+        let target = self.desired_delivery_key(lod);
+        if !staged_key.satisfies(target) || !self.is_key_backed(lod, staged_key) {
+            return false;
+        }
+        if lod.level == 0 && !staged_key.is_l0_pruned() {
+            let coord = lod.coord;
+            !self.needs_mesh.contains(&coord)
+                && !self.ready_mesh.contains(&coord)
+                && !self.in_flight_mesh.contains_key(&coord)
+        } else {
+            true
+        }
+    }
+
+    /// 判定节点后台在途构网任务是否严格匹配当前目标交付键。
+    #[inline]
+    pub(in crate::streamer) fn is_in_flight_key_current(&self, lod: LodCoord) -> bool {
+        let target = self.desired_delivery_key(lod);
+        self.in_flight_key(lod).is_some_and(|k| k.satisfies(target))
+    }
+
+    /// 判定节点是否已在屏或暂存中持有满足 `target` 的有效视觉版本。
+    #[inline]
+    pub(in crate::streamer) fn is_delivered_or_staged_matching(
+        &self,
+        lod: LodCoord,
+        target: DeliveryKey,
+    ) -> bool {
+        let delivered_ok = self
+            .delivered_key(lod)
+            .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k));
+        let staged_ok = self
+            .staged_key(lod)
+            .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k));
+        delivered_ok || staged_ok
+    }
+
+    /// 判定视觉 `L0` 节点当前是否以深腹剪枝纯视觉跳过态驻留在已交付或暂存表中。
+    #[inline]
+    pub(in crate::streamer) fn is_l0_pruned_visual(&self, coord: ChunkCoord) -> bool {
+        let lod = LodCoord::l0(coord);
+        self.delivered_key(lod)
+            .is_some_and(DeliveryKey::is_l0_pruned)
+            || self.staged_key(lod).is_some_and(DeliveryKey::is_l0_pruned)
+    }
+
+    /// 原地晋升无深洞粗节点在 `delivered` / `staged` 中的场求值域（几何逐位一致，零重建）。
+    /// 若暂存节点因本次晋升变为当前有效，返回 `true` 以便调用方唤醒过渡放行。
+    pub(in crate::streamer) fn promote_coarse_field_mode(
+        &mut self,
+        lod: LodCoord,
+        desired_mode: TerrainFieldMode,
+    ) -> bool {
+        debug_assert!(lod.level > 0);
+        if let Some(node) = self.delivered[lod.level as usize].get_mut(&lod.coord) {
+            node.key = node.key.with_coarse_field_mode(desired_mode);
+        }
+        let mut staged_promoted = false;
+        if let Some(staged) = self.staged_meshes.get_mut(&lod)
+            && staged.key.field_mode() != desired_mode
+        {
+            staged.key = staged.key.with_coarse_field_mode(desired_mode);
+            staged_promoted = true;
+        }
+        staged_promoted
+    }
+
+    #[inline]
+    pub(in crate::streamer) fn remove_staged_and_release_l0(&mut self, lod: LodCoord) {
+        if self.staged_meshes.remove(&lod).is_some() && lod.level == 0 {
+            self.release_visual_l0_geometry(lod.coord);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::streamer) fn delivered_coarse_specs(
+        &self,
+    ) -> std::collections::HashMap<LodCoord, TransitionSpec> {
+        let mut out = std::collections::HashMap::new();
+        for (lvl, map) in self.delivered.iter().enumerate().skip(1) {
+            for (&coord, node) in map {
+                if let Some(spec) = node.key.coarse_spec() {
+                    out.insert(LodCoord::new(lvl as u8, coord), spec);
+                }
+            }
+        }
+        out
+    }
+}

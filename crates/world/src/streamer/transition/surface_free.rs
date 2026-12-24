@@ -18,16 +18,20 @@ use super::{
 };
 #[cfg(test)]
 use crate::lod::MAX_LOD_LEVEL;
+#[cfg(test)]
+use crate::streamer::delivery_key::DeliveryKey;
 use crate::{
     lod::LodCoord,
-    lod_overlay::LodRefreshState,
     lod_tree::TRANSITION_FACE_DIRS,
-    streamer::{WorldEvent, WorldStreamer},
+    streamer::{
+        WorldEvent, WorldStreamer,
+        delivery_key::{DeliveredNode, SwapInstallRollback, SwapUnloadRollback},
+    },
 };
 
 impl WorldStreamer {
     /// 对增量脏队列 `dirty_spec_promote` 中受影响共享面及棱角全处于权威均匀无表面态的粗节点，
-    /// 原位零拷贝晋升 `delivered_lod_specs`，消除每帧全表扫描 `delivered_lod_specs` 的常驻开销。
+    /// 原位零拷贝晋升已交付 `DeliveryKey`，消除每帧全表扫描。
     pub(super) fn promote_dirty_surface_free_delivered_specs(&mut self) -> bool {
         let mut promoted = false;
         while let Some(lod) = self.transitions.pop_spec_promote() {
@@ -43,7 +47,7 @@ impl WorldStreamer {
                 continue;
             }
             let new_spec = self.lod_tree.transition_spec(lod);
-            if self.delivered_lod_specs.get(&lod) == Some(&new_spec) {
+            if self.delivered_spec(lod) == Some(new_spec) {
                 self.pending_spec_updates.remove(&lod);
                 continue;
             }
@@ -64,7 +68,10 @@ impl WorldStreamer {
         {
             return false;
         }
-        let Some(&old_spec) = self.delivered_lod_specs.get(&lod) else {
+        let Some(old_key) = self.delivered_key(lod) else {
+            return false;
+        };
+        let Some(old_spec) = old_key.coarse_spec() else {
             return false;
         };
         if old_spec == new_spec {
@@ -88,23 +95,21 @@ impl WorldStreamer {
             return false;
         }
         let desired_mode = self.desired_lod_field_mode(lod);
-        if self.delivered_lod_modes.get(&lod) != Some(&desired_mode) {
-            if self.generator.may_have_deep_caves_beyond_mouth(
+        if old_key.field_mode() != desired_mode
+            && self.generator.may_have_deep_caves_beyond_mouth(
                 lod,
                 crate::worldgen::DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
-            ) {
-                return false;
-            }
-            self.delivered_lod_modes.insert(lod, desired_mode);
+            )
+        {
+            return false;
         }
-        self.delivered_lod_specs.insert(lod, new_spec);
+        if let Some(entry) = self.delivered[lod.level as usize].get_mut(&lod.coord) {
+            entry.key = entry.key.with_coarse_spec_and_mode(new_spec, desired_mode);
+        }
         if self.pending_spec_updates.remove(&lod) {
             self.coarsening_priorities_dirty = true;
         }
         self.staged_meshes.remove(&lod);
-        self.staged_lod_specs.remove(&lod);
-        self.staged_lod_modes.remove(&lod);
-        self.staged_lod_refresh_revs.remove(&lod);
         self.in_flight_lod.remove(&lod);
         self.pending_lod.remove(lod);
         self.transitions.wake_lod(lod);
@@ -130,9 +135,7 @@ impl WorldStreamer {
             .empty_stale_refine_candidates
             .iter()
             .copied()
-            .filter(|&anc| {
-                self.is_eligible_refine(anc) && !self.delivered_non_empty_lod.contains(&anc)
-            })
+            .filter(|&anc| self.is_eligible_refine(anc) && !self.delivered_non_empty(anc))
             .collect();
         if candidates.is_empty() {
             return false;
@@ -158,7 +161,7 @@ impl WorldStreamer {
         let mut progressed = false;
         for anc in retired {
             self.remove_stale_delivered(anc);
-            if self.remove_delivered(anc) {
+            if self.remove_delivered(anc).is_some() {
                 self.push_mesh_unloaded_event(anc, events);
                 let mut staged_leaves = Vec::new();
                 self.for_each_desired_leaf(anc, &mut |leaf| {
@@ -267,11 +270,11 @@ impl WorldStreamer {
         if !self.needs_delivered_spec_update(nb) {
             return true;
         }
-        let Some(&old_spec) = self.delivered_lod_specs.get(&nb) else {
+        let Some(old_spec) = self.delivered_spec(nb) else {
             return false;
         };
         let new_spec = self.lod_tree.transition_spec(nb);
-        if self.delivered_non_empty_lod.contains(&nb) {
+        if self.delivered_non_empty(nb) {
             let changed_faces = old_spec.faces ^ new_spec.faces;
             if changed_faces != 0 && self.lod_overlay.has_refresh_on_face(nb, changed_faces) {
                 return false;
@@ -313,14 +316,14 @@ impl WorldStreamer {
         if nb.level == 0 || !self.needs_delivered_spec_update(nb) {
             return true;
         }
-        let Some(&old_spec) = self.delivered_lod_specs.get(&nb) else {
+        let Some(old_spec) = self.delivered_spec(nb) else {
             return false;
         };
         let new_spec = self.lod_tree.transition_spec(nb);
         if old_spec == new_spec {
             return true;
         }
-        let non_empty_on_screen = self.delivered_non_empty_lod.contains(&nb);
+        let non_empty_on_screen = self.delivered_non_empty(nb);
         if ((old_spec.faces ^ new_spec.faces) & face.bit()) != 0 {
             if non_empty_on_screen && self.lod_overlay.has_refresh_on_face(nb, face.bit()) {
                 return false;
@@ -388,7 +391,7 @@ impl WorldStreamer {
         if nb.level == 0 || !self.needs_delivered_spec_update(nb) {
             return true;
         }
-        let Some(&old_spec) = self.delivered_lod_specs.get(&nb) else {
+        let Some(old_spec) = self.delivered_spec(nb) else {
             return false;
         };
         let new_spec = self.lod_tree.transition_spec(nb);
@@ -410,7 +413,7 @@ impl WorldStreamer {
             & active_faces)
             != 0;
         if (edge_a_changed || edge_b_changed)
-            && self.delivered_non_empty_lod.contains(&nb)
+            && self.delivered_non_empty(nb)
             && self
                 .lod_overlay
                 .has_refresh_on_edge(nb, transition_edge_bit(face_a, face_b))
@@ -627,73 +630,66 @@ impl WorldStreamer {
     pub(super) fn release_refinement_tracked(
         &mut self,
         anc: LodCoord,
-        events: &mut Vec<WorldEvent>,
-        unloaded_non_empty: &mut Vec<LodCoord>,
-        unloaded_refreshes: &mut Vec<(LodCoord, LodRefreshState)>,
+        install_entries: &mut Vec<(LodCoord, Arc<SurfaceGeometry>, SwapInstallRollback)>,
+        unload_entries: &mut Vec<(LodCoord, SwapUnloadRollback)>,
     ) {
-        self.release_staged_descendants_tracked(
-            anc,
-            events,
-            unloaded_non_empty,
-            unloaded_refreshes,
-        );
+        self.release_staged_descendants_tracked(anc, install_entries, unload_entries);
         self.remove_stale_delivered(anc);
-        let was_non_empty = anc.level > 0 && self.delivered_non_empty_lod.contains(&anc);
-        let prev_refresh = if anc.level > 0 {
-            self.lod_overlay.refresh_state(anc)
-        } else {
-            None
-        };
-        if self.remove_delivered(anc) {
-            if was_non_empty {
-                unloaded_non_empty.push(anc);
+        let prev_refresh = (anc.level > 0)
+            .then(|| self.lod_overlay.refresh_state(anc))
+            .flatten();
+        if let Some(prev_delivered) = self.remove_delivered(anc) {
+            self.release_unloaded_l0(anc);
+            if anc.level > 0 {
+                self.lod_overlay.clear_refresh(anc);
             }
-            if let Some(state) = prev_refresh {
-                unloaded_refreshes.push((anc, state));
-            }
-            self.push_mesh_unloaded_event(anc, events);
+            unload_entries.push((
+                anc,
+                SwapUnloadRollback {
+                    delivered: prev_delivered,
+                    refresh: prev_refresh,
+                },
+            ));
         }
     }
 
     pub(super) fn release_staged_descendants_tracked(
         &mut self,
         lod: LodCoord,
-        events: &mut Vec<WorldEvent>,
-        unloaded_non_empty: &mut Vec<LodCoord>,
-        unloaded_refreshes: &mut Vec<(LodCoord, LodRefreshState)>,
+        install_entries: &mut Vec<(LodCoord, Arc<SurfaceGeometry>, SwapInstallRollback)>,
+        unload_entries: &mut Vec<(LodCoord, SwapUnloadRollback)>,
     ) {
         if self.is_desired(lod) {
-            if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
-                self.staged_meshes.remove(&lod);
-                self.staged_lod_modes.remove(&lod);
-                self.release_visual_l0_geometry(lod.coord);
+            if !self.is_staged_current(lod) {
+                self.remove_staged_and_release_l0(lod);
                 return;
             }
-            if let Some(geom) = self.staged_meshes.remove(&lod) {
-                let staged_spec = self.staged_lod_specs.remove(&lod);
-                let staged_mode = self.staged_lod_modes.remove(&lod);
-                let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
+            if let Some(staged) = self.staged_meshes.remove(&lod) {
+                let prev_delivered = self.delivered_node(lod).map(|delivered| {
+                    let refresh = (lod.level > 0)
+                        .then(|| self.lod_overlay.refresh_state(lod))
+                        .flatten();
+                    SwapUnloadRollback { delivered, refresh }
+                });
                 self.remove_stale_delivered(lod);
-                self.insert_delivered(lod);
-                if let Some(spec) = staged_spec {
-                    self.delivered_lod_specs.insert(lod, spec);
-                    let _ = self.sync_pending_spec_update(lod);
-                }
-                if let Some(mode) = staged_mode {
-                    self.delivered_lod_modes.insert(lod, mode);
-                }
+                self.upsert_delivered(
+                    lod,
+                    DeliveredNode::new(staged.key, !staged.geometry.is_empty()),
+                );
                 if lod.level > 0 {
                     self.lod_overlay
-                        .complete_refresh_if_matches(lod, staged_refresh_rev);
+                        .complete_refresh_if_matches(lod, staged.key.refresh_rev());
                     self.on_lod_refresh_completed(lod);
                 }
-                self.push_mesh_ready_event(lod, geom, events);
-                self.unload_stale_descendants_tracked(
+                install_entries.push((
                     lod,
-                    events,
-                    unloaded_non_empty,
-                    unloaded_refreshes,
-                );
+                    staged.geometry,
+                    SwapInstallRollback {
+                        key: staged.key,
+                        prev_delivered,
+                    },
+                ));
+                self.unload_stale_descendants_tracked(lod, unload_entries);
                 self.transitions
                     .wake_action_waiters(TransitionAction::Deliver(lod));
             }
@@ -703,12 +699,7 @@ impl WorldStreamer {
             return;
         }
         for child in lod.children() {
-            self.release_staged_descendants_tracked(
-                child,
-                events,
-                unloaded_non_empty,
-                unloaded_refreshes,
-            );
+            self.release_staged_descendants_tracked(child, install_entries, unload_entries);
         }
     }
 
@@ -717,17 +708,17 @@ impl WorldStreamer {
         anc: LodCoord,
         events: &mut Vec<WorldEvent>,
     ) {
-        let mut ignored = Vec::new();
-        let mut ignored_refreshes = Vec::new();
-        self.unload_stale_descendants_tracked(anc, events, &mut ignored, &mut ignored_refreshes);
+        let mut unload_entries = Vec::new();
+        self.unload_stale_descendants_tracked(anc, &mut unload_entries);
+        for (coord, _) in unload_entries {
+            events.push(WorldEvent::MeshUnloaded(coord));
+        }
     }
 
     pub(super) fn unload_stale_descendants_tracked(
         &mut self,
         anc: LodCoord,
-        events: &mut Vec<WorldEvent>,
-        unloaded_non_empty: &mut Vec<LodCoord>,
-        unloaded_refreshes: &mut Vec<(LodCoord, LodRefreshState)>,
+        unload_entries: &mut Vec<(LodCoord, SwapUnloadRollback)>,
     ) {
         if anc.level == 0 || self.stale_ancestor_count(anc) == 0 {
             return;
@@ -736,20 +727,21 @@ impl WorldStreamer {
         self.collect_stale_descendants_under(anc, &mut descendants);
         for d in descendants {
             self.remove_stale_delivered(d);
-            let was_non_empty = d.level > 0 && self.delivered_non_empty_lod.contains(&d);
-            let prev_refresh = if d.level > 0 {
-                self.lod_overlay.refresh_state(d)
-            } else {
-                None
-            };
-            if self.remove_delivered(d) {
-                if was_non_empty {
-                    unloaded_non_empty.push(d);
+            let prev_refresh = (d.level > 0)
+                .then(|| self.lod_overlay.refresh_state(d))
+                .flatten();
+            if let Some(prev_delivered) = self.remove_delivered(d) {
+                self.release_unloaded_l0(d);
+                if d.level > 0 {
+                    self.lod_overlay.clear_refresh(d);
                 }
-                if let Some(state) = prev_refresh {
-                    unloaded_refreshes.push((d, state));
-                }
-                self.push_mesh_unloaded_event(d, events);
+                unload_entries.push((
+                    d,
+                    SwapUnloadRollback {
+                        delivered: prev_delivered,
+                        refresh: prev_refresh,
+                    },
+                ));
             }
         }
     }
@@ -774,26 +766,6 @@ impl WorldStreamer {
         geom: Arc<SurfaceGeometry>,
         events: &mut Vec<WorldEvent>,
     ) {
-        if lod.level > 0 {
-            if geom.is_empty() {
-                self.delivered_non_empty_lod.remove(&lod);
-                if self.stale_delivered.contains(&lod) {
-                    self.empty_stale_refine_candidates.insert(lod);
-                    self.transitions.empty_retire_dirty = true;
-                }
-            } else {
-                self.delivered_non_empty_lod.insert(lod);
-                self.empty_stale_refine_candidates.remove(&lod);
-            }
-        } else if matches!(
-            self.delivered_lod_modes.get(&lod),
-            Some(crate::worldgen::TerrainFieldMode::MacroShell { .. })
-        ) && !geom.is_empty()
-        {
-            self.delivered_non_empty_l0_shell.insert(lod.coord);
-        } else {
-            self.delivered_non_empty_l0_shell.remove(&lod.coord);
-        }
         events.push(WorldEvent::MeshReady {
             coord: lod,
             geometry: geom,
@@ -822,15 +794,13 @@ impl WorldStreamer {
         self.pending_events.push(WorldEvent::MeshUnloaded(lod));
     }
 
-    pub(super) fn first_unready_desired_descendant(&self, lod: LodCoord) -> Option<LodCoord> {
+    pub(in crate::streamer) fn first_unready_desired_descendant(
+        &self,
+        lod: LodCoord,
+    ) -> Option<LodCoord> {
         if self.is_desired(lod) {
             let ready = self.is_delivered(lod)
-                || (self.staged_meshes.contains_key(&lod)
-                    && if lod.level > 0 {
-                        self.is_staged_lod_content_current(lod)
-                    } else {
-                        self.is_staged_l0_valid(lod.coord)
-                    })
+                || self.is_staged_current(lod)
                 || (lod.level == 0 && self.is_chunk_faulted(lod.coord));
             return (!ready).then_some(lod);
         }
@@ -851,13 +821,59 @@ impl WorldStreamer {
     }
 
     /// 白盒测试不变量核对：将全部增量过渡索引（`stale_ancestor_counts`、`empty_stale_refine_candidates`、
-    /// `pending_spec_updates` 与 `pending_lod` 去重集合）与全表真值逐项比对，并核查无漏放行的就绪簇。
+    /// `pending_spec_updates` 与 `pending_lod` 去重集合）与全表真值逐项比对，校验交付键层级一致性，
+    /// 并核查无漏放行的就绪簇。
     #[cfg(test)]
     pub(in crate::streamer) fn assert_transition_index_consistent(&self) {
+        for (coord, node) in &self.delivered[0] {
+            assert!(
+                !matches!(node.key, DeliveryKey::Coarse { .. }),
+                "delivered[0] 节点 {coord:?} 不得携带 Coarse 交付键"
+            );
+        }
+        for lvl in 1..=MAX_LOD_LEVEL {
+            for (coord, node) in &self.delivered[lvl as usize] {
+                assert!(
+                    matches!(
+                        node.key,
+                        DeliveryKey::Coarse {
+                            refresh_rev: None,
+                            ..
+                        }
+                    ),
+                    "delivered[{lvl}] 节点 {coord:?} 必须携带规范化 Coarse(refresh_rev=None) 交付键，实得 {:?}",
+                    node.key
+                );
+            }
+        }
+        for (&lod, staged) in &self.staged_meshes {
+            assert_eq!(
+                lod.level == 0,
+                !matches!(staged.key, DeliveryKey::Coarse { .. }),
+                "staged_meshes 节点 {lod:?} 的 DeliveryKey 变体必须与层级一致"
+            );
+        }
+        for (&coord, meta) in &self.in_flight_mesh {
+            assert!(
+                !matches!(
+                    meta.key,
+                    DeliveryKey::Coarse { .. } | DeliveryKey::L0Pruned { .. }
+                ),
+                "in_flight_mesh 节点 {coord:?} 交付键非法: {:?}",
+                meta.key
+            );
+        }
+        for (&lod, meta) in &self.in_flight_lod {
+            assert!(
+                lod.level > 0 && matches!(meta.key, DeliveryKey::Coarse { .. }),
+                "in_flight_lod 节点 {lod:?} 必须携带 Coarse 交付键"
+            );
+        }
+
         let mut expected_anc_counts: HashMap<LodCoord, u32> = HashMap::new();
         let mut expected_empty_candidates: HashSet<LodCoord> = HashSet::new();
         for &d in &self.stale_delivered {
-            if d.level > 0 && !self.delivered_non_empty_lod.contains(&d) {
+            if d.level > 0 && !self.delivered_non_empty(d) {
                 expected_empty_candidates.insert(d);
             }
             let mut cur = d;
@@ -877,7 +893,7 @@ impl WorldStreamer {
 
         let mut expected_pending_specs: HashSet<LodCoord> = HashSet::new();
         for lvl in 1..=MAX_LOD_LEVEL {
-            for &coord in &self.delivered[lvl as usize] {
+            for &coord in self.delivered[lvl as usize].keys() {
                 let lod = LodCoord::new(lvl, coord);
                 if self.needs_delivered_spec_update(lod) {
                     expected_pending_specs.insert(lod);
@@ -917,12 +933,12 @@ impl WorldStreamer {
                     self.is_desired(lod),
                     "staged_meshes 存在漏清理的非期望节点 {lod:?}"
                 );
-                if lod.level == 0 {
-                    assert!(
-                        self.is_staged_l0_valid(lod.coord),
-                        "staged_meshes 存在漏清理的过期 L0 节点 {lod:?}"
-                    );
-                }
+                assert!(
+                    self.is_staged_current(lod),
+                    "staged_meshes 存在漏清理的过期/失配交付键节点 {lod:?} (staged={:?}, target={:?})",
+                    self.staged_key(lod),
+                    self.desired_delivery_key(lod),
+                );
                 if !self.is_delivered(lod) {
                     if self.find_delivered_ancestor(lod).is_none() {
                         assert_ne!(

@@ -50,7 +50,7 @@ fn cross_consumer_physics_retention_shares_arc_across_visual_unload_and_invalida
     streamer.wait_until_idle(&mut ev);
     streamer.mesh_cache.clear();
 
-    assert!(!streamer.delivered[0].contains(&target));
+    assert!(!streamer.delivered[0].contains_key(&target));
     assert!(streamer.is_l0_collision_retained(target));
     assert_eq!(
         streamer.chunk_collision_readiness(target),
@@ -92,7 +92,7 @@ fn cross_consumer_physics_retention_shares_arc_across_visual_unload_and_invalida
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
     ev.clear();
     streamer.wait_until_idle(&mut ev);
-    assert!(!streamer.delivered[0].contains(&target));
+    assert!(!streamer.delivered[0].contains_key(&target));
 
     let edit_v = WorldVoxel::new(16, 28, 16);
     let _ = streamer
@@ -202,9 +202,7 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
                 b,
                 InFlightL0Mesh {
                     ticket: 90_000 + idx as u64,
-                    input_rev: 0,
-                    fault_degraded: false,
-                    field_mode: crate::worldgen::TerrainFieldMode::Full,
+                    key: DeliveryKey::L0Full { input_rev: 0 },
                     physics_producer: true,
                 },
             );
@@ -370,7 +368,7 @@ fn visual_unload_during_in_flight_l0_mesh_keeps_producer_alive_for_retained_phys
     streamer.wait_until_idle(&mut ev);
     assert!(streamer.is_idle());
     assert_eq!(hook.build_count(target), 1);
-    assert!(!streamer.delivered[0].contains(&target));
+    assert!(!streamer.delivered[0].contains_key(&target));
     assert!(
         !ev.iter().any(|e| matches!(
             e,
@@ -483,7 +481,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert!(
-            !streamer.delivered[0].contains(&candidate),
+            !streamer.delivered[0].contains_key(&candidate),
             "粗化完成后 stale_delivered 视觉槽位必须正常卸载而不泄漏"
         );
         assert!(streamer.is_l0_collision_retained(candidate));
@@ -652,7 +650,7 @@ fn stale_pending_mesh_swap_after_unload_and_cold_edit_never_revives_slot_or_coll
             unload: vec![target_lod.parent()],
         }));
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
-    assert!(!streamer.delivered[0].contains(&target));
+    assert!(!streamer.delivered[0].contains_key(&target));
     assert!(!streamer.is_l0_collision_retained(target));
     assert!(!streamer.l0_geometries.contains_key(&target));
     assert!(!streamer.collider().contains(target));
@@ -739,9 +737,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
             b,
             InFlightL0Mesh {
                 ticket: 91_000 + idx as u64,
-                input_rev: 0,
-                fault_degraded: false,
-                field_mode: crate::worldgen::TerrainFieldMode::Full,
+                key: DeliveryKey::L0Full { input_rev: 0 },
                 physics_producer: true,
             },
         );
@@ -863,7 +859,7 @@ fn retained_stale_delivered_cold_edit_and_immediate_foldback_emits_fresh_visual_
         .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
         .find(|&c| {
             !streamer.chunks.contains_key(&c)
-                && streamer.delivered[0].contains(&c)
+                && streamer.delivered[0].contains_key(&c)
                 && streamer
                     .l0_geometries
                     .get(&c)

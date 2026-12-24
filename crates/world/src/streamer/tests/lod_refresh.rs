@@ -421,8 +421,8 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         let anc = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
         assert!(streamer.is_desired(nb_face) && streamer.is_delivered(nb_face));
         assert!(streamer.is_desired(anc) && streamer.is_delivered(anc));
-        assert!(!streamer.delivered_non_empty_lod.contains(&anc));
-        assert!(!streamer.delivered_non_empty_lod.contains(&nb_face));
+        assert!(!streamer.delivered_non_empty(anc));
+        assert!(!streamer.delivered_non_empty(nb_face));
 
         // 在 anc 内紧贴共享面 (x=63) 放砖，触发 anc 裂开且 nb_face 的 NegX 过渡面激活。
         let target_c0 = ChunkCoord::new(1, 500, 0);
@@ -481,10 +481,10 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert!(streamer.is_desired(anc) && streamer.is_delivered(anc));
-        assert!(!streamer.delivered_non_empty_lod.contains(&anc));
+        assert!(!streamer.delivered_non_empty(anc));
         assert!(streamer.is_desired(nb_x) && streamer.is_delivered(nb_x));
         assert!(streamer.is_desired(nb_diag) && streamer.is_delivered(nb_diag));
-        let diag_spec_before = streamer.delivered_lod_specs[&nb_diag];
+        let diag_spec_before = streamer.delivered_spec(nb_diag).unwrap();
         assert_ne!(diag_spec_before.faces & TransitionFace::NegX.bit(), 0);
         assert_eq!(
             diag_spec_before.neighbor_faces[TransitionFace::NegZ.index()],
@@ -514,7 +514,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert_ne!(
-            streamer.delivered_lod_specs[&nb_diag].neighbor_faces[TransitionFace::NegZ.index()]
+            streamer.delivered_spec(nb_diag).unwrap().neighbor_faces[TransitionFace::NegZ.index()]
                 & TransitionFace::NegX.bit(),
             0,
             "原子换挡收敛后 nb_diag 必须更新共享棱角 neighbor_faces"
@@ -548,7 +548,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert!(
-            streamer.delivered_non_empty_lod.contains(&anc),
+            streamer.delivered_non_empty(anc),
             "前置条件：anc 必须是在屏非空粗祖先"
         );
 
@@ -609,8 +609,8 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
     let nb_b = LodCoord::new(1, ChunkCoord::new(1, 250, 0));
     assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
     assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
-    assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
-    assert!(!streamer.delivered_non_empty_lod.contains(&nb_b));
+    assert!(!streamer.delivered_non_empty(anc_a));
+    assert!(!streamer.delivered_non_empty(nb_b));
 
     // 第一笔编辑落入粗节点 B 内部且远离 NegX 边界，触发 B 派发刷新任务（暂不 poll）。
     let outcome1 = streamer.edit_block([100, 16_016, 16], brick);
@@ -651,12 +651,12 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
     streamer.wait_until_idle(&mut ev);
     assert!(!streamer.lod_overlay.has_refresh(nb_b));
     assert_ne!(
-        streamer.delivered_lod_specs[&nb_b].faces & TransitionFace::NegX.bit(),
+        streamer.delivered_spec(nb_b).unwrap().faces & TransitionFace::NegX.bit(),
         0,
         "收敛后 B 必须完成 NegX 过渡面更新"
     );
     assert!(
-        streamer.delivered_non_empty_lod.contains(&nb_b),
+        streamer.delivered_non_empty(nb_b),
         "收敛后 B 必须交付包含第一笔编辑的非空网格，严禁丢刷新变空"
     );
     let mut last_b_non_empty = false;
@@ -728,11 +728,11 @@ fn clearing_non_empty_cross_boundary_seam_under_single_slot_swaps_atomically() {
     assert!(!streamer.is_delivered(anc_a));
     assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
     assert!(
-        streamer.delivered_non_empty_lod.contains(&nb_b),
+        streamer.delivered_non_empty(nb_b),
         "前置条件：B 必须在屏非空"
     );
     assert_ne!(
-        streamer.delivered_lod_specs[&nb_b].faces & TransitionFace::NegX.bit(),
+        streamer.delivered_spec(nb_b).unwrap().faces & TransitionFace::NegX.bit(),
         0,
         "前置条件：B 必须已激活 NegX 过渡面"
     );
@@ -790,9 +790,9 @@ fn clearing_non_empty_cross_boundary_seam_under_single_slot_swaps_atomically() {
         !saw_split_a_or_b,
         "单构网槽下清空旧非空接缝严禁把 A 粗化与 B 刷新拆成两批产生半边残面"
     );
-    assert!(streamer.is_delivered(anc_a) && !streamer.delivered_non_empty_lod.contains(&anc_a));
-    assert!(streamer.is_delivered(nb_b) && !streamer.delivered_non_empty_lod.contains(&nb_b));
-    assert_eq!(streamer.delivered_lod_specs[&nb_b], TransitionSpec::NONE);
+    assert!(streamer.is_delivered(anc_a) && !streamer.delivered_non_empty(anc_a));
+    assert!(streamer.is_delivered(nb_b) && !streamer.delivered_non_empty(nb_b));
+    assert_eq!(streamer.delivered_spec(nb_b), Some(TransitionSpec::NONE));
     assert!(!streamer.lod_overlay.has_refresh(nb_b));
     assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
 }
@@ -830,10 +830,10 @@ fn diagonal_neighbor_unrelated_face_spec_update_does_not_block_empty_ancestor_fi
     streamer.wait_until_idle(&mut ev);
 
     assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
-    assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+    assert!(!streamer.delivered_non_empty(anc_a));
     assert!(streamer.is_desired(far_front) && streamer.is_delivered(far_front));
     assert!(streamer.is_desired(nb_diag) && streamer.is_delivered(nb_diag));
-    assert_eq!(streamer.delivered_lod_specs[&nb_diag], TransitionSpec::NONE);
+    assert_eq!(streamer.delivered_spec(nb_diag), Some(TransitionSpec::NONE));
 
     // 暂停视觉异步派发，把相机移至 (-1, 8008, 8)：far_front 裂开使 nb_diag 的无关 NegX 面进入待更新 spec 状态，
     // 而 A 与 nb_diag 仅共 (NegX, NegZ) 棱且该棱带完全为空。
@@ -872,7 +872,7 @@ fn diagonal_neighbor_unrelated_face_spec_update_does_not_block_empty_ancestor_fi
     streamer.set_in_flight_limits(8, 8);
     ev.clear();
     streamer.wait_until_idle(&mut ev);
-    let final_diag_spec = streamer.delivered_lod_specs[&nb_diag];
+    let final_diag_spec = streamer.delivered_spec(nb_diag).unwrap();
     assert_ne!(final_diag_spec.faces & TransitionFace::NegX.bit(), 0);
     assert_ne!(
         final_diag_spec.neighbor_faces[TransitionFace::NegZ.index()] & TransitionFace::NegX.bit(),
@@ -916,9 +916,9 @@ fn non_seam_whole_node_refresh_does_not_block_first_brick_delivery() {
         streamer.wait_until_idle(&mut ev);
 
         assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
-        assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+        assert!(!streamer.delivered_non_empty(anc_a));
         assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
-        assert!(streamer.delivered_non_empty_lod.contains(&nb_b));
+        assert!(streamer.delivered_non_empty(nb_b));
 
         let outcome = streamer.edit_block([44, 16_016, 16], brick);
         assert_eq!(outcome.modified_voxels, 1);
@@ -1016,9 +1016,9 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     ev.clear();
     streamer.wait_until_idle(&mut ev);
     assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
-    assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+    assert!(!streamer.delivered_non_empty(anc_a));
     assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
-    assert!(streamer.delivered_non_empty_lod.contains(&nb_b));
+    assert!(streamer.delivered_non_empty(nb_b));
 
     let mut single_brick_geom: Option<Arc<SurfaceGeometry>> = None;
     for e in &ev {
@@ -1098,7 +1098,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     ev.clear();
     streamer.wait_until_idle(&mut ev);
 
-    let final_b_spec = streamer.delivered_lod_specs[&nb_b];
+    let final_b_spec = streamer.delivered_spec(nb_b).unwrap();
     assert_ne!(final_b_spec.faces & TransitionFace::NegX.bit(), 0);
     assert!(!streamer.lod_overlay.has_refresh(nb_b));
 
@@ -1195,9 +1195,9 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
     ev.clear();
     streamer.wait_until_idle(&mut ev);
     assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
-    assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+    assert!(!streamer.delivered_non_empty(anc_a));
     assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
-    assert!(streamer.delivered_non_empty_lod.contains(&nb_b));
+    assert!(streamer.delivered_non_empty(nb_b));
 
     // 2. 暂停视觉派发并临时降档 set_max_lod(0)，使旧非空 B 离开 desired 但仍停留在屏上。
     streamer.set_in_flight_limits(1, 0);
@@ -1235,7 +1235,7 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
     ev.clear();
     streamer.wait_until_idle(&mut ev);
 
-    let final_b_spec = streamer.delivered_lod_specs[&nb_b];
+    let final_b_spec = streamer.delivered_spec(nb_b).unwrap();
     assert_ne!(final_b_spec.faces & TransitionFace::NegX.bit(), 0);
     assert!(!streamer.lod_overlay.has_refresh(nb_b));
 
@@ -1336,9 +1336,9 @@ fn batch_size_invariant_edge_impact_does_not_block_first_brick_delivery() {
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
-        assert!(!streamer.delivered_non_empty_lod.contains(&anc_a));
+        assert!(!streamer.delivered_non_empty(anc_a));
         assert!(streamer.is_desired(nb_diag) && streamer.is_delivered(nb_diag));
-        assert!(streamer.delivered_non_empty_lod.contains(&nb_diag));
+        assert!(streamer.delivered_non_empty(nb_diag));
 
         // 暂停视觉派发，以单批 34 格或分批 17+17 格提交完全相同的体素集合。
         streamer.set_in_flight_limits(1, 0);
