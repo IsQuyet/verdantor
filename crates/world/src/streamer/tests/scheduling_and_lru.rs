@@ -2290,14 +2290,14 @@ fn pruning_emits_light_unloaded_clears_full_collider_and_set_max_lod_zero_restor
             max_lod: 2,
         },
     );
-    // 构造大视口 + Ultra 质量，使 L0(0,-2,0) 在相机从 x=8m 横移到 x=72m（64m）后仍停留在 desired_l0，
-    // 从而精准触发 Full -> pruned_visual_l0 过渡。
+    // 构造大视口 + High 质量 + root_radius=5，使 L0(0,-2,0) 在相机从 x=8m 横移到 x=72m（64m）后仍停留在 desired_l0，
+    // 且后续切换 set_max_lod(0) 时仍严格留在交集 desired_l0 内，完整验证 Full -> pruned -> Full 闭环。
     let make_view = |cam_x: f32| LodViewParams {
         camera_pos: [cam_x, 8.0, 8.0],
         camera_forward: [0.0, 0.0, -1.0],
         max_lod: 2,
         quality: LodQuality::High,
-        root_radius: 2,
+        root_radius: 5,
         viewport_height_px: 2160.0,
         fov_y_rad: 30.0_f32.to_radians(),
     };
@@ -2355,10 +2355,27 @@ fn pruning_emits_light_unloaded_clears_full_collider_and_set_max_lod_zero_restor
     let (d1, r1) = streamer.spatial_demand_counts();
     assert_eq!(d1, r1, "横移剪枝稳态后 spatial_demand_counts 必须 0 欠账");
 
-    // 切换 max_lod = 0：既有交集 L0 块必须全部恢复为 Full，不得遗留旧 Shell/剪枝。
+    // 切换 max_lod = 0：原剪枝块 L0(0,-2,0) 严格留在交集 desired_l0 内，且必须恢复为完整 Full 与驻留 ChunkData。
     events.clear();
     streamer.set_max_lod(0);
     streamer.wait_until_idle(&mut events);
+    assert!(
+        streamer.lod_tree.contains_l0(target),
+        "set_max_lod(0) 后原深腹剪枝块 L0(0,-2,0) 必须严格留在 desired_l0 交集中以验证原地恢复 Full"
+    );
+    assert!(
+        !streamer.pruned_visual_l0.contains(&target),
+        "set_max_lod(0) 后原剪枝块 L0(0,-2,0) 必须退出 pruned_visual_l0"
+    );
+    assert!(
+        streamer.chunks().contains_key(&target),
+        "set_max_lod(0) 后原剪枝块 L0(0,-2,0) 必须重新物化 ChunkData"
+    );
+    assert_eq!(
+        streamer.delivered_lod_modes.get(&LodCoord::l0(target)),
+        Some(&crate::worldgen::TerrainFieldMode::Full),
+        "set_max_lod(0) 后原剪枝块 L0(0,-2,0) 必须恢复为 Full 模式"
+    );
     assert!(
         streamer.pruned_visual_l0.is_empty()
             || !streamer
@@ -2597,7 +2614,19 @@ fn mode_flip_survives_deadband_focus_move_and_stale_full_mesh_never_overwrites_s
         "被拒绝的过时 Full 回包不得写入 l0_geometries 或 collider"
     );
 
-    // 2. 验证 pending_lod.retain 在相机仅跨焦点格但仍在 8m 死区内时，保留因场模式切换排队的粗块。
+    // 2. 验证 pending_lod.retain 在相机真实跨焦点格（x=95 -> 97，跨越 x=96m 边界）
+    //    但仍在 8m 滞回死区内（near_field_moved == false）时，保留仅因场模式变更排队的粗块。
+    events.clear();
+    streamer.update_view(make_view(95.0));
+    streamer.wait_until_idle(&mut events);
+    let prev_focus = streamer.focus_chunk;
+    let prev_anchor = streamer.near_field_anchor;
+    assert_eq!(prev_focus.x, 5, "前置条件：x=95m 焦点格应为 x=5");
+    assert_eq!(
+        prev_anchor,
+        Some([95.0, 8.0, 8.0]),
+        "前置条件：从 72m 移至 95m 后 near_field_anchor 应刷新至 95m"
+    );
     let mode_flip_coarse = streamer
         .lod_tree
         .desired()
@@ -2616,11 +2645,23 @@ fn mode_flip_survives_deadband_focus_move_and_stale_full_mesh_never_overwrites_s
         .insert(mode_flip_coarse, crate::worldgen::TerrainFieldMode::Full);
     streamer.enqueue_pending_lod(mode_flip_coarse, streamer.focus_chunk, false);
     assert!(streamer.pending_lod.contains(mode_flip_coarse));
-    // 横移 2m（跨焦点格边界或保持在 8m 死区内，near_field_moved == false）：retain 不得丢弃仅因模式变更排队的粗块。
-    streamer.update_view(make_view(74.0));
+    // 横移 2m（95m -> 97m）：真实跨过焦点格边界 x=96m（focus_chunk.x: 5 -> 6），同时保持在 8m 滞回死区内。
+    streamer.update_view(make_view(97.0));
+    assert_ne!(
+        streamer.focus_chunk, prev_focus,
+        "位移 95m -> 97m 必须真实跨过焦点格边界，确保进入 reconcile_view_inner 而非早退"
+    );
+    assert_eq!(
+        streamer.near_field_anchor, prev_anchor,
+        "位移 2m <= 8m 滞回死区，near_field_anchor 必须保持不变"
+    );
+    assert!(
+        streamer.is_desired(mode_flip_coarse),
+        "待测粗块跨格微移后仍应留在 desired 集合内"
+    );
     assert!(
         streamer.pending_lod.contains(mode_flip_coarse),
-        "8m 死区内微移不得在 pending_lod.retain 中丢弃仅因场模式变更排队的粗块"
+        "跨焦点格但在 8m 死区内的微移不得在 pending_lod.retain 中丢弃仅因场模式变更排队的粗块"
     );
     streamer.set_in_flight_limits(8, 8);
     events.clear();
@@ -2712,5 +2753,196 @@ fn turnaround_flight_converges_with_zero_undelivered_target_chunks() {
             samples.join("\n")
         );
     }
+    streamer.shutdown().unwrap();
+}
+
+#[test]
+fn coarse_mode_and_spec_bounce_without_poll_never_drops_producer() {
+    // 复现路径：已交付 (MacroShell, old_spec) -> 切到 (Full, new_spec) 在途 -> 未 poll 立即折返 (MacroShell, new_spec)。
+    // 撤掉异模式在途票据后必须按 (field_mode, spec, pending_refresh) 统一补排，杜绝 L1(0,-1,0) 卡在旧 spec。
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 42,
+        base_height: -4,
+        sea_level: -64,
+        relief: 0.0,
+        caves: true,
+    });
+    let mut streamer = WorldStreamer::new(
+        generator,
+        StreamerConfig {
+            max_in_flight_gen: 16,
+            max_in_flight_mesh: 16,
+            unload_hysteresis: 0,
+            max_lod: 1,
+        },
+    );
+    let make_view = |cam_x: f32| LodViewParams {
+        camera_pos: [cam_x, -1.0, 8.0],
+        camera_forward: [0.0, 0.0, -1.0],
+        max_lod: 1,
+        quality: LodQuality::Medium,
+        root_radius: 3,
+        viewport_height_px: 350.0,
+        fov_y_rad: 90.0_f32.to_radians(),
+    };
+    let target = LodCoord::new(1, ChunkCoord::new(0, -1, 0));
+    let mut events = Vec::new();
+    streamer.update_view(make_view(100.0));
+    streamer.wait_until_idle(&mut events);
+    assert!(
+        streamer.is_desired(target),
+        "前置条件：x=100 时 L1(0,-1,0) 必须在 desired 集合中"
+    );
+    let initial_spec = streamer.lod_tree.transition_spec(target);
+    assert_eq!(
+        streamer.delivered_lod_modes.get(&target),
+        Some(&crate::worldgen::TerrainFieldMode::default_macro_shell()),
+        "前置条件：x=100 时 L1(0,-1,0) 应为 MacroShell 模式"
+    );
+
+    // 充足槽位下连续两次 update_view(75) -> update_view(85)（中间不 poll）：
+    // 先把 L1(0,-1,0) 切入 (Full, new_spec) 在途，再立刻折返回 (MacroShell, new_spec)。
+    streamer.update_view(make_view(75.0));
+    let mid_spec = streamer.lod_tree.transition_spec(target);
+    assert_eq!(
+        streamer.desired_lod_field_mode(target),
+        crate::worldgen::TerrainFieldMode::Full,
+        "前置条件：x=75 时 L1(0,-1,0) 必须进入 Full 近身域"
+    );
+    assert!(
+        streamer.in_flight_lod.get(&target).is_some_and(|meta| {
+            meta.field_mode == crate::worldgen::TerrainFieldMode::Full && meta.spec == mid_spec
+        }),
+        "前置条件：update_view(75) 必须为 L1(0,-1,0) 派发 (Full, new_spec) 在途任务"
+    );
+    streamer.update_view(make_view(85.0));
+    let expected_spec = streamer.lod_tree.transition_spec(target);
+    assert_eq!(
+        expected_spec, mid_spec,
+        "前置条件：x=85 折返后 L1(0,-1,0) 应维持与 x=75 相同的 new_spec"
+    );
+    assert_ne!(
+        expected_spec, initial_spec,
+        "前置条件：折返到 x=85 后 L1(0,-1,0) 的 TransitionSpec 必须相对 x=100 发生变化"
+    );
+    assert_eq!(
+        streamer.desired_lod_field_mode(target),
+        crate::worldgen::TerrainFieldMode::default_macro_shell(),
+        "前置条件：x=85 时 L1(0,-1,0) 目标场模式必须回到 MacroShell"
+    );
+
+    events.clear();
+    streamer.wait_until_idle(&mut events);
+    assert_eq!(
+        streamer.delivered_lod_specs.get(&target),
+        Some(&expected_spec),
+        "折返收敛后 L1(0,-1,0) 必须收敛到最新 TransitionSpec，严禁因撤票漏补排停留在旧 spec"
+    );
+    assert_eq!(
+        streamer.delivered_lod_modes.get(&target),
+        Some(&crate::worldgen::TerrainFieldMode::default_macro_shell()),
+        "折返收敛后 L1(0,-1,0) 必须保持 MacroShell 模式"
+    );
+    let (desired, delivered) = streamer.spatial_demand_counts();
+    assert_eq!(
+        desired, delivered,
+        "折返收敛后 spatial_demand_counts 必须严格 0 欠账"
+    );
+    streamer.shutdown().unwrap();
+}
+
+#[test]
+fn vdb_undo_folding_back_to_baseline_restores_macro_shell_and_clears_full_slot() {
+    // 复现路径：远端 MacroShell L0(0,-1,0) 因邻块 (0,0,0) 在 (16,0,16) 放置方块临时切入 Full；
+    // 随后 apply_vdb_undo 将 (0,0,0) 折叠回干净基线时，同步编辑交付必须严格遵循折叠后的 MacroShell 模式，
+    // 不得撤掉 Shell 后误交付 Full 并残留旧 Full 碰撞槽。
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 42,
+        base_height: -4,
+        sea_level: -64,
+        relief: 0.0,
+        caves: true,
+    });
+    let mut streamer = WorldStreamer::new(
+        generator,
+        StreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 2,
+        },
+    );
+    let view = LodViewParams {
+        camera_pos: [72.0, 8.0, 8.0],
+        camera_forward: [0.0, 0.0, -1.0],
+        max_lod: 2,
+        quality: LodQuality::High,
+        root_radius: 2,
+        viewport_height_px: 2160.0,
+        fov_y_rad: 30.0_f32.to_radians(),
+    };
+    let target = ChunkCoord::new(0, -1, 0);
+    let target_lod = LodCoord::l0(target);
+    let mut events = Vec::new();
+    streamer.update_view(view);
+    streamer.wait_until_idle(&mut events);
+    assert!(streamer.lod_tree.contains_l0(target));
+    assert!(streamer.use_l0_macro_shell_mesh(target));
+    assert_eq!(
+        streamer.delivered_lod_modes.get(&target_lod),
+        Some(&crate::worldgen::TerrainFieldMode::default_macro_shell()),
+        "前置条件：稳态下远端 L0(0,-1,0) 必须处于 MacroShell 模式"
+    );
+    assert!(
+        !streamer.l0_geometries.contains_key(&target) && !streamer.collider().contains(target),
+        "前置条件：稳态 MacroShell L0(0,-1,0) 不应持有 Full 碰撞槽"
+    );
+
+    // 在世界体素 (16, 0, 16)（chunk (0,0,0) 底面 y=0，dirty_set 同时覆盖 (0,-1,0)）放置硬方块。
+    let (_, undo) = streamer
+        .commit_vdb_edits(&[(
+            voxel::WorldVoxel::new(16, 0, 16),
+            VoxelSample {
+                block: BlockId(1),
+                ..VoxelSample::AIR
+            },
+        )])
+        .expect("放置方块应成功");
+    events.clear();
+    streamer.wait_until_idle(&mut events);
+    assert!(
+        !streamer.use_l0_macro_shell_mesh(target),
+        "邻块变脏期间 L0(0,-1,0) 必须切为 Full 场模式"
+    );
+    assert_eq!(
+        streamer.delivered_lod_modes.get(&target_lod),
+        Some(&crate::worldgen::TerrainFieldMode::Full),
+        "邻块变脏稳态下 L0(0,-1,0) 应交付为 Full 模式"
+    );
+
+    // 撤销该方块，(0,0,0) 折叠回干净基线：L0(0,-1,0) 必须退回 MacroShell 并彻底释放旧 Full 碰撞槽。
+    streamer
+        .apply_vdb_undo(undo)
+        .expect("apply_vdb_undo 应成功");
+    events.clear();
+    streamer.wait_until_idle(&mut events);
+    assert!(
+        streamer.use_l0_macro_shell_mesh(target),
+        "撤销折叠回基线后 L0(0,-1,0) 目标场模式必须重新满足 MacroShell"
+    );
+    assert_eq!(
+        streamer.delivered_lod_modes.get(&target_lod),
+        Some(&crate::worldgen::TerrainFieldMode::default_macro_shell()),
+        "撤销折叠回基线后 L0(0,-1,0) 必须退回 MacroShell，不得被同步编辑交付覆写回 Full"
+    );
+    assert!(
+        !streamer.l0_geometries.contains_key(&target) && !streamer.collider().contains(target),
+        "撤销退回 MacroShell 后旧 Full 碰撞槽与几何缓存必须彻底清除"
+    );
+    let (desired, delivered) = streamer.spatial_demand_counts();
+    assert_eq!(
+        desired, delivered,
+        "撤销折叠收敛后 spatial_demand_counts 必须严格 0 欠账"
+    );
     streamer.shutdown().unwrap();
 }

@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use mesher::SurfaceGeometry;
+use mesher::{SurfaceGeometry, SurfaceScratch, TransitionSpec};
 use rayon::prelude::*;
 use voxel::{
     BlockId, CHUNK_EDGE, ChunkCoord, ChunkData, EditUndo, LocalPos, NaturalId, RegionState,
@@ -13,7 +13,7 @@ use voxel::{
 };
 
 use super::{
-    ChunkFaultError, DirtyL0Refresh, EditedVoxels, GEN_SCRATCH, L0NeighborSlots,
+    ChunkFaultError, DirtyL0Refresh, EditedVoxels, GEN_SCRATCH, L0NeighborSlots, MESH_SCRATCH,
     ReadySyncL0Neighborhood, VdbUndoError, WorldEvent, WorldStreamer, build_l0_mesh,
     is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
     transition::compute_lod_edit_impact,
@@ -24,6 +24,7 @@ use crate::{
     lighting::ChunkLightSummary,
     lod::{LodCoord, MAX_LOD_LEVEL},
     mesh_cache::L0GeometryStamp,
+    worldgen::{TerrainFieldMode, WorldgenScratch},
 };
 
 impl WorldStreamer {
@@ -801,6 +802,16 @@ impl WorldStreamer {
         let mut visual_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         for (coord, chunk) in &modified_chunks {
             self.dirty_sky_col_blocked.remove(coord);
+            if self.is_l0_deep_interior_pruned(*coord) {
+                let mut pending = std::mem::take(&mut self.pending_events);
+                self.reconcile_single_l0_field_mode(*coord, &mut pending);
+                self.flush_ready_transitions(&mut pending);
+                self.pending_events = pending;
+                if self.light.has_column_below(*coord) {
+                    self.pending_light_dirty.push(*coord);
+                }
+                continue;
+            }
             self.pruned_visual_l0.remove(coord);
             if self.chunks.contains_key(coord) {
                 visual_modified.push((*coord, Arc::clone(chunk)));
@@ -1146,6 +1157,7 @@ impl WorldStreamer {
             self.in_flight_mesh.remove(&coord);
             self.cancel_l0_mesh(coord);
             self.staged_meshes.remove(&lod);
+            self.staged_lod_modes.remove(&lod);
             self.fault_degraded_visual_revs.remove(&coord);
             let physics_held = self.physics_l0_demand.contains_key(&coord);
             if !physics_held {
@@ -1153,9 +1165,16 @@ impl WorldStreamer {
                 let _ = self.collider.remove_geometry(coord);
             }
             if self.is_desired(lod) && !self.is_chunk_faulted(coord) {
+                if !physics_held && self.is_l0_deep_interior_pruned(coord) {
+                    continue;
+                }
                 requeued_gen |= self.enqueue_gen(coord, false);
                 if !physics_held {
-                    requeued_gen |= self.schedule_l0_mesh_deferred(coord, false);
+                    if self.use_l0_macro_shell_mesh(coord) {
+                        self.ready_mesh.insert(coord);
+                    } else {
+                        requeued_gen |= self.schedule_l0_mesh_deferred(coord, false);
+                    }
                 }
             }
         }
@@ -1169,19 +1188,92 @@ impl WorldStreamer {
     /// 按权威完整 `3×3×3` 邻域（含已淘汰冷盘邻块）同步构建一次并统一安装交付；不绕开有效性认证或故障隔离。
     fn rebuild_dirty_l0_targets(&mut self, dirty_set: &HashSet<ChunkCoord>) -> DirtyL0Refresh {
         let mut targets = Vec::with_capacity(dirty_set.len());
+        let mut candidates = Vec::new();
+        let mut fresh_visuals = HashMap::new();
         for &coord in dirty_set {
             if self.is_chunk_faulted(coord) {
                 continue;
             }
             let lod = LodCoord::l0(coord);
+            let physics_active = self.physics_l0_demand.contains_key(&coord);
+            // 编辑或撤销将区块折叠回干净基线后，无物理保活的期望 L0 必须严格遵循目标场模式
+            // （深腹剪枝或 MacroShell），严禁撤掉 Shell 工作后误交付 Full 并残留旧 Full 碰撞槽。
+            if !physics_active && self.is_desired(lod) && self.is_l0_deep_interior_pruned(coord) {
+                let mut pending = std::mem::take(&mut self.pending_events);
+                self.reconcile_single_l0_field_mode(coord, &mut pending);
+                self.flush_ready_transitions(&mut pending);
+                self.pending_events = pending;
+                let empty = Arc::clone(&self.empty_geometry);
+                fresh_visuals.insert(coord, Arc::clone(&empty));
+                candidates.push((lod, empty));
+                continue;
+            }
+            if !physics_active && self.is_desired(lod) && self.use_l0_macro_shell_mesh(coord) {
+                let shell_mode = TerrainFieldMode::default_macro_shell();
+                let geom = if let Some(cached) = self.mesh_cache.get_l0_shell(coord, shell_mode) {
+                    cached
+                } else {
+                    let generator = self.generator;
+                    let built = GEN_SCRATCH.with(|gen_cell| {
+                        MESH_SCRATCH.with(|mesh_cell| {
+                            let mut out = SurfaceGeometry::default();
+                            let mut build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
+                                generator.generate_lod_mesh_in_mode_into(
+                                    lod,
+                                    shell_mode,
+                                    gs,
+                                    ms,
+                                    TransitionSpec::NONE,
+                                    &mut out,
+                                );
+                            };
+                            match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut()) {
+                                (Ok(mut gs), Ok(mut ms)) => build(&mut gs, &mut ms),
+                                _ => build(
+                                    &mut WorldgenScratch::default(),
+                                    &mut SurfaceScratch::default(),
+                                ),
+                            }
+                            out
+                        })
+                    });
+                    let geom = if built.is_empty() {
+                        Arc::clone(&self.empty_geometry)
+                    } else {
+                        Arc::new(built)
+                    };
+                    self.mesh_cache
+                        .insert_l0_shell(coord, shell_mode, Arc::clone(&geom));
+                    geom
+                };
+                self.cancel_l0_mesh(coord);
+                self.in_flight_mesh.remove(&coord);
+                self.staged_meshes.remove(&lod);
+                self.staged_lod_modes.remove(&lod);
+                self.fault_degraded_visual_revs.remove(&coord);
+                self.release_visual_full_l0_slot(coord);
+                let mut pending = std::mem::take(&mut self.pending_events);
+                if self.deliver_l0_visual_event_in_mode(
+                    coord,
+                    shell_mode,
+                    Arc::clone(&geom),
+                    &mut pending,
+                ) {
+                    self.flush_ready_transitions(&mut pending);
+                }
+                self.pending_events = pending;
+                fresh_visuals.insert(coord, Arc::clone(&geom));
+                candidates.push((lod, geom));
+                continue;
+            }
             let visual_resident_active = self.chunks.contains_key(&coord)
                 && (self.view.is_none() || self.is_desired(lod) || self.is_delivered(lod));
-            let physics_active = self.physics_l0_demand.contains_key(&coord);
             if !visual_resident_active && !physics_active {
                 if self.chunks.contains_key(&coord) {
                     self.in_flight_mesh.remove(&coord);
                     self.cancel_l0_mesh(coord);
                     self.staged_meshes.remove(&lod);
+                    self.staged_lod_modes.remove(&lod);
                     self.fault_degraded_visual_revs.remove(&coord);
                     self.l0_geometries.remove(&coord);
                     let _ = self.collider.remove_geometry(coord);
@@ -1191,96 +1283,112 @@ impl WorldStreamer {
             self.in_flight_mesh.remove(&coord);
             self.cancel_l0_mesh(coord);
             self.staged_meshes.remove(&lod);
+            self.staged_lod_modes.remove(&lod);
             targets.push(coord);
         }
-        if targets.is_empty() {
-            return DirtyL0Refresh {
-                updated_meshes: Vec::new(),
-                fresh_visuals: HashMap::new(),
-            };
-        }
 
-        let mut jobs: Vec<(ChunkCoord, L0NeighborSlots, bool)> = Vec::with_capacity(targets.len());
-        for coord in targets {
-            let Some(ReadySyncL0Neighborhood {
-                slots,
-                neighbor_faulted,
-            }) = self.collect_l0_neighborhood_sync(coord)
-            else {
-                // 中心块自身不可读/故障：绝不进入构网提取，直接完成故障清理与空降级视觉交付。
-                self.deliver_center_faulted_l0_into_pending(coord);
-                continue;
-            };
-            let lod = LodCoord::l0(coord);
-            let visual_active = self.chunks.contains_key(&coord)
-                || self.is_desired(lod)
-                || self.delivered[0].contains(&coord);
-            if neighbor_faulted && !visual_active {
-                // 仅有物理需求但邻域出现故障：直接清除物理保活与碰撞体，无需构网。
-                self.cleanup_faulted_physics_demand(coord);
-                continue;
-            }
-            jobs.push((coord, slots, neighbor_faulted));
-        }
-
-        let mut built: Vec<(ChunkCoord, Arc<SurfaceGeometry>, bool)> =
-            Vec::with_capacity(jobs.len());
-        #[cfg(test)]
-        let hook = self.mesh_test_hook.clone();
-        if jobs.len() == 1 {
-            let (coord, slots, fault_degraded) = jobs.pop().expect("长度已确认为 1");
-            let geom = if !fault_degraded && is_guaranteed_empty_l0(&slots) {
-                Arc::clone(&self.empty_geometry)
-            } else {
-                #[cfg(test)]
-                if let Some(ref h) = hook {
-                    h.record_build(coord);
+        if !targets.is_empty() {
+            let mut jobs: Vec<(ChunkCoord, L0NeighborSlots, bool)> =
+                Vec::with_capacity(targets.len());
+            for coord in targets {
+                let Some(ReadySyncL0Neighborhood {
+                    slots,
+                    neighbor_faulted,
+                }) = self.collect_l0_neighborhood_sync(coord)
+                else {
+                    // 中心块自身不可读/故障：绝不进入构网提取，直接完成故障清理与空降级视觉交付。
+                    self.deliver_center_faulted_l0_into_pending(coord);
+                    continue;
+                };
+                let lod = LodCoord::l0(coord);
+                let visual_active = self.chunks.contains_key(&coord)
+                    || self.is_desired(lod)
+                    || self.delivered[0].contains(&coord);
+                if neighbor_faulted && !visual_active {
+                    // 仅有物理需求但邻域出现故障：直接清除物理保活与碰撞体，无需构网。
+                    self.cleanup_faulted_physics_demand(coord);
+                    continue;
                 }
-                build_l0_mesh(coord, &slots, &self.empty_geometry).1
-            };
-            built.push((coord, geom, fault_degraded));
-        } else if !jobs.is_empty() {
-            let empty = &self.empty_geometry;
-            let parallel_built: Vec<(ChunkCoord, Arc<SurfaceGeometry>, bool)> = streamer_pool()
-                .install(|| {
-                    jobs.into_par_iter()
-                        .map(|(coord, slots, fault_degraded)| {
-                            let geom = if !fault_degraded && is_guaranteed_empty_l0(&slots) {
-                                Arc::clone(empty)
-                            } else {
-                                #[cfg(test)]
-                                if let Some(ref h) = hook {
-                                    h.record_build(coord);
-                                }
-                                build_l0_mesh(coord, &slots, empty).1
-                            };
-                            (coord, geom, fault_degraded)
-                        })
-                        .collect()
-                });
-            built.extend(parallel_built);
-        }
+                jobs.push((coord, slots, neighbor_faulted));
+            }
 
-        let mut candidates = Vec::with_capacity(built.len());
-        let mut fresh_visuals = HashMap::with_capacity(built.len());
-        for (coord, geom, fault_degraded) in built {
-            let lod = LodCoord::l0(coord);
-            let now_faulted = fault_degraded || self.neighborhood_faulted_mask(coord) != 0;
-            let visual_resident_active = self.chunks.contains_key(&coord)
-                && (self.view.is_none() || self.is_desired(lod) || self.is_delivered(lod));
-            let visual_desired = self.is_desired(lod);
-            let visual_delivered = self.delivered[0].contains(&coord);
-            let visual_active = visual_resident_active || visual_desired || visual_delivered;
-            let need_physics = self.physics_l0_demand.contains_key(&coord);
+            let mut built: Vec<(ChunkCoord, Arc<SurfaceGeometry>, bool)> =
+                Vec::with_capacity(jobs.len());
+            #[cfg(test)]
+            let hook = self.mesh_test_hook.clone();
+            if jobs.len() == 1 {
+                let (coord, slots, fault_degraded) = jobs.pop().expect("长度已确认为 1");
+                let geom = if !fault_degraded && is_guaranteed_empty_l0(&slots) {
+                    Arc::clone(&self.empty_geometry)
+                } else {
+                    #[cfg(test)]
+                    if let Some(ref h) = hook {
+                        h.record_build(coord);
+                    }
+                    build_l0_mesh(coord, &slots, &self.empty_geometry).1
+                };
+                built.push((coord, geom, fault_degraded));
+            } else if !jobs.is_empty() {
+                let empty = &self.empty_geometry;
+                let parallel_built: Vec<(ChunkCoord, Arc<SurfaceGeometry>, bool)> = streamer_pool()
+                    .install(|| {
+                        jobs.into_par_iter()
+                            .map(|(coord, slots, fault_degraded)| {
+                                let geom = if !fault_degraded && is_guaranteed_empty_l0(&slots) {
+                                    Arc::clone(empty)
+                                } else {
+                                    #[cfg(test)]
+                                    if let Some(ref h) = hook {
+                                        h.record_build(coord);
+                                    }
+                                    build_l0_mesh(coord, &slots, empty).1
+                                };
+                                (coord, geom, fault_degraded)
+                            })
+                            .collect()
+                    });
+                built.extend(parallel_built);
+            }
 
-            if now_faulted {
-                self.cleanup_faulted_physics_demand(coord);
-                self.cancel_l0_mesh(coord);
-                if visual_active && !self.is_chunk_faulted(coord) {
-                    self.fault_degraded_visual_revs
-                        .insert(coord, self.surface_input_rev(coord));
+            candidates.reserve(built.len());
+            fresh_visuals.reserve(built.len());
+            for (coord, geom, fault_degraded) in built {
+                let lod = LodCoord::l0(coord);
+                let now_faulted = fault_degraded || self.neighborhood_faulted_mask(coord) != 0;
+                let visual_resident_active = self.chunks.contains_key(&coord)
+                    && (self.view.is_none() || self.is_desired(lod) || self.is_delivered(lod));
+                let visual_desired = self.is_desired(lod);
+                let visual_delivered = self.delivered[0].contains(&coord);
+                let visual_active = visual_resident_active || visual_desired || visual_delivered;
+                let need_physics = self.physics_l0_demand.contains_key(&coord);
+
+                if now_faulted {
+                    self.cleanup_faulted_physics_demand(coord);
+                    self.cancel_l0_mesh(coord);
+                    if visual_active && !self.is_chunk_faulted(coord) {
+                        self.fault_degraded_visual_revs
+                            .insert(coord, self.surface_input_rev(coord));
+                        let mut pending = std::mem::take(&mut self.pending_events);
+                        if self.deliver_l0_visual_degraded(coord, Arc::clone(&geom), &mut pending) {
+                            self.flush_ready_transitions(&mut pending);
+                        }
+                        self.pending_events = pending;
+                        fresh_visuals.insert(coord, Arc::clone(&geom));
+                        if visual_resident_active {
+                            candidates.push((lod, geom));
+                        }
+                    }
+                    continue;
+                }
+
+                let stamp = L0GeometryStamp::new(self.surface_input_rev(coord));
+                self.fault_degraded_visual_revs.remove(&coord);
+                let visual_held = visual_active || self.staged_meshes.contains_key(&lod);
+                self.install_complete_l0_slot(coord, &geom, stamp, visual_held, need_physics);
+
+                if visual_active {
                     let mut pending = std::mem::take(&mut self.pending_events);
-                    if self.deliver_l0_visual_degraded(coord, Arc::clone(&geom), &mut pending) {
+                    if self.deliver_l0_visual_event(coord, Arc::clone(&geom), &mut pending) {
                         self.flush_ready_transitions(&mut pending);
                     }
                     self.pending_events = pending;
@@ -1288,24 +1396,6 @@ impl WorldStreamer {
                     if visual_resident_active {
                         candidates.push((lod, geom));
                     }
-                }
-                continue;
-            }
-
-            let stamp = L0GeometryStamp::new(self.surface_input_rev(coord));
-            self.fault_degraded_visual_revs.remove(&coord);
-            let visual_held = visual_active || self.staged_meshes.contains_key(&lod);
-            self.install_complete_l0_slot(coord, &geom, stamp, visual_held, need_physics);
-
-            if visual_active {
-                let mut pending = std::mem::take(&mut self.pending_events);
-                if self.deliver_l0_visual_event(coord, Arc::clone(&geom), &mut pending) {
-                    self.flush_ready_transitions(&mut pending);
-                }
-                self.pending_events = pending;
-                fresh_visuals.insert(coord, Arc::clone(&geom));
-                if visual_resident_active {
-                    candidates.push((lod, geom));
                 }
             }
         }

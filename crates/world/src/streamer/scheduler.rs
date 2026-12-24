@@ -763,9 +763,18 @@ impl WorldStreamer {
                     || self.lod_overlay.has_refresh(lod)
                     || needs_spec_remesh
                     || needs_mode_remesh)
-                    && !self.staged_meshes.contains_key(&lod)
-                    && !self.in_flight_lod.contains_key(&lod)
+                    && !self.is_coarse_staged_current(lod, spec, desired_mode)
+                    && !self.is_coarse_in_flight_current(lod, spec, desired_mode)
                 {
+                    if self.staged_meshes.contains_key(&lod) {
+                        self.staged_meshes.remove(&lod);
+                        self.staged_lod_specs.remove(&lod);
+                        self.staged_lod_modes.remove(&lod);
+                        self.staged_lod_refresh_revs.remove(&lod);
+                    }
+                    if self.in_flight_lod.contains_key(&lod) {
+                        self.in_flight_lod.remove(&lod);
+                    }
                     self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, &mut flushed);
                 }
             }
@@ -784,7 +793,11 @@ impl WorldStreamer {
                     .staged_lod_specs
                     .iter()
                     .filter_map(|(&lod, &old_spec)| {
-                        if self.is_desired(lod) && self.lod_tree.transition_spec(lod) != old_spec {
+                        if self.is_desired(lod)
+                            && (self.lod_tree.transition_spec(lod) != old_spec
+                                || self.staged_lod_modes.get(&lod)
+                                    != Some(&self.desired_lod_field_mode(lod)))
+                        {
                             Some(lod)
                         } else {
                             None
@@ -804,7 +817,10 @@ impl WorldStreamer {
                     .in_flight_lod
                     .iter()
                     .filter_map(|(&lod, meta)| {
-                        if self.is_desired(lod) && self.lod_tree.transition_spec(lod) != meta.spec {
+                        if self.is_desired(lod)
+                            && (self.lod_tree.transition_spec(lod) != meta.spec
+                                || self.desired_lod_field_mode(lod) != meta.field_mode)
+                        {
                             Some(lod)
                         } else {
                             None
@@ -813,11 +829,11 @@ impl WorldStreamer {
                     .collect();
                 for lod in stale_in_flight {
                     self.in_flight_lod.remove(&lod);
-                    if self.staged_meshes.contains_key(&lod) {
-                        continue;
-                    }
                     let spec = self.lod_tree.transition_spec(lod);
-                    self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, &mut flushed);
+                    let desired_mode = self.desired_lod_field_mode(lod);
+                    if !self.is_coarse_staged_current(lod, spec, desired_mode) {
+                        self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, &mut flushed);
+                    }
                 }
 
                 self.rebuild_pending_spec_updates_full();
@@ -825,11 +841,12 @@ impl WorldStreamer {
                     self.pending_spec_updates.iter().copied().collect();
                 for lod in stale_delivered_specs {
                     let spec = self.lod_tree.transition_spec(lod);
+                    let desired_mode = self.desired_lod_field_mode(lod);
                     if self.try_promote_surface_free_delivered_spec(lod, spec) {
                         continue;
                     }
-                    if self.staged_meshes.contains_key(&lod)
-                        || self.in_flight_lod.contains_key(&lod)
+                    if self.is_coarse_staged_current(lod, spec, desired_mode)
+                        || self.is_coarse_in_flight_current(lod, spec, desired_mode)
                     {
                         continue;
                     }
@@ -887,13 +904,17 @@ impl WorldStreamer {
                         continue;
                     }
                     let new_spec = self.lod_tree.transition_spec(lod);
+                    let desired_mode = self.desired_lod_field_mode(lod);
                     if self
                         .staged_lod_specs
                         .get(&lod)
                         .is_some_and(|&old_spec| old_spec != new_spec)
+                        || (self.staged_meshes.contains_key(&lod)
+                            && self.staged_lod_modes.get(&lod) != Some(&desired_mode))
                     {
                         self.staged_meshes.remove(&lod);
                         self.staged_lod_specs.remove(&lod);
+                        self.staged_lod_modes.remove(&lod);
                         self.staged_lod_refresh_revs.remove(&lod);
                         self.enqueue_or_deliver_cached_lod(
                             lod,
@@ -902,13 +923,11 @@ impl WorldStreamer {
                             &mut flushed,
                         );
                     }
-                    if self
-                        .in_flight_lod
-                        .get(&lod)
-                        .is_some_and(|meta| meta.spec != new_spec)
-                    {
+                    if self.in_flight_lod.get(&lod).is_some_and(|meta| {
+                        meta.spec != new_spec || meta.field_mode != desired_mode
+                    }) {
                         self.in_flight_lod.remove(&lod);
-                        if !self.staged_meshes.contains_key(&lod) {
+                        if !self.is_coarse_staged_current(lod, new_spec, desired_mode) {
                             self.enqueue_or_deliver_cached_lod(
                                 lod,
                                 new_spec,
@@ -923,8 +942,8 @@ impl WorldStreamer {
                         if now_pending {
                             self.coarsening_priorities_dirty = true;
                             if !self.try_promote_surface_free_delivered_spec(lod, new_spec)
-                                && !self.staged_meshes.contains_key(&lod)
-                                && !self.in_flight_lod.contains_key(&lod)
+                                && !self.is_coarse_staged_current(lod, new_spec, desired_mode)
+                                && !self.is_coarse_in_flight_current(lod, new_spec, desired_mode)
                             {
                                 self.enqueue_or_deliver_cached_lod(
                                     lod,
@@ -1412,11 +1431,17 @@ impl WorldStreamer {
                     }
                     return false;
                 }
-                if self.lod_tree.transition_spec(coord) != spec {
-                    return false;
-                }
-                if self.desired_lod_field_mode(coord) != field_mode {
-                    self.enqueue_pending_lod(coord, self.focus_chunk, true);
+                let current_spec = self.lod_tree.transition_spec(coord);
+                let current_mode = self.desired_lod_field_mode(coord);
+                if current_spec != spec || current_mode != field_mode {
+                    if !self.is_coarse_staged_current(coord, current_spec, current_mode)
+                        && (!self.is_delivered(coord)
+                            || self.delivered_lod_specs.get(&coord) != Some(&current_spec)
+                            || self.delivered_lod_modes.get(&coord) != Some(&current_mode)
+                            || self.lod_overlay.has_refresh(coord))
+                    {
+                        self.enqueue_pending_lod(coord, self.focus_chunk, true);
+                    }
                     return false;
                 }
                 self.deliver_lod_mesh(coord, spec, field_mode, job_refresh_rev, geom, events)
@@ -1720,6 +1745,7 @@ impl WorldStreamer {
             .filter(|n| n.level > 0)
             .collect();
         for lod in desired_coarse {
+            let spec = self.lod_tree.transition_spec(lod);
             let desired_mode = self.desired_lod_field_mode(lod);
             let current_mode = self
                 .staged_lod_modes
@@ -1727,12 +1753,24 @@ impl WorldStreamer {
                 .or_else(|| self.delivered_lod_modes.get(&lod))
                 .copied();
             if current_mode == Some(desired_mode) {
-                if self
+                let cancelled_stale_in_flight = if self
                     .in_flight_lod
                     .get(&lod)
                     .is_some_and(|m| m.field_mode != desired_mode)
                 {
                     self.in_flight_lod.remove(&lod);
+                    true
+                } else {
+                    false
+                };
+                // 撤掉异模式在途票据后，若目标规格/内容刷新/交付尚未对齐，必须立刻补排，杜绝折返改面丢生产者。
+                if cancelled_stale_in_flight
+                    && (!self.is_delivered(lod)
+                        || self.delivered_lod_specs.get(&lod) != Some(&spec)
+                        || self.lod_overlay.has_refresh(lod))
+                    && !self.is_coarse_staged_current(lod, spec, desired_mode)
+                {
+                    self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, events);
                 }
                 continue;
             }
@@ -1748,7 +1786,6 @@ impl WorldStreamer {
                 }
                 continue;
             }
-            let spec = self.lod_tree.transition_spec(lod);
             self.in_flight_lod.remove(&lod);
             self.staged_meshes.remove(&lod);
             self.staged_lod_specs.remove(&lod);
@@ -1756,6 +1793,33 @@ impl WorldStreamer {
             self.staged_lod_refresh_revs.remove(&lod);
             self.enqueue_or_deliver_cached_lod(lod, spec, focus_chunk, events);
         }
+    }
+
+    #[inline]
+    fn is_coarse_staged_current(
+        &self,
+        lod: LodCoord,
+        spec: TransitionSpec,
+        field_mode: TerrainFieldMode,
+    ) -> bool {
+        self.staged_meshes.contains_key(&lod)
+            && self.staged_lod_specs.get(&lod) == Some(&spec)
+            && self.staged_lod_modes.get(&lod) == Some(&field_mode)
+            && self.is_staged_lod_content_current(lod)
+    }
+
+    #[inline]
+    fn is_coarse_in_flight_current(
+        &self,
+        lod: LodCoord,
+        spec: TransitionSpec,
+        field_mode: TerrainFieldMode,
+    ) -> bool {
+        self.in_flight_lod.get(&lod).is_some_and(|meta| {
+            meta.spec == spec
+                && meta.field_mode == field_mode
+                && meta.refresh_rev == self.lod_overlay.refresh_rev(lod)
+        })
     }
 
     fn enqueue_or_deliver_cached_lod(
@@ -2817,6 +2881,7 @@ impl WorldStreamer {
         self.cancel_l0_mesh(coord);
         self.in_flight_mesh.remove(&coord);
         self.staged_meshes.remove(&LodCoord::l0(coord));
+        self.staged_lod_modes.remove(&LodCoord::l0(coord));
         self.fault_degraded_visual_revs.remove(&coord);
         self.vdb_cold_retained.remove(&coord);
         if self.vdb_present.remove(&coord) {
@@ -2835,6 +2900,7 @@ impl WorldStreamer {
             self.cleanup_faulted_physics_demand(nb);
             self.in_flight_mesh.remove(&nb);
             self.staged_meshes.remove(&LodCoord::l0(nb));
+            self.staged_lod_modes.remove(&LodCoord::l0(nb));
             self.fault_degraded_visual_revs.remove(&nb);
             if self.lod_tree.contains_l0(nb) && !self.is_chunk_faulted(nb) {
                 requeued_gen |= self.schedule_l0_mesh_deferred(nb, false);

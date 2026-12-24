@@ -838,7 +838,14 @@ impl WorldStreamer {
                 let coord = lod.coord;
                 if affected.contains(&coord) {
                     if let Some(fresh) = fresh_visuals.get(&coord) {
-                        self.stage_l0_mesh(lod, Arc::clone(fresh));
+                        let mode = if self.is_l0_deep_interior_pruned(coord)
+                            || self.use_l0_macro_shell_mesh(coord)
+                        {
+                            crate::worldgen::TerrainFieldMode::default_macro_shell()
+                        } else {
+                            crate::worldgen::TerrainFieldMode::Full
+                        };
+                        self.stage_l0_mesh_in_mode(lod, mode, Arc::clone(fresh));
                     } else if self.neighborhood_faulted_mask(coord) == 0
                         && self.is_l0_slot_complete_and_valid(coord)
                     {
@@ -850,6 +857,7 @@ impl WorldStreamer {
                         self.stage_l0_mesh(lod, Arc::clone(&self.empty_geometry));
                     } else {
                         self.staged_meshes.remove(&lod);
+                        self.staged_lod_modes.remove(&lod);
                         if !self.in_flight_mesh.contains_key(&coord) {
                             requeued_gen |= self.schedule_l0_mesh_deferred(
                                 coord,
