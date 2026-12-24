@@ -375,11 +375,10 @@ pub(super) fn compute_lod_edit_impact(
         return Some((ALL_TRANSITION_FACES_MASK, ALL_TRANSITION_EDGES_MASK));
     };
     let half = step >> 1;
-    let fine_half = half >> 1;
-    let inner = 3 * step + half;
-    let tang_neg = 2 * step + half;
-    let tang_pos = step + half + 1;
-    let outer_pos = 3 * half + fine_half + 1;
+    let inner = 3 * step;
+    let tang_neg = 2 * step;
+    let tang_pos = step + 1;
+    let outer_pos = 3 * half + 1;
 
     let band_lo = [
         origin[0] - tang_neg,
@@ -422,78 +421,86 @@ pub(super) fn compute_lod_edit_impact(
         {
             return false;
         }
-        touched_band = true;
 
         let in_tang = [p[0] < tang_hi[0], p[1] < tang_hi[1], p[2] < tang_hi[2]];
         let in_neg = [p[0] < neg_hi[0], p[1] < neg_hi[1], p[2] < neg_hi[2]];
         let in_pos = [p[0] >= pos_lo[0], p[1] >= pos_lo[1], p[2] >= pos_lo[2]];
 
+        let mut local_faces = 0_u8;
+        let mut local_edges = 0_u16;
+
         if in_tang[1] && in_tang[2] {
             if in_neg[0] {
-                face_mask |= TransitionFace::NegX.bit();
+                local_faces |= TransitionFace::NegX.bit();
             }
             if in_pos[0] {
-                face_mask |= TransitionFace::PosX.bit();
+                local_faces |= TransitionFace::PosX.bit();
             }
         }
         if in_tang[0] && in_tang[2] {
             if in_neg[1] {
-                face_mask |= TransitionFace::NegY.bit();
+                local_faces |= TransitionFace::NegY.bit();
             }
             if in_pos[1] {
-                face_mask |= TransitionFace::PosY.bit();
+                local_faces |= TransitionFace::PosY.bit();
             }
         }
         if in_tang[0] && in_tang[1] {
             if in_neg[2] {
-                face_mask |= TransitionFace::NegZ.bit();
+                local_faces |= TransitionFace::NegZ.bit();
             }
             if in_pos[2] {
-                face_mask |= TransitionFace::PosZ.bit();
+                local_faces |= TransitionFace::PosZ.bit();
             }
         }
 
         if in_tang[2] {
             if in_neg[0] && in_neg[1] {
-                edge_mask |= transition_edge_bit(TransitionFace::NegX, TransitionFace::NegY);
+                local_edges |= transition_edge_bit(TransitionFace::NegX, TransitionFace::NegY);
             }
             if in_neg[0] && in_pos[1] {
-                edge_mask |= transition_edge_bit(TransitionFace::NegX, TransitionFace::PosY);
+                local_edges |= transition_edge_bit(TransitionFace::NegX, TransitionFace::PosY);
             }
             if in_pos[0] && in_neg[1] {
-                edge_mask |= transition_edge_bit(TransitionFace::PosX, TransitionFace::NegY);
+                local_edges |= transition_edge_bit(TransitionFace::PosX, TransitionFace::NegY);
             }
             if in_pos[0] && in_pos[1] {
-                edge_mask |= transition_edge_bit(TransitionFace::PosX, TransitionFace::PosY);
+                local_edges |= transition_edge_bit(TransitionFace::PosX, TransitionFace::PosY);
             }
         }
         if in_tang[1] {
             if in_neg[0] && in_neg[2] {
-                edge_mask |= transition_edge_bit(TransitionFace::NegX, TransitionFace::NegZ);
+                local_edges |= transition_edge_bit(TransitionFace::NegX, TransitionFace::NegZ);
             }
             if in_neg[0] && in_pos[2] {
-                edge_mask |= transition_edge_bit(TransitionFace::NegX, TransitionFace::PosZ);
+                local_edges |= transition_edge_bit(TransitionFace::NegX, TransitionFace::PosZ);
             }
             if in_pos[0] && in_neg[2] {
-                edge_mask |= transition_edge_bit(TransitionFace::PosX, TransitionFace::NegZ);
+                local_edges |= transition_edge_bit(TransitionFace::PosX, TransitionFace::NegZ);
             }
             if in_pos[0] && in_pos[2] {
-                edge_mask |= transition_edge_bit(TransitionFace::PosX, TransitionFace::PosZ);
+                local_edges |= transition_edge_bit(TransitionFace::PosX, TransitionFace::PosZ);
             }
         }
         if in_tang[0] {
             if in_neg[1] && in_neg[2] {
-                edge_mask |= transition_edge_bit(TransitionFace::NegY, TransitionFace::NegZ);
+                local_edges |= transition_edge_bit(TransitionFace::NegY, TransitionFace::NegZ);
             }
             if in_neg[1] && in_pos[2] {
-                edge_mask |= transition_edge_bit(TransitionFace::NegY, TransitionFace::PosZ);
+                local_edges |= transition_edge_bit(TransitionFace::NegY, TransitionFace::PosZ);
             }
             if in_pos[1] && in_neg[2] {
-                edge_mask |= transition_edge_bit(TransitionFace::PosY, TransitionFace::NegZ);
+                local_edges |= transition_edge_bit(TransitionFace::PosY, TransitionFace::NegZ);
             }
             if in_pos[1] && in_pos[2] {
-                edge_mask |= transition_edge_bit(TransitionFace::PosY, TransitionFace::PosZ);
+                local_edges |= transition_edge_bit(TransitionFace::PosY, TransitionFace::PosZ);
             }
+        }
+
+        if (in_tang[0] && in_tang[1] && in_tang[2]) || local_faces != 0 || local_edges != 0 {
+            touched_band = true;
+            face_mask |= local_faces;
+            edge_mask |= local_edges;
         }
 
         face_mask == ALL_TRANSITION_FACES_MASK && edge_mask == ALL_TRANSITION_EDGES_MASK
@@ -547,26 +554,25 @@ const fn face_normal_voxel_range(
     face: TransitionFace,
 ) -> (i128, i128) {
     let half = step >> 1;
-    let fine_half = half >> 1;
-    let inner_margin = 3 * step + half;
+    let inner_margin = 3 * step;
     if face_is_pos(face) {
         let face_pos = origin + span;
-        // 粗块正侧 Halo 延伸 `step + half`，相邻细子块内侧延伸 `3*half + fine_half`。
-        let outer_pos = 3 * half + fine_half;
+        // 粗块正侧 Halo 延伸 `step`，相邻细子块内侧 3 细格延伸 `3 * half`（>= step）。
+        let outer_pos = 3 * half;
         (face_pos - inner_margin, face_pos + outer_pos + 1)
     } else {
         let face_pos = origin;
-        // 粗块负侧 Halo 延伸 `2*step + half`（已严格涵盖相邻细子块内侧采样带）。
-        let outer_neg = 2 * step + half;
+        // 粗块负侧 Halo 延伸 `2 * step`（严格涵盖相邻细子块内侧采样带）。
+        let outer_neg = 2 * step;
         (face_pos - outer_neg, face_pos + inner_margin + 1)
     }
 }
 
 /// 计算粗节点 `lod`（`level >= 1`）在过渡面 `face` 发生变化时的双侧完整采样带与过渡模板影响半开体素盒。
 ///
-/// 覆盖规则网格内缩层（`0..=1` / `31..=32` 粗格）、`36³` 粗 Halo + 27-tap 半步、`69×69×3` 细过渡板条、
-/// `34³` 硬方块 Halo 以及共享面外侧相邻细子块对应采样带。
-fn transition_face_influence_box(
+/// 覆盖规则网格内缩层（`0..=1` / `31..=32` 粗格）、`36³` 共享 L0 粗 Halo（`[-2*step, +33*step]`）、
+/// `69×69×3` 细过渡板条、`34³` 硬方块 Halo 以及共享面外侧相邻细子块对应采样带。
+pub(super) fn transition_face_influence_box(
     lod: LodCoord,
     face: TransitionFace,
 ) -> Option<([i128; 3], [i128; 3])> {
@@ -574,9 +580,8 @@ fn transition_face_influence_box(
         return None;
     }
     let (origin, step, span) = lod_voxel_span_i128(lod)?;
-    let half = step >> 1;
-    let tang_neg = 2 * step + half;
-    let tang_pos = step + half + 1;
+    let tang_neg = 2 * step;
+    let tang_pos = step + 1;
     let axis = face_axis(face);
     let (n_lo, n_hi) = face_normal_voxel_range(origin[axis], span, step, face);
     let mut min_v = [0_i128; 3];
@@ -594,7 +599,7 @@ fn transition_face_influence_box(
 }
 
 /// 计算粗节点 `lod`（`level >= 1`）在两条垂直面共享棱边（含两端角点）处的双侧完整采样带与过渡模板影响半开体素盒。
-fn transition_edge_influence_box(
+pub(super) fn transition_edge_influence_box(
     lod: LodCoord,
     face_a: TransitionFace,
     face_b: TransitionFace,
@@ -608,9 +613,8 @@ fn transition_edge_influence_box(
         return None;
     }
     let (origin, step, span) = lod_voxel_span_i128(lod)?;
-    let half = step >> 1;
-    let tang_neg = 2 * step + half;
-    let tang_pos = step + half + 1;
+    let tang_neg = 2 * step;
+    let tang_pos = step + 1;
     let (a_lo, a_hi) = face_normal_voxel_range(origin[axis_a], span, step, face_a);
     let (b_lo, b_hi) = face_normal_voxel_range(origin[axis_b], span, step, face_b);
     let mut min_v = [0_i128; 3];
@@ -635,8 +639,7 @@ fn node_contact_influence_box(a: LodCoord, b: LodCoord) -> Option<([i128; 3], [i
     let (a_o, a_step, a_span) = lod_voxel_span_i128(a)?;
     let (b_o, b_step, b_span) = lod_voxel_span_i128(b)?;
     let step = a_step.max(b_step);
-    let half = step >> 1;
-    let margin = 3 * step + half;
+    let margin = 3 * step;
     let mut min_v = [0_i128; 3];
     let mut max_excl_v = [0_i128; 3];
     for i in 0..3 {

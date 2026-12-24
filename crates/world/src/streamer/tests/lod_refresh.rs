@@ -1,5 +1,11 @@
 use super::{
-    super::{transition::transition_edge_bit, *},
+    super::{
+        transition::{
+            compute_lod_edit_impact, transition_edge_bit, transition_edge_influence_box,
+            transition_face_influence_box,
+        },
+        *,
+    },
     fixtures::{TempWorldDir, lod_config, view_params, view_params_vh, wait_idle},
 };
 use crate::{
@@ -899,7 +905,7 @@ fn non_seam_whole_node_refresh_does_not_block_first_brick_delivery() {
     let target_lod = LodCoord::l0(ChunkCoord::new(1, 500, 0));
 
     // 子场景 A：稳态下 B 远端 (100,16016,16) 非空，直接于距相机 2m 的 (44,16016,16) 放首砖，
-    // 虽与 B 块级邻接但旧新 B.NegX 带 x=[59,72) 全空，A 必须退场且首砖当帧同步交付。
+    // 虽与 B 块级邻接但旧新 B.NegX 带 x=[60,71) 全空，A 必须退场且首砖当帧同步交付。
     {
         let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
         streamer.update_view(view);
@@ -1310,7 +1316,7 @@ fn batch_size_invariant_edge_impact_does_not_block_first_brick_delivery() {
     let shared_edge_bit = transition_edge_bit(TransitionFace::NegX, TransitionFace::NegZ);
 
     // 两列共 34 格位于同一 L0 块，分别落入 B.NegX (x=68,z=88) 与 B.NegZ (x=88,z=68)，
-    // 均不触及共享棱 (NegX,NegZ) 盒 x∈[59,72) ∧ z∈[59,72)。
+    // 均不触及共享棱 (NegX,NegZ) 盒 x∈[60,71) ∧ z∈[60,71)。
     let col1: Vec<(WorldVoxel, VoxelSample)> = (16_010..=16_026_i64)
         .map(|y| (WorldVoxel::new(68, y, 88), brick_sample))
         .collect();
@@ -1385,4 +1391,126 @@ fn batch_size_invariant_edge_impact_does_not_block_first_brick_delivery() {
         single_batch_masks, split_batch_masks,
         "一次性 34 格与分批 17+17 格产生的面/棱刷新掩码必须逐位完全一致"
     );
+}
+
+#[test]
+fn shared_l0_halo_edit_impact_rejects_stale_half_step_and_matches_influence_boxes() {
+    let contains = |box_opt: Option<([i128; 3], [i128; 3])>, v: [i64; 3]| -> bool {
+        let Some((lo, hi)) = box_opt else {
+            return false;
+        };
+        (0..3).all(|i| {
+            let p = i128::from(v[i]);
+            p >= lo[i] && p < hi[i]
+        })
+    };
+
+    // 1. L1 原点 (0, 0, 0)（step=2, span=64）：自身共享 L0 Halo 为 [-4, 66]³。
+    //    旧 27-tap 半步位置 x=-5（及切向 y=-5 / z=-5）严禁再触发伪刷新，真实边界 x=-4 必须命中 NegX。
+    let l1 = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+    assert_eq!(
+        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[-5, 16, 16]])),
+        None,
+        "L1 原点 0 下 x=-5 位于共享 L0 Halo [-4, 66] 外，严禁触发伪刷新"
+    );
+    assert_eq!(
+        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[16, -5, 16]])),
+        None,
+        "L1 切向 y=-5 位于共享 L0 Halo 外，严禁触发伪刷新"
+    );
+    assert_eq!(
+        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[-4, 16, 16]])),
+        Some((TransitionFace::NegX.bit(), 0)),
+        "L1 真实 Halo 负侧边界 x=-4 必须命中 NegX"
+    );
+    assert_eq!(
+        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[6, 16, 16]])),
+        Some((TransitionFace::NegX.bit(), 0)),
+        "L1 NegX 内侧 3*step=6 必须命中 NegX"
+    );
+    assert_eq!(
+        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[7, 16, 16]])),
+        Some((0, 0)),
+        "L1 x=7 超出 NegX 内侧 3*step=6（旧 3*step+half=7），仅命中块体内部而非 NegX 接缝"
+    );
+    assert_eq!(
+        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[67, 16, 16]])),
+        Some((TransitionFace::PosX.bit(), 0)),
+        "L1 PosX 外侧细子块 3*half=3（x=67）必须命中 PosX 双侧影响带"
+    );
+    assert_eq!(
+        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[68, 16, 16]])),
+        None,
+        "L1 PosX 外侧 x=68 超出细子块采样带，严禁触发伪刷新"
+    );
+    assert_eq!(
+        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[67, 67, 67]])),
+        None,
+        "L1 远对角外侧 (67,67,67) 既不在自身 Halo [-4,66]³ 也不在任何面/棱影响盒，严禁触发伪刷新"
+    );
+
+    // 2. 逐格核验 L1 与 L2 在关键边界坐标上，compute_lod_edit_impact 与 transition_face/edge_influence_box 严格等价。
+    for level in [1_u8, 2_u8] {
+        let lod = LodCoord::new(level, ChunkCoord::new(0, 0, 0));
+        let step = 1_i64 << level;
+        let half = step >> 1;
+        let span = 32 * step;
+        let xs = [
+            -2 * step - 1,
+            -2 * step,
+            0,
+            3 * step,
+            3 * step + 1,
+            span / 2,
+            span - 3 * step - 1,
+            span - 3 * step,
+            span + step,
+            span + step + 1,
+            span + 3 * half,
+            span + 3 * half + 1,
+        ];
+        for &x in &xs {
+            for &y in &[
+                -2 * step - 1,
+                -2 * step,
+                3 * step,
+                span / 2,
+                span + step,
+                span + 3 * half,
+            ] {
+                for &z in &[
+                    -2 * step - 1,
+                    -2 * step,
+                    span / 2,
+                    span + step,
+                    span + 3 * half,
+                ] {
+                    let p = [x, y, z];
+                    let got = compute_lod_edit_impact(lod, EditedVoxels::Points(&[p]));
+                    let mut exp_faces = 0_u8;
+                    for face in TransitionFace::ALL {
+                        if contains(transition_face_influence_box(lod, face), p) {
+                            exp_faces |= face.bit();
+                        }
+                    }
+                    let mut exp_edges = 0_u16;
+                    for (i, &fa) in TransitionFace::ALL.iter().enumerate() {
+                        for &fb in &TransitionFace::ALL[(i + 1)..] {
+                            let bit = transition_edge_bit(fa, fb);
+                            if bit != 0 && contains(transition_edge_influence_box(lod, fa, fb), p) {
+                                exp_edges |= bit;
+                            }
+                        }
+                    }
+                    let in_self_halo = p.iter().all(|&c| c >= -2 * step && c <= span + step);
+                    let expected = (in_self_halo || exp_faces != 0 || exp_edges != 0)
+                        .then_some((exp_faces, exp_edges));
+                    assert_eq!(
+                        got, expected,
+                        "L{level} 坐标 {p:?} 的 compute_lod_edit_impact 必须与自身 Halo 及全部面/棱影响盒逐格等价"
+                    );
+                }
+            }
+        }
+    }
 }
