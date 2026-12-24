@@ -748,12 +748,240 @@ fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
 }
 
 #[test]
-fn coarsening_queue_prioritizes_high_lod_coarsening_and_blocks_starvation() {
+fn coarsening_work_makes_progress_under_near_backlog_and_cold_load_stays_nearest_first() {
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 8, 2));
+
+    // 1. 纯冷加载（无 stale_delivered 粗化滞留）时，LOD 队列必须严格保持由近及远顺序。
+    let initial_view = view_params_vh(
+        [8.0, 16.0, 8.0],
+        [1.0, 0.0, 0.0],
+        720.0,
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        3,
+    );
+    streamer.set_in_flight_limits(0, 0);
+    streamer.reconcile_view_inner(initial_view, false, false);
+    assert_eq!(streamer.pending_lod.coarsen_len(), 0);
+    let mut cold_probe = streamer.pending_lod.clone();
+    let mut prev_dist2 = -1_i128;
+    let mut cold_count = 0_usize;
+    while let Some(coord) = cold_probe.pop_fair(false) {
+        let d2 = world_distance_sq(streamer.focus_chunk, coord);
+        assert!(
+            d2 >= prev_dist2,
+            "纯冷加载下 LOD 出队必须保持由近及远：{d2} < {prev_dist2}"
+        );
+        prev_dist2 = d2;
+        cold_count += 1;
+    }
+    assert!(cold_count > 10);
+
+    // 2. 建立稳态在屏切面后大步前移，同时制造近景常规积压与远景粗化滞留。
+    streamer.pending_lod.clear();
+    let initial_desired: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+    for lod in initial_desired {
+        streamer.insert_delivered(lod);
+        if lod.level > 0 {
+            let spec = streamer.lod_tree.transition_spec(lod);
+            streamer.delivered_lod_specs.insert(lod, spec);
+            streamer.delivered_non_empty_lod.insert(lod);
+        }
+    }
+    let moved_view = LodViewParams {
+        camera_pos: [320.0, 16.0, 8.0],
+        ..initial_view
+    };
+    streamer.reconcile_view_inner(moved_view, false, false);
+    streamer.assert_transition_index_consistent();
+
+    assert!(
+        streamer.pending_lod.coarsen_len() > 0 && streamer.pending_lod.regular_len() > 0,
+        "前移视图必须同时产生远景粗化任务（{}）与近景常规任务（{}）",
+        streamer.pending_lod.coarsen_len(),
+        streamer.pending_lod.regular_len()
+    );
+
+    // 3. 在存在更近常规积压的有限并发配额下，远景粗化与常规任务均须立即获得推进，绝不被近景积压饿死。
+    streamer.set_in_flight_limits(4, 6);
+    streamer.ready_mesh.clear();
+    let mut ev = Vec::new();
+    let _ = streamer.dispatch_pending(&mut ev);
+    let in_flight_coarsen = streamer
+        .in_flight_lod
+        .values()
+        .filter(|m| m.is_coarsening)
+        .count();
+    let in_flight_regular = streamer.in_flight_lod.len() - in_flight_coarsen;
+    assert!(
+        in_flight_coarsen > 0 && in_flight_regular > 0,
+        "存在近景积压时，远景粗化与近景常规任务必须同时取得进展：coarsen={in_flight_coarsen}, regular={in_flight_regular}"
+    );
+}
+
+#[test]
+fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog() {
+    use super::super::transition::TransitionAction;
+    use crate::lod_tree::TRANSITION_FACE_DIRS;
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 19,
+        base_height: 8,
+        relief: 0.0,
+        sea_level: 0,
+        caves: false,
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(1, 4, 0));
     let content = streamer.generator.content_bounds();
 
-    // 1. 建立初始 4 级 LOD 切面并直接标记已交付，构造包含 L1..=L4 的稳态在屏集合。
+    // 探测真实 2-hop 粗化方格场景：C 粗化，直接邻块 B 失过渡面，二跳邻块 D 仅失 neighbor_faces 位
+    // 且表面穿共棱形成 Deliver(C) -> UpdateSpec(B) -> UpdateSpec(D)。
+    let mut found = None;
+    for vh in [120.0_f32, 160.0, 200.0, 240.0, 280.0] {
+        let view1 = view_params_vh(
+            [16.0, 4.0, 16.0],
+            [1.0, 0.0, 0.0],
+            vh,
+            1,
+            LodQuality::Medium,
+            3,
+        );
+        let mut t1 = crate::lod_tree::LodTree::default();
+        let _ = t1.update(view1, content, |_, min_m, max_m| {
+            generator.classify_region(min_m, max_m)
+        });
+        for dz in [16.0_f32, 24.0, 32.0, 48.0] {
+            let view2 = LodViewParams {
+                camera_pos: [16.0, 4.0, 16.0 + dz],
+                ..view1
+            };
+            let mut t2 = crate::lod_tree::LodTree::default();
+            let _ = t2.update(view2, content, |_, min_m, max_m| {
+                generator.classify_region(min_m, max_m)
+            });
+            for &c in t2.desired() {
+                if c.level != 1 || c.coord.y != 0 || t1.is_desired(c) {
+                    continue;
+                }
+                if !c.children().into_iter().all(|ch| t1.is_desired(ch)) {
+                    continue;
+                }
+                for (_, dir_b) in TRANSITION_FACE_DIRS {
+                    if dir_b[1] != 0 {
+                        continue;
+                    }
+                    let Some(bc) = c.coord.offset(dir_b[0], dir_b[1], dir_b[2]) else {
+                        continue;
+                    };
+                    let b = LodCoord::new(1, bc);
+                    if !t1.is_desired(b) || !t2.is_desired(b) {
+                        continue;
+                    }
+                    let b_old = t1.transition_spec(b);
+                    let b_new = t2.transition_spec(b);
+                    if b_old.faces == b_new.faces {
+                        continue;
+                    }
+                    for (_, dir_d) in TRANSITION_FACE_DIRS {
+                        if dir_d[1] != 0 {
+                            continue;
+                        }
+                        let Some(dc) = b.coord.offset(dir_d[0], dir_d[1], dir_d[2]) else {
+                            continue;
+                        };
+                        let d = LodCoord::new(1, dc);
+                        let manhattan_cd = (d.coord.x - c.coord.x).abs()
+                            + (d.coord.y - c.coord.y).abs()
+                            + (d.coord.z - c.coord.z).abs();
+                        if manhattan_cd != 2 || !t1.is_desired(d) || !t2.is_desired(d) {
+                            continue;
+                        }
+                        let d_old = t1.transition_spec(d);
+                        let d_new = t2.transition_spec(d);
+                        if d_old.faces == d_new.faces && d_old != d_new {
+                            found = Some((view1, view2, c, b, d));
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let (view1, view2, c, b, d) = found
+        .expect("平地 L1 切面应存在 C 粗化、B 失过渡面、D 仅失 neighbor_faces 的 2-hop 方格拓扑");
+
+    // 按 view1 建立全量已交付态，再切换至 view2（冻结派发）。
+    let _ = streamer.lod_tree.update(view1, content, |_, min_m, max_m| {
+        streamer.generator.classify_region(min_m, max_m)
+    });
+    streamer.view = Some(view1);
+    streamer.focus_chunk = ChunkCoord::new(1, 0, 1);
+    for lod in streamer
+        .lod_tree
+        .desired()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        streamer.insert_delivered(lod);
+        if lod.level > 0 {
+            let spec = streamer.lod_tree.transition_spec(lod);
+            streamer.delivered_lod_specs.insert(lod, spec);
+            streamer.delivered_non_empty_lod.insert(lod);
+        }
+    }
+
+    streamer.set_in_flight_limits(0, 0);
+    streamer.reconcile_view_inner(view2, false, false);
+
+    // 验证真实换挡依赖链确为 2-hop：Deliver(C) -> UpdateSpec(B) -> UpdateSpec(D)（D 非 C 直接邻居）。
+    let mut c_deps = Vec::new();
+    streamer.push_action_dependencies(TransitionAction::Deliver(c), &mut |dep| c_deps.push(dep));
+    assert!(c_deps.contains(&TransitionAction::UpdateSpec(b)));
+    assert!(!c_deps.contains(&TransitionAction::UpdateSpec(d)));
+    let mut b_deps = Vec::new();
+    streamer.push_action_dependencies(TransitionAction::UpdateSpec(b), &mut |dep| b_deps.push(dep));
+    assert!(b_deps.contains(&TransitionAction::UpdateSpec(d)));
+
+    assert!(
+        streamer.coarsening_priority_level(d).is_some(),
+        "二跳传递依赖 D 必须通过依赖传播获得粗化优先级，避免被近景 regular 积压饿死整批"
+    );
+    assert!(streamer.pending_lod.contains(d));
+    // 验证 D 已被归类到 coarsen 队列而非留在 regular 队列。
+    let mut probe = streamer.pending_lod.clone();
+    let mut found_in_coarsen = false;
+    while probe.coarsen_len() > 0 {
+        if probe.pop_fair(true) == Some(d) {
+            found_in_coarsen = true;
+            break;
+        }
+    }
+    assert!(
+        found_in_coarsen,
+        "二跳传递依赖 D 必须进入 coarsen 队列而非留在 regular 队列"
+    );
+}
+
+#[test]
+fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 4, 2));
+    let content = streamer.generator.content_bounds();
+
     let initial_view = view_params_vh(
         [8.0, 16.0, 8.0],
         [1.0, 0.0, 0.0],
@@ -769,8 +997,13 @@ fn coarsening_queue_prioritizes_high_lod_coarsening_and_blocks_starvation() {
         });
     streamer.view = Some(initial_view);
     streamer.focus_chunk = ChunkCoord::new(0, 1, 0);
-    let initial_desired: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
-    for lod in initial_desired {
+    for lod in streamer
+        .lod_tree
+        .desired()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+    {
         streamer.insert_delivered(lod);
         if lod.level > 0 {
             let spec = streamer.lod_tree.transition_spec(lod);
@@ -779,78 +1012,52 @@ fn coarsening_queue_prioritizes_high_lod_coarsening_and_blocks_starvation() {
         }
     }
 
-    // 2. 向 +X 推进大步移动（同时产生近景细化 + 远景 L2/L3/L4 粗化滞留），冻结派发观察队列分级与出队顺序。
+    // 移动视角同时产生多个 coarsen 与 regular 粗任务。
     streamer.set_in_flight_limits(0, 0);
     let moved_view = LodViewParams {
         camera_pos: [320.0, 16.0, 8.0],
         ..initial_view
     };
     streamer.reconcile_view_inner(moved_view, false, false);
-    streamer.assert_transition_index_consistent();
+    assert!(streamer.pending_lod.coarsen_len() >= 2 && streamer.pending_lod.regular_len() >= 2);
 
-    assert!(
-        streamer.pending_lod.coarsen_len() > 0 && streamer.pending_lod.regular_len() > 0,
-        "前移视图必须同时产生远景粗化任务（{}）与近景常规任务（{}）",
-        streamer.pending_lod.coarsen_len(),
-        streamer.pending_lod.regular_len()
-    );
-
-    // 验证 coarsen 队尾按最高粗化层级优先（pop 顺序单调不升），且所有元素均确为粗化或粗化阻滞邻块。
-    let mut probe_queue = streamer.pending_lod.clone();
-    let mut prev_coarsen_lvl = u8::MAX;
-    let mut coarsen_popped = 0_usize;
-    let mut saw_higher_lod_before_lower = false;
-    let mut first_coarsen_lvl = 0_u8;
-    while probe_queue.coarsen_len() > 0 {
-        let coord = probe_queue.pop_fair(true).unwrap();
-        let lvl = streamer
-            .coarsening_priority_level(coord)
-            .expect("coarsen 队列元素必须具备有效粗化优先级");
-        if coarsen_popped == 0 {
-            first_coarsen_lvl = lvl;
-        }
-        if lvl < first_coarsen_lvl {
-            saw_higher_lod_before_lower = true;
-        }
-        assert!(
-            lvl <= prev_coarsen_lvl,
-            "coarsen 出队层级必须按 L4->L1 单调不升：{lvl} > {prev_coarsen_lvl}"
-        );
-        prev_coarsen_lvl = lvl;
-        coarsen_popped += 1;
-    }
-    assert!(
-        coarsen_popped >= 2 && saw_higher_lod_before_lower,
-        "测试场景应覆盖多层级远景粗化优先级排序（首出队 L{first_coarsen_lvl}，共 {coarsen_popped} 项）"
-    );
-
-    // 验证 regular 队列保持严格由近及远出队顺序（保留冷加载/近景细化近处优先）。
-    let mut prev_dist2 = -1_i128;
-    while probe_queue.regular_len() > 0 {
-        let coord = probe_queue.pop_fair(false).unwrap();
-        let d2 = world_distance_sq(streamer.focus_chunk, coord);
-        assert!(
-            d2 >= prev_dist2,
-            "regular 队列必须保持由近及远出队：{d2} < {prev_dist2}"
-        );
-        prev_dist2 = d2;
-    }
-
-    // 3. 打开有限并发槽位（max_in_flight_mesh = 6），即便近景 regular 队列更近，
-    //    远景粗化仍须稳定获得 >= 50% 的 LOD 并发槽位，绝不被近景细化饿死。
-    streamer.set_in_flight_limits(4, 6);
+    // 模拟 max_in_flight_mesh=2 且 L0 持续占用 1 槽：每轮仅剩 1 个 LOD 空槽且平手 (0 == 0)。
+    streamer.set_in_flight_limits(4, 2);
     streamer.ready_mesh.clear();
+    let held_l0 = ChunkCoord::new(999, 0, 999);
+    streamer.in_flight_mesh.insert(
+        held_l0,
+        InFlightL0Mesh {
+            ticket: 42_000,
+            input_rev: 0,
+            fault_degraded: false,
+            physics_producer: false,
+        },
+    );
+
+    let mut coarsen_dispatched = 0_usize;
+    let mut regular_dispatched = 0_usize;
     let mut ev = Vec::new();
-    let _ = streamer.dispatch_pending(&mut ev);
-    let in_flight_coarsen = streamer
-        .in_flight_lod
-        .values()
-        .filter(|m| m.is_coarsening)
-        .count();
-    let in_flight_regular = streamer.in_flight_lod.len() - in_flight_coarsen;
+    for _ in 0..4 {
+        let _ = streamer.dispatch_pending(&mut ev);
+        assert_eq!(
+            streamer.in_flight_lod.len(),
+            1,
+            "单 LOD 槽位下每轮必须恰好派发 1 个粗任务"
+        );
+        let (&coord, &meta) = streamer.in_flight_lod.iter().next().unwrap();
+        if meta.is_coarsening {
+            coarsen_dispatched += 1;
+        } else {
+            regular_dispatched += 1;
+        }
+        // 模拟该单槽任务完成，释放唯一 LOD 槽位进入下一轮平手竞争。
+        streamer.in_flight_lod.remove(&coord);
+    }
+
     assert!(
-        in_flight_coarsen >= 2 && in_flight_coarsen >= in_flight_regular,
-        "双队列非空时远景粗化应至少获得一半在途槽位：coarsen={in_flight_coarsen}, regular={in_flight_regular}"
+        coarsen_dispatched >= 2 && regular_dispatched >= 2,
+        "单 LOD 槽连续平手竞争下 coarsen 与 regular 必须交替取得进展（coarsen={coarsen_dispatched}, regular={regular_dispatched}）"
     );
 }
 

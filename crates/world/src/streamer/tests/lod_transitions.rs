@@ -1531,6 +1531,19 @@ fn rollback_pending_mesh_swap_preserves_l1_neighbor_edit_refresh_geometry() {
         !streamer.staged_meshes.contains_key(&nb),
         "rollback_pending_mesh_swap 严禁把已需刷新的旧 nb 复活回 staged_meshes"
     );
+    // 回归校验：回滚移除 delivered_lod_specs[nb] 但 nb 仍在 delivered 中时，
+    // 增量路径、全量重建与不变量真值必须保持完全一致，绝不遗漏缺失旧 spec 的已交付邻块。
+    assert!(streamer.is_delivered(nb));
+    assert!(!streamer.delivered_lod_specs.contains_key(&nb));
+    assert!(streamer.pending_spec_updates.contains(&nb));
+    streamer.assert_transition_index_consistent();
+    let expected_pending_before_rebuild = streamer.pending_spec_updates.clone();
+    streamer.rebuild_pending_spec_updates_full();
+    assert_eq!(
+        streamer.pending_spec_updates, expected_pending_before_rebuild,
+        "全量重建 pending_spec_updates 必须与回滚后的增量口径完全一致"
+    );
+    streamer.assert_transition_index_consistent();
 
     // 4. 解除构网冻结并收敛：验证最终交付给渲染层的 nb 几何与按新输入重建的预期几何完全一致。
     streamer.set_in_flight_limits(16, 16);
@@ -1828,4 +1841,240 @@ fn incremental_transition_indices_stay_consistent_across_moves_turnaround_edits_
     assert!(streamer.empty_stale_refine_candidates.is_empty());
     assert!(streamer.pending_spec_updates.is_empty());
     assert_eq!(streamer.transitions.waiter_entry_counts(), (0, 0));
+}
+
+#[test]
+fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_subdivides() {
+    use super::super::transition::TransitionAction;
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 11,
+        base_height: 8,
+        relief: 0.0,
+        sea_level: 0,
+        caves: false,
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(1, 4, 0));
+    let content = streamer.generator.content_bounds();
+
+    // 探测真实 L1/L0 切面：存在未细分 L1 节点 P 至少在两个正交面上邻接已细分的 L1 节点 S、R，
+    // 且向 P 靠近后的 view2 会细分 P，同时保持 R 与 S 仍处于 L0 细分态（R 的切面完全不变）。
+    let mut found = None;
+    for vh in [120.0_f32, 160.0, 200.0, 240.0, 280.0, 320.0] {
+        let view1 = view_params_vh(
+            [16.0, 4.0, 16.0],
+            [1.0, 0.0, 0.0],
+            vh,
+            1,
+            LodQuality::Medium,
+            3,
+        );
+        let mut t1 = crate::lod_tree::LodTree::default();
+        let _ = t1.update(view1, content, |_, min_m, max_m| {
+            generator.classify_region(min_m, max_m)
+        });
+        for &p in t1.desired() {
+            if p.level != 1 || p.coord.y != 0 {
+                continue;
+            }
+            let spec = t1.transition_spec(p);
+            if spec.faces.count_ones() < 2 {
+                continue;
+            }
+            let mut split_nbs = Vec::new();
+            for (face, dir) in TRANSITION_FACE_DIRS {
+                if (spec.faces & face.bit()) != 0
+                    && dir[1] == 0
+                    && let Some(c) = p.coord.offset(dir[0], dir[1], dir[2])
+                {
+                    let nb = LodCoord::new(1, c);
+                    if nb.children().into_iter().all(|ch| t1.is_desired(ch)) {
+                        split_nbs.push(nb);
+                    }
+                }
+            }
+            if split_nbs.len() < 2 {
+                continue;
+            }
+            let p_center = [
+                (p.coord.x as f32 + 0.5) * 32.0,
+                4.0,
+                (p.coord.z as f32 + 0.5) * 32.0,
+            ];
+            let s = split_nbs[0];
+            let r = split_nbs[1];
+            let r_center = [
+                (r.coord.x as f32 + 0.5) * 32.0,
+                4.0,
+                (r.coord.z as f32 + 0.5) * 32.0,
+            ];
+            let targets = [
+                p_center,
+                [
+                    (p_center[0] + r_center[0]) * 0.5,
+                    4.0,
+                    (p_center[2] + r_center[2]) * 0.5,
+                ],
+                r_center,
+            ];
+            'search_v2: for target in targets {
+                for alpha in [0.35_f32, 0.55, 0.75, 1.0] {
+                    for vh2 in [vh, vh * 1.4, vh * 1.8] {
+                        let view2 = LodViewParams {
+                            camera_pos: [
+                                16.0 + (target[0] - 16.0) * alpha,
+                                4.0,
+                                16.0 + (target[2] - 16.0) * alpha,
+                            ],
+                            viewport_height_px: vh2,
+                            ..view1
+                        };
+                        let mut t2 = crate::lod_tree::LodTree::default();
+                        let _ = t2.update(view2, content, |_, min_m, max_m| {
+                            generator.classify_region(min_m, max_m)
+                        });
+                        if t2.is_desired(p) || !p.children().into_iter().all(|ch| t2.is_desired(ch))
+                        {
+                            continue;
+                        }
+                        if !r.children().into_iter().all(|ch| t2.is_desired(ch))
+                            || !s.children().into_iter().all(|ch| t2.is_desired(ch))
+                        {
+                            continue;
+                        }
+                        // 保证 view2 中 R 周围不再出现新的未暂存粗邻块 UpdateSpec 阻塞（所有粗面邻块要么一并细分，要么 spec 保持不变）。
+                        let r_free_of_new_spec_deps =
+                            TRANSITION_FACE_DIRS.iter().all(|&(_, dir)| {
+                                let Some(c) = r.coord.offset(dir[0], dir[1], dir[2]) else {
+                                    return true;
+                                };
+                                let nb = LodCoord::new(1, c);
+                                !t2.is_desired(nb)
+                                    || (t1.is_desired(nb)
+                                        && t1.transition_spec(nb) == t2.transition_spec(nb))
+                            });
+                        if r_free_of_new_spec_deps {
+                            found = Some((view1, view2, p, s, r));
+                            break 'search_v2;
+                        }
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let (view1, view2, p, s, r) =
+        found.expect("平地 L1 切面应存在双过渡面邻接 S/R 且前移细分 P 时 R 切面不变的几何配置");
+
+    // 建立 view1 切面，将除 S/R 外全部期望节点设为已交付；P 持有旧 spec=NONE 且已暂存最新 spec1（UpdateSpec(P) 本地就绪）；
+    // R 滞留于 stale_delivered 且全部 8 个 L0 子块已暂存就绪；S 滞留于 stale_delivered 且故意缺 1 个 L0 子块。
+    let _ = streamer.lod_tree.update(view1, content, |_, min_m, max_m| {
+        streamer.generator.classify_region(min_m, max_m)
+    });
+    streamer.view = Some(view1);
+    streamer.focus_chunk = ChunkCoord::new(1, 0, 1);
+
+    let r_children: HashSet<LodCoord> = r.children().into_iter().collect();
+    let s_children: Vec<LodCoord> = s.children().into_iter().collect();
+    let s_missing = s_children[0];
+    let s_children_set: HashSet<LodCoord> = s_children.iter().copied().collect();
+
+    let desired_v1: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+    for lod in desired_v1 {
+        if r_children.contains(&lod) || s_children_set.contains(&lod) {
+            continue;
+        }
+        streamer.insert_delivered(lod);
+        if lod.level > 0 {
+            let spec = if lod == p {
+                TransitionSpec::NONE
+            } else {
+                streamer.lod_tree.transition_spec(lod)
+            };
+            streamer.delivered_lod_specs.insert(lod, spec);
+            streamer.delivered_non_empty_lod.insert(lod);
+        }
+    }
+    streamer.insert_delivered(r);
+    streamer.delivered_lod_specs.insert(r, TransitionSpec::NONE);
+    streamer.delivered_non_empty_lod.insert(r);
+    streamer.insert_stale_delivered(r);
+
+    streamer.insert_delivered(s);
+    streamer.delivered_lod_specs.insert(s, TransitionSpec::NONE);
+    streamer.delivered_non_empty_lod.insert(s);
+    streamer.insert_stale_delivered(s);
+
+    streamer.rebuild_pending_spec_updates_full();
+    assert!(streamer.pending_spec_updates.contains(&p));
+
+    let empty = Arc::clone(&streamer.empty_geometry);
+    let p_spec = streamer.lod_tree.transition_spec(p);
+    streamer.stage_lod_mesh(p, p_spec, None, Arc::clone(&empty));
+
+    for &ch in &r_children {
+        let stamp = streamer.authoritative_complete_stamp(ch.coord).unwrap();
+        streamer.install_complete_l0_slot(ch.coord, &empty, stamp, true, false);
+        streamer.stage_l0_mesh(ch, Arc::clone(&empty));
+    }
+    for &ch in &s_children {
+        if ch == s_missing {
+            continue;
+        }
+        let stamp = streamer.authoritative_complete_stamp(ch.coord).unwrap();
+        streamer.install_complete_l0_slot(ch.coord, &empty, stamp, true, false);
+        streamer.stage_l0_mesh(ch, Arc::clone(&empty));
+    }
+
+    // 确认依赖图满足反例拓扑：UpdateSpec(P) 依赖 Refine(S) 与 Refine(R)，且 Refine(R) 依赖 UpdateSpec(P)。
+    let mut p_deps = Vec::new();
+    streamer.push_action_dependencies(TransitionAction::UpdateSpec(p), &mut |d| p_deps.push(d));
+    assert!(p_deps.contains(&TransitionAction::Refine(s)));
+    assert!(p_deps.contains(&TransitionAction::Refine(r)));
+    let mut r_deps = Vec::new();
+    streamer.push_action_dependencies(TransitionAction::Refine(r), &mut |d| r_deps.push(d));
+    assert!(r_deps.contains(&TransitionAction::UpdateSpec(p)));
+
+    // 同轮先把 Refine(R) 压底、再把 UpdateSpec(P) 压顶：LIFO 先展开 UpdateSpec(P)，访问 Refine(R) 后撞上缺子块的 Refine(S)，
+    // 使 Refine(R) 在同轮随后出队时命中 known_blocked 被跳过；修复后必须保留 P -> R 等待边。
+    streamer.transitions.clear();
+    streamer
+        .transitions
+        .mark_action_dirty(TransitionAction::Refine(r));
+    streamer
+        .transitions
+        .mark_action_dirty(TransitionAction::UpdateSpec(p));
+
+    let mut events = Vec::new();
+    streamer.flush_ready_transitions(&mut events);
+    assert!(events.is_empty());
+    assert!(streamer.stale_delivered.contains(&r));
+    assert!(streamer.stale_delivered.contains(&s));
+    streamer.assert_transition_index_consistent();
+
+    // 触发普通增量移动至 view2：P 细分离开 desired，而 R 的 L0 切面完全不变、S 仍缺子块。
+    // Refine(R) 必须通过 P -> R 等待边被立刻唤醒并释放，绝不永久滞留于 stale_delivered。
+    streamer.set_in_flight_limits(0, 0);
+    streamer.reconcile_view_inner(view2, false, false);
+
+    assert!(
+        !streamer.stale_delivered.contains(&r) && !streamer.is_delivered(r),
+        "共享邻块 P 细分退出后，原先被连带标黑跳过的 Refine(R) 必须被立刻唤醒并卸载旧 R"
+    );
+    for &ch in &r_children {
+        assert!(
+            streamer.is_delivered(ch),
+            "Refine(R) 放行后其全部 L0 子块必须已交付：{ch:?}"
+        );
+    }
+    assert!(
+        streamer.stale_delivered.contains(&s),
+        "仍缺子块的 Refine(S) 必须继续保持原子拦截"
+    );
+    streamer.assert_transition_index_consistent();
 }

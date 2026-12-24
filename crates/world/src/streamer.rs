@@ -555,6 +555,12 @@ pub struct WorldStreamer {
     empty_stale_refine_candidates: HashSet<LodCoord>,
     /// 当前在屏且期望 `TransitionSpec` 与 `delivered_lod_specs` 不一致的粗节点增量集合（替代每帧全表扫描 `delivered_lod_specs`）。
     pending_spec_updates: HashSet<LodCoord>,
+    /// 由真实换挡依赖图前向传播得到的粗化优先级映射（覆盖直接粗化节点及多跳传递 `UpdateSpec` 依赖）。
+    coarsening_priorities: HashMap<LodCoord, u8>,
+    /// 粗化优先级映射脏标志；仅在 `stale_ancestor_counts` 或 `pending_spec_updates` 变化时按需重算。
+    coarsening_priorities_dirty: bool,
+    /// `coarsen` 与 `regular` 在途数相等时的轮转偏好位，确保单槽/小并发下双队列交替推进不饿死任一侧。
+    next_lod_prefer_coarsen: bool,
     /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
     transitions: TransitionDirtyState,
     pending_events: Vec<WorldEvent>,
@@ -637,6 +643,9 @@ impl WorldStreamer {
             stale_ancestor_counts: HashMap::new(),
             empty_stale_refine_candidates: HashSet::new(),
             pending_spec_updates: HashSet::new(),
+            coarsening_priorities: HashMap::new(),
+            coarsening_priorities_dirty: false,
+            next_lod_prefer_coarsen: true,
             transitions: TransitionDirtyState::default(),
             pending_events: Vec::new(),
             collider: WorldCollider::new(),
@@ -851,6 +860,9 @@ impl WorldStreamer {
         self.stale_ancestor_counts.clear();
         self.empty_stale_refine_candidates.clear();
         self.pending_spec_updates.clear();
+        self.coarsening_priorities.clear();
+        self.coarsening_priorities_dirty = false;
+        self.next_lod_prefer_coarsen = true;
         self.transitions.clear();
         self.pending_light_dirty.clear();
         self.pending_events.clear();

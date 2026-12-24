@@ -40,6 +40,7 @@ enum ClusterAttempt {
     },
     BlockedOnKnownAction {
         known_dep: TransitionAction,
+        blocked_act: TransitionAction,
     },
     BlockedOnKnownChain,
 }
@@ -51,12 +52,10 @@ struct ClusterScratch {
     queue: Vec<TransitionAction>,
     /// 单轮（两次状态变更之间）已确证因依赖未就绪而不可释放的动作集合，消除失败巨团的 O(N²) 重复 BFS。
     known_blocked: HashSet<TransitionAction>,
-    /// 本次簇搜索记录的反向依赖边 `dep -> [act, ...]`，命中未就绪点时仅精确回溯标黑可达祖先（不误伤无关就绪分支）。
+    /// 本次簇搜索记录的反向依赖边 `dep -> [act, ...]`，命中未就绪点时精确回溯标黑全部可达祖先并生成完整唤醒边。
     rev_edges: HashMap<TransitionAction, Vec<TransitionAction>>,
-    /// 本次簇搜索的发现树父指针（首次发现写入一次，严格无环），用于回溯从根到阻塞点的最小单跳等待链。
-    bfs_parent: HashMap<TransitionAction, TransitionAction>,
-    /// 失败时提取的等待链 `[tail, ..., root]`，`failed_chain[i + 1]` 直接依赖 `failed_chain[i]`。
-    failed_chain: Vec<TransitionAction>,
+    /// 本次反向标黑新加入 `known_blocked` 的无环单跳唤醒边 `(dep, parent)`，确保每个被标黑跳过的分支动作均有通向真实阻塞点的唤醒链。
+    blocked_waiter_edges: Vec<(TransitionAction, TransitionAction)>,
     back_queue: Vec<TransitionAction>,
 }
 
@@ -67,30 +66,20 @@ impl ClusterScratch {
         self.queue.clear();
         self.known_blocked.clear();
         self.rev_edges.clear();
-        self.bfs_parent.clear();
-        self.failed_chain.clear();
+        self.blocked_waiter_edges.clear();
         self.back_queue.clear();
-    }
-
-    fn record_chain_to_root(&mut self, tail: TransitionAction) {
-        self.failed_chain.clear();
-        let mut cur = tail;
-        self.failed_chain.push(cur);
-        while let Some(&parent) = self.bfs_parent.get(&cur) {
-            self.failed_chain.push(parent);
-            cur = parent;
-        }
     }
 
     fn mark_blocked_ancestors(&mut self, start: TransitionAction) {
+        self.blocked_waiter_edges.clear();
         self.back_queue.clear();
-        if self.known_blocked.insert(start) {
-            self.back_queue.push(start);
-        }
+        self.known_blocked.insert(start);
+        self.back_queue.push(start);
         while let Some(node) = self.back_queue.pop() {
             if let Some(parents) = self.rev_edges.get(&node) {
                 for &parent in parents {
                     if self.known_blocked.insert(parent) {
+                        self.blocked_waiter_edges.push((node, parent));
                         self.back_queue.push(parent);
                     }
                 }
@@ -260,7 +249,7 @@ impl TransitionDirtyState {
     fn record_failed_attempt(
         &mut self,
         attempt: ClusterAttempt,
-        failed_chain: &[TransitionAction],
+        blocked_waiter_edges: &[(TransitionAction, TransitionAction)],
     ) {
         match attempt {
             ClusterAttempt::Ready | ClusterAttempt::AlreadyKnownBlocked => {}
@@ -269,21 +258,22 @@ impl TransitionDirtyState {
             }
             ClusterAttempt::BlockedOnLod { lod, leaf_act } => {
                 self.register_lod_waiter(lod, leaf_act);
-                for pair in failed_chain.windows(2) {
-                    self.register_action_waiter(pair[0], pair[1]);
+                for &(dep, parent) in blocked_waiter_edges {
+                    self.register_action_waiter(dep, parent);
                 }
             }
-            ClusterAttempt::BlockedOnKnownAction { known_dep } => {
-                if let Some(&tail) = failed_chain.first() {
-                    self.register_action_waiter(known_dep, tail);
-                }
-                for pair in failed_chain.windows(2) {
-                    self.register_action_waiter(pair[0], pair[1]);
+            ClusterAttempt::BlockedOnKnownAction {
+                known_dep,
+                blocked_act,
+            } => {
+                self.register_action_waiter(known_dep, blocked_act);
+                for &(dep, parent) in blocked_waiter_edges {
+                    self.register_action_waiter(dep, parent);
                 }
             }
             ClusterAttempt::BlockedOnKnownChain => {
-                for pair in failed_chain.windows(2) {
-                    self.register_action_waiter(pair[0], pair[1]);
+                for &(dep, parent) in blocked_waiter_edges {
+                    self.register_action_waiter(dep, parent);
                 }
             }
         }
@@ -894,6 +884,7 @@ impl WorldStreamer {
         if !self.stale_delivered.insert(lod) {
             return false;
         }
+        self.coarsening_priorities_dirty = true;
         if lod.level > 0 && !self.delivered_non_empty_lod.contains(&lod) {
             self.empty_stale_refine_candidates.insert(lod);
             self.transitions.empty_retire_dirty = true;
@@ -904,6 +895,10 @@ impl WorldStreamer {
             *self.stale_ancestor_counts.entry(cur).or_insert(0) += 1;
         }
         self.transitions.wake_lod(lod);
+        self.transitions
+            .wake_action_waiters(TransitionAction::Deliver(lod));
+        self.transitions
+            .wake_action_waiters(TransitionAction::UpdateSpec(lod));
         if self.is_eligible_refine(lod) {
             self.transitions
                 .mark_action_dirty(TransitionAction::Refine(lod));
@@ -917,7 +912,10 @@ impl WorldStreamer {
         if !self.stale_delivered.remove(&lod) {
             return false;
         }
+        self.coarsening_priorities_dirty = true;
         self.empty_stale_refine_candidates.remove(&lod);
+        self.transitions
+            .wake_action_waiters(TransitionAction::Refine(lod));
         let mut cur = lod;
         while cur.level < MAX_LOD_LEVEL {
             cur = cur.parent();
@@ -1003,30 +1001,36 @@ impl WorldStreamer {
         }
         let needs = self.needs_delivered_spec_update(lod);
         if needs {
-            self.pending_spec_updates.insert(lod);
+            if self.pending_spec_updates.insert(lod) {
+                self.coarsening_priorities_dirty = true;
+            }
             self.transitions.mark_spec_promote_dirty(lod);
-        } else {
-            self.pending_spec_updates.remove(&lod);
+        } else if self.pending_spec_updates.remove(&lod) {
+            self.coarsening_priorities_dirty = true;
+            self.transitions
+                .wake_action_waiters(TransitionAction::UpdateSpec(lod));
         }
         needs
     }
 
     pub(super) fn rebuild_pending_spec_updates_full(&mut self) {
-        self.pending_spec_updates.clear();
-        let mismatched: Vec<LodCoord> = self
-            .delivered_lod_specs
-            .iter()
-            .filter_map(|(&lod, &old_spec)| {
-                (self.is_desired(lod)
-                    && self.is_delivered(lod)
-                    && self.lod_tree.transition_spec(lod) != old_spec)
-                    .then_some(lod)
-            })
-            .collect();
-        for lod in mismatched {
-            self.pending_spec_updates.insert(lod);
-            self.transitions.mark_spec_promote_dirty(lod);
+        let prev = std::mem::take(&mut self.pending_spec_updates);
+        for lvl in 1..=MAX_LOD_LEVEL {
+            for &coord in &self.delivered[lvl as usize] {
+                let lod = LodCoord::new(lvl, coord);
+                if self.needs_delivered_spec_update(lod) {
+                    self.pending_spec_updates.insert(lod);
+                    self.transitions.mark_spec_promote_dirty(lod);
+                }
+            }
         }
+        for lod in prev {
+            if !self.pending_spec_updates.contains(&lod) {
+                self.transitions
+                    .wake_action_waiters(TransitionAction::UpdateSpec(lod));
+            }
+        }
+        self.coarsening_priorities_dirty = true;
     }
 
     pub(super) fn on_lod_delivered(&mut self, lod: LodCoord) {
@@ -1260,7 +1264,7 @@ impl WorldStreamer {
         let attempt = self.try_collect_ready_cluster(root, scratch);
         if attempt != ClusterAttempt::Ready {
             self.transitions
-                .record_failed_attempt(attempt, &scratch.failed_chain);
+                .record_failed_attempt(attempt, &scratch.blocked_waiter_edges);
             return false;
         }
         let mut batch_events = Vec::new();
@@ -1350,8 +1354,7 @@ impl WorldStreamer {
             LocalReadiness::Irrelevant => return ClusterAttempt::Irrelevant(root),
             LocalReadiness::BlockedOnLod(lod) => {
                 scratch.known_blocked.insert(root);
-                scratch.failed_chain.clear();
-                scratch.failed_chain.push(root);
+                scratch.blocked_waiter_edges.clear();
                 return ClusterAttempt::BlockedOnLod {
                     lod,
                     leaf_act: root,
@@ -1362,14 +1365,12 @@ impl WorldStreamer {
         scratch.visited.clear();
         scratch.queue.clear();
         scratch.rev_edges.clear();
-        scratch.bfs_parent.clear();
-        scratch.failed_chain.clear();
+        scratch.blocked_waiter_edges.clear();
         scratch.visited.insert(root);
         scratch.queue.push(root);
 
         while let Some(act) = scratch.queue.pop() {
             if scratch.known_blocked.contains(&act) {
-                scratch.record_chain_to_root(act);
                 scratch.mark_blocked_ancestors(act);
                 scratch.cluster.clear();
                 return ClusterAttempt::BlockedOnKnownChain;
@@ -1381,7 +1382,6 @@ impl WorldStreamer {
                     return ClusterAttempt::Irrelevant(act);
                 }
                 LocalReadiness::BlockedOnLod(lod) => {
-                    scratch.record_chain_to_root(act);
                     scratch.mark_blocked_ancestors(act);
                     scratch.cluster.clear();
                     return ClusterAttempt::BlockedOnLod { lod, leaf_act: act };
@@ -1399,15 +1399,16 @@ impl WorldStreamer {
                 }
                 scratch.rev_edges.entry(dep).or_default().push(act);
                 if scratch.visited.insert(dep) {
-                    scratch.bfs_parent.insert(dep, act);
                     scratch.queue.push(dep);
                 }
             });
             if let Some(known_dep) = hit_known {
-                scratch.record_chain_to_root(act);
                 scratch.mark_blocked_ancestors(act);
                 scratch.cluster.clear();
-                return ClusterAttempt::BlockedOnKnownAction { known_dep };
+                return ClusterAttempt::BlockedOnKnownAction {
+                    known_dep,
+                    blocked_act: act,
+                };
             }
         }
         ClusterAttempt::Ready
@@ -1447,7 +1448,7 @@ impl WorldStreamer {
             && self.delivered_lod_specs.get(&lod) != Some(&self.lod_tree.transition_spec(lod))
     }
 
-    fn for_each_desired_leaf(&self, node: LodCoord, f: &mut impl FnMut(LodCoord)) {
+    pub(super) fn for_each_desired_leaf(&self, node: LodCoord, f: &mut impl FnMut(LodCoord)) {
         if self.is_desired(node) {
             f(node);
             return;
@@ -1519,7 +1520,7 @@ impl WorldStreamer {
         }
     }
 
-    fn push_action_dependencies(
+    pub(super) fn push_action_dependencies(
         &self,
         act: TransitionAction,
         push_dep: &mut impl FnMut(TransitionAction),
@@ -1718,7 +1719,9 @@ impl WorldStreamer {
             return false;
         }
         self.delivered_lod_specs.insert(lod, new_spec);
-        self.pending_spec_updates.remove(&lod);
+        if self.pending_spec_updates.remove(&lod) {
+            self.coarsening_priorities_dirty = true;
+        }
         self.staged_meshes.remove(&lod);
         self.staged_lod_specs.remove(&lod);
         self.staged_lod_refresh_revs.remove(&lod);
@@ -2494,19 +2497,18 @@ impl WorldStreamer {
             "empty_stale_refine_candidates 必须与空覆盖 stale 粗节点集合一致"
         );
 
-        let expected_pending_specs: HashSet<LodCoord> = self
-            .delivered_lod_specs
-            .iter()
-            .filter_map(|(&lod, &old_spec)| {
-                (self.is_desired(lod)
-                    && self.is_delivered(lod)
-                    && self.lod_tree.transition_spec(lod) != old_spec)
-                    .then_some(lod)
-            })
-            .collect();
+        let mut expected_pending_specs: HashSet<LodCoord> = HashSet::new();
+        for lvl in 1..=MAX_LOD_LEVEL {
+            for &coord in &self.delivered[lvl as usize] {
+                let lod = LodCoord::new(lvl, coord);
+                if self.needs_delivered_spec_update(lod) {
+                    expected_pending_specs.insert(lod);
+                }
+            }
+        }
         assert_eq!(
             self.pending_spec_updates, expected_pending_specs,
-            "pending_spec_updates 必须与 delivered_lod_specs 失配全集逐项一致"
+            "pending_spec_updates 必须与已交付粗块中 needs_delivered_spec_update 全集逐项一致"
         );
         self.pending_lod.assert_consistent();
 

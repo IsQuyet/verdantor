@@ -21,7 +21,7 @@ use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate},
     lod::{LodCoord, MAX_LOD_LEVEL},
     lod_overlay::LodOverlayJob,
-    lod_tree::{LodContentBounds, LodViewParams, RegionClass, TRANSITION_FACE_DIRS},
+    lod_tree::{LodContentBounds, LodViewParams, RegionClass},
     mesh_cache::L0GeometryStamp,
     worldgen::WorldgenScratch,
 };
@@ -355,8 +355,14 @@ impl WorldStreamer {
         let mut immediate_unloads = Vec::new();
 
         for &lod in &diff.removed {
-            self.pending_spec_updates.remove(&lod);
+            if self.pending_spec_updates.remove(&lod) {
+                self.coarsening_priorities_dirty = true;
+            }
             self.wake_lod(lod);
+            self.transitions
+                .wake_action_waiters(TransitionAction::Deliver(lod));
+            self.transitions
+                .wake_action_waiters(TransitionAction::UpdateSpec(lod));
             if lod.level == 0 {
                 let coord = lod.coord;
                 let phys_held = self.physics_l0_demand.contains_key(&coord);
@@ -745,16 +751,22 @@ impl WorldStreamer {
                 }
                 let mut spec_candidates: HashSet<LodCoord> = HashSet::new();
                 for &x in &changed_coarse {
-                    if self.stale_delivered.contains(&x) && self.is_eligible_refine(x) {
-                        self.transitions
-                            .mark_action_dirty(TransitionAction::Refine(x));
+                    if self.stale_delivered.contains(&x) {
+                        if self.is_eligible_refine(x) {
+                            self.transitions
+                                .mark_action_dirty(TransitionAction::Refine(x));
+                        } else {
+                            self.transitions.mark_stale_cleanup_dirty(x);
+                            self.transitions
+                                .wake_action_waiters(TransitionAction::Refine(x));
+                        }
                     }
                     for [dx, dy, dz] in MANHATTAN_2_OFFSETS {
                         if let Some(c) = x.coord.offset(dx, dy, dz) {
                             let cand = LodCoord::new(x.level, c);
                             if self.staged_lod_specs.contains_key(&cand)
                                 || self.in_flight_lod.contains_key(&cand)
-                                || self.delivered_lod_specs.contains_key(&cand)
+                                || self.is_delivered(cand)
                             {
                                 spec_candidates.insert(cand);
                             }
@@ -766,6 +778,11 @@ impl WorldStreamer {
                 }
                 for lod in spec_candidates {
                     if !self.is_desired(lod) {
+                        let _ = self.sync_pending_spec_update(lod);
+                        self.transitions
+                            .wake_action_waiters(TransitionAction::UpdateSpec(lod));
+                        self.transitions
+                            .wake_action_waiters(TransitionAction::Deliver(lod));
                         continue;
                     }
                     let new_spec = self.lod_tree.transition_spec(lod);
@@ -799,10 +816,11 @@ impl WorldStreamer {
                             );
                         }
                     }
-                    if self.delivered_lod_specs.contains_key(&lod) {
+                    if self.is_delivered(lod) {
                         let was_pending = self.pending_spec_updates.contains(&lod);
                         let now_pending = self.sync_pending_spec_update(lod);
                         if now_pending {
+                            self.coarsening_priorities_dirty = true;
                             if !self.try_promote_surface_free_delivered_spec(lod, new_spec)
                                 && !self.staged_meshes.contains_key(&lod)
                                 && !self.in_flight_lod.contains_key(&lod)
@@ -1243,8 +1261,70 @@ impl WorldStreamer {
         self.pending_events = pending;
     }
 
-    /// 判定粗节点 `lod` 当前是否服务于远景粗化（直接覆盖 `stale_delivered` 细块，或为粗化换挡必需的邻块 `UpdateSpec`），
-    /// 若是则返回对应最高粗化层级（L4 > L3 > L2 > L1），用于消除远景粗化饥饿。
+    /// 沿真实换挡依赖图（`push_action_dependencies`）从所有待交付粗化根节点前向传播粗化优先级，
+    /// 覆盖直接粗化节点与多跳传递 `UpdateSpec`/`Refine` 粗尺度依赖，消除持续近景积压下的整批粗化饿死。
+    pub(super) fn refresh_coarsening_priorities(&mut self) {
+        self.coarsening_priorities.clear();
+        self.coarsening_priorities_dirty = false;
+        if self.stale_ancestor_counts.is_empty() {
+            return;
+        }
+        let mut best_act: HashMap<TransitionAction, u8> = HashMap::new();
+        let mut queue: Vec<(TransitionAction, u8)> = Vec::new();
+        for &anc in self.stale_ancestor_counts.keys() {
+            if anc.level > 0 && self.is_desired(anc) && !self.is_delivered(anc) {
+                let root = TransitionAction::Deliver(anc);
+                let prio = anc.level;
+                if prio > best_act.get(&root).copied().unwrap_or(0) {
+                    best_act.insert(root, prio);
+                    queue.push((root, prio));
+                }
+            }
+        }
+        let mut priorities: HashMap<LodCoord, u8> = HashMap::new();
+        while let Some((act, prio)) = queue.pop() {
+            if best_act.get(&act).copied().unwrap_or(0) > prio {
+                continue;
+            }
+            match act {
+                TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
+                    if lod.level > 0 {
+                        priorities
+                            .entry(lod)
+                            .and_modify(|p| *p = (*p).max(prio))
+                            .or_insert(prio);
+                    }
+                }
+                TransitionAction::Refine(anc) => {
+                    self.for_each_desired_leaf(anc, &mut |leaf| {
+                        if leaf.level > 0 && !self.is_delivered(leaf) {
+                            priorities
+                                .entry(leaf)
+                                .and_modify(|p| *p = (*p).max(prio))
+                                .or_insert(prio);
+                        }
+                    });
+                }
+            }
+            self.push_action_dependencies(act, &mut |dep| {
+                if prio > best_act.get(&dep).copied().unwrap_or(0) {
+                    best_act.insert(dep, prio);
+                    queue.push((dep, prio));
+                }
+            });
+        }
+        self.coarsening_priorities = priorities;
+    }
+
+    #[inline]
+    fn refresh_coarsening_priorities_if_dirty(&mut self) {
+        if self.coarsening_priorities_dirty {
+            self.refresh_coarsening_priorities();
+        }
+    }
+
+    /// 判定粗节点 `lod` 当前是否服务于远景粗化（直接覆盖 `stale_delivered` 细块，或沿真实换挡依赖图
+    /// 被粗化节点传递依赖的 `UpdateSpec`/`Refine` 粗尺度节点），若是则返回对应最高粗化层级。
     pub(super) fn coarsening_priority_level(&self, lod: LodCoord) -> Option<u8> {
         if lod.level == 0 {
             return None;
@@ -1252,37 +1332,7 @@ impl WorldStreamer {
         if self.stale_ancestor_count(lod) > 0 {
             return Some(lod.level);
         }
-        if !self.needs_delivered_spec_update(lod) {
-            return None;
-        }
-        let old_spec = self
-            .delivered_lod_specs
-            .get(&lod)
-            .copied()
-            .unwrap_or(TransitionSpec::NONE);
-        let new_spec = self.lod_tree.transition_spec(lod);
-        let mut max_lvl: Option<u8> = None;
-        for (face, dir) in TRANSITION_FACE_DIRS {
-            let face_changed = ((old_spec.faces ^ new_spec.faces) & face.bit()) != 0
-                || old_spec.neighbor_faces[face.index()] != new_spec.neighbor_faces[face.index()];
-            if !face_changed {
-                continue;
-            }
-            let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) else {
-                continue;
-            };
-            let nb_same = LodCoord::new(lod.level, nb_c);
-            if self.stale_ancestor_count(nb_same) > 0 {
-                max_lvl = Some(max_lvl.map_or(nb_same.level, |m| m.max(nb_same.level)));
-            }
-            if lod.level < self.config.max_lod {
-                let parent_nb = nb_same.parent();
-                if parent_nb != lod.parent() && self.stale_ancestor_count(parent_nb) > 0 {
-                    max_lvl = Some(max_lvl.map_or(parent_nb.level, |m| m.max(parent_nb.level)));
-                }
-            }
-        }
-        max_lvl
+        self.coarsening_priorities.get(&lod).copied()
     }
 
     pub(super) fn enqueue_pending_lod(
@@ -1294,6 +1344,7 @@ impl WorldStreamer {
         if self.pending_lod.contains(lod) {
             return;
         }
+        self.refresh_coarsening_priorities_if_dirty();
         let dist2 = world_distance_sq(focus_chunk, lod);
         if let Some(lvl) = self.coarsening_priority_level(lod) {
             if self.pending_lod.push_coarsen(lvl, dist2, lod) && sort_immediately {
@@ -1305,6 +1356,7 @@ impl WorldStreamer {
     }
 
     pub(super) fn reclassify_and_sort_pending_lod(&mut self, focus_chunk: ChunkCoord) {
+        self.refresh_coarsening_priorities();
         if self.pending_lod.is_empty() {
             return;
         }
@@ -1702,6 +1754,9 @@ impl WorldStreamer {
         }
 
         let lod_slots = visual_mesh_slots.saturating_sub(spawned_visual_l0);
+        if lod_slots > 0 && self.coarsening_priorities_dirty && !self.pending_lod.is_empty() {
+            self.reclassify_and_sort_pending_lod(center);
+        }
         let mut in_flight_coarsen = self
             .in_flight_lod
             .values()
@@ -1710,7 +1765,11 @@ impl WorldStreamer {
         let mut in_flight_regular = self.in_flight_lod.len().saturating_sub(in_flight_coarsen);
         let mut dispatched_lod = 0_usize;
         while dispatched_lod < lod_slots {
-            let prefer_coarsen = in_flight_coarsen <= in_flight_regular;
+            let prefer_coarsen = if in_flight_coarsen != in_flight_regular {
+                in_flight_coarsen < in_flight_regular
+            } else {
+                self.next_lod_prefer_coarsen
+            };
             let Some(coord) = self.pending_lod.pop_fair(prefer_coarsen) else {
                 break;
             };
@@ -1754,6 +1813,7 @@ impl WorldStreamer {
             } else {
                 in_flight_regular += 1;
             }
+            self.next_lod_prefer_coarsen = !is_coarsening;
             dispatched_lod += 1;
             let generator = self.generator;
             let overlay_job = self
@@ -1839,7 +1899,9 @@ impl WorldStreamer {
         if lod.level > 0 {
             self.delivered_lod_specs.remove(&lod);
             self.delivered_non_empty_lod.remove(&lod);
-            self.pending_spec_updates.remove(&lod);
+            if self.pending_spec_updates.remove(&lod) {
+                self.coarsening_priorities_dirty = true;
+            }
             self.empty_stale_refine_candidates.remove(&lod);
         }
         let removed = self.delivered[lod.level as usize].remove(&lod.coord);
