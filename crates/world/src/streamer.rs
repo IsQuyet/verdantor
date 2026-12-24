@@ -18,6 +18,7 @@ use voxel::{
     BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, MemoryBreakdown, UndoConflict, VdbVolume,
 };
 
+use self::{scheduler::PendingLodQueue, transition::TransitionDirtyState};
 use crate::{
     collision::{RaycastHit, WorldCollider},
     content::ContentRegistry,
@@ -313,6 +314,16 @@ struct InFlightL0Mesh {
     physics_producer: bool,
 }
 
+/// 正在后台执行的粗尺度（`L1..=L4`）构网任务凭证。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InFlightLodMesh {
+    ticket: u64,
+    spec: TransitionSpec,
+    refresh_rev: Option<u64>,
+    /// 该在途任务是否服务于远景粗化或阻滞粗化的邻块 `TransitionSpec` 更新，用于粗化/细化公平槽位配比。
+    is_coarsening: bool,
+}
+
 type L0NeighborSlots = [Option<Arc<ChunkData>>; 27];
 
 /// 同步构建 `L0` 区块时中心块可读的 `3×3×3` 邻域采集结果（`slots[13]` 必然非空）；
@@ -523,8 +534,8 @@ pub struct WorldStreamer {
     needs_mesh: HashSet<ChunkCoord>,
     ready_mesh: HashSet<ChunkCoord>,
     in_flight_mesh: HashMap<ChunkCoord, InFlightL0Mesh>,
-    pending_lod: Vec<(i128, LodCoord)>,
-    in_flight_lod: HashMap<LodCoord, (u64, TransitionSpec, Option<u64>)>,
+    pending_lod: PendingLodQueue,
+    in_flight_lod: HashMap<LodCoord, InFlightLodMesh>,
     delivered: [HashSet<ChunkCoord>; LOD_LEVEL_COUNT],
     delivered_lod_specs: HashMap<LodCoord, TransitionSpec>,
     delivered_non_empty_lod: HashSet<LodCoord>,
@@ -538,6 +549,14 @@ pub struct WorldStreamer {
     /// 记录暂存粗块网格构建时对应的内容刷新版本，保证未交付的内容刷新义务在派发、撤回与暂存期间绝不丢失。
     staged_lod_refresh_revs: HashMap<LodCoord, u64>,
     stale_delivered: HashSet<LodCoord>,
+    /// 每个粗祖先当前覆盖的 `stale_delivered` 严格后代计数（替代每帧全表重建 `stale_ancestors`）。
+    stale_ancestor_counts: HashMap<LodCoord, u32>,
+    /// `stale_delivered` 中当前处于空覆盖（`!delivered_non_empty_lod`）的粗节点候选子集，供空祖先退场增量检查。
+    empty_stale_refine_candidates: HashSet<LodCoord>,
+    /// 当前在屏且期望 `TransitionSpec` 与 `delivered_lod_specs` 不一致的粗节点增量集合（替代每帧全表扫描 `delivered_lod_specs`）。
+    pending_spec_updates: HashSet<LodCoord>,
+    /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
+    transitions: TransitionDirtyState,
     pending_events: Vec<WorldEvent>,
     collider: WorldCollider,
     empty_geometry: Arc<SurfaceGeometry>,
@@ -603,7 +622,7 @@ impl WorldStreamer {
             needs_mesh: HashSet::new(),
             ready_mesh: HashSet::new(),
             in_flight_mesh: HashMap::new(),
-            pending_lod: Vec::new(),
+            pending_lod: PendingLodQueue::default(),
             in_flight_lod: HashMap::new(),
             delivered: std::array::from_fn(|_| HashSet::new()),
             delivered_lod_specs: HashMap::new(),
@@ -615,6 +634,10 @@ impl WorldStreamer {
             staged_lod_specs: HashMap::new(),
             staged_lod_refresh_revs: HashMap::new(),
             stale_delivered: HashSet::new(),
+            stale_ancestor_counts: HashMap::new(),
+            empty_stale_refine_candidates: HashSet::new(),
+            pending_spec_updates: HashSet::new(),
+            transitions: TransitionDirtyState::default(),
             pending_events: Vec::new(),
             collider: WorldCollider::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
@@ -825,6 +848,10 @@ impl WorldStreamer {
         self.staged_lod_specs.clear();
         self.staged_lod_refresh_revs.clear();
         self.stale_delivered.clear();
+        self.stale_ancestor_counts.clear();
+        self.empty_stale_refine_candidates.clear();
+        self.pending_spec_updates.clear();
+        self.transitions.clear();
         self.pending_light_dirty.clear();
         self.pending_events.clear();
         self.l0_geometries.clear();

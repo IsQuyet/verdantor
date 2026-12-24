@@ -234,7 +234,7 @@ fn immediate_edit_completing_refinement_delivers_single_channel_without_duplicat
             let empty = Arc::clone(&streamer.empty_geometry);
             let stamp = streamer.authoritative_complete_stamp(child.coord).unwrap();
             streamer.install_complete_l0_slot(child.coord, &empty, stamp, true, false);
-            streamer.staged_meshes.insert(child, empty);
+            streamer.stage_l0_mesh(child, empty);
         }
     }
     ev.clear();
@@ -805,9 +805,10 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
     streamer.view = Some(fine_view);
     for lod in diff.removed {
         if streamer.is_delivered(lod) {
-            streamer.stale_delivered.insert(lod);
+            streamer.insert_stale_delivered(lod);
         }
     }
+    streamer.rebuild_pending_spec_updates_full();
 
     // 选一个 L0 新叶作为故意未就绪的末端阻塞块，其余所有新期望节点与待改面粗块全部就绪进入 staged_meshes。
     let all_desired: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
@@ -828,12 +829,11 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
                 streamer.cancel_l0_mesh(lod.coord);
                 streamer.in_flight_mesh.remove(&lod.coord);
                 streamer.install_complete_l0_slot(lod.coord, &empty, stamp, true, false);
+                streamer.stage_l0_mesh(lod, empty);
             } else {
-                streamer
-                    .staged_lod_specs
-                    .insert(lod, streamer.lod_tree.transition_spec(lod));
+                let spec = streamer.lod_tree.transition_spec(lod);
+                streamer.stage_lod_mesh(lod, spec, None, empty);
             }
-            streamer.staged_meshes.insert(lod, empty);
         }
     }
     let initial_staged = streamer.staged_meshes.len();
@@ -878,13 +878,17 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
         streamer.cancel_l0_mesh(held_back.coord);
         streamer.in_flight_mesh.remove(&held_back.coord);
         streamer.install_complete_l0_slot(held_back.coord, &empty, stamp, true, false);
+        streamer.stage_l0_mesh(held_back, empty);
+    } else {
+        let spec = streamer.lod_tree.transition_spec(held_back);
+        streamer.stage_lod_mesh(held_back, spec, None, empty);
     }
-    streamer.staged_meshes.insert(held_back, empty);
     events.clear();
     streamer.flush_ready_transitions(&mut events);
     assert!(streamer.staged_meshes.is_empty());
     assert!(streamer.stale_delivered.is_empty());
     assert!(streamer.is_delivered(held_back));
+    streamer.assert_transition_index_consistent();
 }
 
 #[test]
@@ -1597,4 +1601,231 @@ fn rollback_pending_mesh_swap_preserves_l1_neighbor_edit_refresh_geometry() {
         delivered_nb.enclosed_underground,
         expected_nb.enclosed_underground
     );
+}
+
+#[test]
+fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomically() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 4, 2));
+    let content = streamer.generator.content_bounds();
+
+    let coarse_view = view_params_vh(
+        [8.0, 16.0, 8.0],
+        [1.0, 0.0, 0.0],
+        180.0,
+        MAX_LOD_LEVEL,
+        LodQuality::Low,
+        2,
+    );
+    let _ = streamer
+        .lod_tree
+        .update(coarse_view, content, |_, min_m, max_m| {
+            streamer.generator.classify_region(min_m, max_m)
+        });
+    streamer.view = Some(coarse_view);
+    for lod in streamer
+        .lod_tree
+        .desired()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        streamer.insert_delivered(lod);
+        if lod.level > 0 {
+            let spec = streamer.lod_tree.transition_spec(lod);
+            streamer.delivered_lod_specs.insert(lod, spec);
+            streamer.delivered_non_empty_lod.insert(lod);
+        }
+    }
+
+    let fine_view = LodViewParams {
+        viewport_height_px: 720.0,
+        quality: LodQuality::Medium,
+        ..coarse_view
+    };
+    let diff = streamer
+        .lod_tree
+        .update(fine_view, content, |_, min_m, max_m| {
+            streamer.generator.classify_region(min_m, max_m)
+        });
+    streamer.view = Some(fine_view);
+    for lod in diff.removed {
+        if streamer.is_delivered(lod) {
+            streamer.insert_stale_delivered(lod);
+        }
+    }
+    streamer.rebuild_pending_spec_updates_full();
+
+    let all_desired: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+    let held_back = all_desired
+        .iter()
+        .copied()
+        .find(|&lod| lod.level == 0 && !streamer.is_delivered(lod))
+        .expect("细化视图必须包含待交付 L0 叶节点");
+    for &lod in &all_desired {
+        if lod == held_back {
+            continue;
+        }
+        if !streamer.is_delivered(lod) || streamer.needs_delivered_spec_update(lod) {
+            let empty = Arc::clone(&streamer.empty_geometry);
+            if lod.level == 0 {
+                let stamp = streamer.authoritative_complete_stamp(lod.coord).unwrap();
+                streamer.cancel_l0_mesh(lod.coord);
+                streamer.in_flight_mesh.remove(&lod.coord);
+                streamer.install_complete_l0_slot(lod.coord, &empty, stamp, true, false);
+                streamer.stage_l0_mesh(lod, empty);
+            } else {
+                let spec = streamer.lod_tree.transition_spec(lod);
+                streamer.stage_lod_mesh(lod, spec, None, empty);
+            }
+        }
+    }
+
+    let mut events = Vec::new();
+    streamer.flush_ready_transitions(&mut events);
+    assert!(!streamer.staged_meshes.is_empty());
+    let (lod_waiters, act_waiters) = streamer.transitions.waiter_entry_counts();
+    assert!(
+        lod_waiters > 0 || act_waiters > 0,
+        "阻塞后必须挂接精确反向等待者边，而非留待每帧全表重扫"
+    );
+    streamer.assert_transition_index_consistent();
+
+    // 连续 30 帧无新状态变化时，增量过渡必须执行严格 0 次动作检查、0 次规格提升扫描、0 次空祖先退场扫描。
+    streamer.transitions.reset_test_counters();
+    for _ in 0..30 {
+        events.clear();
+        streamer.flush_ready_transitions(&mut events);
+        assert!(events.is_empty());
+    }
+    assert_eq!(streamer.transitions.flush_action_checks, 0);
+    assert_eq!(streamer.transitions.flush_spec_promote_checks, 0);
+    assert_eq!(streamer.transitions.flush_empty_retire_runs, 0);
+
+    // 放行最后 1 个阻塞叶节点：等待者链精确唤醒并一次性原子收口，且清理全部等待者残留。
+    let empty = Arc::clone(&streamer.empty_geometry);
+    let stamp = streamer
+        .authoritative_complete_stamp(held_back.coord)
+        .unwrap();
+    streamer.cancel_l0_mesh(held_back.coord);
+    streamer.in_flight_mesh.remove(&held_back.coord);
+    streamer.install_complete_l0_slot(held_back.coord, &empty, stamp, true, false);
+    streamer.stage_l0_mesh(held_back, empty);
+    events.clear();
+    streamer.flush_ready_transitions(&mut events);
+
+    assert!(streamer.staged_meshes.is_empty());
+    assert!(streamer.stale_delivered.is_empty());
+    assert!(streamer.is_delivered(held_back));
+    assert_eq!(streamer.transitions.waiter_entry_counts(), (0, 0));
+    streamer.assert_transition_index_consistent();
+}
+
+#[test]
+fn incremental_transition_indices_stay_consistent_across_moves_turnaround_edits_and_teardown() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(3, 8, 2));
+    let brick = brick_id();
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+
+    let make_view =
+        |pos: [f32; 3], fwd: [f32; 3]| view_params_vh(pos, fwd, 360.0, 3, LodQuality::Medium, 2);
+
+    let mut ev = Vec::new();
+    let mut live_delivered: HashSet<LodCoord> = HashSet::new();
+    let apply_events = |live: &mut HashSet<LodCoord>, events: &[WorldEvent]| {
+        for event in events {
+            match event {
+                WorldEvent::MeshReady { coord, .. } => {
+                    live.insert(*coord);
+                }
+                WorldEvent::MeshUnloaded(coord) => {
+                    live.remove(coord);
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for &u in &batch.unload {
+                        live.remove(&u);
+                    }
+                    for &(c, _) in &batch.install {
+                        live.insert(c);
+                    }
+                }
+                WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
+            }
+        }
+    };
+
+    // 1. 增量前移 + 突然折返（负路径 1：半途换向、反向过渡、增量 Manhattan-2 spec 同步一致性）。
+    let waypoints: &[([f32; 3], [f32; 3], bool)] = &[
+        ([8.0, 16.0, 8.0], [1.0, 0.0, 0.0], true),
+        ([32.0, 16.0, 8.0], [1.0, 0.0, 0.0], false),
+        ([64.0, 20.0, 12.0], [1.0, 0.0, 0.0], false),
+        ([96.0, 24.0, 24.0], [1.0, 0.0, 0.0], false),
+        // 不等收敛即突然 180° 折返
+        ([48.0, 18.0, 10.0], [-1.0, 0.0, 0.0], false),
+        ([12.0, 16.0, 8.0], [-1.0, 0.0, 0.0], true),
+    ];
+
+    for &(pos, fwd, wait_converge) in waypoints {
+        streamer.update_view(make_view(pos, fwd));
+        streamer.assert_transition_index_consistent();
+        if wait_converge {
+            ev.clear();
+            streamer.wait_until_idle(&mut ev);
+            apply_events(&mut live_delivered, &ev);
+            streamer.assert_transition_index_consistent();
+        } else {
+            for _ in 0..4 {
+                ev.clear();
+                streamer.poll(&mut ev);
+                apply_events(&mut live_delivered, &ev);
+                streamer.assert_transition_index_consistent();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    // 2. 过渡中途插入编辑 + 撤销打断（负路径 2：编辑/撤销并发打断活跃换挡）。
+    streamer.update_view(make_view([56.0, 16.0, 8.0], [1.0, 0.0, 0.0]));
+    streamer.assert_transition_index_consistent();
+    let (_, undo) = streamer
+        .commit_vdb_edits(&[
+            (WorldVoxel::new(32 + 4, 16, 4), brick_sample),
+            (WorldVoxel::new(64 + 4, 16, 4), brick_sample),
+        ])
+        .unwrap();
+    streamer.assert_transition_index_consistent();
+    ev.clear();
+    streamer.poll(&mut ev);
+    apply_events(&mut live_delivered, &ev);
+    streamer.assert_transition_index_consistent();
+
+    streamer.apply_vdb_undo(undo).unwrap();
+    streamer.assert_transition_index_consistent();
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    apply_events(&mut live_delivered, &ev);
+    streamer.assert_transition_index_consistent();
+
+    // 收敛后屏幕交付集合必须与期望切面严丝合缝，且无任何残留等待者或无主过期项。
+    assert_eq!(live_delivered, *streamer.lod_tree.desired());
+    assert!(streamer.staged_meshes.is_empty());
+    assert!(streamer.stale_delivered.is_empty());
+    assert!(streamer.stale_ancestor_counts.is_empty());
+    assert!(streamer.pending_spec_updates.is_empty());
+    assert!(streamer.empty_stale_refine_candidates.is_empty());
+    assert_eq!(streamer.transitions.waiter_entry_counts(), (0, 0));
+
+    // 3. 世界切换 / teardown 清理负路径（负路径 3：所有新增增量索引与等待者必须归零）。
+    streamer.update_view(make_view([120.0, 16.0, 8.0], [1.0, 0.0, 0.0]));
+    let _ = streamer.teardown_channels_and_take_storage();
+    assert!(streamer.pending_lod.is_empty());
+    assert!(streamer.in_flight_lod.is_empty());
+    assert!(streamer.stale_ancestor_counts.is_empty());
+    assert!(streamer.empty_stale_refine_candidates.is_empty());
+    assert!(streamer.pending_spec_updates.is_empty());
+    assert_eq!(streamer.transitions.waiter_entry_counts(), (0, 0));
 }

@@ -8,14 +8,40 @@ use std::{
 use mesher::{SurfaceGeometry, TransitionFace, TransitionSpec};
 use voxel::{BlockId, CHUNK_EDGE, ChunkCoord, NaturalSample, RegionState};
 
-use super::{EditedVoxels, MeshSwapBatch, WorldEvent, WorldStreamer, world_distance_sq};
-use crate::{lod::LodCoord, lod_overlay::LodRefreshState, lod_tree::TRANSITION_FACE_DIRS};
+use super::{EditedVoxels, MeshSwapBatch, WorldEvent, WorldStreamer};
+use crate::{
+    lod::{LodCoord, MAX_LOD_LEVEL},
+    lod_overlay::LodRefreshState,
+    lod_tree::TRANSITION_FACE_DIRS,
+};
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum TransitionAction {
     Refine(LodCoord),
     Deliver(LodCoord),
     UpdateSpec(LodCoord),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalReadiness {
+    Ready,
+    Irrelevant,
+    BlockedOnLod(LodCoord),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterAttempt {
+    Ready,
+    AlreadyKnownBlocked,
+    Irrelevant(TransitionAction),
+    BlockedOnLod {
+        lod: LodCoord,
+        leaf_act: TransitionAction,
+    },
+    BlockedOnKnownAction {
+        known_dep: TransitionAction,
+    },
+    BlockedOnKnownChain,
 }
 
 #[derive(Default)]
@@ -27,10 +53,35 @@ struct ClusterScratch {
     known_blocked: HashSet<TransitionAction>,
     /// 本次簇搜索记录的反向依赖边 `dep -> [act, ...]`，命中未就绪点时仅精确回溯标黑可达祖先（不误伤无关就绪分支）。
     rev_edges: HashMap<TransitionAction, Vec<TransitionAction>>,
+    /// 本次簇搜索的发现树父指针（首次发现写入一次，严格无环），用于回溯从根到阻塞点的最小单跳等待链。
+    bfs_parent: HashMap<TransitionAction, TransitionAction>,
+    /// 失败时提取的等待链 `[tail, ..., root]`，`failed_chain[i + 1]` 直接依赖 `failed_chain[i]`。
+    failed_chain: Vec<TransitionAction>,
     back_queue: Vec<TransitionAction>,
 }
 
 impl ClusterScratch {
+    fn clear_all(&mut self) {
+        self.cluster.clear();
+        self.visited.clear();
+        self.queue.clear();
+        self.known_blocked.clear();
+        self.rev_edges.clear();
+        self.bfs_parent.clear();
+        self.failed_chain.clear();
+        self.back_queue.clear();
+    }
+
+    fn record_chain_to_root(&mut self, tail: TransitionAction) {
+        self.failed_chain.clear();
+        let mut cur = tail;
+        self.failed_chain.push(cur);
+        while let Some(&parent) = self.bfs_parent.get(&cur) {
+            self.failed_chain.push(parent);
+            cur = parent;
+        }
+    }
+
     fn mark_blocked_ancestors(&mut self, start: TransitionAction) {
         self.back_queue.clear();
         if self.known_blocked.insert(start) {
@@ -45,6 +96,209 @@ impl ClusterScratch {
                 }
             }
         }
+    }
+}
+
+/// 增量过渡脏队列与单跳阻塞等待索引。
+///
+/// 避免 `flush_ready_transitions` 每帧全表重扫 `staged_meshes`、`stale_delivered` 与 `delivered_lod_specs`：
+/// 仅在状态变化时入队受影响的过渡动作/晋升候选/空祖先退场检查；释放失败时沿最小阻塞路径注册 O(1) 单跳等待者，
+/// 待对应 `LodCoord` 或下游动作状态推进时精确唤醒，保持与全表扫描语义逐项等价。
+#[derive(Default)]
+pub(super) struct TransitionDirtyState {
+    dirty_actions: Vec<TransitionAction>,
+    dirty_actions_set: HashSet<TransitionAction>,
+    dirty_stale_cleanup: Vec<LodCoord>,
+    dirty_stale_cleanup_set: HashSet<LodCoord>,
+    dirty_staged_cleanup: Vec<LodCoord>,
+    dirty_staged_cleanup_set: HashSet<LodCoord>,
+    dirty_spec_promote: Vec<LodCoord>,
+    dirty_spec_promote_set: HashSet<LodCoord>,
+    pub(super) empty_retire_dirty: bool,
+    lod_waiters: HashMap<LodCoord, Vec<TransitionAction>>,
+    action_waiters: HashMap<TransitionAction, Vec<TransitionAction>>,
+    scratch: ClusterScratch,
+    #[cfg(test)]
+    pub(super) flush_action_checks: usize,
+    #[cfg(test)]
+    pub(super) flush_spec_promote_checks: usize,
+    #[cfg(test)]
+    pub(super) flush_empty_retire_runs: usize,
+}
+
+impl TransitionDirtyState {
+    pub(super) fn clear(&mut self) {
+        self.dirty_actions.clear();
+        self.dirty_actions_set.clear();
+        self.dirty_stale_cleanup.clear();
+        self.dirty_stale_cleanup_set.clear();
+        self.dirty_staged_cleanup.clear();
+        self.dirty_staged_cleanup_set.clear();
+        self.dirty_spec_promote.clear();
+        self.dirty_spec_promote_set.clear();
+        self.empty_retire_dirty = false;
+        self.lod_waiters.clear();
+        self.action_waiters.clear();
+        self.scratch.clear_all();
+    }
+
+    fn clear_when_idle(&mut self) {
+        self.dirty_actions.clear();
+        self.dirty_actions_set.clear();
+        self.dirty_stale_cleanup.clear();
+        self.dirty_stale_cleanup_set.clear();
+        self.dirty_staged_cleanup.clear();
+        self.dirty_staged_cleanup_set.clear();
+        self.dirty_spec_promote.clear();
+        self.dirty_spec_promote_set.clear();
+        self.empty_retire_dirty = false;
+        self.lod_waiters.clear();
+        self.action_waiters.clear();
+        self.scratch.known_blocked.clear();
+    }
+
+    #[inline]
+    pub(super) fn has_pending_work(&self) -> bool {
+        self.empty_retire_dirty
+            || !self.dirty_spec_promote.is_empty()
+            || !self.dirty_stale_cleanup.is_empty()
+            || !self.dirty_staged_cleanup.is_empty()
+            || !self.dirty_actions.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn mark_action_dirty(&mut self, act: TransitionAction) {
+        if self.dirty_actions_set.insert(act) {
+            self.dirty_actions.push(act);
+        }
+    }
+
+    #[inline]
+    fn pop_action(&mut self) -> Option<TransitionAction> {
+        let act = self.dirty_actions.pop()?;
+        self.dirty_actions_set.remove(&act);
+        Some(act)
+    }
+
+    #[inline]
+    pub(super) fn mark_stale_cleanup_dirty(&mut self, lod: LodCoord) {
+        if self.dirty_stale_cleanup_set.insert(lod) {
+            self.dirty_stale_cleanup.push(lod);
+        }
+    }
+
+    #[inline]
+    fn pop_stale_cleanup(&mut self) -> Option<LodCoord> {
+        let lod = self.dirty_stale_cleanup.pop()?;
+        self.dirty_stale_cleanup_set.remove(&lod);
+        Some(lod)
+    }
+
+    #[inline]
+    pub(super) fn mark_staged_cleanup_dirty(&mut self, lod: LodCoord) {
+        if self.dirty_staged_cleanup_set.insert(lod) {
+            self.dirty_staged_cleanup.push(lod);
+        }
+    }
+
+    #[inline]
+    fn pop_staged_cleanup(&mut self) -> Option<LodCoord> {
+        let lod = self.dirty_staged_cleanup.pop()?;
+        self.dirty_staged_cleanup_set.remove(&lod);
+        Some(lod)
+    }
+
+    #[inline]
+    pub(super) fn mark_spec_promote_dirty(&mut self, lod: LodCoord) {
+        if self.dirty_spec_promote_set.insert(lod) {
+            self.dirty_spec_promote.push(lod);
+        }
+    }
+
+    #[inline]
+    fn pop_spec_promote(&mut self) -> Option<LodCoord> {
+        let lod = self.dirty_spec_promote.pop()?;
+        self.dirty_spec_promote_set.remove(&lod);
+        Some(lod)
+    }
+
+    #[inline]
+    fn register_lod_waiter(&mut self, lod: LodCoord, waiter: TransitionAction) {
+        let entry = self.lod_waiters.entry(lod).or_default();
+        if !entry.contains(&waiter) {
+            entry.push(waiter);
+        }
+    }
+
+    #[inline]
+    fn register_action_waiter(&mut self, dep: TransitionAction, waiter: TransitionAction) {
+        if dep == waiter {
+            return;
+        }
+        let entry = self.action_waiters.entry(dep).or_default();
+        if !entry.contains(&waiter) {
+            entry.push(waiter);
+        }
+    }
+
+    pub(super) fn wake_lod(&mut self, lod: LodCoord) {
+        if let Some(waiters) = self.lod_waiters.remove(&lod) {
+            for act in waiters {
+                self.mark_action_dirty(act);
+            }
+        }
+    }
+
+    pub(super) fn wake_action_waiters(&mut self, act: TransitionAction) {
+        if let Some(waiters) = self.action_waiters.remove(&act) {
+            for parent in waiters {
+                self.mark_action_dirty(parent);
+            }
+        }
+    }
+
+    fn record_failed_attempt(
+        &mut self,
+        attempt: ClusterAttempt,
+        failed_chain: &[TransitionAction],
+    ) {
+        match attempt {
+            ClusterAttempt::Ready | ClusterAttempt::AlreadyKnownBlocked => {}
+            ClusterAttempt::Irrelevant(act) => {
+                self.wake_action_waiters(act);
+            }
+            ClusterAttempt::BlockedOnLod { lod, leaf_act } => {
+                self.register_lod_waiter(lod, leaf_act);
+                for pair in failed_chain.windows(2) {
+                    self.register_action_waiter(pair[0], pair[1]);
+                }
+            }
+            ClusterAttempt::BlockedOnKnownAction { known_dep } => {
+                if let Some(&tail) = failed_chain.first() {
+                    self.register_action_waiter(known_dep, tail);
+                }
+                for pair in failed_chain.windows(2) {
+                    self.register_action_waiter(pair[0], pair[1]);
+                }
+            }
+            ClusterAttempt::BlockedOnKnownChain => {
+                for pair in failed_chain.windows(2) {
+                    self.register_action_waiter(pair[0], pair[1]);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_test_counters(&mut self) {
+        self.flush_action_checks = 0;
+        self.flush_spec_promote_checks = 0;
+        self.flush_empty_retire_runs = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiter_entry_counts(&self) -> (usize, usize) {
+        (self.lod_waiters.len(), self.action_waiters.len())
     }
 }
 
@@ -527,9 +781,12 @@ impl WorldStreamer {
                 if let Some(prev_refresh) = self.pending_swap_unloaded_refreshes.remove(&u) {
                     self.lod_overlay.merge_or_restore_refresh(u, prev_refresh);
                 }
+                if self.is_desired(u) {
+                    let _ = self.sync_pending_spec_update(u);
+                }
             }
             if !self.is_desired(u) {
-                self.stale_delivered.insert(u);
+                self.insert_stale_delivered(u);
             }
         }
 
@@ -545,6 +802,7 @@ impl WorldStreamer {
                     .delivered_lod_specs
                     .remove(&lod)
                     .unwrap_or_else(|| self.lod_tree.transition_spec(lod));
+                let _ = self.sync_pending_spec_update(lod);
                 if self.is_desired(lod) {
                     if self.lod_overlay.has_refresh(lod) {
                         // 已被编辑标为待刷新的粗节点严禁把编辑前旧几何复活进 staged_meshes，
@@ -552,17 +810,13 @@ impl WorldStreamer {
                         self.staged_meshes.remove(&lod);
                         self.staged_lod_specs.remove(&lod);
                         self.staged_lod_refresh_revs.remove(&lod);
-                        if !self.in_flight_lod.contains_key(&lod)
-                            && !self.pending_lod.iter().any(|&(_, c)| c == lod)
+                        if !self.in_flight_lod.contains_key(&lod) && !self.pending_lod.contains(lod)
                         {
-                            self.pending_lod
-                                .push((world_distance_sq(self.focus_chunk, lod), lod));
+                            self.enqueue_pending_lod(lod, self.focus_chunk, false);
                             requeued_lod = true;
                         }
                     } else if !self.in_flight_lod.contains_key(&lod) {
-                        self.staged_meshes.insert(lod, geom);
-                        self.staged_lod_specs.insert(lod, spec);
-                        self.staged_lod_refresh_revs.remove(&lod);
+                        self.stage_lod_mesh(lod, spec, None, geom);
                     }
                 }
                 continue;
@@ -574,7 +828,7 @@ impl WorldStreamer {
                 None
             };
             let _ = self.remove_delivered(lod);
-            self.stale_delivered.remove(&lod);
+            self.remove_stale_delivered(lod);
             rolled_back_lods.insert(lod);
 
             if !self.is_desired(lod) {
@@ -588,20 +842,16 @@ impl WorldStreamer {
                 let coord = lod.coord;
                 if affected.contains(&coord) {
                     if let Some(fresh) = fresh_visuals.get(&coord) {
-                        self.staged_meshes.insert(lod, Arc::clone(fresh));
-                        self.staged_lod_specs.remove(&lod);
+                        self.stage_l0_mesh(lod, Arc::clone(fresh));
                     } else if self.neighborhood_faulted_mask(coord) == 0
                         && self.is_l0_slot_complete_and_valid(coord)
                     {
                         let valid_geom = Arc::clone(&self.l0_geometries[&coord].geometry);
-                        self.staged_meshes.insert(lod, valid_geom);
-                        self.staged_lod_specs.remove(&lod);
+                        self.stage_l0_mesh(lod, valid_geom);
                     } else if self.is_chunk_faulted(coord) {
                         self.fault_degraded_visual_revs
                             .insert(coord, self.surface_input_rev(coord));
-                        self.staged_meshes
-                            .insert(lod, Arc::clone(&self.empty_geometry));
-                        self.staged_lod_specs.remove(&lod);
+                        self.stage_l0_mesh(lod, Arc::clone(&self.empty_geometry));
                     } else {
                         self.staged_meshes.remove(&lod);
                         if !self.in_flight_mesh.contains_key(&coord) {
@@ -612,8 +862,7 @@ impl WorldStreamer {
                         }
                     }
                 } else {
-                    self.staged_meshes.insert(lod, geom);
-                    self.staged_lod_specs.remove(&lod);
+                    self.stage_l0_mesh(lod, geom);
                 }
             } else {
                 let spec = prev_spec.unwrap_or_else(|| self.lod_tree.transition_spec(lod));
@@ -621,178 +870,397 @@ impl WorldStreamer {
                     self.staged_meshes.remove(&lod);
                     self.staged_lod_specs.remove(&lod);
                     self.staged_lod_refresh_revs.remove(&lod);
-                    if !self.in_flight_lod.contains_key(&lod)
-                        && !self.pending_lod.iter().any(|&(_, c)| c == lod)
-                    {
-                        self.pending_lod
-                            .push((world_distance_sq(self.focus_chunk, lod), lod));
+                    if !self.in_flight_lod.contains_key(&lod) && !self.pending_lod.contains(lod) {
+                        self.enqueue_pending_lod(lod, self.focus_chunk, false);
                         requeued_lod = true;
                     }
                 } else if !self.in_flight_lod.contains_key(&lod) {
-                    self.staged_meshes.insert(lod, geom);
-                    self.staged_lod_specs.insert(lod, spec);
-                    self.staged_lod_refresh_revs.remove(&lod);
+                    self.stage_lod_mesh(lod, spec, None, geom);
                 }
             }
         }
         if requeued_lod {
-            self.pending_lod
-                .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+            self.reclassify_and_sort_pending_lod(self.focus_chunk);
         }
         requeued_gen
     }
 
-    pub(super) fn flush_ready_transitions(&mut self, events: &mut Vec<WorldEvent>) {
-        if self.staged_meshes.is_empty() && self.stale_delivered.is_empty() {
+    #[inline]
+    pub(super) fn stale_ancestor_count(&self, lod: LodCoord) -> u32 {
+        self.stale_ancestor_counts.get(&lod).copied().unwrap_or(0)
+    }
+
+    pub(super) fn insert_stale_delivered(&mut self, lod: LodCoord) -> bool {
+        if !self.stale_delivered.insert(lod) {
+            return false;
+        }
+        if lod.level > 0 && !self.delivered_non_empty_lod.contains(&lod) {
+            self.empty_stale_refine_candidates.insert(lod);
+            self.transitions.empty_retire_dirty = true;
+        }
+        let mut cur = lod;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            *self.stale_ancestor_counts.entry(cur).or_insert(0) += 1;
+        }
+        self.transitions.wake_lod(lod);
+        if self.is_eligible_refine(lod) {
+            self.transitions
+                .mark_action_dirty(TransitionAction::Refine(lod));
+        } else {
+            self.transitions.mark_stale_cleanup_dirty(lod);
+        }
+        true
+    }
+
+    pub(super) fn remove_stale_delivered(&mut self, lod: LodCoord) -> bool {
+        if !self.stale_delivered.remove(&lod) {
+            return false;
+        }
+        self.empty_stale_refine_candidates.remove(&lod);
+        let mut cur = lod;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            let mut became_zero = false;
+            if let Some(count) = self.stale_ancestor_counts.get_mut(&cur) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    became_zero = true;
+                }
+            }
+            if became_zero {
+                self.stale_ancestor_counts.remove(&cur);
+                // 当粗祖先 `cur` 的最后一份 stale 后代退场后，邻接 `cur` 且待改面的同层粗邻块
+                // 不再受 `stale_ancestors.contains(&nb_same)` 约束，精确唤醒其 UpdateSpec。
+                for (_, dir) in TRANSITION_FACE_DIRS {
+                    if let Some(nb_c) = cur.coord.offset(dir[0], dir[1], dir[2]) {
+                        let nb = LodCoord::new(cur.level, nb_c);
+                        if self.pending_spec_updates.contains(&nb) {
+                            self.transitions
+                                .mark_action_dirty(TransitionAction::UpdateSpec(nb));
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn stage_l0_mesh(&mut self, lod: LodCoord, geom: Arc<SurfaceGeometry>) {
+        debug_assert_eq!(lod.level, 0);
+        self.staged_meshes.insert(lod, geom);
+        self.staged_lod_specs.remove(&lod);
+        self.on_mesh_staged(lod);
+    }
+
+    pub(super) fn stage_lod_mesh(
+        &mut self,
+        lod: LodCoord,
+        spec: TransitionSpec,
+        refresh_rev: Option<u64>,
+        geom: Arc<SurfaceGeometry>,
+    ) {
+        debug_assert!(lod.level > 0);
+        self.staged_meshes.insert(lod, geom);
+        self.staged_lod_specs.insert(lod, spec);
+        if let Some(rev) = refresh_rev {
+            self.staged_lod_refresh_revs.insert(lod, rev);
+        } else {
+            self.staged_lod_refresh_revs.remove(&lod);
+        }
+        self.on_mesh_staged(lod);
+    }
+
+    fn on_mesh_staged(&mut self, lod: LodCoord) {
+        self.transitions.wake_lod(lod);
+        if !self.is_desired(lod) {
+            self.transitions.mark_staged_cleanup_dirty(lod);
             return;
         }
-        let mut stale_ancestors = self.collect_stale_ancestors();
-        let mut scratch = ClusterScratch::default();
+        if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
+            self.transitions.mark_staged_cleanup_dirty(lod);
+            return;
+        }
+        if !self.is_delivered(lod) {
+            if let Some(anc) = self.find_delivered_ancestor(lod) {
+                self.transitions
+                    .mark_action_dirty(TransitionAction::Refine(anc));
+            } else {
+                self.transitions
+                    .mark_action_dirty(TransitionAction::Deliver(lod));
+            }
+        } else if self.needs_delivered_spec_update(lod) {
+            self.transitions
+                .mark_action_dirty(TransitionAction::UpdateSpec(lod));
+        } else {
+            self.transitions.mark_staged_cleanup_dirty(lod);
+        }
+    }
+
+    pub(super) fn sync_pending_spec_update(&mut self, lod: LodCoord) -> bool {
+        if lod.level == 0 {
+            return false;
+        }
+        let needs = self.needs_delivered_spec_update(lod);
+        if needs {
+            self.pending_spec_updates.insert(lod);
+            self.transitions.mark_spec_promote_dirty(lod);
+        } else {
+            self.pending_spec_updates.remove(&lod);
+        }
+        needs
+    }
+
+    pub(super) fn rebuild_pending_spec_updates_full(&mut self) {
+        self.pending_spec_updates.clear();
+        let mismatched: Vec<LodCoord> = self
+            .delivered_lod_specs
+            .iter()
+            .filter_map(|(&lod, &old_spec)| {
+                (self.is_desired(lod)
+                    && self.is_delivered(lod)
+                    && self.lod_tree.transition_spec(lod) != old_spec)
+                    .then_some(lod)
+            })
+            .collect();
+        for lod in mismatched {
+            self.pending_spec_updates.insert(lod);
+            self.transitions.mark_spec_promote_dirty(lod);
+        }
+    }
+
+    pub(super) fn on_lod_delivered(&mut self, lod: LodCoord) {
+        self.transitions.wake_lod(lod);
+        self.transitions
+            .wake_action_waiters(TransitionAction::Deliver(lod));
+        if !self.empty_stale_refine_candidates.is_empty() {
+            self.transitions.empty_retire_dirty = true;
+        }
+    }
+
+    pub(super) fn on_lod_unloaded(&mut self, lod: LodCoord) {
+        self.transitions.wake_lod(lod);
+        self.transitions
+            .wake_action_waiters(TransitionAction::Refine(lod));
+        self.transitions
+            .wake_action_waiters(TransitionAction::Deliver(lod));
+        self.transitions
+            .wake_action_waiters(TransitionAction::UpdateSpec(lod));
+        if lod.level > 0 {
+            // 同层粗节点卸载可能解除相邻待改面节点在 `added_faces` 上的零拷贝晋升阻塞。
+            for (_, dir) in TRANSITION_FACE_DIRS {
+                if let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) {
+                    let nb = LodCoord::new(lod.level, nb_c);
+                    if self.pending_spec_updates.contains(&nb) {
+                        self.transitions.mark_spec_promote_dirty(nb);
+                    }
+                }
+            }
+        }
+        if !self.empty_stale_refine_candidates.is_empty() {
+            self.transitions.empty_retire_dirty = true;
+        }
+    }
+
+    pub(super) fn on_lod_refresh_completed(&mut self, lod: LodCoord) {
+        if self.pending_spec_updates.contains(&lod) {
+            self.transitions.mark_spec_promote_dirty(lod);
+        }
+        if !self.empty_stale_refine_candidates.is_empty() {
+            self.transitions.empty_retire_dirty = true;
+        }
+        self.transitions.wake_lod(lod);
+    }
+
+    pub(super) fn wake_lod(&mut self, lod: LodCoord) {
+        self.transitions.wake_lod(lod);
+    }
+
+    pub(super) fn wake_lod_and_action(&mut self, lod: LodCoord, act: TransitionAction) {
+        self.transitions.wake_lod(lod);
+        self.transitions.wake_action_waiters(act);
+    }
+
+    pub(super) fn mark_staged_l0_invalidated(&mut self, coord: ChunkCoord) {
+        let lod = LodCoord::l0(coord);
+        if self.staged_meshes.contains_key(&lod) {
+            self.transitions.mark_staged_cleanup_dirty(lod);
+        }
+    }
+
+    /// 供低频全局状态变化（`force` 切面重算、`max_lod` 切换、编辑修改 `active_surface_dirty_l0` 或故障事件）
+    /// 将当前活跃的过渡候选重新入队，并清空可能失效的旧等待链。
+    pub(super) fn mark_all_transitions_dirty(&mut self) {
+        self.transitions.lod_waiters.clear();
+        self.transitions.action_waiters.clear();
+        if !self.empty_stale_refine_candidates.is_empty() {
+            self.transitions.empty_retire_dirty = true;
+        }
+        let spec_lods: Vec<LodCoord> = self.pending_spec_updates.iter().copied().collect();
+        for lod in spec_lods {
+            self.transitions.mark_spec_promote_dirty(lod);
+        }
+        let stale_lods: Vec<LodCoord> = self.stale_delivered.iter().copied().collect();
+        for stale in stale_lods {
+            if self.is_eligible_refine(stale) {
+                self.transitions
+                    .mark_action_dirty(TransitionAction::Refine(stale));
+            } else {
+                self.transitions.mark_stale_cleanup_dirty(stale);
+            }
+        }
+        let staged_lods: Vec<LodCoord> = self.staged_meshes.keys().copied().collect();
+        for lod in staged_lods {
+            self.transitions.mark_staged_cleanup_dirty(lod);
+        }
+    }
+
+    pub(super) fn flush_ready_transitions(&mut self, events: &mut Vec<WorldEvent>) {
+        if self.staged_meshes.is_empty() && self.stale_delivered.is_empty() {
+            self.transitions.clear_when_idle();
+            return;
+        }
+        if !self.transitions.has_pending_work() {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.transitions.scratch);
+        scratch.known_blocked.clear();
+
         loop {
             let mut progressed = false;
 
-            if self.retire_safe_empty_ancestors(events) {
-                stale_ancestors = self.collect_stale_ancestors();
-                scratch.known_blocked.clear();
-                progressed = true;
+            if self.transitions.empty_retire_dirty {
+                self.transitions.empty_retire_dirty = false;
+                if self.retire_safe_empty_ancestors(events) {
+                    scratch.known_blocked.clear();
+                    progressed = true;
+                }
             }
-            if self.promote_surface_free_delivered_specs() {
+            if !self.transitions.dirty_spec_promote.is_empty()
+                && self.promote_dirty_surface_free_delivered_specs()
+            {
                 scratch.known_blocked.clear();
                 progressed = true;
             }
 
-            if !self.stale_delivered.is_empty() {
-                let stale_snapshot: Vec<LodCoord> = self.stale_delivered.iter().copied().collect();
-                for stale in stale_snapshot {
-                    if !self.stale_delivered.contains(&stale) {
-                        continue;
-                    }
-                    if let Some(anc) = self.find_desired_ancestor(stale) {
-                        if self.is_delivered(anc) {
-                            self.stale_delivered.remove(&stale);
-                            if self.remove_delivered(stale) {
-                                self.push_mesh_unloaded_event(stale, events);
-                                scratch.known_blocked.clear();
-                                progressed = true;
-                            }
-                        }
-                    } else if self.is_eligible_refine(stale) {
-                        if self.try_release_cluster(
-                            TransitionAction::Refine(stale),
-                            &stale_ancestors,
-                            &mut scratch,
-                            events,
-                        ) {
-                            stale_ancestors = self.collect_stale_ancestors();
-                            scratch.known_blocked.clear();
-                            progressed = true;
-                        }
-                    } else {
-                        self.stale_delivered.remove(&stale);
+            while let Some(stale) = self.transitions.pop_stale_cleanup() {
+                if !self.stale_delivered.contains(&stale) {
+                    continue;
+                }
+                if let Some(anc) = self.find_desired_ancestor(stale) {
+                    if self.is_delivered(anc) {
+                        self.remove_stale_delivered(stale);
                         if self.remove_delivered(stale) {
                             self.push_mesh_unloaded_event(stale, events);
                             scratch.known_blocked.clear();
                             progressed = true;
                         }
                     }
-                }
-                if progressed {
-                    stale_ancestors = self.collect_stale_ancestors();
-                }
-            }
-
-            if !self.staged_meshes.is_empty() {
-                let staged_snapshot: Vec<LodCoord> = self.staged_meshes.keys().copied().collect();
-                for lod in staged_snapshot {
-                    if !self.staged_meshes.contains_key(&lod) {
-                        continue;
-                    }
-                    if !self.is_desired(lod) {
-                        self.staged_meshes.remove(&lod);
-                        self.staged_lod_specs.remove(&lod);
-                        self.staged_lod_refresh_revs.remove(&lod);
-                        if lod.level == 0 {
-                            self.release_visual_l0_geometry(lod.coord);
-                        }
-                        continue;
-                    }
-                    if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
-                        self.staged_meshes.remove(&lod);
-                        self.release_visual_l0_geometry(lod.coord);
-                        if !self.is_chunk_faulted(lod.coord) {
-                            let prio = self.physics_l0_demand.contains_key(&lod.coord);
-                            let mut need_sort = false;
-                            if !self.chunks.contains_key(&lod.coord) {
-                                need_sort |= self.enqueue_gen(lod.coord, prio);
-                            }
-                            need_sort |= self.schedule_l0_mesh_deferred(lod.coord, prio);
-                            if need_sort {
-                                self.sort_pending_gen();
-                            }
-                        }
-                        continue;
-                    }
-                    let act = if !self.is_delivered(lod) {
-                        if self.find_delivered_ancestor(lod).is_some() {
-                            continue;
-                        }
-                        TransitionAction::Deliver(lod)
-                    } else if self.needs_delivered_spec_update(lod) {
-                        TransitionAction::UpdateSpec(lod)
-                    } else {
-                        let is_fresh_refresh = lod.level > 0
-                            && self.lod_overlay.has_refresh(lod)
-                            && self.is_staged_lod_content_current(lod);
-                        let staged_geom = self.staged_meshes.remove(&lod);
-                        self.staged_lod_specs.remove(&lod);
-                        let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
-                        if is_fresh_refresh && let Some(geom) = staged_geom {
-                            self.stale_delivered.remove(&lod);
-                            self.lod_overlay
-                                .complete_refresh_if_matches(lod, staged_refresh_rev);
-                            self.push_mesh_ready_event(lod, geom, events);
-                            self.unload_stale_descendants(lod, events);
-                            scratch.known_blocked.clear();
-                            progressed = true;
-                        }
-                        continue;
-                    };
-                    if self.try_release_cluster(act, &stale_ancestors, &mut scratch, events) {
-                        stale_ancestors = self.collect_stale_ancestors();
+                } else if self.is_eligible_refine(stale) {
+                    self.transitions
+                        .mark_action_dirty(TransitionAction::Refine(stale));
+                } else {
+                    self.remove_stale_delivered(stale);
+                    if self.remove_delivered(stale) {
+                        self.push_mesh_unloaded_event(stale, events);
                         scratch.known_blocked.clear();
                         progressed = true;
                     }
                 }
             }
 
-            if !progressed {
+            while let Some(lod) = self.transitions.pop_staged_cleanup() {
+                if !self.staged_meshes.contains_key(&lod) {
+                    continue;
+                }
+                if !self.is_desired(lod) {
+                    self.staged_meshes.remove(&lod);
+                    self.staged_lod_specs.remove(&lod);
+                    self.staged_lod_refresh_revs.remove(&lod);
+                    if lod.level == 0 {
+                        self.release_visual_l0_geometry(lod.coord);
+                    }
+                    continue;
+                }
+                if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
+                    self.staged_meshes.remove(&lod);
+                    self.release_visual_l0_geometry(lod.coord);
+                    if !self.is_chunk_faulted(lod.coord) {
+                        let prio = self.physics_l0_demand.contains_key(&lod.coord);
+                        let mut need_sort = false;
+                        if !self.chunks.contains_key(&lod.coord) {
+                            need_sort |= self.enqueue_gen(lod.coord, prio);
+                        }
+                        need_sort |= self.schedule_l0_mesh_deferred(lod.coord, prio);
+                        if need_sort {
+                            self.sort_pending_gen();
+                        }
+                    }
+                    continue;
+                }
+                if !self.is_delivered(lod) {
+                    if let Some(anc) = self.find_delivered_ancestor(lod) {
+                        self.transitions
+                            .mark_action_dirty(TransitionAction::Refine(anc));
+                    } else {
+                        self.transitions
+                            .mark_action_dirty(TransitionAction::Deliver(lod));
+                    }
+                } else if self.needs_delivered_spec_update(lod) {
+                    self.transitions
+                        .mark_action_dirty(TransitionAction::UpdateSpec(lod));
+                } else {
+                    let is_fresh_refresh = lod.level > 0
+                        && self.lod_overlay.has_refresh(lod)
+                        && self.is_staged_lod_content_current(lod);
+                    let staged_geom = self.staged_meshes.remove(&lod);
+                    self.staged_lod_specs.remove(&lod);
+                    let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
+                    if is_fresh_refresh && let Some(geom) = staged_geom {
+                        self.remove_stale_delivered(lod);
+                        self.lod_overlay
+                            .complete_refresh_if_matches(lod, staged_refresh_rev);
+                        self.push_mesh_ready_event(lod, geom, events);
+                        self.unload_stale_descendants(lod, events);
+                        self.on_lod_refresh_completed(lod);
+                        scratch.known_blocked.clear();
+                        progressed = true;
+                    }
+                }
+            }
+
+            while let Some(act) = self.transitions.pop_action() {
+                #[cfg(test)]
+                {
+                    self.transitions.flush_action_checks += 1;
+                }
+                if self.try_release_cluster(act, &mut scratch, events) {
+                    scratch.known_blocked.clear();
+                    progressed = true;
+                }
+            }
+
+            if !progressed && !self.transitions.has_pending_work() {
                 break;
             }
         }
-    }
 
-    fn collect_stale_ancestors(&self) -> HashSet<LodCoord> {
-        let mut out = HashSet::new();
-        for &d in &self.stale_delivered {
-            let mut cur = d;
-            while cur.level < self.config.max_lod {
-                cur = cur.parent();
-                if !out.insert(cur) {
-                    break;
-                }
-            }
+        self.transitions.scratch = scratch;
+        if self.staged_meshes.is_empty() && self.stale_delivered.is_empty() {
+            self.transitions.clear_when_idle();
         }
-        out
     }
 
     fn try_release_cluster(
         &mut self,
         root: TransitionAction,
-        stale_ancestors: &HashSet<LodCoord>,
         scratch: &mut ClusterScratch,
         events: &mut Vec<WorldEvent>,
     ) -> bool {
-        if !self.try_collect_ready_cluster(root, stale_ancestors, scratch) {
+        let attempt = self.try_collect_ready_cluster(root, scratch);
+        if attempt != ClusterAttempt::Ready {
+            self.transitions
+                .record_failed_attempt(attempt, &scratch.failed_chain);
             return false;
         }
         let mut batch_events = Vec::new();
@@ -800,12 +1268,16 @@ impl WorldStreamer {
         let mut unloaded_refreshes = Vec::new();
         for act in scratch.cluster.drain(..) {
             match act {
-                TransitionAction::Refine(anc) => self.release_refinement_tracked(
-                    anc,
-                    &mut batch_events,
-                    &mut unloaded_non_empty,
-                    &mut unloaded_refreshes,
-                ),
+                TransitionAction::Refine(anc) => {
+                    self.release_refinement_tracked(
+                        anc,
+                        &mut batch_events,
+                        &mut unloaded_non_empty,
+                        &mut unloaded_refreshes,
+                    );
+                    self.transitions
+                        .wake_action_waiters(TransitionAction::Refine(anc));
+                }
                 TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
                     if lod.level == 0 && !self.is_staged_l0_valid(lod.coord) {
                         self.staged_meshes.remove(&lod);
@@ -815,14 +1287,16 @@ impl WorldStreamer {
                     if let Some(geom) = self.staged_meshes.remove(&lod) {
                         let staged_spec = self.staged_lod_specs.remove(&lod);
                         let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
-                        self.stale_delivered.remove(&lod);
+                        self.remove_stale_delivered(lod);
                         self.insert_delivered(lod);
                         if let Some(spec) = staged_spec {
                             self.delivered_lod_specs.insert(lod, spec);
+                            let _ = self.sync_pending_spec_update(lod);
                         }
                         if lod.level > 0 {
                             self.lod_overlay
                                 .complete_refresh_if_matches(lod, staged_refresh_rev);
+                            self.on_lod_refresh_completed(lod);
                         }
                         self.push_mesh_ready_event(lod, geom, &mut batch_events);
                         if matches!(act, TransitionAction::Deliver(_)) {
@@ -833,6 +1307,8 @@ impl WorldStreamer {
                                 &mut unloaded_refreshes,
                             );
                         }
+                        self.transitions.wake_lod(lod);
+                        self.transitions.wake_action_waiters(act);
                     }
                 }
             }
@@ -864,51 +1340,77 @@ impl WorldStreamer {
     fn try_collect_ready_cluster(
         &self,
         root: TransitionAction,
-        stale_ancestors: &HashSet<LodCoord>,
         scratch: &mut ClusterScratch,
-    ) -> bool {
+    ) -> ClusterAttempt {
         if scratch.known_blocked.contains(&root) {
-            return false;
+            return ClusterAttempt::AlreadyKnownBlocked;
         }
-        if !self.is_action_locally_ready(root) {
-            scratch.known_blocked.insert(root);
-            return false;
+        match self.check_action_locally_ready(root) {
+            LocalReadiness::Ready => {}
+            LocalReadiness::Irrelevant => return ClusterAttempt::Irrelevant(root),
+            LocalReadiness::BlockedOnLod(lod) => {
+                scratch.known_blocked.insert(root);
+                scratch.failed_chain.clear();
+                scratch.failed_chain.push(root);
+                return ClusterAttempt::BlockedOnLod {
+                    lod,
+                    leaf_act: root,
+                };
+            }
         }
         scratch.cluster.clear();
         scratch.visited.clear();
         scratch.queue.clear();
         scratch.rev_edges.clear();
+        scratch.bfs_parent.clear();
+        scratch.failed_chain.clear();
         scratch.visited.insert(root);
         scratch.queue.push(root);
 
         while let Some(act) = scratch.queue.pop() {
-            if scratch.known_blocked.contains(&act) || !self.is_action_locally_ready(act) {
+            if scratch.known_blocked.contains(&act) {
+                scratch.record_chain_to_root(act);
                 scratch.mark_blocked_ancestors(act);
                 scratch.cluster.clear();
-                return false;
+                return ClusterAttempt::BlockedOnKnownChain;
+            }
+            match self.check_action_locally_ready(act) {
+                LocalReadiness::Ready => {}
+                LocalReadiness::Irrelevant => {
+                    scratch.cluster.clear();
+                    return ClusterAttempt::Irrelevant(act);
+                }
+                LocalReadiness::BlockedOnLod(lod) => {
+                    scratch.record_chain_to_root(act);
+                    scratch.mark_blocked_ancestors(act);
+                    scratch.cluster.clear();
+                    return ClusterAttempt::BlockedOnLod { lod, leaf_act: act };
+                }
             }
             scratch.cluster.push(act);
-            let mut hit_blocked = false;
-            self.push_action_dependencies(act, stale_ancestors, &mut |dep| {
-                if hit_blocked {
+            let mut hit_known: Option<TransitionAction> = None;
+            self.push_action_dependencies(act, &mut |dep| {
+                if hit_known.is_some() {
                     return;
                 }
                 if scratch.known_blocked.contains(&dep) {
-                    hit_blocked = true;
+                    hit_known = Some(dep);
                     return;
                 }
                 scratch.rev_edges.entry(dep).or_default().push(act);
                 if scratch.visited.insert(dep) {
+                    scratch.bfs_parent.insert(dep, act);
                     scratch.queue.push(dep);
                 }
             });
-            if hit_blocked {
+            if let Some(known_dep) = hit_known {
+                scratch.record_chain_to_root(act);
                 scratch.mark_blocked_ancestors(act);
                 scratch.cluster.clear();
-                return false;
+                return ClusterAttempt::BlockedOnKnownAction { known_dep };
             }
         }
-        true
+        ClusterAttempt::Ready
     }
 
     #[inline]
@@ -930,7 +1432,7 @@ impl WorldStreamer {
     }
 
     #[inline]
-    fn is_eligible_refine(&self, anc: LodCoord) -> bool {
+    pub(super) fn is_eligible_refine(&self, anc: LodCoord) -> bool {
         anc.level > 0
             && self.stale_delivered.contains(&anc)
             && self.overlaps_desired_space(anc)
@@ -966,30 +1468,53 @@ impl WorldStreamer {
         }
     }
 
-    fn is_action_locally_ready(&self, act: TransitionAction) -> bool {
+    fn check_action_locally_ready(&self, act: TransitionAction) -> LocalReadiness {
         match act {
             TransitionAction::Refine(anc) => {
-                self.is_eligible_refine(anc) && self.are_desired_descendants_ready(anc)
+                if !self.is_eligible_refine(anc) {
+                    return LocalReadiness::Irrelevant;
+                }
+                match self.first_unready_desired_descendant(anc) {
+                    Some(missing) => LocalReadiness::BlockedOnLod(missing),
+                    None => LocalReadiness::Ready,
+                }
             }
             TransitionAction::Deliver(lod) => {
-                self.is_desired(lod)
-                    && !self.is_delivered(lod)
-                    && self.find_delivered_ancestor(lod).is_none()
-                    && self.staged_meshes.contains_key(&lod)
-                    && if lod.level == 0 {
-                        self.is_staged_l0_valid(lod.coord)
-                    } else {
-                        self.is_staged_lod_content_current(lod)
-                            && self.staged_lod_specs.get(&lod).copied()
-                                == Some(self.lod_tree.transition_spec(lod))
-                    }
+                if !self.is_desired(lod) || self.is_delivered(lod) {
+                    return LocalReadiness::Irrelevant;
+                }
+                if let Some(anc) = self.find_delivered_ancestor(lod) {
+                    return LocalReadiness::BlockedOnLod(anc);
+                }
+                if !self.staged_meshes.contains_key(&lod) {
+                    return LocalReadiness::BlockedOnLod(lod);
+                }
+                let ready = if lod.level == 0 {
+                    self.is_staged_l0_valid(lod.coord)
+                } else {
+                    self.is_staged_lod_content_current(lod)
+                        && self.staged_lod_specs.get(&lod).copied()
+                            == Some(self.lod_tree.transition_spec(lod))
+                };
+                if ready {
+                    LocalReadiness::Ready
+                } else {
+                    LocalReadiness::BlockedOnLod(lod)
+                }
             }
             TransitionAction::UpdateSpec(lod) => {
-                self.needs_delivered_spec_update(lod)
-                    && self.is_staged_lod_content_current(lod)
+                if !self.needs_delivered_spec_update(lod) {
+                    return LocalReadiness::Irrelevant;
+                }
+                let ready = self.is_staged_lod_content_current(lod)
                     && self.staged_meshes.contains_key(&lod)
                     && self.staged_lod_specs.get(&lod).copied()
-                        == Some(self.lod_tree.transition_spec(lod))
+                        == Some(self.lod_tree.transition_spec(lod));
+                if ready {
+                    LocalReadiness::Ready
+                } else {
+                    LocalReadiness::BlockedOnLod(lod)
+                }
             }
         }
     }
@@ -997,7 +1522,6 @@ impl WorldStreamer {
     fn push_action_dependencies(
         &self,
         act: TransitionAction,
-        stale_ancestors: &HashSet<LodCoord>,
         push_dep: &mut impl FnMut(TransitionAction),
     ) {
         match act {
@@ -1008,7 +1532,7 @@ impl WorldStreamer {
             }
             TransitionAction::Deliver(lod) => {
                 self.push_leaf_boundary_deps(lod, push_dep);
-                if lod.level > 0 && stale_ancestors.contains(&lod) {
+                if lod.level > 0 && self.stale_ancestor_count(lod) > 0 {
                     self.push_coarsen_neighbor_spec_deps(lod, push_dep);
                 }
             }
@@ -1031,7 +1555,7 @@ impl WorldStreamer {
                             push_dep(TransitionAction::Refine(nb_anc));
                         }
                     } else if (old_spec.faces & face.bit()) != 0
-                        && stale_ancestors.contains(&nb_same)
+                        && self.stale_ancestor_count(nb_same) > 0
                         && let Some(target) = self.desired_covering_node(nb_same)
                         && !self.is_delivered(target)
                         && self.find_delivered_ancestor(target).is_none()
@@ -1132,26 +1656,27 @@ impl WorldStreamer {
         }
     }
 
-    /// 对已在屏且受影响共享面及棱角全处于权威均匀无表面态的粗节点，原位零拷贝晋升 `delivered_lod_specs`，
-    /// 消除无意义重构网并保证任意帧内 `delivered_lod_specs` 与已交付切面拓扑严格一致（无单边过渡接缝）。
-    fn promote_surface_free_delivered_specs(&mut self) -> bool {
-        if self.delivered_lod_specs.is_empty() {
-            return false;
-        }
-        let candidates: Vec<(LodCoord, TransitionSpec)> = self
-            .delivered_lod_specs
-            .iter()
-            .filter_map(|(&lod, &old_spec)| {
-                if self.is_desired(lod) && self.is_delivered(lod) {
-                    let new_spec = self.lod_tree.transition_spec(lod);
-                    (new_spec != old_spec).then_some((lod, new_spec))
-                } else {
-                    None
-                }
-            })
-            .collect();
+    /// 对增量脏队列 `dirty_spec_promote` 中受影响共享面及棱角全处于权威均匀无表面态的粗节点，
+    /// 原位零拷贝晋升 `delivered_lod_specs`，消除每帧全表扫描 `delivered_lod_specs` 的常驻开销。
+    fn promote_dirty_surface_free_delivered_specs(&mut self) -> bool {
         let mut promoted = false;
-        for (lod, new_spec) in candidates {
+        while let Some(lod) = self.transitions.pop_spec_promote() {
+            #[cfg(test)]
+            {
+                self.transitions.flush_spec_promote_checks += 1;
+            }
+            if !self.pending_spec_updates.contains(&lod) {
+                continue;
+            }
+            if !self.is_desired(lod) || !self.is_delivered(lod) {
+                self.pending_spec_updates.remove(&lod);
+                continue;
+            }
+            let new_spec = self.lod_tree.transition_spec(lod);
+            if self.delivered_lod_specs.get(&lod) == Some(&new_spec) {
+                self.pending_spec_updates.remove(&lod);
+                continue;
+            }
             promoted |= self.try_promote_surface_free_delivered_spec(lod, new_spec);
         }
         promoted
@@ -1173,6 +1698,7 @@ impl WorldStreamer {
             return false;
         };
         if old_spec == new_spec {
+            self.pending_spec_updates.remove(&lod);
             return false;
         }
         let added_faces = new_spec.faces & !old_spec.faces;
@@ -1192,24 +1718,33 @@ impl WorldStreamer {
             return false;
         }
         self.delivered_lod_specs.insert(lod, new_spec);
+        self.pending_spec_updates.remove(&lod);
         self.staged_meshes.remove(&lod);
         self.staged_lod_specs.remove(&lod);
         self.staged_lod_refresh_revs.remove(&lod);
         self.in_flight_lod.remove(&lod);
-        self.pending_lod.retain(|&(_, c)| c != lod);
+        self.pending_lod.remove(lod);
+        self.transitions.wake_lod(lod);
+        self.transitions
+            .wake_action_waiters(TransitionAction::UpdateSpec(lod));
+        if !self.empty_stale_refine_candidates.is_empty() {
+            self.transitions.empty_retire_dirty = true;
+        }
         true
     }
 
-    /// 统一空祖先退场转局部新增：当旧粗祖先在客户端屏幕上为空覆盖（`!delivered_non_empty_lod`），
-    /// 且整组退场不改变任何退场后仍在屏节点的边界匹配要求（共享面及棱角两侧的完整采样带与过渡模板影响范围
-    /// 均在权威体素数据中处于同一均匀无表面态）时，直接卸载旧空祖先，使其期望后代各自按独立局部新增交付，
-    /// 无需等待无关空兄弟或纯空邻居重构，且无硬编码粗节点数量上限截断。
+    /// 统一空祖先退场转局部新增：仅在增量候选子集 `empty_stale_refine_candidates` 非空且状态变更后触发，
+    /// 保留整组协同退场语义（`retiring.contains(&nb_cov)`），避免每帧全表扫描 `stale_delivered`。
     fn retire_safe_empty_ancestors(&mut self, events: &mut Vec<WorldEvent>) -> bool {
-        if self.stale_delivered.is_empty() {
+        if self.empty_stale_refine_candidates.is_empty() {
             return false;
         }
+        #[cfg(test)]
+        {
+            self.transitions.flush_empty_retire_runs += 1;
+        }
         let mut candidates: HashSet<LodCoord> = self
-            .stale_delivered
+            .empty_stale_refine_candidates
             .iter()
             .copied()
             .filter(|&anc| {
@@ -1239,9 +1774,19 @@ impl WorldStreamer {
         retired.sort_unstable_by_key(|n| (n.level, n.coord.z, n.coord.y, n.coord.x));
         let mut progressed = false;
         for anc in retired {
-            self.stale_delivered.remove(&anc);
+            self.remove_stale_delivered(anc);
             if self.remove_delivered(anc) {
                 self.push_mesh_unloaded_event(anc, events);
+                let mut staged_leaves = Vec::new();
+                self.for_each_desired_leaf(anc, &mut |leaf| {
+                    if self.staged_meshes.contains_key(&leaf) {
+                        staged_leaves.push(leaf);
+                    }
+                });
+                for leaf in staged_leaves {
+                    self.transitions
+                        .mark_action_dirty(TransitionAction::Deliver(leaf));
+                }
                 progressed = true;
             }
         }
@@ -1728,7 +2273,7 @@ impl WorldStreamer {
             unloaded_non_empty,
             unloaded_refreshes,
         );
-        self.stale_delivered.remove(&anc);
+        self.remove_stale_delivered(anc);
         let was_non_empty = anc.level > 0 && self.delivered_non_empty_lod.contains(&anc);
         let prev_refresh = if anc.level > 0 {
             self.lod_overlay.refresh_state(anc)
@@ -1762,14 +2307,16 @@ impl WorldStreamer {
             if let Some(geom) = self.staged_meshes.remove(&lod) {
                 let staged_spec = self.staged_lod_specs.remove(&lod);
                 let staged_refresh_rev = self.staged_lod_refresh_revs.remove(&lod);
-                self.stale_delivered.remove(&lod);
+                self.remove_stale_delivered(lod);
                 self.insert_delivered(lod);
                 if let Some(spec) = staged_spec {
                     self.delivered_lod_specs.insert(lod, spec);
+                    let _ = self.sync_pending_spec_update(lod);
                 }
                 if lod.level > 0 {
                     self.lod_overlay
                         .complete_refresh_if_matches(lod, staged_refresh_rev);
+                    self.on_lod_refresh_completed(lod);
                 }
                 self.push_mesh_ready_event(lod, geom, events);
                 self.unload_stale_descendants_tracked(
@@ -1778,6 +2325,8 @@ impl WorldStreamer {
                     unloaded_non_empty,
                     unloaded_refreshes,
                 );
+                self.transitions
+                    .wake_action_waiters(TransitionAction::Deliver(lod));
             }
             return;
         }
@@ -1807,25 +2356,13 @@ impl WorldStreamer {
         unloaded_non_empty: &mut Vec<LodCoord>,
         unloaded_refreshes: &mut Vec<(LodCoord, LodRefreshState)>,
     ) {
-        if self.stale_delivered.is_empty() || anc.level == 0 {
+        if anc.level == 0 || self.stale_ancestor_count(anc) == 0 {
             return;
         }
-        if anc.level == 1 {
-            for child in anc.children() {
-                if self.stale_delivered.remove(&child) && self.remove_delivered(child) {
-                    self.push_mesh_unloaded_event(child, events);
-                }
-            }
-            return;
-        }
-        let descendants: Vec<LodCoord> = self
-            .stale_delivered
-            .iter()
-            .copied()
-            .filter(|&d| d.level < anc.level && d.has_ancestor(anc))
-            .collect();
+        let mut descendants = Vec::new();
+        self.collect_stale_descendants_under(anc, &mut descendants);
         for d in descendants {
-            self.stale_delivered.remove(&d);
+            self.remove_stale_delivered(d);
             let was_non_empty = d.level > 0 && self.delivered_non_empty_lod.contains(&d);
             let prev_refresh = if d.level > 0 {
                 self.lod_overlay.refresh_state(d)
@@ -1844,6 +2381,20 @@ impl WorldStreamer {
         }
     }
 
+    fn collect_stale_descendants_under(&self, node: LodCoord, out: &mut Vec<LodCoord>) {
+        if node.level == 0 || self.stale_ancestor_count(node) == 0 {
+            return;
+        }
+        for child in node.children() {
+            if self.stale_delivered.contains(&child) {
+                out.push(child);
+            }
+            if child.level > 0 && self.stale_ancestor_count(child) > 0 {
+                self.collect_stale_descendants_under(child, out);
+            }
+        }
+    }
+
     pub(super) fn push_mesh_ready_event(
         &mut self,
         lod: LodCoord,
@@ -1853,8 +2404,13 @@ impl WorldStreamer {
         if lod.level > 0 {
             if geom.is_empty() {
                 self.delivered_non_empty_lod.remove(&lod);
+                if self.stale_delivered.contains(&lod) {
+                    self.empty_stale_refine_candidates.insert(lod);
+                    self.transitions.empty_retire_dirty = true;
+                }
             } else {
                 self.delivered_non_empty_lod.insert(lod);
+                self.empty_stale_refine_candidates.remove(&lod);
             }
         }
         events.push(WorldEvent::MeshReady {
@@ -1885,9 +2441,9 @@ impl WorldStreamer {
         self.pending_events.push(WorldEvent::MeshUnloaded(lod));
     }
 
-    fn are_desired_descendants_ready(&self, lod: LodCoord) -> bool {
+    fn first_unready_desired_descendant(&self, lod: LodCoord) -> Option<LodCoord> {
         if self.is_desired(lod) {
-            return self.is_delivered(lod)
+            let ready = self.is_delivered(lod)
                 || (self.staged_meshes.contains_key(&lod)
                     && if lod.level > 0 {
                         self.is_staged_lod_content_current(lod)
@@ -1895,20 +2451,122 @@ impl WorldStreamer {
                         self.is_staged_l0_valid(lod.coord)
                     })
                 || (lod.level == 0 && self.is_chunk_faulted(lod.coord));
+            return (!ready).then_some(lod);
         }
         if lod.level == 0 || !self.overlaps_desired_space(lod) {
-            return true;
+            return None;
         }
         for child in lod.children() {
-            if !self.are_desired_descendants_ready(child) {
-                return false;
+            if let Some(missing) = self.first_unready_desired_descendant(child) {
+                return Some(missing);
             }
         }
-        true
+        None
     }
 
     #[inline]
     pub(super) fn overlaps_desired_space(&self, lod: LodCoord) -> bool {
         self.lod_tree.overlaps_desired_space(lod)
+    }
+
+    /// 白盒测试不变量核对：将全部增量过渡索引（`stale_ancestor_counts`、`empty_stale_refine_candidates`、
+    /// `pending_spec_updates` 与 `pending_lod` 去重集合）与全表真值逐项比对，并核查无漏放行的就绪簇。
+    #[cfg(test)]
+    pub(super) fn assert_transition_index_consistent(&self) {
+        let mut expected_anc_counts: HashMap<LodCoord, u32> = HashMap::new();
+        let mut expected_empty_candidates: HashSet<LodCoord> = HashSet::new();
+        for &d in &self.stale_delivered {
+            if d.level > 0 && !self.delivered_non_empty_lod.contains(&d) {
+                expected_empty_candidates.insert(d);
+            }
+            let mut cur = d;
+            while cur.level < MAX_LOD_LEVEL {
+                cur = cur.parent();
+                *expected_anc_counts.entry(cur).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(
+            self.stale_ancestor_counts, expected_anc_counts,
+            "stale_ancestor_counts 必须与 stale_delivered 逐项一致"
+        );
+        assert_eq!(
+            self.empty_stale_refine_candidates, expected_empty_candidates,
+            "empty_stale_refine_candidates 必须与空覆盖 stale 粗节点集合一致"
+        );
+
+        let expected_pending_specs: HashSet<LodCoord> = self
+            .delivered_lod_specs
+            .iter()
+            .filter_map(|(&lod, &old_spec)| {
+                (self.is_desired(lod)
+                    && self.is_delivered(lod)
+                    && self.lod_tree.transition_spec(lod) != old_spec)
+                    .then_some(lod)
+            })
+            .collect();
+        assert_eq!(
+            self.pending_spec_updates, expected_pending_specs,
+            "pending_spec_updates 必须与 delivered_lod_specs 失配全集逐项一致"
+        );
+        self.pending_lod.assert_consistent();
+
+        // 若当前无待处理增量脏项，全表扫描复核不得存在任何可释放的簇、可退场空祖先或可晋升 spec。
+        if !self.transitions.has_pending_work() {
+            let mut scratch = ClusterScratch::default();
+            for &stale in &self.stale_delivered {
+                if let Some(anc) = self.find_desired_ancestor(stale) {
+                    assert!(
+                        !self.is_delivered(anc),
+                        "存在漏卸载的已覆盖 stale 节点 {stale:?} (anc={anc:?})"
+                    );
+                } else if self.is_eligible_refine(stale) {
+                    assert_ne!(
+                        self.try_collect_ready_cluster(
+                            TransitionAction::Refine(stale),
+                            &mut scratch,
+                        ),
+                        ClusterAttempt::Ready,
+                        "存在漏放行的就绪 Refine({stale:?})"
+                    );
+                } else {
+                    panic!("存在漏卸载的无替代 stale 节点 {stale:?}");
+                }
+            }
+            for &lod in self.staged_meshes.keys() {
+                assert!(
+                    self.is_desired(lod),
+                    "staged_meshes 存在漏清理的非期望节点 {lod:?}"
+                );
+                if lod.level == 0 {
+                    assert!(
+                        self.is_staged_l0_valid(lod.coord),
+                        "staged_meshes 存在漏清理的过期 L0 节点 {lod:?}"
+                    );
+                }
+                if !self.is_delivered(lod) {
+                    if self.find_delivered_ancestor(lod).is_none() {
+                        assert_ne!(
+                            self.try_collect_ready_cluster(
+                                TransitionAction::Deliver(lod),
+                                &mut scratch,
+                            ),
+                            ClusterAttempt::Ready,
+                            "存在漏放行的就绪 Deliver({lod:?})"
+                        );
+                    }
+                } else if self.needs_delivered_spec_update(lod) {
+                    assert_ne!(
+                        self.try_collect_ready_cluster(
+                            TransitionAction::UpdateSpec(lod),
+                            &mut scratch,
+                        ),
+                        ClusterAttempt::Ready,
+                        "存在漏放行的就绪 UpdateSpec({lod:?})"
+                    );
+                } else {
+                    panic!("staged_meshes 存在漏消费的同 spec 已交付节点 {lod:?}");
+                }
+            }
+        }
     }
 }

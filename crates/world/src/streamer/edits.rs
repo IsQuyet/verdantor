@@ -16,7 +16,7 @@ use super::{
     ChunkFaultError, DirtyL0Refresh, EditedVoxels, GEN_SCRATCH, L0NeighborSlots,
     ReadySyncL0Neighborhood, VdbUndoError, WorldEvent, WorldStreamer, build_l0_mesh,
     is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
-    transition::compute_lod_edit_impact, world_distance_sq,
+    transition::compute_lod_edit_impact,
 };
 use crate::{
     content::ContentRegistry,
@@ -1412,6 +1412,9 @@ impl WorldStreamer {
             && self.chunk_solid_matches_baseline(coord, chunk)
         {
             self.active_surface_dirty_l0.remove(&coord);
+            for &lod in &self.pending_spec_updates {
+                self.transitions.mark_spec_promote_dirty(lod);
+            }
         }
         if self.active_dirty_l0.contains(&coord)
             && self.chunk_matches_uniform_baseline(coord, chunk)
@@ -1445,13 +1448,14 @@ impl WorldStreamer {
         // 即使当前 config.max_lod 被临时降档，仍在屏的高层已交付粗节点也必须纳入影响枚举并登记刷新义务。
         let affected_max_lod = self.config.max_lod.max(self.highest_delivered_lod());
 
+        let mut surface_dirty_removed = false;
         for (coord, chunk) in dirty {
             let coord = *coord;
             if self.storage.is_some() {
                 self.persisted_dirty.insert(coord);
             }
             if self.chunk_solid_matches_baseline(coord, chunk) {
-                self.active_surface_dirty_l0.remove(&coord);
+                surface_dirty_removed |= self.active_surface_dirty_l0.remove(&coord);
             } else {
                 self.active_surface_dirty_l0.insert(coord);
             }
@@ -1515,6 +1519,12 @@ impl WorldStreamer {
             let _ = self
                 .lod_overlay
                 .mark_refresh(lod, dirty_face_mask, dirty_edge_mask);
+            self.wake_lod(lod);
+        }
+        if surface_dirty_removed {
+            for &lod in &self.pending_spec_updates {
+                self.transitions.mark_spec_promote_dirty(lod);
+            }
         }
         if coverage_changed {
             // 先更新切面与队列，暂缓后台异步派发，避免与随后的同步编辑构建并发重算同一新版本。
@@ -1530,16 +1540,13 @@ impl WorldStreamer {
                 }
                 continue;
             }
-            if !self.in_flight_lod.contains_key(&lod)
-                && !self.pending_lod.iter().any(|&(_, c)| c == lod)
-            {
-                self.pending_lod.push((world_distance_sq(center, lod), lod));
+            if !self.in_flight_lod.contains_key(&lod) && !self.pending_lod.contains(lod) {
+                self.enqueue_pending_lod(lod, center, false);
                 queued += 1;
             }
         }
         if queued > 0 {
-            self.pending_lod
-                .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+            self.pending_lod.sort_all();
         }
         coverage_changed || queued > 0
     }

@@ -748,6 +748,210 @@ fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
 }
 
 #[test]
+fn coarsening_queue_prioritizes_high_lod_coarsening_and_blocks_starvation() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 8, 2));
+    let content = streamer.generator.content_bounds();
+
+    // 1. 建立初始 4 级 LOD 切面并直接标记已交付，构造包含 L1..=L4 的稳态在屏集合。
+    let initial_view = view_params_vh(
+        [8.0, 16.0, 8.0],
+        [1.0, 0.0, 0.0],
+        720.0,
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        3,
+    );
+    let _ = streamer
+        .lod_tree
+        .update(initial_view, content, |_, min_m, max_m| {
+            streamer.generator.classify_region(min_m, max_m)
+        });
+    streamer.view = Some(initial_view);
+    streamer.focus_chunk = ChunkCoord::new(0, 1, 0);
+    let initial_desired: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+    for lod in initial_desired {
+        streamer.insert_delivered(lod);
+        if lod.level > 0 {
+            let spec = streamer.lod_tree.transition_spec(lod);
+            streamer.delivered_lod_specs.insert(lod, spec);
+            streamer.delivered_non_empty_lod.insert(lod);
+        }
+    }
+
+    // 2. 向 +X 推进大步移动（同时产生近景细化 + 远景 L2/L3/L4 粗化滞留），冻结派发观察队列分级与出队顺序。
+    streamer.set_in_flight_limits(0, 0);
+    let moved_view = LodViewParams {
+        camera_pos: [320.0, 16.0, 8.0],
+        ..initial_view
+    };
+    streamer.reconcile_view_inner(moved_view, false, false);
+    streamer.assert_transition_index_consistent();
+
+    assert!(
+        streamer.pending_lod.coarsen_len() > 0 && streamer.pending_lod.regular_len() > 0,
+        "前移视图必须同时产生远景粗化任务（{}）与近景常规任务（{}）",
+        streamer.pending_lod.coarsen_len(),
+        streamer.pending_lod.regular_len()
+    );
+
+    // 验证 coarsen 队尾按最高粗化层级优先（pop 顺序单调不升），且所有元素均确为粗化或粗化阻滞邻块。
+    let mut probe_queue = streamer.pending_lod.clone();
+    let mut prev_coarsen_lvl = u8::MAX;
+    let mut coarsen_popped = 0_usize;
+    let mut saw_higher_lod_before_lower = false;
+    let mut first_coarsen_lvl = 0_u8;
+    while probe_queue.coarsen_len() > 0 {
+        let coord = probe_queue.pop_fair(true).unwrap();
+        let lvl = streamer
+            .coarsening_priority_level(coord)
+            .expect("coarsen 队列元素必须具备有效粗化优先级");
+        if coarsen_popped == 0 {
+            first_coarsen_lvl = lvl;
+        }
+        if lvl < first_coarsen_lvl {
+            saw_higher_lod_before_lower = true;
+        }
+        assert!(
+            lvl <= prev_coarsen_lvl,
+            "coarsen 出队层级必须按 L4->L1 单调不升：{lvl} > {prev_coarsen_lvl}"
+        );
+        prev_coarsen_lvl = lvl;
+        coarsen_popped += 1;
+    }
+    assert!(
+        coarsen_popped >= 2 && saw_higher_lod_before_lower,
+        "测试场景应覆盖多层级远景粗化优先级排序（首出队 L{first_coarsen_lvl}，共 {coarsen_popped} 项）"
+    );
+
+    // 验证 regular 队列保持严格由近及远出队顺序（保留冷加载/近景细化近处优先）。
+    let mut prev_dist2 = -1_i128;
+    while probe_queue.regular_len() > 0 {
+        let coord = probe_queue.pop_fair(false).unwrap();
+        let d2 = world_distance_sq(streamer.focus_chunk, coord);
+        assert!(
+            d2 >= prev_dist2,
+            "regular 队列必须保持由近及远出队：{d2} < {prev_dist2}"
+        );
+        prev_dist2 = d2;
+    }
+
+    // 3. 打开有限并发槽位（max_in_flight_mesh = 6），即便近景 regular 队列更近，
+    //    远景粗化仍须稳定获得 >= 50% 的 LOD 并发槽位，绝不被近景细化饿死。
+    streamer.set_in_flight_limits(4, 6);
+    streamer.ready_mesh.clear();
+    let mut ev = Vec::new();
+    let _ = streamer.dispatch_pending(&mut ev);
+    let in_flight_coarsen = streamer
+        .in_flight_lod
+        .values()
+        .filter(|m| m.is_coarsening)
+        .count();
+    let in_flight_regular = streamer.in_flight_lod.len() - in_flight_coarsen;
+    assert!(
+        in_flight_coarsen >= 2 && in_flight_coarsen >= in_flight_regular,
+        "双队列非空时远景粗化应至少获得一半在途槽位：coarsen={in_flight_coarsen}, regular={in_flight_regular}"
+    );
+}
+
+#[test]
+fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 4, 2));
+    streamer.set_in_flight_limits(4, 6);
+
+    let view = view_params_vh(
+        [8.0, 16.0, 8.0],
+        [1.0, 0.0, 0.0],
+        720.0,
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        2,
+    );
+    let content = streamer.generator.content_bounds();
+    let _ = streamer.lod_tree.update(view, content, |_, min_m, max_m| {
+        streamer.generator.classify_region(min_m, max_m)
+    });
+    streamer.view = Some(view);
+    streamer.focus_chunk = ChunkCoord::new(0, 1, 0);
+
+    // 选取若干真实期望 L0 与粗节点作为候选队列。
+    let l0_candidates: Vec<ChunkCoord> = streamer
+        .lod_tree
+        .desired()
+        .iter()
+        .filter(|n| n.level == 0)
+        .map(|n| n.coord)
+        .take(8)
+        .collect();
+    let lod_candidates: Vec<LodCoord> = streamer
+        .lod_tree
+        .desired()
+        .iter()
+        .copied()
+        .filter(|n| n.level > 0)
+        .take(4)
+        .collect();
+    assert!(l0_candidates.len() >= 6 && lod_candidates.len() >= 3);
+
+    // 为前 6 个 L0 准备可立即派发的 3×3×3 邻域数据。
+    for &cc in &l0_candidates[..6] {
+        for dz in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    let nb = cc.offset(dx, dy, dz).unwrap();
+                    if !streamer.chunks.contains_key(&nb) {
+                        let data = Arc::new(streamer.generator.generate_chunk(nb));
+                        streamer.insert_chunk(nb, data);
+                    }
+                }
+            }
+        }
+    }
+
+    // 模拟稳态每帧仅释放 2 槽：当前已有 4 个 L0 在途（visual_mesh_slots = 2 < 4），in_flight_lod = 0。
+    for (idx, &cc) in l0_candidates[..4].iter().enumerate() {
+        streamer.in_flight_mesh.insert(
+            cc,
+            InFlightL0Mesh {
+                ticket: 1_000 + idx as u64,
+                input_rev: streamer.surface_input_rev(cc),
+                fault_degraded: false,
+                physics_producer: false,
+            },
+        );
+    }
+    // 准备 2 个就绪 L0 与 3 个待构网粗节点同时竞争这 2 个空槽。
+    for &cc in &l0_candidates[4..6] {
+        streamer.ready_mesh.insert(cc);
+        streamer.needs_mesh.insert(cc);
+    }
+    for &lod in &lod_candidates[..3] {
+        streamer.enqueue_pending_lod(lod, streamer.focus_chunk, false);
+    }
+    streamer.pending_lod.sort_all();
+
+    let mut ev = Vec::new();
+    let _ = streamer.dispatch_pending(&mut ev);
+    assert_eq!(
+        streamer.in_flight_lod.len(),
+        2,
+        "即使单帧仅释放 2 个空槽（< 4），按 max_in_flight_mesh=6 的保底目标也必须立刻补齐 2 个在途 LOD，杜绝被 L0 饿死"
+    );
+
+    // 当 in_flight_lod 已达保底目标 2 且再释放 1 个 L0 槽时，新空槽必须交回给 L0，保证近景 L0 不被反向饿死。
+    streamer.in_flight_mesh.remove(&l0_candidates[0]);
+    let before_l0_in_flight = streamer.in_flight_mesh.len();
+    let _ = streamer.dispatch_pending(&mut ev);
+    assert_eq!(streamer.in_flight_lod.len(), 2);
+    assert_eq!(
+        streamer.in_flight_mesh.len(),
+        before_l0_in_flight + 1,
+        "LOD 在途数已满足保底目标时，新空槽应优先交给 L0"
+    );
+}
+
+#[test]
 fn l0_edit_reentry_invalidates_self_and_border_neighbor_in_lru_while_keeping_untouched_reusable() {
     let content = ContentRegistry::builtin_core_arc();
     let brick = content.block_id_by_name("core:brick").unwrap();

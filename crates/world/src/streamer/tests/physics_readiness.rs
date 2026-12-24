@@ -40,7 +40,7 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
         streamer.in_flight_gen.insert(far, 10_000 + i as u64);
         streamer
             .pending_lod
-            .push((1_000_000, LodCoord::new(2, ChunkCoord::new(i, 0, 0))));
+            .push_regular(1_000_000, LodCoord::new(2, ChunkCoord::new(i, 0, 0)));
     }
     assert!(!streamer.is_idle());
     assert!(
