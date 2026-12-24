@@ -1827,4 +1827,95 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn extreme_base_height_unmodified_overlay_matches_procedural_bit_exact() {
+        // 回归反例：base_height = 100_663_296 (f32 ULP = 8.0)、relief = 0、caves = false 下，
+        // 若用绝对高度 f32 比较会导致 L1 (0, 1572863, 0) 误早退为全实心而未改动 L0 (0, 3145728, 0) 误早退为纯空气，
+        // 注入 LodOverlay 后在顶面凭空出网。统一改用相对 base_height 的 i128 差值后必须逐位一致。
+        for (relief, sea_level) in [(0.0_f32, 0_i64), (2.0_f32, 100_663_296_i64)] {
+            let config = TerrainConfig {
+                seed: 42,
+                base_height: 100_663_296,
+                sea_level,
+                relief,
+                caves: false,
+            };
+            let generator = TerrainGenerator::new(config);
+            let l0_coord = ChunkCoord::new(0, 3_145_728, 0);
+            let l1_coord = LodCoord::new(1, ChunkCoord::new(0, 1_572_863, 0));
+
+            let mut gs = WorldgenScratch::default();
+            let unmodified_l0 = Arc::new(generator.generate_chunk_with(l0_coord, &mut gs));
+            // 1. 验证未改动 L0 块内部每个体素与 sample_l0_voxel 逐位一致（不再被绝对 f32 早退成空气）。
+            let [ox, oy, oz] = l0_coord.origin_voxel().unwrap();
+            for ly in [0_u8, 1, 2, 15, 31] {
+                for lx in [0_u8, 17, 31] {
+                    for lz in [0_u8, 19, 31] {
+                        let idx = voxel::LocalPos::new(lx, ly, lz).unwrap().index();
+                        let got = unmodified_l0.get(idx);
+                        let expected = generator.sample_l0_voxel(
+                            ox + i64::from(lx),
+                            oy + i64::from(ly),
+                            oz + i64::from(lz),
+                        );
+                        assert_eq!(
+                            got, expected,
+                            "relief={relief} 大 base_height 下 L0 ({lx},{ly},{lz}) 必须与 sample_l0_voxel 逐位一致"
+                        );
+                    }
+                }
+            }
+
+            // 2. 注入未改动 L0 后，L1 (0, 1572863, 0) 在常规模式与 PosY 过渡面模式下均与纯程序化逐位完全一致。
+            let mut overlay = LodOverlay::default();
+            let affected = overlay.upsert_dirty_batch(&[(l0_coord, unmodified_l0)], 4);
+            assert!(
+                affected.contains(&l1_coord),
+                "L0 (0, 3145728, 0) 位于 L1 (0, 1572863, 0) 顶面 Halo 内，应命中受影响集"
+            );
+
+            let mut ss_proc = SurfaceScratch::default();
+            let mut ss_ov = SurfaceScratch::default();
+            for spec in [
+                TransitionSpec::NONE,
+                TransitionSpec::uniform(TransitionFace::PosY.bit()),
+            ] {
+                let mut proc_geom = SurfaceGeometry::default();
+                generator.generate_lod_mesh_into(
+                    l1_coord,
+                    &mut gs,
+                    &mut ss_proc,
+                    spec,
+                    &mut proc_geom,
+                );
+
+                let mut ov_geom = SurfaceGeometry::default();
+                let job = overlay.prepare_lod_job(l1_coord, None);
+                assert!(job.is_some(), "注入脏 L0 后应生成真实 LodOverlayJob");
+                LodOverlayJob::run_or_procedural(
+                    job,
+                    &generator,
+                    l1_coord,
+                    &mut gs,
+                    &mut ss_ov,
+                    spec,
+                    &mut ov_geom,
+                );
+
+                assert_eq!(
+                    ov_geom.vertices, proc_geom.vertices,
+                    "relief={relief} spec={spec:?} 大 base_height 下未改动 LodOverlay 顶点必须与纯程序化逐位一致"
+                );
+                assert_eq!(
+                    ov_geom.indices, proc_geom.indices,
+                    "relief={relief} spec={spec:?} 大 base_height 下未改动 LodOverlay 索引必须与纯程序化逐位一致"
+                );
+                assert_eq!(
+                    ov_geom.enclosed_underground, proc_geom.enclosed_underground,
+                    "relief={relief} spec={spec:?} enclosed_underground 必须一致"
+                );
+            }
+        }
+    }
 }

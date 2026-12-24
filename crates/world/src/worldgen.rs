@@ -288,16 +288,15 @@ impl<'a> ProceduralL0Sampler<'a> {
 
     #[inline]
     pub(crate) fn sample_natural(&mut self, wx: i128, wy: i128, wz: i128) -> NaturalSample {
-        let wy_f = wy as f32 + 0.5;
         let base_i = i128::from(self.generator.config.base_height);
-        let base_f = self.generator.config.base_height as f32;
-        let deep_below =
-            wy_f <= base_f - self.generator.max_relief - 4.0 * self.generator.max_normalizer;
+        let sea_i = i128::from(self.generator.config.sea_level);
+        let rel_y = (wy - base_i) as f32 + 0.5;
+        let deep_below = rel_y <= -self.generator.max_relief - 4.0 * self.generator.max_normalizer;
 
         let (terrain_dist, inv_norm) = if deep_below {
             (-4.0_f32, 1.0_f32)
         } else {
-            let (h, inv_n) = match self.cached_col {
+            let (rel_h, inv_n) = match self.cached_col {
                 Some((cx, cz, ch, cn)) if cx == wx && cz == wz => (ch, cn),
                 _ => {
                     let (ch, cn) = self.generator.eval_height_at_i128(wx, wz);
@@ -305,11 +304,10 @@ impl<'a> ProceduralL0Sampler<'a> {
                     (ch, cn)
                 }
             };
-            ((wy_f - h) * inv_n, inv_n)
+            ((rel_y - rel_h) * inv_n, inv_n)
         };
 
         let mut dist = terrain_dist;
-        let rel_y = (wy - base_i) as f32 + 0.5;
         let in_cave_y =
             self.generator.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
         if in_cave_y {
@@ -323,11 +321,11 @@ impl<'a> ProceduralL0Sampler<'a> {
             let mat = if deep_below {
                 self.generator.nz.rock
             } else {
+                let rel_sea_y = (wy - sea_i) as f32 + 0.5;
                 classify_material(
                     &self.generator.nz,
                     terrain_dist,
-                    wy_f,
-                    self.generator.config.sea_level as f32,
+                    rel_sea_y,
                     inv_norm,
                     in_cave_y && dist > terrain_dist + 0.01,
                 )
@@ -497,47 +495,41 @@ impl TerrainGenerator {
             return ChunkData::uniform(uniform);
         }
 
-        let base_f = self.config.base_height as f32;
         let oy_i128 = i128::from(oy);
         let base_i128 = i128::from(self.config.base_height);
+        let sea_i128 = i128::from(self.config.sea_level);
         let max_y_i128 = oy_i128 + i128::from(CHUNK_EDGE) - 1;
         let rel_min_y = (oy_i128 - base_i128) as f32 + 0.5;
         let rel_max_y = (max_y_i128 - base_i128) as f32 + 0.5;
-        let min_y_f = oy as f32 + 0.5;
-        let max_y_f = max_y_i128 as f32 + 0.5;
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
-        let deep_below_surface = max_y_f <= base_f - self.max_relief - 4.0 * self.max_normalizer;
-        let (min_h, max_h, max_norm) = if deep_below_surface {
-            (
-                base_f - self.max_relief,
-                base_f + self.max_relief,
-                self.max_normalizer,
-            )
+        let deep_below_surface = rel_max_y <= -self.max_relief - 4.0 * self.max_normalizer;
+        let (min_rel_h, max_rel_h, max_norm) = if deep_below_surface {
+            (-self.max_relief, self.max_relief, self.max_normalizer)
         } else {
             self.eval_height_columns(ox, oz, scratch)
         };
 
         // 局部 32x32 地表完全低于当前块：纯天空或纯海水。
-        if !deep_below_surface && min_y_f >= max_h + 2.5 * max_norm {
+        if !deep_below_surface && rel_min_y >= max_rel_h + 2.5 * max_norm {
             if oy >= self.config.sea_level {
                 return ChunkData::uniform(VoxelSample::AIR);
             }
-            if oy_i128 + i128::from(CHUNK_EDGE) <= i128::from(self.config.sea_level) {
+            if oy_i128 + i128::from(CHUNK_EDGE) <= sea_i128 {
                 return ChunkData::uniform(water_sample());
             }
         }
 
         // 局部地表远高于当前块且不在洞穴层：O(1) 深岩快路径。
-        if !in_cave_band && (deep_below_surface || max_y_f <= min_h - 4.0 * max_norm) {
+        if !in_cave_band && (deep_below_surface || rel_max_y <= min_rel_h - 4.0 * max_norm) {
             return ChunkData::uniform(self.rock_sample());
         }
 
         let mut cave_active = false;
         if in_cave_band {
             let (c_min, c_max) = self.eval_cave_coarse(ox, oy, oz, scratch);
-            if deep_below_surface || max_y_f <= min_h - 4.0 * max_norm {
+            if deep_below_surface || rel_max_y <= min_rel_h - 4.0 * max_norm {
                 if c_max <= -2.2 {
                     return ChunkData::uniform(self.rock_sample());
                 }
@@ -548,7 +540,6 @@ impl TerrainGenerator {
             cave_active = c_max > -2.2;
         }
 
-        let sea_f = self.config.sea_level as f32;
         let sea_i = self.config.sea_level;
         let nz_rock = self.nz.rock;
 
@@ -576,29 +567,27 @@ impl TerrainGenerator {
         ChunkData::from_fn(|index| {
             let [lx, ly, lz] = index.coords();
             let col = usize::from(lx) + CHUNK_EDGE_USIZE * usize::from(lz);
-            let h = scratch.heights[col];
+            let rel_h = scratch.heights[col];
             let inv_norm = scratch.inv_normals[col];
             let wy = oy + i64::from(ly);
-            let wy_f = wy as f32 + 0.5;
-            let terrain_dist = (wy_f - h) * inv_norm;
+            let wy_i128 = i128::from(wy);
+            let rel_y = (wy_i128 - base_i128) as f32 + 0.5;
+            let terrain_dist = (rel_y - rel_h) * inv_norm;
 
             let mut dist = terrain_dist;
-            if cave_active {
-                let rel_y = (i128::from(wy) - base_i128) as f32 + 0.5;
-                if (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y) {
-                    let cave_dist =
-                        sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
-                    let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
-                    dist = dist.max(cave_dist.min(roof_cap));
-                }
+            if cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y) {
+                let cave_dist =
+                    sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
+                let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
+                dist = dist.max(cave_dist.min(roof_cap));
             }
 
             let density = encode_distance_f32(dist);
+            let rel_sea_y = (wy_i128 - sea_i128) as f32 + 0.5;
             let mat = classify_material(
                 &nz,
                 terrain_dist,
-                wy_f,
-                sea_f,
+                rel_sea_y,
                 inv_norm,
                 cave_active && dist > terrain_dist + 0.01,
             );
@@ -671,11 +660,9 @@ impl TerrainGenerator {
         let halo_oz = i128::from(oz) - 2 * step;
 
         let base_i = i128::from(self.config.base_height);
-        let base_f = self.config.base_height as f32;
+        let sea_i = i128::from(self.config.sea_level);
         let min_y_i = halo_oy;
         let max_y_i = halo_oy + (FIELD_EDGE as i128 - 1) * step;
-        let min_y_f = min_y_i as f32 + half_voxel;
-        let max_y_f = max_y_i as f32 + half_voxel;
         let rel_min_y = (min_y_i - base_i) as f32 + half_voxel;
         let rel_max_y = (max_y_i - base_i) as f32 + half_voxel;
         let in_cave_band =
@@ -685,11 +672,11 @@ impl TerrainGenerator {
         let rock_margin = 4.0 * self.max_normalizer;
         let air_margin = 2.5 * self.max_normalizer;
 
-        // 1. 解析全局高度早退：对任意粗格点与细过渡中间点均严格成立。
-        if min_y_f >= base_f + self.max_relief + air_margin {
+        // 1. 解析全局高度早退：全部采用相对 base_height 的 i128 差值，消除大绝对高度下 f32 舍入失真。
+        if rel_min_y >= self.max_relief + air_margin {
             return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
         }
-        let deep_below_surface = max_y_f <= base_f - self.max_relief - rock_margin;
+        let deep_below_surface = rel_max_y <= -self.max_relief - rock_margin;
         if !in_cave_band && deep_below_surface {
             return fill_uniform_state(surf_scratch, 0, mat_rock);
         }
@@ -703,18 +690,18 @@ impl TerrainGenerator {
         } else {
             0.0
         };
-        let (min_h, _max_h) = if deep_below_surface {
-            (base_f - self.max_relief, base_f + self.max_relief)
+        let (min_rel_h, _max_rel_h) = if deep_below_surface {
+            (-self.max_relief, self.max_relief)
         } else {
-            let (min_h, max_h, max_norm) = self
+            let (min_rel_h, max_rel_h, max_norm) = self
                 .eval_height_columns_grid(halo_ox, halo_oz, step, half_voxel, FIELD_EDGE, scratch);
-            if min_y_f >= max_h + 2.5 * max_norm + sub_margin {
+            if rel_min_y >= max_rel_h + 2.5 * max_norm + sub_margin {
                 return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
             }
-            if !in_cave_band && max_y_f <= min_h - 4.0 * max_norm - sub_margin {
+            if !in_cave_band && rel_max_y <= min_rel_h - 4.0 * max_norm - sub_margin {
                 return fill_uniform_state(surf_scratch, 0, mat_rock);
             }
-            (min_h, max_h)
+            (min_rel_h, max_rel_h)
         };
 
         // 3. 洞穴网格预处理：
@@ -761,7 +748,7 @@ impl TerrainGenerator {
                             }
                         }
                     }
-                    if deep_below_surface || max_y_f <= min_h - rock_margin - sub_margin {
+                    if deep_below_surface || rel_max_y <= min_rel_h - rock_margin - sub_margin {
                         if c_max <= -2.2 {
                             return fill_uniform_state(surf_scratch, 0, mat_rock);
                         }
@@ -785,7 +772,6 @@ impl TerrainGenerator {
         }
 
         let (densities, materials) = surf_scratch.halo_buffers_mut();
-        let sea_f = self.config.sea_level as f32;
         let seed = self.config.seed;
         let mut or_acc = 0_u8;
         let mut and_acc = u8::MAX;
@@ -797,8 +783,8 @@ impl TerrainGenerator {
             let n_row = &scratch.inv_normals[fz * FIELD_EDGE..(fz + 1) * FIELD_EDGE];
             for fy in 0..FIELD_EDGE {
                 let wy = halo_oy + fy as i128 * step;
-                let wy_f = wy as f32 + half_voxel;
                 let rel_y = (wy - base_i) as f32 + half_voxel;
+                let rel_sea_y = (wy - sea_i) as f32 + half_voxel;
                 let in_cave_y = cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
                 let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
                 let row = z_off + fy * FIELD_EDGE;
@@ -815,7 +801,7 @@ impl TerrainGenerator {
                     let terrain_dist = if deep_below_surface {
                         -4.0
                     } else {
-                        (wy_f - h_row[fx]) * n_row[fx]
+                        (rel_y - h_row[fx]) * n_row[fx]
                     };
                     let mut dist = terrain_dist;
                     if in_cave_y {
@@ -847,8 +833,7 @@ impl TerrainGenerator {
                             classify_material(
                                 &self.nz,
                                 terrain_dist,
-                                wy_f,
-                                sea_f,
+                                rel_sea_y,
                                 n_row[fx],
                                 in_cave_y && dist > terrain_dist + 0.01,
                             )
@@ -866,7 +851,7 @@ impl TerrainGenerator {
         if !(has_inside && has_outside) {
             return (LodHaloFill::EmptyWithBuffers(!has_inside), cave_meta);
         }
-        let fill = if deep_below_surface || max_y_f <= min_h - rock_margin {
+        let fill = if deep_below_surface || rel_max_y <= min_rel_h - rock_margin {
             LodHaloFill::EnclosedUnderground
         } else {
             LodHaloFill::SunlitSurface
@@ -884,12 +869,13 @@ impl TerrainGenerator {
     #[inline]
     #[must_use]
     pub(crate) fn sample_l0_voxel_i128(&self, wx: i128, wy: i128, wz: i128) -> VoxelSample {
-        let wy_f = wy as f32 + 0.5;
-        let (h, inv_norm) = self.eval_height_at_i128(wx, wz);
-        let terrain_dist = (wy_f - h) * inv_norm;
+        let base_i = i128::from(self.config.base_height);
+        let sea_i = i128::from(self.config.sea_level);
+        let rel_y = (wy - base_i) as f32 + 0.5;
+        let (rel_h, inv_norm) = self.eval_height_at_i128(wx, wz);
+        let terrain_dist = (rel_y - rel_h) * inv_norm;
         let mut dist = terrain_dist;
 
-        let rel_y = (wy - i128::from(self.config.base_height)) as f32 + 0.5;
         let in_cave_y = self.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
         if in_cave_y {
             let cave_dist = self.eval_cave_at_l0_i128(wx, wy, wz);
@@ -899,11 +885,11 @@ impl TerrainGenerator {
 
         let density = encode_distance_f32(dist);
         let natural = if density < NaturalSample::SURFACE {
+            let rel_sea_y = (wy - sea_i) as f32 + 0.5;
             let mat = classify_material(
                 &self.nz,
                 terrain_dist,
-                wy_f,
-                self.config.sea_level as f32,
+                rel_sea_y,
                 inv_norm,
                 in_cave_y && dist > terrain_dist + 0.01,
             );
@@ -911,10 +897,7 @@ impl TerrainGenerator {
         } else {
             NaturalSample::from_density(density, self.nz.rock)
         };
-        let liquid = if !natural.is_inside()
-            && wy < i128::from(self.config.sea_level)
-            && terrain_dist > -1.0
-        {
+        let liquid = if !natural.is_inside() && wy < sea_i && terrain_dist > -1.0 {
             WATER_ID
         } else {
             LiquidId(0)
@@ -1139,17 +1122,20 @@ impl TerrainGenerator {
         let halo_pos = step + 1;
         let halo_min_y = oy.saturating_sub(halo_neg);
         let halo_max_y = oy.saturating_add(span_y).saturating_add(halo_pos);
-        let node_min_y_v = halo_min_y as f32;
-        let node_max_y_v = halo_max_y as f32;
+        let base_i = i128::from(self.config.base_height);
+        let rel_min_y = (i128::from(halo_min_y) - base_i) as f32;
+        let rel_max_y = (i128::from(halo_max_y) - base_i) as f32;
+        let in_cave_band = self.config.caves
+            && rel_max_y >= CAVE_MIN_REL_Y - 4.0
+            && rel_min_y <= CAVE_MAX_REL_Y + 4.0;
 
-        // O(1) 全局高度早退仅在 Halo 扩充之后执行，确保低估 Halo 不会误剪真实含表面粗块。
-        let halo_min_y_m = node_min_y_v * crate::collision::VOXEL_SIZE_METERS;
-        let halo_max_y_m = node_max_y_v * crate::collision::VOXEL_SIZE_METERS;
-        let (min_band, max_band) = self.non_uniform_y_bounds_m();
-        if halo_min_y_m >= max_band {
+        // O(1) 全局高度早退仅在 Halo 扩充之后执行，并统一以相对 base_height 的整数差值比较，消除大绝对高度下 f32 舍入失真。
+        if rel_min_y >= self.max_relief + 2.5 * self.max_normalizer
+            && halo_min_y >= self.config.sea_level
+        {
             return RegionClass::AlwaysAir;
         }
-        if halo_max_y_m <= min_band {
+        if !in_cave_band && rel_max_y <= -self.max_relief - 4.0 * self.max_normalizer {
             return RegionClass::AlwaysSolid;
         }
 
@@ -1172,8 +1158,7 @@ impl TerrainGenerator {
         let macro_lip = macro_amp * (3.8 * (hw_x + hw_z) / macro_cell).min(1.5);
         let local_half_band = macro_lip + detail_amp_bound;
 
-        let base_f = self.config.base_height as f32;
-        let (local_min_h, local_max_h) = if local_half_band < self.max_relief {
+        let (local_min_rel_h, local_max_rel_h) = if local_half_band < self.max_relief {
             let x0 = ox.saturating_sub(halo_neg);
             let z0 = oz.saturating_sub(halo_neg);
             let mut s_min = f32::INFINITY;
@@ -1186,21 +1171,21 @@ impl TerrainGenerator {
                     let dx = (i128::from(total_span_x) * i128::from(ix)) / i128::from(GRID_STEPS);
                     let wx = (i128::from(x0) + dx).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
                         as i64;
-                    let h0 = base_f + self.eval_height_octave_at(0, wx, wz);
+                    let h0 = self.eval_height_octave_at(0, wx, wz);
                     s_min = s_min.min(h0);
                     s_max = s_max.max(h0);
                 }
             }
             (
-                (s_min - local_half_band).max(base_f - self.max_relief),
-                (s_max + local_half_band).min(base_f + self.max_relief),
+                (s_min - local_half_band).max(-self.max_relief),
+                (s_max + local_half_band).min(self.max_relief),
             )
         } else {
-            (base_f - self.max_relief, base_f + self.max_relief)
+            (-self.max_relief, self.max_relief)
         };
 
         // 1. 严格高于局部地表：全在海平面以上为纯空天，全在海平面以下为均匀纯水体（均无实体表面，但语义严格区分）。
-        if node_min_y_v >= local_max_h + 2.5 * self.max_normalizer {
+        if rel_min_y >= local_max_rel_h + 2.5 * self.max_normalizer {
             if halo_min_y >= self.config.sea_level {
                 return RegionClass::AlwaysAir;
             }
@@ -1210,10 +1195,7 @@ impl TerrainGenerator {
         }
 
         // 2. 严格低于局部地表且不触及洞穴带：保证为均匀纯实心岩石。
-        let in_cave_band = self.config.caves
-            && (node_max_y_v - base_f) >= CAVE_MIN_REL_Y - 4.0
-            && (node_min_y_v - base_f) <= CAVE_MAX_REL_Y + 4.0;
-        if !in_cave_band && node_max_y_v <= local_min_h - 4.0 * self.max_normalizer {
+        if !in_cave_band && rel_max_y <= local_min_rel_h - 4.0 * self.max_normalizer {
             return RegionClass::AlwaysSolid;
         }
 
@@ -1342,15 +1324,14 @@ impl TerrainGenerator {
         grad_x: &mut [f32],
         grad_z: &mut [f32],
     ) -> (f32, f32, f32) {
-        let base = self.config.base_height as f32;
         let relief = self.config.relief;
         let area = edge * edge;
         let mut min_h = f32::INFINITY;
         let mut max_h = f32::NEG_INFINITY;
         let mut max_norm = 1.0_f32;
 
-        // 分层累加高度与梯度，避免每列重新计算大坐标除法。
-        heights[..area].fill(base);
+        // 分层累加相对 base_height 的高度偏移与梯度，消除大绝对高度下 f32 尾数吞噬。
+        heights[..area].fill(0.0);
         grad_x[..area].fill(0.0);
         grad_z[..area].fill(0.0);
 
@@ -1479,7 +1460,7 @@ impl TerrainGenerator {
     }
 
     fn eval_height_at_i128(&self, wx: i128, wz: i128) -> (f32, f32) {
-        let mut h = self.config.base_height as f32;
+        let mut rel_h = 0.0_f32;
         let mut grad_x = 0.0_f32;
         let mut grad_z = 0.0_f32;
         let relief = self.config.relief;
@@ -1513,7 +1494,7 @@ impl TerrainGenerator {
             let d11 = g11[0] * (tx - 1.0) + g11[1] * (tz - 1.0);
             let nx0 = d00 + fx * (d10 - d00);
             let nx1 = d01 + fx * (d11 - d01);
-            h += (nx0 + fz * (nx1 - nx0)) * amp;
+            rel_h += (nx0 + fz * (nx1 - nx0)) * amp;
             let dnx0_dx = dfx * (d10 - d00) + g00[0] + fx * (g10[0] - g00[0]);
             let dnx1_dx = dfx * (d11 - d01) + g01[0] + fx * (g11[0] - g01[0]);
             grad_x += (dnx0_dx + fz * (dnx1_dx - dnx0_dx)) * inv_cell * amp;
@@ -1521,7 +1502,10 @@ impl TerrainGenerator {
             let dnx1_dz = g01[1] + fx * (g11[1] - g01[1]);
             grad_z += (dfz * (nx1 - nx0) + dnx0_dz + fz * (dnx1_dz - dnx0_dz)) * inv_cell * amp;
         }
-        (h, 1.0 / (1.0 + grad_x * grad_x + grad_z * grad_z).sqrt())
+        (
+            rel_h,
+            1.0 / (1.0 + grad_x * grad_x + grad_z * grad_z).sqrt(),
+        )
     }
 
     fn eval_cave_at_l0_i128(&self, wx: i128, wy: i128, wz: i128) -> f32 {
@@ -1610,14 +1594,13 @@ fn eval_cave_raw(seed: u64, wx: i128, wy: i128, wz: i128) -> f32 {
 const fn classify_material(
     nz: &TerrainNz,
     terrain_depth: f32,
-    wy_f: f32,
-    sea_f: f32,
+    rel_sea_y: f32,
     inv_norm: f32,
     cave_wall: bool,
 ) -> NonZeroU16 {
     if terrain_depth <= -3.5 || cave_wall {
         nz.rock
-    } else if wy_f <= sea_f + 2.0 {
+    } else if rel_sea_y <= 2.0 {
         nz.sand
     } else if inv_norm < 0.64 {
         nz.rock

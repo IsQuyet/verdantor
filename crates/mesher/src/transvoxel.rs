@@ -764,6 +764,19 @@ fn record_coarse_face_edge(
     }
 }
 
+/// 将原生 L0 边插值参数量化为固定 12 位二进分数（`1 / 4096` 体素）。
+///
+/// 块内局部顶点坐标范围在 `[0, 33.5]` 内（`f32` 最粗 ULP 为 `2^-18`）。当 `t_sub` 为 `2^-12` 的整数倍时，
+/// 任意层级 `L ∈ 0..=4`（乃至 `L6`）的局部坐标 `(p_lo_local + 0.5 + t_sub) / 2^L` 均为 `2^-(12 + L) >= 2^-18`
+/// 的精确二进分数，在局部 `f32` 与乘以 `2^L` 回到世界坐标时均零舍入误差，保证相邻不同原点/层级的粗细块
+/// 对同一条原生子边算出逐位一致的世界坐标。
+#[inline]
+fn quantize_edge_t(t: f32) -> f32 {
+    const QUANT_SCALE: f32 = 4096.0;
+    const QUANT_INV: f32 = 1.0 / QUANT_SCALE;
+    (t.clamp(0.0, 1.0) * QUANT_SCALE).round() * QUANT_INV
+}
+
 /// 对异号粗边 `[world_a, world_a + (1 << level) * e_axis]` 执行 1:2 层级中点递归定位至原生 L0 子边，
 /// 并在距等值面最近的原生端点处采样 6 邻域中心差分法线与交点附近表层材质。
 ///
@@ -817,7 +830,7 @@ fn bisect_edge_vertex_attrs(
 
     let denom = f32::from(d_hi) - f32::from(d_lo);
     let t_sub = if denom.abs() > 0.0 {
-        ((SURFACE_F32 - f32::from(d_lo)) / denom).clamp(0.0, 1.0)
+        quantize_edge_t((SURFACE_F32 - f32::from(d_lo)) / denom)
     } else {
         0.5
     };
@@ -889,13 +902,47 @@ fn bisect_edge_vertex_attrs(
         )
     };
 
-    let gx = f32::from(dxp.0) - f32::from(dxm.0);
-    let gy = f32::from(dyp.0) - f32::from(dym.0);
-    let gz = f32::from(dzp.0) - f32::from(dzm.0);
-    let len_sq = gx * gx + gy * gy + gz * gz;
+    let mut g = [
+        f32::from(dxp.0) - f32::from(dxm.0),
+        f32::from(dyp.0) - f32::from(dym.0),
+        f32::from(dzp.0) - f32::from(dzm.0),
+    ];
+    // 薄实体层 / 薄空腔处，p_near 反侧邻点已跨过另一侧界面，中心差分会失真甚至与三角形朝向完全反向。
+    // 此时用未跨界的原生子边单侧差分（×2 对齐 2 格中心差分量纲）替代轴向分量，严格保持法线由实心指向空气。
+    let d_near = if near_is_lo { d_lo } else { d_hi };
+    let d_opp = match axis {
+        0 => {
+            if near_is_lo {
+                dxm.0
+            } else {
+                dxp.0
+            }
+        }
+        1 => {
+            if near_is_lo {
+                dym.0
+            } else {
+                dyp.0
+            }
+        }
+        _ => {
+            if near_is_lo {
+                dzm.0
+            } else {
+                dzp.0
+            }
+        }
+    };
+    let g_edge_axis = f32::from(d_hi) - f32::from(d_lo);
+    let opp_crosses_surface = (d_near < NaturalSample::SURFACE) != (d_opp < NaturalSample::SURFACE);
+    if g_edge_axis != 0.0 && (opp_crosses_surface || g[axis] * g_edge_axis <= 0.0) {
+        g[axis] = 2.0 * g_edge_axis;
+    }
+
+    let len_sq = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
     let normal = if len_sq > 1e-8 {
         let inv = 1.0 / len_sq.sqrt();
-        [gx * inv, gy * inv, gz * inv]
+        [g[0] * inv, g[1] * inv, g[2] * inv]
     } else {
         let mut fallback = [0.0_f32; 3];
         fallback[axis] = if d_lo < d_hi { 1.0 } else { -1.0 };
@@ -979,7 +1026,7 @@ fn create_regular_edge_vertex(
     } else {
         let denom = f32::from(db) - f32::from(da);
         let t = if denom.abs() > 0.0 {
-            ((SURFACE_F32 - f32::from(da)) / denom).clamp(0.0, 1.0)
+            quantize_edge_t((SURFACE_F32 - f32::from(da)) / denom)
         } else {
             0.5
         };
@@ -2808,7 +2855,7 @@ fn create_transition_fine_vertex(
     } else {
         let denom = f32::from(db) - f32::from(da);
         let t = if denom.abs() > 0.0 {
-            ((SURFACE_F32 - f32::from(da)) / denom).clamp(0.0, 1.0)
+            quantize_edge_t((SURFACE_F32 - f32::from(da)) / denom)
         } else {
             0.5
         };

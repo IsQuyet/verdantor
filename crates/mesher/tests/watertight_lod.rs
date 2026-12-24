@@ -2266,3 +2266,206 @@ fn shared_l0_bisect_preserves_surface_material_accuracy_and_overlay_parity() {
         "[edited overlay L2<->L1] 跨界编辑后 L2↔L1 过渡面必须保持严格 0 开放边，got {edited_l2_open}"
     );
 }
+
+#[test]
+fn shared_l0_bisect_l4_l3_cross_origin_matches_seam_bit_exact() {
+    // 回归反例：L4 原点 (-512, -512, 0) PosX 接 L3 (0, -256, 0)，密度仅随 y 变化：
+    // y < -8 为 0、-8 为 127、-7 为 214、其上 255；两侧对原生子边 y=-8->-7 二分后，
+    // 经固定二进位量化必须在跨块原点偏移变换后算出逐比特一致的世界坐标且 0 开放边。
+    let rock = NonZeroU16::new(1).unwrap();
+    let step_plane_l0 = move |_wx: i128, wy: i128, _wz: i128| -> NaturalSample {
+        let d = if wy < -8 {
+            0_u8
+        } else if wy == -8 {
+            127_u8
+        } else if wy == -7 {
+            214_u8
+        } else {
+            255_u8
+        };
+        NaturalSample::from_density(d, rock)
+    };
+
+    let mut scratch = SurfaceScratch::default();
+    let coarse_l4 = extract_shared_l0_chunk(
+        [-512, -512, 0],
+        4,
+        TransitionSpec::uniform(TransitionFace::PosX.bit()),
+        step_plane_l0,
+        &mut scratch,
+    );
+    assert_valid_vertices(&coarse_l4, 0.03125, CHUNK_EDGE_USIZE as f32 + 0.03125);
+    assert!(!coarse_l4.indices.is_empty(), "L4 块应生成非空地表网格");
+    let coarse_l4_w = transform_mesh_world(&coarse_l4, [-512.0, -512.0, 0.0], 16.0);
+
+    let mut fine_l3 = Vec::new();
+    for oz in [0_i128, 256] {
+        for oy in [-512_i128, -256] {
+            let g = extract_shared_l0_chunk(
+                [0, oy, oz],
+                3,
+                TransitionSpec::NONE,
+                step_plane_l0,
+                &mut scratch,
+            );
+            assert_valid_vertices(&g, 0.0625, CHUNK_EDGE_USIZE as f32 + 0.0625);
+            fine_l3.push(transform_mesh_world(&g, [0.0, oy as f32, oz as f32], 8.0));
+        }
+    }
+
+    // 核验接缝平面 x = 0.5 上，L4 过渡面细边与 L3 (0, -256, 0) 常规边算出的世界 y 坐标逐比特一致。
+    let l4_seam_ys: Vec<f32> = coarse_l4_w
+        .0
+        .iter()
+        .filter(|p| (p[0] - 0.5).abs() < 1e-4 && p[2] >= 8.5 && p[2] <= 248.5)
+        .map(|p| p[1])
+        .collect();
+    let l3_seam_ys: Vec<f32> = fine_l3
+        .iter()
+        .flat_map(|m| m.0.iter())
+        .filter(|p| (p[0] - 0.5).abs() < 1e-4 && p[2] >= 8.5 && p[2] <= 248.5)
+        .map(|p| p[1])
+        .collect();
+    assert!(!l4_seam_ys.is_empty(), "L4 接缝面应存在交点");
+    assert!(!l3_seam_ys.is_empty(), "L3 接缝面应存在交点");
+    let expected_y_bits = l3_seam_ys[0].to_bits();
+    assert!(
+        l4_seam_ys.iter().all(|y| y.to_bits() == expected_y_bits),
+        "L4 与 L3 接缝交点世界 y 必须逐比特一致：l3={:?}, l4={:?}",
+        l3_seam_ys[0],
+        l4_seam_ys[0]
+    );
+
+    let mut all = fine_l3.clone();
+    all.push(coarse_l4_w.clone());
+    let open = count_all_open_edges_strict(&all, [-40.0, -500.0, 16.5], [40.0, -1.0, 496.5], 1e-3);
+    assert_eq!(
+        open, 0,
+        "[L4<->L3 cross-origin] 接缝必须严格 0 开放边，got {open}"
+    );
+    let gap = max_seam_gap_along_plane(&fine_l3, &coarse_l4_w, 0, 0.5, 16.5, 496.5, 1e-3);
+    assert!(
+        gap < 1e-6,
+        "[L4<->L3 cross-origin] 接缝间隙应为 0（无跨块舍入偏差），got {gap}"
+    );
+}
+
+#[test]
+fn shared_l0_bisect_thin_solid_layer_normal_matches_outward_winding() {
+    // 回归反例 1：1 体素厚薄实体层 L1 平面 d(y=-1, 0, 1, 2) = (191, 127, 160, 224)，其余为 255。
+    // 粗边 y=0->2 二分至原生子边 y=0->1（实心 127 -> 空气 160，朝向 +Y），
+    // 即使 y=0 的 6 邻域中心差分 d(1)-d(-1) = 160 - 191 < 0，顶点法线仍须严格朝向 +Y 并与三角形绕序一致。
+    let rock = NonZeroU16::new(1).unwrap();
+    let thin_plane_l0 = move |_wx: i128, wy: i128, _wz: i128| -> NaturalSample {
+        let d = match wy {
+            -1 => 191_u8,
+            0 => 127_u8,
+            1 => 160_u8,
+            2 => 224_u8,
+            _ => 255_u8,
+        };
+        NaturalSample::from_density(d, rock)
+    };
+
+    let mut scratch = SurfaceScratch::default();
+    let geom = extract_shared_l0_chunk(
+        [0, 0, 0],
+        1,
+        TransitionSpec::NONE,
+        thin_plane_l0,
+        &mut scratch,
+    );
+    assert_valid_vertices(&geom, 0.25, CHUNK_EDGE_USIZE as f32 + 0.25);
+    assert!(
+        !geom.indices.is_empty(),
+        "L1 薄实体层 y=0..2 必须产出非空顶面网格"
+    );
+    for (vi, v) in geom.vertices.iter().enumerate() {
+        assert!(
+            v.normal[1] > 0.99,
+            "薄实体层顶面顶点 {vi} 法线必须朝向 +Y，got {:?}",
+            v.normal
+        );
+    }
+    for tri in geom.indices.chunks_exact(3) {
+        let p0 = geom.vertices[tri[0] as usize].position;
+        let p1 = geom.vertices[tri[1] as usize].position;
+        let p2 = geom.vertices[tri[2] as usize].position;
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let fnrm = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        assert!(
+            fnrm[1] > 0.0,
+            "薄实体层顶面三角形绕序应朝 +Y，got face_normal={fnrm:?}"
+        );
+        for &vid in tri {
+            let vn = geom.vertices[vid as usize].normal;
+            let dot = vn[0] * fnrm[0] + vn[1] * fnrm[1] + vn[2] * fnrm[2];
+            assert!(
+                dot > 0.0,
+                "薄实体层顶点 {vid} 法线 {vn:?} 与三角形面法线 {fnrm:?} 必须严格同向 (dot={dot})"
+            );
+        }
+    }
+
+    // 回归反例 2：带 X 方向切向密度斜率的连续 1 体素厚薄实体层（y=0 为实心、y=-1 与 y=1 均为空气），
+    // 验证轴向反侧跨界被原生子边单侧差分修正后，顶面法线与三角绕序严格同向且同时保留非零切向分量。
+    let sloped_thin_l0 = move |wx: i128, wy: i128, _wz: i128| -> NaturalSample {
+        let ramp = (wx.clamp(0, 64) as u8) / 2;
+        let d = match wy {
+            -1 => 200_u8,
+            0 => 90_u8.saturating_add(ramp).min(126),
+            1 => 150_u8.saturating_add(ramp / 2),
+            2 => 224_u8,
+            _ => 255_u8,
+        };
+        NaturalSample::from_density(d, rock)
+    };
+    let sloped = extract_shared_l0_chunk(
+        [0, 0, 0],
+        1,
+        TransitionSpec::NONE,
+        sloped_thin_l0,
+        &mut scratch,
+    );
+    assert_valid_vertices(&sloped, 0.25, CHUNK_EDGE_USIZE as f32 + 0.25);
+    assert!(
+        !sloped.indices.is_empty(),
+        "带切向梯度的薄实体层应生成非空网格"
+    );
+    assert!(
+        sloped.vertices.iter().any(|v| v.normal[0].abs() > 1e-2),
+        "修正轴向分量后应保留非零切向梯度分量"
+    );
+    for (vi, v) in sloped.vertices.iter().enumerate() {
+        assert!(
+            v.normal[1] > 0.5,
+            "带切向梯度的薄实体层顶面顶点 {vi} 法线必须朝向 +Y，got {:?}",
+            v.normal
+        );
+    }
+    for tri in sloped.indices.chunks_exact(3) {
+        let p0 = sloped.vertices[tri[0] as usize].position;
+        let p1 = sloped.vertices[tri[1] as usize].position;
+        let p2 = sloped.vertices[tri[2] as usize].position;
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let fnrm = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for &vid in tri {
+            let vn = sloped.vertices[vid as usize].normal;
+            let dot = vn[0] * fnrm[0] + vn[1] * fnrm[1] + vn[2] * fnrm[2];
+            assert!(
+                dot > 0.0,
+                "带切向梯度的薄实体层顶点 {vid} 法线 {vn:?} 与三角形面法线 {fnrm:?} 必须同向 (dot={dot})"
+            );
+        }
+    }
+}
