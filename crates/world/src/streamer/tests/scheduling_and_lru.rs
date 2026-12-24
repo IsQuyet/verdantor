@@ -2632,3 +2632,85 @@ fn mode_flip_survives_deadband_focus_move_and_stale_full_mesh_never_overwrites_s
     );
     streamer.shutdown().unwrap();
 }
+
+#[test]
+fn turnaround_flight_converges_with_zero_undelivered_target_chunks() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414e_5431,
+        ..TerrainConfig::default()
+    });
+    let mut streamer = WorldStreamer::new(
+        generator,
+        StreamerConfig {
+            max_in_flight_gen: 6,
+            max_in_flight_mesh: 6,
+            unload_hysteresis: 0,
+            max_lod: 4,
+        },
+    );
+    let make_view = |pos: [f32; 3]| LodViewParams {
+        camera_pos: pos,
+        camera_forward: [0.2474, -0.2182, -0.9437],
+        max_lod: 4,
+        quality: LodQuality::Medium,
+        root_radius: 8,
+        viewport_height_px: 1440.0,
+        fov_y_rad: 45.0_f32.to_radians(),
+    };
+    let mut events = Vec::new();
+    let start = [8.0_f32, 15.5, 8.0];
+    let dir = [0.2474_f32, 0.0, -0.9689];
+    streamer.update_view(make_view(start));
+    streamer.wait_until_idle(&mut events);
+    for step in 1..=192 {
+        let dist = step as f32 * 2.0;
+        let pos = [start[0] + dir[0] * dist, start[1], start[2] + dir[2] * dist];
+        streamer.update_view(make_view(pos));
+        events.clear();
+        streamer.poll(&mut events);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for step in (0..192).rev() {
+        let dist = step as f32 * 2.0;
+        let pos = [start[0] + dir[0] * dist, start[1], start[2] + dir[2] * dist];
+        streamer.update_view(make_view(pos));
+        events.clear();
+        streamer.poll(&mut events);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    events.clear();
+    streamer.wait_until_idle(&mut events);
+    let (desired, delivered) = streamer.spatial_demand_counts();
+    if desired != delivered {
+        let mut samples = Vec::new();
+        for &lod in streamer.lod_tree.desired() {
+            if !streamer.is_target_delivered_desired(lod) {
+                samples.push(format!(
+                    "{lod:?} deliv={} staged={} pruned={} use_shell={} desired_mode={:?} deliv_mode={:?} l0_slot={} spec_ok={} in_fl_l0={} in_fl_lod={} chunk={}",
+                    streamer.is_delivered(lod),
+                    streamer.staged_meshes.contains_key(&lod),
+                    lod.level == 0 && streamer.pruned_visual_l0.contains(&lod.coord),
+                    lod.level == 0 && streamer.use_l0_macro_shell_mesh(lod.coord),
+                    streamer.desired_lod_field_mode(lod),
+                    streamer.delivered_lod_modes.get(&lod),
+                    lod.level == 0 && streamer.l0_geometries.contains_key(&lod.coord),
+                    lod.level == 0
+                        || streamer.delivered_lod_specs.get(&lod)
+                            == Some(&streamer.lod_tree.transition_spec(lod)),
+                    lod.level == 0 && streamer.in_flight_mesh.contains_key(&lod.coord),
+                    lod.level > 0 && streamer.in_flight_lod.contains_key(&lod),
+                    lod.level == 0 && streamer.chunks().contains_key(&lod.coord),
+                ));
+                if samples.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        panic!(
+            "turnaround 收敛后仍存在 {} 个未交付目标块 (desired={desired}, delivered={delivered}):\n{}",
+            desired - delivered,
+            samples.join("\n")
+        );
+    }
+    streamer.shutdown().unwrap();
+}

@@ -1621,7 +1621,10 @@ impl WorldStreamer {
             .get(&lod)
             .or_else(|| self.delivered_lod_modes.get(&lod))
             .copied();
-        if !was_pruned && current_mode == Some(want_mode) {
+        let full_slot_ready = want_shell
+            || self.is_l0_slot_complete_and_valid(coord)
+            || self.neighborhood_faulted_mask(coord) != 0;
+        if !was_pruned && current_mode == Some(want_mode) && full_slot_ready {
             // 即便在屏/暂存模式已与目标一致，仍须作废折返残留的异模式在途/排队构网任务，
             // 并确保 Shell 路径下不残留旧 Full 碰撞槽。
             if want_shell {
@@ -1646,7 +1649,6 @@ impl WorldStreamer {
             return;
         }
         if want_shell {
-            self.release_visual_full_l0_slot(coord);
             if !self.chunks.contains_key(&coord) {
                 self.enqueue_gen(coord, false);
             }
@@ -1655,6 +1657,7 @@ impl WorldStreamer {
                 self.in_flight_mesh.remove(&coord);
                 self.staged_meshes.remove(&lod);
                 self.staged_lod_modes.remove(&lod);
+                self.release_visual_full_l0_slot(coord);
                 let _ = self.deliver_l0_visual_event_in_mode(coord, want_mode, geom, events);
             } else if !self
                 .in_flight_mesh
