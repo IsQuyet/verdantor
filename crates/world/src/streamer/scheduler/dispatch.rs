@@ -300,9 +300,6 @@ impl WorldStreamer {
         self.pending_events = pending;
     }
 
-    /// 沿真实换挡依赖图（`push_action_dependencies`）从所有待交付粗化根节点前向传播粗化优先级，
-    /// 覆盖直接粗化节点与多跳传递 `UpdateSpec`/`Refine` 粗尺度依赖，消除持续近景积压下的整批粗化饿死。
-
     #[inline]
     pub(super) fn is_coarse_staged_current(
         &self,
