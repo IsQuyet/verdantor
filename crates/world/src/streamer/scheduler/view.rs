@@ -145,6 +145,10 @@ impl WorldStreamer {
             shell_cache.sync_roots(self.lod_tree.root_bounds());
             diff
         };
+        #[cfg(test)]
+        {
+            self.last_cut_diff = diff.clone();
+        }
         let cut_changed = !diff.is_empty();
         if !cut_changed
             && !force
@@ -367,7 +371,7 @@ impl WorldStreamer {
                 if self.is_chunk_faulted(coord) {
                     self.record_faulted_from_storage(coord);
                 }
-                let target = self.desired_delivery_key(lod);
+                let mut target = self.desired_delivery_key(lod);
                 if matches!(target, DeliveryKey::L0Pruned { .. }) {
                     self.cancel_l0_mesh(coord);
                     self.in_flight_mesh.remove(&coord);
@@ -381,7 +385,19 @@ impl WorldStreamer {
                 if !self.chunks.contains_key(&coord)
                     && let Some(supply) = self.l0_supply_chunks.remove(&coord)
                 {
-                    self.maybe_fold_loaded_uniform_dirty(coord, &supply);
+                    if self.maybe_fold_loaded_uniform_dirty(coord, &supply) {
+                        target = self.desired_delivery_key(lod);
+                        if matches!(target, DeliveryKey::L0Pruned { .. }) {
+                            if self.supply_refcounts.contains_key(&coord)
+                                && !self.vdb_present.contains(&coord)
+                                && !self.is_chunk_faulted(coord)
+                                && self.clean_uniform_baseline_chunk(coord).is_none()
+                            {
+                                self.l0_supply_chunks.insert(coord, supply);
+                            }
+                            continue;
+                        }
+                    }
                     let summary = ChunkLightSummary::extract(&supply, &self.content);
                     self.insert_chunk(coord, supply);
                     if self.light.upsert_summary(coord, summary) {
@@ -778,41 +794,89 @@ impl WorldStreamer {
         }
 
         for lod in flipped_coarse {
-            let target = self.desired_delivery_key(lod);
-            let desired_mode = target.field_mode();
+            let _ = self.reconcile_single_coarse_field_mode(lod, focus_chunk);
+        }
+    }
 
-            // 1. 不含深腹洞穴的粗节点在 Full 与 MacroShell 下几何逐位一致，直接原位晋升场求值域。
-            let needs_mode_promote = self
-                .delivered_field_mode(lod)
-                .is_some_and(|m| m != desired_mode)
-                || self
-                    .staged_key(lod)
-                    .is_some_and(|k| k.field_mode() != desired_mode);
-            if needs_mode_promote
-                && !self.generator.may_have_deep_caves_beyond_mouth(
-                    lod,
-                    crate::worldgen::DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
-                )
-                && self.promote_coarse_field_mode(lod, desired_mode)
-            {
-                self.on_mesh_staged(lod);
-            }
+    pub(in crate::streamer) fn reconcile_single_coarse_field_mode(
+        &mut self,
+        lod: LodCoord,
+        focus_chunk: ChunkCoord,
+    ) -> bool {
+        let target = self.desired_delivery_key(lod);
+        let desired_mode = target.field_mode();
 
-            // 2. 统一对账：清理与目标键失配的在途票据与暂存网格，未对齐且无匹配生产者时立即补排。
-            if self
-                .in_flight_key(lod)
-                .is_some_and(|k| !k.satisfies(target))
-            {
-                self.in_flight_lod.remove(&lod);
+        // 1. 不含深腹洞穴的粗节点在 Full 与 MacroShell 下几何逐位一致，直接原位晋升场求值域。
+        let needs_mode_promote = self
+            .delivered_field_mode(lod)
+            .is_some_and(|m| m != desired_mode)
+            || self
+                .staged_key(lod)
+                .is_some_and(|k| k.field_mode() != desired_mode);
+        if needs_mode_promote
+            && !self.generator.may_have_deep_caves_beyond_mouth(
+                lod,
+                crate::worldgen::DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
+            )
+            && self.promote_coarse_field_mode(lod, desired_mode)
+        {
+            self.on_mesh_staged(lod);
+        }
+
+        // 2. 统一对账：清理与目标键失配的在途票据与暂存网格，未对齐且无匹配生产者时立即补排。
+        if self
+            .in_flight_key(lod)
+            .is_some_and(|k| !k.satisfies(target))
+        {
+            self.in_flight_lod.remove(&lod);
+        }
+        if self.staged_key(lod).is_some_and(|k| !k.satisfies(target)) {
+            self.staged_meshes.remove(&lod);
+        }
+        let delivered_ok = self.delivered_key(lod).is_some_and(|k| k.satisfies(target));
+        let staged_ok = self.staged_key(lod).is_some_and(|k| k.satisfies(target));
+        let in_flight_ok = self.in_flight_key(lod).is_some_and(|k| k.satisfies(target));
+        if !delivered_ok && !staged_ok && !in_flight_ok {
+            let before = self.pending_lod.len();
+            self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
+            return self.pending_lod.len() > before;
+        }
+        false
+    }
+
+    /// 折叠移除某个恢复为基线均匀态的活跃脏 `L0` 块后，立即重对账其 `3×3×3` `L0` 邻域
+    /// 与受影响的期望粗节点，闭合 `Full -> MacroShell / L0Pruned` 目标键切换，避免热路径退回全表扫描。
+    pub(in crate::streamer) fn reconcile_folded_dirty_targets(
+        &mut self,
+        coord: ChunkCoord,
+        affected_lods: &[LodCoord],
+    ) {
+        if self.view.is_none() {
+            return;
+        }
+        let focus_chunk = self.focus_chunk;
+        for dz in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    if let Some(nb) = coord.offset(dx, dy, dz)
+                        && self.lod_tree.contains_l0(nb)
+                    {
+                        self.reconcile_single_l0_field_mode(nb);
+                    }
+                }
             }
-            if self.staged_key(lod).is_some_and(|k| !k.satisfies(target)) {
-                self.staged_meshes.remove(&lod);
+        }
+        let mut enqueued_any = false;
+        for &lod in affected_lods {
+            if self.is_desired(lod) {
+                enqueued_any |= self.reconcile_single_coarse_field_mode(lod, focus_chunk);
             }
-            let delivered_ok = self.delivered_key(lod).is_some_and(|k| k.satisfies(target));
-            let staged_ok = self.staged_key(lod).is_some_and(|k| k.satisfies(target));
-            let in_flight_ok = self.in_flight_key(lod).is_some_and(|k| k.satisfies(target));
-            if !delivered_ok && !staged_ok && !in_flight_ok {
-                self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
+        }
+        if enqueued_any {
+            if self.coarsening_priorities_dirty {
+                self.reclassify_and_sort_pending_lod(focus_chunk);
+            } else {
+                self.pending_lod.sort_all();
             }
         }
     }

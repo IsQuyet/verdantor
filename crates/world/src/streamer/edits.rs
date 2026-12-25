@@ -1406,7 +1406,11 @@ impl WorldStreamer {
         baseline.solid_uniform_value() == Some(solid)
     }
 
-    pub(super) fn maybe_fold_loaded_uniform_dirty(&mut self, coord: ChunkCoord, chunk: &ChunkData) {
+    pub(super) fn maybe_fold_loaded_uniform_dirty(
+        &mut self,
+        coord: ChunkCoord,
+        chunk: &ChunkData,
+    ) -> bool {
         if self.active_surface_dirty_l0.contains(&coord)
             && self.chunk_solid_matches_baseline(coord, chunk)
         {
@@ -1420,13 +1424,16 @@ impl WorldStreamer {
         {
             self.active_dirty_l0.remove(&coord);
             self.dirty_sky_col_blocked.remove(&coord);
-            let _ = self
+            let affected_lods = self
                 .lod_overlay
                 .remove_dirty_coord(coord, self.config.max_lod);
             crate::lod_overlay::for_each_affected_lod(coord, MAX_LOD_LEVEL, |lod| {
                 self.mesh_cache.invalidate(lod);
             });
+            self.reconcile_folded_dirty_targets(coord, &affected_lods);
+            return true;
         }
+        false
     }
 
     #[inline]

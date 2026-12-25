@@ -3263,15 +3263,37 @@ fn node_shell_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
             uncached_tree.desired(),
             "缓存路径与无缓存直接求值 Cut 在 {cam:?} (max_lod={max_lod}) 必须逐位一致"
         );
-        let added_set: std::collections::HashSet<LodCoord> =
+        let cached_added: std::collections::HashSet<LodCoord> =
+            streamer.last_cut_diff.added.iter().copied().collect();
+        let cached_removed: std::collections::HashSet<LodCoord> =
+            streamer.last_cut_diff.removed.iter().copied().collect();
+        let uncached_added: std::collections::HashSet<LodCoord> =
             uncached_diff.added.iter().copied().collect();
-        let removed_set: std::collections::HashSet<LodCoord> =
+        let uncached_removed: std::collections::HashSet<LodCoord> =
             uncached_diff.removed.iter().copied().collect();
-        for &n in &added_set {
+        assert_eq!(
+            streamer.last_cut_diff.added.len(),
+            cached_added.len(),
+            "缓存路径 diff.added 不得包含重复节点"
+        );
+        assert_eq!(
+            streamer.last_cut_diff.removed.len(),
+            cached_removed.len(),
+            "缓存路径 diff.removed 不得包含重复节点"
+        );
+        assert_eq!(
+            cached_added, uncached_added,
+            "缓存路径与无缓存直接求值 diff.added 在 {cam:?} (max_lod={max_lod}) 必须完全一致"
+        );
+        assert_eq!(
+            cached_removed, uncached_removed,
+            "缓存路径与无缓存直接求值 diff.removed 在 {cam:?} (max_lod={max_lod}) 必须完全一致"
+        );
+        for &n in &uncached_added {
             assert!(!prev_uncached_desired.contains(&n));
             assert!(streamer.lod_tree.is_desired(n));
         }
-        for &n in &removed_set {
+        for &n in &uncached_removed {
             assert!(prev_uncached_desired.contains(&n));
             assert!(!streamer.lod_tree.is_desired(n));
         }
@@ -3521,7 +3543,224 @@ fn node_shell_cache_stays_strictly_bounded_across_long_one_way_travel() {
         assert!(cache.box_len() <= box_cap);
     }
 
-    // 清空/销毁前验证 clear 彻底释放缓存。
+    // 验证 teardown 彻底释放节点与边界盒缓存（从非空归零并清除 last_roots）。
+    let _ = streamer.classify_voxel_box_full_cached(
+        [
+            (pos[0] / crate::collision::VOXEL_SIZE_METERS) as i128,
+            -16,
+            0,
+        ],
+        [
+            (pos[0] / crate::collision::VOXEL_SIZE_METERS) as i128 + 32,
+            16,
+            32,
+        ],
+    );
+    assert!(
+        streamer.node_shell_cache.borrow().len() > 0,
+        "前置条件：teardown 前节点缓存应非空"
+    );
+    assert!(
+        streamer.node_shell_cache.borrow().box_len() > 0,
+        "前置条件：teardown 前边界盒缓存应非空"
+    );
+    let storage = streamer.teardown_channels_and_take_storage();
+    {
+        let cache = streamer.node_shell_cache.borrow();
+        assert_eq!(cache.len(), 0, "teardown 后节点缓存必须归零");
+        assert_eq!(cache.box_len(), 0, "teardown 后边界盒缓存必须归零");
+        assert!(
+            cache.last_roots.is_none(),
+            "teardown 后 last_roots 必须清空"
+        );
+    }
+    drop(storage);
+    drop(streamer);
+}
+
+#[test]
+fn cold_loaded_uniform_dirty_fold_reconciles_far_field_coarse_and_l0_keys() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let shell_mode = TerrainFieldMode::default_macro_shell();
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 32, 2));
+    let view = view_params(
+        [8.0, 14.0, 8.0],
+        [1.0, 0.0, 0.0],
+        MAX_LOD_LEVEL,
+        LodQuality::High,
+        4,
+    );
+    streamer.update_view(view);
+    let _ = wait_idle(&mut streamer);
+
+    // 1. 选取远场粗叶（Full 与 MacroShell 有差异）内一个基线均匀的 L0 区块。
+    let (far_lod, dirty_coarse_c, coarse_base_chunk) = streamer
+        .lod_tree
+        .desired()
+        .iter()
+        .copied()
+        .filter(|&lod| {
+            lod.level > 0
+                && !streamer.is_lod_in_near_field(lod)
+                && generator.may_have_deep_caves_beyond_mouth(
+                    lod,
+                    crate::worldgen::DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
+                )
+        })
+        .find_map(|lod| {
+            let factor = 1_i64 << lod.level;
+            for dz in 0..factor {
+                for dy in 0..factor {
+                    for dx in 0..factor {
+                        let c = ChunkCoord::new(
+                            lod.coord.x * factor + dx,
+                            lod.coord.y * factor + dy,
+                            lod.coord.z * factor + dz,
+                        );
+                        if let Some(uni) = generator.classify_chunk_uniform(c) {
+                            return Some((lod, c, Arc::new(ChunkData::uniform(uni))));
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .expect("应存在包含基线均匀 L0 且区分 Full/MacroShell 的远场粗叶");
+
+    // 2. 单独验证远场 L0 邻居在关联历史脏块冷加载折叠后立即由 L0Full 重对账回 L0Pruned。
+    let far_l0_c = ChunkCoord::new(6, -5, 0);
+    let far_l0_nb = ChunkCoord::new(6, -5, 1);
+    assert!(!streamer.is_lod_in_near_field(LodCoord::l0(far_l0_c)));
+    assert!(!streamer.is_lod_in_near_field(LodCoord::l0(far_l0_nb)));
+    assert!(
+        generator
+            .classify_lod_node_in_mode(LodCoord::l0(far_l0_c), shell_mode)
+            .is_solid()
+    );
+    assert!(
+        generator
+            .classify_lod_node_in_mode(LodCoord::l0(far_l0_nb), shell_mode)
+            .is_solid()
+    );
+    let l0_base_uni = generator
+        .classify_chunk_uniform(far_l0_c)
+        .expect("cy = -5 深岩块必为基线均匀岩体");
+    let l0_base_chunk = Arc::new(ChunkData::uniform(l0_base_uni));
+
+    // 先仅对 far_lod 内部脏块执行真实 wait_idle，验证远场粗叶确以 Full 交付。
+    streamer.persisted_dirty.insert(dirty_coarse_c);
+    streamer.active_dirty_l0.insert(dirty_coarse_c);
+    streamer
+        .lod_overlay
+        .register_stored_coords(&[dirty_coarse_c], MAX_LOD_LEVEL);
+    streamer.reconcile_view(view, true);
+    let _ = wait_idle(&mut streamer);
+
+    assert!(
+        streamer.lod_tree.is_desired(far_lod),
+        "far_lod 应保持在期望切面内"
+    );
+    assert_eq!(
+        streamer.delivered_key(far_lod).map(DeliveryKey::field_mode),
+        Some(TerrainFieldMode::Full),
+        "脏覆盖未折叠前远场粗叶必须按 Full 交付"
+    );
+
+    // 模拟 far_l0_c 尚未回包但邻居 far_l0_nb 因 3x3x3 邻域脏标记已先按 L0Full 交付。
+    streamer.persisted_dirty.insert(far_l0_c);
+    streamer.active_dirty_l0.insert(far_l0_c);
+    streamer
+        .lod_overlay
+        .register_stored_coords(&[far_l0_c], MAX_LOD_LEVEL);
+    streamer.reconcile_view_inner(view, true, false);
+    assert!(
+        streamer.lod_tree.contains_l0(far_l0_c) && streamer.lod_tree.contains_l0(far_l0_nb),
+        "脏覆盖未折叠前 far_l0_c 及其邻块应强制裂入 desired_l0()"
+    );
+    let nb_full_key = streamer.desired_delivery_key(LodCoord::l0(far_l0_nb));
+    assert!(
+        matches!(nb_full_key, DeliveryKey::L0Full { .. }),
+        "脏覆盖未折叠前远场 L0 邻块目标键必为 L0Full"
+    );
+    let nb_stamp = L0GeometryStamp::new(streamer.surface_input_rev(far_l0_nb));
+    streamer.install_complete_l0_slot(
+        far_l0_nb,
+        &Arc::clone(&streamer.empty_geometry),
+        nb_stamp,
+        true,
+        false,
+    );
+    streamer.upsert_delivered(
+        LodCoord::l0(far_l0_nb),
+        DeliveredNode::new(nb_full_key, false),
+    );
+
+    // 模拟远端供给与 L0 冷加载回包触发 maybe_fold_loaded_uniform_dirty。
+    for (coord, data, keep_supply) in [
+        (dirty_coarse_c, coarse_base_chunk, true),
+        (far_l0_c, l0_base_chunk, false),
+    ] {
+        if keep_supply {
+            streamer.supply_refcounts.insert(coord, 1);
+        }
+        streamer.next_ticket += 1;
+        let ticket = streamer.next_ticket;
+        streamer.in_flight_gen.insert(coord, ticket);
+        let summary = (!keep_supply)
+            .then(|| crate::lighting::ChunkLightSummary::extract(&data, &streamer.content));
+        streamer.handle_done(WorkerDone::Gen {
+            coord,
+            ticket,
+            data,
+            summary,
+        });
+        if keep_supply {
+            streamer.supply_refcounts.remove(&coord);
+            streamer.l0_supply_chunks.remove(&coord);
+        }
+    }
+    let _ = wait_idle(&mut streamer);
+
+    assert!(!streamer.lod_overlay.has_dirty_in_node(far_lod));
+    assert_eq!(
+        streamer.desired_delivery_key(far_lod).field_mode(),
+        shell_mode
+    );
+    assert_eq!(
+        streamer.delivered_key(far_lod),
+        Some(streamer.desired_delivery_key(far_lod)),
+        "冷加载折叠后远场粗叶必须立即重对账回 MacroShell，不得残留 Full"
+    );
+    for l0_c in [far_l0_c, far_l0_nb] {
+        assert_eq!(
+            streamer.desired_delivery_key(LodCoord::l0(l0_c)),
+            DeliveryKey::L0Pruned {
+                field_mode: shell_mode
+            }
+        );
+        assert_eq!(
+            streamer.delivered_key(LodCoord::l0(l0_c)),
+            Some(streamer.desired_delivery_key(LodCoord::l0(l0_c))),
+            "冷加载折叠后远场深腹 L0 ({l0_c:?}) 必须立即重对账回 L0Pruned，不得残留 L0Full"
+        );
+    }
+
+    // 再跨 8m 近场锚点滞回移动，确认收敛后全部期望节点均无交付键漂移。
+    streamer.update_view(view_params(
+        [17.0, 14.0, 8.0],
+        [1.0, 0.0, 0.0],
+        MAX_LOD_LEVEL,
+        LodQuality::High,
+        4,
+    ));
+    let _ = wait_idle(&mut streamer);
+    for &lod in streamer.lod_tree.desired() {
+        assert_eq!(
+            streamer.delivered_key(lod),
+            Some(streamer.desired_delivery_key(lod)),
+            "锚点平移收敛后节点 {lod:?} 交付键必须严格对齐目标"
+        );
+    }
     streamer.shutdown_discard();
 }
 

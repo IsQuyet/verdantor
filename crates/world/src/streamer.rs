@@ -762,6 +762,8 @@ pub struct WorldStreamer {
     coarsening_priorities_dirty: bool,
     #[cfg(test)]
     coarsening_priority_rebuilds: usize,
+    #[cfg(test)]
+    last_cut_diff: crate::lod_tree::LodCutDiff,
     /// `coarsen` 与 `regular` 在途数相等时的轮转偏好位，确保单槽/小并发下双队列交替推进不饿死任一侧。
     next_lod_prefer_coarsen: bool,
     /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
@@ -847,6 +849,8 @@ impl WorldStreamer {
             coarsening_priorities_dirty: false,
             #[cfg(test)]
             coarsening_priority_rebuilds: 0,
+            #[cfg(test)]
+            last_cut_diff: crate::lod_tree::LodCutDiff::default(),
             next_lod_prefer_coarsen: true,
             transitions: TransitionDirtyState::default(),
             pending_light_unloads: HashSet::new(),
@@ -1360,6 +1364,7 @@ impl WorldStreamer {
         #[cfg(test)]
         {
             self.coarsening_priority_rebuilds = 0;
+            self.last_cut_diff = crate::lod_tree::LodCutDiff::default();
         }
         self.next_lod_prefer_coarsen = true;
         self.transitions.clear();
