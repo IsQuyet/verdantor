@@ -489,6 +489,77 @@ fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
 }
 
 #[test]
+fn save_meta_changing_seed_still_reopens_after_transient_write_io_error() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let initial_seed = generator.config().seed;
+    let updated_seed = initial_seed ^ 0xA5A5_5A5A_1234_5678;
+    let coord = ChunkCoord::new(3, 0, -2);
+    let idx = ChunkIndex::from_coords(2, 10, 4).unwrap();
+    let brick = brick_id();
+    let edited = edit_single_block(&generator.generate_chunk(coord), idx, brick);
+
+    let dir = TempWorldDir::new("seed_change_reopen_ok");
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let open_count = Arc::new(AtomicUsize::new(0));
+    let fail_clone = Arc::clone(&fail_writes);
+    let count_clone = Arc::clone(&open_count);
+    let opener = Arc::new(move |db_path: &std::path::Path| {
+        count_clone.fetch_add(1, Ordering::SeqCst);
+        let backend = ToggleableFileBackend::open_path(db_path, Arc::clone(&fail_clone))?;
+        redb::Builder::new()
+            .set_cache_size(REDB_CACHE_BYTES)
+            .set_check_integrity_on_open(true)
+            .create_with_backend(backend)
+            .map_err(|e| redb_err_to_io(e.into()))
+    });
+
+    let storage = WorldStorage::create_new_with_opener_for_test(
+        &dir.path,
+        WorldMeta::with_seed(initial_seed),
+        opener,
+    )
+    .unwrap();
+    let mut updated_meta = storage.meta();
+    updated_meta.seed = updated_seed;
+    storage.save_meta(updated_meta.clone()).unwrap();
+
+    // 合法修改 seed 后遭遇写盘瞬态错并丢弃旧句柄。
+    fail_writes.store(true, Ordering::SeqCst);
+    let err = storage
+        .save_checkpoint_blocking(SaveCheckpoint {
+            chunks: vec![(coord, Arc::clone(&edited))],
+            meta: updated_meta.clone(),
+            player: None,
+        })
+        .expect_err("transient write failure must drop handle");
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    assert!(!storage.is_fatal());
+
+    // 故障解除后透明重开仅核对不可变 world_instance_id，必须成功恢复落盘。
+    fail_writes.store(false, Ordering::SeqCst);
+    let saved = storage
+        .save_checkpoint_blocking(SaveCheckpoint {
+            chunks: vec![(coord, Arc::clone(&edited))],
+            meta: updated_meta.clone(),
+            player: None,
+        })
+        .expect("reopen after legitimate seed change must succeed");
+    assert_eq!(saved, vec![coord]);
+    assert_eq!(open_count.load(Ordering::SeqCst), 2);
+    assert!(!storage.is_fatal());
+    assert!(storage.last_save_error().is_none());
+    storage.close().unwrap();
+
+    let reopened = WorldStorage::open_existing(&dir.path).unwrap();
+    assert_eq!(reopened.meta(), updated_meta);
+    assert_eq!(
+        reopened.load_chunk(coord).unwrap().unwrap().get(idx).block,
+        brick
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
 fn cold_saved_chunk_reopen_io_error_latches_fatal_and_preserves_history() {
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let meta = WorldMeta::with_seed(generator.config().seed);

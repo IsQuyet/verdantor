@@ -776,6 +776,9 @@ impl WorldStreamer {
             .wait_and_apply_in_flight_checkpoint(|coord, compute| {
                 lighting.cache_sky_col_blocked_or_compute(coord, compute);
             })?;
+        if let Some(err) = self.residency.unresolved_checkpoint_failure() {
+            return Err(err);
+        }
         if self.residency.pending_dirty_chunks() == 0 {
             return Ok(());
         }

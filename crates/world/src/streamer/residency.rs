@@ -57,6 +57,7 @@ pub(super) struct VoxelResidency {
     next_surface_input_rev: u64,
     completed_checkpoint_seq: u64,
     last_checkpoint_ok: bool,
+    unresolved_checkpoint_failure: Option<(io::ErrorKind, String)>,
     lod_overlay: LodOverlay,
 }
 
@@ -82,6 +83,7 @@ impl VoxelResidency {
             next_surface_input_rev: 1,
             completed_checkpoint_seq: 0,
             last_checkpoint_ok: true,
+            unresolved_checkpoint_failure: None,
             lod_overlay: LodOverlay::default(),
         }
     }
@@ -192,6 +194,13 @@ impl VoxelResidency {
         (self.completed_checkpoint_seq, self.last_checkpoint_ok)
     }
 
+    #[inline]
+    pub(super) fn unresolved_checkpoint_failure(&self) -> Option<io::Error> {
+        self.unresolved_checkpoint_failure
+            .as_ref()
+            .map(|(kind, msg)| io::Error::new(*kind, msg.clone()))
+    }
+
     fn apply_checkpoint_result(
         &mut self,
         result: CheckpointResult,
@@ -201,6 +210,7 @@ impl VoxelResidency {
         match result {
             Ok(saved_coords) => {
                 self.last_checkpoint_ok = true;
+                self.unresolved_checkpoint_failure = None;
                 for &coord in &saved_coords {
                     self.flushing_chunks.remove(&coord);
                 }
@@ -209,6 +219,7 @@ impl VoxelResidency {
             }
             Err((failed_coords, err)) => {
                 self.last_checkpoint_ok = false;
+                self.unresolved_checkpoint_failure = Some((err.kind(), err.to_string()));
                 for coord in failed_coords {
                     self.flushing_chunks.remove(&coord);
                     self.dirty_chunks.insert(coord);
@@ -337,6 +348,7 @@ impl VoxelResidency {
             meta,
             player: player.cloned(),
         })?;
+        self.unresolved_checkpoint_failure = None;
         for &coord in &saved_coords {
             self.dirty_chunks.remove(&coord);
         }

@@ -644,4 +644,78 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     assert!(streamer3.try_submit_checkpoint(meta2, Some(&profile)));
     assert!(streamer3.shutdown().is_err());
     assert_eq!(open_count3.load(Ordering::SeqCst), 1);
+
+    // 3. 含地形+背包的异步检查点失败被普通 poll() 提前收割，随后故障解除：
+    //    flush_storage()（连续调用）均须返回 Err 且绝不单写地形；
+    //    显式 save_snapshot(meta, Some(&profile)) 成功后清除挂起失败，后续 shutdown() 返回 Ok(())。
+    let (dir_polled, initial_meta4, fail_writes4, open_count4, storage4, mut streamer4) =
+        make_failing_streamer("polled_failure_blocks_flush_until_snapshot");
+    assert_eq!(streamer4.edit_block(v, brick).modified_voxels, 1);
+    let mut meta4 = initial_meta4;
+    meta4.player_pos = [51.0, 27.5, -13.0];
+    fail_writes4.store(true, Ordering::SeqCst);
+    assert!(streamer4.try_submit_checkpoint(meta4.clone(), Some(&profile)));
+    let mut ev = Vec::new();
+    while storage4.has_in_flight_checkpoint() {
+        std::thread::yield_now();
+        streamer4.poll(&mut ev);
+    }
+    assert!(!streamer4.last_checkpoint_outcome().1);
+    assert_eq!(streamer4.pending_dirty_chunks(), 1);
+    fail_writes4.store(false, Ordering::SeqCst);
+    assert!(streamer4.flush_storage().is_err());
+    assert!(streamer4.flush_storage().is_err());
+    assert_eq!(
+        open_count4.load(Ordering::SeqCst),
+        1,
+        "poll() 收割失败后即使故障解除，flush_storage 仍绝不得重开单写地形"
+    );
+    streamer4
+        .save_snapshot(meta4.clone(), Some(&profile))
+        .expect("explicit save_snapshot with full meta+profile must recover and clear failure");
+    assert_eq!(open_count4.load(Ordering::SeqCst), 2);
+    streamer4
+        .shutdown()
+        .expect("shutdown after explicit save_snapshot must succeed");
+    let reopened4 = WorldStorage::open_existing(dir_polled.path()).unwrap();
+    assert_eq!(reopened4.meta(), meta4);
+    assert_eq!(reopened4.load_player_profile(reg).unwrap(), profile);
+    assert_eq!(
+        reopened4
+            .load_chunk(cc)
+            .unwrap()
+            .unwrap()
+            .get(LocalPos::from_world_voxel(v[0], v[1], v[2]).index())
+            .block,
+        brick
+    );
+    reopened4.close().unwrap();
+
+    // 4. poll() 提前收割失败且故障解除后直接调用 shutdown()：同样必须返回 Err 且绝不单写地形。
+    let (dir_polled_sd, initial_meta5, fail_writes5, open_count5, storage5, mut streamer5) =
+        make_failing_streamer("polled_failure_blocks_shutdown");
+    assert_eq!(streamer5.edit_block(v, brick).modified_voxels, 1);
+    let mut meta5 = initial_meta5.clone();
+    meta5.player_pos = [-9.0, 22.0, 41.0];
+    fail_writes5.store(true, Ordering::SeqCst);
+    assert!(streamer5.try_submit_checkpoint(meta5, Some(&profile)));
+    while storage5.has_in_flight_checkpoint() {
+        std::thread::yield_now();
+        streamer5.poll(&mut ev);
+    }
+    fail_writes5.store(false, Ordering::SeqCst);
+    assert!(streamer5.shutdown().is_err());
+    assert_eq!(open_count5.load(Ordering::SeqCst), 1);
+    let reopened5 = WorldStorage::open_existing(dir_polled_sd.path()).unwrap();
+    assert_eq!(reopened5.meta(), initial_meta5);
+    assert!(reopened5.load_chunk(cc).unwrap().is_none());
+    assert!(
+        reopened5
+            .load_player_profile(reg)
+            .unwrap()
+            .inventory
+            .instances()
+            .is_empty()
+    );
+    reopened5.close().unwrap();
 }

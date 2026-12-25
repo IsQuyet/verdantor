@@ -108,7 +108,7 @@ struct WriterShared {
 pub struct WorldStorage {
     dir: PathBuf,
     db_path: PathBuf,
-    authoritative_identity: (u64, [u8; 16]),
+    authoritative_instance_id: [u8; 16],
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
     #[cfg(test)]
@@ -238,11 +238,10 @@ impl WorldStorage {
             ));
         }
 
-        let authoritative_identity = (meta.seed, instance_id);
         match Self::spawn_with_db(
             dir,
             db_path.clone(),
-            authoritative_identity,
+            instance_id,
             db,
             meta,
             HashSet::new(),
@@ -287,11 +286,10 @@ impl WorldStorage {
         let db = open_validated_existing_db(&db_path)?;
         let (meta, instance_id, saved_coords) = load_existing_db_state(&dir, &db)?;
         cleanup_stale_tmp(&dir);
-        let authoritative_identity = (meta.seed, instance_id);
         Self::spawn_with_db(
             dir,
             db_path,
-            authoritative_identity,
+            instance_id,
             db,
             meta,
             saved_coords,
@@ -314,7 +312,7 @@ impl WorldStorage {
     fn spawn_with_db(
         dir: PathBuf,
         db_path: PathBuf,
-        authoritative_identity: (u64, [u8; 16]),
+        authoritative_instance_id: [u8; 16],
         db: Database,
         meta: WorldMeta,
         saved_coords: HashSet<ChunkCoord>,
@@ -335,7 +333,7 @@ impl WorldStorage {
         let ctx = WriterCtx {
             dir: dir.clone(),
             db_path: db_path.clone(),
-            authoritative_identity,
+            authoritative_instance_id,
             meta: Arc::clone(&meta_lock),
             db: Arc::clone(&db_lock),
             #[cfg(test)]
@@ -353,7 +351,7 @@ impl WorldStorage {
         Ok(Self {
             dir,
             db_path,
-            authoritative_identity,
+            authoritative_instance_id,
             meta: meta_lock,
             db: db_lock,
             #[cfg(test)]
@@ -436,7 +434,7 @@ impl WorldStorage {
         let mut db_guard = self.db.write().map_err(|_| lock_poisoned())?;
         if let Err(io_err) = reopen_db_locked(
             &self.db_path,
-            self.authoritative_identity,
+            self.authoritative_instance_id,
             &self.closed,
             &self.fatal_atomic,
             &self.shared,
@@ -542,7 +540,7 @@ impl WorldStorage {
         let ctx = WriterCtx {
             dir: self.dir.clone(),
             db_path: self.db_path.clone(),
-            authoritative_identity: self.authoritative_identity,
+            authoritative_instance_id: self.authoritative_instance_id,
             meta: Arc::clone(&self.meta),
             db: Arc::clone(&self.db),
             #[cfg(test)]
@@ -747,7 +745,7 @@ impl WorldStorage {
             let mut db_guard = self.db.write().map_err(|_| lock_poisoned())?;
             reopen_db_locked(
                 &self.db_path,
-                self.authoritative_identity,
+                self.authoritative_instance_id,
                 &self.closed,
                 &self.fatal_atomic,
                 &self.shared,
@@ -850,7 +848,7 @@ impl Drop for WorldStorage {
 struct WriterCtx {
     dir: PathBuf,
     db_path: PathBuf,
-    authoritative_identity: (u64, [u8; 16]),
+    authoritative_instance_id: [u8; 16],
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
     #[cfg(test)]
@@ -925,15 +923,15 @@ fn writer_loop(ctx: WriterCtx) {
 
 fn verify_reopened_identity(
     db: &impl ReadableDatabase,
-    authoritative_identity: (u64, [u8; 16]),
+    authoritative_instance_id: [u8; 16],
 ) -> io::Result<()> {
     let read_txn = db.begin_read().map_err(|e| redb_err_to_io(e.into()))?;
-    let (reopened_meta, maybe_instance_id) = read_existing_meta(&read_txn)?;
+    let (_, maybe_instance_id) = read_existing_meta(&read_txn)?;
     match maybe_instance_id {
-        Some(actual_id) if (reopened_meta.seed, actual_id) == authoritative_identity => Ok(()),
+        Some(actual_id) if actual_id == authoritative_instance_id => Ok(()),
         Some(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "reopened world.redb identity mismatch (seed or world_instance_id changed)",
+            "reopened world.redb world_instance_id mismatch",
         )),
         None => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -951,7 +949,7 @@ fn verify_reopened_identity(
 )]
 fn reopen_db_locked(
     db_path: &Path,
-    authoritative_identity: (u64, [u8; 16]),
+    authoritative_instance_id: [u8; 16],
     closed: &AtomicBool,
     fatal_atomic: &AtomicBool,
     shared: &Mutex<WriterShared>,
@@ -974,10 +972,10 @@ fn reopen_db_locked(
         return Ok(());
     }
 
-    // 先以只读方式核对 (seed, world_instance_id)，确保误换入的健康他档被零字节修改拒载。
+    // 先以只读方式核对不可变 128-bit world_instance_id，确保误换入的健康他档被零字节修改拒载。
     match ReadOnlyDatabase::open(db_path) {
         Ok(ro_db) => {
-            let id_res = verify_reopened_identity(&ro_db, authoritative_identity);
+            let id_res = verify_reopened_identity(&ro_db, authoritative_instance_id);
             let close_res = ro_db.close().map_err(|e| redb_err_to_io(e.into()));
             if let Err(io_err) = id_res {
                 latch_fatal_state(fatal_atomic, shared, cvar, io_err.to_string());
@@ -1029,7 +1027,7 @@ fn reopen_db_locked(
     };
 
     // 读写打开后再次核对身份，关闭只读预检与读写重开之间的竞态窗口。
-    if let Err(io_err) = verify_reopened_identity(&reopened, authoritative_identity) {
+    if let Err(io_err) = verify_reopened_identity(&reopened, authoritative_instance_id) {
         drop(reopened);
         latch_fatal_state(fatal_atomic, shared, cvar, io_err.to_string());
         return Err(io_err);
@@ -1117,7 +1115,7 @@ fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> Checkpoint
     // 必须在持有 db 写锁的临界区内再次复查 closed/fatal_error 并校验重开文件身份，杜绝并发锁存竞态与串档。
     if let Err(io_err) = reopen_db_locked(
         &ctx.db_path,
-        ctx.authoritative_identity,
+        ctx.authoritative_instance_id,
         &ctx.closed,
         &ctx.fatal_atomic,
         &ctx.shared,
