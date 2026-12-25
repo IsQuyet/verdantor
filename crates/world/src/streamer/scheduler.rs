@@ -13,7 +13,7 @@ use voxel::ChunkCoord;
 
 use super::{
     DEFAULT_INTERACTIVE_LIGHT_BUDGET, INTERACTIVE_GEN_LIMIT_THRESHOLD, WorldEvent, WorldStreamer,
-    lighting_state::SkyOcclusionContext, transition::TransitionAction, world_distance_sq,
+    transition::TransitionAction, world_distance_sq,
 };
 use crate::lod::LodCoord;
 
@@ -235,16 +235,7 @@ impl WorldStreamer {
         let newly_faulted = self.lighting.flush_pending(
             light_budget,
             self.focus_chunk,
-            SkyOcclusionContext {
-                generator: self.generator,
-                vdb: &self.vdb,
-                vdb_present: &self.vdb_present,
-                chunks: &self.chunks,
-                supply: &self.l0_supply_chunks,
-                faulted_chunks: &self.faulted_chunks,
-                storage: self.storage.as_deref(),
-                overlay: &self.lod_overlay,
-            },
+            self.residency.sky_occlusion_context(self.generator),
             events,
         );
         for (fc, reason) in newly_faulted {
@@ -254,17 +245,14 @@ impl WorldStreamer {
         if self.transitions.has_pending_work() {
             self.flush_ready_transitions(events);
         }
-        let chunks = &self.chunks;
+        let residency = &self.residency;
         self.lighting
-            .flush_pending_unloads(events, |c| chunks.contains_key(&c));
-        if let Some(storage) = self.storage.as_deref() {
-            let flushed_seq = storage.flushed_seq();
-            if flushed_seq != self.last_evict_flushed_seq {
-                self.last_evict_flushed_seq = flushed_seq;
-                self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
-                self.evict_persisted_cold_vdb();
-            }
-        }
+            .flush_pending_unloads(events, |c| residency.has_chunk(c));
+        let lighting = &mut self.lighting;
+        self.residency
+            .evict_persisted_cold_on_flush_seq(|coord, compute| {
+                lighting.cache_sky_col_blocked_or_compute(coord, compute);
+            });
     }
 
     #[inline]

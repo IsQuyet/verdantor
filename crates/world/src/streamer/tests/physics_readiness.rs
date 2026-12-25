@@ -10,7 +10,7 @@ use crate::{
     worldgen::{TerrainConfig, TerrainGenerator},
 };
 use std::{sync::Arc, time::Duration, time::Instant};
-use voxel::{CHUNK_EDGE, ChunkCoord, VoxelSample, WorldVoxel};
+use voxel::{CHUNK_EDGE, CHUNK_VOLUME, ChunkCoord, VoxelSample, WorldVoxel};
 
 #[test]
 fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_or_fault() {
@@ -70,8 +70,8 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
 
     // 3. 局部块发生故障时，绝不能当作安全空空气通行。
     streamer
-        .faulted_chunks
-        .insert(local_coord, "injected read fault".to_owned());
+        .residency
+        .insert_fault_for_test(local_coord, "injected read fault".to_owned());
     assert!(
         !streamer.is_aabb_collision_ready(local_min, local_max),
         "局部故障块不得被误判为可安全通行的碰撞空气"
@@ -168,8 +168,8 @@ fn high_speed_fall_slope_slide_intercepts_faulted_neighbor_via_sweep_aabb() {
     assert!(streamer.is_chunk_collision_ready(ChunkCoord::new(0, 0, 0)));
     let fault_nb = ChunkCoord::new(1, 0, 0);
     streamer
-        .faulted_chunks
-        .insert(fault_nb, "fault neighbor".to_owned());
+        .residency
+        .insert_fault_for_test(fault_nb, "fault neighbor".to_owned());
     assert_eq!(
         streamer.chunk_collision_readiness(ChunkCoord::new(0, 0, 0)),
         AabbCollisionReadiness::Faulted
@@ -249,8 +249,8 @@ fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_p
 
     // 左块仍在 Loading 且右块为 Faulted：故障优先级高于正常加载，绝不被提前的 Loading 掩盖。
     streamer
-        .faulted_chunks
-        .insert(right, "corrupt right chunk".to_owned());
+        .residency
+        .insert_fault_for_test(right, "corrupt right chunk".to_owned());
     assert_eq!(
         streamer.aabb_collision_readiness(cross_min, cross_max),
         AabbCollisionReadiness::Faulted
@@ -258,7 +258,7 @@ fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_p
     assert!(!streamer.is_aabb_collision_ready(cross_min, cross_max));
 
     // 反转顺序（左块 Faulted、右块 Loading）：同样返回 Faulted。
-    streamer.faulted_chunks.remove(&right);
+    streamer.residency.remove_fault_for_test(right);
     streamer.in_flight_mesh.remove(&left);
     let right_rev = streamer.surface_input_rev(right);
     streamer.in_flight_mesh.insert(
@@ -272,8 +272,8 @@ fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_p
         },
     );
     streamer
-        .faulted_chunks
-        .insert(left, "corrupt left chunk".to_owned());
+        .residency
+        .insert_fault_for_test(left, "corrupt left chunk".to_owned());
     assert_eq!(
         streamer.aabb_collision_readiness(cross_min, cross_max),
         AabbCollisionReadiness::Faulted
@@ -469,8 +469,8 @@ fn pure_water_and_cleared_air_are_ready_without_freeze_while_solid_stays_distinc
     // 3. 故障最高优先级：邻域存在故障块时，即使本体处于纯水/纯空气也必须返回 Faulted。
     let water_nb = ChunkCoord::new(1, 0, 0);
     streamer
-        .faulted_chunks
-        .insert(water_nb, "injected water neighbor fault".to_owned());
+        .residency
+        .insert_fault_for_test(water_nb, "injected water neighbor fault".to_owned());
     assert_eq!(
         streamer.chunk_collision_readiness(water_cc),
         AabbCollisionReadiness::Faulted
@@ -685,8 +685,8 @@ fn raycast_aim_truncates_on_unready_or_faulted_near_wall_supplies_on_demand_and_
 
     // 4. 故障近墙：即使后墙已就绪，射线遇故障近墙也必须截断并返回 Faulted，拒绝误选后墙。
     streamer
-        .faulted_chunks
-        .insert(near, "injected near wall fault".to_owned());
+        .residency
+        .insert_fault_for_test(near, "injected near wall fault".to_owned());
     let faulted = streamer.raycast_aim(origin, dir, 12.0);
     assert_eq!(faulted.readiness, AabbCollisionReadiness::Faulted);
     assert!(
@@ -816,11 +816,11 @@ fn clearing_liquid_in_deep_pure_water_stays_ready_without_meshing() {
     assert_eq!(outcome.modified_voxels, CHUNK_VOLUME);
     assert!(outcome.dirty_chunks.is_empty());
     assert!(
-        streamer.active_dirty_l0.contains(&water_cc),
+        streamer.residency.is_active_dirty(water_cc),
         "整块液体变化仍应保留在 active_dirty_l0 供流体/摘要追踪"
     );
     assert!(
-        !streamer.active_surface_dirty_l0.contains(&water_cc),
+        !streamer.residency.is_active_surface_dirty(water_cc),
         "纯液体清空不得污染固体表面脏集合 active_surface_dirty_l0"
     );
 
@@ -914,8 +914,8 @@ fn reopen_with_liquid_only_mixed_neighbor_keeps_deep_water_walk_and_raycast_read
             }
         }
         let _ = streamer.commit_vdb_edits(&clear_all).unwrap();
-        assert!(streamer.active_dirty_l0.contains(&n_mixed_liq));
-        assert!(!streamer.active_surface_dirty_l0.contains(&n_mixed_liq));
+        assert!(streamer.residency.is_active_dirty(n_mixed_liq));
+        assert!(!streamer.residency.is_active_surface_dirty(n_mixed_liq));
         assert_eq!(
             streamer.prepare_walk_collision_aabb([7.0, 6.0, 7.0], [9.0, 9.0, 9.0]),
             AabbCollisionReadiness::Ready
@@ -931,12 +931,12 @@ fn reopen_with_liquid_only_mixed_neighbor_keeps_deep_water_walk_and_raycast_read
     reopened.set_mesh_test_hook(Arc::clone(&hook));
     reopened.set_in_flight_limits(16, 0);
 
-    assert!(reopened.active_dirty_l0.contains(&n_mixed_liq));
+    assert!(reopened.residency.is_active_dirty(n_mixed_liq));
     assert!(
-        !reopened.active_surface_dirty_l0.contains(&n_mixed_liq),
+        !reopened.residency.is_active_surface_dirty(n_mixed_liq),
         "冷重开启动窥探必须保留仅液体混合块的固体单态事实，不得误入 active_surface_dirty_l0"
     );
-    assert!(!reopened.active_surface_dirty_l0.contains(&t_cleared));
+    assert!(!reopened.residency.is_active_surface_dirty(t_cleared));
     assert_eq!(
         reopened.prepare_walk_collision_aabb([7.0, 6.0, 7.0], [9.0, 9.0, 9.0]),
         AabbCollisionReadiness::Ready,
@@ -972,11 +972,13 @@ fn reopen_with_liquid_only_mixed_neighbor_keeps_deep_water_walk_and_raycast_read
         )])
         .unwrap();
     // 模拟 n_mixed_liq 曾被保守标入 active_surface_dirty_l0，通过 t_water 的纯物理供给加载 n_mixed_liq 到包后应自动折叠。
-    reopened.active_surface_dirty_l0.insert(n_mixed_liq);
+    reopened
+        .residency
+        .insert_active_surface_dirty_for_test(n_mixed_liq);
     let _ = reopened.retain_l0_collision(t_water);
     let _ = wait_idle(&mut reopened);
     assert!(
-        !reopened.active_surface_dirty_l0.contains(&n_mixed_liq),
+        !reopened.residency.is_active_surface_dirty(n_mixed_liq),
         "纯物理供给 Gen 到包必须同步折叠固体匹配基线的仅液体混合块"
     );
     drop(reopened);

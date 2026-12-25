@@ -168,7 +168,7 @@ impl WorldStreamer {
             DeliveryKey::coarse(
                 self.desired_lod_field_mode(lod),
                 self.lod_tree.transition_spec(lod),
-                self.lod_overlay.content_rev(lod),
+                self.residency.lod_overlay().content_rev(lod),
             )
         }
     }

@@ -3,6 +3,7 @@ mod edits;
 mod lighting_state;
 mod physics;
 mod physics_retention;
+mod residency;
 mod scheduler;
 mod transition;
 
@@ -17,14 +18,13 @@ use std::{
 };
 
 use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch};
-use voxel::{
-    BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, MemoryBreakdown, UndoConflict, VdbVolume,
-};
+use voxel::{BlockId, ChunkCoord, ChunkData, MemoryBreakdown, UndoConflict, VdbVolume};
 
 use self::{
     delivery_key::{DeliveredNode, DeliveryKey, StagedNode},
-    lighting_state::{LightingScheduler, SkyOcclusionContext},
+    lighting_state::LightingScheduler,
     physics_retention::PhysicsRetention,
+    residency::VoxelResidency,
     scheduler::PendingLodQueue,
     transition::TransitionDirtyState,
 };
@@ -33,7 +33,6 @@ use crate::{
     content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
-    lod_overlay::LodOverlay,
     lod_tree::{FastHashMap, LodQuality, LodTree, LodViewParams, RegionClass, RootGridBounds},
     mesh_cache::{DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, MeshLruCache},
     storage::{StorageStats, WorldStorage},
@@ -595,45 +594,14 @@ pub struct WorldStreamer {
     node_shell_cache: RefCell<NodeShellCache>,
     content: Arc<ContentRegistry>,
     config: StreamerConfig,
-    storage: Option<Arc<WorldStorage>>,
-    /// 解耦于视觉渲染切分的唯一稀疏体素权威目录与区域单态/活跃位摘要树。
-    vdb: VdbVolume,
-    /// 当前已物化在 `vdb` 中的 L0 区块坐标集合（含折叠回均匀 `AIR` 的页，避免与未加载程序化区块混淆）。
-    vdb_present: HashSet<ChunkCoord>,
-    /// 离开视觉 L0 驻留表但因无持久化或尚未确认刷盘而保活于 `vdb` 中的稀疏脏块集合。
-    vdb_cold_retained: HashSet<ChunkCoord>,
-    /// 持久化历史脏索引（与当前区域是否存在未折叠非空表面严格区分）。
-    persisted_dirty: HashSet<ChunkCoord>,
-    /// 当前确实偏离程序化基线均匀态（含未折叠表面、液体变化或故障保守标记）的活跃脏 L0 区块集合。
-    active_dirty_l0: HashSet<ChunkCoord>,
-    /// 仅追踪自然列或方块列偏离程序化基线（可能影响固体表面几何）的活跃脏 L0 区块集合；
-    /// 纯液体列变化不入此集合，避免在纯水/纯空气区域误判存在固体表面并触发无效构网。
-    active_surface_dirty_l0: HashSet<ChunkCoord>,
-    /// 视觉驻留 L0 体素块（`visual_l0 ∪ hysteresis_l0`），同步驱动光照与驻留统计。
-    chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
-    /// 纯数据供给块缓存（`D \ chunks`）：仅服务于构网 `3×3×3` 输入闭包，不入光照/碰撞/网格/GPU，
-    /// 对应构网需求全部派发或撤销后立即按引用计数回收。
-    l0_supply_chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
-    /// 已向 `supply_refcounts` 登记 `3×3×3` 数据闭包的待构网目标块集合（与 `supply_refcounts` 严格对称）。
-    l0_mesh_closures: HashSet<ChunkCoord>,
-    /// 数据供给引用计数：每个在 `l0_mesh_closures` 中的块为其 27 邻域各贡献 `+1`。
-    supply_refcounts: HashMap<ChunkCoord, u32>,
-    faulted_chunks: HashMap<ChunkCoord, String>,
-    last_synced_storage_fault_seq: u64,
-    last_evict_flushed_seq: u64,
+    residency: VoxelResidency,
     lighting: LightingScheduler,
-    uniform_chunks: usize,
-    mixed_chunks: usize,
-    total_chunk_bytes: usize,
     view: Option<LodViewParams>,
     near_field_anchor: Option<[f32; 3]>,
     focus_chunk: ChunkCoord,
     lod_quality: LodQuality,
     lod_tree: LodTree,
     next_ticket: u64,
-    /// 仅稀疏记录影响表面几何的权威体素输入版本号（未修改基线块隐式为 `0`，零内存开销）。
-    surface_input_revs: HashMap<ChunkCoord, u64>,
-    next_surface_input_rev: u64,
     physics: PhysicsRetention,
     pending_gen: Vec<(bool, i128, ChunkCoord)>,
     pending_gen_set: HashSet<ChunkCoord>,
@@ -670,7 +638,6 @@ pub struct WorldStreamer {
     transitions: TransitionDirtyState,
     empty_geometry: Arc<SurfaceGeometry>,
     mesh_cache: MeshLruCache,
-    lod_overlay: LodOverlay,
     done_tx: Sender<WorkerDone>,
     done_rx: Receiver<WorkerDone>,
     #[cfg(test)]
@@ -682,7 +649,7 @@ impl WorldStreamer {
     pub fn new(generator: TerrainGenerator, config: StreamerConfig) -> Self {
         let (done_tx, done_rx) = mpsc::channel();
         let content = ContentRegistry::builtin_core_arc();
-        let vdb = VdbVolume::new(content.emissive_rules());
+        let residency = VoxelResidency::new(content.emissive_rules());
         Self {
             generator,
             node_shell_cache: RefCell::new(NodeShellCache::default()),
@@ -693,32 +660,14 @@ impl WorldStreamer {
                 unload_hysteresis: config.unload_hysteresis.max(0),
                 max_lod: config.max_lod.min(MAX_LOD_LEVEL),
             },
-            storage: None,
-            vdb,
-            vdb_present: HashSet::new(),
-            vdb_cold_retained: HashSet::new(),
-            persisted_dirty: HashSet::new(),
-            active_dirty_l0: HashSet::new(),
-            active_surface_dirty_l0: HashSet::new(),
-            chunks: HashMap::new(),
-            l0_supply_chunks: HashMap::new(),
-            l0_mesh_closures: HashSet::new(),
-            supply_refcounts: HashMap::new(),
-            faulted_chunks: HashMap::new(),
-            last_synced_storage_fault_seq: 0,
-            last_evict_flushed_seq: 0,
+            residency,
             lighting: LightingScheduler::new(),
-            uniform_chunks: 0,
-            mixed_chunks: 0,
-            total_chunk_bytes: 0,
             view: None,
             near_field_anchor: None,
             focus_chunk: ChunkCoord::default(),
             lod_quality: LodQuality::default(),
             lod_tree: LodTree::default(),
             next_ticket: 0,
-            surface_input_revs: HashMap::new(),
-            next_surface_input_rev: 1,
             physics: PhysicsRetention::new(),
             pending_gen: Vec::new(),
             pending_gen_set: HashSet::new(),
@@ -746,7 +695,6 @@ impl WorldStreamer {
             transitions: TransitionDirtyState::default(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
             mesh_cache: MeshLruCache::new(DEFAULT_MESH_LRU_MAX_ENTRIES, DEFAULT_MESH_LRU_MAX_BYTES),
-            lod_overlay: LodOverlay::default(),
             done_tx,
             done_rx,
             #[cfg(test)]
@@ -765,7 +713,6 @@ impl WorldStreamer {
         let uniform_stored = storage.peek_uniform_chunks(&stored_coords);
         let mut active_stored = Vec::new();
         for &coord in &stored_coords {
-            streamer.persisted_dirty.insert(coord);
             // 与运行时折叠共用同一基线判据：
             // - 全三列均与基线一致的均匀块不注册为活跃脏块；
             // - 仅液体列变化而 (natural, block) 均匀匹配基线的块保留在 active_dirty_l0，但不入 active_surface_dirty_l0。
@@ -774,23 +721,23 @@ impl WorldStreamer {
                     .full
                     .is_some_and(|uni| streamer.uniform_matches_baseline(coord, uni))
                 {
+                    streamer.residency.init_storage_dirty_coord(coord, false, false);
                     continue;
                 }
-                streamer.active_dirty_l0.insert(coord);
+                let surface_active = !streamer.solid_uniform_matches_baseline(coord, summary.solid);
+                streamer
+                    .residency
+                    .init_storage_dirty_coord(coord, true, surface_active);
                 active_stored.push(coord);
-                if !streamer.solid_uniform_matches_baseline(coord, summary.solid) {
-                    streamer.active_surface_dirty_l0.insert(coord);
-                }
             } else {
-                streamer.active_dirty_l0.insert(coord);
-                streamer.active_surface_dirty_l0.insert(coord);
+                streamer.residency.init_storage_dirty_coord(coord, true, true);
                 active_stored.push(coord);
             }
         }
+        let max_lod = streamer.config.max_lod;
         streamer
-            .lod_overlay
-            .register_stored_coords(&active_stored, streamer.config.max_lod);
-        streamer.storage = Some(storage);
+            .residency
+            .attach_storage(storage, &active_stored, max_lod);
         streamer
     }
 
@@ -798,11 +745,12 @@ impl WorldStreamer {
     #[must_use]
     pub fn with_content(mut self, content: Arc<ContentRegistry>) -> Self {
         self.content = content;
-        self.vdb.rebuild_summaries(self.content.emissive_rules());
+        self.residency
+            .rebuild_vdb_summaries(self.content.emissive_rules());
         self.lighting.clear_sky_col_cache();
-        if !self.chunks.is_empty() {
-            let mut dirty = Vec::with_capacity(self.chunks.len());
-            for (&coord, data) in &self.chunks {
+        if !self.residency.chunks_is_empty() {
+            let mut dirty = Vec::with_capacity(self.residency.chunks().len());
+            for (&coord, data) in self.residency.chunks() {
                 let summary = ChunkLightSummary::extract(data, &self.content);
                 if self.lighting.upsert_summary(coord, summary) {
                     dirty.push(coord);
@@ -816,19 +764,9 @@ impl WorldStreamer {
     /// 统一天光求解入口：委托 [`LightingScheduler`] 通过真 3D 宏壳与 `VdbVolume` 摘要计算未驻留列天光遮挡，
     /// 并将新发现的冷盘读取故障补记入驻留故障表。
     pub(super) fn relight_dirty_chunks(&mut self, dirty_coords: &[ChunkCoord]) -> Vec<ChunkCoord> {
-        let (relit, newly_faulted) = self.lighting.relight_dirty_chunks(
-            dirty_coords,
-            SkyOcclusionContext {
-                generator: self.generator,
-                vdb: &self.vdb,
-                vdb_present: &self.vdb_present,
-                chunks: &self.chunks,
-                supply: &self.l0_supply_chunks,
-                faulted_chunks: &self.faulted_chunks,
-                storage: self.storage.as_deref(),
-                overlay: &self.lod_overlay,
-            },
-        );
+        let (relit, newly_faulted) = self
+            .lighting
+            .relight_dirty_chunks(dirty_coords, self.residency.sky_occlusion_context(self.generator));
         for (fc, reason) in newly_faulted {
             self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
         }
@@ -903,12 +841,15 @@ impl WorldStreamer {
         if max_lod == 0 || !self.generator.config().caves {
             return TerrainFieldMode::Full;
         }
-        if self.lod_overlay.has_dirty_in_node(lod) || self.is_lod_in_near_field(lod) {
+        if self.residency.lod_overlay().has_dirty_in_node(lod) || self.is_lod_in_near_field(lod) {
             return TerrainFieldMode::Full;
         }
         if lod.level == 0
             && (self.physics.has_demand(lod.coord)
-                || self.lod_overlay.has_dirty_in_l0_neighborhood(lod.coord))
+                || self
+                    .residency
+                    .lod_overlay()
+                    .has_dirty_in_l0_neighborhood(lod.coord))
         {
             return TerrainFieldMode::Full;
         }
@@ -981,25 +922,25 @@ impl WorldStreamer {
     /// 只读访问稀疏体素权威目录（用于查询 `memory_breakdown`、`generation`、`emissive_rules` 等）。
     #[must_use]
     pub const fn vdb(&self) -> &VdbVolume {
-        &self.vdb
+        self.residency.vdb()
     }
 
     /// 返回当前稀疏体素目录 `VdbVolume` 的完整内存分解统计。
     #[must_use]
     pub fn vdb_memory_breakdown(&self) -> MemoryBreakdown {
-        self.vdb.memory_breakdown()
+        self.residency.vdb_memory_breakdown()
     }
 
     /// 查询指定 L0 区块是否存在于持久化历史脏索引（无论其后续是否已恢复为纯空气或基线均匀态）。
     #[must_use]
     pub fn has_persisted_dirty(&self, coord: ChunkCoord) -> bool {
-        self.persisted_dirty.contains(&coord)
+        self.residency.is_persisted_dirty(coord)
     }
 
     /// 查询指定 LOD 节点（含构网边带）当前是否包含未折叠的活跃偏离基线脏块。
     #[must_use]
     pub fn has_active_dirty_in_node(&self, coord: LodCoord) -> bool {
-        self.lod_overlay.has_dirty_in_node(coord)
+        self.residency.lod_overlay().has_dirty_in_node(coord)
     }
 
     #[must_use]
@@ -1025,36 +966,28 @@ impl WorldStreamer {
 
     #[must_use]
     pub fn storage(&self) -> Option<&Arc<WorldStorage>> {
-        self.storage.as_ref()
+        self.residency.storage()
     }
 
     #[must_use]
     pub fn storage_stats(&self) -> Option<StorageStats> {
-        self.storage.as_deref().map(WorldStorage::stats)
+        self.residency.storage_stats()
     }
 
     /// 查询关联的持久化存储是否已进入不可恢复毒锁（只读冻结态）。
     #[must_use]
     pub fn is_storage_poisoned(&self) -> bool {
-        self.storage
-            .as_deref()
-            .is_some_and(WorldStorage::is_poisoned)
+        self.residency.is_storage_poisoned()
     }
 
     /// 返回关联持久化存储的毒锁原因；无持久化存储或处于正常读写态时返回 `None`。
     #[must_use]
     pub fn storage_poison_reason(&self) -> Option<String> {
-        self.storage
-            .as_deref()
-            .and_then(WorldStorage::poison_reason)
+        self.residency.storage_poison_reason()
     }
 
     pub fn flush_storage(&self) -> std::io::Result<()> {
-        if let Some(storage) = self.storage.as_deref() {
-            storage.flush()?;
-            self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
-        }
-        Ok(())
+        self.residency.flush_storage()
     }
 
     /// 单笔 ACID 事务提交全部待落盘地形脏块、`WorldMeta`（含玩家位姿/朝向/移动模式）与可选 `PlayerProfile`（游玩模式/背包/快捷栏）。
@@ -1063,44 +996,21 @@ impl WorldStreamer {
         meta: crate::storage::WorldMeta,
         player: Option<&crate::inventory::PlayerProfile>,
     ) -> std::io::Result<()> {
-        if let Some(storage) = self.storage.as_deref() {
-            storage.commit_snapshot(meta, player)?;
-            self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
-        }
-        Ok(())
+        self.residency.save_snapshot(meta, player)
     }
 
     #[must_use]
     pub fn is_chunk_faulted(&self, coord: ChunkCoord) -> bool {
-        self.faulted_chunks.contains_key(&coord)
-            || self
-                .storage
-                .as_deref()
-                .is_some_and(|s| s.is_chunk_faulted(coord))
+        self.residency.is_chunk_faulted(coord)
     }
 
     #[must_use]
     pub fn faulted_chunks(&self) -> Vec<(ChunkCoord, String)> {
-        let mut out: Vec<(ChunkCoord, String)> = self
-            .faulted_chunks
-            .iter()
-            .map(|(&c, r)| (c, r.clone()))
-            .collect();
-        if let Some(storage) = self.storage.as_deref() {
-            for (c, r) in storage.faulted_chunks() {
-                if !self.faulted_chunks.contains_key(&c) {
-                    out.push((c, r));
-                }
-            }
-        }
-        out.sort_unstable_by_key(|(c, _)| (c.z, c.y, c.x));
-        out
+        self.residency.faulted_chunks()
     }
 
     pub fn shutdown_storage(&self) -> std::io::Result<()> {
-        self.storage
-            .as_deref()
-            .map_or(Ok(()), WorldStorage::flush_and_shutdown)
+        self.residency.shutdown_storage()
     }
 
     fn teardown_channels_and_take_storage(&mut self) -> Option<Arc<WorldStorage>> {
@@ -1108,9 +1018,6 @@ impl WorldStreamer {
         self.lod_tree.clear();
         self.node_shell_cache.borrow_mut().clear();
         self.hysteresis_l0.clear();
-        self.l0_supply_chunks.clear();
-        self.l0_mesh_closures.clear();
-        self.supply_refcounts.clear();
         self.physics.clear();
         self.pending_gen.clear();
         self.pending_gen_set.clear();
@@ -1140,7 +1047,6 @@ impl WorldStreamer {
         self.transitions.clear();
         self.lighting.clear_pending_and_sky_cache();
         self.mesh_cache.clear();
-        self.surface_input_revs.clear();
 
         let (dummy_tx, dummy_rx) = mpsc::channel();
         let done_tx = std::mem::replace(&mut self.done_tx, dummy_tx);
@@ -1148,7 +1054,7 @@ impl WorldStreamer {
         drop(done_tx);
         while done_rx.recv().is_ok() {}
 
-        self.storage.take()
+        self.residency.teardown_and_take_storage()
     }
 
     /// 清空调度队列、等待全部在途异步任务结束并刷盘关闭持久化存储，确保切世界零句柄/线程残留。
@@ -1163,9 +1069,7 @@ impl WorldStreamer {
 
     /// 立即关闭持久化写者线程并丢弃未刷盘脏块，再等待在途异步任务结束并清理通道。
     pub fn shutdown_discard(mut self) {
-        if let Some(s) = self.storage.as_ref() {
-            s.shutdown_without_flush();
-        }
+        self.residency.shutdown_storage_without_flush();
         let storage = self.teardown_channels_and_take_storage();
         drop(self);
         drop(storage);
@@ -1186,12 +1090,12 @@ impl WorldStreamer {
     }
 
     pub fn chunk(&self, coord: ChunkCoord) -> Option<&Arc<ChunkData>> {
-        self.chunks.get(&coord)
+        self.residency.chunk(coord)
     }
 
     #[must_use]
     pub fn chunks(&self) -> &HashMap<ChunkCoord, Arc<ChunkData>> {
-        &self.chunks
+        self.residency.chunks()
     }
 
     /// 动态调整后台并发任务上限（冷加载高并发，移动态保留主线程/渲染核余量；
@@ -1232,7 +1136,7 @@ impl WorldStreamer {
             return;
         }
         if clamped > self.config.max_lod {
-            self.lod_overlay.expand_max_lod(clamped);
+            self.residency.expand_overlay_max_lod(clamped);
         }
         self.config.max_lod = clamped;
         if let Some(mut view) = self.view {
@@ -1256,27 +1160,18 @@ impl WorldStreamer {
     }
 
     #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "统计指标仅用于监控展示，不参与确定性计算"
-    )]
     pub fn stats(&self) -> WorldStats {
-        let loaded_chunks = self.chunks.len();
-        let total_voxels = loaded_chunks * CHUNK_VOLUME;
-        let bytes_per_voxel = if total_voxels > 0 {
-            self.total_chunk_bytes as f64 / total_voxels as f64
-        } else {
-            0.0
-        };
+        let (loaded_chunks, uniform_chunks, mixed_chunks, total_chunk_bytes, bytes_per_voxel) =
+            self.residency.resident_stats();
         WorldStats {
             loaded_chunks,
-            uniform_chunks: self.uniform_chunks,
-            mixed_chunks: self.mixed_chunks,
+            uniform_chunks,
+            mixed_chunks,
             pending_gen: self.pending_gen.len(),
             in_flight_gen: self.in_flight_gen.len(),
             pending_mesh: self.needs_mesh.len() + self.ready_mesh.len() + self.pending_lod.len(),
             in_flight_mesh: self.in_flight_mesh.len() + self.in_flight_lod.len(),
-            total_chunk_bytes: self.total_chunk_bytes,
+            total_chunk_bytes,
             bytes_per_voxel,
             mesh_cache_bytes: self.mesh_cache.total_bytes(),
             lod_chunks: std::array::from_fn(|i| self.delivered[i].len()),
@@ -1365,22 +1260,22 @@ impl WorldStreamer {
             false
         } else if target_ready {
             self.sample_voxel([vx, vy, vz]).is_some_and(is_voxel_air)
-        } else if self.vdb_present.contains(&l0_coord) {
-            self.vdb
-                .get_chunk32(l0_coord)
+        } else if self.residency.vdb_contains(l0_coord) {
+            self.residency
+                .vdb_get_chunk32(l0_coord)
                 .uniform_value()
                 .is_some_and(is_voxel_air)
         } else {
             let persisted = self
-                .storage
-                .as_deref()
+                .residency
+                .storage_ref()
                 .map(|storage| storage.load_chunk(l0_coord));
             match persisted {
                 Some(Ok(Some(chunk))) => chunk.uniform_value().is_some_and(is_voxel_air),
                 Some(Err(_)) => false,
                 None | Some(Ok(None)) => {
-                    !self.lod_overlay.has_dirty_in_node(l0)
-                        && desired.is_none_or(|d| !self.lod_overlay.has_dirty_in_node(d))
+                    !self.residency.lod_overlay().has_dirty_in_node(l0)
+                        && desired.is_none_or(|d| !self.residency.lod_overlay().has_dirty_in_node(d))
                         && self.generator.is_chunk_uniform_sky(l0_coord)
                 }
             }

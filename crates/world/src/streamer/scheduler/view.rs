@@ -51,7 +51,7 @@ impl WorldStreamer {
         let clamped_lod = view.max_lod.min(MAX_LOD_LEVEL);
         let lod_changed = self.config.max_lod != clamped_lod;
         if clamped_lod > self.config.max_lod {
-            self.lod_overlay.expand_max_lod(clamped_lod);
+            self.residency.expand_overlay_max_lod(clamped_lod);
         }
         self.config.max_lod = clamped_lod;
         self.lod_quality = view.quality;
@@ -108,7 +108,7 @@ impl WorldStreamer {
                     view.camera_pos[1] - CAMERA_ROOT_VERT_MARGIN_M,
                     view.camera_pos[1] + CAMERA_ROOT_VERT_MARGIN_M,
                 ));
-                let dirty_interval = self.lod_overlay.dirty_axis_bounds_in_range_m(
+                let dirty_interval = self.residency.lod_overlay().dirty_axis_bounds_in_range_m(
                     axis,
                     view_min_m,
                     view_max_m,
@@ -124,7 +124,7 @@ impl WorldStreamer {
             }
             LodContentBounds::from_axes(active[0], active[1], active[2])
         };
-        let overlay = &self.lod_overlay;
+        let overlay = self.residency.lod_overlay();
         let generator = &self.generator;
         let near_anchor = self.near_field_anchor;
         let use_macro_shell = view.max_lod > 0 && generator.config().caves;
@@ -193,7 +193,7 @@ impl WorldStreamer {
                     && self.config.unload_hysteresis > 0
                     && within_radius(focus_chunk, keep_radius, coord)
                 {
-                    if self.chunks.contains_key(&coord)
+                    if self.residency.has_chunk(coord)
                         || self.in_flight_gen.contains_key(&coord)
                         || self.is_delivered(lod)
                     {
@@ -202,17 +202,15 @@ impl WorldStreamer {
                 } else {
                     self.hysteresis_l0.remove(&coord);
                     if let Some(prev) = self.remove_chunk(coord) {
-                        if self.supply_refcounts.contains_key(&coord)
-                            && !self.vdb_present.contains(&coord)
-                            && !self.is_chunk_faulted(coord)
-                            && self.clean_uniform_baseline_chunk(coord).is_none()
+                        let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
+                        if let Some(drop_me) =
+                            self.residency
+                                .insert_supply_after_remove(coord, prev, is_clean)
                         {
-                            self.l0_supply_chunks.insert(coord, prev);
-                        } else {
-                            dropped_chunks.push(prev);
+                            dropped_chunks.push(drop_me);
                         }
                     }
-                    if !self.supply_refcounts.contains_key(&coord) {
+                    if !self.residency.has_supply_ref(coord) {
                         self.in_flight_gen.remove(&coord);
                         self.priority_gen.remove(&coord);
                     }
@@ -228,7 +226,7 @@ impl WorldStreamer {
                     // 若在 poll() 前相机折返使其重回 desired，仍须继续完成最新内容刷新。
                     self.insert_stale_delivered(lod);
                 } else {
-                    self.lod_overlay.clear_refresh(lod);
+                    self.residency.clear_lod_refresh(lod);
                 }
             }
         }
@@ -250,17 +248,15 @@ impl WorldStreamer {
                     continue;
                 }
                 if let Some(prev) = self.remove_chunk(coord) {
-                    if self.supply_refcounts.contains_key(&coord)
-                        && !self.vdb_present.contains(&coord)
-                        && !self.is_chunk_faulted(coord)
-                        && self.clean_uniform_baseline_chunk(coord).is_none()
+                    let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
+                    if let Some(drop_me) =
+                        self.residency
+                            .insert_supply_after_remove(coord, prev, is_clean)
                     {
-                        self.l0_supply_chunks.insert(coord, prev);
-                    } else {
-                        dropped_chunks.push(prev);
+                        dropped_chunks.push(drop_me);
                     }
                 }
-                if !self.supply_refcounts.contains_key(&coord) {
+                if !self.residency.has_supply_ref(coord) {
                     self.in_flight_gen.remove(&coord);
                     self.priority_gen.remove(&coord);
                 }
@@ -273,10 +269,6 @@ impl WorldStreamer {
 
         if !dropped_chunks.is_empty() {
             streamer_pool().spawn(move || drop(dropped_chunks));
-        }
-        if let Some(storage) = self.storage.as_deref() {
-            self.last_evict_flushed_seq = storage.flushed_seq();
-            self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
         }
         self.evict_persisted_cold_vdb();
 
@@ -307,23 +299,17 @@ impl WorldStreamer {
         let mut pending_gen = std::mem::take(&mut self.pending_gen);
         pending_gen.retain_mut(|(prio, dist2, coord)| {
             let c = *coord;
-            let keep = if self.chunks.contains_key(&c)
+            let keep = if self.residency.has_chunk(c)
                 || self.in_flight_gen.contains_key(&c)
-                || self.faulted_chunks.contains_key(&c)
-                || self
-                    .storage
-                    .as_deref()
-                    .is_some_and(|s| s.is_chunk_faulted(c))
+                || self.residency.is_chunk_faulted(c)
             {
                 false
             } else {
                 let need_visual =
                     self.lod_tree.contains_l0(c) && !self.is_l0_deep_interior_pruned(c);
-                let need_supply = self.supply_refcounts.contains_key(&c);
+                let need_supply = self.residency.has_supply_ref(c);
                 need_visual
-                    || (need_supply
-                        && !self.vdb_present.contains(&c)
-                        && !self.l0_supply_chunks.contains_key(&c))
+                    || (need_supply && !self.residency.has_l0_data_excluding_baseline(c))
             };
             if keep {
                 *prio = self.priority_gen.contains(&c);
@@ -358,7 +344,7 @@ impl WorldStreamer {
         });
         self.pending_lod = pending_lod;
         for lod in clear_refreshes {
-            self.lod_overlay.clear_refresh(lod);
+            self.residency.clear_lod_refresh(lod);
         }
 
         for &lod in &diff.added {
@@ -382,19 +368,16 @@ impl WorldStreamer {
                     continue;
                 }
 
-                if !self.chunks.contains_key(&coord)
-                    && let Some(supply) = self.l0_supply_chunks.remove(&coord)
+                if !self.residency.has_chunk(coord)
+                    && let Some(supply) = self.residency.take_supply_chunk(coord)
                 {
                     if self.maybe_fold_loaded_uniform_dirty(coord, &supply) {
                         target = self.desired_delivery_key(lod);
                         if matches!(target, DeliveryKey::L0Pruned { .. }) {
-                            if self.supply_refcounts.contains_key(&coord)
-                                && !self.vdb_present.contains(&coord)
-                                && !self.is_chunk_faulted(coord)
-                                && self.clean_uniform_baseline_chunk(coord).is_none()
-                            {
-                                self.l0_supply_chunks.insert(coord, supply);
-                            }
+                            let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
+                            let _ =
+                                self.residency
+                                    .insert_supply_after_remove(coord, supply, is_clean);
                             self.wake_waiting_l0_meshes_for_data(coord);
                             continue;
                         }
@@ -415,7 +398,7 @@ impl WorldStreamer {
                         }
                     }
                     DeliveryKey::L0MacroShell { field_mode } => {
-                        if !self.chunks.contains_key(&coord) {
+                        if !self.residency.has_chunk(coord) {
                             self.enqueue_gen(coord, false);
                         }
                         if self.is_delivered_or_staged_matching(lod, target) {
@@ -436,7 +419,7 @@ impl WorldStreamer {
                         self.ready_mesh.insert(coord);
                     }
                     DeliveryKey::L0Full { .. } => {
-                        if !self.chunks.contains_key(&coord) {
+                        if !self.residency.has_chunk(coord) {
                             self.enqueue_gen(coord, false);
                         }
                         if self.is_delivered_or_staged_matching(lod, target) {
@@ -460,7 +443,7 @@ impl WorldStreamer {
                         );
                     }
                     DeliveryKey::L0FaultDegraded { .. } => {
-                        if !self.chunks.contains_key(&coord) {
+                        if !self.residency.has_chunk(coord) {
                             self.enqueue_gen(coord, false);
                         }
                         if self.is_delivered_or_staged_matching(lod, target)
@@ -670,13 +653,11 @@ impl WorldStreamer {
                 self.cancel_l0_mesh(coord);
                 self.in_flight_mesh.remove(&coord);
                 self.release_visual_full_l0_slot(coord);
-                if let Some(prev) = self.remove_chunk(coord)
-                    && self.supply_refcounts.contains_key(&coord)
-                    && !self.vdb_present.contains(&coord)
-                    && !self.is_chunk_faulted(coord)
-                    && self.clean_uniform_baseline_chunk(coord).is_none()
-                {
-                    self.l0_supply_chunks.insert(coord, prev);
+                if let Some(prev) = self.remove_chunk(coord) {
+                    let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
+                    let _ = self
+                        .residency
+                        .insert_supply_after_remove(coord, prev, is_clean);
                 }
             }
             if need_stage {
@@ -688,7 +669,7 @@ impl WorldStreamer {
 
         if was_pruned {
             self.staged_meshes.remove(&lod);
-            if !self.chunks.contains_key(&coord) {
+            if !self.residency.has_chunk(coord) {
                 self.enqueue_gen(coord, false);
             }
         }
@@ -712,7 +693,7 @@ impl WorldStreamer {
 
         match target {
             DeliveryKey::L0MacroShell { field_mode } => {
-                if !self.chunks.contains_key(&coord) {
+                if !self.residency.has_chunk(coord) {
                     self.enqueue_gen(coord, false);
                 }
                 if let Some(geom) = self.mesh_cache.get_l0_shell(coord, field_mode) {
@@ -729,7 +710,7 @@ impl WorldStreamer {
                 }
             }
             DeliveryKey::L0Full { .. } => {
-                if !self.chunks.contains_key(&coord) {
+                if !self.residency.has_chunk(coord) {
                     self.enqueue_gen(coord, false);
                 }
                 if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
@@ -749,7 +730,7 @@ impl WorldStreamer {
                 }
             }
             DeliveryKey::L0FaultDegraded { .. } => {
-                if !self.chunks.contains_key(&coord) && !self.is_chunk_faulted(coord) {
+                if !self.residency.has_chunk(coord) && !self.is_chunk_faulted(coord) {
                     self.enqueue_gen(coord, false);
                 }
             }

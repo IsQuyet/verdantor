@@ -82,7 +82,7 @@ impl WorldStreamer {
                         && (self
                             .staged_key(lod)
                             .is_some_and(DeliveryKey::is_l0_fault_degraded)
-                            || (self.chunks.contains_key(&lod.coord)
+                            || (self.residency.has_chunk(lod.coord)
                                 && (self.hysteresis_l0.contains(&lod.coord)
                                     || self.find_desired_ancestor(lod).is_some())
                                 && self.is_staged_current(lod)))
@@ -108,7 +108,7 @@ impl WorldStreamer {
                         } else if !self.is_in_flight_key_current(lod) {
                             let prio = self.physics.has_demand(lod.coord);
                             let mut need_sort = false;
-                            if !self.chunks.contains_key(&lod.coord) {
+                            if !self.residency.has_chunk(lod.coord) {
                                 need_sort |= self.enqueue_gen(lod.coord, prio);
                             }
                             if target.is_l0_macro_shell() {
@@ -210,8 +210,8 @@ impl WorldStreamer {
                         );
                         if lod.level > 0 {
                             if let Some(content_rev) = staged.key.coarse_content_rev() {
-                                self.lod_overlay
-                                    .complete_refresh_if_matches(lod, content_rev);
+                                self.residency
+                                    .complete_lod_refresh_if_matches(lod, content_rev);
                             }
                             self.on_lod_refresh_completed(lod);
                         }
@@ -689,17 +689,15 @@ impl WorldStreamer {
     fn is_node_guaranteed_surface_free(&self, node: LodCoord) -> bool {
         if node.level == 0
             || self.delivered_non_empty(node)
-            || self.lod_overlay.has_refresh(node)
-            || self.lod_overlay.has_dirty_in_node(node)
+            || self.residency.lod_overlay().has_refresh(node)
+            || self.residency.lod_overlay().has_dirty_in_node(node)
         {
             return false;
         }
-        if let Some(storage) = self.storage.as_deref()
-            && storage.faulted_seq() != self.last_synced_storage_fault_seq
-        {
+        if self.residency.has_unsynced_storage_faults() {
             return false;
         }
-        if !self.faulted_chunks.is_empty() {
+        if !self.residency.faulted_is_empty() {
             let step = 1_i128 << node.level;
             let margin_neg = (2 * step + 31) / 32;
             let margin_pos = (step + 31) / 32;
@@ -748,7 +746,7 @@ impl WorldStreamer {
         if self.remove_delivered(anc).is_some() {
             self.release_unloaded_l0(anc);
             if anc.level > 0 {
-                self.lod_overlay.clear_refresh(anc);
+                self.residency.clear_lod_refresh(anc);
             }
             unload.push(anc);
         }
@@ -773,8 +771,8 @@ impl WorldStreamer {
                 );
                 if lod.level > 0 {
                     if let Some(content_rev) = staged.key.coarse_content_rev() {
-                        self.lod_overlay
-                            .complete_refresh_if_matches(lod, content_rev);
+                        self.residency
+                            .complete_lod_refresh_if_matches(lod, content_rev);
                     }
                     self.on_lod_refresh_completed(lod);
                 }
@@ -816,7 +814,7 @@ impl WorldStreamer {
             if self.remove_delivered(d).is_some() {
                 self.release_unloaded_l0(d);
                 if d.level > 0 {
-                    self.lod_overlay.clear_refresh(d);
+                    self.residency.clear_lod_refresh(d);
                 }
                 unload.push(d);
             }
@@ -846,7 +844,7 @@ impl WorldStreamer {
     fn push_mesh_unloaded_event(&mut self, lod: LodCoord, events: &mut Vec<WorldEvent>) {
         self.release_unloaded_l0(lod);
         if lod.level > 0 {
-            self.lod_overlay.clear_refresh(lod);
+            self.residency.clear_lod_refresh(lod);
         }
         events.push(WorldEvent::MeshUnloaded(lod));
     }
@@ -898,9 +896,9 @@ impl WorldStreamer {
                     );
                 };
                 assert!(
-                    content_rev <= self.lod_overlay.content_rev(lod),
+                    content_rev <= self.residency.lod_overlay().content_rev(lod),
                     "delivered[{lvl}] 节点 {coord:?} 的 content_rev({content_rev}) 不得超前于权威代次({})",
-                    self.lod_overlay.content_rev(lod)
+                    self.residency.lod_overlay().content_rev(lod)
                 );
             }
         }

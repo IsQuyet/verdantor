@@ -432,7 +432,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
             .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
             .find(|&c| streamer.physics.l0_geometry_is_non_empty(c))
             .expect("应存在进入 stale_delivered 的完整非空 L0 块");
-        assert!(!streamer.chunks.contains_key(&candidate));
+        assert!(!streamer.residency.has_chunk(candidate));
 
         assert_eq!(
             streamer.retain_l0_collision(candidate),
@@ -510,7 +510,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
 
         // 折返命中 LRU（旧几何已暂存入 staged_meshes，但尚未 poll 且 chunks 无 target）。
         streamer.update_focus(target, 1);
-        assert!(!streamer.chunks.contains_key(&target));
+        assert!(!streamer.residency.has_chunk(target));
         assert!(
             streamer
                 .staged_meshes
@@ -572,7 +572,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         assert!(s2.mesh_cache.contains_l0(target));
 
         s2.update_focus(target, 1);
-        assert!(!s2.chunks.contains_key(&target));
+        assert!(!s2.residency.has_chunk(target));
         assert!(
             s2.staged_meshes
                 .get(&target_lod)
@@ -582,7 +582,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         // 在 +X 邻块 (1, 0, 0) 的 x=0 (world x=32) 放砖，跨界使 target 表面输入失效。
         let border_nb_v = WorldVoxel::new(32, 28, 16);
         let _ = s2.commit_vdb_edits(&[(border_nb_v, brick_sample)]).unwrap();
-        assert!(!s2.chunks.contains_key(&target));
+        assert!(!s2.residency.has_chunk(target));
         assert!(s2.shared_l0_geometry(target).is_none());
         assert_eq!(
             s2.chunk_collision_readiness(target),
@@ -637,7 +637,7 @@ fn stale_unload_and_cold_edit_before_poll_never_revives_slot_or_collider() {
     // 1. 相机远移卸载 target（尚未 poll() 消费卸载事件，无物理保活）。
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
     assert!(!streamer.is_l0_collision_retained(target));
-    assert!(!streamer.chunks.contains_key(&target));
+    assert!(!streamer.residency.has_chunk(target));
     assert!(streamer.stale_delivered.contains(&target_lod));
 
     // 2. 在卸载尚未经 poll() 发出前对已离开视距的 target 执行冷编辑：
@@ -714,13 +714,13 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    assert!(streamer.chunks.contains_key(&target));
+    assert!(streamer.residency.has_chunk(target));
     assert!(
         streamer.ready_mesh.contains(&target),
         "max_mesh=0 且全部 27 邻块生成完毕后，target 必须滞留在 ready_mesh 待派发"
     );
     assert!(
-        !streamer.active_dirty_l0.contains(&target),
+        !streamer.residency.is_active_dirty(target),
         "首次编辑前 target 尚未进入 active_dirty_l0"
     );
     // 占满视觉背压下的物理保底槽，使 retain_l0_collision(target) 在编辑前保持滞留 ready_mesh，
@@ -763,7 +763,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     let outcome = streamer.edit_block([16, 28, 16], brick);
     assert_eq!(outcome.modified_voxels, 1);
     assert!(
-        streamer.active_dirty_l0.contains(&target),
+        streamer.residency.is_active_dirty(target),
         "首次编辑后应写入 active_dirty_l0 并触发 coverage_changed"
     );
     assert!(
@@ -858,7 +858,7 @@ fn retained_stale_delivered_cold_edit_and_immediate_foldback_emits_fresh_visual_
         .copied()
         .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
         .find(|&c| {
-            !streamer.chunks.contains_key(&c)
+            !streamer.residency.has_chunk(c)
                 && streamer.delivered[0].contains_key(&c)
                 && streamer.physics.l0_geometry_is_non_empty(c)
         })

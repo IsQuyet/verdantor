@@ -37,14 +37,14 @@ impl WorldStreamer {
                 let had_visual = (self.lod_tree.contains_l0(coord)
                     || self.hysteresis_l0.contains(&coord))
                     && !self.is_l0_deep_interior_pruned(coord);
-                let had_supply = self.supply_refcounts.contains_key(&coord);
+                let had_supply = self.residency.has_supply_ref(coord);
                 if !had_visual && !had_supply {
                     return;
                 }
 
                 // 防止在途旧基线生成结果覆写已在 VDB 权威目录生效的写入或撤销。
-                let (auth_data, vdb_override) = if self.vdb_present.contains(&coord) {
-                    (Arc::new(self.vdb.get_chunk32(coord)), true)
+                let (auth_data, vdb_override) = if self.residency.vdb_contains(coord) {
+                    (Arc::new(self.residency.vdb_get_chunk32(coord)), true)
                 } else {
                     (data, false)
                 };
@@ -54,7 +54,7 @@ impl WorldStreamer {
                 let keep_visual = (self.lod_tree.contains_l0(coord)
                     || self.hysteresis_l0.contains(&coord))
                     && !self.is_l0_deep_interior_pruned(coord);
-                let keep_supply = self.supply_refcounts.contains_key(&coord);
+                let keep_supply = self.residency.has_supply_ref(coord);
 
                 if keep_visual {
                     let auth_summary = if vdb_override {
@@ -66,12 +66,10 @@ impl WorldStreamer {
                     };
                     let _ = self.install_loaded_l0_chunk_folded(coord, auth_data, auth_summary);
                 } else {
-                    if keep_supply
-                        && !self.vdb_present.contains(&coord)
-                        && !self.chunks.contains_key(&coord)
-                        && self.clean_uniform_baseline_chunk(coord).is_none()
-                    {
-                        self.l0_supply_chunks.insert(coord, auth_data);
+                    if keep_supply {
+                        let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
+                        self.residency
+                            .insert_supply_if_needed(coord, auth_data, is_clean);
                     }
                     self.wake_waiting_l0_meshes_for_data(coord);
                 }
@@ -108,7 +106,10 @@ impl WorldStreamer {
                     let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                     if !self.is_chunk_faulted(coord)
                         && self.neighborhood_faulted_mask(coord) == 0
-                        && !self.lod_overlay.has_dirty_in_l0_neighborhood(coord)
+                        && !self
+                            .residency
+                            .lod_overlay()
+                            .has_dirty_in_l0_neighborhood(coord)
                     {
                         self.mesh_cache
                             .insert_l0_shell(coord, field_mode, Arc::clone(&geom));
@@ -246,7 +247,7 @@ impl WorldStreamer {
                     self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
                     self.stage_center_faulted_l0(fc);
                 }
-                if job_content_rev != self.lod_overlay.content_rev(coord) {
+                if job_content_rev != self.residency.lod_overlay().content_rev(coord) {
                     if self.is_desired(coord) {
                         self.enqueue_pending_lod(coord, self.focus_chunk, true);
                     }
@@ -259,7 +260,7 @@ impl WorldStreamer {
                 }
                 if !self.is_desired(coord) {
                     if !self.is_delivered(coord) {
-                        self.lod_overlay.clear_refresh(coord);
+                        self.residency.clear_lod_refresh(coord);
                     }
                     return;
                 }
@@ -298,7 +299,7 @@ impl WorldStreamer {
         else {
             unreachable!("enqueue_or_stage_cached_lod 仅用于粗节点");
         };
-        if !self.lod_overlay.has_refresh(lod)
+        if !self.residency.lod_overlay().has_refresh(lod)
             && let Some(geom) = self.mesh_cache.get_in_mode(lod, spec, field_mode)
         {
             self.stage_node(lod, target, geom);
@@ -322,8 +323,8 @@ impl WorldStreamer {
         if lod.level > 0
             && let Some(content_rev) = key.coarse_content_rev()
         {
-            self.lod_overlay
-                .complete_refresh_if_matches(lod, content_rev);
+            self.residency
+                .complete_lod_refresh_if_matches(lod, content_rev);
         }
         events.push(WorldEvent::MeshReady {
             coord: lod,
@@ -359,7 +360,7 @@ impl WorldStreamer {
                 break;
             };
             if self.is_chunk_faulted(coord) {
-                if !self.faulted_chunks.contains_key(&coord) {
+                if !self.residency.is_local_chunk_faulted(coord) {
                     let _ = self.sync_storage_faults();
                 }
                 self.priority_gen.remove(&coord);
@@ -368,9 +369,9 @@ impl WorldStreamer {
             let need_visual = self.view.is_some()
                 && (self.lod_tree.contains_l0(coord) || self.hysteresis_l0.contains(&coord))
                 && !self.is_l0_deep_interior_pruned(coord);
-            let need_supply = self.supply_refcounts.contains_key(&coord);
+            let need_supply = self.residency.has_supply_ref(coord);
             if (!need_visual && !need_supply)
-                || self.chunks.contains_key(&coord)
+                || self.residency.has_chunk(coord)
                 || self.in_flight_gen.contains_key(&coord)
             {
                 self.priority_gen.remove(&coord);
@@ -381,10 +382,10 @@ impl WorldStreamer {
                 self.wake_waiting_l0_meshes_for_data(coord);
                 continue;
             }
-            if self.vdb_present.contains(&coord) {
+            if self.residency.vdb_contains(coord) {
                 self.priority_gen.remove(&coord);
                 if need_visual {
-                    let data = Arc::new(self.vdb.get_chunk32(coord));
+                    let data = Arc::new(self.residency.vdb_get_chunk32(coord));
                     let summary = ChunkLightSummary::extract(&data, &self.content);
                     self.install_loaded_l0_chunk(coord, data, summary);
                 } else {
@@ -396,7 +397,7 @@ impl WorldStreamer {
             let ticket = self.next_ticket;
             self.in_flight_gen.insert(coord, ticket);
             let generator = self.generator;
-            let storage = self.storage.clone();
+            let storage = self.residency.storage_clone();
             let content = need_visual.then(|| Arc::clone(&self.content));
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
@@ -761,8 +762,8 @@ impl WorldStreamer {
             else {
                 unreachable!("pending_lod 仅包含粗节点");
             };
-            if !self.lod_overlay.has_refresh(coord)
-                && !self.lod_overlay.has_dirty_in_node(coord)
+            if !self.residency.lod_overlay().has_refresh(coord)
+                && !self.residency.lod_overlay().has_dirty_in_node(coord)
                 && !self
                     .classify_lod_node_cached(coord, field_mode)
                     .may_have_surface()
@@ -789,9 +790,7 @@ impl WorldStreamer {
             self.next_lod_prefer_coarsen = !is_coarsening;
             dispatched_lod += 1;
             let generator = self.generator;
-            let overlay_job = self
-                .lod_overlay
-                .prepare_lod_job(coord, self.storage.as_ref());
+            let overlay_job = self.residency.prepare_lod_job(coord);
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
                 let (geometry, faulted) = GEN_SCRATCH.with(|gen_cell| {

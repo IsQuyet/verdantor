@@ -142,7 +142,7 @@ fn sync_edit_preempting_in_flight_fault_chunk_wakes_waiting_neighbors_and_conver
     streamer.update_focus(good_coord, 1);
     streamer.clear_pending_gen();
     streamer.in_flight_gen.clear();
-    for c in streamer.l0_mesh_closures.clone() {
+    for c in streamer.residency.clone_l0_mesh_closures_for_test() {
         streamer.cancel_l0_mesh(c);
     }
 
@@ -487,7 +487,7 @@ fn in_flight_gen_never_overwrites_vdb_edit_or_undo() {
     streamer.next_ticket += 1;
     let stale_ticket = streamer.next_ticket;
     streamer.in_flight_gen.insert(target_cc, stale_ticket);
-    let stale_edited = Arc::new(streamer.vdb.get_chunk32(target_cc));
+    let stale_edited = Arc::new(streamer.residency.vdb_get_chunk32(target_cc));
     let stale_summary = ChunkLightSummary::extract(&stale_edited, &streamer.content);
     let _ = streamer.done_tx.send(WorkerDone::Gen {
         coord: target_cc,
@@ -533,10 +533,10 @@ fn vdb_commit_and_undo_return_explicit_chunk_fault_errors_without_fabrication() 
     streamer.flush_storage().unwrap();
     // 令该块成为已落盘冷块并从内存 VDB 驱逐，随后模拟底层故障块。
     streamer.evict_persisted_cold_vdb();
-    assert!(!streamer.vdb_present.contains(&target_cc));
+    assert!(!streamer.residency.vdb_contains(target_cc));
     streamer
-        .faulted_chunks
-        .insert(target_cc, "simulated disk crc failure".to_owned());
+        .residency
+        .insert_fault_for_test(target_cc, "simulated disk crc failure".to_owned());
 
     // 1. commit_vdb_edits 遇故障块必须返回显式 ChunkFaultError，严禁静默返回 Ok(空提交)。
     let commit_err = streamer
@@ -610,8 +610,8 @@ fn persisted_evicted_cold_neighbor_matches_resident_geometry_and_culls_seam_bric
             WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
         r.update_focus(hot_a, 1);
         let _ = wait_idle(&mut r);
-        assert!(r.chunks.contains_key(&hot_a));
-        assert!(r.chunks.contains_key(&cold_b));
+        assert!(r.residency.has_chunk(hot_a));
+        assert!(r.residency.has_chunk(cold_b));
         let _ = r
             .commit_vdb_edits(&[
                 (WorldVoxel::new(64, 28, 16), brick_sample),
@@ -656,10 +656,10 @@ fn persisted_evicted_cold_neighbor_matches_resident_geometry_and_culls_seam_bric
     streamer.update_focus(center, 1);
     ev.clear();
     streamer.wait_until_idle(&mut ev);
-    assert!(streamer.chunks.contains_key(&hot_a));
-    assert!(!streamer.chunks.contains_key(&cold_b));
+    assert!(streamer.residency.has_chunk(hot_a));
+    assert!(!streamer.residency.has_chunk(cold_b));
     assert!(
-        !streamer.vdb_present.contains(&cold_b),
+        !streamer.residency.vdb_contains(cold_b),
         "已落盘邻居 B 必须已从内存 VDB 淘汰进入纯冷盘状态"
     );
 
@@ -854,7 +854,7 @@ fn readonly_cold_sample_fault_while_pending_gen_converges_closure_and_reports_fa
         "bad 应尚在 pending_gen 中等待加载"
     );
     assert!(
-        !streamer.faulted_chunks.contains_key(&bad),
+        !streamer.residency.is_local_chunk_faulted(bad),
         "调用只读冷查询前 streamer 尚未感知 bad 损坏"
     );
 
@@ -875,10 +875,10 @@ fn readonly_cold_sample_fault_while_pending_gen_converges_closure_and_reports_fa
     assert!(streamer.pending_gen_set.is_empty());
     assert!(streamer.needs_mesh.is_empty());
     assert!(streamer.ready_mesh.is_empty());
-    assert!(streamer.l0_mesh_closures.is_empty());
-    assert!(streamer.supply_refcounts.is_empty());
-    assert!(streamer.l0_supply_chunks.is_empty());
-    assert!(streamer.faulted_chunks.contains_key(&bad));
+    assert!(streamer.residency.l0_mesh_closures_is_empty());
+    assert!(streamer.residency.supply_refcounts_is_empty());
+    assert!(streamer.residency.supply_is_empty());
+    assert!(streamer.residency.is_local_chunk_faulted(bad));
     assert!(streamer.is_chunk_faulted(bad));
     assert_eq!(
         streamer.chunk_collision_readiness(bad),
@@ -928,7 +928,7 @@ fn sync_vdb_edit_touching_unloaded_retained_corrupt_neighbor_faults_without_pani
 
     // 首次 poll 前唯一生成槽已被更近的 focus=(0,0,0) 占住，对视觉需求内的坏块 A 保活仍应为 Loading。
     assert!(streamer.is_desired_l0(bad_a));
-    assert!(!streamer.chunks.contains_key(&bad_a));
+    assert!(!streamer.residency.has_chunk(bad_a));
     assert_eq!(
         streamer.retain_l0_collision(bad_a),
         AabbCollisionReadiness::Loading,
@@ -959,9 +959,9 @@ fn sync_vdb_edit_touching_unloaded_retained_corrupt_neighbor_faults_without_pani
     assert!(streamer.pending_gen_set.is_empty());
     assert!(streamer.needs_mesh.is_empty());
     assert!(streamer.ready_mesh.is_empty());
-    assert!(streamer.l0_mesh_closures.is_empty());
-    assert!(streamer.supply_refcounts.is_empty());
-    assert!(streamer.l0_supply_chunks.is_empty());
+    assert!(streamer.residency.l0_mesh_closures_is_empty());
+    assert!(streamer.residency.supply_refcounts_is_empty());
+    assert!(streamer.residency.supply_is_empty());
     assert_eq!(
         streamer.chunk_collision_readiness(bad_a),
         AabbCollisionReadiness::Faulted,
@@ -1267,30 +1267,26 @@ fn poisoned_storage_forbids_cold_eviction_and_never_reverts_to_old_disk_a() {
     // 3. 移远视角触发 remove_chunk 与显式冷淘汰入口，内存版本 B 必须原样保留在 VDB 与 LodOverlay 中。
     streamer.update_focus(ChunkCoord::new(40, 0, 40), 1);
     let _ = wait_idle(&mut streamer);
-    streamer
-        .lod_overlay
-        .evict_persisted_cold(&streamer.chunks, &storage);
+    streamer.residency.evict_persisted_cold_for_test(&storage);
     streamer.evict_persisted_cold_vdb();
 
-    assert!(!streamer.chunks.contains_key(&c0));
-    assert!(!streamer.chunks.contains_key(&sky_cc));
-    assert!(streamer.vdb_present.contains(&c0));
-    assert!(streamer.vdb_cold_retained.contains(&c0));
-    assert!(streamer.vdb_present.contains(&sky_cc));
-    assert!(streamer.vdb_cold_retained.contains(&sky_cc));
+    assert!(!streamer.residency.has_chunk(c0));
+    assert!(!streamer.residency.has_chunk(sky_cc));
+    assert!(streamer.residency.vdb_contains(c0));
+    assert!(streamer.residency.is_vdb_cold_retained(c0));
+    assert!(streamer.residency.vdb_contains(sky_cc));
+    assert!(streamer.residency.is_vdb_cold_retained(sky_cc));
     assert_eq!(
-        streamer.vdb.get_voxel(vox_b[0], vox_b[1], vox_b[2]).block,
+        streamer.residency.vdb_get_voxel(vox_b).block,
         wood
     );
     assert_eq!(
-        streamer
-            .vdb
-            .get_voxel(sky_vox[0], sky_vox[1], sky_vox[2])
-            .block,
+        streamer.residency.vdb_get_voxel(sky_vox).block,
         crate::BLOCK_AIR
     );
     let cached_c0 = streamer
-        .lod_overlay
+        .residency
+        .lod_overlay()
         .get_cached_chunk(c0)
         .expect("poisoned storage must retain version B in LodOverlay cache");
     assert_eq!(
@@ -1300,7 +1296,8 @@ fn poisoned_storage_forbids_cold_eviction_and_never_reverts_to_old_disk_a() {
         wood
     );
     let overlay_job = streamer
-        .lod_overlay
+        .residency
+        .lod_overlay()
         .prepare_lod_job(LodCoord::new(1, ChunkCoord::new(0, 0, 0)), Some(&storage))
         .expect("c0 overlay job must remain active");
     let mut overlay_geom = SurfaceGeometry::default();
@@ -1577,10 +1574,10 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
     ] {
         let (_dir, storage, mut streamer) = setup(tag);
         let cc = ChunkCoord::from_world_voxel(target_v.x, target_v.y, target_v.z);
-        assert_eq!(!streamer.chunks.contains_key(&cc), is_cold);
+        assert_eq!(!streamer.residency.has_chunk(cc), is_cold);
         let vdb_gen_before = streamer.vdb().generation();
-        let was_vdb_present = streamer.vdb_present.contains(&cc);
-        let was_vdb_cold = streamer.vdb_cold_retained.contains(&cc);
+        let was_vdb_present = streamer.residency.vdb_contains(cc);
+        let was_vdb_cold = streamer.residency.is_vdb_cold_retained(cc);
         let chunk_before = streamer.sample_chunk(cc).unwrap();
         let ray_before = streamer
             .collider()
@@ -1595,8 +1592,8 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
         assert!(storage.is_poisoned());
         assert_eq!(storage.pending_dirty_count(), pending_before);
         assert_eq!(streamer.vdb().generation(), vdb_gen_before);
-        assert_eq!(streamer.vdb_present.contains(&cc), was_vdb_present);
-        assert_eq!(streamer.vdb_cold_retained.contains(&cc), was_vdb_cold);
+        assert_eq!(streamer.residency.vdb_contains(cc), was_vdb_present);
+        assert_eq!(streamer.residency.is_vdb_cold_retained(cc), was_vdb_cold);
         assert_eq!(
             streamer
                 .sample_voxel([target_v.x, target_v.y, target_v.z])
@@ -1630,9 +1627,9 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
         streamer.flush_storage().expect("flush seed undo edit");
         if tag == "gate_undo_cold" {
             streamer.evict_persisted_cold_vdb();
-            assert!(!streamer.chunks.contains_key(&cc));
+            assert!(!streamer.residency.has_chunk(cc));
             assert!(
-                !streamer.vdb_present.contains(&cc),
+                !streamer.residency.vdb_contains(cc),
                 "冷撤销测试前必须真实从内存 VDB 淘汰，确保走未物化冷页 fallback 路径"
             );
         }
@@ -1643,11 +1640,11 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
                 .block,
             wood
         );
-        let was_vdb_present = streamer.vdb_present.contains(&cc);
-        let was_vdb_cold = streamer.vdb_cold_retained.contains(&cc);
+        let was_vdb_present = streamer.residency.vdb_contains(cc);
+        let was_vdb_cold = streamer.residency.is_vdb_cold_retained(cc);
         let vdb_gen_before = streamer.vdb().generation();
         let chunk_before = streamer.sample_chunk(cc).unwrap();
-        let hot_before = streamer.chunks.get(&cc).map(|c| c.as_ref().clone());
+        let hot_before = streamer.residency.chunk(cc).map(|c| c.as_ref().clone());
 
         arm_poison_at_gate(&storage, poison_seed_cc, Arc::clone(&poison_seed_chunk));
         let err = streamer
@@ -1660,8 +1657,8 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
         assert!(storage.is_poisoned());
         assert_eq!(storage.pending_dirty_count(), 0);
         assert_eq!(streamer.vdb().generation(), vdb_gen_before);
-        assert_eq!(streamer.vdb_present.contains(&cc), was_vdb_present);
-        assert_eq!(streamer.vdb_cold_retained.contains(&cc), was_vdb_cold);
+        assert_eq!(streamer.residency.vdb_contains(cc), was_vdb_present);
+        assert_eq!(streamer.residency.is_vdb_cold_retained(cc), was_vdb_cold);
         assert_eq!(
             streamer
                 .sample_voxel([target_v.x, target_v.y, target_v.z])
@@ -1674,7 +1671,7 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
             &chunk_before
         ));
         if let Some(prev_hot) = hot_before {
-            assert!(same_chunk(streamer.chunks.get(&cc).unwrap(), &prev_hot));
+            assert!(same_chunk(streamer.residency.chunk(cc).unwrap(), &prev_hot));
         }
         streamer.shutdown_discard();
     }
@@ -1733,7 +1730,7 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
             &streamer.sample_chunk(cc).unwrap(),
             &chunk_before
         ));
-        assert!(same_chunk(streamer.chunks.get(&cc).unwrap(), &chunk_before));
+        assert!(same_chunk(streamer.residency.chunk(cc).unwrap(), &chunk_before));
         assert_eq!(
             streamer
                 .collider()
@@ -1899,14 +1896,14 @@ fn concurrent_fault_at_enqueue_gate_rejects_whole_batch_without_ok_or_revert() {
         assert_eq!(storage.pending_dirty_count(), 0);
         assert!(streamer.is_chunk_faulted(x_cc));
         assert!(!streamer.is_chunk_faulted(y_cc));
-        assert!(!streamer.vdb_present.contains(&x_cc));
-        assert!(!streamer.chunks.contains_key(&x_cc));
+        assert!(!streamer.residency.vdb_contains(x_cc));
+        assert!(!streamer.residency.has_chunk(x_cc));
         assert!(streamer.sample_voxel([vox_x.x, vox_x.y, vox_x.z]).is_none());
         assert_eq!(streamer.vdb().generation(), vdb_gen_before + 1);
         assert!(same_chunk(&streamer.sample_chunk(y_cc).unwrap(), &y_chunk));
-        assert!(same_chunk(streamer.chunks.get(&y_cc).unwrap(), &y_chunk));
+        assert!(same_chunk(streamer.residency.chunk(y_cc).unwrap(), &y_chunk));
         assert_eq!(
-            streamer.vdb.get_voxel(vox_y.x, vox_y.y, vox_y.z).block,
+            streamer.residency.vdb_get_voxel([vox_y.x, vox_y.y, vox_y.z]).block,
             brick
         );
         assert_eq!(
@@ -1972,14 +1969,14 @@ fn concurrent_fault_at_enqueue_gate_rejects_whole_batch_without_ok_or_revert() {
         assert_eq!(storage.pending_dirty_count(), 0);
         assert!(streamer.is_chunk_faulted(x_cc));
         assert!(!streamer.is_chunk_faulted(y_cc));
-        assert!(!streamer.vdb_present.contains(&x_cc));
-        assert!(!streamer.chunks.contains_key(&x_cc));
+        assert!(!streamer.residency.vdb_contains(x_cc));
+        assert!(!streamer.residency.has_chunk(x_cc));
         assert!(streamer.sample_voxel([vox_x.x, vox_x.y, vox_x.z]).is_none());
         assert_eq!(streamer.vdb().generation(), vdb_gen_before + 1);
         assert!(same_chunk(&streamer.sample_chunk(y_cc).unwrap(), &y_before));
-        assert!(same_chunk(streamer.chunks.get(&y_cc).unwrap(), &y_before));
+        assert!(same_chunk(streamer.residency.chunk(y_cc).unwrap(), &y_before));
         assert_eq!(
-            streamer.vdb.get_voxel(vox_y.x, vox_y.y, vox_y.z).block,
+            streamer.residency.vdb_get_voxel([vox_y.x, vox_y.y, vox_y.z]).block,
             wood
         );
         // 移远并冷淘汰 Y 后折返，确认 Y 与磁盘一致保留版本 B (wood)，绝不发生半批分裂或回退。
@@ -2118,16 +2115,15 @@ fn unreconciled_async_batch_drop_never_evicts_healthy_sibling_back_to_old_disk_a
         // 移远并显式冷淘汰，再折返点查：内存新版 B (wood) 必须原样保留而绝不退回旧盘 A。
         streamer.update_focus(ChunkCoord::new(40, 0, 40), 1);
         let _ = wait_idle(&mut streamer);
-        streamer
-            .lod_overlay
-            .evict_persisted_cold(&streamer.chunks, &storage);
+        streamer.residency.evict_persisted_cold_for_test(&storage);
         streamer.evict_persisted_cold_vdb();
-        assert!(!streamer.chunks.contains_key(&y_cc));
-        assert!(streamer.vdb_present.contains(&y_cc));
-        assert!(streamer.vdb_cold_retained.contains(&y_cc));
+        assert!(!streamer.residency.has_chunk(y_cc));
+        assert!(streamer.residency.vdb_contains(y_cc));
+        assert!(streamer.residency.is_vdb_cold_retained(y_cc));
         assert_eq!(
             streamer
-                .lod_overlay
+                .residency
+                .lod_overlay()
                 .get_cached_chunk(y_cc)
                 .expect("unreconciled Y must remain in LodOverlay cache")
                 .get(LocalPos::from_world_voxel(vox_y.x, vox_y.y, vox_y.z).index())
@@ -2210,9 +2206,7 @@ fn unreconciled_async_batch_drop_never_evicts_healthy_sibling_back_to_old_disk_a
 
         streamer.update_focus(ChunkCoord::new(40, 0, 40), 1);
         let _ = wait_idle(&mut streamer);
-        streamer
-            .lod_overlay
-            .evict_persisted_cold(&streamer.chunks, &storage);
+        streamer.residency.evict_persisted_cold_for_test(&storage);
         streamer.evict_persisted_cold_vdb();
         assert_eq!(
             streamer

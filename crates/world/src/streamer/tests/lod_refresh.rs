@@ -136,7 +136,7 @@ fn far_ln_edit_refreshes_coarse_mesh_without_l0_split_and_revert_folds_cleanly()
         !streamer.has_active_dirty_in_node(LodCoord::l0(far_l0)),
         "回退纯空气后活跃脏块必须干净折叠"
     );
-    assert!(!streamer.vdb_cold_retained.contains(&far_l0));
+    assert!(!streamer.residency.is_vdb_cold_retained(far_l0));
     assert!(!streamer.is_desired_l0(far_l0));
 
     ev.clear();
@@ -192,7 +192,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
             "+4000m 纯空高空不得强拆多余 L0 块"
         );
         assert!(streamer.delivered[0].is_empty());
-        assert!(streamer.chunks.is_empty());
+        assert!(streamer.residency.chunks_is_empty());
     }
     assert_eq!(
         streamer.prepare_walk_collision_aabb([7.6, 3_999.0, 7.6], [8.4, 4_001.0, 8.4]),
@@ -366,8 +366,8 @@ fn cleared_high_altitude_many_dirty_chunks_first_brick_delivers_in_single_frame(
     );
     streamer.update_view(sky_view);
     let mut ev = wait_idle(&mut streamer);
-    assert_eq!(streamer.persisted_dirty.len(), 270);
-    assert!(streamer.active_dirty_l0.is_empty());
+    assert_eq!(streamer.residency.persisted_dirty_len(), 270);
+    assert!(streamer.residency.active_dirty_is_empty());
     assert!(streamer.lod_tree.desired_l0().is_empty());
     assert!(streamer.delivered[0].is_empty());
 
@@ -621,7 +621,7 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
         "前置条件：第一笔编辑后 B 必须已派发进入 in_flight_lod"
     );
     assert!(
-        streamer.lod_overlay.has_refresh(nb_b),
+        streamer.residency.lod_overlay().has_refresh(nb_b),
         "派发后台刷新任务后，未交付前不得提前消费粗节点 B 的内容刷新义务"
     );
 
@@ -632,7 +632,7 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
     assert_eq!(outcome2.modified_voxels, 1);
     assert!(outcome2.dirty_chunks.contains(&target_a_lod.coord));
     assert!(
-        streamer.lod_overlay.has_refresh(nb_b),
+        streamer.residency.lod_overlay().has_refresh(nb_b),
         "第二笔编辑触发 spec 变化后，B 的第一笔内容刷新义务仍必须保留"
     );
     assert!(
@@ -647,13 +647,13 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
         streamer.is_delivered(anc_a),
         "邻块 B 尚有未交付刷新与 UpdateSpec 时，空祖先 A 应保守等待原子换挡"
     );
-    assert!(streamer.lod_overlay.has_refresh(nb_b));
+    assert!(streamer.residency.lod_overlay().has_refresh(nb_b));
     streamer.set_in_flight_limits(8, 8);
 
     streamer.wait_until_idle(&mut ev);
     assert!(streamer.is_delivered(target_a_lod));
     assert!(!streamer.is_delivered(anc_a));
-    assert!(!streamer.lod_overlay.has_refresh(nb_b));
+    assert!(!streamer.residency.lod_overlay().has_refresh(nb_b));
     assert_ne!(
         streamer.delivered_spec(nb_b).unwrap().faces & TransitionFace::NegX.bit(),
         0,
@@ -747,7 +747,7 @@ fn clearing_non_empty_cross_boundary_seam_under_single_slot_swaps_atomically() {
     let undo_out = streamer.apply_vdb_undo(undo).unwrap();
     assert_eq!(undo_out.modified_voxels, fill_edits.len());
     assert!(
-        streamer.lod_overlay.has_refresh(nb_b),
+        streamer.residency.lod_overlay().has_refresh(nb_b),
         "撤销清空旧非空接缝后，B 必须保留未交付刷新义务"
     );
     assert!(
@@ -797,7 +797,7 @@ fn clearing_non_empty_cross_boundary_seam_under_single_slot_swaps_atomically() {
     assert!(streamer.is_delivered(anc_a) && !streamer.delivered_non_empty(anc_a));
     assert!(streamer.is_delivered(nb_b) && !streamer.delivered_non_empty(nb_b));
     assert_eq!(streamer.delivered_spec(nb_b), Some(TransitionSpec::NONE));
-    assert!(!streamer.lod_overlay.has_refresh(nb_b));
+    assert!(!streamer.residency.lod_overlay().has_refresh(nb_b));
     assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
 }
 
@@ -867,7 +867,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     streamer.set_in_flight_limits(1, 0);
     let outcome_second = streamer.edit_block([108, 16_016, 16], brick);
     assert_eq!(outcome_second.modified_voxels, 1);
-    assert!(streamer.lod_overlay.has_refresh(nb_b));
+    assert!(streamer.residency.lod_overlay().has_refresh(nb_b));
 
     let split_b_view = LodViewParams {
         camera_pos: [32.0, 8_008.0, 8.0],
@@ -880,7 +880,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
         "前置条件：派发暂停时 B 离开 desired 但仍停留在屏上"
     );
     assert!(
-        streamer.lod_overlay.has_refresh(nb_b),
+        streamer.residency.lod_overlay().has_refresh(nb_b),
         "仍在屏（stale_delivered）的旧 B 严禁因离开 desired 而丢失未交付内容刷新义务"
     );
 
@@ -893,12 +893,12 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     ev.clear();
     streamer.poll(&mut ev);
     assert!(streamer.is_delivered(anc_a));
-    assert!(streamer.lod_overlay.has_refresh(nb_b));
+    assert!(streamer.residency.lod_overlay().has_refresh(nb_b));
 
     streamer.update_view(base_view);
     assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
     assert!(
-        streamer.lod_overlay.has_refresh(nb_b),
+        streamer.residency.lod_overlay().has_refresh(nb_b),
         "B 折返重入 desired 后必须完整保留第二块砖的未交付刷新义务"
     );
     assert!(
@@ -913,7 +913,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
 
     let final_b_spec = streamer.delivered_spec(nb_b).unwrap();
     assert_ne!(final_b_spec.faces & TransitionFace::NegX.bit(), 0);
-    assert!(!streamer.lod_overlay.has_refresh(nb_b));
+    assert!(!streamer.residency.lod_overlay().has_refresh(nb_b));
 
     let mut final_b_geom: Option<Arc<SurfaceGeometry>> = None;
     for e in &ev {
@@ -934,9 +934,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     let final_b_geom = final_b_geom.expect("收敛阶段必须实际交付刷新后的 B 网格");
 
     // 核对最终 B 网格严格匹配权威数据现算参考网格，且实际包含第二块砖 (108,16016,16) 的局部粗坐标 X∈[22,23]。
-    let ref_job = streamer
-        .lod_overlay
-        .prepare_lod_job(nb_b, streamer.storage.as_ref());
+    let ref_job = streamer.residency.prepare_lod_job(nb_b);
     let mut expected_b_geom = SurfaceGeometry::default();
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
@@ -1025,18 +1023,18 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
     let out_b2 = streamer.edit_block([108, 16_016, 16], brick);
     assert_eq!(out_b2.modified_voxels, 1);
     assert!(
-        streamer.lod_overlay.has_refresh(nb_b),
+        streamer.residency.lod_overlay().has_refresh(nb_b),
         "临时降档 set_max_lod(0) 期间编辑，仍在屏的高层已交付粗块 B 必须正确登记刷新义务"
     );
     let out_a = streamer.edit_block([44, 16_016, 16], brick);
     assert_eq!(out_a.modified_voxels, 1);
-    assert!(streamer.lod_overlay.has_refresh(nb_b));
+    assert!(streamer.residency.lod_overlay().has_refresh(nb_b));
 
     // 4. 不 poll 就升回 set_max_lod(1) 并恢复派发：B 重入 desired（新增 NegX 面）不得被空带零拷贝晋升撤销补算。
     streamer.set_max_lod(1);
     assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
     assert!(
-        streamer.lod_overlay.has_refresh(nb_b),
+        streamer.residency.lod_overlay().has_refresh(nb_b),
         "切回 max_lod=1 后 B 必须继续保有第二块砖的未交付刷新义务"
     );
     assert!(
@@ -1050,7 +1048,7 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
 
     let final_b_spec = streamer.delivered_spec(nb_b).unwrap();
     assert_ne!(final_b_spec.faces & TransitionFace::NegX.bit(), 0);
-    assert!(!streamer.lod_overlay.has_refresh(nb_b));
+    assert!(!streamer.residency.lod_overlay().has_refresh(nb_b));
 
     let mut final_b_geom: Option<Arc<SurfaceGeometry>> = None;
     for e in &ev {
@@ -1070,9 +1068,7 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
     }
     let final_b_geom = final_b_geom.expect("恢复派发收敛阶段必须交付刷新后的 B 网格");
 
-    let ref_job = streamer
-        .lod_overlay
-        .prepare_lod_job(nb_b, streamer.storage.as_ref());
+    let ref_job = streamer.residency.prepare_lod_job(nb_b);
     let mut expected_b_geom = SurfaceGeometry::default();
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
@@ -1175,7 +1171,7 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
 
     assert!(!streamer.delivered_non_empty(anc_a));
     assert!(!streamer.delivered_non_empty(nb_b));
-    assert!(!streamer.lod_overlay.has_refresh(nb_b));
+    assert!(!streamer.residency.lod_overlay().has_refresh(nb_b));
     assert!(
         streamer.has_active_dirty_in_node(nb_b),
         "前置条件：奇数实心点所在 L0 块必须仍在 B 的活跃脏索引内"
@@ -1219,9 +1215,7 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
     // 模拟 UpdateSpec(B) 先于 A 的子块就绪并暂存：核实新网格非空且绝不单边释放。
     let new_b_spec = streamer.lod_tree.transition_spec(nb_b);
     assert_ne!(new_b_spec.faces & TransitionFace::NegX.bit(), 0);
-    let job_b = streamer
-        .lod_overlay
-        .prepare_lod_job(nb_b, streamer.storage.as_ref());
+    let job_b = streamer.residency.prepare_lod_job(nb_b);
     let mut b_geom = SurfaceGeometry::default();
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();

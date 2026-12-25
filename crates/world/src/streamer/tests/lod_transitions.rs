@@ -943,7 +943,7 @@ fn dirty_chunk_at_4096m_keeps_halo_affected_l4_root_ry15_when_camera_rises_to_41
     assert_eq!(outcome.modified_voxels, 1);
     let affected_root = LodCoord::new(4, ChunkCoord::new(0, 15, 0));
     assert!(
-        streamer.lod_overlay.has_dirty_in_node(affected_root),
+        streamer.residency.lod_overlay().has_dirty_in_node(affected_root),
         "前置条件：cy=256 脏块必须命中下层粗根 L4(0,15,0) 的正侧 Halo"
     );
 
@@ -1255,7 +1255,7 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
         .find_map(|lod| {
             let staged = streamer.staged_meshes.get(&lod)?;
             if !staged.geometry.is_empty()
-                && !streamer.chunks.contains_key(&lod.coord)
+                && !streamer.residency.has_chunk(lod.coord)
                 && !streamer.is_l0_collision_retained(lod.coord)
             {
                 Some((lod.coord, anc, Arc::clone(&staged.geometry)))
@@ -1280,7 +1280,7 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
     let _ = streamer
         .commit_vdb_edits(&[(neighbor_border_voxel, brick_sample)])
         .unwrap();
-    assert!(!streamer.chunks.contains_key(&target_a));
+    assert!(!streamer.residency.has_chunk(target_a));
     assert!(!streamer.is_l0_collision_retained(target_a));
 
     // 4. 在构网仍冻结时 poll：绝不可发出把活跃块 A 冒充为 empty_geometry 并卸载父块 P 的 MeshSwap！
@@ -1524,7 +1524,7 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
                 && (dir[2] == 0 || (lod.coord.z & 1) == i64::from(dir[2] > 0));
             if touches_nb
                 && !staged.geometry.is_empty()
-                && !streamer.chunks.contains_key(&lod.coord)
+                && !streamer.residency.has_chunk(lod.coord)
                 && !streamer.is_l0_collision_retained(lod.coord)
             {
                 Some(lod.coord)
@@ -1583,7 +1583,7 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
     }
     let (outcome, _undo) = streamer.commit_vdb_edits(&edits).unwrap();
     assert!(outcome.modified_voxels >= 1);
-    assert!(!streamer.chunks.contains_key(&target_a));
+    assert!(!streamer.residency.has_chunk(target_a));
     assert!(!streamer.is_l0_collision_retained(target_a));
 
     // 验证回退换批栅栏生效，且绝未把编辑前旧 nb 复活回 staged_meshes。
@@ -1592,7 +1592,7 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
         "冷子块 A 未就绪时粗父块 anc 必须保持在屏覆盖"
     );
     assert!(
-        streamer.lod_overlay.has_refresh(nb),
+        streamer.residency.lod_overlay().has_refresh(nb),
         "受本批编辑影响的粗邻块 nb 必须保持待刷新标记"
     );
     assert!(
@@ -1646,9 +1646,7 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
         delivered_nb_geom.expect("收敛事件流中必须包含邻块 nb 经刷新后交付的最新表面几何");
 
     // 直接按最新输入与 new_nb_spec 重建预期 nb 几何，逐顶点、逐索引比对验证（不能只断言 spec）。
-    let overlay_job = streamer
-        .lod_overlay
-        .prepare_lod_job(nb, streamer.storage.as_ref());
+    let overlay_job = streamer.residency.prepare_lod_job(nb);
     assert!(
         overlay_job.is_some(),
         "nb 内存在最新编辑脏块，必须命中 LodOverlayJob"
@@ -2574,7 +2572,7 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
     let anc_before_node = streamer.delivered_node(anc).unwrap();
     let nb_before_node = streamer.delivered_node(nb).unwrap();
     assert_eq!(nb_before_node.key.coarse_spec(), Some(old_nb_spec));
-    let anc_before_rev = streamer.lod_overlay.mark_refresh(anc);
+    let anc_before_rev = streamer.residency.mark_lod_refresh(anc);
 
     // 3. 仅预热除 walk_child 外的全部子块与粗邻块缓存，冻结构网切至 pose_fine：
     //    此时 Refine(anc)+UpdateSpec(nb) 因缺 walk_child 而卡在栅栏，且非 poll() 入口绝不修改在屏 delivered。
@@ -2672,8 +2670,8 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
     assert!(streamer.delivered_non_empty(anc));
     assert!(streamer.stale_delivered.contains(&anc));
     assert!(
-        streamer.lod_overlay.has_refresh(anc)
-            && streamer.lod_overlay.content_rev(anc) >= anc_before_rev,
+        streamer.residency.lod_overlay().has_refresh(anc)
+            && streamer.residency.lod_overlay().content_rev(anc) >= anc_before_rev,
         "冻结 poll 后原父块 anc 必须无损保留换挡前的刷新状态"
     );
     assert_eq!(
@@ -2849,7 +2847,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
         streamer.staged_meshes.contains_key(&cold_child),
         "前置条件：缓存细化必须在 staged_meshes 中暂存冷子块 cold_child"
     );
-    assert!(!streamer.chunks.contains_key(&cold_child.coord));
+    assert!(!streamer.residency.has_chunk(cold_child.coord));
 
     // 4. 首次 poll 前在 anc 内 edit_child 紧贴 cold_child 共享边界处放置砖块簇（跨 L0 边界使 cold_child 失效触发回滚）。
     let edit_orig = edit_child.coord.origin_voxel().unwrap();
@@ -2879,7 +2877,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
         "冷子块失效后待发细化 MeshSwap 必须回滚恢复父块 anc"
     );
     assert!(
-        streamer.lod_overlay.has_refresh(anc),
+        streamer.residency.lod_overlay().has_refresh(anc),
         "待发 MeshSwap 卸载父块在回滚前不得被 clear_refresh 清掉新编辑刷新义务"
     );
 
@@ -2910,7 +2908,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
     streamer.set_in_flight_limits(16, 16);
     let final_events = wait_idle(&mut streamer);
     assert!(streamer.is_idle());
-    assert!(!streamer.lod_overlay.has_refresh(anc));
+    assert!(!streamer.residency.lod_overlay().has_refresh(anc));
     assert!(streamer.is_delivered_key_current(anc));
     streamer.assert_transition_index_consistent();
 
@@ -2933,9 +2931,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
     let delivered_anc =
         delivered_anc_geom.expect("折返收敛事件流中必须包含父块 anc 刷新后的最新几何");
 
-    let overlay_job = streamer
-        .lod_overlay
-        .prepare_lod_job(anc, streamer.storage.as_ref());
+    let overlay_job = streamer.residency.prepare_lod_job(anc);
     assert!(
         overlay_job.is_some(),
         "anc 内存在新编辑脏块，必须命中 LodOverlayJob"
@@ -3004,14 +3000,12 @@ fn coarse_delivery_key_monotonic_content_rev_never_accepts_older_rev() {
     let nb_spec = streamer.lod_tree.transition_spec(nb);
     let old_key = DeliveryKey::coarse(nb_mode, nb_spec, 0);
 
-    let newer_rev = streamer.lod_overlay.mark_refresh(nb);
+    let newer_rev = streamer.residency.mark_lod_refresh(nb);
     let newer_key = DeliveryKey::coarse(nb_mode, nb_spec, newer_rev);
     streamer.upsert_delivered(nb, DeliveredNode::new(newer_key, true));
-    streamer
-        .lod_overlay
-        .complete_refresh_if_matches(nb, newer_rev);
+    streamer.residency.complete_lod_refresh_if_matches(nb, newer_rev);
     assert!(
-        !streamer.lod_overlay.has_refresh(nb),
+        !streamer.residency.lod_overlay().has_refresh(nb),
         "前置条件：后继更新已消费 refresh_pending，当前无待刷义务"
     );
 
@@ -3052,7 +3046,7 @@ fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_un
     let mut prev_pos = 8.0_f32;
     for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
         let prev_cut = probe.lod_tree.desired().clone();
-        let prev_chunks: HashSet<ChunkCoord> = probe.chunks.keys().copied().collect();
+        let prev_chunks: HashSet<ChunkCoord> = probe.residency.chunks().keys().copied().collect();
         let prev_non_empty: HashSet<LodCoord> = prev_cut
             .iter()
             .copied()
@@ -3090,7 +3084,7 @@ fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_un
                                 && (c.y - cand.coord.y).abs() <= 1
                                 && (c.z - cand.coord.z).abs() <= 1
                         });
-                    if adjacent && untouched_in_coarse && probe.chunks.contains_key(&cand.coord) {
+                    if adjacent && untouched_in_coarse && probe.residency.has_chunk(cand.coord) {
                         scenario = Some((prev_pos, next_pos, anc, cold_child, cand.coord));
                         break 'find_fault_pair;
                     }
@@ -3130,7 +3124,7 @@ fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_un
             (lod, spec, geom)
         })
         .collect();
-    let fault_nb_chunk = Arc::clone(probe.chunks.get(&fault_nb).unwrap());
+    let fault_nb_chunk = Arc::clone(probe.residency.chunk(fault_nb).unwrap());
 
     let mut coarse_probe =
         WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
@@ -3194,7 +3188,7 @@ fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_un
     streamer.set_in_flight_limits(1, 0);
     streamer.update_view(make_view(pose_fine));
     assert!(
-        streamer.chunks.contains_key(&fault_nb),
+        streamer.residency.has_chunk(fault_nb),
         "前置条件：切至 pose_fine 时应将供给块 fault_nb 装入 chunks，以便后续 remove_chunk 产出嵌套 LightUnloaded"
     );
     assert!(
@@ -3284,8 +3278,8 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
     let mut prev_pos = 8.0_f32;
     for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
         let prev_cut = probe.lod_tree.desired().clone();
-        let prev_chunks: HashSet<ChunkCoord> = probe.chunks.keys().copied().collect();
-        let prev_supply: HashSet<ChunkCoord> = probe.l0_supply_chunks.keys().copied().collect();
+        let prev_chunks: HashSet<ChunkCoord> = probe.residency.chunks().keys().copied().collect();
+        let prev_supply: HashSet<ChunkCoord> = probe.residency.supply_keys_for_test();
         let prev_specs = probe.delivered_coarse_specs();
         let prev_non_empty: HashSet<LodCoord> = prev_cut
             .iter()
@@ -3454,7 +3448,7 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
         }
     }
     let _ = streamer.commit_vdb_edits(&nb_edits).unwrap();
-    let nb_rev1 = streamer.lod_overlay.content_rev(nb);
+    let nb_rev1 = streamer.residency.lod_overlay().content_rev(nb);
     assert!(
         nb_rev1 > 0,
         "前置条件：编辑 nb 内部必须推进 nb 的单调内容代次"
@@ -3493,7 +3487,7 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
     streamer.config.max_in_flight_gen = 0;
     streamer.config.max_in_flight_mesh = 0;
     assert!(
-        !streamer.chunks.contains_key(&far_cold_child.coord),
+        !streamer.residency.has_chunk(far_cold_child.coord),
         "前置条件：far_cold_child 必须保持冷态（未驻留 chunks），确保冷邻界编辑触发待发 MeshSwap 真实回滚"
     );
     let far_orig = far_cold_child.coord.origin_voxel().unwrap();
@@ -3595,9 +3589,7 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
     let delivered_nb = atomic_nb_geom
         .expect("解冻收敛后必须以单笔原子 MeshSwap 同时卸载 anc 并更新 nb 过渡面规格");
 
-    let overlay_job = streamer
-        .lod_overlay
-        .prepare_lod_job(nb, streamer.storage.as_ref());
+    let overlay_job = streamer.residency.prepare_lod_job(nb);
     assert!(overlay_job.is_some());
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
@@ -3649,8 +3641,8 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
     let mut prev_pos = 8.0_f32;
     for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
         let prev_cut = probe.lod_tree.desired().clone();
-        let prev_chunks: HashSet<ChunkCoord> = probe.chunks.keys().copied().collect();
-        let prev_supply: HashSet<ChunkCoord> = probe.l0_supply_chunks.keys().copied().collect();
+        let prev_chunks: HashSet<ChunkCoord> = probe.residency.chunks().keys().copied().collect();
+        let prev_supply: HashSet<ChunkCoord> = probe.residency.supply_keys_for_test();
         let prev_specs = probe.delivered_coarse_specs();
         let prev_non_empty: HashSet<LodCoord> = prev_cut
             .iter()
@@ -3811,7 +3803,7 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
     assert!(streamer.staged_meshes.contains_key(&far_cold_child));
 
     // 3. 仍不 poll：在远离 nb 侧冷编辑 far_cold_child 外邻界使其失效。
-    assert!(!streamer.chunks.contains_key(&far_cold_child.coord));
+    assert!(!streamer.residency.has_chunk(far_cold_child.coord));
     let far_orig = far_cold_child.coord.origin_voxel().unwrap();
     let far_border_voxel = WorldVoxel::new(
         far_orig[0]
@@ -4101,7 +4093,7 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
         }
     }
     let _ = streamer.commit_vdb_edits(&nb_edits).unwrap();
-    let nb_rev1 = streamer.lod_overlay.content_rev(nb);
+    let nb_rev1 = streamer.residency.lod_overlay().content_rev(nb);
     assert!(nb_rev1 > 0);
 
     streamer.config.max_in_flight_gen = 0;
@@ -4125,9 +4117,7 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
     apply_events(&poll_ev, &mut client_live);
     let _ = anc;
 
-    let overlay_job = streamer
-        .lod_overlay
-        .prepare_lod_job(nb, streamer.storage.as_ref());
+    let overlay_job = streamer.residency.prepare_lod_job(nb);
     assert!(overlay_job.is_some());
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
@@ -4194,8 +4184,8 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
     let mut prev_pos = 8.0_f32;
     for next_pos in [24.0_f32, 40.0, 56.0, 72.0, 88.0] {
         let prev_cut = probe.lod_tree.desired().clone();
-        let prev_chunks: HashSet<ChunkCoord> = probe.chunks.keys().copied().collect();
-        let prev_supply: HashSet<ChunkCoord> = probe.l0_supply_chunks.keys().copied().collect();
+        let prev_chunks: HashSet<ChunkCoord> = probe.residency.chunks().keys().copied().collect();
+        let prev_supply: HashSet<ChunkCoord> = probe.residency.supply_keys_for_test();
         let prev_specs = probe.delivered_coarse_specs();
         let prev_non_empty: HashSet<LodCoord> = prev_cut
             .iter()
@@ -4415,7 +4405,7 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
         }
     }
     let _ = streamer.commit_vdb_edits(&nb_edits).unwrap();
-    let nb_rev1 = streamer.lod_overlay.content_rev(nb);
+    let nb_rev1 = streamer.residency.lod_overlay().content_rev(nb);
     assert!(nb_rev1 > 0);
     assert_eq!(
         streamer.desired_lod_field_mode(nb),
@@ -4447,7 +4437,7 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
     // 4. 再次冻结生成/构网，远离 nb 侧冷编辑 far_cold_child 外邻界触发回滚，按顺序重放 poll 事件流。
     streamer.config.max_in_flight_gen = 0;
     streamer.config.max_in_flight_mesh = 0;
-    assert!(!streamer.chunks.contains_key(&far_cold_child.coord));
+    assert!(!streamer.residency.has_chunk(far_cold_child.coord));
     let far_orig = far_cold_child.coord.origin_voxel().unwrap();
     let far_border_voxel = WorldVoxel::new(
         far_orig[0]
@@ -4511,9 +4501,7 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
     assert!(!client_live.contains_key(&anc));
     let client_nb_final = client_live.get(&nb).expect("收敛后客户端必须持有 nb");
 
-    let overlay_job = streamer
-        .lod_overlay
-        .prepare_lod_job(nb, streamer.storage.as_ref());
+    let overlay_job = streamer.residency.prepare_lod_job(nb);
     assert!(overlay_job.is_some());
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
@@ -4566,8 +4554,8 @@ fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_
     let mut prev_pos = 8.0_f32;
     for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
         let prev_cut = probe.lod_tree.desired().clone();
-        let prev_chunks: HashSet<ChunkCoord> = probe.chunks.keys().copied().collect();
-        let prev_supply: HashSet<ChunkCoord> = probe.l0_supply_chunks.keys().copied().collect();
+        let prev_chunks: HashSet<ChunkCoord> = probe.residency.chunks().keys().copied().collect();
+        let prev_supply: HashSet<ChunkCoord> = probe.residency.supply_keys_for_test();
         let prev_non_empty: HashSet<LodCoord> = prev_cut
             .iter()
             .copied()
@@ -4715,7 +4703,7 @@ fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_
     // (d) 冻结重算下冷编辑 cold_child 朝向 anc 外部的邻界使其失效：
     //     在首次 poll 出屏前客户端仍持有 P，必须回滚卸载 P 的 Swap 并一并撤回后继折返子块重装，
     //     将未受影响的 7 个兄弟转存进 staged_meshes，绝不留下缺 cold_child 白洞或 P+子块重叠！
-    assert!(!streamer.chunks.contains_key(&cold_child.coord));
+    assert!(!streamer.residency.has_chunk(cold_child.coord));
     let cold_orig = cold_child.coord.origin_voxel().unwrap();
     let dx_out = if (cold_child.coord.x & 1) == 0 {
         -1

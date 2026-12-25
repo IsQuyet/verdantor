@@ -91,7 +91,7 @@ impl WorldStreamer {
         high_priority: bool,
     ) -> bool {
         if self.is_chunk_faulted(coord)
-            || self.chunks.contains_key(&coord)
+            || self.residency.has_chunk(coord)
             || self.in_flight_gen.contains_key(&coord)
         {
             return false;
@@ -132,9 +132,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(super) fn has_l0_chunk_data(&self, coord: ChunkCoord) -> bool {
-        self.chunks.contains_key(&coord)
-            || self.vdb_present.contains(&coord)
-            || self.l0_supply_chunks.contains_key(&coord)
+        self.residency.has_l0_data_excluding_baseline(coord)
             || self.clean_uniform_baseline_chunk(coord).is_some()
     }
 
@@ -182,46 +180,16 @@ impl WorldStreamer {
     }
 
     pub(super) fn register_l0_closure(&mut self, coord: ChunkCoord, high_priority: bool) -> bool {
-        if self.l0_mesh_closures.insert(coord) {
-            for dz in -1_i64..=1 {
-                for dy in -1_i64..=1 {
-                    for dx in -1_i64..=1 {
-                        if let Some(nb) = coord.offset(dx, dy, dz) {
-                            *self.supply_refcounts.entry(nb).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
+        let _ = self.residency.register_l0_closure(coord);
         self.ensure_closure_gen_queued(coord, high_priority)
     }
 
     pub(super) fn unregister_l0_closure(&mut self, coord: ChunkCoord) {
-        if !self.l0_mesh_closures.remove(&coord) {
-            return;
-        }
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    let Some(nb) = coord.offset(dx, dy, dz) else {
-                        continue;
-                    };
-                    let mut release = false;
-                    if let Some(rc) = self.supply_refcounts.get_mut(&nb) {
-                        *rc = rc.saturating_sub(1);
-                        if *rc == 0 {
-                            release = true;
-                        }
-                    }
-                    if release {
-                        self.supply_refcounts.remove(&nb);
-                        self.l0_supply_chunks.remove(&nb);
-                        if !self.lod_tree.contains_l0(nb) && !self.hysteresis_l0.contains(&nb) {
-                            self.in_flight_gen.remove(&nb);
-                            self.priority_gen.remove(&nb);
-                        }
-                    }
-                }
+        let released = self.residency.unregister_l0_closure(coord);
+        for nb in released {
+            if !self.lod_tree.contains_l0(nb) && !self.hysteresis_l0.contains(&nb) {
+                self.in_flight_gen.remove(&nb);
+                self.priority_gen.remove(&nb);
             }
         }
     }
@@ -278,19 +246,10 @@ impl WorldStreamer {
     }
 
     pub(super) fn record_faulted_from_storage(&mut self, coord: ChunkCoord) {
-        if self.faulted_chunks.contains_key(&coord) {
+        if self.residency.is_local_chunk_faulted(coord) {
             return;
         }
-        let reason = self
-            .storage
-            .as_deref()
-            .and_then(|s| {
-                s.faulted_chunks()
-                    .into_iter()
-                    .find(|(c, _)| *c == coord)
-                    .map(|(_, r)| r)
-            })
-            .unwrap_or_else(|| "storage chunk fault".to_owned());
+        let reason = self.residency.storage_fault_reason_or_default(coord);
         self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
     }
 
@@ -317,13 +276,8 @@ impl WorldStreamer {
             .contains_l0(coord)
             .then(|| self.desired_delivery_key(LodCoord::l0(coord)));
         if matches!(target_if_desired, Some(DeliveryKey::L0Pruned { .. })) {
-            if self.supply_refcounts.contains_key(&coord)
-                && !self.vdb_present.contains(&coord)
-                && !self.chunks.contains_key(&coord)
-                && self.clean_uniform_baseline_chunk(coord).is_none()
-            {
-                self.l0_supply_chunks.insert(coord, data);
-            }
+            let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
+            self.residency.insert_supply_if_needed(coord, data, is_clean);
             self.wake_waiting_l0_meshes_for_data(coord);
             return false;
         }
@@ -389,27 +343,13 @@ impl WorldStreamer {
 
     #[inline]
     pub(in crate::streamer) fn has_unsynced_storage_faults(&self) -> bool {
-        self.storage
-            .as_deref()
-            .is_some_and(|s| s.faulted_seq() != self.last_synced_storage_fault_seq)
+        self.residency.has_unsynced_storage_faults()
     }
 
     /// 同步 `WorldStorage` 通过只读冷查询或后台刷盘新登记的故障块进入流式状态机。
     /// 正常健康路径仅做一次无锁原子读比较，零开销。
     pub(in crate::streamer) fn sync_storage_faults(&mut self) -> bool {
-        let Some(storage) = self.storage.as_deref() else {
-            return false;
-        };
-        let seq = storage.faulted_seq();
-        if seq == self.last_synced_storage_fault_seq {
-            return false;
-        }
-        self.last_synced_storage_fault_seq = seq;
-        let newly_faulted: Vec<(ChunkCoord, String)> = storage
-            .faulted_chunks()
-            .into_iter()
-            .filter(|(c, _)| !self.faulted_chunks.contains_key(c))
-            .collect();
+        let newly_faulted = self.residency.claim_newly_faulted_from_storage();
         if newly_faulted.is_empty() {
             return false;
         }
@@ -427,8 +367,7 @@ impl WorldStreamer {
         coord: ChunkCoord,
         reason: String,
     ) {
-        self.faulted_chunks.insert(coord, reason);
-        self.l0_supply_chunks.remove(&coord);
+        self.residency.mark_chunk_faulted_and_drop_cache(coord, reason);
         self.in_flight_gen.remove(&coord);
         self.priority_gen.remove(&coord);
         if self.pending_gen_set.remove(&coord) {
@@ -454,11 +393,7 @@ impl WorldStreamer {
         if self.hysteresis_l0.remove(&coord) && self.is_delivered(LodCoord::l0(coord)) {
             self.insert_stale_delivered(LodCoord::l0(coord));
         }
-        self.vdb_cold_retained.remove(&coord);
-        if self.vdb_present.remove(&coord) {
-            self.vdb
-                .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
-        }
+        self.residency.drop_vdb_page_for_fault(coord);
         if let Some(prev) = self.remove_chunk(coord) {
             drop(prev);
         }
@@ -490,7 +425,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(in crate::streamer) fn surface_input_rev(&self, coord: ChunkCoord) -> u64 {
-        self.surface_input_revs.get(&coord).copied().unwrap_or(0)
+        self.residency.surface_input_rev(coord)
     }
 
     pub(in crate::streamer) fn bump_surface_input_revs(
@@ -498,42 +433,20 @@ impl WorldStreamer {
         coords: impl IntoIterator<Item = ChunkCoord>,
     ) {
         for coord in coords {
-            let rev = self.next_surface_input_rev;
-            self.next_surface_input_rev = self.next_surface_input_rev.wrapping_add(1);
-            if self.next_surface_input_rev == 0 {
-                self.next_surface_input_rev = 1;
-            }
-            self.surface_input_revs.insert(coord, rev);
+            self.residency.bump_surface_input_rev(coord);
             self.mesh_cache.invalidate(LodCoord::l0(coord));
             self.mark_staged_l0_invalidated(coord);
         }
     }
 
     pub(in crate::streamer) fn neighborhood_faulted_mask(&self, coord: ChunkCoord) -> u32 {
-        let mut mask = self
-            .storage
-            .as_deref()
-            .map_or(0, |s| s.faulted_neighborhood_mask(coord));
-        if self.faulted_chunks.is_empty() {
-            return mask;
-        }
-        for slot in 0..27_u32 {
-            let dx = (slot % 3) as i64 - 1;
-            let dy = ((slot / 3) % 3) as i64 - 1;
-            let dz = (slot / 9) as i64 - 1;
-            if let Some(nb) = coord.offset(dx, dy, dz)
-                && self.faulted_chunks.contains_key(&nb)
-            {
-                mask |= 1_u32 << slot;
-            }
-        }
-        mask
+        self.residency.neighborhood_faulted_mask(coord)
     }
 
     #[inline]
     pub(super) fn clean_uniform_baseline_chunk(&self, coord: ChunkCoord) -> Option<VoxelSample> {
-        if self.active_dirty_l0.contains(&coord)
-            || self.persisted_dirty.contains(&coord)
+        if self.residency.is_active_dirty(coord)
+            || self.residency.is_persisted_dirty(coord)
             || self.is_chunk_faulted(coord)
         {
             return None;
@@ -554,13 +467,13 @@ impl WorldStreamer {
             if (faulted_mask & (1_u32 << slot)) != 0 {
                 return None;
             }
-            if let Some(chunk) = self.chunks.get(&nb) {
+            if let Some(chunk) = self.residency.chunk(nb) {
                 return Some(Arc::clone(chunk));
             }
-            if self.vdb_present.contains(&nb) {
-                return Some(Arc::new(self.vdb.get_chunk32(nb)));
+            if self.residency.vdb_contains(nb) {
+                return Some(Arc::new(self.residency.vdb_get_chunk32(nb)));
             }
-            if let Some(chunk) = self.l0_supply_chunks.get(&nb) {
+            if let Some(chunk) = self.residency.get_supply_chunk(nb) {
                 return Some(Arc::clone(chunk));
             }
             self.clean_uniform_baseline_chunk(nb)
@@ -574,7 +487,7 @@ impl WorldStreamer {
         self.in_flight_mesh.remove(&coord);
         let lod = LodCoord::l0(coord);
         let visual_active =
-            self.chunks.contains_key(&coord) || self.is_desired(lod) || self.is_delivered(lod);
+            self.residency.has_chunk(coord) || self.is_desired(lod) || self.is_delivered(lod);
         if !visual_active {
             return;
         }
@@ -591,19 +504,19 @@ impl WorldStreamer {
         if self.is_chunk_faulted(coord) {
             return None;
         }
-        if let Some(chunk) = self.chunks.get(&coord) {
+        if let Some(chunk) = self.residency.chunk(coord) {
             return Some(Arc::clone(chunk));
         }
-        if self.vdb_present.contains(&coord) {
-            return Some(Arc::new(self.vdb.get_chunk32(coord)));
+        if self.residency.vdb_contains(coord) {
+            return Some(Arc::new(self.residency.vdb_get_chunk32(coord)));
         }
-        if let Some(chunk) = self.l0_supply_chunks.get(&coord) {
+        if let Some(chunk) = self.residency.get_supply_chunk(coord) {
             return Some(Arc::clone(chunk));
         }
         if let Some(uni) = self.clean_uniform_baseline_chunk(coord) {
             return Some(Arc::new(ChunkData::uniform(uni)));
         }
-        match load_or_generate_chunk(self.storage.as_deref(), &self.generator, coord) {
+        match load_or_generate_chunk(self.residency.storage_ref(), &self.generator, coord) {
             Ok(chunk) => Some(chunk),
             Err(reason) => {
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
@@ -651,14 +564,7 @@ impl WorldStreamer {
 
     pub(in crate::streamer) fn insert_chunk(&mut self, coord: ChunkCoord, chunk: Arc<ChunkData>) {
         self.lighting.cancel_pending_unload(coord);
-        self.l0_supply_chunks.remove(&coord);
-        self.vdb.insert_chunk32(coord, (*chunk).clone());
-        self.vdb_present.insert(coord);
-        self.vdb_cold_retained.remove(&coord);
-        if let Some(prev) = self.chunks.insert(coord, Arc::clone(&chunk)) {
-            self.sub_chunk_stats(&prev);
-        }
-        self.add_chunk_stats(&chunk);
+        self.residency.insert_chunk(coord, chunk);
     }
 
     pub(in crate::streamer) fn sync_resident_chunk_from_vdb(
@@ -666,121 +572,27 @@ impl WorldStreamer {
         coord: ChunkCoord,
         chunk: Arc<ChunkData>,
     ) {
-        self.l0_supply_chunks.remove(&coord);
-        self.vdb_present.insert(coord);
-        if self.chunks.contains_key(&coord) {
-            self.vdb_cold_retained.remove(&coord);
-            if let Some(prev) = self.chunks.insert(coord, Arc::clone(&chunk)) {
-                self.sub_chunk_stats(&prev);
-            }
-            self.add_chunk_stats(&chunk);
-        } else {
-            self.vdb_cold_retained.insert(coord);
-        }
+        self.residency.sync_resident_chunk_from_vdb(coord, chunk);
     }
 
     pub(in crate::streamer) fn remove_chunk(
         &mut self,
         coord: ChunkCoord,
     ) -> Option<Arc<ChunkData>> {
-        let prev = self.chunks.remove(&coord)?;
-        self.sub_chunk_stats(&prev);
-        let has_dirty_history =
-            self.active_dirty_l0.contains(&coord) || self.persisted_dirty.contains(&coord);
-        let keep_in_vdb = !self.is_chunk_faulted(coord)
-            && has_dirty_history
-            && !self
-                .storage
-                .as_deref()
-                .is_some_and(|s| s.is_chunk_persisted_clean(coord));
-        if keep_in_vdb {
-            self.vdb_cold_retained.insert(coord);
-        } else {
-            // 仍属于已持久化脏块且即将从 VDB 淘汰前，预存 32 字节天光列遮挡摘要，避免同步编辑热路径回盘 load_chunk。
-            if !self.is_chunk_faulted(coord) && self.active_dirty_l0.contains(&coord) {
-                self.lighting
-                    .cache_sky_col_blocked_or_compute(coord, || {
-                        ChunkLightSummary::extract_col_blocked(&prev)
-                    });
-            }
-            self.vdb_cold_retained.remove(&coord);
-            if self.vdb_present.remove(&coord) {
-                self.vdb
-                    .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
-            }
+        let (prev, sky_mask) = self.residency.remove_chunk(coord)?;
+        if let Some(mask) = sky_mask {
+            self.lighting
+                .cache_sky_col_blocked_or_compute(coord, || mask);
         }
         self.lighting.remove_chunk(coord);
         Some(prev)
     }
 
     pub(in crate::streamer) fn evict_persisted_cold_vdb(&mut self) {
-        let Some(storage) = self.storage.as_deref() else {
-            return;
-        };
-        if storage.is_poisoned() || self.vdb_cold_retained.is_empty() {
-            return;
-        }
-        let to_evict: Vec<ChunkCoord> = self
-            .vdb_cold_retained
-            .iter()
-            .copied()
-            .filter(|&coord| {
-                !self.chunks.contains_key(&coord)
-                    && !self.supply_refcounts.contains_key(&coord)
-                    && ((!(self.active_dirty_l0.contains(&coord)
-                        || self.persisted_dirty.contains(&coord)))
-                        || storage.is_chunk_persisted_clean(coord))
-            })
-            .collect();
-        for coord in to_evict {
-            self.vdb_cold_retained.remove(&coord);
-            if self.vdb_present.remove(&coord) {
-                if self.active_dirty_l0.contains(&coord) {
-                    let vdb = &self.vdb;
-                    self.lighting.cache_sky_col_blocked_or_compute(coord, || {
-                        let Some(origin) = coord.origin_voxel() else {
-                            return [0; 4];
-                        };
-                        match vdb
-                            .query_region_summary(origin, voxel::CHUNK_EDGE.into())
-                            .state
-                        {
-                            voxel::RegionState::Empty => [0; 4],
-                            voxel::RegionState::Solid(sample) => {
-                                if sample.block.0 != 0 || sample.natural.is_inside() {
-                                    [u64::MAX; 4]
-                                } else {
-                                    [0; 4]
-                                }
-                            }
-                            voxel::RegionState::Mixed => {
-                                let data = vdb.get_chunk32(coord);
-                                ChunkLightSummary::extract_col_blocked(&data)
-                            }
-                        }
-                    });
-                }
-                self.vdb
-                    .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
-            }
-        }
-    }
-
-    fn add_chunk_stats(&mut self, chunk: &ChunkData) {
-        self.total_chunk_bytes += chunk.memory_usage().total_bytes();
-        if chunk.uniform_value().is_some() {
-            self.uniform_chunks += 1;
-        } else {
-            self.mixed_chunks += 1;
-        }
-    }
-
-    fn sub_chunk_stats(&mut self, chunk: &ChunkData) {
-        self.total_chunk_bytes -= chunk.memory_usage().total_bytes();
-        if chunk.uniform_value().is_some() {
-            self.uniform_chunks -= 1;
-        } else {
-            self.mixed_chunks -= 1;
-        }
+        let lighting = &mut self.lighting;
+        self.residency
+            .evict_persisted_cold_after_view_update(|coord, compute| {
+                lighting.cache_sky_col_blocked_or_compute(coord, compute);
+            });
     }
 }

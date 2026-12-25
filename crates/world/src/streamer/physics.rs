@@ -372,7 +372,7 @@ impl WorldStreamer {
         };
         self.drain_ready_worker_results();
 
-        let fault_count_before = self.faulted_chunks.len();
+        let fault_count_before = self.residency.local_faulted_len();
         let candidates = collect_ray_overhang_chunks(origin_m, norm_dir, inv_dir, max_dist_m);
         let mut next_demand = HashSet::new();
         let mut best_hit: Option<RaycastHit> = None;
@@ -440,7 +440,7 @@ impl WorldStreamer {
         }
 
         // 若本轮派发期间同步到新的后台存储故障，复核截断点之前沿途块，防止早先跳过的近端块已转故障。
-        if self.faulted_chunks.len() > fault_count_before {
+        if self.residency.local_faulted_len() > fault_count_before {
             for &(t_enter_m, coord) in &candidates {
                 if t_enter_m > limit_dist {
                     break;
@@ -562,21 +562,8 @@ impl WorldStreamer {
 
     #[inline]
     fn has_active_surface_dirty_in_neighborhood(&self, coord: ChunkCoord) -> bool {
-        if self.active_surface_dirty_l0.is_empty() {
-            return false;
-        }
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    if let Some(nb) = coord.offset(dx, dy, dz)
-                        && self.active_surface_dirty_l0.contains(&nb)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        self.residency
+            .has_active_surface_dirty_in_neighborhood(coord)
     }
 
     /// 判定指定 `L0` 区块是否已被权威数据确证绝对无固体表面（纯空气或均匀纯水，且 27 邻域无故障、无固体表面脏变更）。

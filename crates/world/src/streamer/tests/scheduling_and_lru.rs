@@ -10,6 +10,7 @@ use crate::{
     lighting::ChunkLightSummary,
     lod::{LodCoord, MAX_LOD_LEVEL},
     lod_tree::{LodQuality, LodViewParams},
+    mesh_cache::L0GeometryStamp,
     storage::WorldStorage,
     worldgen::{TerrainConfig, TerrainGenerator},
 };
@@ -251,7 +252,7 @@ fn dirty_neighbor_during_in_flight_mesh_requeues_instead_of_dropping() {
                     let _ = streamer.lighting.upsert_summary(nb, summary);
                     let _ = streamer.lighting.light_mut().relight_dirty(&[nb]);
                 } else {
-                    streamer.l0_supply_chunks.insert(nb, chunk);
+                    streamer.residency.insert_supply_for_test(nb, chunk);
                 }
             }
         }
@@ -470,7 +471,7 @@ fn cold_chunk_eviction_releases_resident_payload_and_reloads_from_redb() {
     let target_cc = ChunkCoord::from_world_voxel(target[0], target[1], target[2]);
     let target_lp = LocalPos::from_world_voxel(target[0], target[1], target[2]);
     assert_eq!(streamer.edit_block(target, brick).modified_voxels, 1);
-    assert!(streamer.lod_overlay.cached_chunk_count() > 0);
+    assert!(streamer.residency.lod_overlay().cached_chunk_count() > 0);
 
     // 刷盘确认落盘，随后移出 L0 范围并触发远景 L1/L2 构网，验证冷块载荷从热内存彻底释放。
     streamer.flush_storage().unwrap();
@@ -481,7 +482,7 @@ fn cold_chunk_eviction_releases_resident_payload_and_reloads_from_redb() {
     assert!(streamer.chunk(target_cc).is_none());
     assert_eq!(storage.pending_dirty_count(), 0);
     assert_eq!(
-        streamer.lod_overlay.cached_chunk_count(),
+        streamer.residency.lod_overlay().cached_chunk_count(),
         0,
         "已落盘且卸载的冷块载荷必须从 LodOverlay 缓存释放"
     );
@@ -490,7 +491,7 @@ fn cold_chunk_eviction_releases_resident_payload_and_reloads_from_redb() {
     // 再移远使所有 L0 与之无关后返回原焦点，确认从 world.redb 无损重载。
     streamer.update_focus(ChunkCoord::new(80, 0, 0), 1);
     streamer.wait_until_idle(&mut ev);
-    assert_eq!(streamer.lod_overlay.cached_chunk_count(), 0);
+    assert_eq!(streamer.residency.lod_overlay().cached_chunk_count(), 0);
 
     streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
     streamer.wait_until_idle(&mut ev);
@@ -1240,7 +1241,7 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
             for dy in -1_i64..=1 {
                 for dx in -1_i64..=1 {
                     let nb = cc.offset(dx, dy, dz).unwrap();
-                    if !streamer.chunks.contains_key(&nb) {
+                    if !streamer.residency.has_chunk(nb) {
                         let data = Arc::new(streamer.generator.generate_chunk(nb));
                         streamer.insert_chunk(nb, data);
                     }
@@ -1454,7 +1455,7 @@ fn hysteresis_and_stale_delivered_foldback_rebuilds_after_edit_and_reuses_unchan
         .find(|&c| stale_s.physics.l0_geometry_is_non_empty(c))
         .expect("切换至 far_view 后应存在进入 stale_delivered 的完整非空 L0 块");
     let stale_before = Arc::clone(stale_s.shared_l0_geometry(candidate).unwrap());
-    assert!(!stale_s.chunks.contains_key(&candidate));
+    assert!(!stale_s.residency.has_chunk(candidate));
 
     // 滞留期间经 VDB 编辑该块：统一印记立即判失效，碰撞就绪降级为 Loading 且 shared_l0_geometry 返回 None。
     let orig = candidate.origin_voxel().unwrap();
@@ -1507,9 +1508,9 @@ fn l0_input_closure_builds_complete_edge_chunks_at_radius_1_and_allows_walking_a
     streamer.update_focus(center, 1);
     let mut ev = wait_idle(&mut streamer);
 
-    assert!(streamer.chunks.contains_key(&edge));
+    assert!(streamer.residency.has_chunk(edge));
     assert!(
-        !streamer.chunks.contains_key(&outer_supply),
+        !streamer.residency.has_chunk(outer_supply),
         "纯数据供给块不得进入视觉驻留 chunks"
     );
     assert!(
@@ -1525,7 +1526,7 @@ fn l0_input_closure_builds_complete_edge_chunks_at_radius_1_and_allows_walking_a
         "纯数据供给块绝不得生成碰撞体"
     );
     assert!(
-        streamer.l0_supply_chunks.is_empty() && streamer.supply_refcounts.is_empty(),
+        streamer.residency.supply_is_empty() && streamer.residency.supply_refcounts_is_empty(),
         "收敛后纯数据供给缓存与引用计数必须全部归零回收"
     );
 
@@ -1665,8 +1666,8 @@ fn light_tiles_push_consistently_across_cache_restore_and_hysteresis_foldback() 
     hyst.update_focus(ChunkCoord::new(0, -1, 0), 2);
     ev.clear();
     hyst.wait_until_idle(&mut ev);
-    assert!(hyst.chunks.contains_key(&lit_chunk));
-    assert!(hyst.chunks.contains_key(&dark_chunk));
+    assert!(hyst.residency.has_chunk(lit_chunk));
+    assert!(hyst.residency.has_chunk(dark_chunk));
 
     // 移出 desired 但留在滞回区 (hysteresis_l0)：chunks 与光照仍在驻留，未编辑折返不重推。
     hyst.update_focus(ChunkCoord::new(-3, -1, 0), 2);
@@ -2451,7 +2452,7 @@ fn physics_release_and_shell_gen_arrival_keep_zero_undelivered_and_no_stale_full
     );
     assert!(
         !streamer.physics.has_l0_geometry(shell_target)
-            && !streamer.l0_mesh_closures.contains(&shell_target),
+            && !streamer.residency.is_l0_mesh_closure_member(shell_target),
         "MacroShell L0 块绝不得在 Gen 到包后注册冗余 Full 27 邻域闭包"
     );
 
@@ -2504,9 +2505,8 @@ fn faulted_cold_dirty_roof_conservatively_blocks_skylight_without_leak() {
         )])
         .unwrap();
     streamer.lighting.invalidate_sky_col_blocked(faulted_roof);
-    streamer.vdb_present.remove(&faulted_roof);
-    streamer.vdb_cold_retained.remove(&faulted_roof);
-    streamer.faulted_chunks.insert(
+    streamer.residency.drop_vdb_tracking_for_test(faulted_roof);
+    streamer.residency.insert_fault_for_test(
         faulted_roof,
         "simulated cold roof storage io fault".to_string(),
     );
@@ -3044,7 +3044,7 @@ fn cold_load_matching_in_flight_coarse_ticket_is_preserved_across_anchor_move() 
         crate::worldgen::TerrainFieldMode::default_macro_shell(),
         "前置条件：x=100 时 L1(0,-1,0) 应为 MacroShell 模式"
     );
-    assert!(!streamer.lod_overlay.has_refresh(target));
+    assert!(!streamer.residency.lod_overlay().has_refresh(target));
     let initial_ticket = streamer
         .in_flight_lod
         .get(&target)
@@ -3067,7 +3067,7 @@ fn cold_load_matching_in_flight_coarse_ticket_is_preserved_across_anchor_move() 
         crate::worldgen::TerrainFieldMode::default_macro_shell(),
         "前置条件：x=110 时 L1(0,-1,0) 仍应为 MacroShell 模式"
     );
-    assert!(!streamer.lod_overlay.has_refresh(target));
+    assert!(!streamer.residency.lod_overlay().has_refresh(target));
     let after_move_ticket = streamer
         .in_flight_lod
         .get(&target)
@@ -3187,7 +3187,7 @@ fn node_shell_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
                 view.camera_pos[1] - CAMERA_ROOT_VERT_MARGIN_M,
                 view.camera_pos[1] + CAMERA_ROOT_VERT_MARGIN_M,
             ));
-            let dirty_interval = s.lod_overlay.dirty_axis_bounds_in_range_m(
+            let dirty_interval = s.residency.lod_overlay().dirty_axis_bounds_in_range_m(
                 axis,
                 view_min_m,
                 view_max_m,
@@ -3421,11 +3421,11 @@ fn node_shell_cache_never_masks_dynamic_edits_or_undo_collapse() {
         .expect("编辑深腹块应成功");
 
     assert!(
-        streamer.lod_overlay.has_dirty_in_node(air_node),
+        streamer.residency.lod_overlay().has_dirty_in_node(air_node),
         "纯空块编辑必须击穿缓存并登记活跃脏叠层"
     );
     assert!(
-        streamer.lod_overlay.has_dirty_in_node(deep_node),
+        streamer.residency.lod_overlay().has_dirty_in_node(deep_node),
         "深腹块编辑必须击穿缓存并登记活跃脏叠层"
     );
     assert!(
@@ -3443,11 +3443,11 @@ fn node_shell_cache_never_masks_dynamic_edits_or_undo_collapse() {
     let _ = wait_idle(&mut streamer);
 
     assert!(
-        !streamer.lod_overlay.has_dirty_in_node(air_node),
+        !streamer.residency.lod_overlay().has_dirty_in_node(air_node),
         "撤销纯空块编辑后应折叠清除活跃脏标记"
     );
     assert!(
-        !streamer.lod_overlay.has_dirty_in_node(deep_node),
+        !streamer.residency.lod_overlay().has_dirty_in_node(deep_node),
         "撤销深腹块编辑后应折叠清除活跃脏标记"
     );
     assert!(
@@ -3628,11 +3628,9 @@ fn cold_loaded_uniform_dirty_fold_reconciles_far_field_coarse_and_l0_keys() {
     let l0_base_chunk = Arc::new(ChunkData::uniform(l0_base_uni));
 
     // 先仅对 far_lod 内部脏块执行真实 wait_idle，验证远场粗叶确以 Full 交付。
-    streamer.persisted_dirty.insert(dirty_coarse_c);
-    streamer.active_dirty_l0.insert(dirty_coarse_c);
     streamer
-        .lod_overlay
-        .register_stored_coords(&[dirty_coarse_c], MAX_LOD_LEVEL);
+        .residency
+        .register_dirty_for_test(dirty_coarse_c, MAX_LOD_LEVEL);
     streamer.reconcile_view(view, true);
     let _ = wait_idle(&mut streamer);
 
@@ -3647,11 +3645,9 @@ fn cold_loaded_uniform_dirty_fold_reconciles_far_field_coarse_and_l0_keys() {
     );
 
     // 模拟 far_l0_c 尚未回包但邻居 far_l0_nb 因 3x3x3 邻域脏标记已先按 L0Full 交付。
-    streamer.persisted_dirty.insert(far_l0_c);
-    streamer.active_dirty_l0.insert(far_l0_c);
     streamer
-        .lod_overlay
-        .register_stored_coords(&[far_l0_c], MAX_LOD_LEVEL);
+        .residency
+        .register_dirty_for_test(far_l0_c, MAX_LOD_LEVEL);
     streamer.reconcile_view_inner(view, true, false);
     assert!(
         streamer.lod_tree.contains_l0(far_l0_c) && streamer.lod_tree.contains_l0(far_l0_nb),
@@ -3681,7 +3677,7 @@ fn cold_loaded_uniform_dirty_fold_reconciles_far_field_coarse_and_l0_keys() {
         (far_l0_c, l0_base_chunk, false),
     ] {
         if keep_supply {
-            streamer.supply_refcounts.insert(coord, 1);
+            streamer.residency.insert_supply_ref_for_test(coord, 1);
         }
         streamer.next_ticket += 1;
         let ticket = streamer.next_ticket;
@@ -3695,13 +3691,13 @@ fn cold_loaded_uniform_dirty_fold_reconciles_far_field_coarse_and_l0_keys() {
             summary,
         });
         if keep_supply {
-            streamer.supply_refcounts.remove(&coord);
-            streamer.l0_supply_chunks.remove(&coord);
+            streamer.residency.remove_supply_ref_for_test(coord);
+            streamer.residency.remove_supply_for_test(coord);
         }
     }
     let _ = wait_idle(&mut streamer);
 
-    assert!(!streamer.lod_overlay.has_dirty_in_node(far_lod));
+    assert!(!streamer.residency.lod_overlay().has_dirty_in_node(far_lod));
     assert_eq!(
         streamer.desired_delivery_key(far_lod).field_mode(),
         shell_mode
@@ -3774,11 +3770,9 @@ fn gen_fold_to_l0_pruned_skips_chunks_and_light_and_wakes_waiting_physics_neighb
         .expect("cy = -5 深岩块必为基线均匀岩体");
     let base_chunk = Arc::new(ChunkData::uniform(base_uni));
 
-    streamer.persisted_dirty.insert(pruned_c);
-    streamer.active_dirty_l0.insert(pruned_c);
     streamer
-        .lod_overlay
-        .register_stored_coords(&[pruned_c], MAX_LOD_LEVEL);
+        .residency
+        .register_dirty_for_test(pruned_c, MAX_LOD_LEVEL);
     streamer.reconcile_view_inner(view, true, false);
     assert!(streamer.lod_tree.contains_l0(pruned_c));
 
@@ -3787,11 +3781,11 @@ fn gen_fold_to_l0_pruned_skips_chunks_and_light_and_wakes_waiting_physics_neighb
         for dy in -1_i64..=1 {
             for dx in -1_i64..=1 {
                 let nb = phys_nb.offset(dx, dy, dz).unwrap();
-                if nb == pruned_c || streamer.chunks.contains_key(&nb) {
+                if nb == pruned_c || streamer.residency.has_chunk(nb) {
                     continue;
                 }
                 let data = Arc::new(generator.generate_chunk(nb));
-                streamer.l0_supply_chunks.insert(nb, data);
+                streamer.residency.insert_supply_for_test(nb, data);
             }
         }
     }
@@ -3801,8 +3795,8 @@ fn gen_fold_to_l0_pruned_skips_chunks_and_light_and_wakes_waiting_physics_neighb
         streamer.needs_mesh.contains(&phys_nb) && !streamer.ready_mesh.contains(&phys_nb),
         "前置条件：phys_nb 必须正在等待唯一缺失块 pruned_c"
     );
-    assert!(streamer.supply_refcounts.contains_key(&pruned_c));
-    assert!(!streamer.chunks.contains_key(&pruned_c));
+    assert!(streamer.residency.has_supply_ref(pruned_c));
+    assert!(!streamer.residency.has_chunk(pruned_c));
 
     streamer.next_ticket += 1;
     let ticket = streamer.next_ticket;
@@ -3816,7 +3810,7 @@ fn gen_fold_to_l0_pruned_skips_chunks_and_light_and_wakes_waiting_physics_neighb
     });
 
     assert!(
-        !streamer.chunks.contains_key(&pruned_c),
+        !streamer.residency.has_chunk(pruned_c),
         "经 Gen 回包折叠为 L0Pruned 后绝不得写入视觉 chunks"
     );
     assert!(
@@ -3834,13 +3828,13 @@ fn gen_fold_to_l0_pruned_skips_chunks_and_light_and_wakes_waiting_physics_neighb
         AabbCollisionReadiness::Ready
     );
     assert!(streamer.is_l0_pruned_visual(pruned_c));
-    assert!(!streamer.chunks.contains_key(&pruned_c));
+    assert!(!streamer.residency.has_chunk(pruned_c));
     assert!(streamer.light_sample_at(pruned_c, [0, 0, 0]).is_none());
 
     streamer.release_l0_collision(phys_nb);
     assert!(
-        !streamer.l0_supply_chunks.contains_key(&pruned_c)
-            && !streamer.supply_refcounts.contains_key(&pruned_c),
+        !streamer.residency.has_supply_chunk(pruned_c)
+            && !streamer.residency.has_supply_ref(pruned_c),
         "物理保活释放后供给缓存与引用计数必须彻底回收"
     );
     streamer.shutdown_discard();
@@ -3868,11 +3862,9 @@ fn gen_supply_only_fold_releases_last_refcount_without_orphan_supply_chunk() {
         .expect("outer_c 深岩块必为基线均匀岩体");
     let base_chunk = Arc::new(ChunkData::uniform(base_uni));
 
-    streamer.persisted_dirty.insert(outer_c);
-    streamer.active_dirty_l0.insert(outer_c);
     streamer
-        .lod_overlay
-        .register_stored_coords(&[outer_c], MAX_LOD_LEVEL);
+        .residency
+        .register_dirty_for_test(outer_c, MAX_LOD_LEVEL);
     streamer.reconcile_view_inner(view, true, false);
 
     assert!(!streamer.is_lod_in_near_field(LodCoord::l0(inner_c)));
@@ -3899,10 +3891,9 @@ fn gen_supply_only_fold_releases_last_refcount_without_orphan_supply_chunk() {
     streamer.clear_pending_gen();
     streamer.needs_mesh.clear();
     streamer.ready_mesh.clear();
-    streamer.l0_mesh_closures.clear();
-    streamer.supply_refcounts.clear();
+    streamer.residency.clear_closures_and_supply_refs_for_test();
     streamer.schedule_l0_mesh(inner_c, false);
-    assert_eq!(streamer.supply_refcounts.get(&outer_c), Some(&1));
+    assert_eq!(streamer.residency.supply_ref_get(outer_c), Some(&1));
 
     // 纯供给 Gen 回包（summary = None）：折叠后 inner_c 转为 L0Pruned 并撤销对 outer_c 的最后一份引用。
     streamer.next_ticket += 1;
@@ -3916,14 +3907,14 @@ fn gen_supply_only_fold_releases_last_refcount_without_orphan_supply_chunk() {
     });
 
     assert!(
-        !streamer.supply_refcounts.contains_key(&outer_c),
+        !streamer.residency.has_supply_ref(outer_c),
         "纯供给折叠后应撤销 inner_c 的唯一供给引用"
     );
     assert!(
-        !streamer.l0_supply_chunks.contains_key(&outer_c),
+        !streamer.residency.has_supply_chunk(outer_c),
         "最后一份引用撤空后 l0_supply_chunks 绝不得残留无引用 outer_c"
     );
-    assert!(!streamer.chunks.contains_key(&outer_c));
+    assert!(!streamer.residency.has_chunk(outer_c));
     assert!(streamer.light_sample_at(outer_c, [0, 0, 0]).is_none());
     let _ = wait_idle(&mut streamer);
     assert_eq!(

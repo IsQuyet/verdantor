@@ -119,7 +119,8 @@ impl WorldStreamer {
     ) {
         debug_assert!(lod.level > 0);
         let mode = self.desired_lod_field_mode(lod);
-        let content_rev = refresh_rev.unwrap_or_else(|| self.lod_overlay.content_rev(lod));
+        let content_rev =
+            refresh_rev.unwrap_or_else(|| self.residency.lod_overlay().content_rev(lod));
         self.stage_node(lod, DeliveryKey::coarse(mode, spec, content_rev), geom);
     }
 
