@@ -145,7 +145,7 @@ fn auto_freeze_burst_coalescing_queue_disk_caps_and_write_failure_isolation() {
             .expect("create world storage");
         let meta = storage.meta();
         storage.save_meta(meta).expect("save world.meta unaffected");
-        storage.flush().expect("flush world storage unaffected");
+        storage.close().expect("close world storage unaffected");
     }
 }
 

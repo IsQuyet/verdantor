@@ -171,7 +171,7 @@ pub(super) fn drive_world_streaming(
     streamer.poll_with_budget(&mut events, light_budget);
     sync.last_stats = streamer.stats();
     sync.last_storage_stats = streamer.storage_stats();
-    let _ = sync.sync_storage_poison(streamer);
+    let _ = sync.sync_storage_status(streamer);
     sync.streamer_idle = streamer.is_idle();
     let poll_streamer_ms = if profiling {
         Instant::now().duration_since(after_view).as_secs_f32() * 1000.0

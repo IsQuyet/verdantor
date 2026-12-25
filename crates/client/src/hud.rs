@@ -69,9 +69,11 @@ enum HudTopBanner {
     LodLegend,
     LightLegend,
     Toast,
-    FaultHover,
-    StorageFrozen,
+    SaveAlert,
 }
+
+#[derive(Component)]
+struct HudSaveAlertText;
 
 #[derive(Component)]
 struct HudToastText;
@@ -300,9 +302,9 @@ fn spawn_hud(mut commands: Commands, hud: Res<HudState>) {
                 ));
             });
 
-            // 故障块安全悬停警告条（不受 F3 隐藏影响，明确区分故障拦截与正常加载等待）
+            // 存档保存失败或只读损坏警告条（不受 F3 隐藏影响，区分可恢复失败与致命损坏）
             top.spawn((
-                HudTopBanner::FaultHover,
+                HudTopBanner::SaveAlert,
                 Node {
                     display: Display::None,
                     flex_direction: FlexDirection::Row,
@@ -327,40 +329,8 @@ fn spawn_hud(mut commands: Commands, hud: Res<HudState>) {
             ))
             .with_children(|bar| {
                 bar.spawn((
-                    Text::new("FAULTED CHUNK: SAFE HOVER"),
-                    TextFont::from_font_size(FontSize::Px(11.0)),
-                    TextColor(COLOR_BAD),
-                ));
-            });
-
-            // 存档毒锁只读冻结警告条（不受 F3 隐藏影响，引导玩家安全返回标题页处理存档）
-            top.spawn((
-                HudTopBanner::StorageFrozen,
-                Node {
-                    display: Display::None,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    padding: UiRect::axes(Val::Px(11.0), Val::Px(5.0)),
-                    border: UiRect {
-                        left: Val::Px(2.0),
-                        right: Val::Px(1.0),
-                        top: Val::Px(1.0),
-                        bottom: Val::Px(1.0),
-                    },
-                    border_radius: BorderRadius::all(Val::Px(3.0)),
-                    ..default()
-                },
-                BackgroundColor(COLOR_LEGEND_BG),
-                BorderColor {
-                    left: COLOR_BAD,
-                    right: COLOR_BORDER,
-                    top: COLOR_BORDER,
-                    bottom: COLOR_BORDER,
-                },
-            ))
-            .with_children(|bar| {
-                bar.spawn((
-                    Text::new("STORAGE ERROR: READ-ONLY FREEZE (ESC -> RETURN TO TITLE)"),
+                    HudSaveAlertText,
+                    Text::new(""),
                     TextFont::from_font_size(FontSize::Px(11.0)),
                     TextColor(COLOR_BAD),
                 ));
@@ -887,6 +857,35 @@ type SparkBarQuery<'w, 's> = Query<
     (Without<HudTopBanner>, Without<HudStatusDot>),
 >;
 
+type HudToastTextQuery<'w, 's> = Single<
+    'w,
+    's,
+    &'static mut Text,
+    (
+        With<HudToastText>,
+        Without<HudField>,
+        Without<HudSaveAlertText>,
+    ),
+>;
+
+type HudSaveAlertTextQuery<'w, 's> = Single<
+    'w,
+    's,
+    (&'static mut Text, &'static mut TextColor),
+    (
+        With<HudSaveAlertText>,
+        Without<HudField>,
+        Without<HudToastText>,
+    ),
+>;
+
+type HudFieldsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static HudField, &'static mut Text, &'static mut TextColor),
+    (Without<HudToastText>, Without<HudSaveAlertText>),
+>;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "HUD 更新系统统一同步两态开关、顶部独立图例/Toast 与各结构化遥测槽位"
@@ -898,14 +897,15 @@ fn update_hud(
     mut was_in_title: Local<bool>,
     mut prev_shortage: Local<Option<(u32, u32)>>,
     mut prev_hold: Local<ColliderHoldState>,
-    mut prev_poisoned: Local<bool>,
+    mut prev_save_alert: Local<u8>,
     mut panel_vis: Single<&mut Visibility, (With<HudPanel>, Without<HudTopCenterRoot>)>,
     mut top_vis: Single<&mut Visibility, (With<HudTopCenterRoot>, Without<HudPanel>)>,
-    mut top_banners: Query<(&HudTopBanner, &mut Node), Without<HudSparkBar>>,
-    mut toast_text: Single<&mut Text, (With<HudToastText>, Without<HudField>)>,
+    mut top_banners: Query<(&HudTopBanner, &mut Node, &mut BorderColor), Without<HudSparkBar>>,
+    mut toast_text: HudToastTextQuery,
+    mut save_alert_text: HudSaveAlertTextQuery,
     mut status_dots: Query<(&HudStatusDot, &mut BackgroundColor), Without<HudSparkBar>>,
     mut spark_bars: SparkBarQuery,
-    mut fields: Query<(&HudField, &mut Text, &mut TextColor), Without<HudToastText>>,
+    mut fields: HudFieldsQuery,
 ) {
     let in_title = sources
         .menu
@@ -956,20 +956,43 @@ fn update_hud(
         .as_deref()
         .and_then(|d| d.active_toast(now_real));
 
-    let fault_hover_active =
-        sources.player.mode == MoveMode::Walk && sources.player.is_fault_hover();
-    let storage_poisoned = sources.sync.is_storage_poisoned();
-    for (banner, mut node) in &mut top_banners {
+    let storage_fatal = sources.sync.is_storage_fatal();
+    let save_failed = !storage_fatal && sources.sync.last_save_error().is_some();
+    let save_alert_state = if storage_fatal {
+        2_u8
+    } else if save_failed {
+        1_u8
+    } else {
+        0_u8
+    };
+    let alert_color = if storage_fatal { COLOR_BAD } else { COLOR_WARN };
+    for (banner, mut node, mut border) in &mut top_banners {
         let show = match banner {
             HudTopBanner::LodLegend => cur_debug_view == DebugViewMode::LodMap,
             HudTopBanner::LightLegend => cur_debug_view == DebugViewMode::Lighting,
             HudTopBanner::Toast => active_toast.is_some(),
-            HudTopBanner::FaultHover => fault_hover_active,
-            HudTopBanner::StorageFrozen => storage_poisoned,
+            HudTopBanner::SaveAlert => save_alert_state != 0,
         };
         let desired = if show { Display::Flex } else { Display::None };
         if node.display != desired {
             node.display = desired;
+        }
+        if *banner == HudTopBanner::SaveAlert && border.left != alert_color {
+            border.left = alert_color;
+        }
+    }
+    if save_alert_state != 0 {
+        let msg = if storage_fatal {
+            "SAVE CORRUPTED - READ ONLY (RETURN TO TITLE)"
+        } else {
+            "AUTO-SAVE FAILED - CHECK DISK / RETRY"
+        };
+        if save_alert_text.0.0 != msg {
+            save_alert_text.0.0.clear();
+            save_alert_text.0.0.push_str(msg);
+        }
+        if save_alert_text.1.0 != alert_color {
+            save_alert_text.1.0 = alert_color;
         }
     }
     if let Some(msg) = active_toast
@@ -1006,8 +1029,8 @@ fn update_hud(
             hud.force_refresh = true;
         }
     }
-    if *prev_poisoned != storage_poisoned {
-        *prev_poisoned = storage_poisoned;
+    if *prev_save_alert != save_alert_state {
+        *prev_save_alert = save_alert_state;
         if hud.visible {
             hud.force_refresh = true;
         }
@@ -1103,7 +1126,6 @@ fn update_hud(
         MoveMode::Fly => ("Fly", COLOR_TEXT_KEY),
         MoveMode::Walk => match sources.player.collider_hold {
             ColliderHoldState::WaitingLoading => ("WaitL0", COLOR_WARN),
-            ColliderHoldState::FaultHover => ("FaultHover", COLOR_BAD),
             ColliderHoldState::Active if sources.player.character.grounded => {
                 ("Walk", COLOR_TEXT_KEY)
             }
@@ -1258,10 +1280,14 @@ fn update_hud(
                 let _ = write!(text.0, "{time_lbl} ({phase:.2})");
             }
             HudField::SaveInfo => {
-                if storage_poisoned {
+                if storage_fatal {
                     let name = sources.sync.active_world_name().unwrap_or("World");
                     let _ = write!(text.0, "{name} (READ-ONLY)");
                     color.0 = COLOR_BAD;
+                } else if save_failed {
+                    let name = sources.sync.active_world_name().unwrap_or("World");
+                    let _ = write!(text.0, "{name} (SAVE FAILED)");
+                    color.0 = COLOR_WARN;
                 } else {
                     color.0 = COLOR_TEXT_PRIMARY;
                     match sources.sync.storage_stats() {
@@ -1536,14 +1562,6 @@ mod tests {
         app.world_mut().spawn((FlyCamera, Transform::default()));
         app.update();
 
-        let fault_banner_display = |app: &mut App| -> Display {
-            let world = app.world_mut();
-            let mut q = world.query::<(&HudTopBanner, &Node)>();
-            q.iter(world)
-                .find(|(b, _)| **b == HudTopBanner::FaultHover)
-                .map(|(_, n)| n.display)
-                .unwrap()
-        };
         let mode_tag = |app: &mut App| -> (String, Color) {
             let world = app.world_mut();
             let mut q = world.query::<(&HudField, &Text, &TextColor)>();
@@ -1552,9 +1570,6 @@ mod tests {
                 .map(|(_, t, c)| (t.0.clone(), c.0))
                 .unwrap()
         };
-
-        // 正常加载等待态（F3 隐藏）：不显示故障悬停横幅。
-        assert_eq!(fault_banner_display(&mut app), Display::None);
 
         // 打开 F3：ModeTag 立即显示 WaitL0 并着警告色。
         app.world_mut()
@@ -1568,35 +1583,10 @@ mod tests {
         assert!(wait_text.contains("WaitL0"), "got {wait_text}");
         assert!(wait_text.is_ascii());
         assert_eq!(wait_color, COLOR_WARN);
-        assert_eq!(fault_banner_display(&mut app), Display::None);
-
-        // 切入故障安全悬停态：ModeTag 立刻切换为 FaultHover（红色），顶部横幅同步显现。
-        app.world_mut().resource_mut::<PlayerState>().collider_hold = ColliderHoldState::FaultHover;
-        app.update();
-        let (fault_text, fault_color) = mode_tag(&mut app);
-        assert!(fault_text.contains("FaultHover"), "got {fault_text}");
-        assert!(fault_text.is_ascii());
-        assert_eq!(fault_color, COLOR_BAD);
-        assert_eq!(fault_banner_display(&mut app), Display::Flex);
-
-        // 关闭 F3 调试面板后，顶部故障安全悬停横幅仍保持可见，防止玩家无提示被卡住。
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::F3);
-        app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .reset_all();
-        assert_eq!(fault_banner_display(&mut app), Display::Flex);
-
-        // 脱离故障悬停后顶部横幅立刻收起。
-        app.world_mut().resource_mut::<PlayerState>().collider_hold = ColliderHoldState::Active;
-        app.update();
-        assert_eq!(fault_banner_display(&mut app), Display::None);
     }
 
     #[test]
-    fn hud_shows_storage_frozen_banner_and_read_only_save_info_and_clears_on_reset() {
+    fn hud_shows_save_alert_banner_for_transient_and_fatal_errors_and_clears_on_reset() {
         use std::sync::Arc;
         use world::ContentRegistry;
 
@@ -1620,13 +1610,21 @@ mod tests {
         app.world_mut().spawn((FlyCamera, Transform::default()));
         app.update();
 
-        let frozen_banner_display = |app: &mut App| -> Display {
+        let alert_banner = |app: &mut App| -> (Display, String) {
             let world = app.world_mut();
-            let mut q = world.query::<(&HudTopBanner, &Node)>();
-            q.iter(world)
-                .find(|(b, _)| **b == HudTopBanner::StorageFrozen)
+            let display = world
+                .query::<(&HudTopBanner, &Node)>()
+                .iter(world)
+                .find(|(b, _)| **b == HudTopBanner::SaveAlert)
                 .map(|(_, n)| n.display)
-                .unwrap()
+                .unwrap();
+            let text = world
+                .query::<(&HudSaveAlertText, &Text)>()
+                .iter(world)
+                .next()
+                .map(|(_, t)| t.0.clone())
+                .unwrap();
+            (display, text)
         };
         let save_info = |app: &mut App| -> (String, Color) {
             let world = app.world_mut();
@@ -1637,17 +1635,32 @@ mod tests {
                 .unwrap()
         };
 
-        // 正常健康世界不显示冻结横幅。
-        assert_eq!(frozen_banner_display(&mut app), Display::None);
+        assert_eq!(alert_banner(&mut app).0, Display::None);
 
-        // 触发毒锁（F3 隐藏时顶部冻结横幅仍须立即可见）。
+        // 1. 可恢复瞬态保存失败：独立于 F3 弹出琥珀色提示。
         app.world_mut()
             .resource_mut::<WorldSyncState>()
-            .set_test_storage_poison_reason(Some("edit tx dropped".to_owned()));
+            .set_test_save_status(Some("disk full".to_owned()), None);
         app.update();
-        assert_eq!(frozen_banner_display(&mut app), Display::Flex);
+        let (disp, text) = alert_banner(&mut app);
+        assert_eq!(disp, Display::Flex);
+        assert_eq!(text, "AUTO-SAVE FAILED - CHECK DISK / RETRY");
+        assert!(text.is_ascii());
 
-        // 打开 F3：SaveInfo 立刻显示 READ-ONLY 并着红色（纯 ASCII）。
+        // 2. 不可恢复损坏：升级为只读红色提示。
+        app.world_mut()
+            .resource_mut::<WorldSyncState>()
+            .set_test_save_status(
+                Some("corrupt record".to_owned()),
+                Some("corrupt record".to_owned()),
+            );
+        app.update();
+        let (disp_fatal, text_fatal) = alert_banner(&mut app);
+        assert_eq!(disp_fatal, Display::Flex);
+        assert_eq!(text_fatal, "SAVE CORRUPTED - READ ONLY (RETURN TO TITLE)");
+        assert!(text_fatal.is_ascii());
+
+        // 打开 F3：SaveInfo 立刻显示 READ-ONLY 并着红色。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::F3);
@@ -1660,12 +1673,12 @@ mod tests {
         assert!(frozen_text.is_ascii());
         assert_eq!(frozen_color, COLOR_BAD);
 
-        // 模拟返回标题并打开新健康世界：横幅收起、SaveInfo 恢复默认色且不再显示 READ-ONLY。
+        // 模拟返回标题并打开新健康世界：横幅收起、SaveInfo 恢复默认色。
         app.world_mut()
             .resource_mut::<WorldSyncState>()
             .set_active_world(Some("Fresh".to_owned()), 2);
         app.update();
-        assert_eq!(frozen_banner_display(&mut app), Display::None);
+        assert_eq!(alert_banner(&mut app).0, Display::None);
         let (fresh_text, fresh_color) = save_info(&mut app);
         assert!(!fresh_text.contains("READ-ONLY"), "got {fresh_text}");
         assert_eq!(fresh_color, COLOR_TEXT_PRIMARY);

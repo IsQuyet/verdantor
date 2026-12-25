@@ -478,8 +478,13 @@ fn spatial_probe_respects_persisted_edit_in_uniform_sky_chunk_outside_desired() 
     let mut editor = generator.generate_chunk(sky_coord).edit();
     let local = LocalPos::new(4, 4, 4).unwrap();
     editor.set_block(local.index(), BlockId(1));
-    storage.mark_dirty(sky_coord, Arc::new(editor.finish()));
-    storage.flush().unwrap();
+    storage
+        .save_checkpoint_blocking(world::SaveCheckpoint {
+            chunks: vec![(sky_coord, Arc::new(editor.finish()))],
+            meta: storage.meta(),
+            player: None,
+        })
+        .unwrap();
 
     let mut streamer = WorldStreamer::with_storage(
         generator,

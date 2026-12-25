@@ -189,7 +189,8 @@ pub struct WorldSyncState {
     last_view_sync_at: Option<Instant>,
     last_stats: WorldStats,
     last_storage_stats: Option<StorageStats>,
-    storage_poison_reason: Option<String>,
+    save_error: Option<String>,
+    storage_fatal_reason: Option<String>,
     streamer_idle: bool,
     pub total_input_vertices: usize,
     pub total_output_vertices: usize,
@@ -348,7 +349,8 @@ impl WorldSyncState {
             last_view_sync_at: None,
             last_stats: WorldStats::default(),
             last_storage_stats: None,
-            storage_poison_reason: None,
+            save_error: None,
+            storage_fatal_reason: None,
             streamer_idle: false,
             total_input_vertices: 0,
             total_output_vertices: 0,
@@ -423,7 +425,8 @@ impl WorldSyncState {
     pub(crate) fn set_active_world(&mut self, world_name: Option<String>, seed: u64) {
         self.active_world_name = world_name;
         self.active_seed = seed;
-        self.storage_poison_reason = None;
+        self.save_error = None;
+        self.storage_fatal_reason = None;
         self.world_epoch = self.world_epoch.wrapping_add(1);
     }
 
@@ -435,36 +438,41 @@ impl WorldSyncState {
         self.last_storage_stats
     }
 
-    /// 查询当前活动世界存储是否已进入不可恢复毒锁（只读冻结态）。
+    /// 查询当前活动世界存储是否已进入不可恢复的只读损坏态（`fatal_error`）。
     #[must_use]
-    pub fn is_storage_poisoned(&self) -> bool {
-        self.storage_poison_reason.is_some()
+    pub fn is_storage_fatal(&self) -> bool {
+        self.storage_fatal_reason.is_some()
     }
 
-    /// 返回活动世界存储的毒锁原因；正常读写态或无持久化存储时返回 `None`。
-    #[cfg(test)]
+    /// 查询最近一次自动保存或手动保存是否失败（可恢复瞬态错误或致命错误）。
     #[must_use]
-    pub(crate) fn storage_poison_reason(&self) -> Option<&str> {
-        self.storage_poison_reason.as_deref()
+    pub fn last_save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
     }
 
-    /// 从权威流式器同步存储毒锁状态，并在毒锁态返回 `true`（正常与已锁存态均零堆分配）。
-    pub(crate) fn sync_storage_poison(&mut self, streamer: &WorldStreamer) -> bool {
-        if streamer.is_storage_poisoned() {
-            if self.storage_poison_reason.is_none() {
-                self.storage_poison_reason = streamer.storage_poison_reason();
+    /// 从权威流式器同步存储只读态与最近保存错误；进入 `fatal_error` 时返回 `true`。
+    pub(crate) fn sync_storage_status(&mut self, streamer: &WorldStreamer) -> bool {
+        self.save_error = streamer.last_save_error();
+        if streamer.is_storage_fatal() {
+            if self.storage_fatal_reason.is_none() {
+                self.storage_fatal_reason = streamer.storage_fatal_reason();
             }
             return true;
         }
-        if self.storage_poison_reason.is_some() {
-            self.storage_poison_reason = None;
+        if self.storage_fatal_reason.is_some() {
+            self.storage_fatal_reason = None;
         }
         false
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_storage_poison_reason(&mut self, reason: Option<String>) {
-        self.storage_poison_reason = reason;
+    pub(crate) fn set_test_save_status(
+        &mut self,
+        save_error: Option<String>,
+        fatal_reason: Option<String>,
+    ) {
+        self.save_error = save_error;
+        self.storage_fatal_reason = fatal_reason;
     }
 
     pub fn visible_mesh_count(&self) -> usize {
@@ -966,7 +974,8 @@ impl WorldSyncState {
         self.last_view_sync_at = None;
         self.last_stats = WorldStats::default();
         self.last_storage_stats = None;
-        self.storage_poison_reason = None;
+        self.save_error = None;
+        self.storage_fatal_reason = None;
         self.streamer_idle = false;
         self.total_input_vertices = 0;
         self.total_output_vertices = 0;

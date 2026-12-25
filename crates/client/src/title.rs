@@ -1292,7 +1292,7 @@ fn unload_world_with_save(
     left_held: bool,
 ) {
     // Phase 1 (Non-destructive Save): keep streamer and all active world state intact.
-    if let Some(streamer) = lifecycle.streamer_host.streamer.as_ref()
+    if let Some(streamer) = lifecycle.streamer_host.streamer.as_mut()
         && let Err(err) = save_active_world(
             streamer,
             &lifecycle.cam_state,

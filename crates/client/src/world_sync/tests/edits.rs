@@ -289,8 +289,13 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         let mut editor = seed_chunk.edit();
         editor.set_block(lp.index(), brick);
         seed_chunk = editor.finish();
-        storage.mark_dirty(target_c0, Arc::new(seed_chunk));
-        storage.flush().unwrap();
+        storage
+            .save_checkpoint_blocking(world::SaveCheckpoint {
+                chunks: vec![(target_c0, Arc::new(seed_chunk))],
+                meta: storage.meta(),
+                player: None,
+            })
+            .unwrap();
 
         let mut h = SyncHarness::new(false);
         let mut streamer = WorldStreamer::with_storage(
@@ -500,11 +505,21 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
             .iter()
             .map(|&c| (c, Arc::clone(&brick_arc)))
             .collect();
-        storage.mark_dirty_batch(&dirty_batch);
-        storage.flush().unwrap();
+        storage
+            .save_checkpoint_blocking(world::SaveCheckpoint {
+                chunks: dirty_batch,
+                meta: storage.meta(),
+                player: None,
+            })
+            .unwrap();
         let clear_batch: Vec<_> = coords.iter().map(|&c| (c, Arc::clone(&air_arc))).collect();
-        storage.mark_dirty_batch(&clear_batch);
-        storage.flush().unwrap();
+        storage
+            .save_checkpoint_blocking(world::SaveCheckpoint {
+                chunks: clear_batch,
+                meta: storage.meta(),
+                player: None,
+            })
+            .unwrap();
 
         let mut h = SyncHarness::new(false);
         let mut streamer =

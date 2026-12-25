@@ -129,71 +129,122 @@ impl Drop for TempWorldDir {
     }
 }
 
-#[derive(Resource, Default)]
+const AUTOSAVE_INTERVAL_SECS: f32 = 30.0;
+const AUTOSAVE_DIRTY_THRESHOLD: usize = 128;
+
+#[derive(Resource)]
 struct PersistExitGuard {
     flushed: bool,
     last_storage_ptr: Option<usize>,
     profile_dirty: bool,
+    last_pose: Option<([f32; 3], [f32; 2], bool)>,
+    autosave_timer: Timer,
 }
 
-/// 持久化生命周期插件：启动时对齐世界锚点材质偏移，游玩期随地形脏块暂存玩家状态以实现单事务自动落盘，退出时单笔 ACID 提交并安全关闭。
+impl Default for PersistExitGuard {
+    fn default() -> Self {
+        Self {
+            flushed: false,
+            last_storage_ptr: None,
+            profile_dirty: false,
+            last_pose: None,
+            autosave_timer: Timer::from_seconds(AUTOSAVE_INTERVAL_SECS, TimerMode::Repeating),
+        }
+    }
+}
+
+/// 持久化生命周期插件：启动时对齐世界锚点材质偏移，游玩期定时或按脏块阈值提交后台整世界检查点，退出时单笔 ACID 提交并安全关闭。
 pub(crate) struct PersistExitPlugin;
 
 impl Plugin for PersistExitPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PersistExitGuard>()
             .add_systems(Startup, sync_initial_world_offset)
-            .add_systems(
-                Update,
-                stage_player_profile_for_pending_chunks.after(ClientStep::Edit),
-            )
+            .add_systems(Update, autosave_world_checkpoint.after(ClientStep::Edit))
             .add_systems(Last, flush_and_save_on_exit.in_set(OnAppExitSystems));
     }
 }
 
-fn stage_player_profile_for_pending_chunks(
-    cam_state: Option<Res<CameraState>>,
-    player: Option<Res<PlayerState>>,
-    camera: Query<&Transform, With<FlyCamera>>,
-    inventory: Option<Res<PlayerInventory>>,
-    streamer_host: NonSend<StreamerHost>,
+#[derive(bevy::ecs::system::SystemParam)]
+struct AutosaveContext<'w, 's> {
+    time: Res<'w, Time>,
+    cam_state: Option<Res<'w, CameraState>>,
+    player: Option<Res<'w, PlayerState>>,
+    camera: Query<'w, 's, &'static Transform, With<FlyCamera>>,
+    inventory: Option<Res<'w, PlayerInventory>>,
+}
+
+fn autosave_world_checkpoint(
+    ctx: AutosaveContext,
+    mut streamer_host: NonSendMut<StreamerHost>,
+    mut sync: Option<ResMut<crate::world_sync::WorldSyncState>>,
     mut guard: ResMut<PersistExitGuard>,
 ) {
-    let Some(storage) = streamer_host
-        .streamer
-        .as_ref()
-        .and_then(WorldStreamer::storage)
-    else {
+    let Some(streamer) = streamer_host.streamer.as_mut() else {
         guard.last_storage_ptr = None;
         guard.profile_dirty = false;
+        guard.last_pose = None;
+        guard.autosave_timer.reset();
+        return;
+    };
+    streamer.poll_checkpoint();
+    let Some(storage) = streamer.storage() else {
+        guard.last_storage_ptr = None;
+        guard.profile_dirty = false;
+        guard.last_pose = None;
+        guard.autosave_timer.reset();
         return;
     };
     let ptr = Arc::as_ptr(storage) as usize;
     if guard.last_storage_ptr != Some(ptr) {
         guard.last_storage_ptr = Some(ptr);
         guard.profile_dirty = false;
-        return;
+        guard.last_pose = None;
+        guard.autosave_timer.reset();
     }
-    if storage.is_poisoned() {
+    if let Some(sync) = sync.as_deref_mut()
+        && sync.sync_storage_status(streamer)
+    {
         guard.profile_dirty = false;
         return;
     }
-    let Some(inventory) = inventory else {
+    if storage.is_fatal() {
+        guard.profile_dirty = false;
         return;
-    };
-    if inventory.is_changed() {
+    }
+
+    if let Some(inv) = ctx.inventory.as_ref()
+        && inv.is_changed()
+    {
         guard.profile_dirty = true;
     }
-    if guard.profile_dirty && storage.pending_dirty_count() > 0 {
-        let updated_meta = cam_state
-            .as_deref()
-            .zip(player.as_deref())
-            .map(|(cs, pl)| build_updated_meta(storage, cs, pl, camera.single().ok()));
-        if let Err(err) = storage.stage_player_state(updated_meta, Some(&inventory.profile)) {
-            eprintln!("verdantor: failed to stage player profile: {err}");
-        } else {
-            guard.profile_dirty = false;
-        }
+
+    let dirty_chunks = streamer.pending_dirty_chunks();
+    let camera_tf = ctx.camera.single().ok();
+    let updated_meta = ctx
+        .cam_state
+        .as_deref()
+        .zip(ctx.player.as_deref())
+        .map(|(cs, pl)| build_updated_meta(storage, cs, pl, camera_tf));
+    let cur_pose = updated_meta
+        .as_ref()
+        .map(|m| (m.player_pos, m.player_yaw_pitch, m.walk_mode));
+    let pose_changed = cur_pose.is_some() && cur_pose != guard.last_pose;
+
+    guard.autosave_timer.tick(ctx.time.delta());
+    let hit_threshold = dirty_chunks >= AUTOSAVE_DIRTY_THRESHOLD;
+    let timer_due = guard.autosave_timer.just_finished()
+        && (dirty_chunks > 0 || guard.profile_dirty || pose_changed);
+    if !hit_threshold && !timer_due {
+        return;
+    }
+
+    let meta = updated_meta.unwrap_or_else(|| storage.meta());
+    let profile = ctx.inventory.as_deref().map(|inv| &inv.profile);
+    if streamer.try_submit_checkpoint(meta, profile) {
+        guard.profile_dirty = false;
+        guard.last_pose = cur_pose;
+        guard.autosave_timer.reset();
     }
 }
 
@@ -240,7 +291,7 @@ pub(crate) fn build_updated_meta(
 /// `WorldMeta` (player pose/orientation/move mode), and `PlayerProfile` (play mode/inventory/dock)
 /// inside a single `world.redb` ACID transaction while keeping `WorldStreamer` intact.
 pub(crate) fn save_active_world(
-    streamer: &WorldStreamer,
+    streamer: &mut WorldStreamer,
     cam_state: &CameraState,
     player: &PlayerState,
     camera_tf: Option<&Transform>,
@@ -256,7 +307,7 @@ pub(crate) fn save_active_world(
 }
 
 pub(crate) fn save_and_shutdown_streamer(
-    streamer: WorldStreamer,
+    mut streamer: WorldStreamer,
     cam_state: &CameraState,
     player: &PlayerState,
     camera_tf: Option<&Transform>,
@@ -275,7 +326,6 @@ pub(crate) fn save_and_shutdown_streamer(
             .shutdown()
             .map_err(|err| format_io_save_error("Failed to flush and close world storage", &err)),
         Err(_) => {
-            // 单笔快照事务失败回滚后，不得在关闭阶段单独刷盘地形脏块，确保地形与玩家状态严格原子一致。
             streamer.shutdown_discard();
             Ok(())
         }
@@ -661,7 +711,7 @@ uv_scale = 1.0
         fs::create_dir_all(&barrier).expect("create barrier dir");
 
         let err = save_active_world(
-            &streamer,
+            &mut streamer,
             &cam_state,
             &player,
             Some(&cam_tf),
@@ -681,7 +731,7 @@ uv_scale = 1.0
         // Remove barrier and retry save.
         fs::remove_dir(&barrier).expect("remove barrier dir");
         save_active_world(
-            &streamer,
+            &mut streamer,
             &cam_state,
             &player,
             Some(&cam_tf),
@@ -761,15 +811,9 @@ uv_scale = 1.0
         let edited_chunk = ChunkCoord::new(0, 0, 0);
         let storage_ref = Arc::clone(streamer.storage().expect("storage attached"));
         let updated_meta = build_updated_meta(&storage_ref, &cam_state, &player, Some(&cam_tf));
-        {
-            let edit_tx = storage_ref.begin_edit_tx();
-            assert_eq!(streamer.edit_block(edited_vox, brick).modified_voxels, 1);
-            assert_eq!(storage_ref.pending_dirty_count(), 1);
-            assert_eq!(storage_ref.saved_chunk_count(), 0);
-            edit_tx
-                .commit(Some(updated_meta.clone()), Some(&profile))
-                .expect("publish paired edit_tx before save_and_shutdown");
-        }
+        assert_eq!(streamer.edit_block(edited_vox, brick).modified_voxels, 1);
+        assert_eq!(streamer.pending_dirty_chunks(), 1);
+        assert_eq!(storage_ref.saved_chunk_count(), 0);
 
         let err = save_and_shutdown_streamer(
             streamer,
@@ -787,38 +831,17 @@ uv_scale = 1.0
         fs::remove_dir(&barrier).expect("remove barrier");
         assert!(!world_dir.path().join("player.toml").exists());
 
-        // Verify all three tables (chunk_diffs, world_meta, player_state) stayed strictly atomic:
-        // either all at prior V0/P0 (when commit_snapshot ran before the 250ms coalesce window) or
-        // all at committed V1/P1 (if OS preemption > 250ms allowed background auto-flush of the
-        // already-paired edit_tx before save_and_shutdown_streamer ran). The deterministic
-        // zero-chunk rollback proof under writer pause lives in `world::storage` unit tests.
         let (reopened, restored_meta, bound_reopen) =
             open_world_storage(world_dir.path(), base_reg).expect("reopen after failed exit");
         let lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
-        let saved_count = reopened.saved_chunk_count();
-        let restored_chunk = reopened
-            .load_chunk(edited_chunk)
-            .expect("load_chunk after failed exit");
-        let restored_profile = reopened
-            .load_player_profile(&bound_reopen)
-            .expect("load_player_profile after failed exit");
-        let all_v0 = saved_count == 0
-            && restored_chunk.is_none()
-            && restored_meta == initial_meta
-            && restored_profile == PlayerProfile::default();
-        let all_v1 = saved_count == 1
-            && restored_chunk
-                .as_ref()
-                .is_some_and(|c| c.get(lp.index()).block == brick)
-            && restored_meta == updated_meta
-            && restored_profile == profile;
-        assert!(
-            all_v0 || all_v1,
-            "reopened world.redb must never split chunk_diffs/world_meta/player_state across V0/V1: \
-             saved_count={saved_count}, restored_meta={restored_meta:?}, restored_profile={restored_profile:?}"
+        assert_eq!(reopened.saved_chunk_count(), 0);
+        assert!(reopened.load_chunk(edited_chunk).unwrap().is_none());
+        assert_eq!(restored_meta, initial_meta);
+        assert_eq!(
+            reopened.load_player_profile(&bound_reopen).unwrap(),
+            PlayerProfile::default()
         );
 
-        // Retry phase after barrier removal: edit (if still at V0) + save_and_shutdown_streamer must persist all 3 tables cleanly.
         let retry_gen = TerrainGenerator::from_registry(
             TerrainConfig {
                 seed: restored_meta.seed,
@@ -838,18 +861,10 @@ uv_scale = 1.0
         retry_streamer.update_focus(edited_chunk, 1);
         ev.clear();
         retry_streamer.wait_until_idle(&mut ev);
-        if all_v0 {
-            let retry_storage = Arc::clone(retry_streamer.storage().expect("retry storage"));
-            let retry_tx = retry_storage.begin_edit_tx();
-            assert_eq!(
-                retry_streamer.edit_block(edited_vox, brick).modified_voxels,
-                1
-            );
-            let retry_meta = build_updated_meta(&retry_storage, &cam_state, &player, Some(&cam_tf));
-            retry_tx
-                .commit(Some(retry_meta), Some(&profile))
-                .expect("commit retry edit_tx");
-        }
+        assert_eq!(
+            retry_streamer.edit_block(edited_vox, brick).modified_voxels,
+            1
+        );
         save_and_shutdown_streamer(
             retry_streamer,
             &cam_state,
