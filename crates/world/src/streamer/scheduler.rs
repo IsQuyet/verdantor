@@ -260,30 +260,64 @@ impl WorldStreamer {
         }
     }
 
+    #[inline]
+    fn has_in_flight_work(&self) -> bool {
+        !self.in_flight_gen.is_empty()
+            || !self.in_flight_mesh.is_empty()
+            || !self.in_flight_lod.is_empty()
+    }
+
+    #[inline]
+    fn local_idle_progress_snapshot(
+        &self,
+        events_len: usize,
+    ) -> (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        bool,
+        bool,
+        bool,
+    ) {
+        (
+            events_len,
+            self.pending_gen.len(),
+            self.needs_mesh.len(),
+            self.ready_mesh.len(),
+            self.pending_lod.len(),
+            self.pending_light_dirty.len(),
+            self.pending_light_unloads.len(),
+            self.staged_meshes.len(),
+            self.light.has_unpushed_tiles(),
+            self.transitions.has_pending_work(),
+            self.has_unsynced_storage_faults(),
+        )
+    }
+
     /// 阻塞等待所有待生成与待构网任务收敛到稳态（供基准与测试使用）。
     pub fn wait_until_idle(&mut self, events: &mut Vec<WorldEvent>) {
         self.poll_with_budget(events, None);
         while !self.is_idle() {
-            if self.has_unsynced_storage_faults()
-                || !self.pending_light_unloads.is_empty()
-                || !self.pending_light_dirty.is_empty()
-                || self.light.has_unpushed_tiles()
-                || !self.ready_mesh.is_empty()
-                || !self.pending_gen.is_empty()
-                || !self.pending_lod.is_empty()
-                || self.transitions.has_pending_work()
-            {
+            if !self.has_in_flight_work() {
+                let before = self.local_idle_progress_snapshot(events.len());
                 self.poll_with_budget(events, None);
                 if self.is_idle() {
                     break;
                 }
+                if !self.has_in_flight_work() {
+                    let after = self.local_idle_progress_snapshot(events.len());
+                    if after != before {
+                        continue;
+                    }
+                    debug_assert!(false, "调度队列非空且本地零进展时必须存在可等待的后台任务");
+                    break;
+                }
             }
-            debug_assert!(
-                !self.in_flight_gen.is_empty()
-                    || !self.in_flight_mesh.is_empty()
-                    || !self.in_flight_lod.is_empty(),
-                "调度队列非空时必然存在可等待的后台任务"
-            );
             let Ok(done) = self.done_rx.recv() else {
                 break;
             };

@@ -3088,3 +3088,72 @@ fn cold_load_matching_in_flight_coarse_ticket_is_preserved_across_anchor_move() 
     );
     streamer.shutdown().unwrap();
 }
+
+#[test]
+fn wait_until_idle_drains_more_than_two_empty_short_circuit_batches_without_in_flight_work() {
+    // 复现纯高空 max_lod=0 半径 4（9^3 = 729 块 > 2 * 256 单轮空短路上限）：
+    // 先冻结构网等待 729 块生成与光照排空，再解冻调 wait_until_idle，必须持续本地推进至完整收敛而不触发断言或卡死。
+    let cfg = TerrainConfig {
+        caves: false,
+        ..TerrainConfig::default()
+    };
+    let mut streamer = WorldStreamer::new(
+        TerrainGenerator::new(cfg),
+        StreamerConfig {
+            max_in_flight_gen: 64,
+            max_in_flight_mesh: 8,
+            max_lod: 0,
+            ..StreamerConfig::default()
+        },
+    );
+    streamer.set_in_flight_limits(64, 0);
+    let focus = ChunkCoord::new(0, 250, 0);
+    streamer.update_view(LodViewParams::from_focus(
+        focus,
+        4,
+        std::f32::consts::FRAC_PI_4,
+        720.0,
+        0,
+        LodQuality::Medium,
+    ));
+
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        streamer.poll_with_budget(&mut events, None);
+        if streamer.pending_gen.is_empty()
+            && streamer.in_flight_gen.is_empty()
+            && streamer.pending_light_dirty.is_empty()
+            && !streamer.light.has_unpushed_tiles()
+            && streamer.ready_mesh.len() > 2 * super::super::MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "等待纯空高空块进入 ready_mesh 超时: desired={}, ready={}, pending_gen={}, in_flight_gen={}, light_dirty={}, unpushed={}",
+            streamer.lod_tree.desired().len(),
+            streamer.ready_mesh.len(),
+            streamer.pending_gen.len(),
+            streamer.in_flight_gen.len(),
+            streamer.pending_light_dirty.len(),
+            streamer.light.has_unpushed_tiles(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        streamer.ready_mesh.len() > 2 * super::super::MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH,
+        "前置条件：待短路纯空块数应超过两轮单次短路上限，当前 {}",
+        streamer.ready_mesh.len()
+    );
+
+    streamer.set_in_flight_limits(64, 8);
+    streamer.wait_until_idle(&mut events);
+    assert!(streamer.is_idle(), "解冻后 wait_until_idle 必须完整收敛");
+    let (desired, delivered) = streamer.spatial_demand_counts();
+    assert_eq!(
+        desired, delivered,
+        "729 块纯高空短路收敛后 spatial_demand_counts 必须 0 欠账"
+    );
+    streamer.shutdown().unwrap();
+}
