@@ -30,10 +30,10 @@ static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
 /// 除单调刷新版本 `rev` 外，还精确记录自上次交付以来被体素编辑/撤销实际触及的
 /// 共享面与共享棱影响盒位掩码，用于在边界判定中区分“真实触及接缝的刷新”与“无关内部或远端编辑”。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LodRefreshState {
-    pub(crate) rev: u64,
-    pub(crate) dirty_face_mask: u8,
-    pub(crate) dirty_edge_mask: u16,
+struct LodRefreshState {
+    rev: u64,
+    dirty_face_mask: u8,
+    dirty_edge_mask: u16,
 }
 
 /// 稀疏 L0 脏块到 L1–L4 远景粗块的按需叠加索引与共享数据缓存。
@@ -149,10 +149,13 @@ impl LodOverlay {
         self.refresh_pending.contains_key(&lod)
     }
 
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) fn refresh_state(&self, lod: LodCoord) -> Option<LodRefreshState> {
-        self.refresh_pending.get(&lod).copied()
+    pub(crate) fn refresh_masks(&self, lod: LodCoord) -> Option<(u8, u16)> {
+        self.refresh_pending
+            .get(&lod)
+            .map(|s| (s.dirty_face_mask, s.dirty_edge_mask))
     }
 
     #[inline]
@@ -185,25 +188,6 @@ impl LodOverlay {
         {
             self.refresh_pending.remove(&lod);
         }
-    }
-
-    /// 回滚未发出的 `MeshSwap` 卸载/覆写项时，恢复旧在屏粗节点原本携带的内容刷新义务与接缝脏掩码，
-    /// 并保留滞留期间可能已写入的更新刷新代次。
-    #[inline]
-    pub(crate) fn merge_or_restore_refresh(&mut self, lod: LodCoord, restored: LodRefreshState) {
-        self.next_refresh_rev = self.next_refresh_rev.max(restored.rev);
-        self.content_revs
-            .entry(lod)
-            .and_modify(|rev| *rev = (*rev).max(restored.rev))
-            .or_insert(restored.rev);
-        self.refresh_pending
-            .entry(lod)
-            .and_modify(|state| {
-                state.rev = state.rev.max(restored.rev);
-                state.dirty_face_mask |= restored.dirty_face_mask;
-                state.dirty_edge_mask |= restored.dirty_edge_mask;
-            })
-            .or_insert(restored);
     }
 
     #[inline]

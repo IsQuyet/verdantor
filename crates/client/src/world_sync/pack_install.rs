@@ -628,9 +628,18 @@ impl WorldSyncState {
     }
 
     /// 当帧同步打包并立即替换编辑产生的脏 L0 网格，同时取消并使在途旧异步打包任务失效。
+    ///
+    /// - 先通过 `streamer.poll()` 结算由本次编辑触发的父子换挡或空祖先裂开；
+    /// - 仅对 `updated_meshes` 与本轮 `poll()` 中落入 `dirty_chunks` 的 L0 网格执行当帧同步打包与原位/换挡提交，
+    ///   不把远处常规流式 L0 拖入同步打包，且保留对在途 `pending_swaps` 的保守原子等待。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "编辑热路径需要同时传入脏块集合、原位网格与 ECS/资产上下文"
+    )]
     pub(crate) fn apply_edit_meshes_immediately(
         &mut self,
         streamer: &mut WorldStreamer,
+        dirty_chunks: &[ChunkCoord],
         updated_meshes: &[(LodCoord, Arc<SurfaceGeometry>)],
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
@@ -643,43 +652,78 @@ impl WorldSyncState {
         self.last_stats = streamer.stats();
         self.last_storage_stats = streamer.storage_stats();
         self.streamer_idle = streamer.is_idle();
+        let mut poll_dirty_geoms: std::collections::HashMap<LodCoord, Arc<SurfaceGeometry>> =
+            std::collections::HashMap::new();
         for ev in events.drain(..) {
+            if !dirty_chunks.is_empty() {
+                match &ev {
+                    world::WorldEvent::MeshReady { coord, geometry }
+                        if coord.level == 0 && dirty_chunks.contains(&coord.coord) =>
+                    {
+                        poll_dirty_geoms.insert(*coord, Arc::clone(geometry));
+                    }
+                    world::WorldEvent::MeshSwap(batch) => {
+                        for (coord, geometry) in &batch.install {
+                            if coord.level == 0 && dirty_chunks.contains(&coord.coord) {
+                                poll_dirty_geoms.insert(*coord, Arc::clone(geometry));
+                            }
+                        }
+                        for coord in &batch.unload {
+                            if coord.level == 0 {
+                                poll_dirty_geoms.remove(coord);
+                            }
+                        }
+                    }
+                    world::WorldEvent::MeshUnloaded(coord) if coord.level == 0 => {
+                        poll_dirty_geoms.remove(coord);
+                    }
+                    _ => {}
+                }
+            }
             self.apply_world_event(ev);
         }
         self.events = events;
+        for (coord, _) in updated_meshes {
+            poll_dirty_geoms.remove(coord);
+        }
 
-        let mut pack_targets = Vec::with_capacity(updated_meshes.len());
+        let mut pack_targets: Vec<(LodCoord, &Arc<SurfaceGeometry>)> =
+            Vec::with_capacity(updated_meshes.len() + poll_dirty_geoms.len());
         let mut touched_swaps = Vec::new();
-        for (coord, geometry) in updated_meshes {
-            self.cancel_pending_pack(*coord);
-            self.despawn_gpu_lru_immediately(commands, meshes, *coord);
-            if let Some(swap_id) = self.find_overlapping_ancestor_swap(*coord) {
+        for (coord, geometry) in updated_meshes
+            .iter()
+            .map(|(c, g)| (*c, g))
+            .chain(poll_dirty_geoms.iter().map(|(c, g)| (*c, g)))
+        {
+            self.cancel_pending_pack(coord);
+            self.despawn_gpu_lru_immediately(commands, meshes, coord);
+            if let Some(swap_id) = self.find_overlapping_ancestor_swap(coord) {
                 if !touched_swaps.contains(&swap_id) {
                     touched_swaps.push(swap_id);
                 }
-                self.coord_to_swap.insert(*coord, swap_id);
+                self.coord_to_swap.insert(coord, swap_id);
                 if let Some(batch) = self.pending_swaps.get_mut(&swap_id) {
-                    if let Some(SwapInstallSlot::Packing) = batch.installs.get(coord) {
+                    if let Some(SwapInstallSlot::Packing) = batch.installs.get(&coord) {
                         batch.remaining_packs -= 1;
                     }
-                    if batch.unloads.remove(coord) {
+                    if batch.unloads.remove(&coord) {
                         self.pending_swap_unloads -= 1;
                     }
                     if geometry.is_empty() {
-                        batch.installs.insert(*coord, SwapInstallSlot::Empty);
+                        batch.installs.insert(coord, SwapInstallSlot::Empty);
                     } else {
-                        pack_targets.push((*coord, geometry));
+                        pack_targets.push((coord, geometry));
                     }
                 }
                 continue;
             }
-            if self.has_installed_ancestor(*coord) {
+            if self.has_installed_ancestor(coord) {
                 continue;
             }
             if geometry.is_empty() {
-                self.despawn_live_immediately(commands, meshes, *coord);
+                self.despawn_live_immediately(commands, meshes, coord);
             } else {
-                pack_targets.push((*coord, geometry));
+                pack_targets.push((coord, geometry));
             }
         }
         let packed_results: Vec<(LodCoord, Option<PackedTerrainMesh>, Weak<SurfaceGeometry>)> =

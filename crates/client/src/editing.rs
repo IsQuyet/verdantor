@@ -618,6 +618,7 @@ fn handle_editing(
             );
             sync.apply_edit_meshes_immediately(
                 streamer,
+                &outcome.dirty_chunks,
                 &outcome.updated_meshes,
                 &mut commands,
                 &mut meshes,
@@ -666,6 +667,7 @@ fn handle_editing(
             );
             sync.apply_edit_meshes_immediately(
                 streamer,
+                &outcome.edit_outcome.dirty_chunks,
                 &outcome.edit_outcome.updated_meshes,
                 &mut commands,
                 &mut meshes,
@@ -725,6 +727,7 @@ fn handle_editing(
                 );
                 sync.apply_edit_meshes_immediately(
                     streamer,
+                    &edit_outcome.dirty_chunks,
                     &edit_outcome.updated_meshes,
                     &mut commands,
                     &mut meshes,

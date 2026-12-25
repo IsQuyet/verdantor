@@ -530,6 +530,7 @@ fn drive_real_streamer_sync_test(
         if !ready.is_empty() {
             sync.apply_edit_meshes_immediately(
                 streamer,
+                &[],
                 &ready,
                 &mut commands,
                 &mut meshes,

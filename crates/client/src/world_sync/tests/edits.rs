@@ -388,8 +388,8 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             "编辑前父块 anc 仍应处于已安装可见态"
         );
 
-        // 3. 同帧编辑唯一非空子块（加砖或挖空至空几何）触发 release_refinement(anc)，
-        //    并立即调用 apply_edit_meshes_immediately。
+        // 3. 同帧编辑唯一非空子块（加砖或挖空至空几何）将新几何写入 staged_meshes，
+        //    随后由 apply_edit_meshes_immediately 经 poll() 唯一出口结算 release_refinement(anc) 并在当帧同步完成打包与换挡提交。
         let outcome = if carve_to_empty {
             streamer.edit_block([2 * 32 + 4, 2 * 32 + 4, 4], world::BLOCK_AIR)
         } else {
@@ -397,12 +397,18 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         };
         assert_eq!(outcome.modified_voxels, 1);
         assert!(
-            outcome
-                .updated_meshes
-                .iter()
-                .any(|(c, g)| *c == target_lod && g.is_empty() == carve_to_empty)
+            outcome.dirty_chunks.contains(&target_c0),
+            "编辑结果应包含目标脏块"
         );
-        h.apply_edit_immediately(&mut streamer, &outcome.updated_meshes);
+        assert!(
+            outcome.updated_meshes.iter().all(|(c, _)| *c != target_lod),
+            "尚未交付在屏的 L0 子块不得绕过 poll() 提前进入 EditOutcome::updated_meshes"
+        );
+        h.apply_edit_with_dirty_immediately(
+            &mut streamer,
+            &outcome.dirty_chunks,
+            &outcome.updated_meshes,
+        );
 
         // 4. 严苛断言当帧（下帧 Stream 运行前）ECS 可见性绝无父子重叠、粗父块已隐藏/销毁且字节守恒。
         assert_eq!(h.sync.installed.contains_key(&target_lod), !carve_to_empty);
@@ -451,13 +457,16 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
 
         let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
         assert_eq!(outcome.modified_voxels, 1);
+        assert!(outcome.dirty_chunks.contains(&target_c0));
         assert!(
-            outcome
-                .updated_meshes
-                .iter()
-                .any(|(c, g)| *c == target_lod && !g.is_empty())
+            outcome.updated_meshes.iter().all(|(c, _)| *c != target_lod),
+            "空祖先裂开产生的新 L0 应经 poll() 唯一出口结算而非提前放入 updated_meshes"
         );
-        h.apply_edit_immediately(&mut streamer, &outcome.updated_meshes);
+        h.apply_edit_with_dirty_immediately(
+            &mut streamer,
+            &outcome.dirty_chunks,
+            &outcome.updated_meshes,
+        );
         assert!(
             h.sync.installed.contains_key(&target_lod),
             "+4000m 纯空首砖必须在编辑当帧完成客户端 GPU 打包并安装上屏"
@@ -518,7 +527,12 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
 
         let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
         assert_eq!(outcome.modified_voxels, 1);
-        h.apply_edit_immediately(&mut streamer, &outcome.updated_meshes);
+        assert!(outcome.dirty_chunks.contains(&target_c0));
+        h.apply_edit_with_dirty_immediately(
+            &mut streamer,
+            &outcome.dirty_chunks,
+            &outcome.updated_meshes,
+        );
         assert!(
             h.sync.installed.contains_key(&target_lod),
             "已清空高空 270 历史脏块后放首砖必须在编辑当帧上屏"
@@ -572,7 +586,7 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     assert_eq!(h.sync.pending_swaps.len(), 1);
     assert!(h.sync.pending_pack.contains_key(&other_l1));
 
-    // 2. 在 other_l1 仍处异步打包瞬态窗口时，空祖先 empty_l1 退场并由首砖同步交付 target_lod：
+    // 2. 在 other_l1 仍处异步打包瞬态窗口时，空祖先 empty_l1 退场并由首砖经 poll() 结算交付 target_lod：
     //    客户端必须将 target_lod 保守并入在途 pending_swap，不抢装、不重叠。
     streamer.update_view(sky_4000m_view());
     let mut ev = Vec::new();
@@ -584,13 +598,16 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     let orig = target_c0.origin_voxel().unwrap();
     let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
     assert_eq!(outcome.modified_voxels, 1);
+    assert!(outcome.dirty_chunks.contains(&target_c0));
     assert!(
-        outcome
-            .updated_meshes
-            .iter()
-            .any(|(c, g)| *c == target_lod && !g.is_empty())
+        outcome.updated_meshes.iter().all(|(c, _)| *c != target_lod),
+        "未交付的空天首砖 L0 应经 poll() 唯一出口结算而非提前进入 updated_meshes"
     );
-    h.apply_edit_immediately(&mut streamer, &outcome.updated_meshes);
+    h.apply_edit_with_dirty_immediately(
+        &mut streamer,
+        &outcome.dirty_chunks,
+        &outcome.updated_meshes,
+    );
 
     // 当帧瞬态窗口：other_l1 仍在打包，old_anc 必须继续在屏，target_lod 绝不抢装重叠。
     assert_eq!(h.sync.pending_swaps.len(), 1);

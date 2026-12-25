@@ -10,11 +10,8 @@ use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
     lod_tree::{LodContentBounds, LodViewParams, RegionClass},
     streamer::{
-        CAMERA_ROOT_VERT_MARGIN_M, WorldStreamer,
-        delivery_key::{DeliveryKey, EventSink},
-        distance_sq, same_view_geometry, streamer_pool,
-        transition::TransitionAction,
-        within_radius,
+        CAMERA_ROOT_VERT_MARGIN_M, WorldStreamer, delivery_key::DeliveryKey, distance_sq,
+        same_view_geometry, streamer_pool, transition::TransitionAction, within_radius,
     },
     worldgen::TerrainFieldMode,
 };
@@ -72,7 +69,7 @@ impl WorldStreamer {
         force: bool,
         dispatch_async: bool,
     ) {
-        let synced_faults = self.sync_storage_faults_into_pending();
+        let synced_faults = self.sync_storage_faults();
         view.max_lod = view.max_lod.min(MAX_LOD_LEVEL);
         view.root_radius = view.root_radius.max(0);
         if !force && !synced_faults && self.view.is_some_and(|prev| same_view_geometry(prev, view))
@@ -157,7 +154,6 @@ impl WorldStreamer {
             .root_radius
             .saturating_add(self.config.unload_hysteresis);
         let mut dropped_chunks = Vec::new();
-        let mut immediate_unloads = Vec::new();
 
         for &lod in &diff.removed {
             if self.pending_spec_updates.remove(&lod) {
@@ -211,27 +207,17 @@ impl WorldStreamer {
                         self.priority_gen.remove(&coord);
                     }
                     if self.is_delivered(lod) {
-                        if self.find_desired_ancestor(lod).is_some() {
-                            self.insert_stale_delivered(lod);
-                        } else {
-                            immediate_unloads.push(lod);
-                        }
+                        self.insert_stale_delivered(lod);
                     }
                 }
             } else {
                 self.in_flight_lod.remove(&lod);
                 self.staged_meshes.remove(&lod);
                 if self.is_delivered(lod) {
-                    let has_replacement = self.find_desired_ancestor(lod).is_some()
-                        || self.overlaps_desired_space(lod);
-                    if has_replacement {
-                        // 留在屏上等待原子换挡退场的旧粗节点严禁提前清空刷新义务：
-                        // 若相机折返使其重回 desired，仍须继续完成最新内容刷新。
-                        self.insert_stale_delivered(lod);
-                    } else {
-                        immediate_unloads.push(lod);
-                    }
-                } else if !self.is_in_pending_swap_rollback(lod) {
+                    // 留在屏上等待 poll() 卸载或原子换挡退场的旧粗节点严禁提前清空刷新义务：
+                    // 若在 poll() 前相机折返使其重回 desired，仍须继续完成最新内容刷新。
+                    self.insert_stale_delivered(lod);
+                } else {
                     self.lod_overlay.clear_refresh(lod);
                 }
             }
@@ -270,11 +256,7 @@ impl WorldStreamer {
                 }
                 let lod = LodCoord::l0(coord);
                 if self.is_delivered(lod) {
-                    if max_lod > 0 && self.find_desired_ancestor(lod).is_some() {
-                        self.insert_stale_delivered(lod);
-                    } else {
-                        immediate_unloads.push(lod);
-                    }
+                    self.insert_stale_delivered(lod);
                 }
             }
         }
@@ -290,6 +272,7 @@ impl WorldStreamer {
 
         if (cut_changed || force) && !self.stale_delivered.is_empty() {
             let mut drop_stale = Vec::new();
+            let mut cleanup_stale = Vec::new();
             for &lod in &self.stale_delivered {
                 if !self.is_delivered(lod) || self.is_desired(lod) {
                     drop_stale.push(lod);
@@ -298,19 +281,16 @@ impl WorldStreamer {
                 let has_replacement = self.find_desired_ancestor(lod).is_some()
                     || (lod.level > 0 && self.overlaps_desired_space(lod));
                 if !has_replacement {
-                    drop_stale.push(lod);
-                    immediate_unloads.push(lod);
+                    cleanup_stale.push(lod);
                 }
             }
             for lod in drop_stale {
                 self.remove_stale_delivered(lod);
             }
-        }
-
-        for lod in immediate_unloads {
-            self.remove_stale_delivered(lod);
-            if self.remove_delivered(lod).is_some() {
-                self.emit_mesh_unloaded_pending(lod);
+            for lod in cleanup_stale {
+                self.transitions.mark_stale_cleanup_dirty(lod);
+                self.transitions
+                    .wake_action_waiters(TransitionAction::Refine(lod));
             }
         }
 
@@ -352,10 +332,7 @@ impl WorldStreamer {
             {
                 true
             } else {
-                if !self.is_desired(lod)
-                    && !self.is_delivered(lod)
-                    && !self.is_in_pending_swap_rollback(lod)
-                {
+                if !self.is_desired(lod) && !self.is_delivered(lod) {
                     clear_refreshes.push(lod);
                 }
                 false
@@ -366,8 +343,6 @@ impl WorldStreamer {
             self.lod_overlay.clear_refresh(lod);
         }
 
-        let mut emitted = Vec::new();
-        let mut sink = EventSink::Pending(&mut emitted);
         for &lod in &diff.added {
             self.remove_stale_delivered(lod);
             self.wake_lod(lod);
@@ -384,12 +359,7 @@ impl WorldStreamer {
                     self.in_flight_mesh.remove(&coord);
                     self.release_visual_full_l0_slot(coord);
                     if !self.is_delivered_or_staged_matching(lod, target) {
-                        let _ = self.deliver_l0_visual_event_with_key(
-                            coord,
-                            target,
-                            Arc::clone(&self.empty_geometry),
-                            &mut sink,
-                        );
+                        self.stage_node(lod, target, Arc::clone(&self.empty_geometry));
                     }
                     continue;
                 }
@@ -408,11 +378,7 @@ impl WorldStreamer {
                 match target {
                     DeliveryKey::L0FaultDegraded { .. } if self.is_chunk_faulted(coord) => {
                         if !self.is_delivered_or_staged_matching(lod, target) {
-                            let _ = self.deliver_l0_visual_degraded(
-                                coord,
-                                Arc::clone(&self.empty_geometry),
-                                &mut sink,
-                            );
+                            self.stage_l0_visual_degraded(coord, Arc::clone(&self.empty_geometry));
                         }
                         if let Some(anc) = self.find_delivered_ancestor(lod) {
                             self.transitions
@@ -430,8 +396,7 @@ impl WorldStreamer {
                             self.cancel_l0_mesh(coord);
                             self.in_flight_mesh.remove(&coord);
                             self.release_visual_full_l0_slot(coord);
-                            let _ = self
-                                .deliver_l0_visual_event_with_key(coord, target, geom, &mut sink);
+                            self.stage_node(lod, target, geom);
                             continue;
                         }
                         if self.is_in_flight_key_current(lod) {
@@ -453,8 +418,7 @@ impl WorldStreamer {
                             self.in_flight_mesh.remove(&coord);
                             let phys_held = self.physics_l0_demand.contains_key(&coord);
                             self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
-                            let _ = self
-                                .deliver_l0_visual_event_with_key(coord, target, geom, &mut sink);
+                            self.stage_node(lod, target, geom);
                             continue;
                         }
                         if self.is_in_flight_key_current(lod) {
@@ -496,7 +460,7 @@ impl WorldStreamer {
                 {
                     self.staged_meshes.remove(&lod);
                     self.in_flight_lod.remove(&lod);
-                    self.enqueue_or_deliver_cached_lod(lod, target, focus_chunk, &mut sink);
+                    self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                 }
             }
         }
@@ -521,7 +485,7 @@ impl WorldStreamer {
                 for lod in stale_staged {
                     self.staged_meshes.remove(&lod);
                     let target = self.desired_delivery_key(lod);
-                    self.enqueue_or_deliver_cached_lod(lod, target, focus_chunk, &mut sink);
+                    self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                 }
 
                 let stale_in_flight: Vec<LodCoord> = self
@@ -534,7 +498,7 @@ impl WorldStreamer {
                     self.in_flight_lod.remove(&lod);
                     let target = self.desired_delivery_key(lod);
                     if !self.is_staged_key_current(lod) {
-                        self.enqueue_or_deliver_cached_lod(lod, target, focus_chunk, &mut sink);
+                        self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                     }
                 }
 
@@ -550,7 +514,7 @@ impl WorldStreamer {
                         continue;
                     }
                     let target = self.desired_delivery_key(lod);
-                    self.enqueue_or_deliver_cached_lod(lod, target, focus_chunk, &mut sink);
+                    self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                 }
                 self.mark_all_transitions_dirty();
             } else {
@@ -607,13 +571,13 @@ impl WorldStreamer {
                     let new_spec = self.lod_tree.transition_spec(lod);
                     if self.staged_meshes.contains_key(&lod) && !self.is_staged_key_current(lod) {
                         self.staged_meshes.remove(&lod);
-                        self.enqueue_or_deliver_cached_lod(lod, target, focus_chunk, &mut sink);
+                        self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                     }
                     if self.in_flight_lod.contains_key(&lod) && !self.is_in_flight_key_current(lod)
                     {
                         self.in_flight_lod.remove(&lod);
                         if !self.is_staged_key_current(lod) {
-                            self.enqueue_or_deliver_cached_lod(lod, target, focus_chunk, &mut sink);
+                            self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                         }
                     }
                     if self.is_delivered(lod) {
@@ -625,12 +589,7 @@ impl WorldStreamer {
                                 && !self.is_staged_key_current(lod)
                                 && !self.is_in_flight_key_current(lod)
                             {
-                                self.enqueue_or_deliver_cached_lod(
-                                    lod,
-                                    target,
-                                    focus_chunk,
-                                    &mut sink,
-                                );
+                                self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                             }
                             self.wake_lod_and_action(lod, TransitionAction::UpdateSpec(lod));
                         } else if was_pending {
@@ -647,9 +606,8 @@ impl WorldStreamer {
         // 当玩家近身完整域锚点移动、强制刷新或 max_lod 切换（含切回 max_lod==0 纯 L0）时，
         // 协调已驻留在 desired 中但求值域发生变化的叶节点，确保无遗留旧 Shell/剪枝。
         if near_field_moved || force || prev_max_lod != Some(view.max_lod) {
-            self.reconcile_near_field_mode_flips(focus_chunk, &mut sink);
+            self.reconcile_near_field_mode_flips(focus_chunk);
         }
-        self.push_pending_events(&mut emitted);
 
         // 升序排列 (priority, Reverse(dist2))，使 pop() 优先弹出高优先级且距焦点最近的区块。
         if !self.pending_gen.is_empty() {
@@ -659,32 +617,25 @@ impl WorldStreamer {
             self.reclassify_and_sort_pending_lod(focus_chunk);
         }
 
-        self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
-        self.push_pending_events(&mut emitted);
-        if dispatch_async && self.dispatch_pending_into(&mut EventSink::Pending(&mut emitted)) {
-            self.push_pending_events(&mut emitted);
-            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
+        // 非 poll() 入口仅启动后台任务与写入 staged_meshes，绝不提前结算换挡或发射视觉事件。
+        if dispatch_async {
+            self.dispatch_pending();
         }
-        self.push_pending_events(&mut emitted);
     }
 
-    pub(in crate::streamer) fn reconcile_single_l0_field_mode(
-        &mut self,
-        coord: ChunkCoord,
-        sink: &mut EventSink<'_>,
-    ) {
+    pub(in crate::streamer) fn reconcile_single_l0_field_mode(&mut self, coord: ChunkCoord) {
         let lod = LodCoord::l0(coord);
         let was_pruned = self.is_l0_pruned_visual(coord);
         let target = self.desired_delivery_key(lod);
 
         if matches!(target, DeliveryKey::L0Pruned { .. }) {
-            let need_deliver =
+            let need_stage =
                 !self.is_delivered_key_current(lod) || self.staged_meshes.contains_key(&lod);
             if !self.physics_l0_demand.contains_key(&coord) {
                 self.cancel_l0_mesh(coord);
                 self.in_flight_mesh.remove(&coord);
                 self.release_visual_full_l0_slot(coord);
-                if let Some(prev) = self.remove_chunk_into(coord, sink)
+                if let Some(prev) = self.remove_chunk(coord)
                     && self.supply_refcounts.contains_key(&coord)
                     && !self.vdb_present.contains(&coord)
                     && !self.is_chunk_faulted(coord)
@@ -693,14 +644,9 @@ impl WorldStreamer {
                     self.l0_supply_chunks.insert(coord, prev);
                 }
             }
-            if need_deliver {
+            if need_stage {
                 self.staged_meshes.remove(&lod);
-                let _ = self.deliver_l0_visual_event_with_key(
-                    coord,
-                    target,
-                    Arc::clone(&self.empty_geometry),
-                    sink,
-                );
+                self.stage_node(lod, target, Arc::clone(&self.empty_geometry));
             }
             return;
         }
@@ -739,7 +685,7 @@ impl WorldStreamer {
                     self.in_flight_mesh.remove(&coord);
                     self.staged_meshes.remove(&lod);
                     self.release_visual_full_l0_slot(coord);
-                    let _ = self.deliver_l0_visual_event_with_key(coord, target, geom, sink);
+                    self.stage_node(lod, target, geom);
                 } else if !self.is_in_flight_key_current(lod) {
                     self.cancel_l0_mesh(coord);
                     self.in_flight_mesh.remove(&coord);
@@ -757,7 +703,7 @@ impl WorldStreamer {
                     self.staged_meshes.remove(&lod);
                     let phys_held = self.physics_l0_demand.contains_key(&coord);
                     self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
-                    let _ = self.deliver_l0_visual_event_with_key(coord, target, geom, sink);
+                    self.stage_node(lod, target, geom);
                 } else if !self.is_in_flight_key_current(lod) {
                     self.in_flight_mesh.remove(&coord);
                     self.staged_meshes.remove(&lod);
@@ -778,14 +724,10 @@ impl WorldStreamer {
         }
     }
 
-    fn reconcile_near_field_mode_flips(
-        &mut self,
-        focus_chunk: ChunkCoord,
-        sink: &mut EventSink<'_>,
-    ) {
+    fn reconcile_near_field_mode_flips(&mut self, focus_chunk: ChunkCoord) {
         let desired_l0: Vec<ChunkCoord> = self.lod_tree.desired_l0().iter().copied().collect();
         for coord in desired_l0 {
-            self.reconcile_single_l0_field_mode(coord, sink);
+            self.reconcile_single_l0_field_mode(coord);
         }
 
         let desired_coarse: Vec<LodCoord> = self
@@ -827,7 +769,7 @@ impl WorldStreamer {
                 && !self.is_staged_key_current(lod)
                 && !self.is_in_flight_key_current(lod)
             {
-                self.enqueue_or_deliver_cached_lod(lod, target, focus_chunk, sink);
+                self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
             }
         }
     }

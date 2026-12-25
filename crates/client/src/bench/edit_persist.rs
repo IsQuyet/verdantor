@@ -500,6 +500,7 @@ fn execute_live_edit(
     sync.apply_edit_lights_immediately(&outcome.updated_lights, commands, light_volume);
     sync.apply_edit_meshes_immediately(
         streamer,
+        &outcome.dirty_chunks,
         &outcome.updated_meshes,
         commands,
         meshes,

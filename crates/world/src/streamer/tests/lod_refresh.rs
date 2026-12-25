@@ -209,7 +209,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
     assert!(sky_aim.hit.is_none());
     assert!(streamer.lod_tree.desired_l0().is_empty());
 
-    // 2. +4000m 纯空首砖：当帧原子裂开至 L0、空 L4 祖先立即退场、不滞留 staged_meshes，且碰撞/射线立即可用不穿墙。
+    // 2. +4000m 纯空首砖：当帧经 poll() 原子裂开至 L0、空 L4 祖先立即退场、不滞留 staged_meshes，且碰撞/射线立即可用不穿墙。
     let sky_chunk = ChunkCoord::new(0, 250, 0);
     let sky_lod = LodCoord::l0(sky_chunk);
     let sky_origin = sky_chunk.origin_voxel().unwrap();
@@ -218,18 +218,25 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
         brick,
     );
     assert_eq!(sky_edit.modified_voxels, 1);
+    assert!(sky_edit.dirty_chunks.contains(&sky_chunk));
+    assert!(streamer.collider().contains(sky_chunk));
+    ev.clear();
+    streamer.poll(&mut ev);
     assert!(
-        sky_edit
-            .updated_meshes
-            .iter()
-            .any(|(c, g)| *c == sky_lod && !g.is_empty()),
-        "+4000m 纯空首砖必须在当帧经 updated_meshes 返回非空 L0 网格"
+        ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, geometry } => *coord == sky_lod && !geometry.is_empty(),
+            WorldEvent::MeshSwap(batch) => batch
+                .install
+                .iter()
+                .any(|(c, g)| *c == sky_lod && !g.is_empty()),
+            _ => false,
+        }),
+        "+4000m 纯空首砖必须在当帧 poll() 结算返回非空 L0 网格"
     );
     assert!(streamer.is_delivered(sky_lod));
     assert!(!streamer.staged_meshes.contains_key(&sky_lod));
     assert!(streamer.find_delivered_ancestor(sky_lod).is_none());
     assert!(streamer.stale_delivered.is_empty());
-    assert!(streamer.collider().contains(sky_chunk));
 
     let hit_brick = streamer.raycast_aim([2.25, 4_006.0, 2.25], [0.0, -1.0, 0.0], 8.0);
     assert_eq!(hit_brick.readiness, AabbCollisionReadiness::Ready);
@@ -290,12 +297,19 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
         brick,
     );
     assert_eq!(deep_edit.modified_voxels, 1);
+    assert!(deep_edit.dirty_chunks.contains(&deep_chunk));
+    ev.clear();
+    streamer.poll(&mut ev);
     assert!(
-        deep_edit
-            .updated_meshes
-            .iter()
-            .any(|(c, g)| *c == deep_lod && !g.is_empty()),
-        "-1000m 深岩首格编辑同样必须在当帧交付非空 L0 网格"
+        ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, geometry } => *coord == deep_lod && !geometry.is_empty(),
+            WorldEvent::MeshSwap(batch) => batch
+                .install
+                .iter()
+                .any(|(c, g)| *c == deep_lod && !g.is_empty()),
+            _ => false,
+        }),
+        "-1000m 深岩首格编辑同样必须在当帧 poll() 结算交付非空 L0 网格"
     );
     assert!(streamer.is_delivered(deep_lod));
     assert!(!streamer.staged_meshes.contains_key(&deep_lod));
@@ -368,12 +382,21 @@ fn cleared_high_altitude_many_dirty_chunks_first_brick_delivers_in_single_frame(
     let orig = target_c0.origin_voxel().unwrap();
     let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
     assert_eq!(outcome.modified_voxels, 1);
+    assert!(outcome.dirty_chunks.contains(&target_c0));
+    ev.clear();
+    streamer.poll(&mut ev);
     assert!(
-        outcome
-            .updated_meshes
-            .iter()
-            .any(|(c, g)| *c == target_lod && !g.is_empty()),
-        "已清空高空 270 历史脏块后放首砖必须当帧交付，不得滞留或被粗节点上限截断"
+        ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, geometry } => {
+                *coord == target_lod && !geometry.is_empty()
+            }
+            WorldEvent::MeshSwap(batch) => batch
+                .install
+                .iter()
+                .any(|(c, g)| *c == target_lod && !g.is_empty()),
+            _ => false,
+        }),
+        "已清空高空 270 历史脏块后放首砖必须在当帧 poll() 交付，不得滞留或被粗节点上限截断"
     );
     assert!(streamer.is_delivered(target_lod));
     assert!(!streamer.staged_meshes.contains_key(&target_lod));
@@ -624,20 +647,13 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
         "派发后台刷新任务后，未交付前不得提前消费粗节点 B 的内容刷新义务"
     );
 
-    // 不调用 poll，连续在左邻空祖先 A 内远离共享面处放首砖：
+    // 紧接着在左邻空祖先 A 内远离共享面处放首砖后调用 poll()：
     // A 裂开并应 1 帧交付首砖，同时 B 的 NegX 边界虽全空，但因 B 尚有未交付内容刷新义务，
     // 严禁零拷贝晋升 B 并删除其刷新任务。
     let target_a_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
     let outcome2 = streamer.edit_block([12, 16_016, 16], brick);
     assert_eq!(outcome2.modified_voxels, 1);
-    assert!(
-        outcome2
-            .updated_meshes
-            .iter()
-            .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
-        "A 的空域首砖仍应 1 帧原子上屏"
-    );
-    assert!(!streamer.is_delivered(anc_a));
+    assert!(outcome2.dirty_chunks.contains(&target_a_lod.coord));
     assert!(
         streamer.lod_overlay.has_refresh(nb_b),
         "第二笔编辑触发 spec 变化后，B 的第一笔内容刷新义务仍必须保留"
@@ -646,8 +662,26 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
         streamer.needs_delivered_spec_update(nb_b),
         "含未交付内容刷新义务的 B 严禁被零拷贝晋升抹除 spec 更新"
     );
-
+    // 暂停新派发后单次 poll() 结算 A 的 1 帧上屏，同时确保 B 的刷新义务不被误消。
+    streamer.set_in_flight_limits(1, 0);
     ev.clear();
+    streamer.poll(&mut ev);
+    assert!(
+        ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, geometry } => {
+                *coord == target_a_lod && !geometry.is_empty()
+            }
+            WorldEvent::MeshSwap(batch) => batch
+                .install
+                .iter()
+                .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
+            _ => false,
+        }),
+        "A 的空域首砖仍应 1 帧原子上屏"
+    );
+    assert!(!streamer.is_delivered(anc_a));
+    streamer.set_in_flight_limits(8, 8);
+
     streamer.wait_until_idle(&mut ev);
     assert!(!streamer.lod_overlay.has_refresh(nb_b));
     assert_ne!(
@@ -853,15 +887,24 @@ fn diagonal_neighbor_unrelated_face_spec_update_does_not_block_empty_ancestor_fi
     );
 
     // 在 A 内远离任何共享面与棱角的 (12, 16016, 16) 放首砖：
-    // A 与 nb_diag 的共享棱带全空，A 必须顺利退场且首砖当帧同步交付，不得被 nb_diag 无关 NegX 面误拦。
+    // A 与 nb_diag 的共享棱带全空，经 poll() 结算后 A 必须顺利退场且首砖当帧交付，不得被 nb_diag 无关 NegX 面误拦。
     let target_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
     let outcome = streamer.edit_block([12, 16_016, 16], brick);
     assert_eq!(outcome.modified_voxels, 1);
+    assert!(outcome.dirty_chunks.contains(&target_lod.coord));
+    ev.clear();
+    streamer.poll(&mut ev);
     assert!(
-        outcome
-            .updated_meshes
-            .iter()
-            .any(|(c, g)| *c == target_lod && !g.is_empty()),
+        ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, geometry } => {
+                *coord == target_lod && !geometry.is_empty()
+            }
+            WorldEvent::MeshSwap(batch) => batch
+                .install
+                .iter()
+                .any(|(c, g)| *c == target_lod && !g.is_empty()),
+            _ => false,
+        }),
         "对角邻居无关面的待更新 spec 不得误拦全空共棱的空祖先首砖 1 帧上屏"
     );
     assert!(streamer.is_delivered(target_lod));
@@ -922,12 +965,21 @@ fn non_seam_whole_node_refresh_does_not_block_first_brick_delivery() {
 
         let outcome = streamer.edit_block([44, 16_016, 16], brick);
         assert_eq!(outcome.modified_voxels, 1);
+        assert!(outcome.dirty_chunks.contains(&target_lod.coord));
+        ev.clear();
+        streamer.poll(&mut ev);
         assert!(
-            outcome
-                .updated_meshes
-                .iter()
-                .any(|(c, g)| *c == target_lod && !g.is_empty()),
-            "旧新 B.NegX 采样带全空时，与 B 无关的首砖 (44,16016,16) 必须当帧同步交付，不得被块级粗刷误拦"
+            ev.iter().any(|e| match e {
+                WorldEvent::MeshReady { coord, geometry } => {
+                    *coord == target_lod && !geometry.is_empty()
+                }
+                WorldEvent::MeshSwap(batch) => batch
+                    .install
+                    .iter()
+                    .any(|(c, g)| *c == target_lod && !g.is_empty()),
+                _ => false,
+            }),
+            "旧新 B.NegX 采样带全空时，与 B 无关的首砖 (44,16016,16) 必须在当帧 poll() 交付，不得被块级粗刷误拦"
         );
         assert!(streamer.is_delivered(target_lod));
         assert!(!streamer.staged_meshes.contains_key(&target_lod));
@@ -964,12 +1016,21 @@ fn non_seam_whole_node_refresh_does_not_block_first_brick_delivery() {
 
         let outcome = streamer.edit_block([44, 16_016, 16], brick);
         assert_eq!(outcome.modified_voxels, 1);
+        assert!(outcome.dirty_chunks.contains(&target_lod.coord));
+        ev.clear();
+        streamer.poll(&mut ev);
         assert!(
-            outcome
-                .updated_meshes
-                .iter()
-                .any(|(c, g)| *c == target_lod && !g.is_empty()),
-            "B 仅存在未触及共享面的内部刷新义务时，首砖 (44,16016,16) 仍必须 1 帧上屏"
+            ev.iter().any(|e| match e {
+                WorldEvent::MeshReady { coord, geometry } => {
+                    *coord == target_lod && !geometry.is_empty()
+                }
+                WorldEvent::MeshSwap(batch) => batch
+                    .install
+                    .iter()
+                    .any(|(c, g)| *c == target_lod && !g.is_empty()),
+                _ => false,
+            }),
+            "B 仅存在未触及共享面的内部刷新义务时，首砖 (44,16016,16) 仍必须在当帧 poll() 1 帧上屏"
         );
         assert!(!streamer.is_delivered(anc_a));
         assert!(
@@ -1068,16 +1129,25 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
         "仍在屏（stale_delivered）的旧 B 严禁因离开 desired 而丢失未交付内容刷新义务"
     );
 
-    // 3. 未 poll 在 (12,16016,16) 编辑使 A 裂开并安全退场，再折回 x=24 让 B 重回 desired（新增 NegX 面）。
+    // 3. 在 (12,16016,16) 编辑并经 poll() 结算使 A 裂开并安全退场，再折回 x=24 让 B 重回 desired（新增 NegX 面）。
     let target_a_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
     let outcome_a = streamer.edit_block([12, 16_016, 16], brick);
     assert_eq!(outcome_a.modified_voxels, 1);
+    assert!(outcome_a.dirty_chunks.contains(&target_a_lod.coord));
+    ev.clear();
+    streamer.poll(&mut ev);
     assert!(
-        outcome_a
-            .updated_meshes
-            .iter()
-            .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
-        "A 应裂开并当帧交付首砖"
+        ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, geometry } => {
+                *coord == target_a_lod && !geometry.is_empty()
+            }
+            WorldEvent::MeshSwap(batch) => batch
+                .install
+                .iter()
+                .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
+            _ => false,
+        }),
+        "A 应裂开并当帧经 poll() 交付首砖"
     );
     assert!(!streamer.is_delivered(anc_a));
     assert!(streamer.lod_overlay.has_refresh(nb_b));
@@ -1354,25 +1424,34 @@ fn batch_size_invariant_edge_impact_does_not_block_first_brick_delivery() {
             assert_eq!(o.modified_voxels, 34);
         }
 
-        let state = streamer
+        let masks = streamer
             .lod_overlay
-            .refresh_state(nb_diag)
+            .refresh_masks(nb_diag)
             .expect("B 必须登记未交付内容刷新义务");
         assert_eq!(
-            state.dirty_edge_mask & shared_edge_bit,
+            masks.1 & shared_edge_bit,
             0,
             "34 格编辑均未触及 (NegX,NegZ) 共棱，严禁捏造共棱脏位 (split={split_batches})"
         );
 
-        // 在 A 内 (12,16016,16) 放首砖：无论单批 34 格还是分批 17+17 格，A 均必须退场且首砖当帧同步交付。
+        // 在 A 内 (12,16016,16) 放首砖：无论单批 34 格还是分批 17+17 格，经 poll() 结算后 A 均必须退场且首砖同帧交付。
         let outcome = streamer.edit_block([12, 16_016, 16], brick);
         assert_eq!(outcome.modified_voxels, 1);
+        assert!(outcome.dirty_chunks.contains(&target_a_lod.coord));
+        let mut ev = Vec::new();
+        streamer.poll(&mut ev);
         assert!(
-            outcome
-                .updated_meshes
-                .iter()
-                .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
-            "单批 34 格与分批 17+17 格语义必须严格一致，首砖均须当帧同步交付 (split={split_batches})"
+            ev.iter().any(|e| match e {
+                WorldEvent::MeshReady { coord, geometry } => {
+                    *coord == target_a_lod && !geometry.is_empty()
+                }
+                WorldEvent::MeshSwap(batch) => batch
+                    .install
+                    .iter()
+                    .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
+                _ => false,
+            }),
+            "单批 34 格与分批 17+17 格语义必须严格一致，首砖均须在 poll() 同帧结算交付 (split={split_batches})"
         );
         assert!(streamer.is_delivered(target_a_lod));
         assert!(!streamer.staged_meshes.contains_key(&target_a_lod));
@@ -1382,7 +1461,7 @@ fn batch_size_invariant_edge_impact_does_not_block_first_brick_delivery() {
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
-        (state.dirty_face_mask, state.dirty_edge_mask)
+        masks
     };
 
     let single_batch_masks = run_case(false);

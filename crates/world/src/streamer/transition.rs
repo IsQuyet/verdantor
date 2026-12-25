@@ -1,4 +1,4 @@
-//! LOD 原子换挡依赖闭包、过渡面/棱影响盒、空祖先安全退场与待发换挡回滚。
+//! LOD 原子换挡依赖闭包、过渡面/棱影响盒与空祖先安全退场。
 
 mod cluster;
 mod dirty_index;
@@ -7,7 +7,6 @@ mod surface_free;
 
 use std::collections::{HashMap, HashSet};
 
-pub(super) use self::dirty_index::{is_strict_descendant, pending_l0_lifecycle_state};
 pub(super) use self::geometry::compute_lod_edit_impact;
 #[cfg(test)]
 pub(super) use self::geometry::{

@@ -20,7 +20,7 @@ use voxel::{
 };
 
 use self::{
-    delivery_key::{DeliveredNode, DeliveryKey, PendingEvent, StagedNode},
+    delivery_key::{DeliveredNode, DeliveryKey, StagedNode},
     scheduler::PendingLodQueue,
     transition::TransitionDirtyState,
 };
@@ -339,11 +339,6 @@ struct ReadySyncL0Neighborhood {
     neighbor_faulted: bool,
 }
 
-struct DirtyL0Refresh {
-    updated_meshes: Vec<(LodCoord, Arc<SurfaceGeometry>)>,
-    fresh_visuals: HashMap<ChunkCoord, (DeliveryKey, Arc<SurfaceGeometry>)>,
-}
-
 /// 单个 `L0` 区块的跨消费者共享几何槽位（仅存放完整 `3×3×3` 健康邻域认证通过的有效 `Arc<SurfaceGeometry>`，
 /// 与 `WorldCollider` 严格 1:1 对齐；故障降级视觉绝不进入本表）。
 #[derive(Debug, Clone)]
@@ -565,7 +560,8 @@ pub struct WorldStreamer {
     next_lod_prefer_coarsen: bool,
     /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
     transitions: TransitionDirtyState,
-    pending_events: Vec<PendingEvent>,
+    /// 等待在下次 `poll()` 统一发射的已卸载光照区块集合（若同一区块在 `poll()` 前重载则自动取消）。
+    pending_light_unloads: HashSet<ChunkCoord>,
     collider: WorldCollider,
     empty_geometry: Arc<SurfaceGeometry>,
     mesh_cache: MeshLruCache,
@@ -646,7 +642,7 @@ impl WorldStreamer {
             coarsening_priority_rebuilds: 0,
             next_lod_prefer_coarsen: true,
             transitions: TransitionDirtyState::default(),
-            pending_events: Vec::new(),
+            pending_light_unloads: HashSet::new(),
             collider: WorldCollider::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
             mesh_cache: MeshLruCache::new(DEFAULT_MESH_LRU_MAX_ENTRIES, DEFAULT_MESH_LRU_MAX_BYTES),
@@ -712,11 +708,7 @@ impl WorldStreamer {
                     dirty.push(coord);
                 }
             }
-            let changed = self.relight_dirty_chunks(&dirty);
-            for tile in self.collect_light_tile_updates(&dirty, &changed) {
-                self.pending_events
-                    .push(PendingEvent::Other(WorldEvent::LightUpdated(tile)));
-            }
+            let _ = self.relight_dirty_chunks(&dirty);
         }
         self
     }
@@ -1126,7 +1118,7 @@ impl WorldStreamer {
         self.next_lod_prefer_coarsen = true;
         self.transitions.clear();
         self.pending_light_dirty.clear();
-        self.pending_events.clear();
+        self.pending_light_unloads.clear();
         self.l0_geometries.clear();
         self.collider.clear();
         self.mesh_cache.clear();
@@ -1241,8 +1233,10 @@ impl WorldStreamer {
             && self.pending_lod.is_empty()
             && self.in_flight_lod.is_empty()
             && self.pending_light_dirty.is_empty()
+            && self.pending_light_unloads.is_empty()
             && !self.light.has_unpushed_tiles()
-            && self.pending_events.is_empty()
+            && !self.transitions.has_pending_work()
+            && !self.has_unsynced_storage_faults()
     }
 
     #[must_use]
@@ -1274,18 +1268,6 @@ impl WorldStreamer {
     }
 
     #[inline]
-    fn has_pending_mesh_ready(&self, lod: LodCoord) -> bool {
-        !self.pending_events.is_empty()
-            && self.pending_events.iter().any(|ev| match ev {
-                PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) => *coord == lod,
-                PendingEvent::MeshSwap { batch, .. } => {
-                    batch.install.iter().any(|(c, _)| *c == lod)
-                }
-                PendingEvent::Other(_) => false,
-            })
-    }
-
-    #[inline]
     fn is_target_delivered(&self, lod: LodCoord) -> bool {
         if self.staged_meshes.contains_key(&lod) || !self.is_delivered_key_current(lod) {
             return false;
@@ -1303,7 +1285,7 @@ impl WorldStreamer {
     /// 只读判断指定节点是否同时属于当前规范 Render Cut 且已在权威流式器完成最新目标交付（仅供基准探针边界采样）。
     #[must_use]
     pub fn is_target_delivered_desired(&self, lod: LodCoord) -> bool {
-        self.is_desired(lod) && self.is_target_delivered(lod) && !self.has_pending_mesh_ready(lod)
+        self.is_desired(lod) && self.is_target_delivered(lod)
     }
 
     /// 只读返回当前规范 Render Cut 的唯一空间需求总数及权威流式器已完成目标交付的块数（仅基准阶段边界调用）。
@@ -1312,7 +1294,7 @@ impl WorldStreamer {
         let desired = self.lod_tree.desired();
         let delivered_target = desired
             .iter()
-            .filter(|&&lod| self.is_target_delivered(lod) && !self.has_pending_mesh_ready(lod))
+            .filter(|&&lod| self.is_target_delivered(lod))
             .count();
         (desired.len(), delivered_target)
     }
@@ -1334,9 +1316,7 @@ impl WorldStreamer {
         let l0 = LodCoord::l0(l0_coord);
         let desired = self.desired_covering_node(l0);
         let is_faulted = self.is_chunk_faulted(l0_coord);
-        let target_ready = !is_faulted
-            && desired
-                .is_some_and(|d| self.is_target_delivered(d) && !self.has_pending_mesh_ready(d));
+        let target_ready = !is_faulted && desired.is_some_and(|d| self.is_target_delivered(d));
         let target_has_geometry = desired.is_some_and(|d| {
             if d.level == 0 {
                 self.collider.contains(d.coord)

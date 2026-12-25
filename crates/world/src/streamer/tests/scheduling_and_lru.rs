@@ -216,7 +216,7 @@ fn decoupled_mesh_runs_without_waiting_for_light_and_uniform_empty_short_circuit
     assert!(streamer.ready_mesh.contains(&origin));
     streamer.set_in_flight_limits(8, 8);
     let mut ev = Vec::new();
-    let _ = streamer.dispatch_pending(&mut ev);
+    streamer.poll(&mut ev);
     assert!(
         streamer.in_flight_mesh.is_empty(),
         "全均匀空块不得派发到 Rayon 线程池"
@@ -270,17 +270,16 @@ fn dirty_neighbor_during_in_flight_mesh_requeues_instead_of_dropping() {
     streamer.bump_surface_input_revs([origin]);
 
     // 过期构建完成包到达时必须由统一输入印记自动识别失效：丢弃旧几何并重新排入 ready_mesh。
-    let mut ev = Vec::new();
-    let _ = streamer.handle_done(
-        WorkerDone::Mesh {
-            coord: origin,
-            ticket: 42,
-            key: DeliveryKey::L0Full { input_rev: old_rev },
-            geometry: None,
-        },
-        &mut ev,
+    streamer.handle_done(WorkerDone::Mesh {
+        coord: origin,
+        ticket: 42,
+        key: DeliveryKey::L0Full { input_rev: old_rev },
+        geometry: None,
+    });
+    assert!(
+        !streamer.staged_meshes.contains_key(&LodCoord::l0(origin)),
+        "过期印记的在途构网结果不得暂存或交付给渲染层"
     );
-    assert!(ev.is_empty(), "过期印记的在途构网结果不得交付给渲染层");
     assert!(streamer.ready_mesh.contains(&origin));
 }
 
@@ -820,8 +819,7 @@ fn coarsening_work_makes_progress_under_near_backlog_and_cold_load_stays_nearest
     // 3. 在存在更近常规积压的有限并发配额下，远景粗化与常规任务均须立即获得推进，绝不被近景积压饿死。
     streamer.set_in_flight_limits(4, 6);
     streamer.ready_mesh.clear();
-    let mut ev = Vec::new();
-    let _ = streamer.dispatch_pending(&mut ev);
+    streamer.dispatch_pending();
     let in_flight_coarsen = streamer
         .in_flight_lod
         .values()
@@ -1156,9 +1154,8 @@ fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
 
     let mut coarsen_dispatched = 0_usize;
     let mut regular_dispatched = 0_usize;
-    let mut ev = Vec::new();
     for _ in 0..4 {
-        let _ = streamer.dispatch_pending(&mut ev);
+        streamer.dispatch_pending();
         assert_eq!(
             streamer.in_flight_lod.len(),
             1,
@@ -1264,8 +1261,7 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
     }
     streamer.pending_lod.sort_all();
 
-    let mut ev = Vec::new();
-    let _ = streamer.dispatch_pending(&mut ev);
+    streamer.dispatch_pending();
     assert_eq!(
         streamer.in_flight_lod.len(),
         2,
@@ -1275,7 +1271,7 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
     // 当 in_flight_lod 已达保底目标 2 且再释放 1 个 L0 槽时，新空槽必须交回给 L0，保证近景 L0 不被反向饿死。
     streamer.in_flight_mesh.remove(&l0_candidates[0]);
     let before_l0_in_flight = streamer.in_flight_mesh.len();
-    let _ = streamer.dispatch_pending(&mut ev);
+    streamer.dispatch_pending();
     assert_eq!(streamer.in_flight_lod.len(), 2);
     assert_eq!(
         streamer.in_flight_mesh.len(),
@@ -2322,7 +2318,7 @@ fn pruning_emits_light_unloaded_clears_full_collider_and_set_max_lod_zero_restor
         events
             .iter()
             .any(|ev| matches!(ev, WorldEvent::LightUnloaded(c) if *c == target)),
-        "原地剪枝卸载 chunk 时必须正常发出 WorldEvent::LightUnloaded，严禁被 pending_events 覆盖丢失"
+        "原地剪枝卸载 chunk 时必须正常发出 WorldEvent::LightUnloaded"
     );
     assert!(
         !streamer.collider().contains(target) && !streamer.l0_geometries.contains_key(&target),
@@ -2570,15 +2566,12 @@ fn mode_flip_survives_deadband_focus_move_and_stale_full_mesh_never_overwrites_s
             physics_producer: false,
         },
     );
-    let _ = streamer.handle_done(
-        super::super::WorkerDone::Mesh {
-            coord: shell_c,
-            ticket: stale_ticket,
-            key: DeliveryKey::L0Full { input_rev: rev },
-            geometry: Some(Arc::clone(&streamer.empty_geometry)),
-        },
-        &mut events,
-    );
+    streamer.handle_done(super::super::WorkerDone::Mesh {
+        coord: shell_c,
+        ticket: stale_ticket,
+        key: DeliveryKey::L0Full { input_rev: rev },
+        geometry: Some(Arc::clone(&streamer.empty_geometry)),
+    });
     assert_eq!(
         streamer.delivered_field_mode(shell_lod),
         Some(crate::worldgen::TerrainFieldMode::default_macro_shell()),

@@ -230,21 +230,26 @@ impl WorldStreamer {
     }
 
     /// 按显式墙钟毫秒预算非阻塞推进流式收集、光照求解与后台派发（`None` 表示不限时全量消化）。
+    ///
+    /// 本入口与 [`Self::poll`] 是全部流式视觉与光照事件的唯一对外出口：
+    /// 先同步存储故障并消化后台回包、结算已就绪过渡与离场卸载，再按预算推进光照与派发后台任务，
+    /// 最后收口派发期短路产生的过渡与待发 `LightUnloaded`。
     pub fn poll_with_budget(
         &mut self,
         events: &mut Vec<WorldEvent>,
         light_budget: Option<Duration>,
     ) {
-        let mut need_transition_flush = self.sync_storage_faults_into_pending();
-        self.drain_pending_events_into(events);
+        let _ = self.sync_storage_faults();
         while let Ok(done) = self.done_rx.try_recv() {
-            need_transition_flush |= self.handle_done(done, events);
+            self.handle_done(done);
         }
+        self.flush_ready_transitions(events);
         self.flush_pending_light(light_budget, events);
-        need_transition_flush |= self.dispatch_pending(events);
-        if need_transition_flush {
+        self.dispatch_pending();
+        if self.transitions.has_pending_work() {
             self.flush_ready_transitions(events);
         }
+        self.flush_pending_light_unloads(events);
         if let Some(storage) = self.storage.as_deref() {
             let flushed_seq = storage.flushed_seq();
             if flushed_seq != self.last_evict_flushed_seq {
@@ -259,23 +264,16 @@ impl WorldStreamer {
     pub fn wait_until_idle(&mut self, events: &mut Vec<WorldEvent>) {
         self.poll_with_budget(events, None);
         while !self.is_idle() {
-            if !self.pending_events.is_empty() {
-                self.drain_pending_events_into(events);
-                if self.is_idle() {
-                    break;
-                }
-            }
-            if !self.pending_light_dirty.is_empty()
+            if self.has_unsynced_storage_faults()
+                || !self.pending_light_unloads.is_empty()
+                || !self.pending_light_dirty.is_empty()
                 || self.light.has_unpushed_tiles()
                 || !self.ready_mesh.is_empty()
                 || !self.pending_gen.is_empty()
                 || !self.pending_lod.is_empty()
+                || self.transitions.has_pending_work()
             {
-                self.flush_pending_light(None, events);
-                if self.dispatch_pending(events) {
-                    self.flush_ready_transitions(events);
-                }
-                self.drain_pending_events_into(events);
+                self.poll_with_budget(events, None);
                 if self.is_idle() {
                     break;
                 }
@@ -289,24 +287,20 @@ impl WorldStreamer {
             let Ok(done) = self.done_rx.recv() else {
                 break;
             };
-            let mut need_transition_flush = self.handle_done(done, events);
+            self.handle_done(done);
             while let Ok(more) = self.done_rx.try_recv() {
-                need_transition_flush |= self.handle_done(more, events);
+                self.handle_done(more);
             }
-            self.flush_pending_light(None, events);
-            need_transition_flush |= self.dispatch_pending(events);
-            if need_transition_flush {
-                self.flush_ready_transitions(events);
-            }
+            self.poll_with_budget(events, None);
         }
     }
 
     fn flush_pending_light(&mut self, budget: Option<Duration>, events: &mut Vec<WorldEvent>) {
         if self.pending_light_dirty.is_empty() {
-            if budget.is_none() && self.light.has_unpushed_tiles() {
+            if self.light.has_unpushed_tiles() {
                 let tiles = self.light.drain_unpushed_tile_updates();
-                self.prune_obsolete_light_unloads(&tiles);
                 for tile in tiles {
+                    self.pending_light_unloads.remove(&tile.coord);
                     events.push(WorldEvent::LightUpdated(tile));
                 }
             }
@@ -323,8 +317,8 @@ impl WorldStreamer {
             }
             if self.light.has_unpushed_tiles() {
                 let tiles = self.light.drain_unpushed_tile_updates();
-                self.prune_obsolete_light_unloads(&tiles);
                 for tile in tiles {
+                    self.pending_light_unloads.remove(&tile.coord);
                     events.push(WorldEvent::LightUpdated(tile));
                 }
             }
@@ -369,6 +363,21 @@ impl WorldStreamer {
         }
     }
 
+    fn flush_pending_light_unloads(&mut self, events: &mut Vec<WorldEvent>) {
+        if self.pending_light_unloads.is_empty() {
+            return;
+        }
+        let mut unloads: Vec<ChunkCoord> = self
+            .pending_light_unloads
+            .drain()
+            .filter(|c| !self.chunks.contains_key(c))
+            .collect();
+        unloads.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+        for coord in unloads {
+            events.push(WorldEvent::LightUnloaded(coord));
+        }
+    }
+
     /// 收集本次光照求解后需要推送给 GPU 3D 光照体的切片（统一由 `LightWorld` 版本号与已推送版本号差异驱动）；
     /// 光照已与几何完全解耦，此处绝不触发任何几何重构网或缓存失效。
     pub(super) fn collect_light_tile_updates(
@@ -379,24 +388,11 @@ impl WorldStreamer {
         let mut tiles = Vec::with_capacity(changed.len() + seeds.len());
         for &coord in changed.iter().chain(seeds.iter()) {
             if let Some(tile) = self.light.take_tile_update_if_unpushed(coord) {
+                self.pending_light_unloads.remove(&tile.coord);
                 tiles.push(tile);
             }
         }
-        self.prune_obsolete_light_unloads(&tiles);
         tiles
-    }
-
-    fn prune_obsolete_light_unloads(&mut self, emitted: &[LightChunkUpdate]) {
-        if emitted.is_empty() || self.pending_events.is_empty() {
-            return;
-        }
-        self.pending_events.retain(|ev| {
-            !matches!(
-                ev,
-                super::delivery_key::PendingEvent::Other(WorldEvent::LightUnloaded(unloaded))
-                    if emitted.iter().any(|t| t.coord == *unloaded)
-            )
-        });
     }
 
     /// 沿真实换挡依赖图（`push_action_dependencies`）从所有待交付粗化根节点前向传播粗化优先级，

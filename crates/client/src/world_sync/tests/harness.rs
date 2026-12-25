@@ -246,11 +246,21 @@ impl SyncHarness {
         streamer: &mut WorldStreamer,
         updates: &[(LodCoord, Arc<SurfaceGeometry>)],
     ) {
+        self.apply_edit_with_dirty_immediately(streamer, &[], updates);
+    }
+
+    pub(super) fn apply_edit_with_dirty_immediately(
+        &mut self,
+        streamer: &mut WorldStreamer,
+        dirty_chunks: &[ChunkCoord],
+        updates: &[(LodCoord, Arc<SurfaceGeometry>)],
+    ) {
         let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
             SystemState::new(&mut self.world);
         let (mut commands, mut meshes) = state.get_mut(&mut self.world).unwrap();
         self.sync.apply_edit_meshes_immediately(
             streamer,
+            dirty_chunks,
             updates,
             &mut commands,
             &mut meshes,

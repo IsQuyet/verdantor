@@ -192,7 +192,7 @@ fn sync_edit_clears_in_flight_mesh_without_permanent_stall() {
         LodQuality::Medium,
         2,
     ));
-    let mut ev = wait_idle(&mut streamer);
+    let _ = wait_idle(&mut streamer);
 
     let coord = ChunkCoord::new(0, 0, 0);
     let stale_rev = streamer.surface_input_rev(coord);
@@ -221,17 +221,14 @@ fn sync_edit_clears_in_flight_mesh_without_permanent_stall() {
     );
 
     // 模拟失效票据的旧后台构网包延迟返回：不得重新阻塞就绪状态。
-    let _ = streamer.handle_done(
-        WorkerDone::Mesh {
-            coord,
-            ticket: 77_777,
-            key: DeliveryKey::L0Full {
-                input_rev: stale_rev,
-            },
-            geometry: None,
+    streamer.handle_done(WorkerDone::Mesh {
+        coord,
+        ticket: 77_777,
+        key: DeliveryKey::L0Full {
+            input_rev: stale_rev,
         },
-        &mut ev,
-    );
+        geometry: None,
+    });
     assert!(streamer.is_aabb_collision_ready([7.5, 1.0, 7.5], [8.5, 12.0, 8.5]));
 }
 
@@ -1016,8 +1013,7 @@ fn prepare_walk_collision_aabb_reports_faulted_when_dispatch_syncs_storage_fault
     streamer.add_physics_hold(target, PHYSICS_HOLD_WALK);
     assert!(storage.load_chunk(bad_nb).is_err());
     assert!(storage.is_chunk_faulted(bad_nb));
-    let mut pending = Vec::new();
-    let _ = streamer.dispatch_pending(&mut pending);
+    streamer.dispatch_pending();
     assert!(
         streamer.walk_l0_demand.is_empty(),
         "派发同步故障后唯一 walk_l0_demand 条目已被清理"

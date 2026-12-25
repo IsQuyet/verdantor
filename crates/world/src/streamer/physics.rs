@@ -7,8 +7,7 @@ use voxel::ChunkCoord;
 
 use super::{
     AabbCollisionReadiness, AimRaycastOutcome, L0GeometrySlot, PHYSICS_HOLD_MANUAL,
-    PHYSICS_HOLD_RAYCAST, PHYSICS_HOLD_WALK, WorldEvent, WorldStreamer,
-    delivery_key::{DeliveryKey, EventSink, PendingEvent},
+    PHYSICS_HOLD_RAYCAST, PHYSICS_HOLD_WALK, WorldStreamer, delivery_key::DeliveryKey,
 };
 use crate::{
     collision::{
@@ -123,12 +122,7 @@ impl WorldStreamer {
         if need_sort_gen {
             self.sort_pending_gen();
         }
-        let mut emitted = Vec::new();
-        if self.dispatch_pending_into(&mut EventSink::Pending(&mut emitted)) {
-            self.push_pending_events(&mut emitted);
-            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
-        }
-        self.push_pending_events(&mut emitted);
+        self.dispatch_pending();
 
         if self.neighborhood_faulted_mask(coord) != 0 {
             self.cleanup_faulted_physics_demand(coord);
@@ -187,11 +181,7 @@ impl WorldStreamer {
         if self.lod_tree.contains_l0(coord)
             && (self.is_l0_deep_interior_pruned(coord) || self.use_l0_macro_shell_mesh(coord))
         {
-            let mut emitted = Vec::new();
-            self.reconcile_single_l0_field_mode(coord, &mut EventSink::Pending(&mut emitted));
-            self.push_pending_events(&mut emitted);
-            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
-            self.push_pending_events(&mut emitted);
+            self.reconcile_single_l0_field_mode(coord);
         }
     }
 
@@ -203,12 +193,12 @@ impl WorldStreamer {
     /// - 正在后台执行或排队中且输入相同时合并需求（并提升排队优先级），绝不另起第二遍构网，返回 `Loading`；
     /// - 输入已变化时建立新任务，旧结果自动失去交付资格。
     pub fn retain_l0_collision(&mut self, coord: ChunkCoord) -> AabbCollisionReadiness {
-        let _ = self.sync_storage_faults_into_pending();
+        let _ = self.sync_storage_faults();
         if self.neighborhood_faulted_mask(coord) != 0 {
             self.cleanup_faulted_physics_demand(coord);
             return AabbCollisionReadiness::Faulted;
         }
-        self.drain_ready_worker_results_into_pending();
+        self.drain_ready_worker_results();
         self.retain_l0_collision_with_mask(coord, PHYSICS_HOLD_MANUAL)
     }
 
@@ -253,12 +243,12 @@ impl WorldStreamer {
         min_m: [f32; 3],
         max_m: [f32; 3],
     ) -> AabbCollisionReadiness {
-        let _ = self.sync_storage_faults_into_pending();
+        let _ = self.sync_storage_faults();
         if !min_m.iter().chain(max_m.iter()).all(|v| v.is_finite()) {
             self.clear_walk_collision_demand();
             return AabbCollisionReadiness::Loading;
         }
-        self.drain_ready_worker_results_into_pending();
+        self.drain_ready_worker_results();
 
         let lo_m = [
             min_m[0].min(max_m[0]),
@@ -342,12 +332,7 @@ impl WorldStreamer {
             self.sort_pending_gen();
         }
         if need_dispatch {
-            let mut emitted = Vec::new();
-            if self.dispatch_pending_into(&mut EventSink::Pending(&mut emitted)) {
-                self.push_pending_events(&mut emitted);
-                self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
-            }
-            self.push_pending_events(&mut emitted);
+            self.dispatch_pending();
         }
 
         if any_faulted {
@@ -407,7 +392,7 @@ impl WorldStreamer {
         dir: [f32; 3],
         max_dist_m: f32,
     ) -> AimRaycastOutcome {
-        let _ = self.sync_storage_faults_into_pending();
+        let _ = self.sync_storage_faults();
         let Some((norm_dir, inv_dir)) = normalize_ray(origin_m, dir, max_dist_m) else {
             self.clear_raycast_collision_demand();
             return AimRaycastOutcome {
@@ -415,7 +400,7 @@ impl WorldStreamer {
                 readiness: AabbCollisionReadiness::Ready,
             };
         };
-        self.drain_ready_worker_results_into_pending();
+        self.drain_ready_worker_results();
 
         let fault_count_before = self.faulted_chunks.len();
         let candidates = collect_ray_overhang_chunks(origin_m, norm_dir, inv_dir, max_dist_m);
@@ -743,22 +728,9 @@ impl WorldStreamer {
             return;
         }
 
-        if !self.pending_events.is_empty() {
-            self.pending_events.retain(|ev| {
-                !matches!(ev, PendingEvent::Other(WorldEvent::MeshReady { coord: ev_lod, .. }) if *ev_lod == lod)
-            });
+        if self.is_desired(lod) {
+            self.stage_node(lod, key, Arc::clone(geom));
         }
-        let mut emitted = Vec::new();
-        if self.deliver_l0_visual_event_with_key(
-            coord,
-            key,
-            Arc::clone(geom),
-            &mut EventSink::Pending(&mut emitted),
-        ) {
-            self.push_pending_events(&mut emitted);
-            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
-        }
-        self.push_pending_events(&mut emitted);
     }
 
     pub(super) fn release_visual_l0_geometry(&mut self, coord: ChunkCoord) {

@@ -172,12 +172,12 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
                 .done_rx
                 .recv()
                 .expect("等待后台任务推进时通道不得提前关闭");
-            let mut flush = streamer.handle_done(done, ev);
+            streamer.handle_done(done);
             while let Ok(more) = streamer.done_rx.try_recv() {
-                flush |= streamer.handle_done(more, ev);
+                streamer.handle_done(more);
             }
-            flush |= streamer.dispatch_pending(ev);
-            if flush {
+            streamer.dispatch_pending();
+            if streamer.transitions.has_pending_work() {
                 streamer.flush_ready_transitions(ev);
             }
         }
@@ -336,12 +336,12 @@ fn visual_unload_during_in_flight_l0_mesh_keeps_producer_alive_for_retained_phys
     streamer.poll(&mut ev);
     while !streamer.in_flight_mesh.contains_key(&target) {
         let done = streamer.done_rx.recv().unwrap();
-        let mut flush = streamer.handle_done(done, &mut ev);
+        streamer.handle_done(done);
         while let Ok(more) = streamer.done_rx.try_recv() {
-            flush |= streamer.handle_done(more, &mut ev);
+            streamer.handle_done(more);
         }
-        flush |= streamer.dispatch_pending(&mut ev);
-        if flush {
+        streamer.dispatch_pending();
+        if streamer.transitions.has_pending_work() {
             streamer.flush_ready_transitions(&mut ev);
         }
     }
@@ -497,7 +497,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         assert_eq!(hit_after_unload.hit_voxel, [edit_v.x, edit_v.y, edit_v.z]);
     }
 
-    // 2. LRU 命中后首次 poll 前冷编辑：必须使 pending_events 中已排队的旧 MeshReady 失效，
+    // 2. LRU 命中后首次 poll 前冷编辑：必须使 staged_meshes 中已暂存的旧几何失效，
     // 绝不在 poll() 时发出编辑前旧 Arc，并最终交付新几何。
     {
         let mut streamer =
@@ -514,14 +514,15 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         streamer.wait_until_idle(&mut ev);
         assert!(streamer.mesh_cache.contains_l0(target));
 
-        // 折返命中 LRU（旧 MeshReady 已排入 pending_events，但尚未 poll 且 chunks 无 target）。
+        // 折返命中 LRU（旧几何已暂存入 staged_meshes，但尚未 poll 且 chunks 无 target）。
         streamer.update_focus(target, 1);
         assert!(!streamer.chunks.contains_key(&target));
-        assert!(streamer.pending_events.iter().any(|e| matches!(
-            e,
-            PendingEvent::Other(WorldEvent::MeshReady { coord, geometry })
-                if *coord == target_lod && Arc::ptr_eq(geometry, &arc_old)
-        )));
+        assert!(
+            streamer
+                .staged_meshes
+                .get(&target_lod)
+                .is_some_and(|s| Arc::ptr_eq(&s.geometry, &arc_old))
+        );
 
         // 首次 poll 前经 VDB 冷编辑 target（含编辑已激活脏块从而不触发 coverage_changed 的纯冷路径）：
         let edit_v = WorldVoxel::new(16, 28, 16);
@@ -529,12 +530,11 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
             .commit_vdb_edits(&[(edit_v, brick_sample)])
             .unwrap();
         assert!(
-            !streamer.pending_events.iter().any(|e| matches!(
-                e,
-                PendingEvent::Other(WorldEvent::MeshReady { coord, geometry })
-                    if *coord == target_lod && Arc::ptr_eq(geometry, &arc_old)
-            )),
-            "冷编辑必须立即撤销 pending_events 中已排队的编辑前旧 MeshReady"
+            streamer
+                .staged_meshes
+                .get(&target_lod)
+                .is_none_or(|s| !Arc::ptr_eq(&s.geometry, &arc_old)),
+            "冷编辑必须立即撤销 staged_meshes 中已暂存的编辑前旧几何"
         );
         assert!(
             streamer
@@ -564,7 +564,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         assert_eq!(hit.hit_voxel, [16, 28, 16]);
 
         // 再验证一次：target 命中 LRU 后仍在后台生成（不在 chunks），首次 poll 前冷编辑其 +X 邻块边界
-        // (x=32，跨界影响 target 但不把 target 自身装入 chunks)：旧待发 MeshReady 与旧碰撞体必须立即失效清空。
+        // (x=32，跨界影响 target 但不把 target 自身装入 chunks)：旧暂存几何与旧碰撞体必须立即失效清空。
         let mut s2 =
             WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
         s2.update_focus(target, 1);
@@ -579,11 +579,11 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
 
         s2.update_focus(target, 1);
         assert!(!s2.chunks.contains_key(&target));
-        assert!(s2.pending_events.iter().any(|e| matches!(
-            e,
-            PendingEvent::Other(WorldEvent::MeshReady { coord, geometry })
-                if *coord == target_lod && Arc::ptr_eq(geometry, &arc_init)
-        )));
+        assert!(
+            s2.staged_meshes
+                .get(&target_lod)
+                .is_some_and(|s| Arc::ptr_eq(&s.geometry, &arc_init))
+        );
 
         // 在 +X 邻块 (1, 0, 0) 的 x=0 (world x=32) 放砖，跨界使 target 表面输入失效。
         let border_nb_v = WorldVoxel::new(32, 28, 16);
@@ -596,12 +596,10 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         );
         assert!(!s2.collider().contains(target));
         assert!(
-            !s2.pending_events.iter().any(|e| matches!(
-                e,
-                PendingEvent::Other(WorldEvent::MeshReady { coord, geometry })
-                    if *coord == target_lod && Arc::ptr_eq(geometry, &arc_init)
-            )),
-            "跨界冷编辑后必须立即清空 pending_events 中已排队的旧 MeshReady"
+            s2.staged_meshes
+                .get(&target_lod)
+                .is_none_or(|s| !Arc::ptr_eq(&s.geometry, &arc_init)),
+            "跨界冷编辑后必须立即清空 staged_meshes 中已暂存的旧几何"
         );
 
         ev.clear();
@@ -624,7 +622,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
 }
 
 #[test]
-fn stale_pending_mesh_swap_after_unload_and_cold_edit_never_revives_slot_or_collider() {
+fn stale_unload_and_cold_edit_before_poll_never_revives_slot_or_collider() {
     let content = ContentRegistry::builtin_core_arc();
     let brick = content.block_id_by_name("core:brick").unwrap();
     let brick_sample = VoxelSample {
@@ -642,71 +640,48 @@ fn stale_pending_mesh_swap_after_unload_and_cold_edit_never_revives_slot_or_coll
     let old_arc = Arc::clone(streamer.shared_l0_geometry(target).unwrap());
     assert!(!old_arc.is_empty());
 
-    // 1. 模拟尚未 poll 消费的历史待发 MeshSwap 仍留在 pending_events 中，随后相机远移卸载 target（无物理保活）。
-    let target_key = streamer.desired_delivery_key(target_lod);
-    let parent_lod = target_lod.parent();
-    let parent_key = DeliveryKey::coarse(
-        crate::worldgen::TerrainFieldMode::Full,
-        mesher::TransitionSpec::NONE,
-        0,
-    );
-    streamer.pending_events.push(PendingEvent::MeshSwap {
-        batch: MeshSwapBatch {
-            install: vec![(target_lod, Arc::clone(&old_arc))],
-            unload: vec![parent_lod],
-        },
-        rollback: super::super::delivery_key::PendingSwapRollback {
-            unload: vec![(
-                parent_lod,
-                super::super::delivery_key::SwapUnloadRollback {
-                    delivered: DeliveredNode::new(parent_key, true),
-                    refresh: None,
-                },
-            )],
-            install: vec![(
-                target_lod,
-                super::super::delivery_key::SwapInstallRollback {
-                    key: target_key,
-                    prev_delivered: None,
-                },
-            )],
-        },
-    });
+    // 1. 相机远移卸载 target（尚未 poll() 消费卸载事件，无物理保活）。
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
-    assert!(!streamer.delivered[0].contains_key(&target));
     assert!(!streamer.is_l0_collision_retained(target));
-    assert!(!streamer.l0_geometries.contains_key(&target));
-    assert!(!streamer.collider().contains(target));
+    assert!(!streamer.chunks.contains_key(&target));
+    assert!(streamer.stale_delivered.contains(&target_lod));
 
-    // 2. 在历史 MeshSwap 尚未 poll 前对已卸载的 target 执行冷编辑：
-    // 严禁复活无视觉/物理消费者的共享几何槽位与碰撞体，同时历史 MeshSwap 中不得残留过期旧 Arc。
+    // 2. 在卸载尚未经 poll() 发出前对已离开视距的 target 执行冷编辑：
+    // 严禁复活无视觉/物理消费者的共享几何槽位与碰撞体，且后续 poll() 仅干净卸载，绝不重发旧 Arc。
     let _ = streamer
         .commit_vdb_edits(&[(WorldVoxel::new(16, 28, 16), brick_sample)])
         .unwrap();
     assert!(
         !streamer.l0_geometries.contains_key(&target),
-        "历史待发 MeshSwap 遇卸载后冷编辑绝不得复活共享几何槽位"
+        "待卸载节点遇冷编辑绝不得复活共享几何槽位"
     );
     assert!(
         !streamer.collider().contains(target),
-        "历史待发 MeshSwap 遇卸载后冷编辑绝不得复活幽灵碰撞体"
+        "待卸载节点遇冷编辑绝不得复活幽灵碰撞体"
     );
     assert!(streamer.shared_l0_geometry(target).is_none());
-    assert!(
-        !streamer.pending_events.iter().any(|e| {
-            e.as_mesh_swap().is_some_and(|batch| {
-                batch
-                    .install
-                    .iter()
-                    .any(|(c, g)| *c == target_lod && Arc::ptr_eq(g, &old_arc))
-            })
-        }),
-        "历史待发 MeshSwap 中不得继续携带冷编辑前的过期旧 Arc"
-    );
 
-    // 3. 完整排空并收敛后，仍无任何共享槽与碰撞体泄漏。
+    // 3. 完整排空并收敛后，发出 MeshUnloaded(target_lod) 且绝无共享槽、碰撞体或旧 Arc 泄漏。
     ev.clear();
     streamer.wait_until_idle(&mut ev);
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, WorldEvent::MeshUnloaded(c) if *c == target_lod)),
+        "poll() 必须正常发出离屏卸载事件"
+    );
+    assert!(
+        !ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, geometry } => {
+                *coord == target_lod && Arc::ptr_eq(geometry, &old_arc)
+            }
+            WorldEvent::MeshSwap(batch) => batch
+                .install
+                .iter()
+                .any(|(c, g)| *c == target_lod && Arc::ptr_eq(g, &old_arc)),
+            _ => false,
+        }),
+        "冷编辑后的 poll() 绝不得重发编辑前旧 Arc"
+    );
     assert!(!streamer.l0_geometries.contains_key(&target));
     assert!(!streamer.collider().contains(target));
 }
@@ -803,10 +778,15 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     );
     let shared_after_place = Arc::clone(streamer.shared_l0_geometry(target).unwrap());
     assert!(
-        outcome
-            .updated_meshes
-            .iter()
-            .any(|(lod, g)| *lod == target_lod && Arc::ptr_eq(g, &shared_after_place))
+        outcome.dirty_chunks.contains(&target),
+        "首次编辑必须标记 target 为脏块"
+    );
+    assert!(
+        streamer
+            .staged_meshes
+            .get(&target_lod)
+            .is_some_and(|s| Arc::ptr_eq(&s.geometry, &shared_after_place)),
+        "未曾交付在屏的 target 在同步构建后应暂存入 staged_meshes 等待 poll() 唯一出口交付"
     );
     assert!(Arc::ptr_eq(
         streamer.collider().get(target).unwrap().geometry(),
