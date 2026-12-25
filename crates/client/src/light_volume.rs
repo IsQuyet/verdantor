@@ -36,7 +36,7 @@ pub const LIGHT_VOL_SLOT_COUNT: usize =
     (LIGHT_VOL_CHUNKS_XZ as usize) * (LIGHT_VOL_CHUNKS_Y as usize) * (LIGHT_VOL_CHUNKS_XZ as usize);
 pub const LIGHT_TILE_CELLS: usize = LIGHT_EDGE * LIGHT_EDGE * LIGHT_EDGE;
 
-const DEFAULT_SKY_TILE: LightTileData = LightTileData::Uniform {
+pub(crate) const DEFAULT_SKY_TILE: LightTileData = LightTileData::Uniform {
     rgba: [0, 0, 0, 255],
     valid: 255,
 };
@@ -65,9 +65,9 @@ impl Default for LightVolumeUniformParams {
 }
 
 #[derive(Clone)]
-struct GpuLightTileUpload {
-    origin: Origin3d,
-    data: LightTileData,
+pub(crate) struct GpuLightTileUpload {
+    pub(crate) origin: Origin3d,
+    pub(crate) data: LightTileData,
 }
 
 #[derive(Resource, Clone)]
@@ -97,7 +97,7 @@ pub struct LightVolumeState {
 
 impl LightVolumeState {
     #[must_use]
-    fn new(upload_queue: Arc<Mutex<Vec<GpuLightTileUpload>>>) -> Self {
+    pub(crate) fn new(upload_queue: Arc<Mutex<Vec<GpuLightTileUpload>>>) -> Self {
         Self {
             origin_chunk: None,
             slot_owner: vec![None; LIGHT_VOL_SLOT_COUNT]
@@ -107,6 +107,18 @@ impl LightVolumeState {
             pending_uploads: HashMap::new(),
             upload_queue,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn slot_owner_for(&self, coord: ChunkCoord) -> Option<ChunkCoord> {
+        self.slot_owner[toroidal_slot_index(coord)]
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn texel_origin_for(coord: ChunkCoord) -> Origin3d {
+        chunk_to_texel_origin(coord)
     }
 
     /// 以相机当前聚焦 L0 区块为中心滚动 3D 环形窗口，仅对新滑入的区块拉取已加载光照或清空脏旧槽位。

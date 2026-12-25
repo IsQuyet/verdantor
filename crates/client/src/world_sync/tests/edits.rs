@@ -627,3 +627,82 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     assert!(h.sync.installed.contains_key(&other_l1));
     h.assert_ecs_visible_no_overlap_and_bytes_conserved();
 }
+
+#[test]
+fn breaking_last_high_sky_brick_unloads_gpu_light_volume_slot_via_edit_fast_path() {
+    use std::sync::Mutex;
+
+    use crate::light_volume::{DEFAULT_SKY_TILE, LightVolumeState};
+
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let sky_view = sky_4000m_view();
+    let focus = ChunkCoord::new(0, 250, 0);
+    let target_c0 = focus;
+    let orig = target_c0.origin_voxel().unwrap();
+    let vox = [orig[0] + 4, orig[1] + 4, orig[2] + 4];
+
+    let mut h = SyncHarness::new(false);
+    let mut streamer =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    streamer.update_view(sky_view);
+    let mut ev = Vec::new();
+    streamer.wait_until_idle(&mut ev);
+    for e in ev.drain(..) {
+        h.sync.apply_world_event(e);
+    }
+    h.step_ecs();
+
+    let upload_queue = Arc::new(Mutex::new(Vec::new()));
+    let mut lv = LightVolumeState::new(Arc::clone(&upload_queue));
+    lv.sync_window(focus, &streamer);
+    lv.flush_to_render_queue();
+    upload_queue.lock().unwrap().clear();
+
+    // 1. 高空放第一块砖：经统一编辑立即通道上屏并占用 GPU 3D 光照体槽位。
+    let place = streamer.edit_block(vox, brick);
+    assert_eq!(place.modified_voxels, 1);
+    h.apply_edit_full_immediately(
+        &mut streamer,
+        &place.updated_lights,
+        &place.dirty_chunks,
+        &place.updated_meshes,
+        Some(&mut lv),
+    );
+    assert_eq!(
+        lv.slot_owner_for(target_c0),
+        Some(target_c0),
+        "放置高空砖块后 GPU 3D 光照体必须占用对应槽位"
+    );
+    upload_queue.lock().unwrap().clear();
+
+    // 2. 原地拆除高空唯一一块砖使区块折叠回纯空并离场：
+    //    编辑通道内 poll() 消费的 LightUnloaded 必须与常规路径一致清空 GPU 槽位并推入 DEFAULT_SKY_TILE。
+    let remove = streamer.edit_block(vox, world::BLOCK_AIR);
+    assert_eq!(remove.modified_voxels, 1);
+    h.apply_edit_full_immediately(
+        &mut streamer,
+        &remove.updated_lights,
+        &remove.dirty_chunks,
+        &remove.updated_meshes,
+        Some(&mut lv),
+    );
+    assert!(
+        !h.sync.l0_skylight.contains_key(&target_c0),
+        "高空区块卸载后主世界天光表必须移除该块"
+    );
+    assert_eq!(
+        lv.slot_owner_for(target_c0),
+        None,
+        "高空拆空最后一块砖后 GPU 3D 光照体槽位必须被清空，绝不残留旧光照"
+    );
+    let expected_origin = LightVolumeState::texel_origin_for(target_c0);
+    let uploads = upload_queue.lock().unwrap();
+    assert!(
+        uploads
+            .iter()
+            .any(|u| u.origin == expected_origin && u.data == DEFAULT_SKY_TILE),
+        "渲染上传队列必须收到将卸载槽位清回 DEFAULT_SKY_TILE 的上传项"
+    );
+}

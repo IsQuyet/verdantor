@@ -255,16 +255,29 @@ impl SyncHarness {
         dirty_chunks: &[ChunkCoord],
         updates: &[(LodCoord, Arc<SurfaceGeometry>)],
     ) {
+        self.apply_edit_full_immediately(streamer, &[], dirty_chunks, updates, None);
+    }
+
+    pub(super) fn apply_edit_full_immediately(
+        &mut self,
+        streamer: &mut WorldStreamer,
+        updated_lights: &[LightChunkUpdate],
+        dirty_chunks: &[ChunkCoord],
+        updates: &[(LodCoord, Arc<SurfaceGeometry>)],
+        light_volume: Option<&mut crate::light_volume::LightVolumeState>,
+    ) {
         let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
             SystemState::new(&mut self.world);
         let (mut commands, mut meshes) = state.get_mut(&mut self.world).unwrap();
-        self.sync.apply_edit_meshes_immediately(
+        self.sync.apply_edit_immediately(
             streamer,
+            updated_lights,
             dirty_chunks,
             updates,
             &mut commands,
             &mut meshes,
             &self.mat,
+            light_volume,
             ChunkCoord::default(),
         );
         state.apply(&mut self.world);

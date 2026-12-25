@@ -198,25 +198,10 @@ pub(super) fn drive_world_streaming(
         sync.frame_profile_accum.events_drained = events.len() as u32;
     }
     for ev in events.drain(..) {
-        match ev {
-            WorldEvent::LightUpdated(tile) => {
-                let light_t0 = profiling.then(Instant::now);
-                sync.apply_light_tile_state(&tile, &mut commands, env.light_volume.as_deref_mut());
-                if let Some(t0) = light_t0 {
-                    poll_light_ns = poll_light_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-                }
-            }
-            WorldEvent::LightUnloaded(coord) => {
-                let light_t0 = profiling.then(Instant::now);
-                sync.l0_skylight.remove(&coord);
-                if let Some(lv) = env.light_volume.as_deref_mut() {
-                    lv.apply_light_unload(coord);
-                }
-                if let Some(t0) = light_t0 {
-                    poll_light_ns = poll_light_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-                }
-            }
-            other => sync.apply_world_event(other),
+        let light_t0 = profiling.then(Instant::now);
+        let is_light = sync.apply_stream_event(ev, &mut commands, env.light_volume.as_deref_mut());
+        if is_light && let Some(t0) = light_t0 {
+            poll_light_ns = poll_light_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         }
     }
     if let Some(lv) = env.light_volume.as_deref_mut() {
@@ -573,6 +558,34 @@ impl WorldSyncState {
         }
     }
 
+    /// 统一消费单条 `WorldStreamer` 流式事件（常规流式同步与编辑当帧加急通道共用同一套底层分发）。
+    ///
+    /// 返回该事件是否属于光照状态更新/卸载，供常规路径精准统计光照耗时。
+    pub(super) fn apply_stream_event(
+        &mut self,
+        ev: WorldEvent,
+        commands: &mut Commands,
+        light_volume: Option<&mut LightVolumeState>,
+    ) -> bool {
+        match ev {
+            WorldEvent::LightUpdated(tile) => {
+                self.apply_light_tile_state(&tile, commands, light_volume);
+                true
+            }
+            WorldEvent::LightUnloaded(coord) => {
+                self.l0_skylight.remove(&coord);
+                if let Some(lv) = light_volume {
+                    lv.apply_light_unload(coord);
+                }
+                true
+            }
+            other => {
+                self.apply_world_event(other);
+                false
+            }
+        }
+    }
+
     /// 接收单块光照更新：同步至 GPU 3D 环形光照体，并按物理天光有无原位切换已安装 L0 实体的 `NotShadowCaster`。
     pub(crate) fn apply_light_tile_state(
         &mut self,
@@ -596,21 +609,6 @@ impl WorldSyncState {
                 ent.insert(NotShadowCaster);
             }
             chunk.casts_shadow = casts_shadow;
-        }
-    }
-
-    /// 当帧同步提交本地编辑产生的全部光照切片更新并立刻推入渲染线程队列（1 帧内生效）。
-    pub(crate) fn apply_edit_lights_immediately(
-        &mut self,
-        lights: &[LightChunkUpdate],
-        commands: &mut Commands,
-        mut light_volume: Option<&mut LightVolumeState>,
-    ) {
-        for tile in lights {
-            self.apply_light_tile_state(tile, commands, light_volume.as_deref_mut());
-        }
-        if let Some(lv) = light_volume {
-            lv.flush_to_render_queue();
         }
     }
 

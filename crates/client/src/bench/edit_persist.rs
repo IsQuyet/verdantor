@@ -497,14 +497,15 @@ fn execute_live_edit(
         return Err("基准编辑操作未修改任何体素 (modified_voxels == 0)".to_owned());
     }
     let t1 = Instant::now();
-    sync.apply_edit_lights_immediately(&outcome.updated_lights, commands, light_volume);
-    sync.apply_edit_meshes_immediately(
+    sync.apply_edit_immediately(
         streamer,
+        &outcome.updated_lights,
         &outcome.dirty_chunks,
         &outcome.updated_meshes,
         commands,
         meshes,
         shared_mat,
+        light_volume,
         cam_state.anchor,
     );
     let gpu_pack_swap_cpu_ms = t1.elapsed().as_secs_f64() * 1000.0;

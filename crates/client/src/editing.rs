@@ -611,18 +611,15 @@ fn handle_editing(
                     eprintln!("verdantor: failed to publish player edit snapshot: {err}");
                 }
             }
-            sync.apply_edit_lights_immediately(
-                &outcome.updated_lights,
-                &mut commands,
-                light_volume.as_deref_mut(),
-            );
-            sync.apply_edit_meshes_immediately(
+            sync.apply_edit_immediately(
                 streamer,
+                &outcome.updated_lights,
                 &outcome.dirty_chunks,
                 &outcome.updated_meshes,
                 &mut commands,
                 &mut meshes,
                 &shared_mat,
+                light_volume.as_deref_mut(),
                 input.cam_state.anchor,
             );
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
@@ -660,18 +657,15 @@ fn handle_editing(
                     eprintln!("verdantor: failed to publish player edit snapshot: {err}");
                 }
             }
-            sync.apply_edit_lights_immediately(
-                &outcome.edit_outcome.updated_lights,
-                &mut commands,
-                light_volume.as_deref_mut(),
-            );
-            sync.apply_edit_meshes_immediately(
+            sync.apply_edit_immediately(
                 streamer,
+                &outcome.edit_outcome.updated_lights,
                 &outcome.edit_outcome.dirty_chunks,
                 &outcome.edit_outcome.updated_meshes,
                 &mut commands,
                 &mut meshes,
                 &shared_mat,
+                light_volume.as_deref_mut(),
                 input.cam_state.anchor,
             );
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
@@ -720,18 +714,15 @@ fn handle_editing(
                         eprintln!("verdantor: failed to publish player edit snapshot: {err}");
                     }
                 }
-                sync.apply_edit_lights_immediately(
-                    &edit_outcome.updated_lights,
-                    &mut commands,
-                    light_volume.as_deref_mut(),
-                );
-                sync.apply_edit_meshes_immediately(
+                sync.apply_edit_immediately(
                     streamer,
+                    &edit_outcome.updated_lights,
                     &edit_outcome.dirty_chunks,
                     &edit_outcome.updated_meshes,
                     &mut commands,
                     &mut meshes,
                     &shared_mat,
+                    light_volume.as_deref_mut(),
                     input.cam_state.anchor,
                 );
                 edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);

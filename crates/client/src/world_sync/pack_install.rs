@@ -7,8 +7,9 @@ use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
-use world::{LodCoord, MAX_LOD_LEVEL, WorldStreamer};
+use world::{LightChunkUpdate, LodCoord, MAX_LOD_LEVEL, WorldStreamer};
 
+use crate::light_volume::LightVolumeState;
 use crate::material::SharedTerrainMaterial;
 use crate::mesh_pack::{CHUNK_SIZE_METERS, MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
 
@@ -627,25 +628,32 @@ impl WorldSyncState {
         self.installed_by_level[level as usize] += 1;
     }
 
-    /// 当帧同步打包并立即替换编辑产生的脏 L0 网格，同时取消并使在途旧异步打包任务失效。
+    /// 当帧同步提交编辑产生的光照切片、统一消费本次 `poll()` 的全部流式事件并加急同步打包脏 L0 网格。
     ///
-    /// - 先通过 `streamer.poll()` 结算由本次编辑触发的父子换挡或空祖先裂开；
+    /// - 先同步应用 `updated_lights`，再通过 `streamer.poll()` 经与常规流式完全一致的 `apply_stream_event`
+    ///   消费全部网格与光照事件（含 `LightUpdated` / `LightUnloaded`），最后一次性刷入 GPU 光照上传队列；
     /// - 仅对 `updated_meshes` 与本轮 `poll()` 中落入 `dirty_chunks` 的 L0 网格执行当帧同步打包与原位/换挡提交，
     ///   不把远处常规流式 L0 拖入同步打包，且保留对在途 `pending_swaps` 的保守原子等待。
     #[expect(
         clippy::too_many_arguments,
-        reason = "编辑热路径需要同时传入脏块集合、原位网格与 ECS/资产上下文"
+        reason = "编辑热路径需要同时传入光照、脏块集合、原位网格与 ECS/资产/光照体上下文"
     )]
-    pub(crate) fn apply_edit_meshes_immediately(
+    pub(crate) fn apply_edit_immediately(
         &mut self,
         streamer: &mut WorldStreamer,
+        updated_lights: &[LightChunkUpdate],
         dirty_chunks: &[ChunkCoord],
         updated_meshes: &[(LodCoord, Arc<SurfaceGeometry>)],
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
         shared_mat: &SharedTerrainMaterial,
+        mut light_volume: Option<&mut LightVolumeState>,
         anchor: ChunkCoord,
     ) {
+        for tile in updated_lights {
+            self.apply_light_tile_state(tile, commands, light_volume.as_deref_mut());
+        }
+
         let mut events = std::mem::take(&mut self.events);
         events.clear();
         streamer.poll(&mut events);
@@ -680,7 +688,10 @@ impl WorldSyncState {
                     _ => {}
                 }
             }
-            self.apply_world_event(ev);
+            self.apply_stream_event(ev, commands, light_volume.as_deref_mut());
+        }
+        if let Some(lv) = light_volume {
+            lv.flush_to_render_queue();
         }
         self.events = events;
         for (coord, _) in updated_meshes {
