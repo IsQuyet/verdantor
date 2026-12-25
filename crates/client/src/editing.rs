@@ -219,6 +219,13 @@ impl EditState {
         self.preview_cache.clear();
     }
 
+    pub(crate) fn clear_transient_interaction(&mut self) {
+        self.mining.reset();
+        self.sculpt_cooldown_secs = 0.0;
+        self.preview_shortage = None;
+        self.preview_cache.clear();
+    }
+
     #[inline]
     #[must_use]
     pub(crate) const fn registry_epoch(&self) -> u64 {
@@ -404,23 +411,24 @@ fn handle_editing(
         if let Some(streamer) = streamer_host.streamer.as_mut() {
             streamer.clear_raycast_collision_demand();
         }
-        edit_state.mining.reset();
-        edit_state.sculpt_cooldown_secs = 0.0;
-        edit_state.preview_shortage = None;
-        edit_state.preview_cache.clear();
+        edit_state.clear_transient_interaction();
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
         return;
     }
     let Some(streamer) = streamer_host.streamer.as_mut() else {
-        edit_state.mining.reset();
-        edit_state.sculpt_cooldown_secs = 0.0;
-        edit_state.preview_shortage = None;
-        edit_state.preview_cache.clear();
+        edit_state.clear_transient_interaction();
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
         return;
     };
+    if sync.sync_storage_poison(streamer) {
+        streamer.clear_raycast_collision_demand();
+        edit_state.clear_transient_interaction();
+        sync_mining_bar(0.0, false, &mut ui);
+        input.wheel.clear();
+        return;
+    }
 
     let dt = input.time.delta_secs().max(0.0);
     if edit_state.sculpt_cooldown_secs > 0.0 {
@@ -586,6 +594,24 @@ fn handle_editing(
         } else {
             streamer.break_natural_voxel(target.break_coord, &reg)
         };
+        if sync.sync_storage_poison(streamer) {
+            drop(edit_tx);
+            edit_state.clear_transient_interaction();
+            sync_mining_bar(0.0, false, &mut ui);
+            if outcome.modified_voxels > 0 {
+                sync.apply_edit_immediately(
+                    streamer,
+                    &outcome.updated_lights,
+                    &outcome.dirty_chunks,
+                    &mut commands,
+                    &mut meshes,
+                    &shared_mat,
+                    light_volume.as_deref_mut(),
+                    input.cam_state.anchor,
+                );
+            }
+            return;
+        }
         if outcome.modified_voxels > 0 {
             if !is_creative
                 && let Some(m) = mined
@@ -598,19 +624,18 @@ fn handle_editing(
                     .dock
                     .auto_bind_default(&mat.id, None, &reg);
             }
-            if let Some(tx) = edit_tx
-                && let Some(storage) = storage_arc.as_deref()
-            {
-                let updated_meta = build_updated_meta(
-                    storage,
-                    &input.cam_state,
-                    &input.player,
-                    Some(*input.camera),
-                );
-                if let Err(err) = tx.commit(Some(updated_meta), Some(&input.inventory.profile)) {
-                    eprintln!("verdantor: failed to publish player edit snapshot: {err}");
-                }
-            }
+            let froze = commit_edit_tx_or_freeze(
+                edit_tx,
+                storage_arc.as_deref(),
+                streamer,
+                &mut sync,
+                &mut edit_state,
+                &input.cam_state,
+                &input.player,
+                *input.camera,
+                &input.inventory.profile,
+                &mut ui,
+            );
             sync.apply_edit_immediately(
                 streamer,
                 &outcome.updated_lights,
@@ -621,6 +646,9 @@ fn handle_editing(
                 light_volume.as_deref_mut(),
                 input.cam_state.anchor,
             );
+            if froze {
+                return;
+            }
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             edit_state.last_edit_voxels = outcome.modified_voxels;
             edit_state.last_mined = mined;
@@ -641,21 +669,38 @@ fn handle_editing(
             sculpt_ctx.radius,
             sculpt_ctx.strength_f32(),
         );
+        if sync.sync_storage_poison(streamer) {
+            drop(edit_tx);
+            edit_state.clear_transient_interaction();
+            sync_mining_bar(0.0, false, &mut ui);
+            if outcome.modified_voxels > 0 {
+                sync.apply_edit_immediately(
+                    streamer,
+                    &outcome.edit_outcome.updated_lights,
+                    &outcome.edit_outcome.dirty_chunks,
+                    &mut commands,
+                    &mut meshes,
+                    &shared_mat,
+                    light_volume.as_deref_mut(),
+                    input.cam_state.anchor,
+                );
+            }
+            return;
+        }
         edit_state.sculpt_cooldown_secs = SCULPT_COOLDOWN_SECS;
         if outcome.modified_voxels > 0 {
-            if let Some(tx) = edit_tx
-                && let Some(storage) = storage_arc.as_deref()
-            {
-                let updated_meta = build_updated_meta(
-                    storage,
-                    &input.cam_state,
-                    &input.player,
-                    Some(*input.camera),
-                );
-                if let Err(err) = tx.commit(Some(updated_meta), Some(&input.inventory.profile)) {
-                    eprintln!("verdantor: failed to publish player edit snapshot: {err}");
-                }
-            }
+            let froze = commit_edit_tx_or_freeze(
+                edit_tx,
+                storage_arc.as_deref(),
+                streamer,
+                &mut sync,
+                &mut edit_state,
+                &input.cam_state,
+                &input.player,
+                *input.camera,
+                &input.inventory.profile,
+                &mut ui,
+            );
             sync.apply_edit_immediately(
                 streamer,
                 &outcome.edit_outcome.updated_lights,
@@ -666,6 +711,9 @@ fn handle_editing(
                 light_volume.as_deref_mut(),
                 input.cam_state.anchor,
             );
+            if froze {
+                return;
+            }
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             edit_state.last_edit_voxels = outcome.modified_voxels;
             edit_state.world_edit_epoch = edit_state.world_edit_epoch.wrapping_add(1);
@@ -698,20 +746,25 @@ fn handle_editing(
                 edit_outcome,
                 ..
             } => {
-                if let Some(tx) = edit_tx
-                    && let Some(storage) = storage_arc.as_deref()
-                {
-                    let updated_meta = build_updated_meta(
-                        storage,
+                let froze = if sync.sync_storage_poison(streamer) {
+                    drop(edit_tx);
+                    edit_state.clear_transient_interaction();
+                    sync_mining_bar(0.0, false, &mut ui);
+                    true
+                } else {
+                    commit_edit_tx_or_freeze(
+                        edit_tx,
+                        storage_arc.as_deref(),
+                        streamer,
+                        &mut sync,
+                        &mut edit_state,
                         &input.cam_state,
                         &input.player,
-                        Some(*input.camera),
-                    );
-                    if let Err(err) = tx.commit(Some(updated_meta), Some(&input.inventory.profile))
-                    {
-                        eprintln!("verdantor: failed to publish player edit snapshot: {err}");
-                    }
-                }
+                        *input.camera,
+                        &input.inventory.profile,
+                        &mut ui,
+                    )
+                };
                 sync.apply_edit_immediately(
                     streamer,
                     &edit_outcome.updated_lights,
@@ -722,9 +775,19 @@ fn handle_editing(
                     light_volume.as_deref_mut(),
                     input.cam_state.anchor,
                 );
+                if froze {
+                    return;
+                }
                 edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                 edit_state.last_edit_voxels = voxels_placed as usize;
                 edit_state.world_edit_epoch = edit_state.world_edit_epoch.wrapping_add(1);
+            }
+            PlacementOutcome::StoragePoisoned => {
+                drop(edit_tx);
+                let _ = sync.sync_storage_poison(streamer);
+                edit_state.clear_transient_interaction();
+                sync_mining_bar(0.0, false, &mut ui);
+                return;
             }
             PlacementOutcome::InsufficientResources { needed, available } => {
                 edit_state.preview_shortage = Some((needed, available));
@@ -751,6 +814,38 @@ fn handle_editing(
         place_state
             .map(|(ctx, insuff, _, _)| (ctx.surface, &edit_state.preview_cache.preview, insuff)),
     );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "集中提交编辑事务并在触发毒锁时立即冻结客户端编辑态与 UI"
+)]
+fn commit_edit_tx_or_freeze(
+    edit_tx: Option<world::EditTxGuard<'_>>,
+    storage: Option<&WorldStorage>,
+    streamer: &WorldStreamer,
+    sync: &mut WorldSyncState,
+    edit_state: &mut EditState,
+    cam_state: &CameraState,
+    player: &PlayerState,
+    camera: &Transform,
+    profile: &world::PlayerProfile,
+    ui: &mut EditUi,
+) -> bool {
+    if let Some(tx) = edit_tx
+        && let Some(storage) = storage
+    {
+        let updated_meta = build_updated_meta(storage, cam_state, player, Some(camera));
+        if let Err(err) = tx.commit(Some(updated_meta), Some(profile)) {
+            if sync.sync_storage_poison(streamer) {
+                edit_state.clear_transient_interaction();
+                sync_mining_bar(0.0, false, ui);
+                return true;
+            }
+            eprintln!("verdantor: failed to publish player edit snapshot: {err}");
+        }
+    }
+    false
 }
 
 fn sync_mining_bar(progress: f32, active: bool, ui: &mut EditUi) {
@@ -1392,5 +1487,375 @@ mod tests {
         assert!(!m.step_with_duration(false, true, Some(b), dur, 0.016));
         assert_eq!(m.progress, 0.0);
         assert_eq!(m.target, None);
+    }
+
+    #[test]
+    fn poisoned_storage_freezes_break_place_and_sculpt_with_zero_inventory_mutation() {
+        use std::time::Duration;
+        use world::{PlacementShape, PlayMode, WorldMeta};
+
+        let make_persisted_app = |dir: &std::path::Path| {
+            let registry = Arc::new(ContentRegistry::builtin_core().clone());
+            let storage = Arc::new(
+                WorldStorage::create_new(dir, WorldMeta::with_seed(TerrainConfig::default().seed))
+                    .expect("create storage"),
+            );
+            let generator =
+                TerrainGenerator::from_registry(TerrainConfig::default(), &registry).unwrap();
+            let mut streamer = WorldStreamer::with_storage(
+                generator,
+                StreamerConfig {
+                    max_lod: 0,
+                    ..StreamerConfig::default()
+                },
+                Arc::clone(&storage),
+            );
+            streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+            streamer.wait_until_idle(&mut Vec::new());
+
+            let ground_hit = streamer
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                .expect("ground hit");
+            let picked = streamer.pick_voxel_from_hit(ground_hit).expect("picked");
+            assert!(!picked.is_block);
+
+            let mut app = App::new();
+            let mut gizmo_store = GizmoConfigStore::default();
+            gizmo_store.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
+            app.init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<bevy::input::mouse::AccumulatedMouseMotion>()
+                .init_resource::<Time>()
+                .init_resource::<Assets<Mesh>>()
+                .init_resource::<Assets<TerrainMaterial>>()
+                .insert_resource(gizmo_store)
+                .init_resource::<GizmoStorage<DefaultGizmoConfigGroup, ()>>()
+                .insert_resource(SharedTerrainMaterial(Handle::default()))
+                .add_message::<MouseWheel>()
+                .insert_resource(ViewConfig {
+                    radius_chunks: 1,
+                    lod_max: 0,
+                    ..default()
+                });
+            let mut cam_state = CameraState::new(true);
+            cam_state.cursor_locked = true;
+            app.insert_resource(cam_state)
+                .insert_resource(PlayerState {
+                    mode: MoveMode::Walk,
+                    collider_hold: ColliderHoldState::Active,
+                    character: CharacterState::new([
+                        8.25,
+                        ground_hit.point_m[1] + 4.0 - world::CHARACTER_EYE_HEIGHT,
+                        8.25,
+                    ]),
+                })
+                .insert_resource(PauseMenuState {
+                    mode: crate::menu::GameMode::Playing,
+                    ..default()
+                })
+                .insert_resource(EditState::from_registry(Arc::clone(&registry)))
+                .insert_non_send(StreamerHost::from_streamer(streamer))
+                .insert_resource(WorldSyncState::new(false));
+            app.world_mut().spawn((
+                PrimaryWindow,
+                Window {
+                    focused: true,
+                    resolution: WindowResolution::new(1280, 720),
+                    ..default()
+                },
+                CursorOptions::default(),
+            ));
+            app.add_plugins((CameraPlugin, PlayerPlugin, EditingPlugin));
+            {
+                let mut inv = app.world_mut().resource_mut::<PlayerInventory>();
+                inv.profile.play_mode = PlayMode::Survival;
+                assert_eq!(
+                    inv.profile.inventory.add_item("core:brick", 10, &registry),
+                    0
+                );
+                assert!(inv.profile.dock.bind_type(
+                    0,
+                    "core:brick",
+                    PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
+                ));
+                assert!(inv.profile.dock.bind_type(
+                    1,
+                    "core:terrain_shaper",
+                    PlacementContext::default(),
+                ));
+                assert!(inv.profile.dock.select(0));
+            }
+            app.update();
+            {
+                let world = app.world_mut();
+                let mut q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                let mut tf = q.single_mut(world).unwrap();
+                tf.translation = Vec3::new(8.25, ground_hit.point_m[1] + 4.0, 8.25);
+                tf.look_at(Vec3::new(8.25, ground_hit.point_m[1], 8.25), Vec3::NEG_Z);
+            }
+            (app, storage, registry, picked)
+        };
+
+        // 1. 先在健康世界验证正常扣料放置，再确定性触发毒锁并验证破坏/放置/雕刻全冻结且背包零变化。
+        let dir1 = TempPackDir::new("poison_freeze_edit");
+        let (mut app, storage, reg, picked) = make_persisted_app(&dir1.0);
+        let brick_id = reg.block_id_by_name("core:brick").unwrap();
+        let target_cc = ChunkCoord::from_world_voxel(
+            picked.place_coord[0],
+            picked.place_coord[1],
+            picked.place_coord[2],
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Right);
+            mb.clear();
+        }
+        assert_eq!(
+            app.world()
+                .resource::<PlayerInventory>()
+                .profile
+                .inventory
+                .total_count("core:brick"),
+            9
+        );
+        assert_eq!(
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .sample_voxel(picked.place_coord)
+                .unwrap()
+                .block,
+            brick_id
+        );
+
+        // 在未提交 EditTxGuard 内写入并 drop 触发毒锁。
+        {
+            let tx = storage.begin_edit_tx();
+            let mut host = app.world_mut().non_send_mut::<StreamerHost>();
+            let streamer = host.streamer.as_mut().unwrap();
+            assert_eq!(streamer.edit_block([2, 24, 2], brick_id).modified_voxels, 1);
+            drop(tx);
+        }
+        assert!(storage.is_poisoned());
+
+        let vdb_gen_before = app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .vdb()
+            .generation();
+        let chunk_before = app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .sample_chunk(target_cc)
+            .unwrap();
+        let last_mined_before = app.world().resource::<EditState>().last_mined;
+        let last_edit_voxels_before = app.world().resource::<EditState>().last_edit_voxels;
+
+        // (a) 毒锁后尝试右键放置（Survival 扣料）：零扣料、零地形修改、立即同步毒锁状态。
+        let next_place_vox = [
+            picked.place_coord[0],
+            picked.place_coord[1] + 1,
+            picked.place_coord[2],
+        ];
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Right);
+            mb.clear();
+        }
+        assert!(
+            app.world()
+                .resource::<WorldSyncState>()
+                .is_storage_poisoned()
+        );
+        assert!(
+            app.world()
+                .resource::<WorldSyncState>()
+                .storage_poison_reason()
+                .is_some()
+        );
+        assert_eq!(
+            app.world()
+                .resource::<PlayerInventory>()
+                .profile
+                .inventory
+                .total_count("core:brick"),
+            9
+        );
+        assert_eq!(
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .sample_voxel(next_place_vox)
+                .unwrap()
+                .block,
+            BlockId(0)
+        );
+
+        // (b) 毒锁后尝试左键长按破坏（推进 1.5s 超过硬度耗时）：零进度、零破坏、零背包增加。
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(1500));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Left);
+            mb.clear();
+        }
+        assert_eq!(app.world().resource::<EditState>().mining.progress, 0.0);
+        assert_eq!(
+            app.world().resource::<EditState>().last_mined,
+            last_mined_before
+        );
+        assert_eq!(
+            app.world()
+                .resource::<PlayerInventory>()
+                .profile
+                .inventory
+                .total_count("core:brick"),
+            9
+        );
+
+        // (c) 毒锁后尝试切至自然雕刻工具并右键塑形：零地形修改。
+        app.world_mut()
+            .resource_mut::<PlayerInventory>()
+            .profile
+            .dock
+            .select(1);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        {
+            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Right);
+            mb.clear();
+        }
+        assert_eq!(
+            app.world().resource::<EditState>().last_edit_voxels,
+            last_edit_voxels_before
+        );
+        let host = app.world().non_send::<StreamerHost>();
+        let streamer = host.streamer.as_ref().unwrap();
+        assert_eq!(streamer.vdb().generation(), vdb_gen_before);
+        let chunk_after = streamer.sample_chunk(target_cc).unwrap();
+        assert!(voxel::ChunkIndex::all().all(|idx| chunk_after.get(idx) == chunk_before.get(idx)));
+
+        // 模拟返回标题并清空会话态，验证毒锁状态完全清零。
+        if let Some(s) = app
+            .world_mut()
+            .non_send_mut::<StreamerHost>()
+            .take_and_reset_channel()
+        {
+            s.shutdown_discard();
+        }
+        app.world_mut()
+            .resource_mut::<WorldSyncState>()
+            .set_active_world(Some("Healthy".to_owned()), 2);
+        assert!(
+            !app.world()
+                .resource::<WorldSyncState>()
+                .is_storage_poisoned()
+        );
+        assert!(
+            app.world()
+                .resource::<WorldSyncState>()
+                .storage_poison_reason()
+                .is_none()
+        );
+
+        // 2. 验证本笔提交 `tx.commit` 编码失败触发毒锁时立刻冻结后续编辑且不静默放行。
+        let dir2 = TempPackDir::new("poison_on_commit");
+        let (mut app2, storage2, _, picked2) = make_persisted_app(&dir2.0);
+        // 非有限 yaw 会使 build_updated_meta 编码失败并在持有脏块批次的 EditTxGuard::commit 内锁存 poison。
+        app2.world_mut().resource_mut::<CameraState>().yaw = f32::NAN;
+        app2.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app2.update();
+        {
+            let mut mb = app2.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Right);
+            mb.clear();
+        }
+        assert!(storage2.is_poisoned());
+        assert!(
+            app2.world()
+                .resource::<WorldSyncState>()
+                .is_storage_poisoned()
+        );
+        let brick_after_trigger = app2
+            .world()
+            .resource::<PlayerInventory>()
+            .profile
+            .inventory
+            .total_count("core:brick");
+        let vdb_gen_after_trigger = app2
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .vdb()
+            .generation();
+        // 后续再次点击右键必须立刻被冻结，零额外扣料、零 VDB 修改。
+        app2.world_mut().resource_mut::<CameraState>().yaw = 0.0;
+        app2.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app2.update();
+        {
+            let mut mb = app2.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mb.release(MouseButton::Right);
+            mb.clear();
+        }
+        assert_eq!(
+            app2.world()
+                .resource::<PlayerInventory>()
+                .profile
+                .inventory
+                .total_count("core:brick"),
+            brick_after_trigger
+        );
+        assert_eq!(
+            app2.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .vdb()
+                .generation(),
+            vdb_gen_after_trigger
+        );
+        let _ = picked2;
+        if let Some(s) = app2
+            .world_mut()
+            .non_send_mut::<StreamerHost>()
+            .take_and_reset_channel()
+        {
+            s.shutdown_discard();
+        }
     }
 }

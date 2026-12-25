@@ -174,6 +174,10 @@ fn stage_player_profile_for_pending_chunks(
         guard.profile_dirty = false;
         return;
     }
+    if storage.is_poisoned() {
+        guard.profile_dirty = false;
+        return;
+    }
     let Some(inventory) = inventory else {
         return;
     };

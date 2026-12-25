@@ -658,6 +658,7 @@ impl WorldSyncState {
         streamer.poll(&mut events);
         self.last_stats = streamer.stats();
         self.last_storage_stats = streamer.storage_stats();
+        let _ = self.sync_storage_poison(streamer);
         self.streamer_idle = streamer.is_idle();
         let mut poll_dirty_geoms: std::collections::HashMap<LodCoord, Arc<SurfaceGeometry>> =
             std::collections::HashMap::new();

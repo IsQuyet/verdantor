@@ -70,6 +70,7 @@ enum HudTopBanner {
     LightLegend,
     Toast,
     FaultHover,
+    StorageFrozen,
 }
 
 #[derive(Component)]
@@ -327,6 +328,39 @@ fn spawn_hud(mut commands: Commands, hud: Res<HudState>) {
             .with_children(|bar| {
                 bar.spawn((
                     Text::new("FAULTED CHUNK: SAFE HOVER"),
+                    TextFont::from_font_size(FontSize::Px(11.0)),
+                    TextColor(COLOR_BAD),
+                ));
+            });
+
+            // 存档毒锁只读冻结警告条（不受 F3 隐藏影响，引导玩家安全返回标题页处理存档）
+            top.spawn((
+                HudTopBanner::StorageFrozen,
+                Node {
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::axes(Val::Px(11.0), Val::Px(5.0)),
+                    border: UiRect {
+                        left: Val::Px(2.0),
+                        right: Val::Px(1.0),
+                        top: Val::Px(1.0),
+                        bottom: Val::Px(1.0),
+                    },
+                    border_radius: BorderRadius::all(Val::Px(3.0)),
+                    ..default()
+                },
+                BackgroundColor(COLOR_LEGEND_BG),
+                BorderColor {
+                    left: COLOR_BAD,
+                    right: COLOR_BORDER,
+                    top: COLOR_BORDER,
+                    bottom: COLOR_BORDER,
+                },
+            ))
+            .with_children(|bar| {
+                bar.spawn((
+                    Text::new("STORAGE ERROR: READ-ONLY FREEZE (ESC -> RETURN TO TITLE)"),
                     TextFont::from_font_size(FontSize::Px(11.0)),
                     TextColor(COLOR_BAD),
                 ));
@@ -864,6 +898,7 @@ fn update_hud(
     mut was_in_title: Local<bool>,
     mut prev_shortage: Local<Option<(u32, u32)>>,
     mut prev_hold: Local<ColliderHoldState>,
+    mut prev_poisoned: Local<bool>,
     mut panel_vis: Single<&mut Visibility, (With<HudPanel>, Without<HudTopCenterRoot>)>,
     mut top_vis: Single<&mut Visibility, (With<HudTopCenterRoot>, Without<HudPanel>)>,
     mut top_banners: Query<(&HudTopBanner, &mut Node), Without<HudSparkBar>>,
@@ -923,12 +958,14 @@ fn update_hud(
 
     let fault_hover_active =
         sources.player.mode == MoveMode::Walk && sources.player.is_fault_hover();
+    let storage_poisoned = sources.sync.is_storage_poisoned();
     for (banner, mut node) in &mut top_banners {
         let show = match banner {
             HudTopBanner::LodLegend => cur_debug_view == DebugViewMode::LodMap,
             HudTopBanner::LightLegend => cur_debug_view == DebugViewMode::Lighting,
             HudTopBanner::Toast => active_toast.is_some(),
             HudTopBanner::FaultHover => fault_hover_active,
+            HudTopBanner::StorageFrozen => storage_poisoned,
         };
         let desired = if show { Display::Flex } else { Display::None };
         if node.display != desired {
@@ -965,6 +1002,12 @@ fn update_hud(
     }
     if *prev_hold != sources.player.collider_hold {
         *prev_hold = sources.player.collider_hold;
+        if hud.visible {
+            hud.force_refresh = true;
+        }
+    }
+    if *prev_poisoned != storage_poisoned {
+        *prev_poisoned = storage_poisoned;
         if hud.visible {
             hud.force_refresh = true;
         }
@@ -1214,17 +1257,30 @@ fn update_hud(
             HudField::TimeInfo => {
                 let _ = write!(text.0, "{time_lbl} ({phase:.2})");
             }
-            HudField::SaveInfo => match sources.sync.storage_stats() {
-                Some(s) => {
+            HudField::SaveInfo => {
+                if storage_poisoned {
                     let name = sources.sync.active_world_name().unwrap_or("World");
-                    if s.pending_dirty > 0 {
-                        let _ = write!(text.0, "{name} ({}+{})", s.saved_chunks, s.pending_dirty);
-                    } else {
-                        let _ = write!(text.0, "{name} ({})", s.saved_chunks);
+                    let _ = write!(text.0, "{name} (READ-ONLY)");
+                    color.0 = COLOR_BAD;
+                } else {
+                    color.0 = COLOR_TEXT_PRIMARY;
+                    match sources.sync.storage_stats() {
+                        Some(s) => {
+                            let name = sources.sync.active_world_name().unwrap_or("World");
+                            if s.pending_dirty > 0 {
+                                let _ = write!(
+                                    text.0,
+                                    "{name} ({}+{})",
+                                    s.saved_chunks, s.pending_dirty
+                                );
+                            } else {
+                                let _ = write!(text.0, "{name} ({})", s.saved_chunks);
+                            }
+                        }
+                        None => text.0.push_str("Memory"),
                     }
                 }
-                None => text.0.push_str("Memory"),
-            },
+            }
             HudField::HeldInfo => {
                 let _ = write!(text.0, "{held_label} ({held_qty})");
             }
@@ -1537,5 +1593,81 @@ mod tests {
         app.world_mut().resource_mut::<PlayerState>().collider_hold = ColliderHoldState::Active;
         app.update();
         assert_eq!(fault_banner_display(&mut app), Display::None);
+    }
+
+    #[test]
+    fn hud_shows_storage_frozen_banner_and_read_only_save_info_and_clears_on_reset() {
+        use std::sync::Arc;
+        use world::ContentRegistry;
+
+        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let mut sync = WorldSyncState::new(false);
+        sync.set_active_world(Some("Demo".to_owned()), 1);
+
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewConfig>()
+            .insert_resource(CameraState::new(false))
+            .insert_resource(PlayerState::default())
+            .insert_resource(EditState::from_registry(Arc::new(
+                ContentRegistry::builtin_core().clone(),
+            )))
+            .insert_resource(sync)
+            .insert_resource(SharedRenderTelemetry(telemetry))
+            .add_plugins(HudPlugin { enabled: false });
+        app.world_mut().spawn((FlyCamera, Transform::default()));
+        app.update();
+
+        let frozen_banner_display = |app: &mut App| -> Display {
+            let world = app.world_mut();
+            let mut q = world.query::<(&HudTopBanner, &Node)>();
+            q.iter(world)
+                .find(|(b, _)| **b == HudTopBanner::StorageFrozen)
+                .map(|(_, n)| n.display)
+                .unwrap()
+        };
+        let save_info = |app: &mut App| -> (String, Color) {
+            let world = app.world_mut();
+            let mut q = world.query::<(&HudField, &Text, &TextColor)>();
+            q.iter(world)
+                .find(|(f, _, _)| **f == HudField::SaveInfo)
+                .map(|(_, t, c)| (t.0.clone(), c.0))
+                .unwrap()
+        };
+
+        // 正常健康世界不显示冻结横幅。
+        assert_eq!(frozen_banner_display(&mut app), Display::None);
+
+        // 触发毒锁（F3 隐藏时顶部冻结横幅仍须立即可见）。
+        app.world_mut()
+            .resource_mut::<WorldSyncState>()
+            .set_test_storage_poison_reason(Some("edit tx dropped".to_owned()));
+        app.update();
+        assert_eq!(frozen_banner_display(&mut app), Display::Flex);
+
+        // 打开 F3：SaveInfo 立刻显示 READ-ONLY 并着红色（纯 ASCII）。
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F3);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        let (frozen_text, frozen_color) = save_info(&mut app);
+        assert_eq!(frozen_text, "Demo (READ-ONLY)");
+        assert!(frozen_text.is_ascii());
+        assert_eq!(frozen_color, COLOR_BAD);
+
+        // 模拟返回标题并打开新健康世界：横幅收起、SaveInfo 恢复默认色且不再显示 READ-ONLY。
+        app.world_mut()
+            .resource_mut::<WorldSyncState>()
+            .set_active_world(Some("Fresh".to_owned()), 2);
+        app.update();
+        assert_eq!(frozen_banner_display(&mut app), Display::None);
+        let (fresh_text, fresh_color) = save_info(&mut app);
+        assert!(!fresh_text.contains("READ-ONLY"), "got {fresh_text}");
+        assert_eq!(fresh_color, COLOR_TEXT_PRIMARY);
     }
 }

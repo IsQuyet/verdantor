@@ -189,6 +189,7 @@ pub struct WorldSyncState {
     last_view_sync_at: Option<Instant>,
     last_stats: WorldStats,
     last_storage_stats: Option<StorageStats>,
+    storage_poison_reason: Option<String>,
     streamer_idle: bool,
     pub total_input_vertices: usize,
     pub total_output_vertices: usize,
@@ -347,6 +348,7 @@ impl WorldSyncState {
             last_view_sync_at: None,
             last_stats: WorldStats::default(),
             last_storage_stats: None,
+            storage_poison_reason: None,
             streamer_idle: false,
             total_input_vertices: 0,
             total_output_vertices: 0,
@@ -421,6 +423,7 @@ impl WorldSyncState {
     pub(crate) fn set_active_world(&mut self, world_name: Option<String>, seed: u64) {
         self.active_world_name = world_name;
         self.active_seed = seed;
+        self.storage_poison_reason = None;
         self.world_epoch = self.world_epoch.wrapping_add(1);
     }
 
@@ -430,6 +433,38 @@ impl WorldSyncState {
 
     pub fn storage_stats(&self) -> Option<StorageStats> {
         self.last_storage_stats
+    }
+
+    /// 查询当前活动世界存储是否已进入不可恢复毒锁（只读冻结态）。
+    #[must_use]
+    pub fn is_storage_poisoned(&self) -> bool {
+        self.storage_poison_reason.is_some()
+    }
+
+    /// 返回活动世界存储的毒锁原因；正常读写态或无持久化存储时返回 `None`。
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn storage_poison_reason(&self) -> Option<&str> {
+        self.storage_poison_reason.as_deref()
+    }
+
+    /// 从权威流式器同步存储毒锁状态，并在毒锁态返回 `true`（正常与已锁存态均零堆分配）。
+    pub(crate) fn sync_storage_poison(&mut self, streamer: &WorldStreamer) -> bool {
+        if streamer.is_storage_poisoned() {
+            if self.storage_poison_reason.is_none() {
+                self.storage_poison_reason = streamer.storage_poison_reason();
+            }
+            return true;
+        }
+        if self.storage_poison_reason.is_some() {
+            self.storage_poison_reason = None;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_storage_poison_reason(&mut self, reason: Option<String>) {
+        self.storage_poison_reason = reason;
     }
 
     pub fn visible_mesh_count(&self) -> usize {
@@ -931,6 +966,7 @@ impl WorldSyncState {
         self.last_view_sync_at = None;
         self.last_stats = WorldStats::default();
         self.last_storage_stats = None;
+        self.storage_poison_reason = None;
         self.streamer_idle = false;
         self.total_input_vertices = 0;
         self.total_output_vertices = 0;
