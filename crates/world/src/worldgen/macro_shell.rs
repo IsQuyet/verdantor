@@ -240,53 +240,6 @@ impl TerrainGenerator {
         self.classify_macro_shell_local(&params)
     }
 
-    /// 尝试仅凭全局高度包络 O(1) 解析判定任意体素盒在 `Full` 域（含边带）下的单态分类。
-    #[inline]
-    #[must_use]
-    pub(crate) fn try_classify_voxel_box_full_analytic(
-        &self,
-        min_voxel: [i128; 3],
-        max_excl_voxel: [i128; 3],
-    ) -> Option<RegionClass> {
-        let params = self.macro_shell_box_params(min_voxel, max_excl_voxel, true);
-        let shell = self.try_classify_macro_shell_analytic(&params)?;
-        Some(match shell {
-            MacroShellClass::OutsideAir => RegionClass::AlwaysAir,
-            MacroShellClass::OutsideWater => RegionClass::AlwaysWater,
-            MacroShellClass::SurfaceBand => RegionClass::MaybeSurface,
-            MacroShellClass::DeepInterior { min_burial_voxels } => self.deep_interior_region_class(
-                min_voxel,
-                max_excl_voxel,
-                min_burial_voxels,
-                TerrainFieldMode::Full,
-                true,
-            ),
-        })
-    }
-
-    /// 在已排除 O(1) 解析早退后执行局部 5×5 宏壳分类并映射为 `Full` 域 [`RegionClass`]。
-    #[must_use]
-    pub(crate) fn classify_voxel_box_full_local(
-        &self,
-        min_voxel: [i128; 3],
-        max_excl_voxel: [i128; 3],
-    ) -> RegionClass {
-        let params = self.macro_shell_box_params(min_voxel, max_excl_voxel, true);
-        let shell = self.classify_macro_shell_local(&params);
-        match shell {
-            MacroShellClass::OutsideAir => RegionClass::AlwaysAir,
-            MacroShellClass::OutsideWater => RegionClass::AlwaysWater,
-            MacroShellClass::SurfaceBand => RegionClass::MaybeSurface,
-            MacroShellClass::DeepInterior { min_burial_voxels } => self.deep_interior_region_class(
-                min_voxel,
-                max_excl_voxel,
-                min_burial_voxels,
-                TerrainFieldMode::Full,
-                true,
-            ),
-        }
-    }
-
     /// 将已求得的消费方无关 [`MacroShellClass`] 按指定场求值域映射为 [`RegionClass`]（O(1)，零噪声）。
     #[inline]
     #[must_use]

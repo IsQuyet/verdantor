@@ -323,25 +323,6 @@ impl RootGridBounds {
     }
 
     #[inline]
-    pub(crate) fn overlaps_voxel_box_with_l0_margin(
-        self,
-        min_v: [i64; 3],
-        max_incl_v: [i64; 3],
-        margin_l0: i128,
-    ) -> bool {
-        let edge = i128::from(voxel::CHUNK_EDGE);
-        let root_shift = u32::from(self.level);
-        for axis in 0..3 {
-            let r_lo = ((i128::from(self.min[axis]) << root_shift) - margin_l0) * edge;
-            let r_hi = (((i128::from(self.max[axis]) + 1) << root_shift) + margin_l0) * edge - 1;
-            if i128::from(min_v[axis]) > r_hi || i128::from(max_incl_v[axis]) < r_lo {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[inline]
     fn overlaps_from_above(self, lod: LodCoord) -> bool {
         debug_assert!(lod.level > self.level);
         let factor = 1_i64 << (lod.level - self.level);

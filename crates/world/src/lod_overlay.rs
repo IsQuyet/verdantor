@@ -25,17 +25,6 @@ const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
 const BRICK_EDGE2_USIZE: usize = BRICK_EDGE_USIZE * BRICK_EDGE_USIZE;
 static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
 
-/// 单个在屏/待交付粗节点的未完成内容刷新义务快照。
-///
-/// 除单调刷新版本 `rev` 外，还精确记录自上次交付以来被体素编辑/撤销实际触及的
-/// 共享面与共享棱影响盒位掩码，用于在边界判定中区分“真实触及接缝的刷新”与“无关内部或远端编辑”。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LodRefreshState {
-    rev: u64,
-    dirty_face_mask: u8,
-    dirty_edge_mask: u16,
-}
-
 /// 稀疏 L0 脏块到 L1–L4 远景粗块的按需叠加索引与共享数据缓存。
 ///
 /// 未被任何脏 L0 块（含 1 格粗 halo 边界）触及的远景块保持 `O(1)` 零额外开销快路径。
@@ -46,7 +35,8 @@ pub(crate) struct LodOverlay {
     dirty_axis_coords: [BTreeMap<i64, usize>; 3],
     lod_to_dirty: HashMap<LodCoord, Vec<ChunkCoord>>,
     chunk_cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
-    refresh_pending: HashMap<LodCoord, LodRefreshState>,
+    /// 各粗节点未交付内容刷新的最新单调代次。
+    refresh_pending: HashMap<LodCoord, u64>,
     /// 各粗节点最新生效的权威内容代次（`0` 表示从未受编辑影响；仅随编辑单调递增，刷新消费后绝不回退）。
     content_revs: HashMap<LodCoord, u64>,
     next_refresh_rev: u64,
@@ -113,27 +103,11 @@ impl LodOverlay {
     }
 
     #[inline]
-    pub(crate) fn mark_refresh(
-        &mut self,
-        lod: LodCoord,
-        dirty_face_mask: u8,
-        dirty_edge_mask: u16,
-    ) -> u64 {
+    pub(crate) fn mark_refresh(&mut self, lod: LodCoord) -> u64 {
         self.next_refresh_rev = self.next_refresh_rev.wrapping_add(1).max(1);
         let rev = self.next_refresh_rev;
         self.content_revs.insert(lod, rev);
-        self.refresh_pending
-            .entry(lod)
-            .and_modify(|state| {
-                state.rev = rev;
-                state.dirty_face_mask |= dirty_face_mask;
-                state.dirty_edge_mask |= dirty_edge_mask;
-            })
-            .or_insert(LodRefreshState {
-                rev,
-                dirty_face_mask,
-                dirty_edge_mask,
-            });
+        self.refresh_pending.insert(lod, rev);
         rev
     }
 
@@ -149,31 +123,6 @@ impl LodOverlay {
         self.refresh_pending.contains_key(&lod)
     }
 
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn refresh_masks(&self, lod: LodCoord) -> Option<(u8, u16)> {
-        self.refresh_pending
-            .get(&lod)
-            .map(|s| (s.dirty_face_mask, s.dirty_edge_mask))
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn has_refresh_on_face(&self, lod: LodCoord, face_bit: u8) -> bool {
-        self.refresh_pending
-            .get(&lod)
-            .is_some_and(|s| (s.dirty_face_mask & face_bit) != 0)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn has_refresh_on_edge(&self, lod: LodCoord, edge_bit: u16) -> bool {
-        self.refresh_pending
-            .get(&lod)
-            .is_some_and(|s| (s.dirty_edge_mask & edge_bit) != 0)
-    }
-
     #[inline]
     pub(crate) fn complete_refresh_if_matches(
         &mut self,
@@ -181,10 +130,7 @@ impl LodOverlay {
         delivered_content_rev: u64,
     ) {
         if delivered_content_rev != 0
-            && self
-                .refresh_pending
-                .get(&lod)
-                .is_some_and(|s| s.rev == delivered_content_rev)
+            && self.refresh_pending.get(&lod).copied() == Some(delivered_content_rev)
         {
             self.refresh_pending.remove(&lod);
         }

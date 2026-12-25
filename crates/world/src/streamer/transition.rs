@@ -1,19 +1,69 @@
-//! LOD 原子换挡依赖闭包、过渡面/棱影响盒与空祖先安全退场。
+//! LOD 原子换挡依赖闭包、共享 L0 Halo 影响判定与空祖先安全退场。
 
 mod cluster;
 mod dirty_index;
-mod geometry;
-mod surface_free;
 
 use std::collections::{HashMap, HashSet};
 
-#[cfg(test)]
-pub(super) use self::geometry::{
-    opposite_face, transition_edge_bit, transition_edge_influence_box,
-    transition_face_influence_box,
-};
-pub(super) use self::{cluster::PriorityDepMemo, geometry::compute_lod_edit_impact};
-use crate::lod::LodCoord;
+use mesher::TransitionFace;
+use voxel::CHUNK_EDGE;
+
+pub(super) use self::cluster::PriorityDepMemo;
+use crate::{lod::LodCoord, streamer::EditedVoxels};
+
+#[inline]
+pub(super) const fn opposite_face(face: TransitionFace) -> TransitionFace {
+    match face {
+        TransitionFace::NegX => TransitionFace::PosX,
+        TransitionFace::PosX => TransitionFace::NegX,
+        TransitionFace::NegY => TransitionFace::PosY,
+        TransitionFace::PosY => TransitionFace::NegY,
+        TransitionFace::NegZ => TransitionFace::PosZ,
+        TransitionFace::PosZ => TransitionFace::NegZ,
+    }
+}
+
+/// 判定本次体素编辑是否触及粗节点 `lod` 的真实 `36³` 共享 L0 Halo 采样带（`[-2*step, span + step]`）。
+///
+/// 空输入或体素跨度溢出时保守返回 `true`，避免漏刷；未触及 Halo 的远端编辑返回 `false`，不制造伪刷新。
+pub(super) fn edited_voxels_touch_lod_halo(lod: LodCoord, edited: EditedVoxels<'_>) -> bool {
+    if lod.level == 0 {
+        return false;
+    }
+    let Some(origin) = lod.origin_voxel() else {
+        return true;
+    };
+    let step = 1_i128 << lod.level;
+    let span = i128::from(CHUNK_EDGE) * step;
+    let lo = [
+        i128::from(origin[0]) - 2 * step,
+        i128::from(origin[1]) - 2 * step,
+        i128::from(origin[2]) - 2 * step,
+    ];
+    let hi = [
+        i128::from(origin[0]) + span + step,
+        i128::from(origin[1]) + span + step,
+        i128::from(origin[2]) + span + step,
+    ];
+    let in_halo = |v: [i64; 3]| {
+        let p = [i128::from(v[0]), i128::from(v[1]), i128::from(v[2])];
+        p[0] >= lo[0]
+            && p[0] <= hi[0]
+            && p[1] >= lo[1]
+            && p[1] <= hi[1]
+            && p[2] >= lo[2]
+            && p[2] <= hi[2]
+    };
+    match edited {
+        EditedVoxels::Points(pts) => pts.is_empty() || pts.iter().copied().any(in_halo),
+        EditedVoxels::UndoEntries(entries) => {
+            entries.is_empty()
+                || entries
+                    .iter()
+                    .any(|e| in_halo([e.world.x, e.world.y, e.world.z]))
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum TransitionAction {
@@ -91,7 +141,7 @@ impl ClusterScratch {
 /// 增量过渡脏队列与单跳阻塞等待索引。
 ///
 /// 避免 `flush_ready_transitions` 每帧全表重扫 `staged_meshes`、`stale_delivered` 与 `delivered_lod_specs`：
-/// 仅在状态变化时入队受影响的过渡动作/晋升候选/空祖先退场检查；释放失败时沿最小阻塞路径注册 O(1) 单跳等待者，
+/// 仅在状态变化时入队受影响的过渡动作与空祖先退场检查；释放失败时沿最小阻塞路径注册 O(1) 单跳等待者，
 /// 待对应 `LodCoord` 或下游动作状态推进时精确唤醒，保持与全表扫描语义逐项等价。
 #[derive(Default)]
 pub(super) struct TransitionDirtyState {
@@ -101,16 +151,12 @@ pub(super) struct TransitionDirtyState {
     dirty_stale_cleanup_set: HashSet<LodCoord>,
     dirty_staged_cleanup: Vec<LodCoord>,
     dirty_staged_cleanup_set: HashSet<LodCoord>,
-    dirty_spec_promote: Vec<LodCoord>,
-    dirty_spec_promote_set: HashSet<LodCoord>,
     pub(super) empty_retire_dirty: bool,
     lod_waiters: HashMap<LodCoord, Vec<TransitionAction>>,
     action_waiters: HashMap<TransitionAction, Vec<TransitionAction>>,
     scratch: ClusterScratch,
     #[cfg(test)]
     pub(super) flush_action_checks: usize,
-    #[cfg(test)]
-    pub(super) flush_spec_promote_checks: usize,
     #[cfg(test)]
     pub(super) flush_empty_retire_runs: usize,
 }
@@ -123,8 +169,6 @@ impl TransitionDirtyState {
         self.dirty_stale_cleanup_set.clear();
         self.dirty_staged_cleanup.clear();
         self.dirty_staged_cleanup_set.clear();
-        self.dirty_spec_promote.clear();
-        self.dirty_spec_promote_set.clear();
         self.empty_retire_dirty = false;
         self.lod_waiters.clear();
         self.action_waiters.clear();
@@ -138,8 +182,6 @@ impl TransitionDirtyState {
         self.dirty_stale_cleanup_set.clear();
         self.dirty_staged_cleanup.clear();
         self.dirty_staged_cleanup_set.clear();
-        self.dirty_spec_promote.clear();
-        self.dirty_spec_promote_set.clear();
         self.empty_retire_dirty = false;
         self.lod_waiters.clear();
         self.action_waiters.clear();
@@ -149,7 +191,6 @@ impl TransitionDirtyState {
     #[inline]
     pub(super) fn has_pending_work(&self) -> bool {
         self.empty_retire_dirty
-            || !self.dirty_spec_promote.is_empty()
             || !self.dirty_stale_cleanup.is_empty()
             || !self.dirty_staged_cleanup.is_empty()
             || !self.dirty_actions.is_empty()
@@ -194,20 +235,6 @@ impl TransitionDirtyState {
     fn pop_staged_cleanup(&mut self) -> Option<LodCoord> {
         let lod = self.dirty_staged_cleanup.pop()?;
         self.dirty_staged_cleanup_set.remove(&lod);
-        Some(lod)
-    }
-
-    #[inline]
-    pub(super) fn mark_spec_promote_dirty(&mut self, lod: LodCoord) {
-        if self.dirty_spec_promote_set.insert(lod) {
-            self.dirty_spec_promote.push(lod);
-        }
-    }
-
-    #[inline]
-    fn pop_spec_promote(&mut self) -> Option<LodCoord> {
-        let lod = self.dirty_spec_promote.pop()?;
-        self.dirty_spec_promote_set.remove(&lod);
         Some(lod)
     }
 
@@ -282,7 +309,6 @@ impl TransitionDirtyState {
     #[cfg(test)]
     pub(super) fn reset_test_counters(&mut self) {
         self.flush_action_checks = 0;
-        self.flush_spec_promote_checks = 0;
         self.flush_empty_retire_runs = 0;
     }
 

@@ -537,10 +537,6 @@ impl WorldStreamer {
                 let stale_delivered_specs: Vec<LodCoord> =
                     self.pending_spec_updates.iter().copied().collect();
                 for lod in stale_delivered_specs {
-                    let spec = self.lod_tree.transition_spec(lod);
-                    if self.try_promote_surface_free_delivered_spec(lod, spec) {
-                        continue;
-                    }
                     if self.is_staged_key_current(lod) || self.is_in_flight_key_current(lod) {
                         continue;
                     }
@@ -620,8 +616,7 @@ impl WorldStreamer {
                         let now_pending = self.sync_pending_spec_update_with_spec(lod, new_spec);
                         if now_pending {
                             self.coarsening_priorities_dirty = true;
-                            if !self.try_promote_surface_free_delivered_spec(lod, new_spec)
-                                && !self.staged_key(lod).is_some_and(|k| k.satisfies(target))
+                            if !self.staged_key(lod).is_some_and(|k| k.satisfies(target))
                                 && !self.in_flight_key(lod).is_some_and(|k| k.satisfies(target))
                             {
                                 self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);

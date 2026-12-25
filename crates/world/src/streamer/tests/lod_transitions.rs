@@ -217,35 +217,34 @@ fn immediate_edit_completing_refinement_delivers_single_channel_without_duplicat
         ..coarse_view
     };
     streamer.update_view(fine_view);
-    // 预先准备子块数据并暂存 7 个子块，留出 (2,0,0) 由即时编辑完成最后一块细化。
+    // 保留其余所有邻块正常流式就绪，仅暂扣 target_c0 自身构网，使其由随后的即时编辑完成最后一块细化。
     let target_c0 = ChunkCoord::new(2, 0, 0);
     let target_lod = LodCoord::l0(target_c0);
-    streamer.clear_pending_gen();
-    streamer.in_flight_gen.clear();
-    streamer.needs_mesh.clear();
-    streamer.ready_mesh.clear();
-    streamer.l0_mesh_closures.clear();
-    streamer.supply_refcounts.clear();
-    streamer.l0_supply_chunks.clear();
-    streamer.in_flight_mesh.clear();
-    for child in anc.children() {
-        let chunk = Arc::new(streamer.generator().generate_chunk(child.coord));
-        streamer.insert_chunk(child.coord, chunk);
-    }
-    for child in anc.children() {
-        if child != target_lod {
-            let empty = Arc::clone(&streamer.empty_geometry);
-            let stamp = streamer.authoritative_complete_stamp(child.coord).unwrap();
-            streamer.install_complete_l0_slot(child.coord, &empty, stamp, true, false);
-            streamer.stage_l0_mesh(child, empty);
-        }
-    }
+    let target_chunk = Arc::new(streamer.generator().generate_chunk(target_c0));
+    streamer.insert_chunk(target_c0, target_chunk);
+    let deadline = Instant::now() + Duration::from_secs(10);
     ev.clear();
-    while !streamer.pending_lod.is_empty() || !streamer.in_flight_lod.is_empty() {
+    loop {
+        streamer.cancel_l0_mesh(target_c0);
+        streamer.in_flight_mesh.remove(&target_c0);
+        streamer.staged_meshes.remove(&target_lod);
         streamer.poll(&mut ev);
+        streamer.cancel_l0_mesh(target_c0);
+        streamer.in_flight_mesh.remove(&target_c0);
+        streamer.staged_meshes.remove(&target_lod);
+        if streamer.pending_lod.is_empty()
+            && streamer.in_flight_lod.is_empty()
+            && streamer.pending_gen.is_empty()
+            && streamer.in_flight_gen.is_empty()
+            && streamer.needs_mesh.is_empty()
+            && streamer.ready_mesh.is_empty()
+            && streamer.in_flight_mesh.is_empty()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "等待其余邻块就绪超时");
         std::thread::sleep(Duration::from_millis(1));
     }
-    streamer.poll(&mut ev);
     assert!(streamer.find_delivered_ancestor(target_lod) == Some(anc));
 
     let outcome = streamer.edit_block([2 * 32 + 4, 16, 4], brick);
@@ -1776,7 +1775,7 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
     );
     streamer.assert_transition_index_consistent();
 
-    // 连续 30 帧无新状态变化时，增量过渡必须执行严格 0 次动作检查、0 次规格提升扫描、0 次空祖先退场扫描。
+    // 连续 30 帧无新状态变化时，增量过渡必须执行严格 0 次动作检查、0 次空祖先退场扫描。
     streamer.transitions.reset_test_counters();
     for _ in 0..30 {
         events.clear();
@@ -1784,7 +1783,6 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
         assert!(events.is_empty());
     }
     assert_eq!(streamer.transitions.flush_action_checks, 0);
-    assert_eq!(streamer.transitions.flush_spec_promote_checks, 0);
     assert_eq!(streamer.transitions.flush_empty_retire_runs, 0);
 
     // 放行最后 1 个阻塞叶节点：等待者链精确唤醒并一次性原子收口，且清理全部等待者残留。
@@ -2583,7 +2581,7 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
     let anc_before_node = streamer.delivered_node(anc).unwrap();
     let nb_before_node = streamer.delivered_node(nb).unwrap();
     assert_eq!(nb_before_node.key.coarse_spec(), Some(old_nb_spec));
-    let anc_before_rev = streamer.lod_overlay.mark_refresh(anc, 0b0001, 0b0010);
+    let anc_before_rev = streamer.lod_overlay.mark_refresh(anc);
 
     // 3. 仅预热除 walk_child 外的全部子块与粗邻块缓存，冻结构网切至 pose_fine：
     //    此时 Refine(anc)+UpdateSpec(nb) 因缺 walk_child 而卡在栅栏，且非 poll() 入口绝不修改在屏 delivered。
@@ -2682,10 +2680,8 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
     assert!(streamer.stale_delivered.contains(&anc));
     assert!(
         streamer.lod_overlay.has_refresh(anc)
-            && streamer.lod_overlay.content_rev(anc) >= anc_before_rev
-            && streamer.lod_overlay.has_refresh_on_face(anc, 0b0001)
-            && streamer.lod_overlay.has_refresh_on_edge(anc, 0b0010),
-        "冻结 poll 后原父块 anc 必须无损保留换挡前的刷新状态与脏掩码"
+            && streamer.lod_overlay.content_rev(anc) >= anc_before_rev,
+        "冻结 poll 后原父块 anc 必须无损保留换挡前的刷新状态"
     );
     assert_eq!(
         streamer.delivered_node(nb),
@@ -3015,7 +3011,7 @@ fn coarse_delivery_key_monotonic_content_rev_never_accepts_older_rev() {
     let nb_spec = streamer.lod_tree.transition_spec(nb);
     let old_key = DeliveryKey::coarse(nb_mode, nb_spec, 0);
 
-    let newer_rev = streamer.lod_overlay.mark_refresh(nb, 0, 0);
+    let newer_rev = streamer.lod_overlay.mark_refresh(nb);
     let newer_key = DeliveryKey::coarse(nb_mode, nb_spec, newer_rev);
     streamer.upsert_delivered(nb, DeliveredNode::new(newer_key, true));
     streamer

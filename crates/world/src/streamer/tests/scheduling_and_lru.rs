@@ -3473,7 +3473,6 @@ fn node_shell_cache_stays_strictly_bounded_across_long_one_way_travel() {
     ));
     let origin_probe = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
     let _ = streamer.classify_lod_node_cached(origin_probe, TerrainFieldMode::Full);
-    let _ = streamer.classify_voxel_box_full_cached([0, -16, 0], [32, 16, 32]);
     assert!(
         streamer
             .node_shell_cache
@@ -3483,7 +3482,6 @@ fn node_shell_cache_stays_strictly_bounded_across_long_one_way_travel() {
     );
 
     let mut peak_len = 0_usize;
-    let mut peak_box_len = 0_usize;
     // 单向行进 2048m（跨越 8 个 L4 根格），验证离窗条目被实时回收且缓存不随距离线性增长。
     for _ in 0..128 {
         pos[0] += 16.0;
@@ -3496,32 +3494,23 @@ fn node_shell_cache_stays_strictly_bounded_across_long_one_way_travel() {
         ));
         let cache = streamer.node_shell_cache.borrow();
         peak_len = peak_len.max(cache.len());
-        peak_box_len = peak_box_len.max(cache.box_len());
         assert!(cache.len() <= 2 * super::super::NODE_SHELL_CACHE_HALF_CAP);
-        assert!(cache.box_len() <= 2 * super::super::NODE_BOX_CACHE_HALF_CAP);
     }
 
-    let (final_len, final_box_len, origin_still_cached, origin_box_cached) = {
+    let (final_len, origin_still_cached) = {
         let cache = streamer.node_shell_cache.borrow();
         (
             cache.len(),
-            cache.box_len(),
             cache.hot.contains_key(&origin_probe) || cache.warm.contains_key(&origin_probe),
-            cache.box_hot.contains_key(&([0, -16, 0], [31, 15, 31]))
-                || cache.box_warm.contains_key(&([0, -16, 0], [31, 15, 31])),
         )
     };
     assert!(
-        !origin_still_cached && !origin_box_cached,
-        "单向移动 2048m 后起点根格的节点与边界盒缓存条目必须已被回收"
+        !origin_still_cached,
+        "单向移动 2048m 后起点根格的节点缓存条目必须已被回收"
     );
     assert!(
         final_len <= peak_len && final_len < 8_192,
         "small-view 长距离探索后节点缓存应紧随活跃视窗保持有界: final={final_len}, peak={peak_len}"
-    );
-    assert!(
-        final_box_len <= peak_box_len && final_box_len < 8_192,
-        "small-view 长距离探索后边界盒缓存应保持有界: final={final_box_len}, peak={peak_box_len}"
     );
 
     // 验证双世代硬上限即使在单根网格内强行灌入超量条目也绝不越界。
@@ -3535,40 +3524,17 @@ fn node_shell_cache_stays_strictly_bounded_across_long_one_way_travel() {
             );
         }
         assert!(cache.len() <= node_cap);
-
-        let box_cap = 2 * super::super::NODE_BOX_CACHE_HALF_CAP;
-        for i in 0..(box_cap + 256) as i64 {
-            cache.insert_box(([i, 0, 0], [i + 1, 1, 1]), RegionClass::MaybeSurface);
-        }
-        assert!(cache.box_len() <= box_cap);
     }
 
-    // 验证 teardown 彻底释放节点与边界盒缓存（从非空归零并清除 last_roots）。
-    let _ = streamer.classify_voxel_box_full_cached(
-        [
-            (pos[0] / crate::collision::VOXEL_SIZE_METERS) as i128,
-            -16,
-            0,
-        ],
-        [
-            (pos[0] / crate::collision::VOXEL_SIZE_METERS) as i128 + 32,
-            16,
-            32,
-        ],
-    );
+    // 验证 teardown 彻底释放节点缓存（从非空归零并清除 last_roots）。
     assert!(
         streamer.node_shell_cache.borrow().len() > 0,
         "前置条件：teardown 前节点缓存应非空"
-    );
-    assert!(
-        streamer.node_shell_cache.borrow().box_len() > 0,
-        "前置条件：teardown 前边界盒缓存应非空"
     );
     let storage = streamer.teardown_channels_and_take_storage();
     {
         let cache = streamer.node_shell_cache.borrow();
         assert_eq!(cache.len(), 0, "teardown 后节点缓存必须归零");
-        assert_eq!(cache.box_len(), 0, "teardown 后边界盒缓存必须归零");
         assert!(
             cache.last_roots.is_none(),
             "teardown 后 last_roots 必须清空"

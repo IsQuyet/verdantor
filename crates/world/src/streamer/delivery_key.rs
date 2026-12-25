@@ -117,22 +117,6 @@ impl DeliveryKey {
             other => other,
         }
     }
-
-    #[inline]
-    pub(in crate::streamer) const fn with_coarse_spec_and_mode(
-        self,
-        spec: TransitionSpec,
-        field_mode: TerrainFieldMode,
-    ) -> Self {
-        match self {
-            Self::Coarse { content_rev, .. } => Self::Coarse {
-                field_mode,
-                spec,
-                content_rev,
-            },
-            other => other,
-        }
-    }
 }
 
 /// 单个已在屏（`delivered`）节点的权威视觉状态条目。

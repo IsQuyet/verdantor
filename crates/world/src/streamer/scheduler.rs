@@ -97,18 +97,6 @@ impl PendingLodQueue {
         true
     }
 
-    pub(super) fn remove(&mut self, lod: LodCoord) -> bool {
-        if !self.set.remove(&lod) {
-            return false;
-        }
-        if let Some(pos) = self.coarsen.iter().position(|&(_, _, c)| c == lod) {
-            self.coarsen.remove(pos);
-        } else if let Some(pos) = self.regular.iter().position(|&(_, c)| c == lod) {
-            self.regular.remove(pos);
-        }
-        true
-    }
-
     pub(super) fn pop_fair(&mut self, prefer_coarsen: bool) -> Option<LodCoord> {
         let coord = if prefer_coarsen {
             self.coarsen

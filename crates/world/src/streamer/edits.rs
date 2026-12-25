@@ -14,7 +14,7 @@ use super::{
     ReadySyncL0Neighborhood, VdbUndoError, WorldStreamer, build_l0_mesh,
     delivery_key::{DeliveredNode, DeliveryKey},
     is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
-    transition::compute_lod_edit_impact,
+    transition::edited_voxels_touch_lod_halo,
 };
 use crate::{
     content::ContentRegistry,
@@ -1414,9 +1414,6 @@ impl WorldStreamer {
             && self.chunk_solid_matches_baseline(coord, chunk)
         {
             self.active_surface_dirty_l0.remove(&coord);
-            for &lod in &self.pending_spec_updates {
-                self.transitions.mark_spec_promote_dirty(lod);
-            }
         }
         if self.active_dirty_l0.contains(&coord)
             && self.chunk_matches_uniform_baseline(coord, chunk)
@@ -1454,14 +1451,13 @@ impl WorldStreamer {
         // 即使当前 config.max_lod 被临时降档，仍在屏的高层已交付粗节点也必须纳入影响枚举并登记刷新义务。
         let affected_max_lod = self.config.max_lod.max(self.highest_delivered_lod());
 
-        let mut surface_dirty_removed = false;
         for (coord, chunk) in dirty {
             let coord = *coord;
             if self.storage.is_some() {
                 self.persisted_dirty.insert(coord);
             }
             if self.chunk_solid_matches_baseline(coord, chunk) {
-                surface_dirty_removed |= self.active_surface_dirty_l0.remove(&coord);
+                self.active_surface_dirty_l0.remove(&coord);
             } else {
                 self.active_surface_dirty_l0.insert(coord);
             }
@@ -1507,27 +1503,18 @@ impl WorldStreamer {
         let Some(view) = self.view else {
             return false;
         };
-        // 先按本次实际修改的精确体素坐标，为采样带真正受影响的粗节点登记内容刷新义务与接缝脏掩码，
-        // 并失效旧暂存/在途任务，再执行切面协调；未触及粗节点实际采样带的远端编辑不制造伪刷新。
+        // 先按本次实际修改的精确体素坐标，为 `36³` 共享 L0 Halo 真正受影响的粗节点登记内容刷新义务，
+        // 并失效旧暂存/在途任务，再执行切面协调；未触及粗节点 Halo 的远端编辑不制造伪刷新。
         let mut impacted_lods = Vec::new();
         for &lod in &affected {
-            let Some((dirty_face_mask, dirty_edge_mask)) =
-                compute_lod_edit_impact(lod, edited_voxels)
-            else {
+            if !edited_voxels_touch_lod_halo(lod, edited_voxels) {
                 continue;
-            };
+            }
             impacted_lods.push(lod);
             self.in_flight_lod.remove(&lod);
             self.staged_meshes.remove(&lod);
-            let _ = self
-                .lod_overlay
-                .mark_refresh(lod, dirty_face_mask, dirty_edge_mask);
+            let _ = self.lod_overlay.mark_refresh(lod);
             self.wake_lod(lod);
-        }
-        if surface_dirty_removed {
-            for &lod in &self.pending_spec_updates {
-                self.transitions.mark_spec_promote_dirty(lod);
-            }
         }
         if !self.stale_ancestor_counts.is_empty() && !impacted_lods.is_empty() {
             self.coarsening_priorities_dirty = true;

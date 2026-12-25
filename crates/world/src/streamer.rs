@@ -477,14 +477,10 @@ impl L0MeshTestHook {
 /// 正常 `Medium` 质量（`max_lod = 4, root_radius = 8`）的活跃节点远低于 `half_cap`，
 /// `warm` 保持空表零分配；在极端大视距或 `High` 质量下仍严格保证总条目不超过 `65_536`。
 const NODE_SHELL_CACHE_HALF_CAP: usize = 32_768;
-const NODE_BOX_CACHE_HALF_CAP: usize = 16_384;
 
-type VoxelBoxCacheKey = ([i64; 3], [i64; 3]);
-
-/// 双世代有界程序化节点与边界盒分类缓存。
+/// 双世代有界程序化节点宏壳分类缓存。
 ///
-/// - 节点缓存存储不可变 `TerrainGenerator` 配置下的非平凡 `MacroShellClass`（供 `Full`/`MacroShell` 共享复用）；
-/// - 边界盒缓存存储 `is_authoritative_box_uniform_surface_free` 在 `Full` 域（含边带）的过渡面/棱盒分类；
+/// - 缓存不可变 `TerrainGenerator` 配置下的非平凡 `MacroShellClass`（供 `Full`/`MacroShell` 共享复用）；
 /// - 全局空天/极深岩在 O(1) 解析早退处直接返回而不占缓存槽位；
 /// - `LodTree` 根网格变化或清空时同步按活跃根范围（外扩 `L0` 余量）回收离窗条目，
 ///   确保长距离单向移动与极端视距下总条目严格有界。
@@ -492,8 +488,6 @@ type VoxelBoxCacheKey = ([i64; 3], [i64; 3]);
 struct NodeShellCache {
     hot: FastHashMap<LodCoord, MacroShellClass>,
     warm: FastHashMap<LodCoord, MacroShellClass>,
-    box_hot: FastHashMap<VoxelBoxCacheKey, RegionClass>,
-    box_warm: FastHashMap<VoxelBoxCacheKey, RegionClass>,
     last_roots: Option<RootGridBounds>,
     #[cfg(test)]
     hits: u64,
@@ -501,10 +495,6 @@ struct NodeShellCache {
     misses: u64,
     #[cfg(test)]
     analytic_shortcuts: u64,
-    #[cfg(test)]
-    box_hits: u64,
-    #[cfg(test)]
-    box_misses: u64,
 }
 
 impl NodeShellCache {
@@ -517,58 +507,6 @@ impl NodeShellCache {
     ) -> RegionClass {
         let shell = self.classify_macro_shell(generator, node);
         generator.region_class_for_lod_macro_shell(node, shell, mode)
-    }
-
-    #[inline]
-    fn classify_voxel_box_full(
-        &mut self,
-        generator: &TerrainGenerator,
-        min_v: [i128; 3],
-        max_excl_v: [i128; 3],
-    ) -> RegionClass {
-        let max_incl_v = [max_excl_v[0] - 1, max_excl_v[1] - 1, max_excl_v[2] - 1];
-        let (Ok(x0), Ok(y0), Ok(z0), Ok(x1), Ok(y1), Ok(z1)) = (
-            i64::try_from(min_v[0]),
-            i64::try_from(min_v[1]),
-            i64::try_from(min_v[2]),
-            i64::try_from(max_incl_v[0]),
-            i64::try_from(max_incl_v[1]),
-            i64::try_from(max_incl_v[2]),
-        ) else {
-            return generator
-                .try_classify_voxel_box_full_analytic(min_v, max_excl_v)
-                .unwrap_or_else(|| generator.classify_voxel_box_full_local(min_v, max_excl_v));
-        };
-        let key = ([x0, y0, z0], [x1, y1, z1]);
-        if let Some(&class) = self.box_hot.get(&key) {
-            #[cfg(test)]
-            {
-                self.box_hits += 1;
-            }
-            return class;
-        }
-        if let Some(class) = generator.try_classify_voxel_box_full_analytic(min_v, max_excl_v) {
-            #[cfg(test)]
-            {
-                self.analytic_shortcuts += 1;
-            }
-            return class;
-        }
-        if let Some(class) = self.box_warm.remove(&key) {
-            #[cfg(test)]
-            {
-                self.box_hits += 1;
-            }
-            self.insert_box(key, class);
-            return class;
-        }
-        #[cfg(test)]
-        {
-            self.box_misses += 1;
-        }
-        let class = generator.classify_voxel_box_full_local(min_v, max_excl_v);
-        self.insert_box(key, class);
-        class
     }
 
     #[inline]
@@ -616,14 +554,6 @@ impl NodeShellCache {
         self.hot.insert(node, shell);
     }
 
-    #[inline]
-    fn insert_box(&mut self, key: VoxelBoxCacheKey, class: RegionClass) {
-        if self.box_hot.len() >= NODE_BOX_CACHE_HALF_CAP {
-            self.box_warm = std::mem::take(&mut self.box_hot);
-        }
-        self.box_hot.insert(key, class);
-    }
-
     fn sync_roots(&mut self, roots: Option<RootGridBounds>) {
         if self.last_roots == roots {
             return;
@@ -633,18 +563,12 @@ impl NodeShellCache {
             None => {
                 self.hot.clear();
                 self.warm.clear();
-                self.box_hot.clear();
-                self.box_warm.clear();
             }
             Some(bounds) => {
                 self.hot
                     .retain(|&node, _| bounds.overlaps_lod_with_l0_margin(node, 1));
                 self.warm
                     .retain(|&node, _| bounds.overlaps_lod_with_l0_margin(node, 1));
-                self.box_hot
-                    .retain(|&(lo, hi), _| bounds.overlaps_voxel_box_with_l0_margin(lo, hi, 2));
-                self.box_warm
-                    .retain(|&(lo, hi), _| bounds.overlaps_voxel_box_with_l0_margin(lo, hi, 2));
             }
         }
     }
@@ -652,8 +576,6 @@ impl NodeShellCache {
     fn clear(&mut self) {
         self.hot.clear();
         self.warm.clear();
-        self.box_hot.clear();
-        self.box_warm.clear();
         self.last_roots = None;
     }
 
@@ -663,17 +585,10 @@ impl NodeShellCache {
     }
 
     #[cfg(test)]
-    fn box_len(&self) -> usize {
-        self.box_hot.len() + self.box_warm.len()
-    }
-
-    #[cfg(test)]
     fn reset_counters(&mut self) {
         self.hits = 0;
         self.misses = 0;
         self.analytic_shortcuts = 0;
-        self.box_hits = 0;
-        self.box_misses = 0;
     }
 }
 
@@ -1154,19 +1069,6 @@ impl WorldStreamer {
         self.node_shell_cache
             .borrow_mut()
             .classify_lod_node(&self.generator, node, mode)
-    }
-
-    #[inline]
-    pub(super) fn classify_voxel_box_full_cached(
-        &self,
-        min_v: [i128; 3],
-        max_excl_v: [i128; 3],
-    ) -> RegionClass {
-        self.node_shell_cache.borrow_mut().classify_voxel_box_full(
-            &self.generator,
-            min_v,
-            max_excl_v,
-        )
     }
 
     #[inline]

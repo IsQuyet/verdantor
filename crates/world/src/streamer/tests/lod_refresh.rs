@@ -1,11 +1,5 @@
 use super::{
-    super::{
-        transition::{
-            compute_lod_edit_impact, transition_edge_bit, transition_edge_influence_box,
-            transition_face_influence_box,
-        },
-        *,
-    },
+    super::{transition::edited_voxels_touch_lod_halo, *},
     fixtures::{TempWorldDir, lod_config, view_params, view_params_vh, wait_idle},
 };
 use crate::{
@@ -521,10 +515,6 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         let outcome = streamer.edit_block([63, 500 * 32 + 4, 63], brick);
         assert_eq!(outcome.modified_voxels, 1);
         assert!(
-            !streamer.is_delivered_spec_update_boundary_free(nb_diag),
-            "共享棱角存在权威砖块时，nb_diag 的 neighbor_faces 变化绝不可免锁"
-        );
-        assert!(
             !outcome.updated_meshes.iter().any(|(c, _)| *c == target_lod),
             "棱角非空接缝依赖下，首砖不得抢先交付"
         );
@@ -647,9 +637,8 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
         "派发后台刷新任务后，未交付前不得提前消费粗节点 B 的内容刷新义务"
     );
 
-    // 紧接着在左邻空祖先 A 内远离共享面处放首砖后调用 poll()：
-    // A 裂开并应 1 帧交付首砖，同时 B 的 NegX 边界虽全空，但因 B 尚有未交付内容刷新义务，
-    // 严禁零拷贝晋升 B 并删除其刷新任务。
+    // 紧接着在左邻空祖先 A 内远离共享面处放首砖：
+    // B 尚有未交付内容刷新义务且 spec 发生变化，保守水密栅栏必须保留 B 的刷新义务并一起原子收敛。
     let target_a_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
     let outcome2 = streamer.edit_block([12, 16_016, 16], brick);
     assert_eq!(outcome2.modified_voxels, 1);
@@ -660,29 +649,22 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
     );
     assert!(
         streamer.needs_delivered_spec_update(nb_b),
-        "含未交付内容刷新义务的 B 严禁被零拷贝晋升抹除 spec 更新"
+        "含未交付内容刷新义务的 B 必须继续等待 spec 更新"
     );
-    // 暂停新派发后单次 poll() 结算 A 的 1 帧上屏，同时确保 B 的刷新义务不被误消。
+    // 暂停新派发后单次 poll()：保守水密栅栏下 A 应等待 B 刷新与 UpdateSpec 一并原子切换。
     streamer.set_in_flight_limits(1, 0);
     ev.clear();
     streamer.poll(&mut ev);
     assert!(
-        ev.iter().any(|e| match e {
-            WorldEvent::MeshReady { coord, geometry } => {
-                *coord == target_a_lod && !geometry.is_empty()
-            }
-            WorldEvent::MeshSwap(batch) => batch
-                .install
-                .iter()
-                .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
-            _ => false,
-        }),
-        "A 的空域首砖仍应 1 帧原子上屏"
+        streamer.is_delivered(anc_a),
+        "邻块 B 尚有未交付刷新与 UpdateSpec 时，空祖先 A 应保守等待原子换挡"
     );
-    assert!(!streamer.is_delivered(anc_a));
+    assert!(streamer.lod_overlay.has_refresh(nb_b));
     streamer.set_in_flight_limits(8, 8);
 
     streamer.wait_until_idle(&mut ev);
+    assert!(streamer.is_delivered(target_a_lod));
+    assert!(!streamer.is_delivered(anc_a));
     assert!(!streamer.lod_overlay.has_refresh(nb_b));
     assert_ne!(
         streamer.delivered_spec(nb_b).unwrap().faces & TransitionFace::NegX.bit(),
@@ -832,221 +814,6 @@ fn clearing_non_empty_cross_boundary_seam_under_single_slot_swaps_atomically() {
 }
 
 #[test]
-fn diagonal_neighbor_unrelated_face_spec_update_does_not_block_empty_ancestor_first_brick() {
-    let content = ContentRegistry::builtin_core_arc();
-    let brick = content.block_id_by_name("core:brick").unwrap();
-    let generator = TerrainGenerator::new(TerrainConfig {
-        base_height: -64,
-        relief: 0.0,
-        caves: false,
-        ..TerrainConfig::default()
-    });
-    let cfg = lod_config(1, 8, 0);
-    let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-    let initial_view = view_params_vh(
-        [-48.0, 8_008.0, 8.0],
-        [1.0, 0.0, 0.0],
-        180.0,
-        1,
-        LodQuality::Medium,
-        4,
-    );
-    streamer.update_view(initial_view);
-    let mut ev = wait_idle(&mut streamer);
-
-    let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
-    let far_front = LodCoord::new(1, ChunkCoord::new(0, 250, 1));
-    let nb_diag = LodCoord::new(1, ChunkCoord::new(1, 250, 1));
-
-    // 远端 (63, 16016, 120) 位于 L1(0, 250, 1) 内，贴近 nb_diag 的 NegX 面远端（远离共享棱 z=64）。
-    let _ = streamer.edit_block([63, 16_016, 120], brick);
-    ev.clear();
-    streamer.wait_until_idle(&mut ev);
-
-    assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
-    assert!(!streamer.delivered_non_empty(anc_a));
-    assert!(streamer.is_desired(far_front) && streamer.is_delivered(far_front));
-    assert!(streamer.is_desired(nb_diag) && streamer.is_delivered(nb_diag));
-    assert_eq!(streamer.delivered_spec(nb_diag), Some(TransitionSpec::NONE));
-
-    // 暂停视觉异步派发，把相机移至 (-1, 8008, 8)：far_front 裂开使 nb_diag 的无关 NegX 面进入待更新 spec 状态，
-    // 而 A 与 nb_diag 仅共 (NegX, NegZ) 棱且该棱带完全为空。
-    streamer.set_in_flight_limits(0, 0);
-    let moved_view = LodViewParams {
-        camera_pos: [-1.0, 8_008.0, 8.0],
-        ..initial_view
-    };
-    streamer.update_view(moved_view);
-
-    assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
-    assert!(!streamer.is_desired(far_front));
-    assert!(streamer.needs_delivered_spec_update(nb_diag));
-    assert!(
-        !streamer.is_delivered_spec_update_boundary_free(nb_diag),
-        "前置条件：nb_diag 的 NegX 远端面因 (63,16016,120) 砖块整体非无表面"
-    );
-
-    // 在 A 内远离任何共享面与棱角的 (12, 16016, 16) 放首砖：
-    // A 与 nb_diag 的共享棱带全空，经 poll() 结算后 A 必须顺利退场且首砖当帧交付，不得被 nb_diag 无关 NegX 面误拦。
-    let target_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
-    let outcome = streamer.edit_block([12, 16_016, 16], brick);
-    assert_eq!(outcome.modified_voxels, 1);
-    assert!(outcome.dirty_chunks.contains(&target_lod.coord));
-    ev.clear();
-    streamer.poll(&mut ev);
-    assert!(
-        ev.iter().any(|e| match e {
-            WorldEvent::MeshReady { coord, geometry } => {
-                *coord == target_lod && !geometry.is_empty()
-            }
-            WorldEvent::MeshSwap(batch) => batch
-                .install
-                .iter()
-                .any(|(c, g)| *c == target_lod && !g.is_empty()),
-            _ => false,
-        }),
-        "对角邻居无关面的待更新 spec 不得误拦全空共棱的空祖先首砖 1 帧上屏"
-    );
-    assert!(streamer.is_delivered(target_lod));
-    assert!(!streamer.staged_meshes.contains_key(&target_lod));
-    assert!(!streamer.is_delivered(anc_a));
-
-    // 恢复派发并等待其余远端更新收敛，验证最终零滞留且 nb_diag 完整更新 NegX 面与共享棱位。
-    streamer.set_in_flight_limits(8, 8);
-    ev.clear();
-    streamer.wait_until_idle(&mut ev);
-    let final_diag_spec = streamer.delivered_spec(nb_diag).unwrap();
-    assert_ne!(final_diag_spec.faces & TransitionFace::NegX.bit(), 0);
-    assert_ne!(
-        final_diag_spec.neighbor_faces[TransitionFace::NegZ.index()] & TransitionFace::NegX.bit(),
-        0
-    );
-    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
-}
-
-#[test]
-fn non_seam_whole_node_refresh_does_not_block_first_brick_delivery() {
-    let content = ContentRegistry::builtin_core_arc();
-    let brick = content.block_id_by_name("core:brick").unwrap();
-    let generator = TerrainGenerator::new(TerrainConfig {
-        base_height: -64,
-        relief: 0.0,
-        caves: false,
-        ..TerrainConfig::default()
-    });
-    let cfg = lod_config(1, 8, 0);
-    let view = view_params_vh(
-        [24.0, 8_008.0, 8.0],
-        [1.0, 0.0, 0.0],
-        45.0,
-        1,
-        LodQuality::Low,
-        4,
-    );
-    let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
-    let nb_b = LodCoord::new(1, ChunkCoord::new(1, 250, 0));
-    let target_lod = LodCoord::l0(ChunkCoord::new(1, 500, 0));
-
-    // 子场景 A：稳态下 B 远端 (100,16016,16) 非空，直接于距相机 2m 的 (44,16016,16) 放首砖，
-    // 虽与 B 块级邻接但旧新 B.NegX 带 x=[60,71) 全空，A 必须退场且首砖当帧同步交付。
-    {
-        let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-        streamer.update_view(view);
-        let mut ev = wait_idle(&mut streamer);
-
-        let _ = streamer.edit_block([100, 16_016, 16], brick);
-        ev.clear();
-        streamer.wait_until_idle(&mut ev);
-
-        assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
-        assert!(!streamer.delivered_non_empty(anc_a));
-        assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
-        assert!(streamer.delivered_non_empty(nb_b));
-
-        let outcome = streamer.edit_block([44, 16_016, 16], brick);
-        assert_eq!(outcome.modified_voxels, 1);
-        assert!(outcome.dirty_chunks.contains(&target_lod.coord));
-        ev.clear();
-        streamer.poll(&mut ev);
-        assert!(
-            ev.iter().any(|e| match e {
-                WorldEvent::MeshReady { coord, geometry } => {
-                    *coord == target_lod && !geometry.is_empty()
-                }
-                WorldEvent::MeshSwap(batch) => batch
-                    .install
-                    .iter()
-                    .any(|(c, g)| *c == target_lod && !g.is_empty()),
-                _ => false,
-            }),
-            "旧新 B.NegX 采样带全空时，与 B 无关的首砖 (44,16016,16) 必须在当帧 poll() 交付，不得被块级粗刷误拦"
-        );
-        assert!(streamer.is_delivered(target_lod));
-        assert!(!streamer.staged_meshes.contains_key(&target_lod));
-        assert!(!streamer.is_delivered(anc_a));
-
-        ev.clear();
-        streamer.wait_until_idle(&mut ev);
-        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
-    }
-
-    // 子场景 B：即便非空 B 自身确有未交付的远端内部刷新义务 (108,16016,16)，只要该刷新未触及 B.NegX，
-    // 在 (44,16016,16) 放首砖仍应 1 帧上屏，且 B 自身仍保留内部刷新义务直至收敛交付第二块砖。
-    {
-        let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-        streamer.update_view(view);
-        let mut ev = wait_idle(&mut streamer);
-
-        let _ = streamer.edit_block([100, 16_016, 16], brick);
-        ev.clear();
-        streamer.wait_until_idle(&mut ev);
-
-        streamer.set_in_flight_limits(1, 0);
-        let _ = streamer.edit_block([108, 16_016, 16], brick);
-        assert!(
-            streamer.lod_overlay.has_refresh(nb_b),
-            "前置条件：B 远端内部编辑必须建立内容刷新义务"
-        );
-        assert!(
-            !streamer
-                .lod_overlay
-                .has_refresh_on_face(nb_b, TransitionFace::NegX.bit()),
-            "远端内部编辑 (108,16016,16) 不得污染 B.NegX 接缝脏掩码"
-        );
-
-        let outcome = streamer.edit_block([44, 16_016, 16], brick);
-        assert_eq!(outcome.modified_voxels, 1);
-        assert!(outcome.dirty_chunks.contains(&target_lod.coord));
-        ev.clear();
-        streamer.poll(&mut ev);
-        assert!(
-            ev.iter().any(|e| match e {
-                WorldEvent::MeshReady { coord, geometry } => {
-                    *coord == target_lod && !geometry.is_empty()
-                }
-                WorldEvent::MeshSwap(batch) => batch
-                    .install
-                    .iter()
-                    .any(|(c, g)| *c == target_lod && !g.is_empty()),
-                _ => false,
-            }),
-            "B 仅存在未触及共享面的内部刷新义务时，首砖 (44,16016,16) 仍必须在当帧 poll() 1 帧上屏"
-        );
-        assert!(!streamer.is_delivered(anc_a));
-        assert!(
-            streamer.lod_overlay.has_refresh(nb_b),
-            "首砖上屏不得误消 B 自身的内部内容刷新义务"
-        );
-
-        streamer.set_in_flight_limits(8, 8);
-        ev.clear();
-        streamer.wait_until_idle(&mut ev);
-        assert!(!streamer.lod_overlay.has_refresh(nb_b));
-        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
-    }
-}
-
-#[test]
 fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_second_brick() {
     let content = ContentRegistry::builtin_core_arc();
     let brick = content.block_id_by_name("core:brick").unwrap();
@@ -1129,27 +896,15 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
         "仍在屏（stale_delivered）的旧 B 严禁因离开 desired 而丢失未交付内容刷新义务"
     );
 
-    // 3. 在 (12,16016,16) 编辑并经 poll() 结算使 A 裂开并安全退场，再折回 x=24 让 B 重回 desired（新增 NegX 面）。
+    // 3. 在 (12,16016,16) 编辑并调用 poll()（邻块 B 尚有未交付刷新义务时保守留待原子换挡），
+    //    再折回 x=24 让 B 重回 desired（新增 NegX 面），确认 B 的刷新义务不被丢失。
     let target_a_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
     let outcome_a = streamer.edit_block([12, 16_016, 16], brick);
     assert_eq!(outcome_a.modified_voxels, 1);
     assert!(outcome_a.dirty_chunks.contains(&target_a_lod.coord));
     ev.clear();
     streamer.poll(&mut ev);
-    assert!(
-        ev.iter().any(|e| match e {
-            WorldEvent::MeshReady { coord, geometry } => {
-                *coord == target_a_lod && !geometry.is_empty()
-            }
-            WorldEvent::MeshSwap(batch) => batch
-                .install
-                .iter()
-                .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
-            _ => false,
-        }),
-        "A 应裂开并当帧经 poll() 交付首砖"
-    );
-    assert!(!streamer.is_delivered(anc_a));
+    assert!(streamer.is_delivered(anc_a));
     assert!(streamer.lod_overlay.has_refresh(nb_b));
 
     streamer.update_view(base_view);
@@ -1160,7 +915,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     );
     assert!(
         streamer.needs_delivered_spec_update(nb_b),
-        "含未交付内容刷新义务的 B 折返后严禁被空带零拷贝晋升撤销补算"
+        "含未交付内容刷新义务的 B 折返后必须继续等待 spec 与刷新更新"
     );
 
     // 4. 恢复派发并收敛：严格核实最终交付的 B 几何包含第二块砖 (108,16016,16) 且与权威参考构网一致。
@@ -1358,238 +1113,35 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
 }
 
 #[test]
-fn batch_size_invariant_edge_impact_does_not_block_first_brick_delivery() {
-    let content = ContentRegistry::builtin_core_arc();
-    let brick = content.block_id_by_name("core:brick").unwrap();
-    let brick_sample = VoxelSample {
-        block: brick,
-        ..VoxelSample::AIR
-    };
-    let generator = TerrainGenerator::new(TerrainConfig {
-        base_height: -64,
-        relief: 0.0,
-        caves: false,
-        ..TerrainConfig::default()
-    });
-    let cfg = lod_config(1, 8, 0);
-    let view = view_params_vh(
-        [-1.0, 8_008.0, 8.0],
-        [1.0, 0.0, 0.0],
-        180.0,
-        1,
-        LodQuality::Medium,
-        4,
-    );
-    let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
-    let nb_diag = LodCoord::new(1, ChunkCoord::new(1, 250, 1));
-    let target_a_lod = LodCoord::l0(ChunkCoord::new(0, 500, 0));
-    let shared_edge_bit = transition_edge_bit(TransitionFace::NegX, TransitionFace::NegZ);
-
-    // 两列共 34 格位于同一 L0 块，分别落入 B.NegX (x=68,z=88) 与 B.NegZ (x=88,z=68)，
-    // 均不触及共享棱 (NegX,NegZ) 盒 x∈[60,71) ∧ z∈[60,71)。
-    let col1: Vec<(WorldVoxel, VoxelSample)> = (16_010..=16_026_i64)
-        .map(|y| (WorldVoxel::new(68, y, 88), brick_sample))
-        .collect();
-    let col2: Vec<(WorldVoxel, VoxelSample)> = (16_010..=16_026_i64)
-        .map(|y| (WorldVoxel::new(88, y, 68), brick_sample))
-        .collect();
-    assert_eq!(col1.len(), 17);
-    assert_eq!(col2.len(), 17);
-
-    let run_case = |split_batches: bool| -> (u8, u16) {
-        let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-        streamer.update_view(view);
-        let mut ev = wait_idle(&mut streamer);
-
-        // 预置对角块 B 远端非空并等稳。
-        let _ = streamer.edit_block([100, 16_016, 100], brick);
-        ev.clear();
-        streamer.wait_until_idle(&mut ev);
-        assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
-        assert!(!streamer.delivered_non_empty(anc_a));
-        assert!(streamer.is_desired(nb_diag) && streamer.is_delivered(nb_diag));
-        assert!(streamer.delivered_non_empty(nb_diag));
-
-        // 暂停视觉派发，以单批 34 格或分批 17+17 格提交完全相同的体素集合。
-        streamer.set_in_flight_limits(1, 0);
-        if split_batches {
-            let (o1, _) = streamer.commit_vdb_edits(&col1).unwrap();
-            let (o2, _) = streamer.commit_vdb_edits(&col2).unwrap();
-            assert_eq!(o1.modified_voxels + o2.modified_voxels, 34);
-        } else {
-            let mut combined = Vec::with_capacity(34);
-            combined.extend_from_slice(&col1);
-            combined.extend_from_slice(&col2);
-            let (o, _) = streamer.commit_vdb_edits(&combined).unwrap();
-            assert_eq!(o.modified_voxels, 34);
-        }
-
-        let masks = streamer
-            .lod_overlay
-            .refresh_masks(nb_diag)
-            .expect("B 必须登记未交付内容刷新义务");
-        assert_eq!(
-            masks.1 & shared_edge_bit,
-            0,
-            "34 格编辑均未触及 (NegX,NegZ) 共棱，严禁捏造共棱脏位 (split={split_batches})"
-        );
-
-        // 在 A 内 (12,16016,16) 放首砖：无论单批 34 格还是分批 17+17 格，经 poll() 结算后 A 均必须退场且首砖同帧交付。
-        let outcome = streamer.edit_block([12, 16_016, 16], brick);
-        assert_eq!(outcome.modified_voxels, 1);
-        assert!(outcome.dirty_chunks.contains(&target_a_lod.coord));
-        let mut ev = Vec::new();
-        streamer.poll(&mut ev);
-        assert!(
-            ev.iter().any(|e| match e {
-                WorldEvent::MeshReady { coord, geometry } => {
-                    *coord == target_a_lod && !geometry.is_empty()
-                }
-                WorldEvent::MeshSwap(batch) => batch
-                    .install
-                    .iter()
-                    .any(|(c, g)| *c == target_a_lod && !g.is_empty()),
-                _ => false,
-            }),
-            "单批 34 格与分批 17+17 格语义必须严格一致，首砖均须在 poll() 同帧结算交付 (split={split_batches})"
-        );
-        assert!(streamer.is_delivered(target_a_lod));
-        assert!(!streamer.staged_meshes.contains_key(&target_a_lod));
-        assert!(!streamer.is_delivered(anc_a));
-
-        streamer.set_in_flight_limits(8, 8);
-        ev.clear();
-        streamer.wait_until_idle(&mut ev);
-        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
-        masks
-    };
-
-    let single_batch_masks = run_case(false);
-    let split_batch_masks = run_case(true);
-    assert_eq!(
-        single_batch_masks, split_batch_masks,
-        "一次性 34 格与分批 17+17 格产生的面/棱刷新掩码必须逐位完全一致"
-    );
-}
-
-#[test]
-fn shared_l0_halo_edit_impact_rejects_stale_half_step_and_matches_influence_boxes() {
-    let contains = |box_opt: Option<([i128; 3], [i128; 3])>, v: [i64; 3]| -> bool {
-        let Some((lo, hi)) = box_opt else {
-            return false;
-        };
-        (0..3).all(|i| {
-            let p = i128::from(v[i]);
-            p >= lo[i] && p < hi[i]
-        })
-    };
-
-    // 1. L1 原点 (0, 0, 0)（step=2, span=64）：自身共享 L0 Halo 为 [-4, 66]³。
-    //    旧 27-tap 半步位置 x=-5（及切向 y=-5 / z=-5）严禁再触发伪刷新，真实边界 x=-4 必须命中 NegX。
+fn edited_voxels_touch_lod_halo_rejects_stale_half_step() {
+    // L1 原点 (0, 0, 0)（step=2, span=64）：自身共享 L0 Halo 为 [-4, 66]³。
     let l1 = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
-    assert_eq!(
-        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[-5, 16, 16]])),
-        None,
+    assert!(
+        !edited_voxels_touch_lod_halo(l1, EditedVoxels::Points(&[[-5, 16, 16]])),
         "L1 原点 0 下 x=-5 位于共享 L0 Halo [-4, 66] 外，严禁触发伪刷新"
     );
-    assert_eq!(
-        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[16, -5, 16]])),
-        None,
+    assert!(
+        !edited_voxels_touch_lod_halo(l1, EditedVoxels::Points(&[[16, -5, 16]])),
         "L1 切向 y=-5 位于共享 L0 Halo 外，严禁触发伪刷新"
     );
-    assert_eq!(
-        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[-4, 16, 16]])),
-        Some((TransitionFace::NegX.bit(), 0)),
-        "L1 真实 Halo 负侧边界 x=-4 必须命中 NegX"
+    assert!(
+        edited_voxels_touch_lod_halo(l1, EditedVoxels::Points(&[[-4, 16, 16]])),
+        "L1 真实 Halo 负侧边界 x=-4 必须命中"
     );
-    assert_eq!(
-        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[6, 16, 16]])),
-        Some((TransitionFace::NegX.bit(), 0)),
-        "L1 NegX 内侧 3*step=6 必须命中 NegX"
+    assert!(
+        edited_voxels_touch_lod_halo(l1, EditedVoxels::Points(&[[66, 16, 16]])),
+        "L1 真实 Halo 正侧边界 x=66 必须命中"
     );
-    assert_eq!(
-        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[7, 16, 16]])),
-        Some((0, 0)),
-        "L1 x=7 超出 NegX 内侧 3*step=6（旧 3*step+half=7），仅命中块体内部而非 NegX 接缝"
+    assert!(
+        !edited_voxels_touch_lod_halo(l1, EditedVoxels::Points(&[[67, 16, 16]])),
+        "L1 正侧 x=67 位于自身 36³ 共享 L0 Halo [-4, 66] 外，不触发伪刷新"
     );
-    assert_eq!(
-        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[67, 16, 16]])),
-        Some((TransitionFace::PosX.bit(), 0)),
-        "L1 PosX 外侧细子块 3*half=3（x=67）必须命中 PosX 双侧影响带"
+    assert!(
+        !edited_voxels_touch_lod_halo(l1, EditedVoxels::Points(&[[67, 67, 67]])),
+        "L1 远对角外侧 (67,67,67) 位于 Halo 外，不触发伪刷新"
     );
-    assert_eq!(
-        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[68, 16, 16]])),
-        None,
-        "L1 PosX 外侧 x=68 超出细子块采样带，严禁触发伪刷新"
+    assert!(
+        edited_voxels_touch_lod_halo(l1, EditedVoxels::Points(&[])),
+        "空输入保守返回 true，避免漏刷"
     );
-    assert_eq!(
-        compute_lod_edit_impact(l1, EditedVoxels::Points(&[[67, 67, 67]])),
-        None,
-        "L1 远对角外侧 (67,67,67) 既不在自身 Halo [-4,66]³ 也不在任何面/棱影响盒，严禁触发伪刷新"
-    );
-
-    // 2. 逐格核验 L1 与 L2 在关键边界坐标上，compute_lod_edit_impact 与 transition_face/edge_influence_box 严格等价。
-    for level in [1_u8, 2_u8] {
-        let lod = LodCoord::new(level, ChunkCoord::new(0, 0, 0));
-        let step = 1_i64 << level;
-        let half = step >> 1;
-        let span = 32 * step;
-        let xs = [
-            -2 * step - 1,
-            -2 * step,
-            0,
-            3 * step,
-            3 * step + 1,
-            span / 2,
-            span - 3 * step - 1,
-            span - 3 * step,
-            span + step,
-            span + step + 1,
-            span + 3 * half,
-            span + 3 * half + 1,
-        ];
-        for &x in &xs {
-            for &y in &[
-                -2 * step - 1,
-                -2 * step,
-                3 * step,
-                span / 2,
-                span + step,
-                span + 3 * half,
-            ] {
-                for &z in &[
-                    -2 * step - 1,
-                    -2 * step,
-                    span / 2,
-                    span + step,
-                    span + 3 * half,
-                ] {
-                    let p = [x, y, z];
-                    let got = compute_lod_edit_impact(lod, EditedVoxels::Points(&[p]));
-                    let mut exp_faces = 0_u8;
-                    for face in TransitionFace::ALL {
-                        if contains(transition_face_influence_box(lod, face), p) {
-                            exp_faces |= face.bit();
-                        }
-                    }
-                    let mut exp_edges = 0_u16;
-                    for (i, &fa) in TransitionFace::ALL.iter().enumerate() {
-                        for &fb in &TransitionFace::ALL[(i + 1)..] {
-                            let bit = transition_edge_bit(fa, fb);
-                            if bit != 0 && contains(transition_edge_influence_box(lod, fa, fb), p) {
-                                exp_edges |= bit;
-                            }
-                        }
-                    }
-                    let in_self_halo = p.iter().all(|&c| c >= -2 * step && c <= span + step);
-                    let expected = (in_self_halo || exp_faces != 0 || exp_edges != 0)
-                        .then_some((exp_faces, exp_edges));
-                    assert_eq!(
-                        got, expected,
-                        "L{level} 坐标 {p:?} 的 compute_lod_edit_impact 必须与自身 Halo 及全部面/棱影响盒逐格等价"
-                    );
-                }
-            }
-        }
-    }
 }

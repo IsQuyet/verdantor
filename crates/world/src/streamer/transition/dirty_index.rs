@@ -172,11 +172,13 @@ impl WorldStreamer {
             if self.pending_spec_updates.insert(lod) {
                 self.coarsening_priorities_dirty = true;
             }
-            self.transitions.mark_spec_promote_dirty(lod);
         } else if self.pending_spec_updates.remove(&lod) {
             self.coarsening_priorities_dirty = true;
             self.transitions
                 .wake_action_waiters(TransitionAction::UpdateSpec(lod));
+            if !self.empty_stale_refine_candidates.is_empty() {
+                self.transitions.empty_retire_dirty = true;
+            }
         }
         needs
     }
@@ -188,7 +190,6 @@ impl WorldStreamer {
                 let lod = LodCoord::new(lvl, coord);
                 if self.needs_delivered_spec_update(lod) {
                     self.pending_spec_updates.insert(lod);
-                    self.transitions.mark_spec_promote_dirty(lod);
                 }
             }
         }
@@ -221,26 +222,12 @@ impl WorldStreamer {
             .wake_action_waiters(TransitionAction::Deliver(lod));
         self.transitions
             .wake_action_waiters(TransitionAction::UpdateSpec(lod));
-        if lod.level > 0 {
-            // 同层粗节点卸载可能解除相邻待改面节点在 `added_faces` 上的零拷贝晋升阻塞。
-            for (_, dir) in TRANSITION_FACE_DIRS {
-                if let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) {
-                    let nb = LodCoord::new(lod.level, nb_c);
-                    if self.pending_spec_updates.contains(&nb) {
-                        self.transitions.mark_spec_promote_dirty(nb);
-                    }
-                }
-            }
-        }
         if !self.empty_stale_refine_candidates.is_empty() {
             self.transitions.empty_retire_dirty = true;
         }
     }
 
     pub(in crate::streamer) fn on_lod_refresh_completed(&mut self, lod: LodCoord) {
-        if self.pending_spec_updates.contains(&lod) {
-            self.transitions.mark_spec_promote_dirty(lod);
-        }
         if !self.empty_stale_refine_candidates.is_empty() {
             self.transitions.empty_retire_dirty = true;
         }
@@ -274,10 +261,6 @@ impl WorldStreamer {
         self.transitions.action_waiters.clear();
         if !self.empty_stale_refine_candidates.is_empty() {
             self.transitions.empty_retire_dirty = true;
-        }
-        let spec_lods: Vec<LodCoord> = self.pending_spec_updates.iter().copied().collect();
-        for lod in spec_lods {
-            self.transitions.mark_spec_promote_dirty(lod);
         }
         let stale_lods: Vec<LodCoord> = self.stale_delivered.iter().copied().collect();
         for stale in stale_lods {
