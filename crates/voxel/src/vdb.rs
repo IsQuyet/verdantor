@@ -1458,6 +1458,10 @@ impl VdbVolume {
 
     /// 原子批量提交体素编辑（支持未物化冷块只读基准与写前提交门）：
     /// 仅在 `gate` 返回 `Ok(())` 后才写入卷并递增 `generation`；若 `gate` 返回 `Err`，卷与代次保持零修改。
+    #[expect(
+        clippy::type_complexity,
+        reason = "返回撤销记录与共享脏块列表以免重复克隆或新增仅单处消费的包装类型"
+    )]
     pub fn try_commit_edits_with_fallback<'a, E>(
         &mut self,
         edits: &[(WorldVoxel, VoxelSample)],
@@ -1524,6 +1528,10 @@ impl VdbVolume {
 
     /// 原子校验并应用 [`EditUndo`]（支持未物化冷块只读基准与写前提交门）：
     /// 冲突返回 `Err(Ok(conflict))`，提交门拒绝返回 `Err(Err(err))`，两种失败均保持卷与代次零修改。
+    #[expect(
+        clippy::type_complexity,
+        reason = "同时区分撤销冲突与泛型提交门错误且复用共享脏块列表，避免新增单处消费枚举"
+    )]
     pub fn try_apply_undo_with_fallback<'a, E>(
         &mut self,
         undo: EditUndo,
