@@ -32,7 +32,7 @@ use self::{
         CHUNK_DIFFS_TABLE, META_RECORD_KEY, META_TABLE, PLAYER_STATE_KEY, PLAYER_STATE_TABLE,
         REDB_CACHE_BYTES, compact_db, init_new_db_tables, is_db_format_io_error, is_redb_io_latch,
         is_redb_schema_or_corrupt, load_existing_db_state, lock_poisoned,
-        open_validated_existing_db, read_player_profile_from_db_inner,
+        open_validated_existing_db, read_existing_meta, read_player_profile_from_db_inner,
         read_player_profile_from_readable, redb_err_to_io,
     },
 };
@@ -108,6 +108,7 @@ struct WriterShared {
 pub struct WorldStorage {
     dir: PathBuf,
     db_path: PathBuf,
+    authoritative_identity: (u64, [u8; 16]),
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
     #[cfg(test)]
@@ -171,7 +172,7 @@ impl WorldStorage {
     ) -> io::Result<Self>
     where
         FOpen: FnOnce(fs::File) -> io::Result<Database>,
-        FInit: FnOnce(&Database, &[u8]) -> io::Result<()>,
+        FInit: FnOnce(&Database, &[u8]) -> io::Result<[u8; 16]>,
         FMeta: FnOnce(&Path, &[u8]) -> Result<(), (io::Error, bool)>,
     {
         let dir = dir.to_path_buf();
@@ -220,10 +221,13 @@ impl WorldStorage {
             Err(err) => return Err(rollback_created_files(err, &db_path, None)),
         };
 
-        if let Err(err) = init_db(&db, &encoded) {
-            drop(db);
-            return Err(rollback_created_files(err, &db_path, None));
-        }
+        let instance_id = match init_db(&db, &encoded) {
+            Ok(id) => id,
+            Err(err) => {
+                drop(db);
+                return Err(rollback_created_files(err, &db_path, None));
+            }
+        };
 
         if let Err((err, created_meta)) = write_meta(&meta_path, &encoded) {
             drop(db);
@@ -234,9 +238,11 @@ impl WorldStorage {
             ));
         }
 
+        let authoritative_identity = (meta.seed, instance_id);
         match Self::spawn_with_db(
             dir,
             db_path.clone(),
+            authoritative_identity,
             db,
             meta,
             HashSet::new(),
@@ -279,11 +285,13 @@ impl WorldStorage {
         }
 
         let db = open_validated_existing_db(&db_path)?;
-        let (meta, saved_coords) = load_existing_db_state(&dir, &db)?;
+        let (meta, instance_id, saved_coords) = load_existing_db_state(&dir, &db)?;
         cleanup_stale_tmp(&dir);
+        let authoritative_identity = (meta.seed, instance_id);
         Self::spawn_with_db(
             dir,
             db_path,
+            authoritative_identity,
             db,
             meta,
             saved_coords,
@@ -306,6 +314,7 @@ impl WorldStorage {
     fn spawn_with_db(
         dir: PathBuf,
         db_path: PathBuf,
+        authoritative_identity: (u64, [u8; 16]),
         db: Database,
         meta: WorldMeta,
         saved_coords: HashSet<ChunkCoord>,
@@ -326,6 +335,7 @@ impl WorldStorage {
         let ctx = WriterCtx {
             dir: dir.clone(),
             db_path: db_path.clone(),
+            authoritative_identity,
             meta: Arc::clone(&meta_lock),
             db: Arc::clone(&db_lock),
             #[cfg(test)]
@@ -343,6 +353,7 @@ impl WorldStorage {
         Ok(Self {
             dir,
             db_path,
+            authoritative_identity,
             meta: meta_lock,
             db: db_lock,
             #[cfg(test)]
@@ -398,53 +409,62 @@ impl WorldStorage {
         Ok(profile)
     }
 
+    /// 在持有 `db` 读锁或写锁临界区内执行读取与必要的 `latch_fatal`，
+    /// 确保并发写者/压缩获取写锁时绝不可能越过 `fatal_atomic` 复检继续提交。
     fn with_open_db_read<T>(
         &self,
         read_op: impl Fn(&Database) -> Result<T, Result<redb::Error, io::Error>>,
-    ) -> Result<T, Result<redb::Error, io::Error>> {
+        should_latch_fatal: impl Fn(&Result<redb::Error, io::Error>) -> bool,
+    ) -> io::Result<T> {
+        let map_and_latch = |err: Result<redb::Error, io::Error>| -> io::Error {
+            let need_latch = should_latch_fatal(&err);
+            let io_err = match err {
+                Ok(redb_err) => redb_err_to_io(redb_err),
+                Err(io_err) => io_err,
+            };
+            if need_latch {
+                self.latch_fatal(io_err.to_string());
+            }
+            io_err
+        };
         {
-            let db_guard = self.db.read().map_err(|_| Err(lock_poisoned()))?;
+            let db_guard = self.db.read().map_err(|_| lock_poisoned())?;
             if let Some(db) = db_guard.as_ref() {
-                return read_op(db);
+                return read_op(db).map_err(map_and_latch);
             }
         }
-        let mut db_guard = self.db.write().map_err(|_| Err(lock_poisoned()))?;
-        reopen_db_locked(
+        let mut db_guard = self.db.write().map_err(|_| lock_poisoned())?;
+        if let Err(io_err) = reopen_db_locked(
             &self.db_path,
+            self.authoritative_identity,
             &self.closed,
             &self.fatal_atomic,
             &self.shared,
+            &self.cvar,
             &mut db_guard,
             #[cfg(test)]
             self.db_opener.as_deref(),
-        )
-        .map_err(Err)?;
+        ) {
+            return Err(map_and_latch(Err(io_err)));
+        }
         let db = db_guard
             .as_ref()
-            .ok_or_else(|| Err(io::Error::other("world.redb closed")))?;
-        read_op(db)
+            .ok_or_else(|| io::Error::other("world.redb closed"))?;
+        read_op(db).map_err(map_and_latch)
     }
 
-    /// 从当前已打开的 `world.redb` 加载权威玩家状态；损坏或不可读时锁存 `fatal_error` 并报错。
+    /// 从当前已打开的 `world.redb` 加载权威玩家状态；损坏或不可读时在 `db` 锁内锁存 `fatal_error` 并报错。
     pub fn load_player_profile(&self, content: &ContentRegistry) -> io::Result<PlayerProfile> {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::other("world.redb closed"));
         }
-        let res = self.with_open_db_read(|db| read_player_profile_from_db_inner(db, content));
-        match res {
-            Ok(profile) => Ok(profile),
-            Err(Ok(redb_err)) => {
-                let io_err = redb_err_to_io(redb_err);
-                self.latch_fatal(io_err.to_string());
-                Err(io_err)
-            }
-            Err(Err(io_err)) => {
-                if is_db_format_io_error(&io_err) {
-                    self.latch_fatal(io_err.to_string());
-                }
-                Err(io_err)
-            }
-        }
+        self.with_open_db_read(
+            |db| read_player_profile_from_db_inner(db, content),
+            |err| match err {
+                Ok(_) => true,
+                Err(io_err) => is_db_format_io_error(io_err),
+            },
+        )
     }
 
     /// 向后台单写者线程提交最多 1 个在途检查点；若已有在途任务、未收割回执、已进入 `fatal_error` 或已关闭，
@@ -522,6 +542,7 @@ impl WorldStorage {
         let ctx = WriterCtx {
             dir: self.dir.clone(),
             db_path: self.db_path.clone(),
+            authoritative_identity: self.authoritative_identity,
             meta: Arc::clone(&self.meta),
             db: Arc::clone(&self.db),
             #[cfg(test)]
@@ -554,8 +575,8 @@ impl WorldStorage {
         .map(|_| ())
     }
 
-    /// O(1) 内存索引短路读取：未落盘块直接返回 `Ok(None)`；已落盘块从 `world.redb` 解码并校验 CRC32，
-    /// 一旦遇到损坏或读取错误立即锁存 `fatal_error` 停止后续一切写入。
+    /// O(1) 内存索引短路读取：未落盘块直接返回 `Ok(None)`；已知已落盘块从 `world.redb` 解码并校验 CRC32，
+    /// 任意重开或读取失败（含占用/权限/I/O 错误或损坏记录）均在 `db` 锁内锁存 `fatal_error` 停止后续一切写入。
     pub fn load_chunk(&self, coord: ChunkCoord) -> io::Result<Option<Arc<ChunkData>>> {
         {
             let disk = self.disk.read().map_err(|_| lock_poisoned())?;
@@ -567,45 +588,27 @@ impl WorldStorage {
             return Err(io::Error::other("world.redb closed"));
         }
         let key = encode_chunk_key(coord);
-        let decoded = self.with_open_db_read(|db| {
-            let read_txn = db.begin_read().map_err(|e| Ok(e.into()))?;
-            let table = read_txn
-                .open_table(CHUNK_DIFFS_TABLE)
-                .map_err(|e| Ok(e.into()))?;
-            let value = table.get(&key).map_err(|e| Ok(e.into()))?.ok_or_else(|| {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing expected chunk_diffs record",
-                ))
-            })?;
-            decode_chunk_record(coord, value.value()).map_err(Err)
-        });
-
-        match decoded {
-            Ok(chunk) => Ok(Some(Arc::new(chunk))),
-            Err(Ok(redb_err)) => {
-                let io_err = redb_err_to_io(redb_err);
-                self.latch_fatal(io_err.to_string());
-                Err(io_err)
-            }
-            Err(Err(io_err)) => {
-                if is_db_format_io_error(&io_err) {
-                    self.latch_fatal(io_err.to_string());
-                }
-                Err(io_err)
-            }
-        }
+        let chunk = self.with_open_db_read(
+            |db| {
+                let read_txn = db.begin_read().map_err(|e| Ok(e.into()))?;
+                let table = read_txn
+                    .open_table(CHUNK_DIFFS_TABLE)
+                    .map_err(|e| Ok(e.into()))?;
+                let value = table.get(&key).map_err(|e| Ok(e.into()))?.ok_or_else(|| {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing expected chunk_diffs record",
+                    ))
+                })?;
+                decode_chunk_record(coord, value.value()).map_err(Err)
+            },
+            |_| true,
+        )?;
+        Ok(Some(Arc::new(chunk)))
     }
 
     fn latch_fatal(&self, reason: String) {
-        self.fatal_atomic.store(true, Ordering::Release);
-        if let Ok(mut state) = self.shared.lock() {
-            if state.fatal_error.is_none() {
-                state.fatal_error = Some(reason.clone());
-            }
-            state.last_save_error = Some(reason);
-            self.cvar.notify_all();
-        }
+        latch_fatal_state(&self.fatal_atomic, &self.shared, &self.cvar, reason);
     }
 
     /// 查询最近一次瞬态或致命保存错误原因；最近一次保存成功后自动清零。
@@ -719,11 +722,10 @@ impl WorldStorage {
     /// 对当前已打开的 `world.redb` 执行只读诊断检查。
     pub fn inspect(&self) -> io::Result<WorldStorageInspection> {
         let db_bytes = fs::metadata(&self.db_path)?.len();
-        self.with_open_db_read(|db| inspect_readable_db(db, &self.dir, db_bytes).map_err(Err))
-            .map_err(|e| match e {
-                Ok(redb_err) => redb_err_to_io(redb_err),
-                Err(io_err) => io_err,
-            })
+        self.with_open_db_read(
+            |db| inspect_readable_db(db, &self.dir, db_bytes).map_err(Err),
+            |_| false,
+        )
     }
 
     /// 等待在途检查点完成后对 `world.redb` 执行一次 CoW 空闲页压缩回收。
@@ -743,20 +745,17 @@ impl WorldStorage {
         }
         let res = (|| -> io::Result<()> {
             let mut db_guard = self.db.write().map_err(|_| lock_poisoned())?;
-            if let Err(io_err) = reopen_db_locked(
+            reopen_db_locked(
                 &self.db_path,
+                self.authoritative_identity,
                 &self.closed,
                 &self.fatal_atomic,
                 &self.shared,
+                &self.cvar,
                 &mut db_guard,
                 #[cfg(test)]
                 self.db_opener.as_deref(),
-            ) {
-                if is_db_format_io_error(&io_err) {
-                    self.latch_fatal(io_err.to_string());
-                }
-                return Err(io_err);
-            }
+            )?;
             if let Some(db_mut) = db_guard.as_mut()
                 && let Err(redb_err) = compact_db(db_mut)
             {
@@ -851,6 +850,7 @@ impl Drop for WorldStorage {
 struct WriterCtx {
     dir: PathBuf,
     db_path: PathBuf,
+    authoritative_identity: (u64, [u8; 16]),
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
     #[cfg(test)]
@@ -862,6 +862,22 @@ struct WriterCtx {
     cvar: Arc<Condvar>,
 }
 
+fn latch_fatal_state(
+    fatal_atomic: &AtomicBool,
+    shared: &Mutex<WriterShared>,
+    cvar: &Condvar,
+    reason: String,
+) {
+    fatal_atomic.store(true, Ordering::Release);
+    if let Ok(mut state) = shared.lock() {
+        if state.fatal_error.is_none() {
+            state.fatal_error = Some(reason.clone());
+        }
+        state.last_save_error = Some(reason);
+        cvar.notify_all();
+    }
+}
+
 impl WriterCtx {
     fn record_transient_error(&self, msg: String) {
         if let Ok(mut state) = self.shared.lock() {
@@ -870,13 +886,7 @@ impl WriterCtx {
     }
 
     fn latch_fatal(&self, reason: String) {
-        self.fatal_atomic.store(true, Ordering::Release);
-        if let Ok(mut state) = self.shared.lock() {
-            if state.fatal_error.is_none() {
-                state.fatal_error = Some(reason.clone());
-            }
-            state.last_save_error = Some(reason);
-        }
+        latch_fatal_state(&self.fatal_atomic, &self.shared, &self.cvar, reason);
     }
 }
 
@@ -913,11 +923,39 @@ fn writer_loop(ctx: WriterCtx) {
     }
 }
 
+fn verify_reopened_identity(
+    db: &impl ReadableDatabase,
+    authoritative_identity: (u64, [u8; 16]),
+) -> io::Result<()> {
+    let read_txn = db.begin_read().map_err(|e| redb_err_to_io(e.into()))?;
+    let (reopened_meta, maybe_instance_id) = read_existing_meta(&read_txn)?;
+    match maybe_instance_id {
+        Some(actual_id) if (reopened_meta.seed, actual_id) == authoritative_identity => Ok(()),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reopened world.redb identity mismatch (seed or world_instance_id changed)",
+        )),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reopened world.redb is missing world_instance_id",
+        )),
+    }
+}
+
+#[cfg_attr(
+    test,
+    expect(
+        clippy::too_many_arguments,
+        reason = "测试构建额外传入可选 db_opener 注入点以验证 PreviousIo 重开与身份校验"
+    )
+)]
 fn reopen_db_locked(
     db_path: &Path,
+    authoritative_identity: (u64, [u8; 16]),
     closed: &AtomicBool,
     fatal_atomic: &AtomicBool,
     shared: &Mutex<WriterShared>,
+    cvar: &Condvar,
     db_guard: &mut Option<Database>,
     #[cfg(test)] db_opener: Option<&DbOpener>,
 ) -> io::Result<()> {
@@ -935,21 +973,68 @@ fn reopen_db_locked(
     if db_guard.is_some() {
         return Ok(());
     }
+
+    // 先以只读方式核对 (seed, world_instance_id)，确保误换入的健康他档被零字节修改拒载。
+    match ReadOnlyDatabase::open(db_path) {
+        Ok(ro_db) => {
+            let id_res = verify_reopened_identity(&ro_db, authoritative_identity);
+            let close_res = ro_db.close().map_err(|e| redb_err_to_io(e.into()));
+            if let Err(io_err) = id_res {
+                latch_fatal_state(fatal_atomic, shared, cvar, io_err.to_string());
+                return Err(io_err);
+            }
+            if let Err(io_err) = close_res {
+                if is_db_format_io_error(&io_err) {
+                    latch_fatal_state(fatal_atomic, shared, cvar, io_err.to_string());
+                }
+                return Err(io_err);
+            }
+        }
+        Err(redb::DatabaseError::RepairAborted) => {
+            // 上次瞬态写错使 redb 处于待恢复态时，放行读写打开完成恢复后再强校验身份。
+        }
+        Err(err) => {
+            let io_err = redb_err_to_io(err.into());
+            if is_db_format_io_error(&io_err) {
+                latch_fatal_state(fatal_atomic, shared, cvar, io_err.to_string());
+            }
+            return Err(io_err);
+        }
+    }
+
     #[cfg(test)]
-    let reopened = match db_opener {
-        Some(open_fn) => open_fn(db_path)?,
+    let open_res = match db_opener {
+        Some(open_fn) => open_fn(db_path),
         None => redb::Builder::new()
             .set_cache_size(REDB_CACHE_BYTES)
             .set_check_integrity_on_open(true)
             .open(db_path)
-            .map_err(|e| redb_err_to_io(e.into()))?,
+            .map_err(|e| redb_err_to_io(e.into())),
     };
     #[cfg(not(test))]
-    let reopened = redb::Builder::new()
+    let open_res = redb::Builder::new()
         .set_cache_size(REDB_CACHE_BYTES)
         .set_check_integrity_on_open(true)
         .open(db_path)
-        .map_err(|e| redb_err_to_io(e.into()))?;
+        .map_err(|e| redb_err_to_io(e.into()));
+
+    let reopened = match open_res {
+        Ok(db) => db,
+        Err(io_err) => {
+            if is_db_format_io_error(&io_err) {
+                latch_fatal_state(fatal_atomic, shared, cvar, io_err.to_string());
+            }
+            return Err(io_err);
+        }
+    };
+
+    // 读写打开后再次核对身份，关闭只读预检与读写重开之间的竞态窗口。
+    if let Err(io_err) = verify_reopened_identity(&reopened, authoritative_identity) {
+        drop(reopened);
+        latch_fatal_state(fatal_atomic, shared, cvar, io_err.to_string());
+        return Err(io_err);
+    }
+
     *db_guard = Some(reopened);
     Ok(())
 }
@@ -1029,19 +1114,19 @@ fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> Checkpoint
         }
     };
 
-    // 必须在持有 db 写锁的临界区内再次复查 closed/fatal_error，杜绝与并发 load_chunk 锁存竞态。
+    // 必须在持有 db 写锁的临界区内再次复查 closed/fatal_error 并校验重开文件身份，杜绝并发锁存竞态与串档。
     if let Err(io_err) = reopen_db_locked(
         &ctx.db_path,
+        ctx.authoritative_identity,
         &ctx.closed,
         &ctx.fatal_atomic,
         &ctx.shared,
+        &ctx.cvar,
         &mut db_guard,
         #[cfg(test)]
         ctx.db_opener.as_deref(),
     ) {
-        if is_db_format_io_error(&io_err) {
-            ctx.latch_fatal(io_err.to_string());
-        } else if !ctx.fatal_atomic.load(Ordering::Acquire) {
+        if !ctx.fatal_atomic.load(Ordering::Acquire) {
             ctx.record_transient_error(io_err.to_string());
         }
         return Err((coords, io_err));

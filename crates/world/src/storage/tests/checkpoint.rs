@@ -373,3 +373,211 @@ fn open_rejects_corrupt_chunk_record_and_runtime_fatal_blocks_writes_and_compact
     assert_eq!(storage.saved_chunk_count(), 1);
     storage.close().unwrap();
 }
+
+#[test]
+fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
+    let reg = ContentRegistry::builtin_core();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let seed = generator.config().seed;
+    let meta = WorldMeta::with_seed(seed);
+    let coord_a = ChunkCoord::new(0, 0, 0);
+    let coord_b = ChunkCoord::new(4, 0, 2);
+    let idx = ChunkIndex::from_coords(2, 10, 2).unwrap();
+    let brick = brick_id();
+    let wood = reg.block_id_by_name("core:wood").unwrap();
+    let chunk_brick = edit_single_block(&generator.generate_chunk(coord_a), idx, brick);
+    let chunk_wood = edit_single_block(&generator.generate_chunk(coord_a), idx, wood);
+
+    // 准备另一个同 seed 但不同 world_instance_id 的世界文件。
+    let dir_other = TempWorldDir::new("reopen_swap_other");
+    let mut other_meta = meta.clone();
+    other_meta.player_pos = [99.0, 40.0, -55.0];
+    let mut other_profile = PlayerProfile::default();
+    assert_eq!(other_profile.inventory.add_item("core:wood", 9, reg), 0);
+    {
+        let other = WorldStorage::create_new(&dir_other.path, meta.clone()).unwrap();
+        other
+            .save_checkpoint_blocking(SaveCheckpoint {
+                chunks: vec![(coord_a, Arc::clone(&chunk_wood))],
+                meta: other_meta.clone(),
+                player: Some(other_profile.clone()),
+            })
+            .unwrap();
+        other.close().unwrap();
+    }
+    let other_db_bytes = fs::read(dir_other.path.join(REDB_FILE)).unwrap();
+
+    // 世界 1：写盘瞬态失败丢弃旧句柄后，将 world.redb 替换为世界 2。
+    let dir_main = TempWorldDir::new("reopen_swap_main");
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let fail_clone = Arc::clone(&fail_writes);
+    let opener = Arc::new(move |db_path: &std::path::Path| {
+        let backend = ToggleableFileBackend::open_path(db_path, Arc::clone(&fail_clone))?;
+        redb::Builder::new()
+            .set_cache_size(REDB_CACHE_BYTES)
+            .set_check_integrity_on_open(true)
+            .create_with_backend(backend)
+            .map_err(|e| redb_err_to_io(e.into()))
+    });
+    let storage =
+        WorldStorage::create_new_with_opener_for_test(&dir_main.path, meta.clone(), opener)
+            .unwrap();
+    storage
+        .save_checkpoint_blocking(SaveCheckpoint {
+            chunks: vec![(coord_a, Arc::clone(&chunk_brick))],
+            meta: meta.clone(),
+            player: None,
+        })
+        .unwrap();
+
+    fail_writes.store(true, Ordering::SeqCst);
+    let write_err = storage
+        .save_checkpoint_blocking(SaveCheckpoint {
+            chunks: vec![(coord_b, Arc::clone(&chunk_brick))],
+            meta: meta.clone(),
+            player: None,
+        })
+        .expect_err("transient write error must fail and drop handle");
+    assert_eq!(write_err.kind(), io::ErrorKind::StorageFull);
+    assert!(!storage.is_fatal());
+
+    fs::write(dir_main.path.join(REDB_FILE), &other_db_bytes).unwrap();
+    fail_writes.store(false, Ordering::SeqCst);
+
+    // 重试写入必须拦截串档并锁存 fatal_error。
+    let mut poisoned_meta = meta.clone();
+    poisoned_meta.player_pos = [1.0, 2.0, 3.0];
+    let swap_write_err = storage
+        .save_checkpoint_blocking(SaveCheckpoint {
+            chunks: vec![(coord_b, Arc::clone(&chunk_brick))],
+            meta: poisoned_meta,
+            player: Some(PlayerProfile {
+                play_mode: PlayMode::Creative,
+                ..PlayerProfile::default()
+            }),
+        })
+        .expect_err("swapped world_instance_id must be rejected on reopen write");
+    assert_eq!(swap_write_err.kind(), io::ErrorKind::InvalidData);
+    assert!(storage.is_fatal());
+
+    // 读盘同样被 fatal_error 拦截。
+    assert!(storage.load_chunk(coord_a).is_err());
+    storage.close().unwrap();
+
+    // 验证被替换进来的新世界三表零污染。
+    assert_eq!(
+        fs::read(dir_main.path.join(REDB_FILE)).unwrap(),
+        other_db_bytes
+    );
+    let verify_other = WorldStorage::open_existing(&dir_main.path).unwrap();
+    assert_eq!(verify_other.meta(), other_meta);
+    assert_eq!(
+        verify_other.load_player_profile(reg).unwrap(),
+        other_profile
+    );
+    assert!(verify_other.load_chunk(coord_b).unwrap().is_none());
+    assert_eq!(
+        verify_other
+            .load_chunk(coord_a)
+            .unwrap()
+            .unwrap()
+            .get(idx)
+            .block,
+        wood
+    );
+    verify_other.close().unwrap();
+}
+
+#[test]
+fn cold_saved_chunk_reopen_io_error_latches_fatal_and_preserves_history() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let meta = WorldMeta::with_seed(generator.config().seed);
+    let coord_a = ChunkCoord::new(1, 0, 1);
+    let coord_b = ChunkCoord::new(2, 0, 2);
+    let idx = ChunkIndex::from_coords(5, 11, 5).unwrap();
+    let brick = brick_id();
+    let edited_a = edit_single_block(&generator.generate_chunk(coord_a), idx, brick);
+    let edited_b = edit_single_block(&generator.generate_chunk(coord_b), idx, brick);
+
+    let dir = TempWorldDir::new("cold_chunk_reopen_io_fatal");
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let fail_reopen = Arc::new(AtomicBool::new(false));
+    let fail_writes_clone = Arc::clone(&fail_writes);
+    let fail_reopen_clone = Arc::clone(&fail_reopen);
+    let opener = Arc::new(move |db_path: &std::path::Path| {
+        if fail_reopen_clone.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected reopen io error",
+            ));
+        }
+        let backend = ToggleableFileBackend::open_path(db_path, Arc::clone(&fail_writes_clone))?;
+        redb::Builder::new()
+            .set_cache_size(REDB_CACHE_BYTES)
+            .set_check_integrity_on_open(true)
+            .create_with_backend(backend)
+            .map_err(|e| redb_err_to_io(e.into()))
+    });
+
+    let storage =
+        WorldStorage::create_new_with_opener_for_test(&dir.path, meta.clone(), opener).unwrap();
+    // 先将冷块 A 的历史编辑落盘。
+    storage
+        .save_checkpoint_blocking(SaveCheckpoint {
+            chunks: vec![(coord_a, Arc::clone(&edited_a))],
+            meta: meta.clone(),
+            player: None,
+        })
+        .unwrap();
+
+    // 写盘瞬态失败丢弃旧句柄，并保持后续重开持续失败（模拟文件被占用/权限或 I/O 故障）。
+    fail_writes.store(true, Ordering::SeqCst);
+    let write_err = storage
+        .save_checkpoint_blocking(SaveCheckpoint {
+            chunks: vec![(coord_b, Arc::clone(&edited_b))],
+            meta: meta.clone(),
+            player: None,
+        })
+        .expect_err("transient write failure must drop handle");
+    assert_eq!(write_err.kind(), io::ErrorKind::StorageFull);
+    assert!(!storage.is_fatal());
+
+    fail_reopen.store(true, Ordering::SeqCst);
+    // 读取已知已落盘冷块 A 遭遇非格式类重开错误：必须立即锁存 fatal_error 停止后续写入。
+    let load_err = storage
+        .load_chunk(coord_a)
+        .expect_err("reopen failure on saved chunk must fail");
+    assert_eq!(load_err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(
+        storage.is_fatal(),
+        "已知冷块重开/读取失败必须锁存 fatal_error 停写以防覆盖历史数据"
+    );
+
+    fail_reopen.store(false, Ordering::SeqCst);
+    fail_writes.store(false, Ordering::SeqCst);
+    assert!(
+        storage
+            .save_checkpoint_blocking(SaveCheckpoint {
+                chunks: vec![(coord_a, Arc::new(generator.generate_chunk(coord_a)))],
+                meta,
+                player: None,
+            })
+            .is_err(),
+        "fatal 锁存后绝不可覆写历史冷块"
+    );
+    storage.close().unwrap();
+
+    // 解除故障后重开新实例：磁盘上冷块 A 的原有历史编辑必须完好无损。
+    let reopened = WorldStorage::open_existing(&dir.path).unwrap();
+    assert_eq!(
+        reopened
+            .load_chunk(coord_a)
+            .unwrap()
+            .unwrap()
+            .get(idx)
+            .block,
+        brick
+    );
+    assert!(reopened.load_chunk(coord_b).unwrap().is_none());
+    reopened.close().unwrap();
+}

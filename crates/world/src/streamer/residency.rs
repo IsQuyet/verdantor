@@ -196,7 +196,7 @@ impl VoxelResidency {
         &mut self,
         result: CheckpointResult,
         mut cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
-    ) {
+    ) -> io::Result<()> {
         self.completed_checkpoint_seq = self.completed_checkpoint_seq.wrapping_add(1);
         match result {
             Ok(saved_coords) => {
@@ -205,8 +205,9 @@ impl VoxelResidency {
                     self.flushing_chunks.remove(&coord);
                 }
                 self.evict_completed_cold_chunks(&saved_coords, &mut cache_sky);
+                Ok(())
             }
-            Err((failed_coords, _err)) => {
+            Err((failed_coords, err)) => {
                 self.last_checkpoint_ok = false;
                 for coord in failed_coords {
                     self.flushing_chunks.remove(&coord);
@@ -216,6 +217,7 @@ impl VoxelResidency {
                 for coord in self.flushing_chunks.drain() {
                     self.dirty_chunks.insert(coord);
                 }
+                Err(err)
             }
         }
     }
@@ -231,21 +233,21 @@ impl VoxelResidency {
         else {
             return;
         };
-        self.apply_checkpoint_result(result, cache_sky);
+        let _ = self.apply_checkpoint_result(result, cache_sky);
     }
 
     pub(super) fn wait_and_apply_in_flight_checkpoint(
         &mut self,
         cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
-    ) {
+    ) -> io::Result<()> {
         let Some(result) = self
             .storage
             .as_deref()
             .and_then(WorldStorage::wait_in_flight_checkpoint)
         else {
-            return;
+            return Ok(());
         };
-        self.apply_checkpoint_result(result, cache_sky);
+        self.apply_checkpoint_result(result, cache_sky)
     }
 
     fn resolve_checkpoint_chunk(&self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
@@ -319,7 +321,7 @@ impl VoxelResidency {
             return Ok(());
         };
         if let Some(in_flight) = storage.wait_in_flight_checkpoint() {
-            self.apply_checkpoint_result(in_flight, &mut cache_sky);
+            let _ = self.apply_checkpoint_result(in_flight, &mut cache_sky);
         }
         if storage.is_fatal() {
             return Err(io::Error::new(
@@ -921,7 +923,7 @@ impl VoxelResidency {
         result: CheckpointResult,
         cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
     ) {
-        self.apply_checkpoint_result(result, cache_sky);
+        let _ = self.apply_checkpoint_result(result, cache_sky);
     }
 
     #[cfg(test)]

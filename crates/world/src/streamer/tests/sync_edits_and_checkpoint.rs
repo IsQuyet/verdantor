@@ -550,3 +550,98 @@ fn flush_storage_and_shutdown_wait_in_flight_without_overwriting_newer_meta() {
     );
     reopened_shutdown.close().unwrap();
 }
+
+#[test]
+fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let reg = crate::ContentRegistry::builtin_core();
+    let brick = brick_id();
+    let v = [10, 28, 10];
+    let cc = ChunkCoord::from_world_voxel(v[0], v[1], v[2]);
+
+    let make_failing_streamer = |name: &str| {
+        let dir = TempWorldDir::new(name);
+        let initial_meta = WorldMeta::with_seed(generator.config().seed);
+        let fail_writes = Arc::new(AtomicBool::new(false));
+        let open_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_clone = Arc::clone(&fail_writes);
+        let count_clone = Arc::clone(&open_count);
+        let opener = Arc::new(move |db_path: &std::path::Path| {
+            count_clone.fetch_add(1, Ordering::SeqCst);
+            let backend =
+                crate::storage::ToggleableFileBackend::open_path(db_path, Arc::clone(&fail_clone))?;
+            redb::Builder::new()
+                .set_cache_size(32 * 1024 * 1024)
+                .set_check_integrity_on_open(true)
+                .create_with_backend(backend)
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        });
+        let storage = Arc::new(
+            WorldStorage::create_new_with_opener_for_test(dir.path(), initial_meta.clone(), opener)
+                .unwrap(),
+        );
+        let streamer =
+            WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage));
+        (
+            dir,
+            initial_meta,
+            fail_writes,
+            open_count,
+            storage,
+            streamer,
+        )
+    };
+
+    // 1. 含地形 + 背包/位姿的在途 Checkpoint 失败：flush_storage 必须直接返回 Err，
+    //    保留 dirty_chunks 且绝不重开补写旧 meta + None 的未配对地形。
+    let (dir_terrain, initial_meta, fail_writes, open_count, storage, mut streamer) =
+        make_failing_streamer("flush_propagates_terrain_fail");
+    assert_eq!(streamer.edit_block(v, brick).modified_voxels, 1);
+    let mut newer_meta = initial_meta.clone();
+    newer_meta.player_pos = [33.0, 26.0, -9.0];
+    let mut profile = crate::PlayerProfile::default();
+    assert_eq!(profile.inventory.add_item("core:brick", 6, reg), 0);
+    fail_writes.store(true, Ordering::SeqCst);
+    assert!(streamer.try_submit_checkpoint(newer_meta, Some(&profile)));
+    assert!(streamer.flush_storage().is_err());
+    assert_eq!(
+        open_count.load(Ordering::SeqCst),
+        1,
+        "flush_storage 透传在途失败后绝不得再发起重开补写地形"
+    );
+    assert_eq!(streamer.pending_dirty_chunks(), 1);
+    assert_eq!(storage.saved_chunk_count(), 0);
+    streamer.shutdown_discard();
+    let reopened = WorldStorage::open_existing(dir_terrain.path()).unwrap();
+    assert_eq!(reopened.meta(), initial_meta);
+    assert!(reopened.load_chunk(cc).unwrap().is_none());
+    assert!(
+        reopened
+            .load_player_profile(reg)
+            .unwrap()
+            .inventory
+            .instances()
+            .is_empty()
+    );
+    reopened.close().unwrap();
+
+    // 2. 零地形 + 背包/位姿的在途 Checkpoint 失败：flush_storage 与 shutdown 均必须返回 Err，绝不误报 Ok(())。
+    let (_dir_zero_flush, initial_meta2, fail_writes2, open_count2, _storage2, mut streamer2) =
+        make_failing_streamer("flush_propagates_profile_only_fail");
+    let mut meta2 = initial_meta2.clone();
+    meta2.player_pos = [12.0, 21.0, 8.0];
+    fail_writes2.store(true, Ordering::SeqCst);
+    assert!(streamer2.try_submit_checkpoint(meta2.clone(), Some(&profile)));
+    assert!(streamer2.flush_storage().is_err());
+    assert_eq!(open_count2.load(Ordering::SeqCst), 1);
+    streamer2.shutdown_discard();
+
+    let (_dir_zero_shutdown, _initial_meta3, fail_writes3, open_count3, _storage3, mut streamer3) =
+        make_failing_streamer("shutdown_propagates_profile_only_fail");
+    fail_writes3.store(true, Ordering::SeqCst);
+    assert!(streamer3.try_submit_checkpoint(meta2, Some(&profile)));
+    assert!(streamer3.shutdown().is_err());
+    assert_eq!(open_count3.load(Ordering::SeqCst), 1);
+}

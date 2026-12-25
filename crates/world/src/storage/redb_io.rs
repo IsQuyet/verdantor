@@ -204,7 +204,7 @@ pub(super) fn open_validated_existing_db(db_path: &Path) -> io::Result<Database>
 pub(super) fn load_existing_db_state(
     dir: &Path,
     db: &Database,
-) -> io::Result<(WorldMeta, HashSet<ChunkCoord>)> {
+) -> io::Result<(WorldMeta, [u8; 16], HashSet<ChunkCoord>)> {
     let read_txn = db.begin_read().map_err(|e| redb_err_to_io(e.into()))?;
     let (db_meta, maybe_instance_id) = read_existing_meta(&read_txn)?;
 
@@ -229,7 +229,9 @@ pub(super) fn load_existing_db_state(
     drop(chunks_table);
     drop(read_txn);
 
-    if maybe_instance_id.is_none() {
+    let instance_id = if let Some(existing_id) = maybe_instance_id {
+        existing_id
+    } else {
         let fresh = generate_world_instance_id();
         let write_txn = db.begin_write().map_err(|e| redb_err_to_io(e.into()))?;
         {
@@ -241,7 +243,8 @@ pub(super) fn load_existing_db_state(
                 .map_err(|e| redb_err_to_io(e.into()))?;
         }
         write_txn.commit().map_err(|e| redb_err_to_io(e.into()))?;
-    }
+        fresh
+    };
 
     let sidecar_matches = match fs::symlink_metadata(dir.join(META_FILE)) {
         Ok(_) => WorldStorage::read_meta(dir).is_ok_and(|s| s == db_meta),
@@ -257,10 +260,10 @@ pub(super) fn load_existing_db_state(
         })?;
     }
 
-    Ok((db_meta, saved_coords))
+    Ok((db_meta, instance_id, saved_coords))
 }
 
-pub(super) fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Result<()> {
+pub(super) fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Result<[u8; 16]> {
     let instance_id = generate_world_instance_id();
     let encoded_player = encode_player_record(&PlayerProfile::default())?;
     let write_txn = db.begin_write().map_err(|e| redb_err_to_io(e.into()))?;
@@ -285,7 +288,7 @@ pub(super) fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Resu
             .map_err(|e| redb_err_to_io(e.into()))?;
     }
     write_txn.commit().map_err(|e| redb_err_to_io(e.into()))?;
-    Ok(())
+    Ok(instance_id)
 }
 
 pub(super) fn read_player_profile_from_db_inner(
