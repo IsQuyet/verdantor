@@ -38,7 +38,7 @@ pub enum WorldHealth {
     Faulted { reason: String },
 }
 
-/// `./saves/<world_dir>/` 下的世界目录只读摘要（供标题界面无锁展示与坏档隔离）。
+/// `<saves_dir>/<world_dir>/` 下的世界目录只读摘要（供标题界面无锁展示与坏档隔离）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldSummary {
     pub dir_name: String,
@@ -98,7 +98,7 @@ pub fn inspect_world_health(dir: &Path) -> Option<WorldHealth> {
 ///
 /// 仅 `world.meta` 缺失或损坏而 `world.redb` 为非空常规文件时以 [`WorldHealth::Recoverable`] 保留；
 /// `world.meta` 非常规文件或 `world.redb` 缺失/为空/不兼容时以 [`WorldHealth::Faulted`] 保留；
-/// 全局文件与非世界子目录（如 `diagnostics/`）会被忽略。
+/// 全局文件与非世界子目录会被忽略。
 #[must_use]
 pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
     let Ok(entries) = fs::read_dir(saves_root) else {
@@ -116,10 +116,7 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
         let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !is_single_child_dir_name(&dir_name)
-            || is_staging_entry(&dir_name)
-            || is_reserved_utility_dir(&dir_name)
-        {
+        if !is_single_child_dir_name(&dir_name) || is_staging_entry(&dir_name) {
             continue;
         }
         let path = entry.path();
@@ -151,7 +148,7 @@ const fn short_world_name_hash(raw: &str) -> u32 {
 }
 
 /// 清洗并校验世界目录名：仅输出安全 ASCII 字母/数字/`-`/`_`，空格转为 `-`，拒绝路径穿越、
-/// 系统保留名、暂存前缀与内部工具目录名。
+/// 系统保留名与暂存前缀。
 ///
 /// 当输入包含非 ASCII 字符（如纯中文或中英混排）时，基于原始去空白名称追加 8 位确定性十六进制
 /// 32-bit FNV-1a 短哈希（`-<8hex>`），将不同非 ASCII 名称分散到 `2^32` 个桶中以消除系统性折叠冲突；
@@ -218,9 +215,6 @@ pub fn sanitize_world_name(raw: &str) -> Result<String, String> {
 
     if is_windows_reserved_name(&out) {
         return Err(format!("'{out}' is a reserved system name"));
-    }
-    if is_reserved_utility_dir(&out) {
-        return Err(format!("World name '{out}' is reserved"));
     }
     if is_staging_entry(&out) {
         return Err("World name cannot use reserved staging prefix".to_owned());
@@ -426,11 +420,6 @@ pub fn delete_world_dir(saves_root: &Path, dir_name: &str) -> Result<(), String>
     if !is_single_child_dir_name(dir_name) || is_staging_entry(dir_name) {
         return Err(format!("Invalid world directory name '{dir_name}'"));
     }
-    if is_reserved_utility_dir(dir_name) {
-        return Err(format!(
-            "Refusing to delete reserved utility directory '{dir_name}'"
-        ));
-    }
     let canonical_root = fs::canonicalize(saves_root).map_err(|e| {
         format!(
             "Saves directory '{}' unavailable: {e}",
@@ -457,15 +446,6 @@ pub fn delete_world_dir(saves_root: &Path, dir_name: &str) -> Result<(), String>
         .is_some_and(is_staging_entry)
     {
         return Err(format!("Invalid world directory name '{dir_name}'"));
-    }
-    if canonical_target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(is_reserved_utility_dir)
-    {
-        return Err(format!(
-            "Refusing to delete reserved utility directory '{dir_name}'"
-        ));
     }
     if !is_world_dir(&canonical_target) {
         return Err(format!(
@@ -498,10 +478,6 @@ fn is_staging_entry(name: &str) -> bool {
             .as_bytes()
             .get(..STAGING_DIR_PREFIX.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(STAGING_DIR_PREFIX.as_bytes()))
-}
-
-fn is_reserved_utility_dir(dir_name: &str) -> bool {
-    dir_name.eq_ignore_ascii_case("diagnostics")
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {
@@ -848,9 +824,9 @@ mod tests {
             .set_modified(t_new)
             .unwrap();
 
-        // 顶层全局文件（如 settings.toml）与非世界子目录必须被 list_worlds 无报错静默忽略。
-        fs::write(root.0.join("settings.toml"), "vsync = true\n").unwrap();
-        fs::write(root.0.join("settings.toml.tmp"), "tmp").unwrap();
+        // 顶层普通文件（如误放文件）与非世界子目录必须被 list_worlds 无报错静默忽略。
+        fs::write(root.0.join("notes.txt"), "ignore\n").unwrap();
+        fs::write(root.0.join("notes.txt.tmp"), "tmp").unwrap();
 
         let listed = list_worlds(&root.0);
         assert_eq!(listed.len(), 2);
@@ -942,15 +918,7 @@ mod tests {
         fs::remove_file(legacy_log_dir.join("world.redb")).unwrap();
         fs::write(legacy_log_dir.join("chunks.log"), b"VDRC_LEGACY").unwrap();
 
-        // 5. 必须被忽略的工具目录、误命名子目录与全局文件（绝不可误报为坏档或允许删除）。
-        let diag_dir = root.0.join("diagnostics");
-        fs::create_dir_all(&diag_dir).unwrap();
-        fs::write(diag_dir.join("diag-123.toml"), "fps = 120\n").unwrap();
-        fs::write(diag_dir.join("trace-123.csv"), "frame,frame_ms\n").unwrap();
-        // 即使 diagnostics/ 内误放了 world.meta 或 chunks.log，也必须无条件忽略且禁止删除。
-        fs::write(diag_dir.join("world.meta"), b"BAD").unwrap();
-        fs::write(diag_dir.join("chunks.log"), b"VDRC").unwrap();
-
+        // 5. 普通非世界子目录与顶层文件仍须被忽略且禁止删除；`diagnostics` 不再享有特例避让。
         let unrelated_db_dir = root.0.join("unrelated-db");
         fs::create_dir_all(&unrelated_db_dir).unwrap();
         fs::write(unrelated_db_dir.join("world.db"), b"sqlite").unwrap();
@@ -958,8 +926,13 @@ mod tests {
         let subdir_named_log = root.0.join("subdir-named-log");
         fs::create_dir_all(subdir_named_log.join("chunks.log")).unwrap();
 
-        fs::create_dir_all(root.0.join("empty-utility-dir")).unwrap();
-        fs::write(root.0.join("settings.toml"), "vsync = true\n").unwrap();
+        let empty_non_world = root.0.join("empty-utility-dir");
+        fs::create_dir_all(&empty_non_world).unwrap();
+        // 空或仅含非世界文件的 `diagnostics` 目录仍因非世界结构而被忽略且拒绝删除。
+        let non_world_diag = root.0.join("diagnostics");
+        fs::create_dir_all(&non_world_diag).unwrap();
+        fs::write(non_world_diag.join("diag-123.toml"), "fps = 120\n").unwrap();
+        fs::write(root.0.join("stray.toml"), "ignore = true\n").unwrap();
 
         // 固定相同 mtime 测试按 dir_name 升序的确定性决胜。
         let same_time = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
@@ -1043,7 +1016,7 @@ mod tests {
             }
         }
 
-        // 坏档及旧版不兼容目录允许删除，但保留工具目录及非世界目录仍禁止删除。
+        // 坏档及旧版不兼容目录允许删除，但非世界子目录仍禁止删除。
         #[cfg(windows)]
         drop(_exclusive_recoverable_lock);
         delete_world_dir(&root.0, "corrupt-meta").unwrap();
@@ -1052,11 +1025,10 @@ mod tests {
         delete_world_dir(&root.0, "meta-is-dir").unwrap();
         delete_world_dir(&root.0, "legacy-chunks-log").unwrap();
         assert!(delete_world_dir(&root.0, "diagnostics").is_err());
-        assert!(delete_world_dir(&root.0, "Diagnostics").is_err());
         assert!(delete_world_dir(&root.0, "unrelated-db").is_err());
         assert!(delete_world_dir(&root.0, "subdir-named-log").is_err());
         assert!(delete_world_dir(&root.0, "empty-utility-dir").is_err());
-        assert!(diag_dir.exists());
+        assert!(non_world_diag.exists());
         assert!(unrelated_db_dir.exists());
         assert!(subdir_named_log.exists());
 
@@ -1068,31 +1040,20 @@ mod tests {
     }
 
     #[test]
-    fn reserved_utility_names_cannot_be_created_or_deleted_via_aliases() {
-        let root = TempSavesDir::new("reserved_diag");
+    fn diagnostics_name_is_treated_as_ordinary_world_name_without_special_casing() {
+        let root = TempSavesDir::new("diag_ordinary");
         let reg = ContentRegistry::builtin_core();
 
-        for name in ["diagnostics", "Diagnostics", "diagnostics!"] {
-            assert!(sanitize_world_name(name).is_err(), "must reject '{name}'");
-            assert!(
-                create_world_dir(&root.0, name, 42, reg).is_err(),
-                "create_world_dir must reject '{name}'"
-            );
-        }
-        assert!(fs::read_dir(&root.0).unwrap().next().is_none());
-
-        let diag_dir = root.0.join("diagnostics");
-        fs::create_dir_all(&diag_dir).unwrap();
-        fs::write(diag_dir.join("world.meta"), b"KEEP").unwrap();
-
-        for alias in ["diagnostics", "Diagnostics", "diagnostics.", "diagnostics "] {
-            assert!(
-                delete_world_dir(&root.0, alias).is_err(),
-                "delete_world_dir must refuse '{alias}'"
-            );
-        }
-        assert!(diag_dir.exists());
-        assert!(diag_dir.join("world.meta").is_file());
+        assert_eq!(sanitize_world_name("diagnostics").unwrap(), "diagnostics");
+        let world_dir = create_world_dir(&root.0, "diagnostics", 42, reg).unwrap();
+        assert!(world_dir.is_dir());
+        let listed = list_worlds(&root.0);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].dir_name, "diagnostics");
+        assert!(listed[0].is_healthy());
+        delete_world_dir(&root.0, "diagnostics").unwrap();
+        assert!(!world_dir.exists());
+        assert!(list_worlds(&root.0).is_empty());
     }
 
     #[test]
