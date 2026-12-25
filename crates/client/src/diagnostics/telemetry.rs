@@ -707,8 +707,9 @@ pub(super) fn sample_frame_diagnostics(
     if should_sync_crash {
         diag.last_crash_sync = Some(now);
         if let Some(shared) = CRASH_CONTEXT.get()
-            && let Ok(mut ctx) = shared.try_lock()
+            && let Ok(mut state) = shared.try_lock()
         {
+            let ctx = &mut state.context;
             let render = sources.telemetry.0.snapshot();
             let perf = diag.summary();
             let (gpu, backend) = render

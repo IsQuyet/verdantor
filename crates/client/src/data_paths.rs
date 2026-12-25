@@ -2,7 +2,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,7 +26,6 @@ const DIAGNOSTICS_SUBDIR: &str = "diagnostics";
 const LOGS_SUBDIR: &str = "logs";
 const PACKS_SUBDIR: &str = "packs";
 const CORE_PACK_SUBDIR: &str = "core";
-const DEV_PACK_SEARCH_DEPTH: usize = 4;
 
 static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -158,32 +157,17 @@ impl DataDirEnv {
 }
 
 #[inline]
-fn is_blank_os(value: &OsStr) -> bool {
+pub(crate) fn is_blank_os(value: &OsStr) -> bool {
     match value.to_str() {
         Some(text) => text.trim().is_empty(),
         None => value.is_empty(),
     }
 }
 
-/// 按 `--data-dir` > 非空 `VERDANTOR_DATA_DIR` > OS 标准应用数据目录 的纯函数规则解析数据根。
-pub fn resolve_data_root_with(
-    cli_override: Option<&OsStr>,
+fn resolve_os_default_data_root_with(
     platform: DataDirPlatform,
     env: &DataDirEnv,
 ) -> Result<PathBuf, String> {
-    if let Some(raw) = cli_override {
-        if is_blank_os(raw) {
-            return Err("--data-dir 不能为空或纯空白路径".to_owned());
-        }
-        return Ok(PathBuf::from(raw));
-    }
-
-    if let Some(raw) = env.verdantor_data_dir.as_deref()
-        && !is_blank_os(raw)
-    {
-        return Ok(PathBuf::from(raw));
-    }
-
     match platform {
         DataDirPlatform::Windows => env
             .local_app_data
@@ -223,6 +207,118 @@ pub fn resolve_data_root_with(
                     "无法解析 Linux 标准应用数据目录：环境变量 XDG_DATA_HOME 与 HOME 均未设置或为空"
                         .to_owned()
                 })
+        }
+    }
+}
+
+/// 按 `--data-dir` > 非空 `VERDANTOR_DATA_DIR` > OS 标准应用数据目录 的纯函数规则解析数据根。
+pub fn resolve_data_root_with(
+    cli_override: Option<&OsStr>,
+    platform: DataDirPlatform,
+    env: &DataDirEnv,
+) -> Result<PathBuf, String> {
+    if let Some(raw) = cli_override {
+        if is_blank_os(raw) {
+            return Err("--data-dir 不能为空或纯空白路径".to_owned());
+        }
+        return Ok(PathBuf::from(raw));
+    }
+
+    if let Some(raw) = env.verdantor_data_dir.as_deref()
+        && !is_blank_os(raw)
+    {
+        return Ok(PathBuf::from(raw));
+    }
+
+    resolve_os_default_data_root_with(platform, env)
+}
+
+/// 计算只读内置核心包探测必须排除的玩家可写 `<data_root>/packs` 目录集合
+/// （涵盖显式 `--data-dir`、非空 `VERDANTOR_DATA_DIR` 与 OS 标准应用数据根）。
+#[must_use]
+pub fn excluded_player_packs_dirs(
+    platform: DataDirPlatform,
+    env: &DataDirEnv,
+    cli_data_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(3);
+    let mut push_unique = |root: PathBuf| {
+        let packs = root.join(PACKS_SUBDIR);
+        if !dirs.iter().any(|existing| existing == &packs) {
+            dirs.push(packs);
+        }
+    };
+
+    if let Some(cli) = cli_data_dir
+        && !is_blank_os(cli.as_os_str())
+    {
+        push_unique(cli.to_path_buf());
+    }
+    if let Some(env_dir) = env
+        .verdantor_data_dir
+        .as_deref()
+        .filter(|v| !is_blank_os(v))
+    {
+        push_unique(PathBuf::from(env_dir));
+    }
+    if let Ok(os_default) = resolve_os_default_data_root_with(platform, env) {
+        push_unique(os_default);
+    }
+
+    dirs
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
+    if cfg!(windows) {
+        match (a, b) {
+            (Component::Normal(lhs), Component::Normal(rhs)) => {
+                match (lhs.to_str(), rhs.to_str()) {
+                    (Some(l), Some(r)) => l.eq_ignore_ascii_case(r),
+                    _ => lhs == rhs,
+                }
+            }
+            (Component::Prefix(lhs), Component::Prefix(rhs)) => {
+                match (lhs.as_os_str().to_str(), rhs.as_os_str().to_str()) {
+                    (Some(l), Some(r)) => l.eq_ignore_ascii_case(r),
+                    _ => lhs == rhs,
+                }
+            }
+            _ => a == b,
+        }
+    } else {
+        a == b
+    }
+}
+
+fn path_is_within(candidate: &Path, base: &Path) -> bool {
+    let cand_norm = normalize_lexical(candidate);
+    let base_norm = normalize_lexical(base);
+    let mut cand_iter = cand_norm.components();
+    let mut base_iter = base_norm.components();
+    loop {
+        match (base_iter.next(), cand_iter.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(b), Some(c)) if component_eq(c, b) => {}
+            (Some(_), Some(_)) => return false,
         }
     }
 }
@@ -307,11 +403,36 @@ fn verify_dir_writable(dir: &Path) -> Result<(), String> {
     ))
 }
 
-/// 按发行布局 -> 开发布局 -> 当前工作目录兜底顺序枚举只读内置核心包候选路径。
+/// 若 `exe_dir` 恰好位于 Cargo `target` 目录之下 1–2 层（`target/{debug,release}` 或
+/// `target/<triple>/{debug,release}`），返回该 `target` 目录的父目录（仓库根）。
+fn cargo_target_workspace_root(exe_dir: &Path) -> Option<&Path> {
+    let parent = exe_dir.parent()?;
+    if parent.file_name() == Some(OsStr::new("target")) {
+        return parent.parent();
+    }
+    let grandparent = parent.parent()?;
+    if grandparent.file_name() == Some(OsStr::new("target")) {
+        return grandparent.parent();
+    }
+    None
+}
+
+/// 按发行布局 -> 精确 Cargo `target/` 开发布局 -> 当前工作目录兜底顺序枚举只读内置核心包候选路径，
+/// 并排除任何等于或位于玩家可写 `<data_root>/packs` 目录内的候选。
 #[must_use]
-pub fn core_pack_candidates(exe_path: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(8);
-    let push_unique = |list: &mut Vec<PathBuf>, path: PathBuf| {
+pub fn core_pack_candidates(
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+    excluded_packs_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(5);
+    let push_candidate = |list: &mut Vec<PathBuf>, path: PathBuf| {
+        if excluded_packs_dirs
+            .iter()
+            .any(|excluded| path_is_within(&path, excluded))
+        {
+            return;
+        }
         if !list.contains(&path) {
             list.push(path);
         }
@@ -319,12 +440,19 @@ pub fn core_pack_candidates(exe_path: Option<&Path>, cwd: Option<&Path>) -> Vec<
 
     if let Some(exe_dir) = exe_path.and_then(Path::parent) {
         // 发行安装布局候选。
-        push_unique(
+        push_candidate(
             &mut candidates,
             exe_dir.join(PACKS_SUBDIR).join(CORE_PACK_SUBDIR),
         );
         if let Some(parent) = exe_dir.parent() {
-            push_unique(
+            push_candidate(
+                &mut candidates,
+                parent
+                    .join("Resources")
+                    .join(PACKS_SUBDIR)
+                    .join(CORE_PACK_SUBDIR),
+            );
+            push_candidate(
                 &mut candidates,
                 parent
                     .join("share")
@@ -332,26 +460,19 @@ pub fn core_pack_candidates(exe_path: Option<&Path>, cwd: Option<&Path>) -> Vec<
                     .join(PACKS_SUBDIR)
                     .join(CORE_PACK_SUBDIR),
             );
-            push_unique(
-                &mut candidates,
-                parent
-                    .join("Resources")
-                    .join(PACKS_SUBDIR)
-                    .join(CORE_PACK_SUBDIR),
-            );
         }
-        // 开发构建布局候选（向上有限层级覆盖 target/debug、target/release、target/<triple>/release 等）。
-        for ancestor in exe_dir.ancestors().skip(1).take(DEV_PACK_SEARCH_DEPTH) {
-            push_unique(
+        // 开发构建布局候选：仅精确识别位于 `target/` 下 1-2 层的构建产物目录，绝不上溯探测 `target/packs/core` 或非 `target` 祖先。
+        if let Some(workspace_root) = cargo_target_workspace_root(exe_dir) {
+            push_candidate(
                 &mut candidates,
-                ancestor.join(PACKS_SUBDIR).join(CORE_PACK_SUBDIR),
+                workspace_root.join(PACKS_SUBDIR).join(CORE_PACK_SUBDIR),
             );
         }
     }
 
-    // 兜底：从仓库根启动且二进制位于自定义外部路径。
+    // 兜底：从仓库根启动且二进制位于自定义外部路径（如自定义 CARGO_TARGET_DIR）。
     if let Some(cwd_dir) = cwd {
-        push_unique(
+        push_candidate(
             &mut candidates,
             cwd_dir.join(PACKS_SUBDIR).join(CORE_PACK_SUBDIR),
         );
@@ -364,8 +485,9 @@ pub fn core_pack_candidates(exe_path: Option<&Path>, cwd: Option<&Path>) -> Vec<
 pub fn locate_core_pack_from(
     exe_path: Option<&Path>,
     cwd: Option<&Path>,
+    excluded_packs_dirs: &[PathBuf],
 ) -> Result<Option<PathBuf>, String> {
-    for candidate in core_pack_candidates(exe_path, cwd) {
+    for candidate in core_pack_candidates(exe_path, cwd, excluded_packs_dirs) {
         match fs::symlink_metadata(&candidate) {
             Ok(_) => return Ok(Some(candidate)),
             Err(err)
@@ -386,13 +508,15 @@ pub fn locate_core_pack_from(
 
 /// 加载基础只读核心内容包：显式 `--pack` 优先；否则脱离 CWD 按可执行文件探测。
 ///
-/// - 显式 `--pack` 为空、缺失或损坏时直接报错退出；
+/// - 显式 `--pack` 为空、缺失或损坏时直接报错退出（不依赖 `current_exe()`）；
+/// - 未传 `--pack` 且 `exe_path` 获取失败时明确报错退出，绝不静默回退内嵌包；
 /// - 自动探测到外部 `packs/core` 路径存在但缺失清单或损坏时直接报错退出；
-/// - 仅在所有候选路径确实均不存在时，返回明确告警并回退编译期内嵌核心包。
+/// - 仅在所有有效候选路径确实均不存在时，返回明确告警并回退编译期内嵌核心包。
 pub fn load_base_content_from(
     pack_dir: Option<&Path>,
-    exe_path: Option<&Path>,
+    exe_path: Result<&Path, &str>,
     cwd: Option<&Path>,
+    excluded_packs_dirs: &[PathBuf],
 ) -> Result<(ContentRegistry, Option<String>), String> {
     if let Some(explicit) = pack_dir {
         if is_blank_os(explicit.as_os_str()) {
@@ -401,7 +525,9 @@ pub fn load_base_content_from(
         return ContentRegistry::load_from_dir(explicit).map(|reg| (reg, None));
     }
 
-    match locate_core_pack_from(exe_path, cwd)? {
+    let resolved_exe = exe_path
+        .map_err(|err| format!("无法获取当前可执行文件路径以定位内置核心包 packs/core: {err}"))?;
+    match locate_core_pack_from(Some(resolved_exe), cwd, excluded_packs_dirs)? {
         Some(found) => ContentRegistry::load_from_dir(&found).map(|reg| (reg, None)),
         None => Ok((
             ContentRegistry::builtin_core().clone(),
@@ -413,13 +539,24 @@ pub fn load_base_content_from(
     }
 }
 
-/// 使用当前进程可执行文件路径与工作目录加载只读基础核心内容包。
+/// 使用当前进程可执行文件路径与工作目录加载只读基础核心内容包（排除玩家可写 `<data_root>/packs`）。
 pub fn load_base_content(
     pack_dir: Option<&Path>,
+    cli_data_dir: Option<&Path>,
 ) -> Result<(ContentRegistry, Option<String>), String> {
-    let exe_path = env::current_exe().ok();
+    if pack_dir.is_some() {
+        return load_base_content_from(pack_dir, Err("unused"), None, &[]);
+    }
+    let exe_res = env::current_exe().map_err(|err| err.to_string());
     let cwd = env::current_dir().ok();
-    load_base_content_from(pack_dir, exe_path.as_deref(), cwd.as_deref())
+    let env = DataDirEnv::from_process();
+    let excluded = excluded_player_packs_dirs(DataDirPlatform::CURRENT, &env, cli_data_dir);
+    load_base_content_from(
+        None,
+        exe_res.as_deref().map_err(String::as_str),
+        cwd.as_deref(),
+        &excluded,
+    )
 }
 
 #[cfg(test)]
@@ -669,7 +806,7 @@ ao_map = "textures/rock_ao.png"
         let dist_exe = dist_dir.join("verdantor.exe");
         let dist_pack = dist_dir.join("packs").join("core");
         write_minimal_textured_pack(&dist_pack);
-        let (reg, warning) = load_base_content_from(None, Some(&dist_exe), Some(&empty_cwd))
+        let (reg, warning) = load_base_content_from(None, Ok(&dist_exe), Some(&empty_cwd), &[])
             .expect("load dist core pack independent of cwd");
         assert!(warning.is_none());
         assert_eq!(reg.pack_dir(), Some(dist_pack.as_path()));
@@ -687,7 +824,7 @@ ao_map = "textures/rock_ao.png"
             .join("packs")
             .join("core");
         write_minimal_textured_pack(&fhs_pack);
-        let (reg, warning) = load_base_content_from(None, Some(&fhs_exe), Some(&empty_cwd))
+        let (reg, warning) = load_base_content_from(None, Ok(&fhs_exe), Some(&empty_cwd), &[])
             .expect("load fhs core pack");
         assert!(warning.is_none());
         assert_eq!(reg.pack_dir(), Some(fhs_pack.as_path()));
@@ -697,20 +834,24 @@ ao_map = "textures/rock_ao.png"
         let mac_exe = mac_contents.join("MacOS").join("verdantor");
         let mac_pack = mac_contents.join("Resources").join("packs").join("core");
         write_minimal_textured_pack(&mac_pack);
-        let (reg, warning) = load_base_content_from(None, Some(&mac_exe), Some(&empty_cwd))
+        let (reg, warning) = load_base_content_from(None, Ok(&mac_exe), Some(&empty_cwd), &[])
             .expect("load macOS bundle core pack");
         assert!(warning.is_none());
         assert_eq!(reg.pack_dir(), Some(mac_pack.as_path()));
 
         // 4. 模拟 Cargo 开发布局：<repo>/target/release/verdantor.exe + <repo>/packs/core
+        //    即使存在 <repo>/target/packs/core 干扰目录也绝不得误选。
         let dev_repo = temp.0.join("dev_repo");
         let dev_exe = dev_repo
             .join("target")
             .join("release")
             .join("verdantor.exe");
         let dev_pack = dev_repo.join("packs").join("core");
+        let target_decoy = dev_repo.join("target").join("packs").join("core");
         write_minimal_textured_pack(&dev_pack);
-        let (reg, warning) = load_base_content_from(None, Some(&dev_exe), Some(&empty_cwd))
+        fs::create_dir_all(&target_decoy).unwrap();
+        fs::write(target_decoy.join("pack.toml"), "broken = [decoy").unwrap();
+        let (reg, warning) = load_base_content_from(None, Ok(&dev_exe), Some(&empty_cwd), &[])
             .expect("load dev target/release core pack independent of cwd");
         assert!(warning.is_none());
         assert_eq!(reg.pack_dir(), Some(dev_pack.as_path()));
@@ -725,21 +866,22 @@ ao_map = "textures/rock_ao.png"
             .join("x86_64-pc-windows-msvc")
             .join("release")
             .join("verdantor.exe");
-        let (reg, warning) = load_base_content_from(None, Some(&triple_exe), Some(&empty_cwd))
+        let (reg, warning) = load_base_content_from(None, Ok(&triple_exe), Some(&empty_cwd), &[])
             .expect("load target/<triple>/release core pack independent of cwd");
         assert!(warning.is_none());
         assert_eq!(reg.pack_dir(), Some(dev_pack.as_path()));
 
         // 5. 外部目录不存在时发出明确告警并回退内嵌核心包。
         let orphan_exe = temp.0.join("orphan").join("bin").join("verdantor.exe");
-        let (builtin, warning) = load_base_content_from(None, Some(&orphan_exe), Some(&empty_cwd))
-            .expect("missing external pack should warn and fall back to builtin");
+        let (builtin, warning) =
+            load_base_content_from(None, Ok(&orphan_exe), Some(&empty_cwd), &[])
+                .expect("missing external pack should warn and fall back to builtin");
         assert!(warning.is_some());
         assert_eq!(builtin.pack_dir(), None);
 
         // 6. CWD 兜底：二进制在外部路径但用户从包含 packs/core 的仓库根启动。
         let (cwd_reg, cwd_warning) =
-            load_base_content_from(None, Some(&orphan_exe), Some(&dev_repo))
+            load_base_content_from(None, Ok(&orphan_exe), Some(&dev_repo), &[])
                 .expect("cwd fallback should locate packs/core");
         assert!(cwd_warning.is_none());
         assert_eq!(cwd_reg.pack_dir(), Some(dev_pack.as_path()));
@@ -753,14 +895,98 @@ ao_map = "textures/rock_ao.png"
         let corrupt_pack = corrupt_repo.join("packs").join("core");
         fs::create_dir_all(&corrupt_pack).unwrap();
         fs::write(corrupt_pack.join("pack.toml"), "broken = [toml").unwrap();
-        let err = load_base_content_from(None, Some(&corrupt_exe), Some(&dev_repo))
+        let err = load_base_content_from(None, Ok(&corrupt_exe), Some(&dev_repo), &[])
             .expect_err("corrupt discovered pack must fail instead of falling back");
         assert!(!err.is_empty());
 
-        // 8. 显式 --pack 为空/空白/缺失/损坏均直接报错，绝不静默回退。
-        assert!(load_base_content_from(Some(Path::new("")), None, None).is_err());
-        assert!(load_base_content_from(Some(Path::new("   ")), None, None).is_err());
-        assert!(load_base_content_from(Some(&temp.0.join("missing_pack")), None, None).is_err());
-        assert!(load_base_content_from(Some(&corrupt_pack), None, None).is_err());
+        // 8. 显式 --pack 为空/空白/缺失/损坏均直接报错，绝不静默回退（且不依赖 current_exe）。
+        assert!(load_base_content_from(Some(Path::new("")), Err("no exe"), None, &[]).is_err());
+        assert!(load_base_content_from(Some(Path::new("   ")), Err("no exe"), None, &[]).is_err());
+        assert!(
+            load_base_content_from(Some(&temp.0.join("missing_pack")), Err("no exe"), None, &[])
+                .is_err()
+        );
+        assert!(load_base_content_from(Some(&corrupt_pack), Err("no exe"), None, &[]).is_err());
+        let (explicit_reg, explicit_warn) =
+            load_base_content_from(Some(&dev_pack), Err("no exe"), None, &[])
+                .expect("explicit --pack must succeed even when current_exe fails");
+        assert!(explicit_warn.is_none());
+        assert_eq!(explicit_reg.pack_dir(), Some(dev_pack.as_path()));
+
+        // 9. 未传 --pack 且 current_exe() 失败时必须明确报错退出，绝不静默回退内嵌包。
+        let exe_err = load_base_content_from(
+            None,
+            Err("simulated current_exe failure"),
+            Some(&dev_repo),
+            &[],
+        )
+        .expect_err("current_exe failure must propagate as error");
+        assert!(exe_err.contains("simulated current_exe failure"));
+    }
+
+    #[test]
+    fn core_pack_discovery_excludes_player_data_root_and_avoids_non_target_ancestor_walk() {
+        let temp = TempDir::new("pack_scope_guard");
+        let empty_cwd = temp.0.join("empty_cwd");
+        fs::create_dir_all(&empty_cwd).unwrap();
+
+        // 1. Linux $HOME/.local/bin/verdantor 不得把玩家可写 $HOME/.local/share/verdantor/packs/core 误作只读内置包。
+        let fake_home = temp.0.join("home");
+        let local_bin_exe = fake_home.join(".local").join("bin").join("verdantor");
+        let player_data_root = fake_home.join(".local").join("share").join("verdantor");
+        let player_packs_dir = player_data_root.join("packs");
+        let player_core_pack = player_packs_dir.join("core");
+        write_minimal_textured_pack(&player_core_pack);
+        let linux_env = DataDirEnv {
+            home: Some(fake_home.as_os_str().to_os_string()),
+            ..DataDirEnv::default()
+        };
+        let excluded_linux = excluded_player_packs_dirs(DataDirPlatform::Linux, &linux_env, None);
+        assert!(excluded_linux.contains(&player_packs_dir));
+        let candidates = core_pack_candidates(
+            Some(&local_bin_exe),
+            Some(&player_core_pack),
+            &excluded_linux,
+        );
+        assert!(
+            !candidates
+                .iter()
+                .any(|c| path_is_within(c, &player_packs_dir)),
+            "candidates must exclude player data root packs/: {candidates:?}"
+        );
+        // 即使玩家可写数据根内存在 packs/core，自动探测也必须跳过并回落内嵌包（绝不误读）。
+        let (builtin, warning) = load_base_content_from(
+            None,
+            Ok(&local_bin_exe),
+            Some(&player_data_root),
+            &excluded_linux,
+        )
+        .expect("player data root packs/core must be excluded rather than loaded");
+        assert!(warning.is_some());
+        assert_eq!(builtin.pack_dir(), None);
+
+        // 2. 非 Cargo `target/` 目录布局不得无条件上溯祖先目录，而应正确回落 <cwd>/packs/core。
+        let custom_root = temp.0.join("workspace_like");
+        let unrelated_ancestor_pack = custom_root.join("packs").join("core");
+        write_minimal_textured_pack(&unrelated_ancestor_pack);
+        let nested_non_target_exe = custom_root
+            .join("custom_out")
+            .join("bin")
+            .join("verdantor.exe");
+        let cwd_repo = temp.0.join("cwd_repo");
+        let cwd_pack = cwd_repo.join("packs").join("core");
+        write_minimal_textured_pack(&cwd_pack);
+        let (reg, warning) =
+            load_base_content_from(None, Ok(&nested_non_target_exe), Some(&cwd_repo), &[])
+                .expect("non-target exe layout must fall back to cwd/packs/core");
+        assert!(warning.is_none());
+        assert_eq!(reg.pack_dir(), Some(cwd_pack.as_path()));
+
+        // 若 CWD 为空且不在 `target/` 下，也不得误命中任意上层祖先里的 packs/core。
+        let (builtin_non_target, non_target_warn) =
+            load_base_content_from(None, Ok(&nested_non_target_exe), Some(&empty_cwd), &[])
+                .expect("non-target exe layout with empty cwd must not walk arbitrary ancestors");
+        assert!(non_target_warn.is_some());
+        assert_eq!(builtin_non_target.pack_dir(), None);
     }
 }

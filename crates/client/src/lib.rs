@@ -20,6 +20,7 @@ mod title;
 mod world_sync;
 
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::num::NonZero;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,7 +42,7 @@ use crate::bench::{
 use crate::camera::{
     CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
 };
-use crate::data_paths::{LocalDataPaths, load_base_content};
+use crate::data_paths::{LocalDataPaths, is_blank_os, load_base_content};
 use crate::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use crate::diagnostics::{
     DiagnosticsPlugin, ReproPose, default_world_seed, install_panic_diagnostic_hook,
@@ -98,13 +99,36 @@ struct CliOptions {
 }
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
-    parse_args_from(env::args().skip(1))
+    parse_args_from(env::args_os().skip(1))
+}
+
+fn require_utf8_arg<'a>(flag: &str, raw: &'a OsStr) -> Result<&'a str, String> {
+    raw.to_str()
+        .ok_or_else(|| format!("{flag} 参数包含非 UTF-8 字符"))
+}
+
+fn require_non_blank_path_arg(flag: &str, raw: OsString) -> Result<PathBuf, String> {
+    if is_blank_os(&raw) {
+        return Err(format!("{flag} 不能为空或纯空白路径"));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn next_utf8_arg(
+    args: &mut impl Iterator<Item = OsString>,
+    flag: &str,
+    missing_msg: &str,
+) -> Result<String, String> {
+    let Some(val) = args.next() else {
+        return Err(missing_msg.to_owned());
+    };
+    require_utf8_arg(flag, &val).map(str::to_owned)
 }
 
 fn parse_args_from<I, S>(args: I) -> Result<Option<CliOptions>, String>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: Into<OsString>,
 {
     let mut radius_chunks = 8_i64;
     let mut lod_max = None;
@@ -137,9 +161,14 @@ where
     let mut seed = None;
     let mut repro_pose = None;
 
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().map(Into::into);
     while let Some(raw) = args.next() {
-        let arg = raw.as_ref();
+        let Some(arg) = raw.to_str() else {
+            return Err(format!(
+                "未知参数 '{}'，使用 --help 查看说明",
+                raw.to_string_lossy()
+            ));
+        };
         match arg {
             "--help" | "-h" => {
                 println!(
@@ -178,25 +207,23 @@ where
                 let Some(val) = args.next() else {
                     return Err("--data-dir 缺少目录路径参数".to_owned());
                 };
-                if val.as_ref().trim().is_empty() {
-                    return Err("--data-dir 不能为空或纯空白路径".to_owned());
-                }
-                data_dir = Some(PathBuf::from(val.as_ref()));
+                data_dir = Some(require_non_blank_path_arg("--data-dir", val)?);
             }
             "--pack" => {
                 let Some(val) = args.next() else {
                     return Err("--pack 缺少内容包目录路径参数".to_owned());
                 };
-                pack_dir = Some(PathBuf::from(val.as_ref()));
+                pack_dir = Some(require_non_blank_path_arg("--pack", val)?);
             }
             "--texture-size" => {
-                let Some(val) = args.next() else {
-                    return Err("--texture-size 缺少像素尺寸参数".to_owned());
-                };
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--texture-size",
+                    "--texture-size 缺少像素尺寸参数",
+                )?;
                 let parsed: u32 = val
-                    .as_ref()
                     .parse()
-                    .map_err(|e| format!("--texture-size 参数 '{}' 无效: {e}", val.as_ref()))?;
+                    .map_err(|e| format!("--texture-size 参数 '{val}' 无效: {e}"))?;
                 if parsed == 0 || parsed > 4096 {
                     return Err("--texture-size 必须在 1..=4096 之间".to_owned());
                 }
@@ -206,10 +233,12 @@ where
                 no_hud = true;
             }
             "--vsync" => {
-                let Some(val) = args.next() else {
-                    return Err("--vsync 缺少开关参数（应为 on 或 off）".to_owned());
-                };
-                let enabled = match val.as_ref() {
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--vsync",
+                    "--vsync 缺少开关参数（应为 on 或 off）",
+                )?;
+                let enabled = match val.as_str() {
                     "on" => true,
                     "off" => false,
                     other => {
@@ -222,80 +251,87 @@ where
                 vsync = Some(enabled);
             }
             "--max-fps" => {
-                let Some(val) = args.next() else {
-                    return Err(
-                        "--max-fps 缺少帧率上限参数（应为 off/unlimited 或 15..=1000）".to_owned(),
-                    );
-                };
-                let parsed = parse_max_fps_arg(val.as_ref())?;
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--max-fps",
+                    "--max-fps 缺少帧率上限参数（应为 off/unlimited 或 15..=1000）",
+                )?;
+                let parsed = parse_max_fps_arg(&val)?;
                 if parsed.is_capped() {
                     saw_capped_max_fps = true;
                 }
                 max_fps = Some(parsed);
             }
             "--resolution" => {
-                let Some(val) = args.next() else {
-                    return Err(
-                        "--resolution 缺少分辨率参数（应为 <W>x<H>，例如 1920x1080）".to_owned(),
-                    );
-                };
-                resolution = Some(parse_resolution_arg(val.as_ref())?);
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--resolution",
+                    "--resolution 缺少分辨率参数（应为 <W>x<H>，例如 1920x1080）",
+                )?;
+                resolution = Some(parse_resolution_arg(&val)?);
             }
             "--render-scale" => {
-                let Some(val) = args.next() else {
-                    return Err("--render-scale 缺少缩放参数（应为 50、75、85 或 100）".to_owned());
-                };
-                render_scale = Some(parse_render_scale_arg(val.as_ref())?);
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--render-scale",
+                    "--render-scale 缺少缩放参数（应为 50、75、85 或 100）",
+                )?;
+                render_scale = Some(parse_render_scale_arg(&val)?);
             }
             "--aa" => {
-                let Some(val) = args.next() else {
-                    return Err("--aa 缺少抗锯齿参数（应为 off、2x 或 4x）".to_owned());
-                };
-                anti_aliasing = Some(parse_anti_aliasing_arg(val.as_ref())?);
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--aa",
+                    "--aa 缺少抗锯齿参数（应为 off、2x 或 4x）",
+                )?;
+                anti_aliasing = Some(parse_anti_aliasing_arg(&val)?);
             }
             "--seed" => {
-                let Some(val) = args.next() else {
-                    return Err("--seed 缺少世界种子参数".to_owned());
-                };
-                seed = Some(parse_cli_seed_arg(val.as_ref())?);
+                let val = next_utf8_arg(&mut args, "--seed", "--seed 缺少世界种子参数")?;
+                seed = Some(parse_cli_seed_arg(&val)?);
             }
             "--repro-pose" => {
-                let Some(val) = args.next() else {
-                    return Err("--repro-pose 缺少位姿参数（应为 x,y,z,yaw,pitch）".to_owned());
-                };
-                repro_pose = Some(parse_repro_pose_arg(val.as_ref())?);
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--repro-pose",
+                    "--repro-pose 缺少位姿参数（应为 x,y,z,yaw,pitch）",
+                )?;
+                repro_pose = Some(parse_repro_pose_arg(&val)?);
             }
             "--bench-scene" => {
                 bench_scene = true;
             }
             "--bench-suite" => {
-                let Some(val) = args.next() else {
-                    return Err(
-                        "--bench-suite 缺少参数（可选: render, streaming, edit, persist, full）"
-                            .to_owned(),
-                    );
-                };
-                bench_suite = Some(BenchSuite::parse_cli(val.as_ref())?);
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--bench-suite",
+                    "--bench-suite 缺少参数（可选: render, streaming, edit, persist, full）",
+                )?;
+                bench_suite = Some(BenchSuite::parse_cli(&val)?);
             }
             "--bench-stages" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-stages 缺少逗号分隔的阶段列表参数".to_owned());
-                };
-                bench_stages = Some(parse_bench_stages_cli(val.as_ref())?);
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--bench-stages",
+                    "--bench-stages 缺少逗号分隔的阶段列表参数",
+                )?;
+                bench_stages = Some(parse_bench_stages_cli(&val)?);
             }
             "--bench-out" => {
                 let Some(val) = args.next() else {
                     return Err("--bench-out 缺少文件路径参数".to_owned());
                 };
-                bench_out = Some(PathBuf::from(val.as_ref()));
+                bench_out = Some(PathBuf::from(val));
             }
             "--bench-warmup-secs" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-warmup-secs 缺少数值参数".to_owned());
-                };
-                let parsed: f64 = val.as_ref().parse().map_err(|e| {
-                    format!("--bench-warmup-secs 参数 '{}' 无效: {e}", val.as_ref())
-                })?;
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--bench-warmup-secs",
+                    "--bench-warmup-secs 缺少数值参数",
+                )?;
+                let parsed: f64 = val
+                    .parse()
+                    .map_err(|e| format!("--bench-warmup-secs 参数 '{val}' 无效: {e}"))?;
                 if !parsed.is_finite() || parsed < WARMUP_DEFAULT_SECS {
                     return Err(format!(
                         "--bench-warmup-secs 必须 >= {WARMUP_DEFAULT_SECS:.1}s（single_strict 仅允许延长预热时长，禁止低于质量下限）"
@@ -304,12 +340,14 @@ where
                 bench_warmup_secs = Some(parsed);
             }
             "--bench-steady-secs" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-steady-secs 缺少数值参数".to_owned());
-                };
-                let parsed: f64 = val.as_ref().parse().map_err(|e| {
-                    format!("--bench-steady-secs 参数 '{}' 无效: {e}", val.as_ref())
-                })?;
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--bench-steady-secs",
+                    "--bench-steady-secs 缺少数值参数",
+                )?;
+                let parsed: f64 = val
+                    .parse()
+                    .map_err(|e| format!("--bench-steady-secs 参数 '{val}' 无效: {e}"))?;
                 if !parsed.is_finite() || parsed < STEADY_DEFAULT_SECS {
                     return Err(format!(
                         "--bench-steady-secs 必须 >= {STEADY_DEFAULT_SECS:.1}s（single_strict 仅允许延长稳态时长，禁止低于质量下限）"
@@ -318,34 +356,40 @@ where
                 bench_steady_secs = Some(parsed);
             }
             "--bench-timeout-secs" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-timeout-secs 缺少数值参数".to_owned());
-                };
-                let parsed: f64 = val.as_ref().parse().map_err(|e| {
-                    format!("--bench-timeout-secs 参数 '{}' 无效: {e}", val.as_ref())
-                })?;
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--bench-timeout-secs",
+                    "--bench-timeout-secs 缺少数值参数",
+                )?;
+                let parsed: f64 = val
+                    .parse()
+                    .map_err(|e| format!("--bench-timeout-secs 参数 '{val}' 无效: {e}"))?;
                 if !parsed.is_finite() || parsed <= 0.0 {
                     return Err("--bench-timeout-secs 必须为正数".to_owned());
                 }
                 bench_timeout_secs = Some(parsed);
             }
             "--bench-expected-res" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-expected-res 缺少分辨率参数（应为 <W>x<H>）".to_owned());
-                };
-                bench_expected_res = Some(parse_resolution_arg(val.as_ref())?);
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--bench-expected-res",
+                    "--bench-expected-res 缺少分辨率参数（应为 <W>x<H>）",
+                )?;
+                bench_expected_res = Some(parse_resolution_arg(&val)?);
             }
             "--bench-artifact-id" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-artifact-id 缺少标识参数".to_owned());
-                };
-                bench_artifact_id = Some(val.as_ref().to_owned());
+                bench_artifact_id = Some(next_utf8_arg(
+                    &mut args,
+                    "--bench-artifact-id",
+                    "--bench-artifact-id 缺少标识参数",
+                )?);
             }
             "--bench-runner-id" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-runner-id 缺少标识参数".to_owned());
-                };
-                bench_runner_id = Some(val.as_ref().to_owned());
+                bench_runner_id = Some(next_utf8_arg(
+                    &mut args,
+                    "--bench-runner-id",
+                    "--bench-runner-id 缺少标识参数",
+                )?);
             }
             "--bench-max-throughput" => {
                 bench_max_throughput = true;
@@ -357,36 +401,32 @@ where
                 bench_persist = true;
             }
             "--radius" => {
-                let Some(val) = args.next() else {
-                    return Err("--radius 缺少数值参数".to_owned());
-                };
+                let val = next_utf8_arg(&mut args, "--radius", "--radius 缺少数值参数")?;
                 let parsed: i64 = val
-                    .as_ref()
                     .parse()
-                    .map_err(|e| format!("--radius 参数 '{}' 无效: {e}", val.as_ref()))?;
+                    .map_err(|e| format!("--radius 参数 '{val}' 无效: {e}"))?;
                 if parsed < 1 {
                     return Err("--radius 必须 >= 1".to_owned());
                 }
                 radius_chunks = parsed;
             }
             "--lod-max" => {
-                let Some(val) = args.next() else {
-                    return Err("--lod-max 缺少数值参数".to_owned());
-                };
+                let val = next_utf8_arg(&mut args, "--lod-max", "--lod-max 缺少数值参数")?;
                 let parsed: u8 = val
-                    .as_ref()
                     .parse()
-                    .map_err(|e| format!("--lod-max 参数 '{}' 无效: {e}", val.as_ref()))?;
+                    .map_err(|e| format!("--lod-max 参数 '{val}' 无效: {e}"))?;
                 if parsed > MAX_LOD_LEVEL {
                     return Err(format!("--lod-max 必须在 0..={MAX_LOD_LEVEL} 之间"));
                 }
                 lod_max = Some(parsed);
             }
             "--lod-quality" => {
-                let Some(val) = args.next() else {
-                    return Err("--lod-quality 缺少档位参数（应为 low / med / high）".to_owned());
-                };
-                lod_quality = Some(match val.as_ref() {
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--lod-quality",
+                    "--lod-quality 缺少档位参数（应为 low / med / high）",
+                )?;
+                lod_quality = Some(match val.as_str() {
                     "low" => LodQuality::Low,
                     "med" | "medium" => LodQuality::Medium,
                     "high" => LodQuality::High,
@@ -398,13 +438,10 @@ where
                 });
             }
             "--speed" => {
-                let Some(val) = args.next() else {
-                    return Err("--speed 缺少数值参数".to_owned());
-                };
+                let val = next_utf8_arg(&mut args, "--speed", "--speed 缺少数值参数")?;
                 let parsed: f32 = val
-                    .as_ref()
                     .parse()
-                    .map_err(|e| format!("--speed 参数 '{}' 无效: {e}", val.as_ref()))?;
+                    .map_err(|e| format!("--speed 参数 '{val}' 无效: {e}"))?;
                 if !parsed.is_finite() || parsed <= 0.0 {
                     return Err("--speed 必须为正数".to_owned());
                 }
@@ -697,13 +734,14 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let (base_registry, content_warning) = match load_base_content(opts.pack_dir.as_deref()) {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (base_registry, content_warning) =
+        match load_base_content(opts.pack_dir.as_deref(), opts.data_dir.as_deref()) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let content = Arc::new(base_registry.clone());
     let bench_plan = resolve_bench_plan(&opts);
@@ -1792,5 +1830,44 @@ mod tests {
             c.as_os_str() == std::ffi::OsStr::new("custom_data_root")
                 || c.as_os_str() == std::ffi::OsStr::new("saves")
         }));
+    }
+
+    #[test]
+    fn non_utf8_path_cli_args_preserve_exact_os_strings_and_reject_non_utf8_text_flags() {
+        #[cfg(windows)]
+        fn make_non_utf8(tag: u16) -> OsString {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[b'x' as u16, 0xD800, tag])
+        }
+        #[cfg(unix)]
+        fn make_non_utf8(tag: u8) -> OsString {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![b'x', 0xFF, tag])
+        }
+
+        #[cfg(any(windows, unix))]
+        {
+            let non_utf8_data = make_non_utf8(1);
+            let non_utf8_pack = make_non_utf8(2);
+            let non_utf8_out = make_non_utf8(3);
+            let parsed = parse_args_from([
+                OsString::from("--data-dir"),
+                non_utf8_data.clone(),
+                OsString::from("--pack"),
+                non_utf8_pack.clone(),
+                OsString::from("--bench-scene"),
+                OsString::from("--bench-out"),
+                non_utf8_out.clone(),
+            ])
+            .expect("non-UTF-8 path args must parse without panic")
+            .expect("should not exit on help");
+            assert_eq!(parsed.data_dir, Some(PathBuf::from(non_utf8_data)));
+            assert_eq!(parsed.pack_dir, Some(PathBuf::from(non_utf8_pack)));
+            assert_eq!(parsed.bench_out, Some(PathBuf::from(non_utf8_out)));
+
+            assert!(parse_args_from([OsString::from("--pack"), OsString::from("  ")]).is_err());
+            assert!(parse_args_from([OsString::from("--radius"), make_non_utf8(4)]).is_err());
+            assert!(parse_args_from([make_non_utf8(5)]).is_err());
+        }
     }
 }

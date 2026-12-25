@@ -93,7 +93,7 @@ const TRACE_MAX_SAMPLES: usize = 3_600;
 const TOAST_DURATION: Duration = Duration::from_millis(3500);
 const CRASH_CTX_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
-static CRASH_CONTEXT: OnceLock<Arc<Mutex<CrashContext>>> = OnceLock::new();
+static CRASH_CONTEXT: OnceLock<Arc<Mutex<CrashState>>> = OnceLock::new();
 static NEXT_EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// CLI `--repro-pose <x,y,z,yaw,pitch>` 解析后的可复现相机位姿。
@@ -1299,6 +1299,12 @@ fn percentile(sorted: &[f32], q: f32) -> f32 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+#[derive(Debug, Default)]
+struct CrashState {
+    target_dir: Option<PathBuf>,
+    context: CrashContext,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(crate = "world::serde")]
 struct CrashContext {
@@ -1316,6 +1322,46 @@ struct CrashContext {
     p50_ms: f32,
     p99_ms: f32,
     repro_command: String,
+}
+
+fn configure_crash_state(state: &mut CrashState, data_paths: Option<&LocalDataPaths>) {
+    state.target_dir = data_paths.map(LocalDataPaths::diagnostics_dir);
+    state.context.diagnostics_dir = if state.target_dir.is_some() {
+        "diagnostics".to_owned()
+    } else {
+        String::new()
+    };
+}
+
+fn serialize_crash_report(
+    stamp: ExportStamp,
+    panic_message: String,
+    panic_location: String,
+    context: &CrashContext,
+) -> Result<String, toml::ser::Error> {
+    #[derive(Serialize)]
+    #[serde(crate = "world::serde")]
+    struct CrashReport<'a> {
+        schema_version: u32,
+        timestamp_unix_secs: u64,
+        version: &'static str,
+        os: &'static str,
+        arch: &'static str,
+        panic_message: String,
+        panic_location: String,
+        context: &'a CrashContext,
+    }
+    let report = CrashReport {
+        schema_version: 1,
+        timestamp_unix_secs: stamp.unix_secs,
+        version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        panic_message,
+        panic_location,
+        context,
+    };
+    toml::to_string_pretty(&report)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1568,64 +1614,39 @@ pub(crate) fn format_repro_command(
 }
 
 /// 安装进程级 Panic 诊断钩子：已配置路径契约时在 `diagnostics_dir()/crash-<ts>.toml` 留档；
+/// 内部以原始 `PathBuf` 保存落盘目录（保真非 UTF-8 OS 路径），可分享 TOML 仅写入脱敏逻辑目录 `"diagnostics"`。
 /// 未配置（如默认隔离的基准模式）时清空目标目录并跳过写盘，绝不回退 `./saves`。
 pub(crate) fn install_panic_diagnostic_hook(data_paths: Option<&LocalDataPaths>) {
-    let diag_dir = data_paths.map(LocalDataPaths::diagnostics_dir);
-    let ctx = CRASH_CONTEXT.get_or_init(|| Arc::new(Mutex::new(CrashContext::default())));
-    if let Ok(mut guard) = ctx.lock() {
-        guard.diagnostics_dir =
-            diag_dir.map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
+    let state = CRASH_CONTEXT.get_or_init(|| Arc::new(Mutex::new(CrashState::default())));
+    if let Ok(mut guard) = state.lock() {
+        configure_crash_state(&mut guard, data_paths);
     }
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Some(shared) = CRASH_CONTEXT.get()
-                && let Ok(ctx) = shared.lock()
-                && !ctx.diagnostics_dir.is_empty()
+                && let Ok(state) = shared.lock()
+                && let Some(dir) = state.target_dir.as_deref()
+                && fs::create_dir_all(dir).is_ok()
             {
-                let dir = PathBuf::from(&ctx.diagnostics_dir);
-                if fs::create_dir_all(&dir).is_ok() {
-                    let stamp = ExportStamp::next();
-                    let path = dir.join(format!("crash-{}.toml", stamp.tag()));
-                    let location = info.location().map_or_else(
-                        || "unknown".to_owned(),
-                        |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
-                    );
-                    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-                        (*s).to_owned()
-                    } else if let Some(s) = info.payload().downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "non-string panic payload".to_owned()
-                    };
-                    #[derive(Serialize)]
-                    #[serde(crate = "world::serde")]
-                    struct CrashReport<'a> {
-                        schema_version: u32,
-                        timestamp_unix_secs: u64,
-                        version: &'static str,
-                        os: &'static str,
-                        arch: &'static str,
-                        panic_message: String,
-                        panic_location: String,
-                        context: &'a CrashContext,
-                    }
-                    let report = CrashReport {
-                        schema_version: 1,
-                        timestamp_unix_secs: stamp.unix_secs,
-                        version: env!("CARGO_PKG_VERSION"),
-                        os: std::env::consts::OS,
-                        arch: std::env::consts::ARCH,
-                        panic_message: payload,
-                        panic_location: location,
-                        context: &ctx,
-                    };
-                    if let Ok(body) = toml::to_string_pretty(&report)
-                        && fs::write(&path, body).is_ok()
-                    {
-                        eprintln!("[Verdantor] Crash diagnostic saved: {}", path.display());
-                    }
+                let stamp = ExportStamp::next();
+                let path = dir.join(format!("crash-{}.toml", stamp.tag()));
+                let location = info.location().map_or_else(
+                    || "unknown".to_owned(),
+                    |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+                );
+                let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "non-string panic payload".to_owned()
+                };
+                if let Ok(body) = serialize_crash_report(stamp, payload, location, &state.context)
+                    && fs::write(&path, body).is_ok()
+                {
+                    eprintln!("[Verdantor] Crash diagnostic saved: {}", path.display());
                 }
             }
         }));

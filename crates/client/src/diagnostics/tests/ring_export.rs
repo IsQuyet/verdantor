@@ -674,3 +674,62 @@ fn no_hud_ring_buffer_and_f10_track_live_resident_bytes_and_ignore_f9_same_frame
         "F9+F10 同帧快照必须回退至真实 10 MiB 驻留值:\n{raw_toml}"
     );
 }
+
+#[test]
+fn crash_state_preserves_non_utf8_target_dir_and_redacts_report_diagnostics_dir() {
+    #[cfg(windows)]
+    let raw_root = {
+        use std::os::windows::ffi::OsStringExt;
+        // 含孤立 UTF-16 代理项 0xD800 的合法 Windows 非 UTF-8 路径。
+        PathBuf::from(std::ffi::OsString::from_wide(&[
+            b'C' as u16,
+            b':' as u16,
+            b'\\' as u16,
+            b'p' as u16,
+            0xD800,
+            b'd' as u16,
+        ]))
+    };
+    #[cfg(unix)]
+    let raw_root = {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/verdantor-\xff-data".to_vec(),
+        ))
+    };
+    #[cfg(not(any(windows, unix)))]
+    let raw_root = PathBuf::from("verdantor-data-root");
+
+    let paths = LocalDataPaths::from_root(raw_root.clone());
+    let mut state = CrashState::default();
+    configure_crash_state(&mut state, Some(&paths));
+
+    assert_eq!(
+        state.target_dir.as_deref(),
+        Some(paths.diagnostics_dir().as_path())
+    );
+    assert_eq!(state.context.diagnostics_dir, "diagnostics");
+
+    let toml_text = serialize_crash_report(
+        ExportStamp {
+            unix_secs: 1_700_000_000,
+            unix_millis: 1_700_000_000_000,
+            seq: 1,
+        },
+        "boom".to_owned(),
+        "test.rs:1:1".to_owned(),
+        &state.context,
+    )
+    .expect("serialize crash report");
+    let parsed: toml::Value = toml::from_str(&toml_text).expect("parse crash report");
+    assert_eq!(
+        parsed["context"]["diagnostics_dir"].as_str(),
+        Some("diagnostics")
+    );
+    assert!(!toml_text.contains("verdantor-"));
+    assert!(!toml_text.contains("C:\\p"));
+
+    configure_crash_state(&mut state, None);
+    assert!(state.target_dir.is_none());
+    assert!(state.context.diagnostics_dir.is_empty());
+}
