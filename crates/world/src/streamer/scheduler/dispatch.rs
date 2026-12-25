@@ -129,7 +129,7 @@ impl WorldStreamer {
                         return;
                     }
                     // 在途期间已切回完整权威域（如进入近身域、出现物理需求或发生编辑），立刻转调度 Full L0 构网。
-                    self.schedule_l0_mesh(coord, self.physics_l0_demand.contains_key(&coord));
+                    self.schedule_l0_mesh(coord, self.physics.has_demand(coord));
                     return;
                 }
 
@@ -141,7 +141,7 @@ impl WorldStreamer {
                     ),
                 };
                 let need_visual = self.lod_tree.contains_l0(coord);
-                let need_physics = self.physics_l0_demand.contains_key(&coord);
+                let need_physics = self.physics.has_demand(coord);
                 if !need_visual && !need_physics {
                     // 消费者均已释放：不安装槽位或碰撞体，仅当该在途结果仍严格匹配当前权威完整印记时顺带入 LRU 缓存。
                     if !fault_degraded
@@ -171,7 +171,7 @@ impl WorldStreamer {
                         self.cleanup_faulted_physics_demand(coord);
                     }
                     let still_phys =
-                        !current_fault_degraded && self.physics_l0_demand.contains_key(&coord);
+                        !current_fault_degraded && self.physics.has_demand(coord);
                     if !still_phys
                         && need_visual
                         && (self.is_l0_deep_interior_pruned(coord)
@@ -435,7 +435,7 @@ impl WorldStreamer {
             .in_flight_mesh
             .iter()
             .filter(|(coord, meta)| {
-                meta.physics_producer || self.physics_l0_demand.contains_key(coord)
+                meta.physics_producer || self.physics.has_demand(**coord)
             })
             .count();
         let physics_mesh_budget = self
@@ -446,7 +446,7 @@ impl WorldStreamer {
         let has_ready_physics = self
             .ready_mesh
             .iter()
-            .any(|coord| self.physics_l0_demand.contains_key(coord));
+            .any(|&coord| self.physics.has_demand(coord));
         if (visual_mesh_slots == 0 && (!has_ready_physics || physics_mesh_budget == 0))
             || (self.ready_mesh.is_empty() && self.pending_lod.is_empty())
         {
@@ -481,8 +481,8 @@ impl WorldStreamer {
                 .copied()
                 .map(|coord| {
                     (
-                        self.physics_l0_demand.contains_key(&coord)
-                            || self.priority_l0_mesh.contains(&coord),
+                        self.physics.has_demand(coord)
+                            || self.physics.is_priority_mesh(coord),
                         distance_sq(center, coord),
                         coord,
                     )
@@ -495,7 +495,7 @@ impl WorldStreamer {
             for (_, _, coord) in ready {
                 let lod = LodCoord::l0(coord);
                 let need_visual = self.lod_tree.contains_l0(coord);
-                let need_physics = self.physics_l0_demand.contains_key(&coord);
+                let need_physics = self.physics.has_demand(coord);
                 if (!need_visual && !need_physics) || self.is_chunk_faulted(coord) {
                     self.cancel_l0_mesh(coord);
                     continue;
@@ -600,9 +600,8 @@ impl WorldStreamer {
                 if !fault_degraded {
                     if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
                         self.cancel_l0_mesh(coord);
-                        let prev_visual_same = self.l0_geometries.get(&coord).is_some_and(|s| {
-                            s.visual_held && s.stamp == stamp && Arc::ptr_eq(&s.geometry, &geom)
-                        });
+                        let prev_visual_same =
+                            self.physics.slot_is_visual_same(coord, stamp, &geom);
                         self.install_complete_l0_slot(
                             coord,
                             &geom,

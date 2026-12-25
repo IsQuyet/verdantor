@@ -142,7 +142,7 @@ impl WorldStreamer {
         if self.in_flight_mesh.contains_key(&coord) || self.is_chunk_faulted(coord) {
             return false;
         }
-        if !self.lod_tree.contains_l0(coord) && !self.physics_l0_demand.contains_key(&coord) {
+        if !self.lod_tree.contains_l0(coord) && !self.physics.has_demand(coord) {
             return false;
         }
         for dz in -1_i64..=1 {
@@ -235,7 +235,7 @@ impl WorldStreamer {
             return false;
         }
         if high_priority {
-            self.priority_l0_mesh.insert(coord);
+            self.physics.mark_priority_mesh(coord);
         }
         let need_sort = self.register_l0_closure(coord, high_priority);
         if self.is_ready_to_mesh(coord) {
@@ -257,7 +257,7 @@ impl WorldStreamer {
     pub(in crate::streamer) fn cancel_l0_mesh(&mut self, coord: ChunkCoord) {
         self.needs_mesh.remove(&coord);
         self.ready_mesh.remove(&coord);
-        self.priority_l0_mesh.remove(&coord);
+        self.physics.clear_priority_mesh(coord);
         self.unregister_l0_closure(coord);
     }
 
@@ -351,31 +351,23 @@ impl WorldStreamer {
                 }
                 DeliveryKey::L0Full { input_rev } => {
                     let expected = L0GeometryStamp::new(input_rev);
-                    let slot_state = self.l0_geometries.get(&coord).map(|slot| {
-                        (
-                            slot.visual_held,
-                            slot.stamp == expected,
-                            Arc::clone(&slot.geometry),
-                            slot.stamp,
-                        )
-                    });
+                    let slot_state = self
+                        .physics
+                        .slot_clone_if_stamp(coord, expected)
+                        .map(|(geom, visual_held, _)| (visual_held, geom));
                     match slot_state {
-                        Some((true, true, _, _))
-                            if self.is_delivered_or_staged_matching(lod, target) => {}
-                        Some((_, true, geom, stamp)) => {
+                        Some((true, _)) if self.is_delivered_or_staged_matching(lod, target) => {}
+                        Some((_, geom)) => {
                             self.cancel_l0_mesh(coord);
                             self.in_flight_mesh.remove(&coord);
-                            let phys_held = self.physics_l0_demand.contains_key(&coord);
-                            self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
+                            let phys_held = self.physics.has_demand(coord);
+                            self.install_complete_l0_slot(coord, &geom, expected, true, phys_held);
                             self.stage_node(lod, target, geom);
                         }
-                        _ => {
+                        None => {
                             if !self.is_in_flight_key_current(lod) {
                                 self.in_flight_mesh.remove(&coord);
-                                self.schedule_l0_mesh(
-                                    coord,
-                                    self.physics_l0_demand.contains_key(&coord),
-                                );
+                                self.schedule_l0_mesh(coord, self.physics.has_demand(coord));
                             }
                         }
                     }

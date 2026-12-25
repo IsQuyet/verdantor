@@ -2,6 +2,7 @@ mod delivery_key;
 mod edits;
 mod lighting_state;
 mod physics;
+mod physics_retention;
 mod scheduler;
 mod transition;
 
@@ -23,6 +24,7 @@ use voxel::{
 use self::{
     delivery_key::{DeliveredNode, DeliveryKey, StagedNode},
     lighting_state::{LightingScheduler, SkyOcclusionContext},
+    physics_retention::PhysicsRetention,
     scheduler::PendingLodQueue,
     transition::TransitionDirtyState,
 };
@@ -33,9 +35,7 @@ use crate::{
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::LodOverlay,
     lod_tree::{FastHashMap, LodQuality, LodTree, LodViewParams, RegionClass, RootGridBounds},
-    mesh_cache::{
-        DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, L0GeometryStamp, MeshLruCache,
-    },
+    mesh_cache::{DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, MeshLruCache},
     storage::{StorageStats, WorldStorage},
     worldgen::{MacroShellClass, TerrainFieldMode, TerrainGenerator, WorldgenScratch},
 };
@@ -346,16 +346,6 @@ struct ReadySyncL0Neighborhood {
     neighbor_faulted: bool,
 }
 
-/// 单个 `L0` 区块的跨消费者共享几何槽位（仅存放完整 `3×3×3` 健康邻域认证通过的有效 `Arc<SurfaceGeometry>`，
-/// 与 `WorldCollider` 严格 1:1 对齐；故障降级视觉绝不进入本表）。
-#[derive(Debug, Clone)]
-struct L0GeometrySlot {
-    geometry: Arc<SurfaceGeometry>,
-    stamp: L0GeometryStamp,
-    visual_held: bool,
-    physics_held: bool,
-}
-
 #[cfg(test)]
 struct L0MeshPauseState {
     spawned: usize,
@@ -644,16 +634,7 @@ pub struct WorldStreamer {
     /// 仅稀疏记录影响表面几何的权威体素输入版本号（未修改基线块隐式为 `0`，零内存开销）。
     surface_input_revs: HashMap<ChunkCoord, u64>,
     next_surface_input_rev: u64,
-    /// 物理/交互消费者当前保活（含异步单飞等待中）的 `L0` 几何需求位图（`G` 的物理分量；按消费者位独立保活/释放）。
-    physics_l0_demand: HashMap<ChunkCoord, u8>,
-    /// 步行移动扫掠消费者当前活跃保活的 `L0` 区块集合（离开扫掠范围即刻释放，绝不退化为常驻球）。
-    walk_l0_demand: HashSet<ChunkCoord>,
-    /// 瞄准射线消费者当前活跃保活的 `L0` 区块集合（离开射线范围即刻释放，与步行需求互不覆盖）。
-    raycast_l0_demand: HashSet<ChunkCoord>,
-    /// 高优先级 `L0` 构网目标集合（物理合并请求优先派发）。
-    priority_l0_mesh: HashSet<ChunkCoord>,
-    /// 跨视觉渲染与物理碰撞的唯一完整有效 `L0` 共享几何表（仅完整 27 邻域认证结果，与 `collider` 1:1 同步）。
-    l0_geometries: HashMap<ChunkCoord, L0GeometrySlot>,
+    physics: PhysicsRetention,
     pending_gen: Vec<(bool, i128, ChunkCoord)>,
     pending_gen_set: HashSet<ChunkCoord>,
     priority_gen: HashSet<ChunkCoord>,
@@ -687,7 +668,6 @@ pub struct WorldStreamer {
     next_lod_prefer_coarsen: bool,
     /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
     transitions: TransitionDirtyState,
-    collider: WorldCollider,
     empty_geometry: Arc<SurfaceGeometry>,
     mesh_cache: MeshLruCache,
     lod_overlay: LodOverlay,
@@ -739,11 +719,7 @@ impl WorldStreamer {
             next_ticket: 0,
             surface_input_revs: HashMap::new(),
             next_surface_input_rev: 1,
-            physics_l0_demand: HashMap::new(),
-            walk_l0_demand: HashSet::new(),
-            raycast_l0_demand: HashSet::new(),
-            priority_l0_mesh: HashSet::new(),
-            l0_geometries: HashMap::new(),
+            physics: PhysicsRetention::new(),
             pending_gen: Vec::new(),
             pending_gen_set: HashSet::new(),
             priority_gen: HashSet::new(),
@@ -768,7 +744,6 @@ impl WorldStreamer {
             last_cut_diff: crate::lod_tree::LodCutDiff::default(),
             next_lod_prefer_coarsen: true,
             transitions: TransitionDirtyState::default(),
-            collider: WorldCollider::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
             mesh_cache: MeshLruCache::new(DEFAULT_MESH_LRU_MAX_ENTRIES, DEFAULT_MESH_LRU_MAX_BYTES),
             lod_overlay: LodOverlay::default(),
@@ -932,7 +907,7 @@ impl WorldStreamer {
             return TerrainFieldMode::Full;
         }
         if lod.level == 0
-            && (self.physics_l0_demand.contains_key(&lod.coord)
+            && (self.physics.has_demand(lod.coord)
                 || self.lod_overlay.has_dirty_in_l0_neighborhood(lod.coord))
         {
             return TerrainFieldMode::Full;
@@ -975,7 +950,7 @@ impl WorldStreamer {
         }
         if self.is_chunk_faulted(coord)
             || self.neighborhood_faulted_mask(coord) != 0
-            || self.physics_l0_demand.contains_key(&coord)
+            || self.physics.has_demand(coord)
         {
             return false;
         }
@@ -994,7 +969,7 @@ impl WorldStreamer {
             return false;
         };
         if self.is_chunk_faulted(coord)
-            || self.physics_l0_demand.contains_key(&coord)
+            || self.physics.has_demand(coord)
             || self.neighborhood_faulted_mask(coord) != 0
         {
             return false;
@@ -1136,10 +1111,7 @@ impl WorldStreamer {
         self.l0_supply_chunks.clear();
         self.l0_mesh_closures.clear();
         self.supply_refcounts.clear();
-        self.physics_l0_demand.clear();
-        self.walk_l0_demand.clear();
-        self.raycast_l0_demand.clear();
-        self.priority_l0_mesh.clear();
+        self.physics.clear();
         self.pending_gen.clear();
         self.pending_gen_set.clear();
         self.priority_gen.clear();
@@ -1167,8 +1139,6 @@ impl WorldStreamer {
         self.next_lod_prefer_coarsen = true;
         self.transitions.clear();
         self.lighting.clear_pending_and_sky_cache();
-        self.l0_geometries.clear();
-        self.collider.clear();
         self.mesh_cache.clear();
         self.surface_input_revs.clear();
 
@@ -1203,11 +1173,11 @@ impl WorldStreamer {
 
     #[must_use]
     pub fn collider(&self) -> &WorldCollider {
-        &self.collider
+        self.physics.collider()
     }
 
     pub fn collider_mut(&mut self) -> &mut WorldCollider {
-        &mut self.collider
+        self.physics.collider_mut()
     }
 
     #[must_use]
@@ -1365,7 +1335,7 @@ impl WorldStreamer {
         let target_ready = !is_faulted && desired.is_some_and(|d| self.is_target_delivered(d));
         let target_has_geometry = desired.is_some_and(|d| {
             if d.level == 0 {
-                self.collider.contains(d.coord)
+                self.physics.collider().contains(d.coord)
                     || self
                         .delivered_node(d)
                         .is_some_and(|n| n.key.is_l0_macro_shell() && n.non_empty)

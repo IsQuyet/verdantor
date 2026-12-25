@@ -176,7 +176,7 @@ impl WorldStreamer {
                 .wake_action_waiters(TransitionAction::UpdateSpec(lod));
             if lod.level == 0 {
                 let coord = lod.coord;
-                let phys_held = self.physics_l0_demand.contains_key(&coord);
+                let phys_held = self.physics.has_demand(coord);
                 if !phys_held {
                     self.cancel_l0_mesh(coord);
                 }
@@ -445,7 +445,7 @@ impl WorldStreamer {
                         if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
                             self.cancel_l0_mesh(coord);
                             self.in_flight_mesh.remove(&coord);
-                            let phys_held = self.physics_l0_demand.contains_key(&coord);
+                            let phys_held = self.physics.has_demand(coord);
                             self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
                             self.stage_node(lod, target, geom);
                             continue;
@@ -456,7 +456,7 @@ impl WorldStreamer {
                         self.in_flight_mesh.remove(&coord);
                         let _ = self.schedule_l0_mesh_deferred(
                             coord,
-                            self.physics_l0_demand.contains_key(&coord),
+                            self.physics.has_demand(coord),
                         );
                     }
                     DeliveryKey::L0FaultDegraded { .. } => {
@@ -666,7 +666,7 @@ impl WorldStreamer {
         if matches!(target, DeliveryKey::L0Pruned { .. }) {
             let need_stage =
                 !self.is_delivered_key_current(lod) || self.staged_meshes.contains_key(&lod);
-            if !self.physics_l0_demand.contains_key(&coord) {
+            if !self.physics.has_demand(coord) {
                 self.cancel_l0_mesh(coord);
                 self.in_flight_mesh.remove(&coord);
                 self.release_visual_full_l0_slot(coord);
@@ -698,7 +698,7 @@ impl WorldStreamer {
             // 并确保 Shell 路径下不残留旧 Full 碰撞槽。
             if target.is_l0_macro_shell() {
                 self.release_visual_full_l0_slot(coord);
-                if !self.physics_l0_demand.contains_key(&coord) {
+                if !self.physics.has_demand(coord) {
                     if !self.is_in_flight_key_current(lod) {
                         self.in_flight_mesh.remove(&coord);
                     }
@@ -736,7 +736,7 @@ impl WorldStreamer {
                     self.cancel_l0_mesh(coord);
                     self.in_flight_mesh.remove(&coord);
                     self.staged_meshes.remove(&lod);
-                    let phys_held = self.physics_l0_demand.contains_key(&coord);
+                    let phys_held = self.physics.has_demand(coord);
                     self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
                     self.stage_node(lod, target, geom);
                 } else if !self.is_in_flight_key_current(lod) {
@@ -744,7 +744,7 @@ impl WorldStreamer {
                     self.staged_meshes.remove(&lod);
                     let _ = self.schedule_l0_mesh_deferred(
                         coord,
-                        self.physics_l0_demand.contains_key(&coord),
+                        self.physics.has_demand(coord),
                     );
                 }
             }

@@ -755,7 +755,7 @@ fn neighbor_chunk_fault_isolates_degraded_visual_from_collider_lru_and_exposes_f
             "邻接故障块的降级视觉仍应正常收敛交付给渲染层"
         );
         assert!(
-            !streamer.l0_geometries.contains_key(&good),
+            !streamer.physics.has_l0_geometry(good),
             "故障降级视觉绝不得写入 l0_geometries"
         );
         assert!(
@@ -891,7 +891,7 @@ fn readonly_cold_sample_fault_while_pending_gen_converges_closure_and_reports_fa
     );
     assert!(!streamer.collider().contains(bad));
     assert!(!streamer.collider().contains(center));
-    assert!(!streamer.l0_geometries.contains_key(&center));
+    assert!(!streamer.physics.has_l0_geometry(center));
     assert!(
         streamer.is_delivered(LodCoord::l0(center)),
         "受坏邻块影响的中心块降级视觉应正常收敛交付"
@@ -974,8 +974,8 @@ fn sync_vdb_edit_touching_unloaded_retained_corrupt_neighbor_faults_without_pani
     );
     assert!(!streamer.collider().contains(bad_a));
     assert!(!streamer.collider().contains(healthy_b));
-    assert!(!streamer.l0_geometries.contains_key(&bad_a));
-    assert!(!streamer.l0_geometries.contains_key(&healthy_b));
+    assert!(!streamer.physics.has_l0_geometry(bad_a));
+    assert!(!streamer.physics.has_l0_geometry(healthy_b));
     assert!(streamer.is_delivered(LodCoord::l0(bad_a)));
     assert!(streamer.is_delivered(LodCoord::l0(healthy_b)));
     streamer.shutdown().unwrap();
@@ -1009,13 +1009,13 @@ fn prepare_walk_collision_aabb_reports_faulted_when_dispatch_syncs_storage_fault
 
     // 触发后台存储读错发布（storage 标记 bad_nb 故障，但 streamer 尚未同步）；
     // 随后 dispatch_pending 内部同步该故障并清理唯一 walk_l0_demand 项，最终重判绝不得因空集误报 Ready。
-    streamer.walk_l0_demand.insert(target);
+    streamer.physics.insert_walk_demand_for_test(target);
     streamer.add_physics_hold(target, PHYSICS_HOLD_WALK);
     assert!(storage.load_chunk(bad_nb).is_err());
     assert!(storage.is_chunk_faulted(bad_nb));
     streamer.dispatch_pending();
     assert!(
-        streamer.walk_l0_demand.is_empty(),
+        streamer.physics.is_walk_empty(),
         "派发同步故障后唯一 walk_l0_demand 条目已被清理"
     );
     assert_eq!(
@@ -1056,7 +1056,7 @@ fn prepare_walk_collision_aabb_reports_faulted_when_dispatch_syncs_storage_fault
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(streamer2.walk_l0_demand.is_empty());
+    assert!(streamer2.physics.is_walk_empty());
     assert!(!streamer2.collider().contains(target));
 
     drop(streamer2);

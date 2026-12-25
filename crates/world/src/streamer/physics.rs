@@ -6,8 +6,9 @@ use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 
 use super::{
-    AabbCollisionReadiness, AimRaycastOutcome, L0GeometrySlot, PHYSICS_HOLD_MANUAL,
-    PHYSICS_HOLD_RAYCAST, PHYSICS_HOLD_WALK, WorldStreamer, delivery_key::DeliveryKey,
+    AabbCollisionReadiness, AimRaycastOutcome, PHYSICS_HOLD_MANUAL, PHYSICS_HOLD_RAYCAST,
+    PHYSICS_HOLD_WALK, WorldStreamer, delivery_key::DeliveryKey,
+    physics_retention::VisualReleaseOutcome,
 };
 use crate::{
     collision::{
@@ -25,37 +26,33 @@ impl WorldStreamer {
     /// 故障降级视觉绝不通过本共享认证出口。
     #[must_use]
     pub fn shared_l0_geometry(&self, coord: ChunkCoord) -> Option<&Arc<SurfaceGeometry>> {
-        let slot = self.l0_geometries.get(&coord)?;
-        if self.is_l0_stamp_complete_and_valid(coord, slot.stamp) {
-            Some(&slot.geometry)
-        } else {
-            None
-        }
+        self.physics
+            .shared_geometry_if_valid(coord, |stamp| self.is_l0_stamp_complete_and_valid(coord, stamp))
     }
 
     /// 查询指定 `L0` 区块当前是否由任一物理/交互消费者独立保活（含异步单飞等待中）。
     #[must_use]
     pub fn is_l0_collision_retained(&self, coord: ChunkCoord) -> bool {
-        self.physics_l0_demand.contains_key(&coord)
+        self.physics.has_demand(coord)
     }
 
     /// 返回当前由步行移动扫掠消费者保活的 `L0` 区块数量（仅单测校验离开后即刻释放，无常驻球膨胀）。
     #[cfg(test)]
     #[must_use]
     pub(super) fn walk_collision_retained_count(&self) -> usize {
-        self.walk_l0_demand.len()
+        self.physics.walk_demand_len()
     }
 
     /// 返回当前由瞄准射线消费者保活的 `L0` 区块数量（仅单测校验离开后即刻释放）。
     #[cfg(test)]
     #[must_use]
     pub(super) fn raycast_collision_retained_count(&self) -> usize {
-        self.raycast_l0_demand.len()
+        self.physics.raycast_demand_len()
     }
 
     #[inline]
     pub(super) fn add_physics_hold(&mut self, coord: ChunkCoord, mask: u8) {
-        *self.physics_l0_demand.entry(coord).or_insert(0) |= mask;
+        self.physics.add_hold(coord, mask);
     }
 
     fn retain_l0_collision_deferred(
@@ -83,16 +80,13 @@ impl WorldStreamer {
             self.in_flight_mesh.remove(&coord);
         }
 
-        if let Some(slot) = self.l0_geometries.get(&coord)
-            && slot.stamp == expected
-        {
-            if slot.physics_held
+        if let Some((geom, _, physics_held)) = self.physics.slot_clone_if_stamp(coord, expected) {
+            if physics_held
                 && !self.needs_mesh.contains(&coord)
                 && !self.ready_mesh.contains(&coord)
             {
                 return AabbCollisionReadiness::Ready;
             }
-            let geom = Arc::clone(&slot.geometry);
             self.install_physics_reused_l0(coord, &geom, expected);
             return AabbCollisionReadiness::Ready;
         }
@@ -139,42 +133,18 @@ impl WorldStreamer {
     }
 
     fn release_l0_collision_with_mask(&mut self, coord: ChunkCoord, mask: u8) {
-        let still_held = match self.physics_l0_demand.get_mut(&coord) {
-            Some(bits) => {
-                *bits &= !mask;
-                if *bits == 0 {
-                    self.physics_l0_demand.remove(&coord);
-                    false
-                } else {
-                    true
-                }
-            }
-            None => false,
-        };
-        if still_held {
+        if self.physics.release_hold(coord, mask) {
             return;
         }
-        self.priority_l0_mesh.remove(&coord);
         if !self.lod_tree.contains_l0(coord) {
             // 仅取消尚未派发到后台线程的排队闭包；已在途执行的同输入 in_flight_mesh 票据保留，
             // 使跨消费者接手时可直接复用同一单飞生产者，到包时若仍无需求则在 handle_done 中自然落缓存/丢弃。
             self.cancel_l0_mesh(coord);
         }
-        if let Some(slot) = self.l0_geometries.get_mut(&coord)
-            && slot.physics_held
+        if let Some((geometry, stamp)) = self.physics.release_physics_hold_slot(coord)
+            && self.authoritative_complete_stamp(coord) == Some(stamp)
         {
-            slot.physics_held = false;
-            if !slot.visual_held {
-                let removed = self
-                    .l0_geometries
-                    .remove(&coord)
-                    .expect("方才已确认存在该共享几何槽位");
-                let _ = self.collider.remove_geometry(coord);
-                if self.authoritative_complete_stamp(coord) == Some(removed.stamp) {
-                    self.mesh_cache
-                        .insert_l0(coord, removed.stamp, removed.geometry);
-                }
-            }
+            self.mesh_cache.insert_l0(coord, stamp, geometry);
         }
         // 释放最后一份远端物理保活后，若该 L0 仍在视觉 Cut 且当前视觉目标已转为深腹剪枝或 MacroShell，
         // 须立刻清掉旧 Full 碰撞槽并切回目标场求值域，防止假收敛与残留 Full 槽。
@@ -212,10 +182,10 @@ impl WorldStreamer {
 
     /// 释放步行移动扫掠消费者当前保活的全部 `L0` 区块（例如切换为飞行模式时调用，防止残留常驻碰撞体）。
     pub fn clear_walk_collision_demand(&mut self) {
-        if self.walk_l0_demand.is_empty() {
+        if self.physics.is_walk_empty() {
             return;
         }
-        let prev = std::mem::take(&mut self.walk_l0_demand);
+        let prev = self.physics.take_walk_demand();
         for coord in prev {
             self.release_l0_collision_with_mask(coord, PHYSICS_HOLD_WALK);
         }
@@ -223,10 +193,10 @@ impl WorldStreamer {
 
     /// 释放瞄准射线消费者当前保活的全部 `L0` 区块（例如暂停菜单或禁用瞄准时调用）。
     pub fn clear_raycast_collision_demand(&mut self) {
-        if self.raycast_l0_demand.is_empty() {
+        if self.physics.is_raycast_empty() {
             return;
         }
-        let prev = std::mem::take(&mut self.raycast_l0_demand);
+        let prev = self.physics.take_raycast_demand();
         for coord in prev {
             self.release_l0_collision_with_mask(coord, PHYSICS_HOLD_RAYCAST);
         }
@@ -284,13 +254,13 @@ impl WorldStreamer {
         if any_faulted {
             let mut keep = HashSet::new();
             for &coord in &maybe_surface {
-                if self.walk_l0_demand.contains(&coord) {
+                if self.physics.walk_contains(coord) {
                     keep.insert(coord);
                 }
             }
-            let prev = std::mem::replace(&mut self.walk_l0_demand, keep);
+            let prev = self.physics.replace_walk_demand(keep);
             for old in prev {
-                if !self.walk_l0_demand.contains(&old) {
+                if !self.physics.walk_contains(old) {
                     self.release_l0_collision_with_mask(old, PHYSICS_HOLD_WALK);
                 }
             }
@@ -321,9 +291,9 @@ impl WorldStreamer {
             }
         }
 
-        let prev = std::mem::replace(&mut self.walk_l0_demand, next_demand);
+        let prev = self.physics.replace_walk_demand(next_demand);
         for old in prev {
-            if !self.walk_l0_demand.contains(&old) {
+            if !self.physics.walk_contains(old) {
                 self.release_l0_collision_with_mask(old, PHYSICS_HOLD_WALK);
             }
         }
@@ -457,7 +427,8 @@ impl WorldStreamer {
                 AabbCollisionReadiness::Ready => {
                     next_demand.insert(coord);
                     if let Some(hit) = self
-                        .collider
+                        .physics
+                        .collider()
                         .raycast_chunk(coord, origin_m, norm_dir, inv_dir, limit_dist)
                         && best_hit.is_none_or(|prev| hit.distance < prev.distance)
                     {
@@ -488,9 +459,9 @@ impl WorldStreamer {
             }
         }
 
-        let prev = std::mem::replace(&mut self.raycast_l0_demand, next_demand);
+        let prev = self.physics.replace_raycast_demand(next_demand);
         for old in prev {
-            if !self.raycast_l0_demand.contains(&old) {
+            if !self.physics.raycast_contains(old) {
                 self.release_l0_collision_with_mask(old, PHYSICS_HOLD_RAYCAST);
             }
         }
@@ -590,11 +561,6 @@ impl WorldStreamer {
     }
 
     #[inline]
-    fn sync_l0_collider(&mut self, coord: ChunkCoord, geom: &Arc<SurfaceGeometry>) {
-        self.collider.upsert(coord, Arc::clone(geom));
-    }
-
-    #[inline]
     fn has_active_surface_dirty_in_neighborhood(&self, coord: ChunkCoord) -> bool {
         if self.active_surface_dirty_l0.is_empty() {
             return false;
@@ -620,7 +586,7 @@ impl WorldStreamer {
     fn is_l0_known_surface_free(&self, coord: ChunkCoord) -> bool {
         if self.neighborhood_faulted_mask(coord) != 0
             || self.has_active_surface_dirty_in_neighborhood(coord)
-            || self.collider.contains(coord)
+            || self.physics.collider().contains(coord)
         {
             return false;
         }
@@ -655,16 +621,13 @@ impl WorldStreamer {
 
     #[inline]
     pub(super) fn is_l0_slot_complete_and_valid(&self, coord: ChunkCoord) -> bool {
-        self.l0_geometries
-            .get(&coord)
-            .is_some_and(|slot| self.is_l0_stamp_complete_and_valid(coord, slot.stamp))
+        self.physics
+            .has_valid_slot(coord, |stamp| self.is_l0_stamp_complete_and_valid(coord, stamp))
     }
 
     pub(super) fn has_valid_physics_l0(&self, coord: ChunkCoord) -> bool {
-        self.physics_l0_demand.contains_key(&coord)
-            && self.l0_geometries.get(&coord).is_some_and(|slot| {
-                slot.physics_held && self.is_l0_stamp_complete_and_valid(coord, slot.stamp)
-            })
+        self.physics
+            .has_valid_physics_slot(coord, |stamp| self.is_l0_stamp_complete_and_valid(coord, stamp))
     }
 
     pub(super) fn try_reuse_complete_l0_geometry(
@@ -672,10 +635,8 @@ impl WorldStreamer {
         coord: ChunkCoord,
     ) -> Option<(Arc<SurfaceGeometry>, L0GeometryStamp)> {
         let expected = self.authoritative_complete_stamp(coord)?;
-        if let Some(slot) = self.l0_geometries.get(&coord)
-            && slot.stamp == expected
-        {
-            return Some((Arc::clone(&slot.geometry), slot.stamp));
+        if let Some((geom, _, _)) = self.physics.slot_clone_if_stamp(coord, expected) {
+            return Some((geom, expected));
         }
         self.mesh_cache
             .get_l0(coord, expected)
@@ -692,19 +653,8 @@ impl WorldStreamer {
         physics_held: bool,
     ) {
         debug_assert_eq!(self.neighborhood_faulted_mask(coord), 0);
-        if !visual_held && !physics_held {
-            return;
-        }
-        self.l0_geometries.insert(
-            coord,
-            L0GeometrySlot {
-                geometry: Arc::clone(geom),
-                stamp,
-                visual_held,
-                physics_held,
-            },
-        );
-        self.sync_l0_collider(coord, geom);
+        self.physics
+            .install_complete_slot(coord, geom, stamp, visual_held, physics_held);
     }
 
     pub(super) fn install_physics_reused_l0(
@@ -717,9 +667,8 @@ impl WorldStreamer {
         let key = DeliveryKey::L0Full {
             input_rev: stamp.input_rev,
         };
-        let prev_visual_same = self.l0_geometries.get(&coord).is_some_and(|slot| {
-            slot.visual_held && slot.stamp == stamp && Arc::ptr_eq(&slot.geometry, geom)
-        }) && self.is_delivered_or_staged_matching(lod, key);
+        let prev_visual_same = self.physics.slot_is_visual_same(coord, stamp, geom)
+            && self.is_delivered_or_staged_matching(lod, key);
         let needs_visual =
             self.is_desired(lod) || self.is_delivered(lod) || self.staged_meshes.contains_key(&lod);
 
@@ -747,44 +696,30 @@ impl WorldStreamer {
     /// 显式解除视觉侧对 `Full` L0 共享槽位（`l0_geometries` 与 `collider`）的持有。
     /// 用于视觉卸载，以及 `L0` 仍留在 Cut 但切换至深腹剪枝空壳或 `MacroShell` 视觉路径时清理旧 `Full` 碰撞槽。
     pub(super) fn release_visual_full_l0_slot(&mut self, coord: ChunkCoord) {
-        let Some(slot) = self.l0_geometries.get_mut(&coord) else {
-            let _ = self.collider.remove_geometry(coord);
-            return;
-        };
-        slot.visual_held = false;
-        if slot.physics_held {
-            let stamp = slot.stamp;
-            if self.is_l0_stamp_complete_and_valid(coord, stamp) {
-                return;
+        match self.physics.release_visual_hold_slot(coord) {
+            VisualReleaseOutcome::Missing => {}
+            VisualReleaseOutcome::StillPhysicsHeld(stamp) => {
+                if self.is_l0_stamp_complete_and_valid(coord, stamp) {
+                    return;
+                }
+                // 视觉卸载时物理仍在保活，但原槽位已过期或邻域故障：移除过期槽并走统一单飞重建或故障清理。
+                let _ = self.physics.remove_slot(coord);
+                if self.neighborhood_faulted_mask(coord) != 0 {
+                    self.cleanup_faulted_physics_demand(coord);
+                } else {
+                    self.schedule_l0_mesh(coord, true);
+                }
             }
-            // 视觉卸载时物理仍在保活，但原槽位已过期或邻域故障：移除过期槽并走统一单飞重建或故障清理。
-            self.l0_geometries.remove(&coord);
-            let _ = self.collider.remove_geometry(coord);
-            if self.neighborhood_faulted_mask(coord) != 0 {
-                self.cleanup_faulted_physics_demand(coord);
-            } else {
-                self.schedule_l0_mesh(coord, true);
+            VisualReleaseOutcome::Removed(geometry, stamp) => {
+                if self.authoritative_complete_stamp(coord) == Some(stamp) {
+                    self.mesh_cache.insert_l0(coord, stamp, geometry);
+                }
             }
-            return;
-        }
-        let removed = self
-            .l0_geometries
-            .remove(&coord)
-            .expect("方才已确认存在该共享几何槽位");
-        let _ = self.collider.remove_geometry(coord);
-        if self.authoritative_complete_stamp(coord) == Some(removed.stamp) {
-            self.mesh_cache
-                .insert_l0(coord, removed.stamp, removed.geometry);
         }
     }
 
     pub(super) fn cleanup_faulted_physics_demand(&mut self, coord: ChunkCoord) {
-        self.physics_l0_demand.remove(&coord);
-        self.walk_l0_demand.remove(&coord);
-        self.raycast_l0_demand.remove(&coord);
-        self.priority_l0_mesh.remove(&coord);
-        self.l0_geometries.remove(&coord);
-        let _ = self.collider.remove_geometry(coord);
+        self.physics.clear_faulted_chunk(coord);
         if !self.lod_tree.contains_l0(coord) {
             self.in_flight_mesh.remove(&coord);
             self.cancel_l0_mesh(coord);

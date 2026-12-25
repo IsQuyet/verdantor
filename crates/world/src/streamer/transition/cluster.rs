@@ -106,7 +106,7 @@ impl WorldStreamer {
                         if matches!(target, DeliveryKey::L0Pruned { .. }) {
                             self.reconcile_single_l0_field_mode(lod.coord);
                         } else if !self.is_in_flight_key_current(lod) {
-                            let prio = self.physics_l0_demand.contains_key(&lod.coord);
+                            let prio = self.physics.has_demand(lod.coord);
                             let mut need_sort = false;
                             if !self.chunks.contains_key(&lod.coord) {
                                 need_sort |= self.enqueue_gen(lod.coord, prio);

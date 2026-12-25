@@ -1451,12 +1451,7 @@ fn hysteresis_and_stale_delivered_foldback_rebuilds_after_edit_and_reuses_unchan
         .iter()
         .copied()
         .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
-        .find(|&c| {
-            stale_s
-                .l0_geometries
-                .get(&c)
-                .is_some_and(|s| !s.geometry.is_empty())
-        })
+        .find(|&c| stale_s.physics.l0_geometry_is_non_empty(c))
         .expect("切换至 far_view 后应存在进入 stale_delivered 的完整非空 L0 块");
     let stale_before = Arc::clone(stale_s.shared_l0_geometry(candidate).unwrap());
     assert!(!stale_s.chunks.contains_key(&candidate));
@@ -2332,7 +2327,7 @@ fn pruning_emits_light_unloaded_clears_full_collider_and_set_max_lod_zero_restor
         "原地剪枝卸载 chunk 时必须正常发出 WorldEvent::LightUnloaded"
     );
     assert!(
-        !streamer.collider().contains(target) && !streamer.l0_geometries.contains_key(&target),
+        !streamer.collider().contains(target) && !streamer.physics.has_l0_geometry(target),
         "原地剪枝后必须清除旧 Full 碰撞槽，不得因 delivered 早退残留"
     );
     let (_, target_ready, target_has_geom, _, _) = streamer.probe_point_coverage([8.0, -24.0, 8.0]);
@@ -2440,7 +2435,7 @@ fn physics_release_and_shell_gen_arrival_keep_zero_undelivered_and_no_stale_full
     );
     assert!(
         !streamer.collider().contains(deep_target)
-            && !streamer.l0_geometries.contains_key(&deep_target),
+            && !streamer.physics.has_l0_geometry(deep_target),
         "切回剪枝空壳后不得残留旧 Full 碰撞槽"
     );
 
@@ -2455,7 +2450,7 @@ fn physics_release_and_shell_gen_arrival_keep_zero_undelivered_and_no_stale_full
         "远端跨深洞 L0 块在 Gen 到包后必须保持 MacroShell 模式，不得被 Full 覆写"
     );
     assert!(
-        !streamer.l0_geometries.contains_key(&shell_target)
+        !streamer.physics.has_l0_geometry(shell_target)
             && !streamer.l0_mesh_closures.contains(&shell_target),
         "MacroShell L0 块绝不得在 Gen 到包后注册冗余 Full 27 邻域闭包"
     );
@@ -2589,7 +2584,7 @@ fn mode_flip_survives_deadband_focus_move_and_stale_full_mesh_never_overwrites_s
         "过时 Full 回包落地前必须复核当前有效场模式，严禁覆盖已切回的 Shell"
     );
     assert!(
-        !streamer.l0_geometries.contains_key(&shell_c) && !streamer.collider().contains(shell_c),
+        !streamer.physics.has_l0_geometry(shell_c) && !streamer.collider().contains(shell_c),
         "被拒绝的过时 Full 回包不得写入 l0_geometries 或 collider"
     );
 
@@ -2717,7 +2712,7 @@ fn turnaround_flight_converges_with_zero_undelivered_target_chunks() {
                     streamer.delivered_key(lod),
                     streamer.staged_key(lod),
                     streamer.desired_delivery_key(lod),
-                    lod.level == 0 && streamer.l0_geometries.contains_key(&lod.coord),
+                    lod.level == 0 && streamer.physics.has_l0_geometry(lod.coord),
                     lod.level == 0 && streamer.in_flight_mesh.contains_key(&lod.coord),
                     lod.level > 0 && streamer.in_flight_lod.contains_key(&lod),
                     lod.level == 0 && streamer.chunks().contains_key(&lod.coord),
@@ -2875,7 +2870,7 @@ fn vdb_undo_folding_back_to_baseline_restores_macro_shell_and_clears_full_slot()
         "前置条件：稳态下远端 L0(0,-1,0) 必须处于 MacroShell 模式"
     );
     assert!(
-        !streamer.l0_geometries.contains_key(&target) && !streamer.collider().contains(target),
+        !streamer.physics.has_l0_geometry(target) && !streamer.collider().contains(target),
         "前置条件：稳态 MacroShell L0(0,-1,0) 不应持有 Full 碰撞槽"
     );
 
@@ -2917,7 +2912,7 @@ fn vdb_undo_folding_back_to_baseline_restores_macro_shell_and_clears_full_slot()
         "撤销折叠回基线后 L0(0,-1,0) 必须退回 MacroShell，不得被同步编辑交付覆写回 Full"
     );
     assert!(
-        !streamer.l0_geometries.contains_key(&target) && !streamer.collider().contains(target),
+        !streamer.physics.has_l0_geometry(target) && !streamer.collider().contains(target),
         "撤销退回 MacroShell 后旧 Full 碰撞槽与几何缓存必须彻底清除"
     );
     let (desired, delivered) = streamer.spatial_demand_counts();
@@ -3800,7 +3795,7 @@ fn gen_fold_to_l0_pruned_skips_chunks_and_light_and_wakes_waiting_physics_neighb
             }
         }
     }
-    streamer.physics_l0_demand.insert(phys_nb, 1);
+    streamer.physics.insert_demand_for_test(phys_nb, 1);
     streamer.schedule_l0_mesh(phys_nb, true);
     assert!(
         streamer.needs_mesh.contains(&phys_nb) && !streamer.ready_mesh.contains(&phys_nb),

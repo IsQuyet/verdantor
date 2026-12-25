@@ -220,9 +220,8 @@ impl WorldStreamer {
     pub(in crate::streamer) fn is_key_backed(&self, lod: LodCoord, key: DeliveryKey) -> bool {
         match key {
             DeliveryKey::L0Full { input_rev } => self
-                .l0_geometries
-                .get(&lod.coord)
-                .is_some_and(|slot| slot.stamp == L0GeometryStamp::new(input_rev)),
+                .physics
+                .slot_matches_stamp(lod.coord, L0GeometryStamp::new(input_rev)),
             _ => true,
         }
     }

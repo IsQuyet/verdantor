@@ -197,7 +197,7 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
         // 占满视觉背压下物理保底槽，验证 target 仍停留在 ready_mesh 合并等待且提升优先级。
         let blockers = [ChunkCoord::new(100, 0, 0), ChunkCoord::new(101, 0, 0)];
         for (idx, &b) in blockers.iter().enumerate() {
-            streamer.physics_l0_demand.insert(b, PHYSICS_HOLD_MANUAL);
+            streamer.physics.insert_demand_for_test(b, PHYSICS_HOLD_MANUAL);
             streamer.in_flight_mesh.insert(
                 b,
                 InFlightL0Mesh {
@@ -214,10 +214,10 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
             "已排队状态下物理申请必须合并进入 single-flight，绝不另起同步构网"
         );
         assert_eq!(hook.build_count(target), 0);
-        assert!(streamer.priority_l0_mesh.contains(&target));
+        assert!(streamer.physics.is_priority_mesh(target));
 
         for b in blockers {
-            streamer.physics_l0_demand.remove(&b);
+            streamer.physics.remove_demand_for_test(b);
             streamer.in_flight_mesh.remove(&b);
         }
         streamer.set_in_flight_limits(16, 16);
@@ -430,12 +430,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
             .iter()
             .copied()
             .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
-            .find(|&c| {
-                streamer
-                    .l0_geometries
-                    .get(&c)
-                    .is_some_and(|s| !s.geometry.is_empty())
-            })
+            .find(|&c| streamer.physics.l0_geometry_is_non_empty(c))
             .expect("应存在进入 stale_delivered 的完整非空 L0 块");
         assert!(!streamer.chunks.contains_key(&candidate));
 
@@ -445,8 +440,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
             "stale_delivered 健康完整块保活必立即 Ready"
         );
         let retained_before = Arc::clone(streamer.shared_l0_geometry(candidate).unwrap());
-        assert!(streamer.l0_geometries[&candidate].visual_held);
-        assert!(streamer.l0_geometries[&candidate].physics_held);
+        assert_eq!(streamer.physics.l0_geometry_flags(candidate), (true, true));
 
         let orig = candidate.origin_voxel().unwrap();
         let edit_v = WorldVoxel::new(orig[0] + 16, orig[1] + 28, orig[2] + 16);
@@ -652,7 +646,7 @@ fn stale_unload_and_cold_edit_before_poll_never_revives_slot_or_collider() {
         .commit_vdb_edits(&[(WorldVoxel::new(16, 28, 16), brick_sample)])
         .unwrap();
     assert!(
-        !streamer.l0_geometries.contains_key(&target),
+        !streamer.physics.has_l0_geometry(target),
         "待卸载节点遇冷编辑绝不得复活共享几何槽位"
     );
     assert!(
@@ -682,7 +676,7 @@ fn stale_unload_and_cold_edit_before_poll_never_revives_slot_or_collider() {
         }),
         "冷编辑后的 poll() 绝不得重发编辑前旧 Arc"
     );
-    assert!(!streamer.l0_geometries.contains_key(&target));
+    assert!(!streamer.physics.has_l0_geometry(target));
     assert!(!streamer.collider().contains(target));
 }
 
@@ -733,7 +727,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     // 从而精确验证随后放开并发后 edit_block 期间 reconcile_view 不会抢先派发同版本异步构网。
     let phys_blockers = [ChunkCoord::new(100, 0, 0), ChunkCoord::new(101, 0, 0)];
     for (idx, &b) in phys_blockers.iter().enumerate() {
-        streamer.physics_l0_demand.insert(b, PHYSICS_HOLD_MANUAL);
+        streamer.physics.insert_demand_for_test(b, PHYSICS_HOLD_MANUAL);
         streamer.in_flight_mesh.insert(
             b,
             InFlightL0Mesh {
@@ -759,7 +753,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     let gate = hook.install_gate(target);
     streamer.set_mesh_test_hook(Arc::clone(&hook));
     for b in phys_blockers {
-        streamer.physics_l0_demand.remove(&b);
+        streamer.physics.remove_demand_for_test(b);
         streamer.in_flight_mesh.remove(&b);
     }
     streamer.set_in_flight_limits(16, 16);
@@ -866,10 +860,7 @@ fn retained_stale_delivered_cold_edit_and_immediate_foldback_emits_fresh_visual_
         .find(|&c| {
             !streamer.chunks.contains_key(&c)
                 && streamer.delivered[0].contains_key(&c)
-                && streamer
-                    .l0_geometries
-                    .get(&c)
-                    .is_some_and(|s| !s.geometry.is_empty())
+                && streamer.physics.l0_geometry_is_non_empty(c)
         })
         .expect("应存在处于 stale_delivered 的非空冷 L0 块");
     let candidate_lod = LodCoord::l0(candidate);

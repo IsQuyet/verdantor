@@ -1162,10 +1162,9 @@ impl WorldStreamer {
             self.in_flight_mesh.remove(&coord);
             self.cancel_l0_mesh(coord);
             self.staged_meshes.remove(&lod);
-            let physics_held = self.physics_l0_demand.contains_key(&coord);
+            let physics_held = self.physics.has_demand(coord);
             if !physics_held {
-                self.l0_geometries.remove(&coord);
-                let _ = self.collider.remove_geometry(coord);
+                let _ = self.physics.remove_slot(coord);
             }
             if self.is_chunk_faulted(coord) {
                 self.stage_center_faulted_l0(coord);
@@ -1201,7 +1200,7 @@ impl WorldStreamer {
                 continue;
             }
             let lod = LodCoord::l0(coord);
-            let physics_active = self.physics_l0_demand.contains_key(&coord);
+            let physics_active = self.physics.has_demand(coord);
             let target_key = self.desired_delivery_key(lod);
             // 编辑或撤销将区块折叠回干净基线后，无物理保活的期望 L0 必须严格遵循目标交付键
             // （深腹剪枝或 MacroShell），严禁撤掉 Shell 工作后误交付 Full 并残留旧 Full 碰撞槽。
@@ -1263,8 +1262,7 @@ impl WorldStreamer {
                     self.in_flight_mesh.remove(&coord);
                     self.cancel_l0_mesh(coord);
                     self.staged_meshes.remove(&lod);
-                    self.l0_geometries.remove(&coord);
-                    let _ = self.collider.remove_geometry(coord);
+                    let _ = self.physics.remove_slot(coord);
                 }
                 continue;
             }
@@ -1345,7 +1343,7 @@ impl WorldStreamer {
                 let visual_desired = self.is_desired(lod);
                 let visual_delivered = self.is_delivered(lod);
                 let visual_active = visual_resident_active || visual_desired || visual_delivered;
-                let need_physics = self.physics_l0_demand.contains_key(&coord);
+                let need_physics = self.physics.has_demand(coord);
 
                 if now_faulted {
                     self.cleanup_faulted_physics_demand(coord);
