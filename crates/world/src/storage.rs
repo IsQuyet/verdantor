@@ -260,6 +260,9 @@ impl Drop for EditTxGuard<'_> {
     }
 }
 
+#[cfg(test)]
+type BeforeEnqueueHook = Box<dyn FnOnce(&WorldStorage) + Send>;
+
 /// 零阻塞后台单写者脏区块持久化存储（基于纯 Rust 单文件 ACID `redb`，仅保存净差异 L0 Chunk）。
 pub struct WorldStorage {
     dir: PathBuf,
@@ -276,6 +279,8 @@ pub struct WorldStorage {
     flushed_seq_atomic: Arc<AtomicU64>,
     faulted_seq_atomic: Arc<AtomicU64>,
     poisoned_atomic: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_before_enqueue_hook: Mutex<Option<BeforeEnqueueHook>>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -532,6 +537,8 @@ impl WorldStorage {
             flushed_seq_atomic,
             faulted_seq_atomic,
             poisoned_atomic,
+            #[cfg(test)]
+            test_before_enqueue_hook: Mutex::new(None),
             join_handle: Mutex::new(Some(handle)),
         })
     }
@@ -883,66 +890,104 @@ impl WorldStorage {
 
     /// 单次加锁将同一编辑事务涉及的脏区块以 FIFO 原子批次入队，保证单批全成或全拒，且后继覆盖前批时保留早先已验证批次。
     pub fn mark_dirty_batch(&self, chunks: &[(ChunkCoord, Arc<ChunkData>)]) {
+        let _ = self.try_mark_dirty_batch(chunks);
+    }
+
+    /// 原子校验毒锁与故障块后将脏块批次入队；若会话已毒锁（或本批在配对事务下触发毒锁）则返回 `Err(reason)` 且保持零入队。
+    pub(crate) fn try_mark_dirty_batch(
+        &self,
+        chunks: &[(ChunkCoord, Arc<ChunkData>)],
+    ) -> Result<(), String> {
         if chunks.is_empty() {
-            return;
+            return match self.poison_reason() {
+                Some(reason) => Err(reason),
+                None => Ok(()),
+            };
         }
         let faulted_reason = match self.disk.read() {
             Ok(disk) => chunks
                 .iter()
                 .find_map(|(coord, _)| disk.faulted_chunks.get(coord).cloned()),
-            Err(_) => return,
+            Err(_) => return Err("storage disk lock poisoned".to_owned()),
         };
         let tid = thread::current().id();
         if let Some(reason) = faulted_reason {
-            if let Ok(mut state) = self.shared.lock() {
-                let has_paired = state.active_edit_txs.iter().any(|tx| tx.thread == tid)
-                    || state.staged_meta.is_some()
-                    || state.staged_player.is_some();
-                if has_paired {
-                    poison_session(
-                        &mut state,
-                        (io::ErrorKind::InvalidData, reason),
-                        &self.flushed_seq_atomic,
-                        &self.poisoned_atomic,
-                    );
-                    self.cvar.notify_all();
-                } else {
-                    record_error(
-                        &mut state.last_error,
-                        PendingError::Unreconciled((io::ErrorKind::InvalidData, reason)),
-                    );
-                }
+            let mut state = self
+                .shared
+                .lock()
+                .map_err(|_| "storage state lock poisoned".to_owned())?;
+            if let Some((kind, msg)) = state.poisoned_error.as_ref() {
+                return Err(format_poison_reason(*kind, msg));
             }
-            return;
+            let has_paired = state.active_edit_txs.iter().any(|tx| tx.thread == tid)
+                || state.staged_meta.is_some()
+                || state.staged_player.is_some();
+            if has_paired {
+                poison_session(
+                    &mut state,
+                    (io::ErrorKind::InvalidData, reason.clone()),
+                    &self.flushed_seq_atomic,
+                    &self.poisoned_atomic,
+                );
+                self.cvar.notify_all();
+                return Err(reason);
+            }
+            record_error(
+                &mut state.last_error,
+                PendingError::Unreconciled((io::ErrorKind::InvalidData, reason)),
+            );
+            return Ok(());
         }
-        if let Ok(mut state) = self.shared.lock() {
-            if state.poisoned_error.is_some() {
-                return;
+        #[cfg(test)]
+        if let Some(hook) = self
+            .test_before_enqueue_hook
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            hook(self);
+        }
+        let mut state = self
+            .shared
+            .lock()
+            .map_err(|_| "storage state lock poisoned".to_owned())?;
+        if let Some((kind, msg)) = state.poisoned_error.as_ref() {
+            return Err(format_poison_reason(*kind, msg));
+        }
+        let owner_tx = state
+            .active_edit_txs
+            .iter()
+            .rev()
+            .find(|tx| tx.thread == tid)
+            .map(|tx| tx.id);
+        state.next_seq += 1;
+        let seq = state.next_seq;
+        state.pending.push_back(PendingBatch {
+            seq,
+            owner_tx,
+            chunks: chunks.iter().map(|(c, ch)| (*c, Arc::clone(ch))).collect(),
+        });
+        recompute_published_seq(&mut state);
+        if owner_tx.is_none() && has_publishable_pending(&state) {
+            let queued_chunks = publishable_chunk_count(&state);
+            let urgent = queued_chunks >= BATCH_FLUSH_CHUNKS || state.shutdown;
+            drop(state);
+            if urgent {
+                self.cvar.notify_all();
+            } else {
+                self.cvar.notify_one();
             }
-            let owner_tx = state
-                .active_edit_txs
-                .iter()
-                .rev()
-                .find(|tx| tx.thread == tid)
-                .map(|tx| tx.id);
-            state.next_seq += 1;
-            let seq = state.next_seq;
-            state.pending.push_back(PendingBatch {
-                seq,
-                owner_tx,
-                chunks: chunks.iter().map(|(c, ch)| (*c, Arc::clone(ch))).collect(),
-            });
-            recompute_published_seq(&mut state);
-            if owner_tx.is_none() && has_publishable_pending(&state) {
-                let queued_chunks = publishable_chunk_count(&state);
-                let urgent = queued_chunks >= BATCH_FLUSH_CHUNKS || state.shutdown;
-                drop(state);
-                if urgent {
-                    self.cvar.notify_all();
-                } else {
-                    self.cvar.notify_one();
-                }
-            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_before_enqueue_hook(
+        &self,
+        hook: impl FnOnce(&WorldStorage) + Send + 'static,
+    ) {
+        if let Ok(mut guard) = self.test_before_enqueue_hook.lock() {
+            *guard = Some(Box::new(hook));
         }
     }
 
@@ -1113,13 +1158,7 @@ impl WorldStorage {
         match self.shared.lock() {
             Ok(state) => Some(state.poisoned_error.as_ref().map_or_else(
                 || "storage session poisoned".to_owned(),
-                |(kind, msg)| {
-                    if msg.is_empty() {
-                        format!("{kind:?}")
-                    } else {
-                        msg.clone()
-                    }
-                },
+                |(kind, msg)| format_poison_reason(*kind, msg),
             )),
             Err(_) => Some("storage state lock poisoned".to_owned()),
         }
@@ -1430,5 +1469,14 @@ impl WorldStorage {
 impl Drop for WorldStorage {
     fn drop(&mut self) {
         let _ = self.flush_and_shutdown();
+    }
+}
+
+#[inline]
+fn format_poison_reason(kind: io::ErrorKind, msg: &str) -> String {
+    if msg.is_empty() {
+        format!("{kind:?}")
+    } else {
+        msg.to_owned()
     }
 }

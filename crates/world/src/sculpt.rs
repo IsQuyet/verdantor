@@ -225,12 +225,14 @@ pub fn execute_sdf_sculpt(
         return SculptOutcome::default();
     };
     let edited_points: Vec<[i64; 3]> = edits.iter().map(|&(coord, _)| coord).collect();
-    let edit_outcome = streamer.commit_chunk_batch(
+    let Ok(edit_outcome) = streamer.commit_chunk_batch(
         prepared.modified_chunks,
         prepared.dirty_set,
         prepared.modified_voxels,
         crate::streamer::EditedVoxels::Points(&edited_points),
-    );
+    ) else {
+        return SculptOutcome::default();
+    };
     SculptOutcome {
         modified_voxels: edit_outcome.modified_voxels,
         edit_outcome,

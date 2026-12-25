@@ -1143,12 +1143,15 @@ pub fn execute_placement_transaction(
     let Some(batch) = build_batch_edits(streamer, &preview.effective_voxels, material) else {
         return PlacementOutcome::NothingToPlace;
     };
-    let edit_outcome = streamer.commit_chunk_batch(
+    let edit_outcome = match streamer.commit_chunk_batch(
         batch.modified_chunks,
         batch.dirty_set,
         batch.modified_voxels,
         crate::streamer::EditedVoxels::Points(&preview.effective_voxels),
-    );
+    ) {
+        Ok(outcome) => outcome,
+        Err(_) => return PlacementOutcome::StoragePoisoned,
+    };
     let placed = edit_outcome.modified_voxels as u32;
     if placed == 0 {
         return PlacementOutcome::NothingToPlace;

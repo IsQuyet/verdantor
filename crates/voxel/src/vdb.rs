@@ -1353,13 +1353,13 @@ impl VdbVolume {
         }
     }
 
-    /// 原子批量提交体素编辑，自动去重（后写覆盖先写）、按页/砖合批写时复制、自动折叠均匀节点并生成可校验 [`EditUndo`]。
-    pub fn commit_edits(&mut self, edits: &[(WorldVoxel, VoxelSample)]) -> EditUndo {
+    fn stage_edits<'a>(
+        &self,
+        edits: &[(WorldVoxel, VoxelSample)],
+        fallback_page: &mut dyn FnMut([i64; 3]) -> Option<&'a ChunkData>,
+    ) -> (Vec<([i64; 3], ChunkData)>, Vec<UndoEntry>) {
         if edits.is_empty() {
-            return EditUndo {
-                volume_id: self.volume_id,
-                entries: Vec::new(),
-            };
+            return (Vec::new(), Vec::new());
         }
         struct SortedEdit {
             page_coord: [i64; 3],
@@ -1407,7 +1407,7 @@ impl VdbVolume {
 
         let mut undo_entries = Vec::new();
         let mut local_batch: Vec<([u8; 3], VoxelSample)> = Vec::new();
-        let mut any_changed = false;
+        let mut staged = Vec::new();
 
         let mut cursor = 0;
         while cursor < sorted.len() {
@@ -1416,7 +1416,9 @@ impl VdbVolume {
             while cursor < sorted.len() && sorted[cursor].page_coord == page_coord {
                 cursor += 1;
             }
-            let current_page = self.get_page_clone(page_coord);
+            let current_page = fallback_page(page_coord)
+                .cloned()
+                .unwrap_or_else(|| self.get_page_clone(page_coord));
             local_batch.clear();
             for e in &sorted[group_start..cursor] {
                 let idx = ChunkIndex::from_coords(e.local[0], e.local[1], e.local[2])
@@ -1433,18 +1435,61 @@ impl VdbVolume {
             }
             if !local_batch.is_empty() {
                 let updated_page = apply_local_chunk_edits(&current_page, &mut local_batch);
-                self.set_page_no_bump(page_coord, updated_page);
-                any_changed = true;
+                staged.push((page_coord, updated_page));
             }
         }
+        (staged, undo_entries)
+    }
 
-        if any_changed {
+    /// 原子批量提交体素编辑，自动去重（后写覆盖先写）、按页/砖合批写时复制、自动折叠均匀节点并生成可校验 [`EditUndo`]。
+    pub fn commit_edits(&mut self, edits: &[(WorldVoxel, VoxelSample)]) -> EditUndo {
+        let (staged, undo_entries) = self.stage_edits(edits, &mut |_| None);
+        if !staged.is_empty() {
+            for (page_coord, updated_page) in staged {
+                self.set_page_no_bump(page_coord, updated_page);
+            }
             self.bump_generation();
         }
         EditUndo {
             volume_id: self.volume_id,
             entries: undo_entries,
         }
+    }
+
+    /// 原子批量提交体素编辑（支持未物化冷块只读基准与写前提交门）：
+    /// 仅在 `gate` 返回 `Ok(())` 后才写入卷并递增 `generation`；若 `gate` 返回 `Err`，卷与代次保持零修改。
+    pub fn try_commit_edits_with_fallback<'a, E>(
+        &mut self,
+        edits: &[(WorldVoxel, VoxelSample)],
+        mut fallback_page: impl FnMut([i64; 3]) -> Option<&'a ChunkData>,
+        gate: impl FnOnce(&[(ChunkCoord, std::sync::Arc<ChunkData>)], &[UndoEntry]) -> Result<(), E>,
+    ) -> Result<(EditUndo, Vec<(ChunkCoord, std::sync::Arc<ChunkData>)>), E> {
+        let (staged_raw, undo_entries) = self.stage_edits(edits, &mut fallback_page);
+        if staged_raw.is_empty() {
+            return Ok((
+                EditUndo {
+                    volume_id: self.volume_id,
+                    entries: undo_entries,
+                },
+                Vec::new(),
+            ));
+        }
+        let staged: Vec<(ChunkCoord, std::sync::Arc<ChunkData>)> = staged_raw
+            .into_iter()
+            .map(|(p, page)| (ChunkCoord::new(p[0], p[1], p[2]), std::sync::Arc::new(page)))
+            .collect();
+        gate(&staged, &undo_entries)?;
+        for (coord, page) in &staged {
+            self.set_page_no_bump([coord.x, coord.y, coord.z], (**page).clone());
+        }
+        self.bump_generation();
+        Ok((
+            EditUndo {
+                volume_id: self.volume_id,
+                entries: undo_entries,
+            },
+            staged,
+        ))
     }
 
     /// 原子校验并应用 [`EditUndo`]：先确认卷身份与全部目标体素仍等于 `after`，冲突时整批拒绝且零修改。
@@ -1475,6 +1520,58 @@ impl VdbVolume {
             .collect();
         let _ = self.commit_edits(&restore);
         Ok(())
+    }
+
+    /// 原子校验并应用 [`EditUndo`]（支持未物化冷块只读基准与写前提交门）：
+    /// 冲突返回 `Err(Ok(conflict))`，提交门拒绝返回 `Err(Err(err))`，两种失败均保持卷与代次零修改。
+    pub fn try_apply_undo_with_fallback<'a, E>(
+        &mut self,
+        undo: EditUndo,
+        mut fallback_page: impl FnMut([i64; 3]) -> Option<&'a ChunkData>,
+        gate: impl FnOnce(&[(ChunkCoord, std::sync::Arc<ChunkData>)]) -> Result<(), E>,
+    ) -> Result<Vec<(ChunkCoord, std::sync::Arc<ChunkData>)>, Result<UndoConflict, E>> {
+        if undo.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if undo.volume_id != self.volume_id {
+            return Err(Ok(UndoConflict::VolumeMismatch {
+                expected: undo.volume_id,
+                actual: self.volume_id,
+            }));
+        }
+        for entry in &undo.entries {
+            let page_coord = [
+                entry.world.x >> CHUNK_SHIFT,
+                entry.world.y >> CHUNK_SHIFT,
+                entry.world.z >> CHUNK_SHIFT,
+            ];
+            let actual = if let Some(page) = fallback_page(page_coord) {
+                let idx = ChunkIndex::from_coords(
+                    (entry.world.x as u8) & PAGE_MASK,
+                    (entry.world.y as u8) & PAGE_MASK,
+                    (entry.world.z as u8) & PAGE_MASK,
+                )
+                .expect("32³ local coord");
+                page.get(idx)
+            } else {
+                self.get_voxel(entry.world.x, entry.world.y, entry.world.z)
+            };
+            if actual != entry.after {
+                return Err(Ok(UndoConflict::VoxelModified {
+                    world: entry.world,
+                    expected: entry.after,
+                    actual,
+                }));
+            }
+        }
+        let restore: Vec<(WorldVoxel, VoxelSample)> = undo
+            .entries
+            .into_iter()
+            .map(|e| (e.world, e.before))
+            .collect();
+        self.try_commit_edits_with_fallback(&restore, fallback_page, |staged, _| gate(staged))
+            .map(|(_, staged)| staged)
+            .map_err(Err)
     }
 
     fn get_page_clone(&self, page_coord: [i64; 3]) -> ChunkData {

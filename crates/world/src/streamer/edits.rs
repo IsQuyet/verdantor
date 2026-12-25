@@ -1,6 +1,9 @@
 //! 权威体素只读采样、区域摘要查询、VDB/COW 编辑提交与热刷新。
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use mesher::{SurfaceGeometry, SurfaceScratch, TransitionSpec};
 use rayon::prelude::*;
@@ -554,8 +557,8 @@ impl WorldStreamer {
             }
         }
 
-        let temp_materialized = match self.materialize_chunks_in_vdb(&target_chunks) {
-            Ok(temp) => temp,
+        let cold_bases = match self.load_cold_bases_for_vdb(&target_chunks) {
+            Ok(bases) => bases,
             Err((coord, reason)) => {
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason.clone());
                 self.stage_center_faulted_l0(coord);
@@ -563,31 +566,39 @@ impl WorldStreamer {
             }
         };
 
-        let undo = self.vdb.commit_edits(edits);
+        let storage = self.storage.as_deref();
+        let (undo, modified_chunks) = match self.vdb.try_commit_edits_with_fallback(
+            edits,
+            |page| {
+                let cc = ChunkCoord::new(page[0], page[1], page[2]);
+                cold_bases.get(&cc).map(Arc::as_ref)
+            },
+            |staged, _| {
+                if let Some(s) = storage {
+                    s.try_mark_dirty_batch(staged)
+                } else {
+                    Ok(())
+                }
+            },
+        ) {
+            Ok(res) => res,
+            Err(reason) => {
+                return Err(ChunkFaultError {
+                    coord: target_chunks[0],
+                    reason: format!("storage poisoned: {reason}"),
+                });
+            }
+        };
         if undo.is_empty() {
-            self.evict_temp_vdb_chunks(&temp_materialized);
             return Ok((EditOutcome::default(), undo));
         }
 
-        let (modified_coords, dirty_set) = collect_undo_entry_impacts(undo.entries());
-        for cc in temp_materialized {
-            if !modified_coords.contains(&cc) && !self.chunks.contains_key(&cc) {
-                self.vdb_cold_retained.remove(&cc);
-                if self.vdb_present.remove(&cc) {
-                    self.vdb
-                        .insert_chunk32(cc, ChunkData::uniform(VoxelSample::AIR));
-                }
-            }
-        }
-
-        let modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)> = modified_coords
-            .into_iter()
-            .map(|cc| (cc, Arc::new(self.vdb.get_chunk32(cc))))
-            .collect();
-        let outcome = self.finalize_vdb_chunk_edits(
+        let (_, dirty_set) = collect_undo_entry_impacts(undo.entries());
+        let outcome = self.finalize_committed_chunk_edits(
             modified_chunks,
             dirty_set,
             undo.entries().len(),
+            false,
             EditedVoxels::UndoEntries(undo.entries()),
         );
         Ok((outcome, undo))
@@ -624,8 +635,8 @@ impl WorldStreamer {
             }
         }
 
-        let temp_materialized = match self.materialize_chunks_in_vdb(&modified_coords) {
-            Ok(temp) => temp,
+        let cold_bases = match self.load_cold_bases_for_vdb(&modified_coords) {
+            Ok(bases) => bases,
             Err((coord, reason)) => {
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason.clone());
                 self.stage_center_faulted_l0(coord);
@@ -637,75 +648,54 @@ impl WorldStreamer {
         };
 
         let modified_voxels = undo.entries().len();
-        if let Err(conflict) = self.vdb.apply_undo(undo) {
-            self.evict_temp_vdb_chunks(&temp_materialized);
-            return Err(VdbUndoError::Conflict(conflict));
-        }
-
-        let modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)> = modified_coords
-            .into_iter()
-            .map(|cc| (cc, Arc::new(self.vdb.get_chunk32(cc))))
-            .collect();
-        Ok(self.finalize_vdb_chunk_edits(
-            modified_chunks,
-            dirty_set,
-            modified_voxels,
-            EditedVoxels::Points(&edited_points),
-        ))
-    }
-
-    fn materialize_chunks_in_vdb(
-        &mut self,
-        coords: &[ChunkCoord],
-    ) -> Result<Vec<ChunkCoord>, (ChunkCoord, String)> {
-        let mut temp_materialized = Vec::new();
-        for &cc in coords {
-            if !self.vdb_present.contains(&cc) {
-                match load_or_generate_chunk(self.storage.as_deref(), &self.generator, cc) {
-                    Ok(loaded) => {
-                        self.vdb.insert_chunk32(cc, (*loaded).clone());
-                        self.vdb_present.insert(cc);
-                        if !self.chunks.contains_key(&cc) {
-                            self.vdb_cold_retained.insert(cc);
-                            temp_materialized.push(cc);
-                        }
-                    }
-                    Err(reason) => {
-                        self.evict_temp_vdb_chunks(&temp_materialized);
-                        return Err((cc, reason));
-                    }
+        let storage = self.storage.as_deref();
+        let modified_chunks = match self.vdb.try_apply_undo_with_fallback(
+            undo,
+            |page| {
+                let cc = ChunkCoord::new(page[0], page[1], page[2]);
+                cold_bases.get(&cc).map(Arc::as_ref)
+            },
+            |staged| {
+                if let Some(s) = storage {
+                    s.try_mark_dirty_batch(staged)
+                } else {
+                    Ok(())
                 }
-            }
+            },
+        ) {
+            Ok(chunks) => chunks,
+            Err(Ok(conflict)) => return Err(VdbUndoError::Conflict(conflict)),
+            Err(Err(reason)) => return Err(VdbUndoError::StoragePoisoned(reason)),
+        };
+        if modified_chunks.is_empty() {
+            return Ok(EditOutcome::default());
         }
-        Ok(temp_materialized)
-    }
 
-    fn evict_temp_vdb_chunks(&mut self, coords: &[ChunkCoord]) {
-        for &cc in coords {
-            if !self.chunks.contains_key(&cc) {
-                self.vdb_cold_retained.remove(&cc);
-                if self.vdb_present.remove(&cc) {
-                    self.vdb
-                        .insert_chunk32(cc, ChunkData::uniform(VoxelSample::AIR));
-                }
-            }
-        }
-    }
-
-    fn finalize_vdb_chunk_edits(
-        &mut self,
-        modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
-        dirty_set: HashSet<ChunkCoord>,
-        modified_voxels: usize,
-        edited_voxels: EditedVoxels<'_>,
-    ) -> EditOutcome {
-        self.finalize_authoritative_chunk_edits(
+        Ok(self.finalize_committed_chunk_edits(
             modified_chunks,
             dirty_set,
             modified_voxels,
             false,
-            edited_voxels,
-        )
+            EditedVoxels::Points(&edited_points),
+        ))
+    }
+
+    fn load_cold_bases_for_vdb(
+        &self,
+        coords: &[ChunkCoord],
+    ) -> Result<HashMap<ChunkCoord, Arc<ChunkData>>, (ChunkCoord, String)> {
+        let mut bases = HashMap::new();
+        for &cc in coords {
+            if !self.vdb_present.contains(&cc) {
+                match load_or_generate_chunk(self.storage.as_deref(), &self.generator, cc) {
+                    Ok(loaded) => {
+                        bases.insert(cc, loaded);
+                    }
+                    Err(reason) => return Err((cc, reason)),
+                }
+            }
+        }
+        Ok(bases)
     }
 
     #[inline]
@@ -778,19 +768,38 @@ impl WorldStreamer {
         modified_voxels: usize,
         write_to_vdb: bool,
         edited_voxels: EditedVoxels<'_>,
-    ) -> EditOutcome {
-        if self.is_storage_poisoned()
-            || modified_voxels == 0
+    ) -> Result<EditOutcome, String> {
+        if let Some(reason) = self.storage_poison_reason() {
+            return Err(reason);
+        }
+        if modified_voxels == 0
             || modified_chunks.is_empty()
             || modified_chunks
                 .iter()
                 .any(|(coord, _)| self.is_chunk_faulted(*coord))
         {
-            return EditOutcome::default();
+            return Ok(EditOutcome::default());
         }
         if let Some(storage) = &self.storage {
-            storage.mark_dirty_batch(&modified_chunks);
+            storage.try_mark_dirty_batch(&modified_chunks)?;
         }
+        Ok(self.finalize_committed_chunk_edits(
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            write_to_vdb,
+            edited_voxels,
+        ))
+    }
+
+    fn finalize_committed_chunk_edits(
+        &mut self,
+        modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
+        dirty_set: HashSet<ChunkCoord>,
+        modified_voxels: usize,
+        write_to_vdb: bool,
+        edited_voxels: EditedVoxels<'_>,
+    ) -> EditOutcome {
         for (coord, chunk) in &modified_chunks {
             self.in_flight_gen.remove(coord);
             self.l0_supply_chunks.remove(coord);
@@ -941,6 +950,7 @@ impl WorldStreamer {
             1,
             EditedVoxels::Points(&edited_points),
         )
+        .unwrap_or_default()
     }
 
     /// 单格自然体素增量放置（仅在目标空气格且无硬方块时生效，绝不覆写原山坡实体，解耦于视觉 L0 切分）。
@@ -970,6 +980,7 @@ impl WorldStreamer {
             1,
             EditedVoxels::Points(&edited_points),
         )
+        .unwrap_or_default()
     }
 
     fn commit_prepared_break(
@@ -994,13 +1005,15 @@ impl WorldStreamer {
         };
         let dirty_set = dirty.into_iter().collect();
         let edited_points = [world_voxel];
-        let outcome = self.commit_chunk_batch(
+        match self.commit_chunk_batch(
             vec![(center, Arc::new(updated))],
             dirty_set,
             1,
             EditedVoxels::Points(&edited_points),
-        );
-        (outcome, Some(mined))
+        ) {
+            Ok(outcome) => (outcome, Some(mined)),
+            Err(_) => (EditOutcome::default(), None),
+        }
     }
 
     /// 单格自然体素原子破坏（检查 `diggable`，推回空气并更新受影响块，返回 `MinedVoxel`）。
@@ -1081,6 +1094,7 @@ impl WorldStreamer {
             modified_voxels,
             EditedVoxels::Points(&edited_points),
         )
+        .unwrap_or_default()
     }
 
     pub(crate) fn commit_chunk_batch(
@@ -1089,7 +1103,7 @@ impl WorldStreamer {
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
         edited_voxels: EditedVoxels<'_>,
-    ) -> EditOutcome {
+    ) -> Result<EditOutcome, String> {
         self.finalize_authoritative_chunk_edits(
             modified_chunks,
             dirty_set,

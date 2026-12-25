@@ -1524,3 +1524,283 @@ fn poisoned_storage_freezes_all_write_and_undo_paths_with_read_only_browsing_int
 
     streamer.shutdown_discard();
 }
+
+#[test]
+fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unmodified() {
+    let reg = ContentRegistry::builtin_core();
+    let brick = reg.block_id_by_name("core:brick").unwrap();
+    let wood = reg.block_id_by_name("core:wood").unwrap();
+    let rock = reg.natural_id_by_name("core:rock").unwrap();
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    let wood_sample = VoxelSample {
+        block: wood,
+        ..VoxelSample::AIR
+    };
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+
+    let arm_poison_at_gate =
+        |storage: &WorldStorage, seed_coord: ChunkCoord, seed_chunk: Arc<ChunkData>| {
+            storage.set_test_before_enqueue_hook(move |s| {
+                // 嵌套 EditTxGuard 在持有脏批时直接 drop，可在有无外层事务守卫时均确定性触发真实 poison_session。
+                let inner = s.begin_edit_tx();
+                s.mark_dirty(seed_coord, seed_chunk);
+                drop(inner);
+            });
+        };
+    let setup = |tag: &str| {
+        let dir = TempWorldDir::new(tag);
+        let storage = Arc::new(
+            WorldStorage::create_new(
+                dir.path(),
+                crate::WorldMeta::with_seed(generator.config().seed),
+            )
+            .expect("create storage"),
+        );
+        let mut streamer =
+            WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage));
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        let _ = wait_idle(&mut streamer);
+        (dir, storage, streamer)
+    };
+    let poison_seed_cc = ChunkCoord::new(9, 9, 9);
+    let poison_seed_chunk = Arc::new(ChunkData::uniform(brick_sample));
+    let same_chunk =
+        |a: &ChunkData, b: &ChunkData| voxel::ChunkIndex::all().all(|idx| a.get(idx) == b.get(idx));
+
+    // 1. commit_vdb_edits（热块 & 冷块）：入队门瞬时毒锁必须返回 Err 且保持 VDB/generation/chunks/collider 全零修改。
+    for (tag, target_v, is_cold) in [
+        ("gate_vdb_hot", WorldVoxel::new(4, 24, 4), false),
+        ("gate_vdb_cold", WorldVoxel::new(4, 68, 4), true),
+    ] {
+        let (_dir, storage, mut streamer) = setup(tag);
+        let cc = ChunkCoord::from_world_voxel(target_v.x, target_v.y, target_v.z);
+        assert_eq!(!streamer.chunks.contains_key(&cc), is_cold);
+        let vdb_gen_before = streamer.vdb().generation();
+        let was_vdb_present = streamer.vdb_present.contains(&cc);
+        let was_vdb_cold = streamer.vdb_cold_retained.contains(&cc);
+        let chunk_before = streamer.sample_chunk(cc).unwrap();
+        let ray_before = streamer
+            .collider()
+            .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0);
+        let pending_before = storage.pending_dirty_count();
+
+        arm_poison_at_gate(&storage, poison_seed_cc, Arc::clone(&poison_seed_chunk));
+        let err = streamer
+            .commit_vdb_edits(&[(target_v, brick_sample)])
+            .expect_err("poison at enqueue gate must reject commit_vdb_edits");
+        assert!(err.reason.contains("poisoned"), "got: {err}");
+        assert!(storage.is_poisoned());
+        assert_eq!(storage.pending_dirty_count(), pending_before);
+        assert_eq!(streamer.vdb().generation(), vdb_gen_before);
+        assert_eq!(streamer.vdb_present.contains(&cc), was_vdb_present);
+        assert_eq!(streamer.vdb_cold_retained.contains(&cc), was_vdb_cold);
+        assert_eq!(
+            streamer
+                .sample_voxel([target_v.x, target_v.y, target_v.z])
+                .unwrap()
+                .block,
+            crate::BLOCK_AIR
+        );
+        assert!(same_chunk(
+            &streamer.sample_chunk(cc).unwrap(),
+            &chunk_before
+        ));
+        assert_eq!(
+            streamer
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0),
+            ray_before
+        );
+        streamer.shutdown_discard();
+    }
+
+    // 2. apply_vdb_undo（热块 & 冷块）：入队门瞬时毒锁必须返回 Err(StoragePoisoned) 且全零修改。
+    for (tag, target_v) in [
+        ("gate_undo_hot", WorldVoxel::new(5, 24, 5)),
+        ("gate_undo_cold", WorldVoxel::new(5, 68, 5)),
+    ] {
+        let (_dir, storage, mut streamer) = setup(tag);
+        let cc = ChunkCoord::from_world_voxel(target_v.x, target_v.y, target_v.z);
+        let (_, undo) = streamer
+            .commit_vdb_edits(&[(target_v, wood_sample)])
+            .expect("seed undo edit");
+        streamer.flush_storage().expect("flush seed undo edit");
+        assert_eq!(
+            streamer
+                .sample_voxel([target_v.x, target_v.y, target_v.z])
+                .unwrap()
+                .block,
+            wood
+        );
+        let vdb_gen_before = streamer.vdb().generation();
+        let chunk_before = streamer.sample_chunk(cc).unwrap();
+        let hot_before = streamer.chunks.get(&cc).map(|c| c.as_ref().clone());
+
+        arm_poison_at_gate(&storage, poison_seed_cc, Arc::clone(&poison_seed_chunk));
+        let err = streamer
+            .apply_vdb_undo(undo)
+            .expect_err("poison at enqueue gate must reject apply_vdb_undo");
+        assert!(
+            matches!(err, VdbUndoError::StoragePoisoned(_)),
+            "expected StoragePoisoned, got: {err:?}"
+        );
+        assert!(storage.is_poisoned());
+        assert_eq!(storage.pending_dirty_count(), 0);
+        assert_eq!(streamer.vdb().generation(), vdb_gen_before);
+        assert_eq!(
+            streamer
+                .sample_voxel([target_v.x, target_v.y, target_v.z])
+                .unwrap()
+                .block,
+            wood
+        );
+        assert!(same_chunk(
+            &streamer.sample_chunk(cc).unwrap(),
+            &chunk_before
+        ));
+        if let Some(prev_hot) = hot_before {
+            assert!(same_chunk(streamer.chunks.get(&cc).unwrap(), &prev_hot));
+        }
+        streamer.shutdown_discard();
+    }
+
+    // 3. execute_placement_transaction（Survival + 活跃 EditTxGuard）：入队门瞬时毒锁必须返回 StoragePoisoned 且零扣料、零改地形/碰撞体。
+    {
+        let (_dir, storage, mut streamer) = setup("gate_placement");
+        let ground_hit = streamer
+            .collider()
+            .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+            .expect("ground hit");
+        let picked = streamer.pick_voxel_from_hit(ground_hit).expect("picked");
+        let cc = ChunkCoord::from_world_voxel(
+            picked.place_coord[0],
+            picked.place_coord[1],
+            picked.place_coord[2],
+        );
+        let mut inv = crate::SpatialInventory::default();
+        assert_eq!(inv.add_item("core:brick", 12, reg), 0);
+        let req = crate::PlacementRequest {
+            item_id: "core:brick".to_owned(),
+            anchor: picked.place_coord,
+            place_normal: ground_hit.normal,
+            context: crate::PlacementContext::default(),
+        };
+        let vdb_gen_before = streamer.vdb().generation();
+        let chunk_before = streamer.sample_chunk(cc).unwrap();
+        let ray_before = streamer
+            .collider()
+            .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0);
+        let tx = storage.begin_edit_tx();
+
+        arm_poison_at_gate(&storage, poison_seed_cc, Arc::clone(&poison_seed_chunk));
+        let outcome = crate::execute_placement_transaction(
+            &mut inv,
+            crate::PlayMode::Survival,
+            &mut streamer,
+            None,
+            reg,
+            &req,
+            Some(&tx),
+        );
+        assert!(
+            matches!(outcome, crate::PlacementOutcome::StoragePoisoned),
+            "expected StoragePoisoned, got: {outcome:?}"
+        );
+        assert!(storage.is_poisoned());
+        assert_eq!(storage.pending_dirty_count(), 0);
+        assert_eq!(inv.total_count("core:brick"), 12);
+        assert_eq!(streamer.vdb().generation(), vdb_gen_before);
+        assert_eq!(
+            streamer.sample_voxel(picked.place_coord).unwrap().block,
+            crate::BLOCK_AIR
+        );
+        assert!(same_chunk(
+            &streamer.sample_chunk(cc).unwrap(),
+            &chunk_before
+        ));
+        assert!(same_chunk(streamer.chunks.get(&cc).unwrap(), &chunk_before));
+        assert_eq!(
+            streamer
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0),
+            ray_before
+        );
+        drop(tx);
+        streamer.shutdown_discard();
+    }
+
+    // 4. break_voxel / edit_block / execute_sdf_sculpt：入队门瞬时毒锁均必须零修改且返回空语义。
+    {
+        let (_dir, storage, mut streamer) = setup("gate_break_edit_sculpt");
+        let brick_vox = [6, 24, 6];
+        let cc = ChunkCoord::from_world_voxel(brick_vox[0], brick_vox[1], brick_vox[2]);
+        assert_eq!(streamer.edit_block(brick_vox, brick).modified_voxels, 1);
+        streamer.flush_storage().expect("flush brick");
+        let vdb_gen_before = streamer.vdb().generation();
+        let chunk_before = streamer.sample_chunk(cc).unwrap();
+        let ray_before = streamer
+            .collider()
+            .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0);
+
+        arm_poison_at_gate(&storage, poison_seed_cc, Arc::clone(&poison_seed_chunk));
+        let (brk_out, mined) = streamer.break_voxel(brick_vox, reg);
+        assert_eq!(brk_out.modified_voxels, 0);
+        assert!(mined.is_none());
+        assert!(storage.is_poisoned());
+        assert_eq!(streamer.sample_voxel(brick_vox).unwrap().block, brick);
+        assert_eq!(streamer.vdb().generation(), vdb_gen_before);
+        assert!(same_chunk(
+            &streamer.sample_chunk(cc).unwrap(),
+            &chunk_before
+        ));
+        assert_eq!(
+            streamer
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0),
+            ray_before
+        );
+        streamer.shutdown_discard();
+    }
+    {
+        let (_dir, storage, mut streamer) = setup("gate_sculpt");
+        let ground_hit = streamer
+            .collider()
+            .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+            .expect("ground hit");
+        let picked = streamer.pick_voxel_from_hit(ground_hit).expect("picked");
+        let cc = ChunkCoord::from_world_voxel(
+            picked.break_coord[0],
+            picked.break_coord[1],
+            picked.break_coord[2],
+        );
+        assert_eq!(
+            streamer
+                .place_natural_voxel(picked.place_coord, rock)
+                .modified_voxels,
+            1
+        );
+        streamer.flush_storage().expect("flush mound");
+        let vdb_gen_before = streamer.vdb().generation();
+        let chunk_before = streamer.sample_chunk(cc).unwrap();
+
+        arm_poison_at_gate(&storage, poison_seed_cc, Arc::clone(&poison_seed_chunk));
+        let sculpt_out = crate::execute_sdf_sculpt(
+            &mut streamer,
+            picked.place_coord,
+            crate::SculptMode::Smooth,
+            2,
+            0.85,
+        );
+        assert_eq!(sculpt_out.modified_voxels, 0);
+        assert!(storage.is_poisoned());
+        assert_eq!(streamer.vdb().generation(), vdb_gen_before);
+        assert!(same_chunk(
+            &streamer.sample_chunk(cc).unwrap(),
+            &chunk_before
+        ));
+        streamer.shutdown_discard();
+    }
+}
