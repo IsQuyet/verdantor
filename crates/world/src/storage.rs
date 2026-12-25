@@ -1026,6 +1026,9 @@ impl WorldStorage {
 
     #[must_use]
     pub fn is_chunk_faulted(&self, coord: ChunkCoord) -> bool {
+        if self.faulted_seq_atomic.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.disk
             .read()
             .is_ok_and(|d| d.faulted_chunks.contains_key(&coord))
@@ -1034,6 +1037,9 @@ impl WorldStorage {
     /// 一次性返回以 `center` 为中心的 `3×3×3` 邻域内处于故障态的槽位位图（无故障块时 O(1) 返回 0）。
     #[must_use]
     pub(crate) fn faulted_neighborhood_mask(&self, center: ChunkCoord) -> u32 {
+        if self.faulted_seq_atomic.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let Ok(disk) = self.disk.read() else {
             return 0;
         };

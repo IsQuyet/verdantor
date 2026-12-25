@@ -3157,3 +3157,403 @@ fn wait_until_idle_drains_more_than_two_empty_short_circuit_batches_without_in_f
     );
     streamer.shutdown().unwrap();
 }
+
+#[test]
+fn node_shell_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff() {
+    use crate::LodContentBounds;
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 16, 2));
+    let mut uncached_tree = LodTree::default();
+    let mut prev_uncached_desired: std::collections::HashSet<LodCoord> =
+        std::collections::HashSet::new();
+    let shell_mode = TerrainFieldMode::default_macro_shell();
+    let use_macro_shell = generator.config().caves;
+
+    let build_content = |s: &WorldStreamer, view: LodViewParams| -> LodContentBounds {
+        if view.max_lod == 0 {
+            return LodContentBounds::unbounded();
+        }
+        let root_size_m = crate::collision::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
+        let gen_bounds = s.generator.content_bounds();
+        let mut active = [None; 3];
+        for (axis, slot) in active.iter_mut().enumerate() {
+            let Some(gen_interval) = gen_bounds.axis(axis) else {
+                continue;
+            };
+            let rc = (view.camera_pos[axis] / root_size_m).floor() as i64;
+            let view_min_m = rc.saturating_sub(view.root_radius) as f32 * root_size_m;
+            let view_max_m =
+                (rc.saturating_add(view.root_radius).saturating_add(1)) as f32 * root_size_m;
+            let camera_margin = (axis == 1).then_some((
+                view.camera_pos[1] - CAMERA_ROOT_VERT_MARGIN_M,
+                view.camera_pos[1] + CAMERA_ROOT_VERT_MARGIN_M,
+            ));
+            let dirty_interval = s.lod_overlay.dirty_axis_bounds_in_range_m(
+                axis,
+                view_min_m,
+                view_max_m,
+                view.max_lod,
+            );
+            let merged = LodContentBounds::union_intervals_in_window(
+                (view_min_m, view_max_m),
+                [Some(gen_interval), dirty_interval, camera_margin],
+            )
+            .unwrap_or((0.0, 0.0));
+            *slot = Some(merged);
+        }
+        LodContentBounds::from_axes(active[0], active[1], active[2])
+    };
+
+    // 预热初始视图，之后统计稳态 1.5m 移动/折返/降档恢复时的缓存命中率与 Cut/Diff 一致性。
+    let initial = view_params(
+        [8.0, 14.0, 8.0],
+        [1.0, 0.0, 0.0],
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        4,
+    );
+    streamer.update_view(initial);
+    let init_content = build_content(&streamer, initial);
+    let init_anchor = streamer.near_field_anchor;
+    let _ = uncached_tree.update(initial, init_content, |node, min_m, max_m| {
+        if !use_macro_shell
+            || init_anchor.is_none_or(|a| WorldStreamer::is_box_in_near_field(a, min_m, max_m))
+        {
+            generator.classify_lod_node_in_mode(node, TerrainFieldMode::Full)
+        } else {
+            generator.classify_lod_node_in_mode(node, shell_mode)
+        }
+    });
+    assert_eq!(streamer.lod_tree.desired(), uncached_tree.desired());
+    prev_uncached_desired.clone_from(uncached_tree.desired());
+
+    streamer.node_shell_cache.borrow_mut().reset_counters();
+    let mut positions: Vec<([f32; 3], u8)> = Vec::new();
+    let mut pos = [8.0_f32, 14.0, 8.0];
+    for _ in 0..24 {
+        pos[0] += 1.5;
+        positions.push((pos, MAX_LOD_LEVEL));
+    }
+    for _ in 0..10 {
+        pos[0] -= 1.5;
+        pos[2] += 1.5;
+        positions.push((pos, MAX_LOD_LEVEL));
+    }
+    positions.push((pos, 0));
+    positions.push(([pos[0] + 16.0, pos[1], pos[2]], 0));
+    positions.push(([pos[0] + 16.0, pos[1], pos[2]], MAX_LOD_LEVEL));
+
+    for (cam, max_lod) in positions {
+        let view = view_params(cam, [1.0, 0.0, 0.0], max_lod, LodQuality::Medium, 4);
+        streamer.update_view(view);
+        let content = build_content(&streamer, view);
+        let anchor = streamer.near_field_anchor;
+        let use_shell = max_lod > 0 && use_macro_shell;
+        let uncached_diff = uncached_tree.update(view, content, |node, min_m, max_m| {
+            if !use_shell
+                || anchor.is_none_or(|a| WorldStreamer::is_box_in_near_field(a, min_m, max_m))
+            {
+                generator.classify_lod_node_in_mode(node, TerrainFieldMode::Full)
+            } else {
+                generator.classify_lod_node_in_mode(node, shell_mode)
+            }
+        });
+        assert_eq!(
+            streamer.lod_tree.desired(),
+            uncached_tree.desired(),
+            "缓存路径与无缓存直接求值 Cut 在 {cam:?} (max_lod={max_lod}) 必须逐位一致"
+        );
+        let added_set: std::collections::HashSet<LodCoord> =
+            uncached_diff.added.iter().copied().collect();
+        let removed_set: std::collections::HashSet<LodCoord> =
+            uncached_diff.removed.iter().copied().collect();
+        for &n in &added_set {
+            assert!(!prev_uncached_desired.contains(&n));
+            assert!(streamer.lod_tree.is_desired(n));
+        }
+        for &n in &removed_set {
+            assert!(prev_uncached_desired.contains(&n));
+            assert!(!streamer.lod_tree.is_desired(n));
+        }
+        prev_uncached_desired.clone_from(uncached_tree.desired());
+    }
+
+    let (hits, misses) = {
+        let cache = streamer.node_shell_cache.borrow();
+        (cache.hits, cache.misses)
+    };
+    assert!(
+        hits > misses.saturating_mul(10),
+        "增量移动与切换下节点分类缓存应大幅消除重复求值，实得 hits={hits}, misses={misses}"
+    );
+    streamer.shutdown_discard();
+}
+
+#[test]
+fn node_shell_cache_never_masks_dynamic_edits_or_undo_collapse() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 16, 2));
+    let brick = brick_id();
+    let shell_mode = TerrainFieldMode::default_macro_shell();
+
+    let view = view_params(
+        [8.0, 14.0, 8.0],
+        [1.0, 0.0, 0.0],
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        3,
+    );
+    streamer.update_view(view);
+    let _ = wait_idle(&mut streamer);
+
+    // 1. 选定一个位于局部谷地上空、未命中全局高空早退而是实际落入热缓存的纯空气节点。
+    let air_coord = (0_i64..=2)
+        .flat_map(|cy| {
+            (-8_i64..=8).flat_map(move |cx| (-8_i64..=8).map(move |cz| ChunkCoord::new(cx, cy, cz)))
+        })
+        .find(|&c| {
+            let node = LodCoord::l0(c);
+            generator
+                .try_classify_macro_shell_lod_node_analytic(node)
+                .is_none()
+                && generator
+                    .classify_lod_node_in_mode(node, TerrainFieldMode::Full)
+                    .is_air()
+        })
+        .expect("应存在需局部包络分类的纯空 L0 区块");
+    let air_node = LodCoord::l0(air_coord);
+    assert!(
+        streamer
+            .classify_lod_node_cached(air_node, TerrainFieldMode::Full)
+            .is_air()
+    );
+    assert!(
+        streamer
+            .node_shell_cache
+            .borrow()
+            .hot
+            .contains_key(&air_node)
+    );
+
+    // 2. 选定一个位于近身域之外且在 MacroShell 下被判为 AlwaysSolid 的深腹节点（优先选取落入局部热缓存的块）。
+    let deep_candidates: Vec<ChunkCoord> = (6_i64..=12)
+        .flat_map(|cx| (-5_i64..=-1).map(move |cy| ChunkCoord::new(cx, cy, 0)))
+        .filter(|&c| {
+            let node = LodCoord::l0(c);
+            !streamer.is_lod_in_near_field(node)
+                && generator
+                    .classify_lod_node_in_mode(node, shell_mode)
+                    .is_solid()
+        })
+        .collect();
+    let deep_coord = deep_candidates
+        .iter()
+        .copied()
+        .find(|&c| {
+            generator
+                .try_classify_macro_shell_lod_node_analytic(LodCoord::l0(c))
+                .is_none()
+        })
+        .or_else(|| deep_candidates.first().copied())
+        .expect("应存在远景 MacroShell 深腹 AlwaysSolid 区块");
+    let deep_node = LodCoord::l0(deep_coord);
+    assert!(
+        streamer
+            .classify_lod_node_cached(deep_node, shell_mode)
+            .is_solid()
+    );
+    if generator
+        .try_classify_macro_shell_lod_node_analytic(deep_node)
+        .is_none()
+    {
+        assert!(
+            streamer
+                .node_shell_cache
+                .borrow()
+                .hot
+                .contains_key(&deep_node)
+        );
+    }
+    assert!(streamer.is_l0_deep_interior_pruned(deep_coord));
+
+    let air_origin = air_coord.origin_voxel().unwrap();
+    let deep_origin = deep_coord.origin_voxel().unwrap();
+    let (_, air_undo) = streamer
+        .commit_vdb_edits(&[(
+            voxel::WorldVoxel::new(air_origin[0] + 16, air_origin[1] + 16, air_origin[2] + 16),
+            voxel::VoxelSample {
+                natural: voxel::NaturalSample::AIR,
+                block: brick,
+                liquid: voxel::LiquidId(0),
+            },
+        )])
+        .expect("编辑纯空块应成功");
+    let (_, deep_undo) = streamer
+        .commit_vdb_edits(&[(
+            voxel::WorldVoxel::new(
+                deep_origin[0] + 16,
+                deep_origin[1] + 16,
+                deep_origin[2] + 16,
+            ),
+            voxel::VoxelSample::AIR,
+        )])
+        .expect("编辑深腹块应成功");
+
+    assert!(
+        streamer.lod_overlay.has_dirty_in_node(air_node),
+        "纯空块编辑必须击穿缓存并登记活跃脏叠层"
+    );
+    assert!(
+        streamer.lod_overlay.has_dirty_in_node(deep_node),
+        "深腹块编辑必须击穿缓存并登记活跃脏叠层"
+    );
+    assert!(
+        !streamer.is_l0_deep_interior_pruned(deep_coord),
+        "被编辑的深腹块绝不得继续被缓存剪枝"
+    );
+
+    // 撤销并等待折叠回基线均匀态。
+    streamer
+        .apply_vdb_undo(air_undo)
+        .expect("撤销纯空块编辑应成功");
+    streamer
+        .apply_vdb_undo(deep_undo)
+        .expect("撤销深腹块编辑应成功");
+    let _ = wait_idle(&mut streamer);
+
+    assert!(
+        !streamer.lod_overlay.has_dirty_in_node(air_node),
+        "撤销纯空块编辑后应折叠清除活跃脏标记"
+    );
+    assert!(
+        !streamer.lod_overlay.has_dirty_in_node(deep_node),
+        "撤销深腹块编辑后应折叠清除活跃脏标记"
+    );
+    assert!(
+        streamer.is_l0_deep_interior_pruned(deep_coord),
+        "撤销深腹块编辑后应恢复 MacroShell 深腹剪枝判定"
+    );
+    streamer.shutdown_discard();
+}
+
+#[test]
+fn node_shell_cache_stays_strictly_bounded_across_long_one_way_travel() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 8, 2));
+
+    let mut pos = [8.0_f32, 14.0, 8.0];
+    streamer.update_view(view_params(
+        pos,
+        [1.0, 0.0, 0.0],
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        2,
+    ));
+    let origin_probe = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
+    let _ = streamer.classify_lod_node_cached(origin_probe, TerrainFieldMode::Full);
+    let _ = streamer.classify_voxel_box_full_cached([0, -16, 0], [32, 16, 32]);
+    assert!(
+        streamer
+            .node_shell_cache
+            .borrow()
+            .hot
+            .contains_key(&origin_probe)
+    );
+
+    let mut peak_len = 0_usize;
+    let mut peak_box_len = 0_usize;
+    // 单向行进 2048m（跨越 8 个 L4 根格），验证离窗条目被实时回收且缓存不随距离线性增长。
+    for _ in 0..128 {
+        pos[0] += 16.0;
+        streamer.update_view(view_params(
+            pos,
+            [1.0, 0.0, 0.0],
+            MAX_LOD_LEVEL,
+            LodQuality::Medium,
+            2,
+        ));
+        let cache = streamer.node_shell_cache.borrow();
+        peak_len = peak_len.max(cache.len());
+        peak_box_len = peak_box_len.max(cache.box_len());
+        assert!(cache.len() <= 2 * super::super::NODE_SHELL_CACHE_HALF_CAP);
+        assert!(cache.box_len() <= 2 * super::super::NODE_BOX_CACHE_HALF_CAP);
+    }
+
+    let (final_len, final_box_len, origin_still_cached, origin_box_cached) = {
+        let cache = streamer.node_shell_cache.borrow();
+        (
+            cache.len(),
+            cache.box_len(),
+            cache.hot.contains_key(&origin_probe) || cache.warm.contains_key(&origin_probe),
+            cache.box_hot.contains_key(&([0, -16, 0], [31, 15, 31]))
+                || cache.box_warm.contains_key(&([0, -16, 0], [31, 15, 31])),
+        )
+    };
+    assert!(
+        !origin_still_cached && !origin_box_cached,
+        "单向移动 2048m 后起点根格的节点与边界盒缓存条目必须已被回收"
+    );
+    assert!(
+        final_len <= peak_len && final_len < 8_192,
+        "small-view 长距离探索后节点缓存应紧随活跃视窗保持有界: final={final_len}, peak={peak_len}"
+    );
+    assert!(
+        final_box_len <= peak_box_len && final_box_len < 8_192,
+        "small-view 长距离探索后边界盒缓存应保持有界: final={final_box_len}, peak={peak_box_len}"
+    );
+
+    // 验证双世代硬上限即使在单根网格内强行灌入超量条目也绝不越界。
+    {
+        let mut cache = super::super::NodeShellCache::default();
+        let node_cap = 2 * super::super::NODE_SHELL_CACHE_HALF_CAP;
+        for i in 0..(node_cap + 256) as i64 {
+            cache.insert(
+                LodCoord::l0(ChunkCoord::new(i, 0, 0)),
+                crate::worldgen::MacroShellClass::SurfaceBand,
+            );
+        }
+        assert!(cache.len() <= node_cap);
+
+        let box_cap = 2 * super::super::NODE_BOX_CACHE_HALF_CAP;
+        for i in 0..(box_cap + 256) as i64 {
+            cache.insert_box(([i, 0, 0], [i + 1, 1, 1]), RegionClass::MaybeSurface);
+        }
+        assert!(cache.box_len() <= box_cap);
+    }
+
+    // 清空/销毁前验证 clear 彻底释放缓存。
+    streamer.shutdown_discard();
+}
+
+#[test]
+fn near_field_anchor_incremental_flip_converges_without_mode_drift() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 32, 2));
+
+    let waypoints = [
+        [8.0_f32, 14.0, 8.0],
+        [20.0, 14.0, 8.0],
+        [36.0, 14.0, 12.0],
+        [18.0, 14.0, 8.0],
+        [52.0, 14.0, -8.0],
+    ];
+    for pos in waypoints {
+        streamer.update_view(view_params(
+            pos,
+            [1.0, 0.0, 0.0],
+            MAX_LOD_LEVEL,
+            LodQuality::Medium,
+            2,
+        ));
+        let _ = wait_idle(&mut streamer);
+        for &lod in streamer.lod_tree.desired() {
+            let target = streamer.desired_delivery_key(lod);
+            assert_eq!(
+                streamer.delivered_key(lod),
+                Some(target),
+                "近场锚点增量切换至 {pos:?} 并收敛后，节点 {lod:?} 交付键必须严格对齐目标"
+            );
+        }
+    }
+    streamer.shutdown_discard();
+}

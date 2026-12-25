@@ -580,7 +580,7 @@ fn wide_fov_maintains_2_to_1_balance_and_transition_spec_matches_finer_neighbors
             let has_finer = (spec.faces & face.bit()) != 0;
             assert_eq!(
                 has_finer,
-                tree.split_nodes.contains(&nb_same),
+                tree.is_split(nb_same),
                 "leaf {leaf:?} face {face:?} transition bit mismatch"
             );
             if has_finer {
@@ -592,7 +592,7 @@ fn wide_fov_maintains_2_to_1_balance_and_transition_spec_matches_finer_neighbors
                         && (dir[2] == 0 || (child.coord.z & 1) == i64::from(dir[2] < 0));
                     if touches_leaf {
                         assert!(
-                            !tree.split_nodes.contains(&child),
+                            !tree.is_split(child),
                             "2:1 balance violated: {leaf:?} borders split child {child:?}"
                         );
                     }

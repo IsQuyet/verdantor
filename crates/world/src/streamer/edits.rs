@@ -1369,7 +1369,7 @@ impl WorldStreamer {
     }
 
     pub(super) fn uniform_matches_baseline(&self, coord: ChunkCoord, uni: VoxelSample) -> bool {
-        if let Some(base) = self.generator.classify_chunk_uniform(coord) {
+        if let Some(base) = self.classify_chunk_uniform_cached(coord) {
             return base == uni;
         }
         let baseline = GEN_SCRATCH.with(|cell| {
@@ -1393,7 +1393,7 @@ impl WorldStreamer {
         coord: ChunkCoord,
         solid: (voxel::NaturalSample, voxel::BlockId),
     ) -> bool {
-        if let Some(base) = self.generator.classify_chunk_uniform(coord) {
+        if let Some(base) = self.classify_chunk_uniform_cached(coord) {
             return (base.natural, base.block) == solid;
         }
         let baseline = GEN_SCRATCH.with(|cell| {

@@ -34,11 +34,9 @@ impl WorldStreamer {
                 self.in_flight_gen.remove(&coord);
                 self.priority_gen.remove(&coord);
 
-                let is_pruned = self
-                    .desired_delivery_key(LodCoord::l0(coord))
-                    .is_l0_pruned();
-                let keep_visual = !is_pruned
-                    && (self.lod_tree.contains_l0(coord) || self.hysteresis_l0.contains(&coord));
+                let keep_visual = (self.lod_tree.contains_l0(coord)
+                    || self.hysteresis_l0.contains(&coord))
+                    && !self.is_l0_deep_interior_pruned(coord);
                 let keep_supply = self.supply_refcounts.contains_key(&coord);
                 if !keep_visual && !keep_supply {
                     return;
@@ -362,12 +360,9 @@ impl WorldStreamer {
                 self.priority_gen.remove(&coord);
                 continue;
             }
-            let is_pruned = self
-                .desired_delivery_key(LodCoord::l0(coord))
-                .is_l0_pruned();
             let need_visual = self.view.is_some()
-                && !is_pruned
-                && (self.lod_tree.contains_l0(coord) || self.hysteresis_l0.contains(&coord));
+                && (self.lod_tree.contains_l0(coord) || self.hysteresis_l0.contains(&coord))
+                && !self.is_l0_deep_interior_pruned(coord);
             let need_supply = self.supply_refcounts.contains_key(&coord);
             if (!need_visual && !need_supply)
                 || self.chunks.contains_key(&coord)
@@ -765,8 +760,7 @@ impl WorldStreamer {
             if !self.lod_overlay.has_refresh(coord)
                 && !self.lod_overlay.has_dirty_in_node(coord)
                 && !self
-                    .generator
-                    .classify_lod_node_in_mode(coord, field_mode)
+                    .classify_lod_node_cached(coord, field_mode)
                     .may_have_surface()
             {
                 self.stage_node(coord, target, Arc::clone(&self.empty_geometry));

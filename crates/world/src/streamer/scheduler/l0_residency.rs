@@ -524,7 +524,7 @@ impl WorldStreamer {
         {
             return None;
         }
-        self.generator.classify_chunk_uniform(coord)
+        self.classify_chunk_uniform_cached(coord)
     }
 
     pub(super) fn collect_l0_neighborhood_ready(

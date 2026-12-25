@@ -30,12 +30,12 @@ use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::LodOverlay,
-    lod_tree::{LodQuality, LodTree, LodViewParams},
+    lod_tree::{FastHashMap, LodQuality, LodTree, LodViewParams, RegionClass, RootGridBounds},
     mesh_cache::{
         DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, L0GeometryStamp, MeshLruCache,
     },
     storage::{StorageStats, WorldStorage},
-    worldgen::{TerrainFieldMode, TerrainGenerator, WorldgenScratch},
+    worldgen::{MacroShellClass, TerrainFieldMode, TerrainGenerator, WorldgenScratch},
 };
 
 /// 交互游玩期主线程光照消费默认毫秒预算（跨硬件按时间限流，不写死机型块数）。
@@ -472,9 +472,215 @@ impl L0MeshTestHook {
     }
 }
 
+/// 单个世代（`hot` 或 `warm`）的条目上限；双世代总上限为 `2 * NODE_SHELL_CACHE_HALF_CAP`。
+///
+/// 正常 `Medium` 质量（`max_lod = 4, root_radius = 8`）的活跃节点远低于 `half_cap`，
+/// `warm` 保持空表零分配；在极端大视距或 `High` 质量下仍严格保证总条目不超过 `65_536`。
+const NODE_SHELL_CACHE_HALF_CAP: usize = 32_768;
+const NODE_BOX_CACHE_HALF_CAP: usize = 16_384;
+
+type VoxelBoxCacheKey = ([i64; 3], [i64; 3]);
+
+/// 双世代有界程序化节点与边界盒分类缓存。
+///
+/// - 节点缓存存储不可变 `TerrainGenerator` 配置下的非平凡 `MacroShellClass`（供 `Full`/`MacroShell` 共享复用）；
+/// - 边界盒缓存存储 `is_authoritative_box_uniform_surface_free` 在 `Full` 域（含边带）的过渡面/棱盒分类；
+/// - 全局空天/极深岩在 O(1) 解析早退处直接返回而不占缓存槽位；
+/// - `LodTree` 根网格变化或清空时同步按活跃根范围（外扩 `L0` 余量）回收离窗条目，
+///   确保长距离单向移动与极端视距下总条目严格有界。
+#[derive(Default)]
+struct NodeShellCache {
+    hot: FastHashMap<LodCoord, MacroShellClass>,
+    warm: FastHashMap<LodCoord, MacroShellClass>,
+    box_hot: FastHashMap<VoxelBoxCacheKey, RegionClass>,
+    box_warm: FastHashMap<VoxelBoxCacheKey, RegionClass>,
+    last_roots: Option<RootGridBounds>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    analytic_shortcuts: u64,
+    #[cfg(test)]
+    box_hits: u64,
+    #[cfg(test)]
+    box_misses: u64,
+}
+
+impl NodeShellCache {
+    #[inline]
+    fn classify_lod_node(
+        &mut self,
+        generator: &TerrainGenerator,
+        node: LodCoord,
+        mode: TerrainFieldMode,
+    ) -> RegionClass {
+        let shell = self.classify_macro_shell(generator, node);
+        generator.region_class_for_lod_macro_shell(node, shell, mode)
+    }
+
+    #[inline]
+    fn classify_voxel_box_full(
+        &mut self,
+        generator: &TerrainGenerator,
+        min_v: [i128; 3],
+        max_excl_v: [i128; 3],
+    ) -> RegionClass {
+        let max_incl_v = [max_excl_v[0] - 1, max_excl_v[1] - 1, max_excl_v[2] - 1];
+        let (Ok(x0), Ok(y0), Ok(z0), Ok(x1), Ok(y1), Ok(z1)) = (
+            i64::try_from(min_v[0]),
+            i64::try_from(min_v[1]),
+            i64::try_from(min_v[2]),
+            i64::try_from(max_incl_v[0]),
+            i64::try_from(max_incl_v[1]),
+            i64::try_from(max_incl_v[2]),
+        ) else {
+            return generator
+                .try_classify_voxel_box_full_analytic(min_v, max_excl_v)
+                .unwrap_or_else(|| generator.classify_voxel_box_full_local(min_v, max_excl_v));
+        };
+        let key = ([x0, y0, z0], [x1, y1, z1]);
+        if let Some(&class) = self.box_hot.get(&key) {
+            #[cfg(test)]
+            {
+                self.box_hits += 1;
+            }
+            return class;
+        }
+        if let Some(class) = generator.try_classify_voxel_box_full_analytic(min_v, max_excl_v) {
+            #[cfg(test)]
+            {
+                self.analytic_shortcuts += 1;
+            }
+            return class;
+        }
+        if let Some(class) = self.box_warm.remove(&key) {
+            #[cfg(test)]
+            {
+                self.box_hits += 1;
+            }
+            self.insert_box(key, class);
+            return class;
+        }
+        #[cfg(test)]
+        {
+            self.box_misses += 1;
+        }
+        let class = generator.classify_voxel_box_full_local(min_v, max_excl_v);
+        self.insert_box(key, class);
+        class
+    }
+
+    #[inline]
+    fn classify_macro_shell(
+        &mut self,
+        generator: &TerrainGenerator,
+        node: LodCoord,
+    ) -> MacroShellClass {
+        if let Some(&shell) = self.hot.get(&node) {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return shell;
+        }
+        if let Some(shell) = generator.try_classify_macro_shell_lod_node_analytic(node) {
+            #[cfg(test)]
+            {
+                self.analytic_shortcuts += 1;
+            }
+            return shell;
+        }
+        if let Some(shell) = self.warm.remove(&node) {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            self.insert(node, shell);
+            return shell;
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        let shell = generator.classify_macro_shell_lod_node_local(node);
+        self.insert(node, shell);
+        shell
+    }
+
+    #[inline]
+    fn insert(&mut self, node: LodCoord, shell: MacroShellClass) {
+        if self.hot.len() >= NODE_SHELL_CACHE_HALF_CAP {
+            self.warm = std::mem::take(&mut self.hot);
+        }
+        self.hot.insert(node, shell);
+    }
+
+    #[inline]
+    fn insert_box(&mut self, key: VoxelBoxCacheKey, class: RegionClass) {
+        if self.box_hot.len() >= NODE_BOX_CACHE_HALF_CAP {
+            self.box_warm = std::mem::take(&mut self.box_hot);
+        }
+        self.box_hot.insert(key, class);
+    }
+
+    fn sync_roots(&mut self, roots: Option<RootGridBounds>) {
+        if self.last_roots == roots {
+            return;
+        }
+        self.last_roots = roots;
+        match roots {
+            None => {
+                self.hot.clear();
+                self.warm.clear();
+                self.box_hot.clear();
+                self.box_warm.clear();
+            }
+            Some(bounds) => {
+                self.hot
+                    .retain(|&node, _| bounds.overlaps_lod_with_l0_margin(node, 1));
+                self.warm
+                    .retain(|&node, _| bounds.overlaps_lod_with_l0_margin(node, 1));
+                self.box_hot
+                    .retain(|&(lo, hi), _| bounds.overlaps_voxel_box_with_l0_margin(lo, hi, 2));
+                self.box_warm
+                    .retain(|&(lo, hi), _| bounds.overlaps_voxel_box_with_l0_margin(lo, hi, 2));
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.hot.clear();
+        self.warm.clear();
+        self.box_hot.clear();
+        self.box_warm.clear();
+        self.last_roots = None;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.hot.len() + self.warm.len()
+    }
+
+    #[cfg(test)]
+    fn box_len(&self) -> usize {
+        self.box_hot.len() + self.box_warm.len()
+    }
+
+    #[cfg(test)]
+    fn reset_counters(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+        self.analytic_shortcuts = 0;
+        self.box_hits = 0;
+        self.box_misses = 0;
+    }
+}
+
 /// 单一权威内存驻留与 Rayon 异步流式加载/构网调度器（L0–L4 八叉树 SSE LOD）。
 pub struct WorldStreamer {
     generator: TerrainGenerator,
+    node_shell_cache: RefCell<NodeShellCache>,
     content: Arc<ContentRegistry>,
     config: StreamerConfig,
     storage: Option<Arc<WorldStorage>>,
@@ -580,6 +786,7 @@ impl WorldStreamer {
         let vdb = VdbVolume::new(content.emissive_rules());
         Self {
             generator,
+            node_shell_cache: RefCell::new(NodeShellCache::default()),
             content,
             config: StreamerConfig {
                 max_in_flight_gen: config.max_in_flight_gen.max(1),
@@ -934,6 +1141,45 @@ impl WorldStreamer {
         TerrainFieldMode::default_macro_shell()
     }
 
+    #[inline]
+    pub(super) fn classify_lod_node_cached(
+        &self,
+        node: LodCoord,
+        mode: TerrainFieldMode,
+    ) -> RegionClass {
+        self.node_shell_cache
+            .borrow_mut()
+            .classify_lod_node(&self.generator, node, mode)
+    }
+
+    #[inline]
+    pub(super) fn classify_voxel_box_full_cached(
+        &self,
+        min_v: [i128; 3],
+        max_excl_v: [i128; 3],
+    ) -> RegionClass {
+        self.node_shell_cache.borrow_mut().classify_voxel_box_full(
+            &self.generator,
+            min_v,
+            max_excl_v,
+        )
+    }
+
+    #[inline]
+    pub(super) fn classify_chunk_uniform_cached(
+        &self,
+        coord: ChunkCoord,
+    ) -> Option<voxel::VoxelSample> {
+        let [_, oy, _] = coord.origin_voxel()?;
+        if let Some(max_incl) = oy.checked_add(i64::from(voxel::CHUNK_EDGE) - 1)
+            && let Some(sample) = self.generator.coarse_uniform_y_range(oy, max_incl)
+        {
+            return Some(sample);
+        }
+        let class = self.classify_lod_node_cached(LodCoord::l0(coord), TerrainFieldMode::Full);
+        self.generator.uniform_sample_for_class(class)
+    }
+
     /// 判定视觉 `L0` 区块是否被远景宏壳深腹剪枝为 `AlwaysSolid`（零体素生成、零构网、零显存）。
     #[inline]
     pub(super) fn is_l0_deep_interior_pruned(&self, coord: ChunkCoord) -> bool {
@@ -947,8 +1193,7 @@ impl WorldStreamer {
         {
             return false;
         }
-        self.generator
-            .classify_lod_node_in_mode(LodCoord::l0(coord), mode)
+        self.classify_lod_node_cached(LodCoord::l0(coord), mode)
             .is_solid()
     }
 
@@ -1084,6 +1329,7 @@ impl WorldStreamer {
     fn teardown_channels_and_take_storage(&mut self) -> Option<Arc<WorldStorage>> {
         self.view = None;
         self.lod_tree.clear();
+        self.node_shell_cache.borrow_mut().clear();
         self.hysteresis_l0.clear();
         self.l0_supply_chunks.clear();
         self.l0_mesh_closures.clear();

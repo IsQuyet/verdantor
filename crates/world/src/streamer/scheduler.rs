@@ -441,49 +441,61 @@ impl WorldStreamer {
         {
             self.coarsening_priority_rebuilds += 1;
         }
-        let mut best_act: HashMap<TransitionAction, u8> = HashMap::new();
-        let mut queue: Vec<(TransitionAction, u8)> = Vec::new();
+        let mut best_act: crate::lod_tree::FastHashMap<TransitionAction, u8> =
+            crate::lod_tree::FastHashMap::default();
+        // 按层级从高到低分桶出队，保证每个动作至多被最高优先级展开一次（消除跨层级重复回访）。
+        let mut buckets: [Vec<TransitionAction>; crate::lod::LOD_LEVEL_COUNT] = Default::default();
         for &anc in self.stale_ancestor_counts.keys() {
             if anc.level > 0 && self.is_desired(anc) && !self.is_delivered(anc) {
                 let root = TransitionAction::Deliver(anc);
                 let prio = anc.level;
                 if prio > best_act.get(&root).copied().unwrap_or(0) {
                     best_act.insert(root, prio);
-                    queue.push((root, prio));
+                    buckets[prio as usize].push(root);
                 }
             }
         }
+        let mut memo = super::transition::PriorityDepMemo::default();
         let mut priorities: HashMap<LodCoord, u8> = HashMap::new();
-        while let Some((act, prio)) = queue.pop() {
-            if best_act.get(&act).copied().unwrap_or(0) > prio {
-                continue;
-            }
-            match act {
-                TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
-                    if lod.level > 0 {
-                        priorities
-                            .entry(lod)
-                            .and_modify(|p| *p = (*p).max(prio))
-                            .or_insert(prio);
+        for prio in (1..crate::lod::LOD_LEVEL_COUNT).rev() {
+            let prio_u8 = prio as u8;
+            while let Some(act) = buckets[prio].pop() {
+                if best_act.get(&act).copied().unwrap_or(0) > prio_u8 {
+                    continue;
+                }
+                match act {
+                    TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
+                        if lod.level > 0 {
+                            priorities
+                                .entry(lod)
+                                .and_modify(|p| *p = (*p).max(prio_u8))
+                                .or_insert(prio_u8);
+                        }
+                        self.push_action_dependencies_memoized(act, &mut memo, &mut |dep| {
+                            if prio_u8 > best_act.get(&dep).copied().unwrap_or(0) {
+                                best_act.insert(dep, prio_u8);
+                                buckets[prio].push(dep);
+                            }
+                        });
+                    }
+                    TransitionAction::Refine(anc) => {
+                        self.for_each_desired_leaf(anc, &mut |leaf| {
+                            if leaf.level > 0 && !self.is_delivered(leaf) {
+                                priorities
+                                    .entry(leaf)
+                                    .and_modify(|p| *p = (*p).max(prio_u8))
+                                    .or_insert(prio_u8);
+                            }
+                            self.push_leaf_boundary_deps_memoized(leaf, &mut memo, &mut |dep| {
+                                if prio_u8 > best_act.get(&dep).copied().unwrap_or(0) {
+                                    best_act.insert(dep, prio_u8);
+                                    buckets[prio].push(dep);
+                                }
+                            });
+                        });
                     }
                 }
-                TransitionAction::Refine(anc) => {
-                    self.for_each_desired_leaf(anc, &mut |leaf| {
-                        if leaf.level > 0 && !self.is_delivered(leaf) {
-                            priorities
-                                .entry(leaf)
-                                .and_modify(|p| *p = (*p).max(prio))
-                                .or_insert(prio);
-                        }
-                    });
-                }
             }
-            self.push_action_dependencies(act, &mut |dep| {
-                if prio > best_act.get(&dep).copied().unwrap_or(0) {
-                    best_act.insert(dep, prio);
-                    queue.push((dep, prio));
-                }
-            });
         }
         self.coarsening_priorities = priorities;
     }

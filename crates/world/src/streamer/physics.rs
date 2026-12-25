@@ -625,7 +625,10 @@ impl WorldStreamer {
             return false;
         }
         matches!(
-            self.generator.classify_lod_node(LodCoord::l0(coord)),
+            self.classify_lod_node_cached(
+                LodCoord::l0(coord),
+                crate::worldgen::TerrainFieldMode::Full,
+            ),
             RegionClass::AlwaysAir | RegionClass::AlwaysWater
         )
     }

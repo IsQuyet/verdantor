@@ -82,6 +82,7 @@ impl WorldStreamer {
         let prev_max_lod = prev_view.map(|v| v.max_lod);
         let prev_focus_chunk = self.focus_chunk;
         let focus_chunk = view.focus_chunk();
+        let prev_near_anchor = self.near_field_anchor;
         let near_field_moved = self.update_near_field_anchor(view.camera_pos);
         self.view = Some(view);
         self.focus_chunk = focus_chunk;
@@ -128,17 +129,22 @@ impl WorldStreamer {
         let near_anchor = self.near_field_anchor;
         let use_macro_shell = view.max_lod > 0 && generator.config().caves;
         let shell_mode = TerrainFieldMode::default_macro_shell();
-        let diff = self.lod_tree.update(view, content, |node, min_m, max_m| {
-            if overlay.has_dirty_in_node(node) {
-                RegionClass::MaybeSurface
-            } else if !use_macro_shell
-                || near_anchor.is_none_or(|a| Self::is_box_in_near_field(a, min_m, max_m))
-            {
-                generator.classify_lod_node_in_mode(node, TerrainFieldMode::Full)
-            } else {
-                generator.classify_lod_node_in_mode(node, shell_mode)
-            }
-        });
+        let diff = {
+            let mut shell_cache = self.node_shell_cache.borrow_mut();
+            let diff = self.lod_tree.update(view, content, |node, min_m, max_m| {
+                if overlay.has_dirty_in_node(node) {
+                    RegionClass::MaybeSurface
+                } else if !use_macro_shell
+                    || near_anchor.is_none_or(|a| Self::is_box_in_near_field(a, min_m, max_m))
+                {
+                    shell_cache.classify_lod_node(generator, node, TerrainFieldMode::Full)
+                } else {
+                    shell_cache.classify_lod_node(generator, node, shell_mode)
+                }
+            });
+            shell_cache.sync_roots(self.lod_tree.root_bounds());
+            diff
+        };
         let cut_changed = !diff.is_empty();
         if !cut_changed
             && !force
@@ -297,19 +303,24 @@ impl WorldStreamer {
         let mut pending_gen = std::mem::take(&mut self.pending_gen);
         pending_gen.retain_mut(|(prio, dist2, coord)| {
             let c = *coord;
-            let is_pruned = self.desired_delivery_key(LodCoord::l0(c)).is_l0_pruned();
-            let need_visual = self.lod_tree.contains_l0(c) && !is_pruned;
-            let need_supply = self.supply_refcounts.contains_key(&c);
-            let keep = (need_visual || need_supply)
-                && !self.chunks.contains_key(&c)
-                && (need_visual
-                    || (!self.vdb_present.contains(&c) && !self.l0_supply_chunks.contains_key(&c)))
-                && !self.faulted_chunks.contains_key(&c)
-                && !self
+            let keep = if self.chunks.contains_key(&c)
+                || self.in_flight_gen.contains_key(&c)
+                || self.faulted_chunks.contains_key(&c)
+                || self
                     .storage
                     .as_deref()
                     .is_some_and(|s| s.is_chunk_faulted(c))
-                && !self.in_flight_gen.contains_key(&c);
+            {
+                false
+            } else {
+                let need_visual =
+                    self.lod_tree.contains_l0(c) && !self.is_l0_deep_interior_pruned(c);
+                let need_supply = self.supply_refcounts.contains_key(&c);
+                need_visual
+                    || (need_supply
+                        && !self.vdb_present.contains(&c)
+                        && !self.l0_supply_chunks.contains_key(&c))
+            };
             if keep {
                 *prio = self.priority_gen.contains(&c);
                 *dist2 = distance_sq(focus_chunk, c);
@@ -325,12 +336,15 @@ impl WorldStreamer {
         let mut pending_lod = std::mem::take(&mut self.pending_lod);
         let mut clear_refreshes = Vec::new();
         pending_lod.retain(|lod| {
-            if self.is_desired(lod)
-                && !self.is_delivered_key_current(lod)
-                && !self.is_staged_key_current(lod)
-                && !self.in_flight_lod.contains_key(&lod)
-            {
-                true
+            if self.is_desired(lod) && !self.in_flight_lod.contains_key(&lod) {
+                let target = self.desired_delivery_key(lod);
+                let delivered_ok = self
+                    .delivered_key(lod)
+                    .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k));
+                let staged_ok = self
+                    .staged_key(lod)
+                    .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k));
+                !delivered_ok && !staged_ok
             } else {
                 if !self.is_desired(lod) && !self.is_delivered(lod) {
                     clear_refreshes.push(lod);
@@ -568,26 +582,30 @@ impl WorldStreamer {
                         continue;
                     }
                     let target = self.desired_delivery_key(lod);
-                    let new_spec = self.lod_tree.transition_spec(lod);
-                    if self.staged_meshes.contains_key(&lod) && !self.is_staged_key_current(lod) {
+                    let Some(new_spec) = target.coarse_spec() else {
+                        continue;
+                    };
+                    if self.staged_key(lod).is_some_and(|k| !k.satisfies(target)) {
                         self.staged_meshes.remove(&lod);
                         self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                     }
-                    if self.in_flight_lod.contains_key(&lod) && !self.is_in_flight_key_current(lod)
+                    if self
+                        .in_flight_key(lod)
+                        .is_some_and(|k| !k.satisfies(target))
                     {
                         self.in_flight_lod.remove(&lod);
-                        if !self.is_staged_key_current(lod) {
+                        if !self.staged_key(lod).is_some_and(|k| k.satisfies(target)) {
                             self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                         }
                     }
                     if self.is_delivered(lod) {
                         let was_pending = self.pending_spec_updates.contains(&lod);
-                        let now_pending = self.sync_pending_spec_update(lod);
+                        let now_pending = self.sync_pending_spec_update_with_spec(lod, new_spec);
                         if now_pending {
                             self.coarsening_priorities_dirty = true;
                             if !self.try_promote_surface_free_delivered_spec(lod, new_spec)
-                                && !self.is_staged_key_current(lod)
-                                && !self.is_in_flight_key_current(lod)
+                                && !self.staged_key(lod).is_some_and(|k| k.satisfies(target))
+                                && !self.in_flight_key(lod).is_some_and(|k| k.satisfies(target))
                             {
                                 self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
                             }
@@ -606,7 +624,14 @@ impl WorldStreamer {
         // 当玩家近身完整域锚点移动、强制刷新或 max_lod 切换（含切回 max_lod==0 纯 L0）时，
         // 协调已驻留在 desired 中但求值域发生变化的叶节点，确保无遗留旧 Shell/剪枝。
         if near_field_moved || force || prev_max_lod != Some(view.max_lod) {
-            self.reconcile_near_field_mode_flips(focus_chunk);
+            let full_scan = force
+                || synced_faults
+                || prev_max_lod != Some(view.max_lod)
+                || prev_near_anchor.is_none();
+            self.reconcile_near_field_mode_flips(
+                focus_chunk,
+                if full_scan { None } else { prev_near_anchor },
+            );
         }
 
         // 升序排列 (priority, Reverse(dist2))，使 pop() 优先弹出高优先级且距焦点最近的区块。
@@ -724,20 +749,35 @@ impl WorldStreamer {
         }
     }
 
-    fn reconcile_near_field_mode_flips(&mut self, focus_chunk: ChunkCoord) {
-        let desired_l0: Vec<ChunkCoord> = self.lod_tree.desired_l0().iter().copied().collect();
-        for coord in desired_l0 {
+    fn reconcile_near_field_mode_flips(
+        &mut self,
+        focus_chunk: ChunkCoord,
+        prev_near_anchor: Option<[f32; 3]>,
+    ) {
+        let new_anchor = self.near_field_anchor;
+        let mut flipped_l0 = Vec::new();
+        let mut flipped_coarse = Vec::new();
+        for &lod in self.lod_tree.desired() {
+            if let (Some(old_a), Some(new_a)) = (prev_near_anchor, new_anchor) {
+                let (min_m, max_m) = Self::lod_bounds_m(lod);
+                if Self::is_box_in_near_field(old_a, min_m, max_m)
+                    == Self::is_box_in_near_field(new_a, min_m, max_m)
+                {
+                    continue;
+                }
+            }
+            if lod.level == 0 {
+                flipped_l0.push(lod.coord);
+            } else {
+                flipped_coarse.push(lod);
+            }
+        }
+
+        for coord in flipped_l0 {
             self.reconcile_single_l0_field_mode(coord);
         }
 
-        let desired_coarse: Vec<LodCoord> = self
-            .lod_tree
-            .desired()
-            .iter()
-            .copied()
-            .filter(|n| n.level > 0)
-            .collect();
-        for lod in desired_coarse {
+        for lod in flipped_coarse {
             let target = self.desired_delivery_key(lod);
             let desired_mode = target.field_mode();
 
@@ -759,16 +799,19 @@ impl WorldStreamer {
             }
 
             // 2. 统一对账：清理与目标键失配的在途票据与暂存网格，未对齐且无匹配生产者时立即补排。
-            if self.in_flight_lod.contains_key(&lod) && !self.is_in_flight_key_current(lod) {
+            if self
+                .in_flight_key(lod)
+                .is_some_and(|k| !k.satisfies(target))
+            {
                 self.in_flight_lod.remove(&lod);
             }
-            if self.staged_meshes.contains_key(&lod) && !self.is_staged_key_current(lod) {
+            if self.staged_key(lod).is_some_and(|k| !k.satisfies(target)) {
                 self.staged_meshes.remove(&lod);
             }
-            if !self.is_delivered_key_current(lod)
-                && !self.is_staged_key_current(lod)
-                && !self.is_in_flight_key_current(lod)
-            {
+            let delivered_ok = self.delivered_key(lod).is_some_and(|k| k.satisfies(target));
+            let staged_ok = self.staged_key(lod).is_some_and(|k| k.satisfies(target));
+            let in_flight_ok = self.in_flight_key(lod).is_some_and(|k| k.satisfies(target));
+            if !delivered_ok && !staged_ok && !in_flight_ok {
                 self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
             }
         }

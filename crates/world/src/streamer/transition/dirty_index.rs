@@ -150,6 +150,24 @@ impl WorldStreamer {
             return false;
         }
         let needs = self.needs_delivered_spec_update(lod);
+        self.apply_pending_spec_update(lod, needs)
+    }
+
+    pub(in crate::streamer) fn sync_pending_spec_update_with_spec(
+        &mut self,
+        lod: LodCoord,
+        new_spec: mesher::TransitionSpec,
+    ) -> bool {
+        if lod.level == 0 {
+            return false;
+        }
+        let needs = self.is_desired(lod)
+            && self.is_delivered(lod)
+            && self.delivered_spec(lod) != Some(new_spec);
+        self.apply_pending_spec_update(lod, needs)
+    }
+
+    fn apply_pending_spec_update(&mut self, lod: LodCoord, needs: bool) -> bool {
         if needs {
             if self.pending_spec_updates.insert(lod) {
                 self.coarsening_priorities_dirty = true;

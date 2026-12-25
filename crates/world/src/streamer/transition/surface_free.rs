@@ -267,13 +267,25 @@ impl WorldStreamer {
     /// 严格依据权威体素数据判定，绝不以粗采样空网格代替精细无表面判定；缺失旧 `spec` 记录或
     /// 非空在屏节点在本次变更涉及的共享面/棱上带有未交付刷新义务时保守返回 `false`。
     pub(in crate::streamer) fn is_delivered_spec_update_boundary_free(&self, nb: LodCoord) -> bool {
-        if !self.needs_delivered_spec_update(nb) {
+        if nb.level == 0 || !self.is_desired(nb) || !self.is_delivered(nb) {
             return true;
         }
         let Some(old_spec) = self.delivered_spec(nb) else {
             return false;
         };
         let new_spec = self.lod_tree.transition_spec(nb);
+        if old_spec == new_spec {
+            return true;
+        }
+        self.is_delivered_spec_update_boundary_free_for_specs(nb, old_spec, new_spec)
+    }
+
+    pub(in crate::streamer) fn is_delivered_spec_update_boundary_free_for_specs(
+        &self,
+        nb: LodCoord,
+        old_spec: TransitionSpec,
+        new_spec: TransitionSpec,
+    ) -> bool {
         if self.delivered_non_empty(nb) {
             let changed_faces = old_spec.faces ^ new_spec.faces;
             if changed_faces != 0 && self.lod_overlay.has_refresh_on_face(nb, changed_faces) {
@@ -313,7 +325,7 @@ impl WorldStreamer {
         nb: LodCoord,
         face: TransitionFace,
     ) -> bool {
-        if nb.level == 0 || !self.needs_delivered_spec_update(nb) {
+        if nb.level == 0 || !self.is_desired(nb) || !self.is_delivered(nb) {
             return true;
         }
         let Some(old_spec) = self.delivered_spec(nb) else {
@@ -323,6 +335,16 @@ impl WorldStreamer {
         if old_spec == new_spec {
             return true;
         }
+        self.is_delivered_spec_face_update_boundary_free_for_specs(nb, face, old_spec, new_spec)
+    }
+
+    pub(in crate::streamer) fn is_delivered_spec_face_update_boundary_free_for_specs(
+        &self,
+        nb: LodCoord,
+        face: TransitionFace,
+        old_spec: TransitionSpec,
+        new_spec: TransitionSpec,
+    ) -> bool {
         let non_empty_on_screen = self.delivered_non_empty(nb);
         if ((old_spec.faces ^ new_spec.faces) & face.bit()) != 0 {
             if non_empty_on_screen && self.lod_overlay.has_refresh_on_face(nb, face.bit()) {
@@ -544,7 +566,7 @@ impl WorldStreamer {
         if base_uniform.is_none() {
             base_uniform = self
                 .generator
-                .uniform_sample_for_class(self.generator.classify_voxel_box(min_v, max_excl_v));
+                .uniform_sample_for_class(self.classify_voxel_box_full_cached(min_v, max_excl_v));
         }
         let Some(base_sample) = base_uniform else {
             return false;

@@ -7,12 +7,12 @@ mod surface_free;
 
 use std::collections::{HashMap, HashSet};
 
-pub(super) use self::geometry::compute_lod_edit_impact;
 #[cfg(test)]
 pub(super) use self::geometry::{
     opposite_face, transition_edge_bit, transition_edge_influence_box,
     transition_face_influence_box,
 };
+pub(super) use self::{cluster::PriorityDepMemo, geometry::compute_lod_edit_impact};
 use crate::lod::LodCoord;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

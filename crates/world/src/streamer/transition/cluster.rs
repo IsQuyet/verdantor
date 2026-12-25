@@ -404,21 +404,42 @@ impl WorldStreamer {
         act: TransitionAction,
         push_dep: &mut impl FnMut(TransitionAction),
     ) {
+        self.push_action_dependencies_impl(act, None, push_dep);
+    }
+
+    pub(in crate::streamer) fn push_action_dependencies_memoized(
+        &self,
+        act: TransitionAction,
+        memo: &mut PriorityDepMemo,
+        push_dep: &mut impl FnMut(TransitionAction),
+    ) {
+        self.push_action_dependencies_impl(act, Some(memo), push_dep);
+    }
+
+    fn push_action_dependencies_impl(
+        &self,
+        act: TransitionAction,
+        mut memo: Option<&mut PriorityDepMemo>,
+        push_dep: &mut impl FnMut(TransitionAction),
+    ) {
         match act {
             TransitionAction::Refine(anc) => {
                 self.for_each_desired_leaf(anc, &mut |leaf| {
-                    self.push_leaf_boundary_deps(leaf, push_dep);
+                    self.push_leaf_boundary_deps_impl(leaf, memo.as_deref_mut(), push_dep);
                 });
             }
             TransitionAction::Deliver(lod) => {
-                self.push_leaf_boundary_deps(lod, push_dep);
+                self.push_leaf_boundary_deps_impl(lod, memo.as_deref_mut(), push_dep);
                 if lod.level > 0 && self.stale_ancestor_count(lod) > 0 {
-                    self.push_coarsen_neighbor_spec_deps(lod, push_dep);
+                    self.push_coarsen_neighbor_spec_deps_impl(lod, memo, push_dep);
                 }
             }
             TransitionAction::UpdateSpec(lod) => {
                 let old_spec = self.delivered_spec(lod).unwrap_or(TransitionSpec::NONE);
-                let new_spec = self.lod_tree.transition_spec(lod);
+                let new_spec = match memo.as_deref_mut() {
+                    Some(m) => m.transition_spec(&self.lod_tree, lod),
+                    None => self.lod_tree.transition_spec(lod),
+                };
                 for (face, dir) in TRANSITION_FACE_DIRS {
                     let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) else {
                         continue;
@@ -440,23 +461,43 @@ impl WorldStreamer {
                     }
                     if new_spec.neighbor_faces[face.index()]
                         != old_spec.neighbor_faces[face.index()]
-                        && self.needs_delivered_spec_update(nb_same)
-                        && !self.is_delivered_spec_update_boundary_free(nb_same)
                     {
-                        push_dep(TransitionAction::UpdateSpec(nb_same));
+                        let blocked = match memo.as_deref_mut() {
+                            Some(m) => m.needs_non_free_spec_update(self, nb_same),
+                            None => {
+                                self.needs_delivered_spec_update(nb_same)
+                                    && !self.is_delivered_spec_update_boundary_free(nb_same)
+                            }
+                        };
+                        if blocked {
+                            push_dep(TransitionAction::UpdateSpec(nb_same));
+                        }
                     }
                 }
             }
         }
     }
 
-    pub(in crate::streamer) fn push_leaf_boundary_deps(
+    pub(in crate::streamer) fn push_leaf_boundary_deps_memoized(
         &self,
         leaf: LodCoord,
+        memo: &mut PriorityDepMemo,
+        push_dep: &mut impl FnMut(TransitionAction),
+    ) {
+        self.push_leaf_boundary_deps_impl(leaf, Some(memo), push_dep);
+    }
+
+    fn push_leaf_boundary_deps_impl(
+        &self,
+        leaf: LodCoord,
+        mut memo: Option<&mut PriorityDepMemo>,
         push_dep: &mut impl FnMut(TransitionAction),
     ) {
         let leaf_spec = if leaf.level > 0 {
-            self.lod_tree.transition_spec(leaf)
+            match memo.as_deref_mut() {
+                Some(m) => m.transition_spec(&self.lod_tree, leaf),
+                None => self.lod_tree.transition_spec(leaf),
+            }
         } else {
             TransitionSpec::NONE
         };
@@ -465,6 +506,7 @@ impl WorldStreamer {
                 continue;
             };
             let nb_same = LodCoord::new(leaf.level, nb_c);
+            let opp = opposite_face(face);
             if (leaf_spec.faces & face.bit()) != 0 {
                 if let Some(nb_anc) = self.delivered_covering_node(nb_same)
                     && self.is_eligible_refine(nb_anc)
@@ -474,31 +516,53 @@ impl WorldStreamer {
             } else if let Some(nb_anc) = self.delivered_covering_node(nb_same)
                 && nb_anc.level > leaf.level
                 && self.is_desired(nb_anc)
-                && self.needs_delivered_spec_update(nb_anc)
-                && !self.is_delivered_spec_face_update_boundary_free(nb_anc, opposite_face(face))
             {
-                push_dep(TransitionAction::UpdateSpec(nb_anc));
+                let blocked = match memo.as_deref_mut() {
+                    Some(m) => m.needs_non_free_face_spec_update(self, nb_anc, opp),
+                    None => {
+                        self.needs_delivered_spec_update(nb_anc)
+                            && !self.is_delivered_spec_face_update_boundary_free(nb_anc, opp)
+                    }
+                };
+                if blocked {
+                    push_dep(TransitionAction::UpdateSpec(nb_anc));
+                }
             }
-            if leaf_spec.neighbor_faces[face.index()] != 0
-                && self.needs_delivered_spec_update(nb_same)
-                && !self.is_delivered_spec_face_update_boundary_free(nb_same, opposite_face(face))
-            {
-                push_dep(TransitionAction::UpdateSpec(nb_same));
+            if leaf_spec.neighbor_faces[face.index()] != 0 {
+                let blocked = match memo.as_deref_mut() {
+                    Some(m) => m.needs_non_free_face_spec_update(self, nb_same, opp),
+                    None => {
+                        self.needs_delivered_spec_update(nb_same)
+                            && !self.is_delivered_spec_face_update_boundary_free(nb_same, opp)
+                    }
+                };
+                if blocked {
+                    push_dep(TransitionAction::UpdateSpec(nb_same));
+                }
             }
         }
     }
 
-    fn push_coarsen_neighbor_spec_deps(
+    fn push_coarsen_neighbor_spec_deps_impl(
         &self,
         parent: LodCoord,
+        mut memo: Option<&mut PriorityDepMemo>,
         push_dep: &mut impl FnMut(TransitionAction),
     ) {
         let mut check_neighbor = |opp_face: mesher::TransitionFace, nb: LodCoord| {
-            if !self.needs_delivered_spec_update(nb) {
+            if nb.level == 0 || !self.is_desired(nb) || !self.is_delivered(nb) {
                 return;
             }
-            let delivered_spec = self.delivered_spec(nb).unwrap_or(TransitionSpec::NONE);
-            let desired_spec = self.lod_tree.transition_spec(nb);
+            let Some(delivered_spec) = self.delivered_spec(nb) else {
+                return;
+            };
+            let desired_spec = match memo.as_deref_mut() {
+                Some(m) => m.transition_spec(&self.lod_tree, nb),
+                None => self.lod_tree.transition_spec(nb),
+            };
+            if delivered_spec == desired_spec {
+                return;
+            }
             if (delivered_spec.faces & opp_face.bit()) != (desired_spec.faces & opp_face.bit())
                 || delivered_spec.neighbor_faces[opp_face.index()]
                     != desired_spec.neighbor_faces[opp_face.index()]
@@ -526,5 +590,81 @@ impl WorldStreamer {
                 }
             }
         }
+    }
+}
+
+/// 单轮 `refresh_coarsening_priorities` 专用的无副作用依赖判定记忆表。
+#[derive(Default)]
+pub(in crate::streamer) struct PriorityDepMemo {
+    specs: crate::lod_tree::FastHashMap<LodCoord, TransitionSpec>,
+    node_blocked: crate::lod_tree::FastHashMap<LodCoord, bool>,
+    face_blocked: crate::lod_tree::FastHashMap<(LodCoord, u8), bool>,
+}
+
+impl PriorityDepMemo {
+    #[inline]
+    fn transition_spec(
+        &mut self,
+        lod_tree: &crate::lod_tree::LodTree,
+        lod: LodCoord,
+    ) -> TransitionSpec {
+        if let Some(&spec) = self.specs.get(&lod) {
+            return spec;
+        }
+        let spec = lod_tree.transition_spec(lod);
+        self.specs.insert(lod, spec);
+        spec
+    }
+
+    #[inline]
+    fn needs_non_free_spec_update(&mut self, streamer: &WorldStreamer, nb: LodCoord) -> bool {
+        if let Some(&cached) = self.node_blocked.get(&nb) {
+            return cached;
+        }
+        let blocked = if nb.level == 0 || !streamer.is_desired(nb) || !streamer.is_delivered(nb) {
+            false
+        } else {
+            match streamer.delivered_spec(nb) {
+                None => true,
+                Some(old_spec) => {
+                    let new_spec = self.transition_spec(&streamer.lod_tree, nb);
+                    old_spec != new_spec
+                        && !streamer.is_delivered_spec_update_boundary_free_for_specs(
+                            nb, old_spec, new_spec,
+                        )
+                }
+            }
+        };
+        self.node_blocked.insert(nb, blocked);
+        blocked
+    }
+
+    #[inline]
+    fn needs_non_free_face_spec_update(
+        &mut self,
+        streamer: &WorldStreamer,
+        nb: LodCoord,
+        face: mesher::TransitionFace,
+    ) -> bool {
+        let key = (nb, face.index() as u8);
+        if let Some(&cached) = self.face_blocked.get(&key) {
+            return cached;
+        }
+        let blocked = if nb.level == 0 || !streamer.is_desired(nb) || !streamer.is_delivered(nb) {
+            false
+        } else {
+            match streamer.delivered_spec(nb) {
+                None => true,
+                Some(old_spec) => {
+                    let new_spec = self.transition_spec(&streamer.lod_tree, nb);
+                    old_spec != new_spec
+                        && !streamer.is_delivered_spec_face_update_boundary_free_for_specs(
+                            nb, face, old_spec, new_spec,
+                        )
+                }
+            }
+        };
+        self.face_blocked.insert(key, blocked);
+        blocked
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use mesher::{TransitionFace, TransitionFaceMask, TransitionSpec};
 use serde::{Deserialize, Serialize};
@@ -6,7 +6,7 @@ use voxel::ChunkCoord;
 
 use crate::{
     collision::{CHUNK_SIZE_METERS, VOXEL_SIZE_METERS},
-    lod::{LodCoord, MAX_LOD_LEVEL},
+    lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
 };
 
 pub const DEFAULT_FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_4;
@@ -286,7 +286,7 @@ impl LodViewParams {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RootGridBounds {
+pub(crate) struct RootGridBounds {
     min: [i64; 3],
     max: [i64; 3],
     level: u8,
@@ -301,6 +301,44 @@ impl RootGridBounds {
             && coord.y <= self.max[1]
             && coord.z >= self.min[2]
             && coord.z <= self.max[2]
+    }
+
+    #[inline]
+    pub(crate) fn overlaps_lod_with_l0_margin(self, lod: LodCoord, margin_l0: i128) -> bool {
+        let root_shift = u32::from(self.level);
+        let node_shift = u32::from(lod.level);
+        for (axis, node_c) in [lod.coord.x, lod.coord.y, lod.coord.z]
+            .into_iter()
+            .enumerate()
+        {
+            let r_lo = (i128::from(self.min[axis]) << root_shift) - margin_l0;
+            let r_hi = ((i128::from(self.max[axis]) + 1) << root_shift) - 1 + margin_l0;
+            let n_lo = i128::from(node_c) << node_shift;
+            let n_hi = ((i128::from(node_c) + 1) << node_shift) - 1;
+            if n_lo > r_hi || n_hi < r_lo {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn overlaps_voxel_box_with_l0_margin(
+        self,
+        min_v: [i64; 3],
+        max_incl_v: [i64; 3],
+        margin_l0: i128,
+    ) -> bool {
+        let edge = i128::from(voxel::CHUNK_EDGE);
+        let root_shift = u32::from(self.level);
+        for axis in 0..3 {
+            let r_lo = ((i128::from(self.min[axis]) << root_shift) - margin_l0) * edge;
+            let r_hi = (((i128::from(self.max[axis]) + 1) << root_shift) + margin_l0) * edge - 1;
+            if i128::from(min_v[axis]) > r_hi || i128::from(max_incl_v[axis]) < r_lo {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -323,7 +361,7 @@ impl RootGridBounds {
 }
 
 #[derive(Default)]
-struct FastHasher(u64);
+pub(crate) struct FastHasher(u64);
 
 impl std::hash::Hasher for FastHasher {
     #[inline]
@@ -356,7 +394,8 @@ impl std::hash::Hasher for FastHasher {
     }
 }
 
-type FastHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FastHasher>>;
+pub(crate) type FastHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FastHasher>>;
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 
 struct EvalContext<F> {
     camera_pos: [f32; 3],
@@ -389,7 +428,8 @@ impl LodCutDiff {
 pub struct LodTree {
     desired: HashSet<LodCoord>,
     desired_l0: HashSet<ChunkCoord>,
-    split_nodes: FastHashSet<LodCoord>,
+    /// 按 LOD 层级分桶存储已裂开内部节点，使 2:1 平衡协调零全表扫描、零临时分配。
+    split_nodes: [FastHashSet<ChunkCoord>; LOD_LEVEL_COUNT],
     balance_forced: FastHashSet<LodCoord>,
     roots: Option<RootGridBounds>,
 }
@@ -401,7 +441,7 @@ impl LodTree {
         &mut self,
         view: LodViewParams,
         content: LodContentBounds,
-        classify: impl Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
+        classify: impl FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
     ) -> LodCutDiff {
         let max_lod = view.max_lod.min(MAX_LOD_LEVEL);
 
@@ -413,7 +453,7 @@ impl LodTree {
             let mut diff = LodCutDiff::default();
             diff.removed.extend(self.desired.drain());
             self.desired_l0.clear();
-            self.split_nodes.clear();
+            self.clear_split_nodes();
             self.balance_forced.clear();
             return diff;
         };
@@ -425,7 +465,7 @@ impl LodTree {
         let half_fov_y = view.fov_y_rad.clamp(0.1, 2.8) * 0.5;
         let tan_half_y = half_fov_y.tan().max(1e-4);
         let focal_px = view.viewport_height_px.max(1.0) / (2.0 * tan_half_y);
-        let ctx = EvalContext {
+        let mut ctx = EvalContext {
             camera_pos: view.camera_pos,
             focal_px,
             tau_split: view.quality.tau_split_px(),
@@ -459,33 +499,45 @@ impl LodTree {
                             let c = ChunkCoord::new(rx, ry, rz);
                             let root = LodCoord::new(max_lod, c);
                             if prev.contains_coord(c) {
-                                self.update_existing_node(root, &ctx, &prev_balance, &mut diff);
+                                self.update_existing_node(root, &mut ctx, &prev_balance, &mut diff);
                             } else {
-                                self.insert_fresh_node(root, &ctx, Some(&mut diff.added));
+                                self.insert_fresh_node(root, &mut ctx, Some(&mut diff.added));
                             }
                         }
                     }
                 }
-                self.reconcile_2_to_1_balance(max_lod, &ctx, &mut prev_balance, &mut diff, true);
+                self.reconcile_2_to_1_balance(
+                    max_lod,
+                    &mut ctx,
+                    &mut prev_balance,
+                    &mut diff,
+                    true,
+                );
             }
             _ => {
                 emit_diff = false;
                 prev_balance.clear();
                 let mut prev_desired = std::mem::take(&mut self.desired);
                 self.desired_l0.clear();
-                self.split_nodes.clear();
+                self.clear_split_nodes();
                 for rz in bounds.min[2]..=bounds.max[2] {
                     for ry in bounds.min[1]..=bounds.max[1] {
                         for rx in bounds.min[0]..=bounds.max[0] {
                             self.insert_fresh_node(
                                 LodCoord::new(max_lod, ChunkCoord::new(rx, ry, rz)),
-                                &ctx,
+                                &mut ctx,
                                 None,
                             );
                         }
                     }
                 }
-                self.reconcile_2_to_1_balance(max_lod, &ctx, &mut prev_balance, &mut diff, false);
+                self.reconcile_2_to_1_balance(
+                    max_lod,
+                    &mut ctx,
+                    &mut prev_balance,
+                    &mut diff,
+                    false,
+                );
                 for &lod in &self.desired {
                     if !prev_desired.remove(&lod) {
                         diff.added.push(lod);
@@ -498,12 +550,19 @@ impl LodTree {
         diff
     }
 
+    #[inline]
+    fn clear_split_nodes(&mut self) {
+        for bucket in &mut self.split_nodes {
+            bucket.clear();
+        }
+    }
+
     fn update_l0_only(
         &mut self,
         prev_roots: Option<RootGridBounds>,
         bounds: RootGridBounds,
     ) -> LodCutDiff {
-        self.split_nodes.clear();
+        self.clear_split_nodes();
         self.balance_forced.clear();
         let mut diff = LodCutDiff::default();
         if let Some(prev) = prev_roots
@@ -562,17 +621,18 @@ impl LodTree {
         diff
     }
 
-    fn update_existing_node<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+    fn update_existing_node<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         node: LodCoord,
-        ctx: &EvalContext<F>,
+        ctx: &mut EvalContext<F>,
         prev_balance: &FastHashSet<LodCoord>,
         diff: &mut LodCutDiff,
     ) {
         if node.level == 0 {
             return;
         }
-        let was_split = self.split_nodes.contains(&node);
+        let level_idx = node.level as usize;
+        let was_split = self.split_nodes[level_idx].contains(&node.coord);
         let should_split = node_should_split(node, ctx);
         match (was_split, should_split) {
             (false, false) => {}
@@ -585,7 +645,7 @@ impl LodTree {
                 if self.desired.remove(&node) {
                     diff.removed.push(node);
                 }
-                self.split_nodes.insert(node);
+                self.split_nodes[level_idx].insert(node.coord);
                 for child in node.children() {
                     self.insert_fresh_node(child, ctx, Some(&mut diff.added));
                 }
@@ -596,7 +656,7 @@ impl LodTree {
                         self.update_existing_node(child, ctx, prev_balance, diff);
                     }
                 } else {
-                    self.split_nodes.remove(&node);
+                    self.split_nodes[level_idx].remove(&node.coord);
                     for child in node.children() {
                         self.remove_existing_subtree(child, &mut diff.removed);
                     }
@@ -608,22 +668,21 @@ impl LodTree {
         }
     }
 
-    fn reconcile_2_to_1_balance<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+    fn reconcile_2_to_1_balance<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         max_lod: u8,
-        ctx: &EvalContext<F>,
+        ctx: &mut EvalContext<F>,
         prev_balance: &mut FastHashSet<LodCoord>,
         diff: &mut LodCutDiff,
         emit_diff: bool,
     ) {
         for level in 2..=max_lod {
-            let split_children: Vec<LodCoord> = self
-                .split_nodes
-                .iter()
-                .copied()
-                .filter(|n| n.level == level - 1)
-                .collect();
-            for m in split_children {
+            let level_idx = level as usize;
+            let (lo, hi) = self.split_nodes.split_at_mut(level_idx);
+            let split_children = &lo[level_idx - 1];
+            let cur_level_splits = &mut hi[0];
+            for &m_coord in split_children {
+                let m = LodCoord::new(level - 1, m_coord);
                 let p = m.parent();
                 let dx = if (m.coord.x & 1) == 0 { -1 } else { 1 };
                 let dy = if (m.coord.y & 1) == 0 { -1 } else { 1 };
@@ -638,7 +697,7 @@ impl LodTree {
                     if self.desired.contains(&nb) {
                         if !is_clean_uniform(nb, ctx) {
                             self.desired.remove(&nb);
-                            self.split_nodes.insert(nb);
+                            cur_level_splits.insert(nb_c);
                             self.balance_forced.insert(nb);
                             prev_balance.remove(&nb);
                             if emit_diff {
@@ -662,11 +721,15 @@ impl LodTree {
             let mut to_collapse: Vec<LodCoord> = prev_balance.drain().collect();
             to_collapse.sort_unstable_by_key(|n| std::cmp::Reverse(n.level));
             for node in to_collapse {
-                if node.children().iter().any(|c| self.split_nodes.contains(c)) {
+                if node
+                    .children()
+                    .iter()
+                    .any(|c| self.split_nodes[c.level as usize].contains(&c.coord))
+                {
                     self.balance_forced.insert(node);
                     continue;
                 }
-                if self.split_nodes.remove(&node) {
+                if self.split_nodes[node.level as usize].remove(&node.coord) {
                     for child in node.children() {
                         if self.desired.remove(&child) && emit_diff {
                             diff_record_removed(diff, child);
@@ -680,10 +743,10 @@ impl LodTree {
         }
     }
 
-    fn insert_fresh_node<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+    fn insert_fresh_node<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         node: LodCoord,
-        ctx: &EvalContext<F>,
+        ctx: &mut EvalContext<F>,
         mut added: Option<&mut Vec<LodCoord>>,
     ) {
         if node.level == 0 {
@@ -695,7 +758,7 @@ impl LodTree {
             return;
         }
         if node_should_split(node, ctx) {
-            self.split_nodes.insert(node);
+            self.split_nodes[node.level as usize].insert(node.coord);
             for child in node.children() {
                 self.insert_fresh_node(child, ctx, added.as_deref_mut());
             }
@@ -709,7 +772,7 @@ impl LodTree {
 
     fn remove_existing_subtree(&mut self, node: LodCoord, removed: &mut Vec<LodCoord>) {
         self.balance_forced.remove(&node);
-        if node.level > 0 && self.split_nodes.remove(&node) {
+        if node.level > 0 && self.split_nodes[node.level as usize].remove(&node.coord) {
             for child in node.children() {
                 self.remove_existing_subtree(child, removed);
             }
@@ -724,7 +787,7 @@ impl LodTree {
     pub fn clear(&mut self) {
         self.desired.clear();
         self.desired_l0.clear();
-        self.split_nodes.clear();
+        self.clear_split_nodes();
         self.balance_forced.clear();
         self.roots = None;
     }
@@ -753,10 +816,11 @@ impl LodTree {
 
     #[inline]
     fn transition_faces_for(&self, lod: LodCoord) -> TransitionFaceMask {
+        let level_splits = &self.split_nodes[lod.level as usize];
         let mut faces = 0_u8;
         for (face, dir) in TRANSITION_FACE_DIRS {
             if let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2])
-                && self.split_nodes.contains(&LodCoord::new(lod.level, nb_c))
+                && level_splits.contains(&nb_c)
             {
                 faces |= face.bit();
             }
@@ -773,7 +837,15 @@ impl LodTree {
     #[inline]
     #[must_use]
     pub(crate) fn is_split(&self, lod: LodCoord) -> bool {
-        self.split_nodes.contains(&lod)
+        self.split_nodes
+            .get(lod.level as usize)
+            .is_some_and(|bucket| bucket.contains(&lod.coord))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn root_bounds(&self) -> Option<RootGridBounds> {
+        self.roots
     }
 
     #[inline]
@@ -815,7 +887,7 @@ impl LodTree {
             return false;
         };
         if lod.level <= roots.level {
-            self.desired.contains(&lod) || self.split_nodes.contains(&lod)
+            self.desired.contains(&lod) || self.split_nodes[lod.level as usize].contains(&lod.coord)
         } else {
             roots.overlaps_from_above(lod)
         }
@@ -888,18 +960,18 @@ fn node_bounds_m(node: LodCoord) -> ([f32; 3], [f32; 3]) {
 }
 
 #[inline]
-fn is_clean_uniform<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+fn is_clean_uniform<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
     node: LodCoord,
-    ctx: &EvalContext<F>,
+    ctx: &mut EvalContext<F>,
 ) -> bool {
     let (min, max) = node_bounds_m(node);
     !(ctx.classify)(node, min, max).may_have_surface()
 }
 
 #[inline]
-fn node_should_split<F: Fn(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+fn node_should_split<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
     node: LodCoord,
-    ctx: &EvalContext<F>,
+    ctx: &mut EvalContext<F>,
 ) -> bool {
     let (min, max) = node_bounds_m(node);
     let d_min = distance_point_to_aabb(ctx.camera_pos, min, max).max(0.5);
