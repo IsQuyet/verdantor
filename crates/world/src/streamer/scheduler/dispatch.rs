@@ -74,17 +74,6 @@ impl WorldStreamer {
                     self.wake_waiting_l0_meshes_for_data(coord);
                 }
             }
-            WorkerDone::GenFault {
-                coord,
-                ticket,
-                reason,
-            } => {
-                if !self.scheduling.take_in_flight_gen_if_ticket(coord, ticket) {
-                    return;
-                }
-                self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
-                self.stage_center_faulted_l0(coord);
-            }
             WorkerDone::Mesh {
                 coord,
                 ticket,
@@ -101,12 +90,10 @@ impl WorldStreamer {
                 let lod = LodCoord::l0(coord);
                 if let DeliveryKey::L0MacroShell { field_mode } = key {
                     let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                    if !self.is_chunk_faulted(coord)
-                        && self.neighborhood_faulted_mask(coord) == 0
-                        && !self
-                            .residency
-                            .lod_overlay()
-                            .has_dirty_in_l0_neighborhood(coord)
+                    if !self
+                        .residency
+                        .lod_overlay()
+                        .has_dirty_in_l0_neighborhood(coord)
                     {
                         self.scheduling
                             .cache_insert_l0_shell(coord, field_mode, Arc::clone(&geom));
@@ -131,22 +118,13 @@ impl WorldStreamer {
                     return;
                 }
 
-                let (input_rev, fault_degraded) = match key {
-                    DeliveryKey::L0Full { input_rev } => (input_rev, false),
-                    DeliveryKey::L0FaultDegraded { input_rev } => (input_rev, true),
-                    _ => unreachable!(
-                        "WorkerDone::Mesh 非 MacroShell 变体必为 L0Full 或 L0FaultDegraded"
-                    ),
+                let DeliveryKey::L0Full { input_rev } = key else {
+                    unreachable!("WorkerDone::Mesh 非 MacroShell 变体必为 L0Full");
                 };
                 let need_visual = self.scheduling.lod_tree().contains_l0(coord);
                 let need_physics = self.physics.has_demand(coord);
                 if !need_visual && !need_physics {
-                    // 消费者均已释放：不安装槽位或碰撞体，仅当该在途结果仍严格匹配当前权威完整印记时顺带入 LRU 缓存。
-                    if !fault_degraded
-                        && !self.is_chunk_faulted(coord)
-                        && self.neighborhood_faulted_mask(coord) == 0
-                        && input_rev == self.surface_input_rev(coord)
-                    {
+                    if input_rev == self.surface_input_rev(coord) {
                         let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                         self.scheduling.cache_insert_l0(
                             coord,
@@ -157,25 +135,13 @@ impl WorldStreamer {
                     return;
                 }
 
-                if self.is_chunk_faulted(coord) {
-                    self.cleanup_faulted_physics_demand(coord);
-                    if need_visual {
-                        self.stage_l0_visual_degraded(coord, Arc::clone(&self.empty_geometry));
-                    }
-                    return;
-                }
-
                 let current_rev = self.surface_input_rev(coord);
-                let current_fault_degraded = self.neighborhood_faulted_mask(coord) != 0;
-                if input_rev != current_rev || fault_degraded != current_fault_degraded {
-                    if current_fault_degraded {
-                        self.cleanup_faulted_physics_demand(coord);
-                    }
-                    let still_phys = !current_fault_degraded && self.physics.has_demand(coord);
+                if input_rev != current_rev {
+                    let still_phys = self.physics.has_demand(coord);
                     if !still_phys
                         && need_visual
                         && (self.is_l0_deep_interior_pruned(coord)
-                            || (!current_fault_degraded && self.use_l0_macro_shell_mesh(coord)))
+                            || self.use_l0_macro_shell_mesh(coord))
                     {
                         self.reconcile_single_l0_field_mode(coord);
                         return;
@@ -187,17 +153,7 @@ impl WorldStreamer {
                 }
 
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                if fault_degraded {
-                    // 故障降级视觉绝不进入 l0_geometries、collider 或 mesh_cache。
-                    self.cleanup_faulted_physics_demand(coord);
-                    if need_visual {
-                        self.stage_l0_visual_degraded(coord, geom);
-                    }
-                    return;
-                }
-
                 let stamp = L0GeometryStamp::new(current_rev);
-                // 在途 Full 回包落地前复核当前有效目标场模式：严禁过时 Full 回包覆盖已切回的 Shell 或深腹剪枝。
                 if !need_physics
                     && need_visual
                     && (self.is_l0_deep_interior_pruned(coord)
@@ -224,7 +180,6 @@ impl WorldStreamer {
                 ticket,
                 key,
                 geometry,
-                faulted,
             } => {
                 if !self
                     .scheduling
@@ -240,11 +195,6 @@ impl WorldStreamer {
                 else {
                     unreachable!("WorkerDone::LodMesh 必携带 DeliveryKey::Coarse");
                 };
-                let has_faulted = !faulted.is_empty();
-                for (fc, reason) in faulted {
-                    self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
-                    self.stage_center_faulted_l0(fc);
-                }
                 if job_content_rev != self.residency.lod_overlay().content_rev(coord) {
                     if self.is_desired(coord) {
                         self.enqueue_pending_lod(coord, self.scheduling.focus_chunk(), true);
@@ -252,14 +202,8 @@ impl WorldStreamer {
                     return;
                 }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                if !has_faulted {
-                    self.scheduling.cache_insert_in_mode(
-                        coord,
-                        spec,
-                        field_mode,
-                        Arc::clone(&geom),
-                    );
-                }
+                self.scheduling
+                    .cache_insert_in_mode(coord, spec, field_mode, Arc::clone(&geom));
                 if !self.is_desired(coord) {
                     if !self.is_delivered(coord) {
                         self.residency.clear_lod_refresh(coord);
@@ -338,36 +282,15 @@ impl WorldStreamer {
         }
     }
 
-    /// 暂存故障块或邻接故障块的降级视觉画面（绝不写入 `l0_geometries`、`collider` 或 `mesh_cache`），
-    /// 留待下次 `poll()` 统一结算与发射。
-    pub(in crate::streamer) fn stage_l0_visual_degraded(
-        &mut self,
-        coord: ChunkCoord,
-        geom: Arc<SurfaceGeometry>,
-    ) {
-        let key = DeliveryKey::L0FaultDegraded {
-            input_rev: self.surface_input_rev(coord),
-        };
-        self.stage_node(LodCoord::l0(coord), key, geom);
-    }
-
     /// 派发后台生成/构网任务，并将 O(1) 缓存命中、纯均匀空块短路与深腹剪枝写入 `staged_meshes`；
     /// 本函数绝不修改 `delivered` 或直接发射流式视觉事件。
     pub(in crate::streamer) fn dispatch_pending(&mut self) {
         let center = self.scheduling.focus_chunk();
-        let _ = self.sync_storage_faults();
 
         while self.scheduling.in_flight_gen_len() < self.config.max_in_flight_gen {
             let Some(coord) = self.pop_pending_gen() else {
                 break;
             };
-            if self.is_chunk_faulted(coord) {
-                if !self.residency.is_local_chunk_faulted(coord) {
-                    let _ = self.sync_storage_faults();
-                }
-                self.scheduling.clear_priority_gen(coord);
-                continue;
-            }
             let need_visual = self.scheduling.view().is_some()
                 && (self.scheduling.lod_tree().contains_l0(coord)
                     || self.scheduling.hysteresis_contains(coord))
@@ -403,26 +326,16 @@ impl WorldStreamer {
             let content = need_visual.then(|| Arc::clone(&self.content));
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
-                match load_or_generate_chunk(storage.as_deref(), &generator, coord) {
-                    Ok(data) => {
-                        let summary = content
-                            .as_deref()
-                            .map(|c| ChunkLightSummary::extract(&data, c));
-                        let _ = tx.send(WorkerDone::Gen {
-                            coord,
-                            ticket,
-                            data,
-                            summary,
-                        });
-                    }
-                    Err(reason) => {
-                        let _ = tx.send(WorkerDone::GenFault {
-                            coord,
-                            ticket,
-                            reason,
-                        });
-                    }
-                }
+                let data = load_or_generate_chunk(storage.as_deref(), &generator, coord);
+                let summary = content
+                    .as_deref()
+                    .map(|c| ChunkLightSummary::extract(&data, c));
+                let _ = tx.send(WorkerDone::Gen {
+                    coord,
+                    ticket,
+                    data,
+                    summary,
+                });
             });
         }
 
@@ -486,7 +399,7 @@ impl WorldStreamer {
                 let lod = LodCoord::l0(coord);
                 let need_visual = self.scheduling.lod_tree().contains_l0(coord);
                 let need_physics = self.physics.has_demand(coord);
-                if (!need_visual && !need_physics) || self.is_chunk_faulted(coord) {
+                if !need_visual && !need_physics {
                     self.cancel_l0_mesh(coord);
                     continue;
                 }
@@ -505,15 +418,9 @@ impl WorldStreamer {
                 if !need_physics && visual_l0_budget == 0 {
                     continue;
                 }
-                let fault_degraded = self.neighborhood_faulted_mask(coord) != 0;
-                if fault_degraded && !need_visual {
-                    self.cleanup_faulted_physics_demand(coord);
-                    self.cancel_l0_mesh(coord);
-                    continue;
-                }
 
                 // 远景未编辑且含被封死深腹洞穴的 L0 区块直接走 MacroShell 表壳视觉构网（无需 3×3×3 供给闭包，绝不唤醒 cy=-2 废块）。
-                if !need_physics && !fault_degraded && self.use_l0_macro_shell_mesh(coord) {
+                if !need_physics && self.use_l0_macro_shell_mesh(coord) {
                     let shell_mode = TerrainFieldMode::default_macro_shell();
                     let shell_key = DeliveryKey::L0MacroShell {
                         field_mode: shell_mode,
@@ -581,33 +488,23 @@ impl WorldStreamer {
                 }
 
                 let input_rev = self.surface_input_rev(coord);
-                let mesh_key = if fault_degraded {
-                    DeliveryKey::L0FaultDegraded { input_rev }
-                } else {
-                    DeliveryKey::L0Full { input_rev }
-                };
-                if !fault_degraded {
-                    if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
-                        self.cancel_l0_mesh(coord);
-                        let prev_visual_same =
-                            self.physics.slot_is_visual_same(coord, stamp, &geom);
-                        self.install_complete_l0_slot(
-                            coord,
-                            &geom,
-                            stamp,
-                            need_visual || prev_visual_same,
-                            need_physics,
-                        );
-                        if need_visual
-                            && (!prev_visual_same
-                                || !self.is_delivered_or_staged_matching(lod, mesh_key))
-                        {
-                            self.stage_node(lod, mesh_key, geom);
-                        }
-                        continue;
-                    }
-                } else if self.is_delivered_or_staged_matching(lod, mesh_key) {
+                let mesh_key = DeliveryKey::L0Full { input_rev };
+                if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
                     self.cancel_l0_mesh(coord);
+                    let prev_visual_same = self.physics.slot_is_visual_same(coord, stamp, &geom);
+                    self.install_complete_l0_slot(
+                        coord,
+                        &geom,
+                        stamp,
+                        need_visual || prev_visual_same,
+                        need_physics,
+                    );
+                    if need_visual
+                        && (!prev_visual_same
+                            || !self.is_delivered_or_staged_matching(lod, mesh_key))
+                    {
+                        self.stage_node(lod, mesh_key, geom);
+                    }
                     continue;
                 }
 
@@ -618,7 +515,7 @@ impl WorldStreamer {
                 }
 
                 let slots = self.collect_l0_neighborhood_ready(coord);
-                if !fault_degraded && is_guaranteed_empty_l0(&slots) {
+                if is_guaranteed_empty_l0(&slots) {
                     if short_circuited < MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH {
                         self.cancel_l0_mesh(coord);
                         let empty = Arc::clone(&self.empty_geometry);
@@ -778,7 +675,7 @@ impl WorldStreamer {
             let overlay_job = self.residency.prepare_lod_job(coord);
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
-                let (geometry, faulted) = GEN_SCRATCH.with(|gen_cell| {
+                let geometry = GEN_SCRATCH.with(|gen_cell| {
                     MESH_SCRATCH.with(|mesh_cell| {
                         let mut out = SurfaceGeometry::default();
                         let build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
@@ -791,17 +688,16 @@ impl WorldStreamer {
                                 ms,
                                 spec,
                                 &mut out,
-                            )
+                            );
                         };
-                        let faulted = match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut())
-                        {
+                        match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut()) {
                             (Ok(mut gs), Ok(mut ms)) => build(&mut gs, &mut ms),
                             _ => build(
                                 &mut WorldgenScratch::default(),
                                 &mut SurfaceScratch::default(),
                             ),
-                        };
-                        (out, faulted)
+                        }
+                        out
                     })
                 });
                 let payload = if geometry.is_empty() {
@@ -814,7 +710,6 @@ impl WorldStreamer {
                     ticket,
                     key: target,
                     geometry: payload,
-                    faulted,
                 });
             });
         }

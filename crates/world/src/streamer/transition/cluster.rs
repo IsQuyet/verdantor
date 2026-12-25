@@ -3,7 +3,6 @@
 use std::{collections::HashSet, sync::Arc};
 
 use mesher::{SurfaceGeometry, TransitionSpec};
-use voxel::ChunkCoord;
 
 use super::{ClusterAttempt, ClusterScratch, LocalReadiness, TransitionAction, opposite_face};
 use crate::{
@@ -72,13 +71,10 @@ impl WorldStreamer {
                     if lod.level == 0
                         && self.is_delivered(lod)
                         && !self.is_delivered_key_current(lod)
-                        && (self
-                            .staged_key(lod)
-                            .is_some_and(DeliveryKey::is_l0_fault_degraded)
-                            || (self.residency.has_chunk(lod.coord)
-                                && (self.scheduling.hysteresis_contains(lod.coord)
-                                    || self.find_desired_ancestor(lod).is_some())
-                                && self.is_staged_current(lod)))
+                        && self.residency.has_chunk(lod.coord)
+                        && (self.scheduling.hysteresis_contains(lod.coord)
+                            || self.find_desired_ancestor(lod).is_some())
+                        && self.is_staged_current(lod)
                     {
                         let staged = self
                             .delivery
@@ -94,7 +90,7 @@ impl WorldStreamer {
                 }
                 if !self.is_staged_current(lod) {
                     self.remove_staged_and_release_l0(lod);
-                    if lod.level == 0 && !self.is_chunk_faulted(lod.coord) {
+                    if lod.level == 0 {
                         let target = self.desired_delivery_key(lod);
                         if matches!(target, DeliveryKey::L0Pruned { .. }) {
                             self.reconcile_single_l0_field_mode(lod.coord);
@@ -687,29 +683,6 @@ impl WorldStreamer {
         {
             return false;
         }
-        if self.residency.has_unsynced_storage_faults() {
-            return false;
-        }
-        if !self.residency.faulted_is_empty() {
-            let step = 1_i128 << node.level;
-            let margin_neg = (2 * step + 31) / 32;
-            let margin_pos = (step + 31) / 32;
-            let (Ok(x0), Ok(y0), Ok(z0), Ok(x1), Ok(y1), Ok(z1)) = (
-                i64::try_from(i128::from(node.coord.x) * step - margin_neg),
-                i64::try_from(i128::from(node.coord.y) * step - margin_neg),
-                i64::try_from(i128::from(node.coord.z) * step - margin_neg),
-                i64::try_from((i128::from(node.coord.x) + 1) * step - 1 + margin_pos),
-                i64::try_from((i128::from(node.coord.y) + 1) * step - 1 + margin_pos),
-                i64::try_from((i128::from(node.coord.z) + 1) * step - 1 + margin_pos),
-            ) else {
-                return false;
-            };
-            if self
-                .has_faulted_in_chunk_box(ChunkCoord::new(x0, y0, z0), ChunkCoord::new(x1, y1, z1))
-            {
-                return false;
-            }
-        }
         let class = self.classify_lod_node_cached(node, TerrainFieldMode::Full);
         self.generator.uniform_sample_for_class(class).is_some()
     }
@@ -847,9 +820,7 @@ impl WorldStreamer {
         lod: LodCoord,
     ) -> Option<LodCoord> {
         if self.is_desired(lod) {
-            let ready = self.is_delivered(lod)
-                || self.is_staged_current(lod)
-                || (lod.level == 0 && self.is_chunk_faulted(lod.coord));
+            let ready = self.is_delivered(lod) || self.is_staged_current(lod);
             return (!ready).then_some(lod);
         }
         if lod.level == 0 || !self.overlaps_desired_space(lod) {

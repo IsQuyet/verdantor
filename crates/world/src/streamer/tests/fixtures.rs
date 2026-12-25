@@ -132,8 +132,14 @@ pub(super) fn seed_corrupt_chunk_storage(
     {
         let storage = WorldStorage::create_new(dir, WorldMeta::with_seed(generator.config().seed))
             .expect("create storage");
-        storage.mark_dirty(bad_coord, Arc::new(generator.generate_chunk(bad_coord)));
-        storage.flush_and_shutdown().unwrap();
+        storage
+            .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+                chunks: vec![(bad_coord, Arc::new(generator.generate_chunk(bad_coord)))],
+                meta: storage.meta(),
+                player: None,
+            })
+            .unwrap();
+        storage.close().unwrap();
     }
     crate::storage::inject_corrupt_chunk_record_for_test(dir, bad_coord, corrupt_payload);
     Arc::new(WorldStorage::open_existing(dir).expect("reopen storage"))

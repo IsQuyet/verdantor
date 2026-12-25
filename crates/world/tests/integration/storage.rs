@@ -115,7 +115,7 @@ fn edits_persist_across_restart_with_matching_voxels_mesh_raycast_and_collision(
     // 重新打开同一目录并流式重载。
     let storage2 = Arc::new(WorldStorage::open_existing(dir.path()).expect("reopen storage"));
     assert!(storage2.saved_chunk_count() >= 1);
-    assert_eq!(storage2.pending_dirty_count(), 0);
+    assert_eq!(storage2.stats().pending_dirty, 0);
 
     let gen2 = TerrainGenerator::new(TerrainConfig {
         seed: storage2.meta().seed,
@@ -239,15 +239,26 @@ fn multi_round_write_reopen_compact_and_inspect_roundtrip() {
     let c2 = ChunkCoord::new(0, 0, 0);
     let mut latest_c1 = generator.generate_chunk(c1);
     let chunk_c2 = Arc::new(generator.generate_chunk(c2));
-    storage.mark_dirty(c2, Arc::clone(&chunk_c2));
+    storage
+        .save_checkpoint_blocking(world::SaveCheckpoint {
+            chunks: vec![(c2, Arc::clone(&chunk_c2))],
+            meta: storage.meta(),
+            player: None,
+        })
+        .unwrap();
 
     for step in 0..16_u16 {
         let mut edit = latest_c1.edit();
         let idx = ChunkIndex::from_coords((step % 32) as u8, 16, 16).unwrap();
         edit.set_block(idx, BlockId(step + 1));
         latest_c1 = edit.finish();
-        storage.mark_dirty(c1, Arc::new(latest_c1.clone()));
-        storage.flush().unwrap();
+        storage
+            .save_checkpoint_blocking(world::SaveCheckpoint {
+                chunks: vec![(c1, Arc::new(latest_c1.clone()))],
+                meta: storage.meta(),
+                player: None,
+            })
+            .unwrap();
     }
 
     let before = storage.stats();
@@ -293,8 +304,14 @@ fn uncached_cold_first_read_latency_after_reopen_stays_sub_millisecond() {
             .iter()
             .map(|&c| (c, Arc::new(generator.generate_chunk(c))))
             .collect();
-        storage.mark_dirty_batch(&batch);
-        storage.flush_and_shutdown().unwrap();
+        storage
+            .save_checkpoint_blocking(world::SaveCheckpoint {
+                chunks: batch,
+                meta: storage.meta(),
+                player: None,
+            })
+            .unwrap();
+        storage.close().unwrap();
     }
 
     let mut samples_us = Vec::with_capacity(8);
@@ -376,8 +393,14 @@ fn concurrent_and_duplicate_create_new_cannot_overwrite_or_delete_existing_redb(
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let coord = ChunkCoord::new(0, 0, 0);
     let chunk = Arc::new(generator.generate_chunk(coord));
-    reopened.mark_dirty(coord, Arc::clone(&chunk));
-    reopened.flush_and_shutdown().unwrap();
+    reopened
+        .save_checkpoint_blocking(world::SaveCheckpoint {
+            chunks: vec![(coord, Arc::clone(&chunk))],
+            meta: reopened.meta(),
+            player: None,
+        })
+        .unwrap();
+    reopened.close().unwrap();
 
     let dup_err = WorldStorage::create_new(dir.path(), WorldMeta::with_seed(999_999))
         .err()
@@ -427,11 +450,14 @@ fn corrupt_or_deleted_world_meta_recovers_from_intact_redb_preserving_terrain_an
 
     {
         let storage = WorldStorage::open_existing(&world_dir).unwrap();
-        storage.mark_dirty(coord, Arc::clone(&edited_chunk));
         storage
-            .commit_snapshot(expected_meta.clone(), Some(&expected_profile))
+            .save_checkpoint_blocking(world::SaveCheckpoint {
+                chunks: vec![(coord, Arc::clone(&edited_chunk))],
+                meta: expected_meta.clone(),
+                player: Some(expected_profile.clone()),
+            })
             .unwrap();
-        storage.flush_and_shutdown().unwrap();
+        storage.close().unwrap();
     }
 
     // 场景 1：旁侧 world.meta 损坏 -> 列表判为 Recoverable，打开后重建 world.meta 且地形/元数据/背包无损。

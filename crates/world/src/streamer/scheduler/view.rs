@@ -68,11 +68,9 @@ impl WorldStreamer {
         force: bool,
         dispatch_async: bool,
     ) {
-        let synced_faults = self.sync_storage_faults();
         view.max_lod = view.max_lod.min(MAX_LOD_LEVEL);
         view.root_radius = view.root_radius.max(0);
         if !force
-            && !synced_faults
             && self
                 .scheduling
                 .view()
@@ -173,7 +171,7 @@ impl WorldStreamer {
                 if self
                     .scheduling
                     .in_flight_mesh_key(coord)
-                    .is_some_and(|k| k.is_l0_fault_degraded() || k.is_l0_macro_shell())
+                    .is_some_and(DeliveryKey::is_l0_macro_shell)
                 {
                     self.scheduling.remove_in_flight_mesh(coord);
                 }
@@ -252,7 +250,6 @@ impl WorldStreamer {
         if !dropped_chunks.is_empty() {
             streamer_pool().spawn(move || drop(dropped_chunks));
         }
-        self.evict_persisted_cold_vdb();
 
         if (cut_changed || force) && !self.delivery.stale_is_empty() {
             let mut drop_stale = Vec::new();
@@ -282,7 +279,7 @@ impl WorldStreamer {
         let residency = &self.residency;
         self.scheduling
             .retain_pending_gen(focus_chunk, |lod_tree, c| {
-                if residency.has_chunk(c) || residency.is_chunk_faulted(c) {
+                if residency.has_chunk(c) {
                     return false;
                 }
                 if lod_tree.contains_l0(c) {
@@ -353,9 +350,6 @@ impl WorldStreamer {
                 let coord = lod.coord;
                 self.scheduling.remove_hysteresis(coord);
 
-                if self.is_chunk_faulted(coord) {
-                    self.record_faulted_from_storage(coord);
-                }
                 let mut target = self.desired_delivery_key(lod);
                 if matches!(target, DeliveryKey::L0Pruned { .. }) {
                     self.cancel_l0_mesh(coord);
@@ -387,15 +381,6 @@ impl WorldStreamer {
                 }
 
                 match target {
-                    DeliveryKey::L0FaultDegraded { .. } if self.is_chunk_faulted(coord) => {
-                        if !self.is_delivered_or_staged_matching(lod, target) {
-                            self.stage_l0_visual_degraded(coord, Arc::clone(&self.empty_geometry));
-                        }
-                        if let Some(anc) = self.find_delivered_ancestor(lod) {
-                            self.delivery
-                                .mark_action_dirty(TransitionAction::Refine(anc));
-                        }
-                    }
                     DeliveryKey::L0MacroShell { field_mode } => {
                         if !self.residency.has_chunk(coord) {
                             self.enqueue_gen(coord, false);
@@ -437,18 +422,6 @@ impl WorldStreamer {
                         self.scheduling.remove_in_flight_mesh(coord);
                         let _ =
                             self.schedule_l0_mesh_deferred(coord, self.physics.has_demand(coord));
-                    }
-                    DeliveryKey::L0FaultDegraded { .. } => {
-                        if !self.residency.has_chunk(coord) {
-                            self.enqueue_gen(coord, false);
-                        }
-                        if self.is_delivered_or_staged_matching(lod, target)
-                            || self.is_in_flight_key_current(lod)
-                        {
-                            continue;
-                        }
-                        self.scheduling.remove_in_flight_mesh(coord);
-                        let _ = self.schedule_l0_mesh_deferred(coord, false);
                     }
                     DeliveryKey::L0Pruned { .. } | DeliveryKey::Coarse { .. } => {
                         unreachable!("已前置处理 L0Pruned，L0 节点必为 L0 变体");
@@ -611,10 +584,8 @@ impl WorldStreamer {
         // 当玩家近身完整域锚点移动、强制刷新或 max_lod 切换（含切回 max_lod==0 纯 L0）时，
         // 协调已驻留在 desired 中但求值域发生变化的叶节点，确保无遗留旧 Shell/剪枝。
         if near_field_moved || force || prev_max_lod != Some(view.max_lod) {
-            let full_scan = force
-                || synced_faults
-                || prev_max_lod != Some(view.max_lod)
-                || prev_near_anchor.is_none();
+            let full_scan =
+                force || prev_max_lod != Some(view.max_lod) || prev_near_anchor.is_none();
             self.reconcile_near_field_mode_flips(
                 focus_chunk,
                 if full_scan { None } else { prev_near_anchor },
@@ -718,11 +689,6 @@ impl WorldStreamer {
                     self.scheduling.remove_in_flight_mesh(coord);
                     self.delivery.remove_staged(lod);
                     let _ = self.schedule_l0_mesh_deferred(coord, self.physics.has_demand(coord));
-                }
-            }
-            DeliveryKey::L0FaultDegraded { .. } => {
-                if !self.residency.has_chunk(coord) && !self.is_chunk_faulted(coord) {
-                    self.enqueue_gen(coord, false);
                 }
             }
             DeliveryKey::L0Pruned { .. } | DeliveryKey::Coarse { .. } => {

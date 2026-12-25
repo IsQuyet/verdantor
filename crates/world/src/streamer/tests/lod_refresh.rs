@@ -137,7 +137,7 @@ fn far_ln_edit_refreshes_coarse_mesh_without_l0_split_and_revert_folds_cleanly()
         !streamer.has_active_dirty_in_node(LodCoord::l0(far_l0)),
         "回退纯空气后活跃脏块必须干净折叠"
     );
-    assert!(!streamer.residency.is_vdb_cold_retained(far_l0));
+    assert!(!streamer.residency.is_dirty_chunk(far_l0));
     assert!(!streamer.is_desired_l0(far_l0));
 
     ev.clear();
@@ -348,11 +348,21 @@ fn cleared_high_altitude_many_dirty_chunks_first_brick_delivers_in_single_frame(
         .iter()
         .map(|&c| (c, Arc::clone(&brick_arc)))
         .collect();
-    storage.mark_dirty_batch(&dirty_batch);
-    storage.flush().unwrap();
+    storage
+        .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+            chunks: dirty_batch,
+            meta: storage.meta(),
+            player: None,
+        })
+        .unwrap();
     let clear_batch: Vec<_> = coords.iter().map(|&c| (c, Arc::clone(&air_arc))).collect();
-    storage.mark_dirty_batch(&clear_batch);
-    storage.flush().unwrap();
+    storage
+        .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+            chunks: clear_batch,
+            meta: storage.meta(),
+            player: None,
+        })
+        .unwrap();
 
     // 冷重开加载含 270 个已清空历史脏块的存档：高空应零多余 L0 块，且放首砖 1 帧同步交付无上限截断。
     let mut streamer =
@@ -939,7 +949,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     let mut expected_b_geom = SurfaceGeometry::default();
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
-    let faulted = LodOverlayJob::run_or_procedural(
+    LodOverlayJob::run_or_procedural(
         ref_job,
         &streamer.generator,
         nb_b,
@@ -948,7 +958,6 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
         final_b_spec,
         &mut expected_b_geom,
     );
-    assert!(faulted.is_empty());
     assert_eq!(
         final_b_geom.vertices.len(),
         expected_b_geom.vertices.len(),
@@ -1073,7 +1082,7 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
     let mut expected_b_geom = SurfaceGeometry::default();
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
-    let faulted = LodOverlayJob::run_or_procedural(
+    LodOverlayJob::run_or_procedural(
         ref_job,
         &streamer.generator,
         nb_b,
@@ -1082,7 +1091,6 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
         final_b_spec,
         &mut expected_b_geom,
     );
-    assert!(faulted.is_empty());
     assert_eq!(final_b_geom.vertices.len(), expected_b_geom.vertices.len());
     assert_eq!(final_b_geom.indices, expected_b_geom.indices);
     let final_max_x = final_b_geom
@@ -1220,7 +1228,7 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
     let mut b_geom = SurfaceGeometry::default();
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
-    let faulted = LodOverlayJob::run_or_procedural(
+    LodOverlayJob::run_or_procedural(
         job_b,
         &streamer.generator,
         nb_b,
@@ -1229,7 +1237,6 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
         new_b_spec,
         &mut b_geom,
     );
-    assert!(faulted.is_empty());
     assert!(
         !b_geom.is_empty(),
         "前置条件：B 激活 NegX 过渡板条后必须读出奇数实心点的非空半边表面"

@@ -23,10 +23,8 @@ pub(in crate::streamer) enum DeliveryKey {
     L0Pruned { field_mode: TerrainFieldMode },
     /// 视觉 `L0` 远景宏壳纯表壳构网态（无 3×3×3 供给闭包，不入共享碰撞槽）。
     L0MacroShell { field_mode: TerrainFieldMode },
-    /// 视觉 `L0` 完整 `3×3×3` 健康权威邻域共享几何态（与 `l0_geometries` / `WorldCollider` 同步）。
+    /// 视觉 `L0` 完整 `3×3×3` 权威邻域共享几何态（与 `l0_geometries` / `WorldCollider` 同步）。
     L0Full { input_rev: u64 },
-    /// 视觉 `L0` 自身故障或邻域故障降级视觉态（绝不入 `l0_geometries` / `WorldCollider` / `mesh_cache`）。
-    L0FaultDegraded { input_rev: u64 },
     /// 粗尺度节点（`L1..=L4`）的完整交付键：场求值域、过渡面规格与单调内容代次不可分割。
     ///
     /// `content_rev` 初始为 `0`，每次体素编辑触及该粗节点采样带时严格单调递增，刷新消费后
@@ -66,7 +64,7 @@ impl DeliveryKey {
             Self::L0Pruned { field_mode }
             | Self::L0MacroShell { field_mode }
             | Self::Coarse { field_mode, .. } => field_mode,
-            Self::L0Full { .. } | Self::L0FaultDegraded { .. } => TerrainFieldMode::Full,
+            Self::L0Full { .. } => TerrainFieldMode::Full,
         }
     }
 
@@ -94,11 +92,6 @@ impl DeliveryKey {
     #[inline]
     pub(in crate::streamer) const fn is_l0_macro_shell(self) -> bool {
         matches!(self, Self::L0MacroShell { .. })
-    }
-
-    #[inline]
-    pub(in crate::streamer) const fn is_l0_fault_degraded(self) -> bool {
-        matches!(self, Self::L0FaultDegraded { .. })
     }
 
     #[inline]
@@ -146,11 +139,6 @@ impl WorldStreamer {
     pub(in crate::streamer) fn desired_delivery_key(&self, lod: LodCoord) -> DeliveryKey {
         if lod.level == 0 {
             let coord = lod.coord;
-            if self.neighborhood_faulted_mask(coord) != 0 {
-                return DeliveryKey::L0FaultDegraded {
-                    input_rev: self.surface_input_rev(coord),
-                };
-            }
             if self.is_l0_deep_interior_pruned(coord) {
                 return DeliveryKey::L0Pruned {
                     field_mode: TerrainFieldMode::default_macro_shell(),

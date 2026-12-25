@@ -578,12 +578,20 @@ fn bench_m4_1(generator: &TerrainGenerator) {
         let storage =
             WorldStorage::create_new(&sub, WorldMeta::with_seed(generator.config().seed)).unwrap();
         let t_mark = Instant::now();
-        for (coord, chunk) in &dirty_chunks {
-            storage.mark_dirty(*coord, Arc::clone(chunk));
-        }
+        let batch: Vec<_> = dirty_chunks
+            .iter()
+            .map(|(coord, chunk)| (*coord, Arc::clone(chunk)))
+            .collect();
         mark_100_times.push(t_mark.elapsed().as_secs_f64() * 1_000_000.0);
 
         let t_flush = Instant::now();
+        storage
+            .save_checkpoint_blocking(world::SaveCheckpoint {
+                chunks: batch,
+                meta: storage.meta(),
+                player: None,
+            })
+            .unwrap();
         storage.flush_and_shutdown().unwrap();
         flush_100_times.push(t_flush.elapsed().as_secs_f64() * 1_000_000.0);
         drop(storage);

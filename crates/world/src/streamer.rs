@@ -165,17 +165,15 @@ pub struct MeshSwapBatch {
     pub unload: Vec<LodCoord>,
 }
 
-/// 局部查询（移动扫掠包围盒或瞄准射线）的权威几何就绪三态，供运动控制与交互按状态驱动决策。
+/// 局部查询（移动扫掠包围盒或瞄准射线）的权威几何就绪二态，供运动控制与交互按状态驱动决策。
 ///
 /// - `Ready`：当前查询覆盖区域的权威几何事实已完整且安全可查（含已安装完整有效 `L0` 共享几何，
-///   以及权威数据确证无表面的纯空气/均匀纯水区块，且 27 邻域无未折叠脏表面与读取故障）；
-/// - `Loading`：存在可能含表面或仍待构网的正常加载中区块且不含故障块，应阻断穿越/截断射线并等待按需供给就绪；
-/// - `Faulted`：至少覆盖一个磁盘读取故障块（优先级高于 `Loading`），应立刻触发故障拦截或截断射线。
+///   以及权威数据确证无表面的纯空气/均匀纯水区块，且 27 邻域无未折叠脏表面）；
+/// - `Loading`：存在可能含表面或仍待构网的正常加载中区块，应阻断穿越/截断射线并等待按需供给就绪。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AabbCollisionReadiness {
     Ready,
     Loading,
-    Faulted,
 }
 
 impl AabbCollisionReadiness {
@@ -186,15 +184,11 @@ impl AabbCollisionReadiness {
 }
 
 /// 瞄准射线按由近到远检查沿途区块后的就绪校验与拾取结果。
-///
-/// - 遇到权威确证无表面（纯空气/均匀纯水且无未折叠脏表面与故障）的区块直接跳过；
-/// - 遇到未就绪的可能有表面近墙或磁盘读取故障块时立即截断，拒绝采纳截断点之后的任何远墙命中，
-///   并对正常未就绪近墙触发按需 `L0` 共享碰撞供给。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AimRaycastOutcome {
-    /// 严格位于任何未就绪/故障截断点之前的最近合法表面命中；若无命中或被截断则为 `None`。
+    /// 严格位于任何未就绪截断点之前的最近合法表面命中；若无命中或被截断则为 `None`。
     pub hit: Option<RaycastHit>,
-    /// 射线在最近命中之前（或全射程内）的权威几何就绪三态（`Faulted` 优先于 `Loading`）。
+    /// 射线在最近命中之前（或全射程内）的权威几何就绪状态。
     pub readiness: AabbCollisionReadiness,
 }
 
@@ -211,39 +205,21 @@ pub enum WorldEvent {
     LightUnloaded(ChunkCoord),
 }
 
-/// 权威体素目录操作遇到不可读故障区块时的显式错误（绝不静默伪装为空提交或编造体素值）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChunkFaultError {
-    pub coord: ChunkCoord,
-    pub reason: String,
-}
-
-impl std::fmt::Display for ChunkFaultError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "chunk {:?} faulted: {}", self.coord, self.reason)
-    }
-}
-
-impl std::error::Error for ChunkFaultError {}
-
-/// `WorldStreamer::apply_vdb_undo` 的显式错误语义：严格区分真实撤销冲突、区块存储/读取故障与会话毒锁冻结。
+/// `WorldStreamer::apply_vdb_undo` 的显式错误语义：区分真实撤销冲突与存档损坏只读状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VdbUndoError {
     /// 撤销记录与卷实例不匹配或目标体素已被后续编辑修改。
     Conflict(UndoConflict),
-    /// 目标区块处于不可读故障态（磁盘损坏或 I/O 读取失败），整批拒绝且保持零修改。
-    ChunkFaulted(ChunkFaultError),
-    /// 关联的 `WorldStorage` 已进入会话级毒锁只读冻结态，整批拒绝且保持零修改。
-    StoragePoisoned(String),
+    /// 关联的 `WorldStorage` 已进入只读 `fatal_error` 状态，整批拒绝且保持零修改。
+    StorageFatal(String),
 }
 
 impl std::fmt::Display for VdbUndoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Conflict(conflict) => write!(f, "vdb undo conflict: {conflict:?}"),
-            Self::ChunkFaulted(err) => write!(f, "vdb undo blocked by {err}"),
-            Self::StoragePoisoned(reason) => {
-                write!(f, "vdb undo blocked by poisoned storage: {reason}")
+            Self::StorageFatal(reason) => {
+                write!(f, "vdb undo blocked by fatal storage error: {reason}")
             }
         }
     }
@@ -294,11 +270,6 @@ enum WorkerDone {
         data: Arc<ChunkData>,
         summary: Option<ChunkLightSummary>,
     },
-    GenFault {
-        coord: ChunkCoord,
-        ticket: u64,
-        reason: String,
-    },
     Mesh {
         coord: ChunkCoord,
         ticket: u64,
@@ -310,18 +281,10 @@ enum WorkerDone {
         ticket: u64,
         key: DeliveryKey,
         geometry: Option<Arc<SurfaceGeometry>>,
-        faulted: Vec<(ChunkCoord, String)>,
     },
 }
 
 type L0NeighborSlots = [Option<Arc<ChunkData>>; 27];
-
-/// 同步构建 `L0` 区块时中心块可读的 `3×3×3` 邻域采集结果（`slots[13]` 必然非空）；
-/// 中心块自身故障或首次读盘失败时由调用入口返回 `None`，严禁进入构网提取。
-struct ReadySyncL0Neighborhood {
-    slots: L0NeighborSlots,
-    neighbor_faulted: bool,
-}
 
 #[cfg(test)]
 struct L0MeshPauseState {
@@ -498,8 +461,8 @@ impl WorldStreamer {
         storage: Arc<WorldStorage>,
     ) -> Self {
         let mut streamer = Self::new(generator, config);
-        let stored_coords = storage.dirty_coords();
-        let uniform_stored = storage.peek_uniform_chunks(&stored_coords);
+        let stored_coords = storage.saved_chunk_coords();
+        let uniform_stored = storage.peek_uniform_summary(&stored_coords);
         let mut active_stored = Vec::new();
         for &coord in &stored_coords {
             // 与运行时折叠共用同一基线判据：
@@ -554,17 +517,12 @@ impl WorldStreamer {
         self
     }
 
-    /// 统一天光求解入口：委托 [`LightingScheduler`] 通过真 3D 宏壳与 `VdbVolume` 摘要计算未驻留列天光遮挡，
-    /// 并将新发现的冷盘读取故障补记入驻留故障表。
+    /// 统一天光求解入口：委托 [`LightingScheduler`] 通过真 3D 宏壳与 `VdbVolume` 摘要计算未驻留列天光遮挡。
     pub(super) fn relight_dirty_chunks(&mut self, dirty_coords: &[ChunkCoord]) -> Vec<ChunkCoord> {
-        let (relit, newly_faulted) = self.lighting.relight_dirty_chunks(
+        self.lighting.relight_dirty_chunks(
             dirty_coords,
             self.residency.sky_occlusion_context(self.generator),
-        );
-        for (fc, reason) in newly_faulted {
-            self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
-        }
-        relit
+        )
     }
 
     #[inline]
@@ -668,10 +626,7 @@ impl WorldStreamer {
         if !matches!(mode, TerrainFieldMode::MacroShell { .. }) {
             return false;
         }
-        if self.is_chunk_faulted(coord)
-            || self.neighborhood_faulted_mask(coord) != 0
-            || self.physics.has_demand(coord)
-        {
+        if self.physics.has_demand(coord) {
             return false;
         }
         self.classify_lod_node_cached(LodCoord::l0(coord), mode)
@@ -688,10 +643,7 @@ impl WorldStreamer {
         else {
             return false;
         };
-        if self.is_chunk_faulted(coord)
-            || self.physics.has_demand(coord)
-            || self.neighborhood_faulted_mask(coord) != 0
-        {
+        if self.physics.has_demand(coord) {
             return false;
         }
         self.generator
@@ -753,43 +705,78 @@ impl WorldStreamer {
         self.residency.storage_stats()
     }
 
-    /// 查询关联的持久化存储是否已进入不可恢复毒锁（只读冻结态）。
+    /// 返回尚未完成落盘确认的脏块总数（`dirty_chunks + flushing_chunks`）。
     #[must_use]
-    pub fn is_storage_poisoned(&self) -> bool {
-        self.residency.is_storage_poisoned()
+    pub fn pending_dirty_chunks(&self) -> usize {
+        self.residency.pending_dirty_chunks()
     }
 
-    /// 返回关联持久化存储的毒锁原因；无持久化存储或处于正常读写态时返回 `None`。
+    /// 返回最近一次保存错误原因；最近一次 Checkpoint 成功后自动清零。
     #[must_use]
-    pub fn storage_poison_reason(&self) -> Option<String> {
-        self.residency.storage_poison_reason()
+    pub fn last_save_error(&self) -> Option<String> {
+        self.residency.last_save_error()
     }
 
-    pub fn flush_storage(&self) -> std::io::Result<()> {
-        self.residency.flush_storage()
+    /// 查询关联的持久化存储是否已进入只读 `fatal_error` 状态。
+    #[must_use]
+    pub fn is_storage_fatal(&self) -> bool {
+        self.residency.is_storage_fatal()
     }
 
-    /// 单笔 ACID 事务提交全部待落盘地形脏块、`WorldMeta`（含玩家位姿/朝向/移动模式）与可选 `PlayerProfile`（游玩模式/背包/快捷栏）。
+    /// 返回关联持久化存储的 `fatal_error` 原因；无存储或健康时返回 `None`。
+    #[must_use]
+    pub fn storage_fatal_reason(&self) -> Option<String> {
+        self.residency.storage_fatal_reason()
+    }
+
+    /// 非阻塞收割已完成的后台检查点回执（同时更新冷淘汰保护集）。
+    pub fn poll_checkpoint(&mut self) {
+        let lighting = &mut self.lighting;
+        self.residency.poll_checkpoint(|coord, compute| {
+            lighting.cache_sky_col_blocked_or_compute(coord, compute);
+        });
+    }
+
+    /// 若当前无在途检查点且存储健康，将当前内存脏集与 `meta`/`player` 投递给后台单写者线程。
+    pub fn try_submit_checkpoint(
+        &mut self,
+        meta: crate::storage::WorldMeta,
+        player: Option<&crate::inventory::PlayerProfile>,
+    ) -> bool {
+        self.poll_checkpoint();
+        self.residency.try_submit_checkpoint(meta, player)
+    }
+
+    /// 阻塞等待任何在途检查点并合并回执，随后在单笔 `redb` ACID 事务内原子落盘全部剩余脏块、`meta` 与可选 `player`。
     pub fn save_snapshot(
-        &self,
+        &mut self,
         meta: crate::storage::WorldMeta,
         player: Option<&crate::inventory::PlayerProfile>,
     ) -> std::io::Result<()> {
-        self.residency.save_snapshot(meta, player)
+        let lighting = &mut self.lighting;
+        self.residency
+            .save_snapshot(meta, player, |coord, compute| {
+                lighting.cache_sky_col_blocked_or_compute(coord, compute);
+            })
     }
 
-    #[must_use]
-    pub fn is_chunk_faulted(&self, coord: ChunkCoord) -> bool {
-        self.residency.is_chunk_faulted(coord)
+    /// 使用当前持久化 `meta` 同步落盘全部未保存地形脏块（供测试与工具调用）。
+    pub fn flush_storage(&mut self) -> std::io::Result<()> {
+        let Some(meta) = self.residency.storage_ref().map(WorldStorage::meta) else {
+            return Ok(());
+        };
+        self.save_snapshot(meta, None)
     }
 
-    #[must_use]
-    pub fn faulted_chunks(&self) -> Vec<(ChunkCoord, String)> {
-        self.residency.faulted_chunks()
-    }
-
-    pub fn shutdown_storage(&self) -> std::io::Result<()> {
-        self.residency.shutdown_storage()
+    pub fn shutdown_storage(&mut self) -> std::io::Result<()> {
+        let flush_res =
+            if self.residency.storage().is_some() && self.residency.pending_dirty_chunks() > 0 {
+                self.flush_storage()
+            } else {
+                Ok(())
+            };
+        let close_res = self.residency.shutdown_storage();
+        flush_res.and(close_res)
     }
 
     fn teardown_channels_and_take_storage(&mut self) -> Option<Arc<WorldStorage>> {
@@ -807,14 +794,21 @@ impl WorldStreamer {
         self.residency.teardown_and_take_storage()
     }
 
-    /// 清空调度队列、等待全部在途异步任务结束并刷盘关闭持久化存储，确保切世界零句柄/线程残留。
+    /// 清空调度队列、等待全部在途异步任务结束，必要时刷盘剩余脏块并关闭持久化存储。
     pub fn shutdown(mut self) -> std::io::Result<()> {
+        let flush_res =
+            if self.residency.storage().is_some() && self.residency.pending_dirty_chunks() > 0 {
+                self.flush_storage()
+            } else {
+                Ok(())
+            };
         let storage = self.teardown_channels_and_take_storage();
         drop(self);
-        match storage {
-            Some(s) => s.flush_and_shutdown(),
+        let close_res = match storage {
+            Some(s) => s.close(),
             None => Ok(()),
-        }
+        };
+        flush_res.and(close_res)
     }
 
     /// 立即关闭持久化写者线程并丢弃未刷盘脏块，再等待在途异步任务结束并清理通道。
@@ -900,7 +894,6 @@ impl WorldStreamer {
         self.scheduling.is_idle()
             && self.lighting.is_idle()
             && !self.delivery.has_pending_transitions()
-            && !self.has_unsynced_storage_faults()
     }
 
     #[must_use]
@@ -969,8 +962,7 @@ impl WorldStreamer {
         let l0_coord = ChunkCoord::from_world_voxel(vx, vy, vz);
         let l0 = LodCoord::l0(l0_coord);
         let desired = self.desired_covering_node(l0);
-        let is_faulted = self.is_chunk_faulted(l0_coord);
-        let target_ready = !is_faulted && desired.is_some_and(|d| self.is_target_delivered(d));
+        let target_ready = desired.is_some_and(|d| self.is_target_delivered(d));
         let target_has_geometry = desired.is_some_and(|d| {
             if d.level == 0 {
                 self.physics.collider().contains(d.coord)
@@ -999,7 +991,7 @@ impl WorldStreamer {
                 && sample.block == BlockId(0)
                 && sample.liquid == voxel::LiquidId(0)
         };
-        let is_point_air = if is_faulted || target_has_geometry {
+        let is_point_air = if target_has_geometry {
             false
         } else if target_ready {
             self.sample_voxel([vx, vy, vz]).is_some_and(is_voxel_air)
@@ -1015,8 +1007,7 @@ impl WorldStreamer {
                 .map(|storage| storage.load_chunk(l0_coord));
             match persisted {
                 Some(Ok(Some(chunk))) => chunk.uniform_value().is_some_and(is_voxel_air),
-                Some(Err(_)) => false,
-                None | Some(Ok(None)) => {
+                Some(Err(_)) | None | Some(Ok(None)) => {
                     !self.residency.lod_overlay().has_dirty_in_node(l0)
                         && desired
                             .is_none_or(|d| !self.residency.lod_overlay().has_dirty_in_node(d))
@@ -1079,14 +1070,15 @@ fn load_or_generate_chunk(
     storage: Option<&WorldStorage>,
     generator: &TerrainGenerator,
     coord: ChunkCoord,
-) -> Result<Arc<ChunkData>, String> {
+) -> Arc<ChunkData> {
     if let Some(storage) = storage {
         match storage.load_chunk(coord) {
-            Ok(Some(chunk)) => return Ok(chunk),
+            Ok(Some(chunk)) => return chunk,
             Ok(None) => {}
             Err(err) => {
-                eprintln!("verdantor storage load failed for {coord:?}: {err}");
-                return Err(err.to_string());
+                eprintln!(
+                    "verdantor storage load failed for {coord:?}, falling back to baseline: {err}"
+                );
             }
         }
     }
@@ -1097,7 +1089,7 @@ fn load_or_generate_chunk(
             generator.generate_chunk(coord)
         }
     });
-    Ok(Arc::new(data))
+    Arc::new(data)
 }
 
 #[inline]

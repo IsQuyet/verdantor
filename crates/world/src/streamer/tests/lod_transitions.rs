@@ -1,9 +1,6 @@
 use super::{
     super::{delivery_key::DeliveredNode, transition::opposite_face, *},
-    fixtures::{
-        TempWorldDir, brick_id, lod_config, m1_config, seed_corrupt_chunk_storage, view_params,
-        view_params_vh, wait_idle,
-    },
+    fixtures::{brick_id, lod_config, m1_config, view_params, view_params_vh, wait_idle},
 };
 use crate::{
     content::ContentRegistry,
@@ -1702,7 +1699,7 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
     let mut expected_nb = SurfaceGeometry::default();
-    let faulted = LodOverlayJob::run_or_procedural(
+    LodOverlayJob::run_or_procedural(
         overlay_job,
         &generator,
         nb,
@@ -1711,7 +1708,6 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
         new_nb_spec,
         &mut expected_nb,
     );
-    assert!(faulted.is_empty());
     assert!(
         expected_nb.vertices != old_nb_geom.vertices || expected_nb.indices != old_nb_geom.indices,
         "测试前置校验：本批编辑必须确实改变 nb 的表面几何"
@@ -2903,7 +2899,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
     {
         let mut gs = WorldgenScratch::default();
         let mut ms = SurfaceScratch::default();
-        let faulted = LodOverlayJob::run_or_procedural(
+        LodOverlayJob::run_or_procedural(
             None,
             &generator,
             anc,
@@ -2912,7 +2908,6 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
             anc_coarse_spec,
             &mut old_anc_geom,
         );
-        assert!(faulted.is_empty());
     }
 
     // 3. 预热 pose_fine 缓存、冻结构网并切至 pose_fine，将子块暂存入 staged_meshes（不 poll）。
@@ -3034,7 +3029,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
     let mut expected_anc = SurfaceGeometry::default();
-    let faulted = LodOverlayJob::run_or_procedural(
+    LodOverlayJob::run_or_procedural(
         overlay_job,
         &generator,
         anc,
@@ -3043,7 +3038,6 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
         anc_coarse_spec,
         &mut expected_anc,
     );
-    assert!(faulted.is_empty());
     assert!(
         expected_anc.vertices != old_anc_geom.vertices
             || expected_anc.indices != old_anc_geom.indices,
@@ -3115,239 +3109,6 @@ fn coarse_delivery_key_monotonic_content_rev_never_accepts_older_rev() {
         "历史旧 content_rev=0 绝不得满足已消费至 content_rev={newer_rev} 的当前目标键"
     );
     assert!(newer_key.satisfies(streamer.desired_delivery_key(nb)));
-}
-
-#[test]
-fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_unloaded() {
-    let content = ContentRegistry::builtin_core_arc();
-    let generator = TerrainGenerator::new(TerrainConfig {
-        caves: false,
-        ..TerrainConfig::default()
-    });
-    let make_view = |cam_x: f32| {
-        view_params_vh(
-            [cam_x, 8.0, 8.0],
-            [1.0, 0.0, 0.0],
-            180.0,
-            2,
-            LodQuality::Medium,
-            2,
-        )
-    };
-
-    // 1. 探测 L1->L0 细化场景：找到非空父块 anc、其非空 L0 子块 cold_child，以及与之相邻但在 pose_coarse
-    //    下未加载（远离 pose_coarse 的 L0 及其 26 邻域）的 L0 子块 fault_nb。
-    let mut probe =
-        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
-    probe.update_view(make_view(8.0));
-    let mut ev = wait_idle(&mut probe);
-
-    let mut scenario = None;
-    let mut prev_pos = 8.0_f32;
-    for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
-        let prev_cut = probe.scheduling.lod_tree().desired().clone();
-        let prev_chunks: HashSet<ChunkCoord> = probe.residency.chunks().keys().copied().collect();
-        let prev_non_empty: HashSet<LodCoord> = prev_cut
-            .iter()
-            .copied()
-            .filter(|&n| probe.delivered_non_empty(n))
-            .collect();
-        probe.update_view(make_view(next_pos));
-        ev.clear();
-        probe.wait_until_idle(&mut ev);
-        'find_fault_pair: for &anc in &prev_cut {
-            if anc.level != 1 || probe.is_desired(anc) || !prev_non_empty.contains(&anc) {
-                continue;
-            }
-            let children = anc.children();
-            if !children.iter().all(|&c| probe.is_desired(c)) {
-                continue;
-            }
-            for &cold_child in &children {
-                if !probe
-                    .shared_l0_geometry(cold_child.coord)
-                    .is_some_and(|g| !g.is_empty())
-                {
-                    continue;
-                }
-                for &cand in &children {
-                    if cand == cold_child {
-                        continue;
-                    }
-                    // 确保 fault_nb 在 pose_coarse 期间未被读盘加载，但在 pose_fine 期间驻留于 chunks 且与 cold_child 相邻。
-                    let adjacent = (cand.coord.x - cold_child.coord.x).abs() <= 1
-                        && (cand.coord.y - cold_child.coord.y).abs() <= 1
-                        && (cand.coord.z - cold_child.coord.z).abs() <= 1;
-                    let untouched_in_coarse = !prev_chunks.contains(&cand.coord)
-                        && !prev_chunks.iter().any(|&c| {
-                            (c.x - cand.coord.x).abs() <= 1
-                                && (c.y - cand.coord.y).abs() <= 1
-                                && (c.z - cand.coord.z).abs() <= 1
-                        });
-                    if adjacent && untouched_in_coarse && probe.residency.has_chunk(cand.coord) {
-                        scenario = Some((prev_pos, next_pos, anc, cold_child, cand.coord));
-                        break 'find_fault_pair;
-                    }
-                }
-            }
-        }
-        if scenario.is_some() {
-            break;
-        }
-        prev_pos = next_pos;
-    }
-    let (pose_coarse, pose_fine, anc, cold_child, fault_nb) =
-        scenario.expect("必须能找到带相邻未读子块 fault_nb 的 L1->L0 细化场景");
-
-    let fine_l0_geoms: HashMap<LodCoord, Arc<SurfaceGeometry>> = probe
-        .scheduling
-        .lod_tree()
-        .desired()
-        .iter()
-        .copied()
-        .filter(|lod| lod.level == 0)
-        .filter_map(|c| {
-            probe
-                .shared_l0_geometry(c.coord)
-                .map(|g| (c, Arc::clone(g)))
-        })
-        .collect();
-    let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = probe
-        .delivered_coarse_specs()
-        .into_iter()
-        .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
-            let geom = probe
-                .scheduling
-                .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
-                .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
-            (lod, spec, geom)
-        })
-        .collect();
-    let fault_nb_chunk = Arc::clone(probe.residency.chunk(fault_nb).unwrap());
-
-    let mut coarse_probe =
-        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
-    coarse_probe.update_view(make_view(pose_coarse));
-    ev.clear();
-    coarse_probe.wait_until_idle(&mut ev);
-    let coarse_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = coarse_probe
-        .delivered_coarse_specs()
-        .into_iter()
-        .map(|(lod, spec)| {
-            let mode = coarse_probe.desired_lod_field_mode(lod);
-            let geom = coarse_probe
-                .scheduling
-                .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| coarse_probe.scheduling.mesh_cache_mut().get(lod, spec))
-                .unwrap_or_else(|| Arc::clone(&coarse_probe.empty_geometry));
-            (lod, spec, geom)
-        })
-        .collect();
-
-    // 2. 用带损坏 fault_nb 记录的持久化 WorldStorage 启动新流式器并收敛至 pose_coarse
-    //    （预热 pose_coarse 粗网格缓存使 pose_coarse 阶段尚未冷读盘访问 fault_nb）。
-    let dir = TempWorldDir::new("fault_sync_pending_swap");
-    let storage = seed_corrupt_chunk_storage(
-        dir.path(),
-        generator,
-        fault_nb,
-        b"VDCK_CORRUPT_PENDING_SWAP",
-    );
-    let mut streamer =
-        WorldStreamer::with_storage(generator, StreamerConfig::default(), Arc::clone(&storage))
-            .with_content(Arc::clone(&content));
-    for (lod, spec, geom) in coarse_lod_geoms {
-        streamer.scheduling.mesh_cache_mut().insert(lod, spec, geom);
-    }
-    streamer.update_view(make_view(pose_coarse));
-    ev.clear();
-    streamer.wait_until_idle(&mut ev);
-    assert!(
-        !streamer.is_chunk_faulted(fault_nb),
-        "前置条件：pose_coarse 阶段尚未读取 fault_nb，此时不应已触发故障"
-    );
-    let anc_before_node = streamer.delivered_node(anc).unwrap();
-
-    // 3. 将 fault_nb 装入 chunks 后再预热 pose_fine 缓存，冻结构网切至 pose_fine 产出待发 MeshSwap（不 poll）。
-    streamer.insert_chunk(fault_nb, fault_nb_chunk);
-    streamer.scheduling.mesh_cache_mut().clear();
-    for (&c, g) in &fine_l0_geoms {
-        if streamer.is_delivered(c) {
-            continue;
-        }
-        let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-        streamer
-            .scheduling
-            .mesh_cache_mut()
-            .insert_l0(c.coord, stamp, Arc::clone(g));
-    }
-    for (lod, spec, geom) in fine_lod_geoms {
-        if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
-            streamer.scheduling.mesh_cache_mut().insert(lod, spec, geom);
-        }
-    }
-
-    streamer.set_in_flight_limits(1, 0);
-    streamer.update_view(make_view(pose_fine));
-    assert!(
-        streamer.residency.has_chunk(fault_nb),
-        "前置条件：切至 pose_fine 时应将供给块 fault_nb 装入 chunks，以便后续 remove_chunk 产出嵌套 LightUnloaded"
-    );
-    assert!(
-        streamer.delivery.staged_contains(cold_child),
-        "前置条件：缓存细化必须在 staged_meshes 中暂存冷子块 cold_child"
-    );
-    assert!(streamer.is_delivered(anc) && streamer.delivery.is_stale(anc));
-
-    // 4. 在首次 poll 前经真实只读冷读盘触发 fault_nb 存储损坏报错（推进 storage.faulted_seq()），
-    //    随后首次调用 poll（内部第一步执行 sync_storage_faults）。
-    assert!(
-        storage.load_chunk(fault_nb).is_err(),
-        "冷读盘读取损坏记录 fault_nb 必须报错并登记故障序列"
-    );
-    let mut poll_ev = Vec::new();
-    streamer.poll(&mut poll_ev);
-
-    // 核心断言 1：故障同步必须先于换挡结算作废受污染暂存子块，严禁发出卸载 anc 或安装失效子块 cold_child。
-    for event in &poll_ev {
-        if let WorldEvent::MeshSwap(batch) = event {
-            assert!(
-                !batch.unload.contains(&anc),
-                "故障同步必须阻止换挡释放，严禁卸载原父块 anc"
-            );
-            assert!(
-                !batch.install.iter().any(|(c, _)| *c == cold_child),
-                "故障同步必须作废受损坏邻块污染的子块 cold_child"
-            );
-        }
-        if let WorldEvent::MeshReady { coord, .. } = event {
-            assert_ne!(
-                *coord, cold_child,
-                "故障同步后严禁经独立 MeshReady 发出失效子块 cold_child"
-            );
-        }
-    }
-    assert_eq!(
-        streamer.delivered_node(anc),
-        Some(anc_before_node),
-        "故障阻断换挡后旧父块 anc 必须完整保留在 delivered 中"
-    );
-    assert!(streamer.delivery.is_stale(anc));
-    assert!(!streamer.is_delivered(cold_child));
-
-    // 核心断言 2：故障同步期间 remove_chunk(fault_nb) 登记的 LightUnloaded(fault_nb) 绝不得丢失。
-    assert!(
-        poll_ev
-            .iter()
-            .any(|e| matches!(e, WorldEvent::LightUnloaded(c) if *c == fault_nb)),
-        "poll() 必须正常发出 remove_chunk 登记的 LightUnloaded({fault_nb:?})"
-    );
-    assert!(streamer.is_chunk_faulted(fault_nb));
-    streamer.assert_transition_index_consistent();
 }
 
 #[test]
@@ -3705,7 +3466,7 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
     let mut expected_nb = SurfaceGeometry::default();
-    let faulted = LodOverlayJob::run_or_procedural(
+    LodOverlayJob::run_or_procedural(
         overlay_job,
         &generator,
         nb,
@@ -3714,7 +3475,6 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
         new_nb_spec,
         &mut expected_nb,
     );
-    assert!(faulted.is_empty());
     assert_eq!(delivered_nb.vertices, expected_nb.vertices);
     assert_eq!(delivered_nb.indices, expected_nb.indices);
 }
@@ -4256,7 +4016,7 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
     let mut expected_rev1 = SurfaceGeometry::default();
-    let faulted = LodOverlayJob::run_or_procedural(
+    LodOverlayJob::run_or_procedural(
         overlay_job,
         &generator,
         nb,
@@ -4265,7 +4025,6 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
         new_nb_spec,
         &mut expected_rev1,
     );
-    assert!(faulted.is_empty());
     assert!(
         expected_rev1.vertices != nb_rev0_geom.vertices
             || expected_rev1.indices != nb_rev0_geom.indices,
@@ -4417,7 +4176,7 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
                     .shared_l0_geometry(c.coord)
                     .map(Arc::clone)
                     .unwrap_or_else(|| Arc::clone(&probe.empty_geometry)),
-                DeliveryKey::L0FaultDegraded { .. } | DeliveryKey::Coarse { .. } => return None,
+                DeliveryKey::Coarse { .. } => return None,
             };
             Some((c, (key, geom)))
         })
@@ -4651,7 +4410,7 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
     let mut gs = WorldgenScratch::default();
     let mut ms = SurfaceScratch::default();
     let mut expected_nb = SurfaceGeometry::default();
-    let faulted = LodOverlayJob::run_or_procedural(
+    LodOverlayJob::run_or_procedural(
         overlay_job,
         &generator,
         nb,
@@ -4660,7 +4419,6 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
         new_nb_spec,
         &mut expected_nb,
     );
-    assert!(faulted.is_empty());
     assert_eq!(client_nb_final.vertices, expected_nb.vertices);
     assert_eq!(client_nb_final.indices, expected_nb.indices);
     streamer.assert_transition_index_consistent();

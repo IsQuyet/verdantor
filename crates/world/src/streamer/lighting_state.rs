@@ -12,14 +12,13 @@ use crate::{
     worldgen::TerrainGenerator,
 };
 
-/// `relight_dirty_chunks` 所需的一组跨子系统只读体素与故障视图。
+/// `relight_dirty_chunks` 所需的一组跨子系统只读体素视图。
 pub(super) struct SkyOcclusionContext<'a> {
     pub(super) generator: TerrainGenerator,
     pub(super) vdb: &'a VdbVolume,
     pub(super) vdb_present: &'a HashSet<ChunkCoord>,
     pub(super) chunks: &'a HashMap<ChunkCoord, std::sync::Arc<ChunkData>>,
     pub(super) supply: &'a HashMap<ChunkCoord, std::sync::Arc<ChunkData>>,
-    pub(super) faulted_chunks: &'a HashMap<ChunkCoord, String>,
     pub(super) storage: Option<&'a WorldStorage>,
     pub(super) overlay: &'a LodOverlay,
 }
@@ -146,37 +145,30 @@ impl LightingScheduler {
     }
 
     /// 统一天光求解入口：通过真 3D 宏壳与 `VdbVolume` 摘要共同计算未驻留上方列的天光遮挡基线，
-    /// 彻底解耦 `LightWorld` 列顶入射与视觉 `L0` 驻留。返回 `(relit, newly_faulted)`。
+    /// 彻底解耦 `LightWorld` 列顶入射与视觉 `L0` 驻留。
     pub(super) fn relight_dirty_chunks(
         &mut self,
         dirty_coords: &[ChunkCoord],
         ctx: SkyOcclusionContext<'_>,
-    ) -> (Vec<ChunkCoord>, Vec<(ChunkCoord, String)>) {
+    ) -> Vec<ChunkCoord> {
         if dirty_coords.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
         let dirty_cache = &mut self.dirty_sky_col_blocked;
-        let mut newly_faulted: Vec<(ChunkCoord, String)> = Vec::new();
 
-        let relit = self.light.relight_dirty_with_sky_occlusion(
+        self.light.relight_dirty_with_sky_occlusion(
             dirty_coords,
             |cx, cz, y_lo, y_hi_incl, beam| {
                 let mut blocked = [0_u64; 4];
                 let dirty_ys = ctx.overlay.dirty_ys_in_col(cx, cz);
                 let mut unbacked_dirty_ys: Vec<i64> = Vec::new();
 
-                // 1. 先叠加未驻留区间内的 VdbVolume / 热缓存 / 持久化脏块遮挡：
-                //    优先 O(1) 复用缓存与 VdbVolume 区域单态摘要；故障块一律保守按全不透明遮挡并保留故障语义。
                 for &cy in dirty_ys {
                     if cy < y_lo || y_hi_incl.is_some_and(|hi| cy > hi) {
                         continue;
                     }
                     let c = ChunkCoord::new(cx, cy, cz);
-                    let mask = if ctx.faulted_chunks.contains_key(&c)
-                        || ctx.storage.is_some_and(|s| s.is_chunk_faulted(c))
-                    {
-                        [u64::MAX; 4]
-                    } else if let Some(&cached) = dirty_cache.get(&c) {
+                    let mask = if let Some(&cached) = dirty_cache.get(&c) {
                         cached
                     } else if ctx.vdb_present.contains(&c) {
                         let computed = if let Some(origin) = c.origin_voxel() {
@@ -218,14 +210,9 @@ impl LightingScheduler {
                                 dirty_cache.insert(c, computed);
                                 computed
                             }
-                            Ok(None) => {
-                                // 盘上无该脏块覆写：交由下方程序化地形遮挡判定，绝不静默跳过该层。
+                            Ok(None) | Err(_) => {
                                 unbacked_dirty_ys.push(cy);
                                 [0; 4]
-                            }
-                            Err(err) => {
-                                newly_faulted.push((c, err.to_string()));
-                                [u64::MAX; 4]
                             }
                         }
                     } else {
@@ -275,11 +262,7 @@ impl LightingScheduler {
                 }
                 blocked
             },
-        );
-        for &(fc, _) in &newly_faulted {
-            self.dirty_sky_col_blocked.remove(&fc);
-        }
-        (relit, newly_faulted)
+        )
     }
 
     /// 收集本次光照求解后需要推送给 GPU 3D 光照体的切片（统一由 `LightWorld` 版本号与已推送版本号差异驱动）。

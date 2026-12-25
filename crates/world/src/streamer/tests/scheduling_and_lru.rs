@@ -433,10 +433,13 @@ fn shutdown_discard_stops_storage_writer_before_waiting_for_in_flight_tasks() {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut writer_stopped = false;
     while std::time::Instant::now() < deadline {
-        if storage.pending_dirty_count() == 0
-            && storage
-                .flush()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+        if storage
+            .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+                chunks: Vec::new(),
+                meta: storage.meta(),
+                player: None,
+            })
+            .is_err_and(|e| e.to_string().contains("closed"))
         {
             writer_stopped = true;
             break;
@@ -485,18 +488,18 @@ fn cold_chunk_eviction_releases_resident_payload_and_reloads_from_redb() {
 
     // 刷盘确认落盘，随后移出 L0 范围并触发远景 L1/L2 构网，验证冷块载荷从热内存彻底释放。
     streamer.flush_storage().unwrap();
-    assert_eq!(storage.pending_dirty_count(), 0);
+    assert_eq!(streamer.pending_dirty_chunks(), 0);
     streamer.update_focus(ChunkCoord::new(10, 0, 0), 1);
     streamer.wait_until_idle(&mut ev);
 
     assert!(streamer.chunk(target_cc).is_none());
-    assert_eq!(storage.pending_dirty_count(), 0);
+    assert_eq!(streamer.pending_dirty_chunks(), 0);
     assert_eq!(
         streamer.residency.lod_overlay().cached_chunk_count(),
         0,
         "已落盘且卸载的冷块载荷必须从 LodOverlay 缓存释放"
     );
-    assert!(storage.dirty_coords().contains(&target_cc));
+    assert!(storage.saved_chunk_coords().contains(&target_cc));
 
     // 再移远使所有 L0 与之无关后返回原焦点，确认从 world.redb 无损重载。
     streamer.update_focus(ChunkCoord::new(80, 0, 0), 1);
@@ -653,7 +656,7 @@ fn reopen_folding_matches_runtime_for_boundary_band_uniform_rock_chunk() {
 
     // 重开世界（零视觉加载）：必须与运行时保持一致折叠，不得重新污染远景覆盖。
     let reopened_storage = Arc::new(WorldStorage::open_existing(dir.path()).unwrap());
-    assert!(reopened_storage.dirty_coords().contains(&cc));
+    assert!(reopened_storage.saved_chunk_coords().contains(&cc));
     let reopened = WorldStreamer::with_storage(generator, lod_config(2, 8, 0), reopened_storage);
     assert!(reopened.has_persisted_dirty(cc));
     assert!(
@@ -2541,73 +2544,6 @@ fn physics_release_and_shell_gen_arrival_keep_zero_undelivered_and_no_stale_full
 
     let (d, r) = streamer.spatial_demand_counts();
     assert_eq!(d, r, "全流程收敛后 spatial_demand_counts 必须严格 0 欠账");
-    streamer.shutdown().unwrap();
-}
-
-#[test]
-fn faulted_cold_dirty_roof_conservatively_blocks_skylight_without_leak() {
-    let generator = TerrainGenerator::new(TerrainConfig {
-        seed: 42,
-        base_height: 0,
-        sea_level: -64,
-        relief: 0.0,
-        caves: false,
-    });
-    let mut streamer = WorldStreamer::new(
-        generator,
-        StreamerConfig {
-            max_in_flight_gen: 8,
-            max_in_flight_mesh: 8,
-            unload_hysteresis: 0,
-            max_lod: 0,
-        },
-    );
-    // 加载露天底部块 (0, 0, 0)（y = 0..16m 纯空气，天光为 15）。
-    let open_cc = ChunkCoord::new(0, 0, 0);
-    let mut events = Vec::new();
-    streamer.update_focus(open_cc, 0);
-    streamer.wait_until_idle(&mut events);
-    assert_eq!(
-        streamer
-            .lighting
-            .light()
-            .sample_cell(open_cc, [8, 8, 8])
-            .unwrap()[3],
-        15
-    );
-
-    // 在上方未驻留冷块 (0, 2, 0) 登记脏块索引并标记为故障态（模拟持久化冷盘坏档屋顶）：
-    // 天光求解必须按保守不透明遮挡处理，绝不得按透明放行导致坏档屋顶漏天光。
-    let faulted_roof = ChunkCoord::new(0, 2, 0);
-    let brick = VoxelSample {
-        natural: voxel::NaturalSample::AIR,
-        block: voxel::BlockId(1),
-        liquid: voxel::LiquidId(0),
-    };
-    let r_orig = faulted_roof.origin_voxel().unwrap();
-    let _ = streamer
-        .commit_vdb_edits(&[(
-            voxel::WorldVoxel::new(r_orig[0], r_orig[1], r_orig[2]),
-            brick,
-        )])
-        .unwrap();
-    streamer.lighting.invalidate_sky_col_blocked(faulted_roof);
-    streamer.residency.drop_vdb_tracking_for_test(faulted_roof);
-    streamer.residency.insert_fault_for_test(
-        faulted_roof,
-        "simulated cold roof storage io fault".to_string(),
-    );
-
-    let _ = streamer.relight_dirty_chunks(&[open_cc]);
-    assert_eq!(
-        streamer
-            .lighting
-            .light()
-            .sample_cell(open_cc, [8, 8, 8])
-            .unwrap()[3],
-        0,
-        "故障冷脏屋顶块必须保守按全不透明遮挡，杜绝坏档屋顶漏天光"
-    );
     streamer.shutdown().unwrap();
 }
 

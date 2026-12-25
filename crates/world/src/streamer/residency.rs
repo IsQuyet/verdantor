@@ -1,7 +1,9 @@
-//! 权威体素与脏区/持久化驻留子系统：独占管理 `VdbVolume`、持久化存储、驻留块、供给闭包、故障表与表面输入版本。
+//! 权威体素与脏区/检查点驻留子系统：独占管理 `VdbVolume`、唯一内存脏集（`dirty_chunks` / `flushing_chunks`）、
+//! 持久化存储、驻留块、供给闭包与表面输入版本。
 
 use std::{
     collections::{HashMap, HashSet},
+    io,
     sync::Arc,
 };
 
@@ -12,45 +14,41 @@ use voxel::{
 
 use super::lighting_state::SkyOcclusionContext;
 use crate::{
+    inventory::PlayerProfile,
     lighting::ChunkLightSummary,
     lod::LodCoord,
     lod_overlay::{LodOverlay, LodOverlayJob},
-    storage::{DirtyBatchEnqueueError, StorageStats, WorldStorage},
+    storage::{CheckpointResult, SaveCheckpoint, StorageStats, WorldMeta, WorldStorage},
     worldgen::TerrainGenerator,
 };
 
 type DirtyChunks = Vec<(ChunkCoord, Arc<ChunkData>)>;
-type VdbCommitResult = Result<(EditUndo, DirtyChunks), DirtyBatchEnqueueError>;
-type VdbUndoResult = Result<DirtyChunks, Result<UndoConflict, DirtyBatchEnqueueError>>;
 
-/// 权威体素驻留、脏区折叠、供给闭包与持久化故障状态机（全部字段严格私有）。
+/// 权威体素驻留、脏区折叠、供给闭包与单检查点冷淘汰保护（全部字段严格私有）。
 pub(super) struct VoxelResidency {
     storage: Option<Arc<WorldStorage>>,
     /// 解耦于视觉渲染切分的唯一稀疏体素权威目录与区域单态/活跃位摘要树。
     vdb: VdbVolume,
     /// 当前已物化在 `vdb` 中的 L0 区块坐标集合（含折叠回均匀 `AIR` 的页，避免与未加载程序化区块混淆）。
     vdb_present: HashSet<ChunkCoord>,
-    /// 离开视觉 L0 驻留表但因无持久化或尚未确认刷盘而保活于 `vdb` 中的稀疏脏块集合。
-    vdb_cold_retained: HashSet<ChunkCoord>,
+    /// 自上次提交检查点以来在内存中被修改过的唯一权威脏集（未确认落盘前严禁冷淘汰）。
+    dirty_chunks: HashSet<ChunkCoord>,
+    /// 当前唯一在途后台检查点正在写入的脏块集合（收到成功回执前严禁冷淘汰）。
+    flushing_chunks: HashSet<ChunkCoord>,
     /// 持久化历史脏索引（与当前区域是否存在未折叠非空表面严格区分）。
     persisted_dirty: HashSet<ChunkCoord>,
-    /// 当前确实偏离程序化基线均匀态（含未折叠表面、液体变化或故障保守标记）的活跃脏 L0 区块集合。
+    /// 当前确实偏离程序化基线均匀态（含未折叠表面或液体变化）的活跃脏 L0 区块集合。
     active_dirty_l0: HashSet<ChunkCoord>,
-    /// 仅追踪自然列或方块列偏离程序化基线（可能影响固体表面几何）的活跃脏 L0 区块集合；
-    /// 纯液体列变化不入此集合，避免在纯水/纯空气区域误判存在固体表面并触发无效构网。
+    /// 仅追踪自然列或方块列偏离程序化基线（可能影响固体表面几何）的活跃脏 L0 区块集合。
     active_surface_dirty_l0: HashSet<ChunkCoord>,
     /// 视觉驻留 L0 体素块（`visual_l0 ∪ hysteresis_l0`），同步驱动光照与驻留统计。
     chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
-    /// 纯数据供给块缓存（`D \ chunks`）：仅服务于构网 `3×3×3` 输入闭包，不入光照/碰撞/网格/GPU，
-    /// 对应构网需求全部派发或撤销后立即按引用计数回收。
+    /// 纯数据供给块缓存（`D \ chunks`）：仅服务于构网 `3×3×3` 输入闭包。
     l0_supply_chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
-    /// 已向 `supply_refcounts` 登记 `3×3×3` 数据闭包的待构网目标块集合（与 `supply_refcounts` 严格对称）。
+    /// 已向 `supply_refcounts` 登记 `3×3×3` 数据闭包的待构网目标块集合。
     l0_mesh_closures: HashSet<ChunkCoord>,
     /// 数据供给引用计数：每个在 `l0_mesh_closures` 中的块为其 27 邻域各贡献 `+1`。
     supply_refcounts: HashMap<ChunkCoord, u32>,
-    faulted_chunks: HashMap<ChunkCoord, String>,
-    last_synced_storage_fault_seq: u64,
-    last_evict_flushed_seq: u64,
     uniform_chunks: usize,
     mixed_chunks: usize,
     total_chunk_bytes: usize,
@@ -66,7 +64,8 @@ impl VoxelResidency {
             storage: None,
             vdb: VdbVolume::new(emissive_rules),
             vdb_present: HashSet::new(),
-            vdb_cold_retained: HashSet::new(),
+            dirty_chunks: HashSet::new(),
+            flushing_chunks: HashSet::new(),
             persisted_dirty: HashSet::new(),
             active_dirty_l0: HashSet::new(),
             active_surface_dirty_l0: HashSet::new(),
@@ -74,9 +73,6 @@ impl VoxelResidency {
             l0_supply_chunks: HashMap::new(),
             l0_mesh_closures: HashSet::new(),
             supply_refcounts: HashMap::new(),
-            faulted_chunks: HashMap::new(),
-            last_synced_storage_fault_seq: 0,
-            last_evict_flushed_seq: 0,
             uniform_chunks: 0,
             mixed_chunks: 0,
             total_chunk_bytes: 0,
@@ -131,7 +127,6 @@ impl VoxelResidency {
             vdb_present: &self.vdb_present,
             chunks: &self.chunks,
             supply: &self.l0_supply_chunks,
-            faulted_chunks: &self.faulted_chunks,
             storage: self.storage.as_deref(),
             overlay: &self.lod_overlay,
         }
@@ -154,47 +149,234 @@ impl VoxelResidency {
 
     #[inline]
     pub(super) fn storage_stats(&self) -> Option<StorageStats> {
-        self.storage.as_deref().map(WorldStorage::stats)
+        self.storage.as_deref().map(|s| {
+            let mut st = s.stats();
+            st.pending_dirty = self.pending_dirty_chunks();
+            st
+        })
     }
 
     #[inline]
-    pub(super) fn is_storage_poisoned(&self) -> bool {
-        self.storage
-            .as_deref()
-            .is_some_and(WorldStorage::is_poisoned)
+    pub(super) fn pending_dirty_chunks(&self) -> usize {
+        self.dirty_chunks.len() + self.flushing_chunks.len()
     }
 
     #[inline]
-    pub(super) fn storage_poison_reason(&self) -> Option<String> {
-        self.storage
-            .as_deref()
-            .and_then(WorldStorage::poison_reason)
+    pub(super) fn is_chunk_dirty_or_flushing(&self, coord: ChunkCoord) -> bool {
+        self.dirty_chunks.contains(&coord) || self.flushing_chunks.contains(&coord)
     }
 
-    pub(super) fn flush_storage(&self) -> std::io::Result<()> {
-        if let Some(storage) = self.storage.as_deref() {
-            storage.flush()?;
-            self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
+    #[inline]
+    pub(super) fn last_save_error(&self) -> Option<String> {
+        self.storage
+            .as_deref()
+            .and_then(WorldStorage::last_save_error)
+    }
+
+    #[inline]
+    pub(super) fn is_storage_fatal(&self) -> bool {
+        self.storage.as_deref().is_some_and(WorldStorage::is_fatal)
+    }
+
+    #[inline]
+    pub(super) fn storage_fatal_reason(&self) -> Option<String> {
+        self.storage.as_deref().and_then(WorldStorage::fatal_reason)
+    }
+
+    fn apply_checkpoint_result(
+        &mut self,
+        result: CheckpointResult,
+        mut cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
+    ) {
+        match result {
+            Ok(saved_coords) => {
+                for &coord in &saved_coords {
+                    self.flushing_chunks.remove(&coord);
+                }
+                self.evict_completed_cold_chunks(&saved_coords, &mut cache_sky);
+            }
+            Err((failed_coords, _err)) => {
+                for coord in failed_coords {
+                    self.flushing_chunks.remove(&coord);
+                    self.dirty_chunks.insert(coord);
+                }
+                // 防御性合并任何残留 flushing_chunks，绝不丢失内存脏块。
+                for coord in self.flushing_chunks.drain() {
+                    self.dirty_chunks.insert(coord);
+                }
+            }
         }
-        Ok(())
+    }
+
+    pub(super) fn poll_checkpoint(
+        &mut self,
+        cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
+    ) {
+        let Some(result) = self
+            .storage
+            .as_deref()
+            .and_then(WorldStorage::poll_checkpoint_result)
+        else {
+            return;
+        };
+        self.apply_checkpoint_result(result, cache_sky);
+    }
+
+    fn resolve_checkpoint_chunk(&self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        if let Some(chunk) = self.chunks.get(&coord) {
+            return Some(Arc::clone(chunk));
+        }
+        if let Some(chunk) = self.lod_overlay.get_cached_chunk(coord) {
+            return Some(chunk);
+        }
+        if self.vdb_present.contains(&coord) {
+            return Some(Arc::new(self.vdb.get_chunk32(coord)));
+        }
+        self.l0_supply_chunks.get(&coord).cloned()
+    }
+
+    fn collect_dirty_payload(&self) -> Vec<(ChunkCoord, Arc<ChunkData>)> {
+        let mut coords: Vec<ChunkCoord> = self.dirty_chunks.iter().copied().collect();
+        coords.sort_unstable();
+        coords
+            .into_iter()
+            .filter_map(|coord| {
+                self.resolve_checkpoint_chunk(coord)
+                    .map(|chunk| (coord, chunk))
+            })
+            .collect()
+    }
+
+    pub(super) fn try_submit_checkpoint(
+        &mut self,
+        meta: WorldMeta,
+        player: Option<&PlayerProfile>,
+    ) -> bool {
+        let Some(storage) = self.storage.as_ref().map(Arc::clone) else {
+            return false;
+        };
+        if storage.is_fatal()
+            || storage.has_in_flight_checkpoint()
+            || !self.flushing_chunks.is_empty()
+        {
+            return false;
+        }
+        let chunks = self.collect_dirty_payload();
+        let submitted_coords: Vec<ChunkCoord> = chunks.iter().map(|(c, _)| *c).collect();
+        for &coord in &submitted_coords {
+            self.dirty_chunks.remove(&coord);
+            self.flushing_chunks.insert(coord);
+        }
+        match storage.submit_checkpoint(SaveCheckpoint {
+            chunks,
+            meta,
+            player: player.cloned(),
+        }) {
+            Ok(true) => true,
+            Ok(false) | Err(_) => {
+                for coord in submitted_coords {
+                    self.flushing_chunks.remove(&coord);
+                    self.dirty_chunks.insert(coord);
+                }
+                false
+            }
+        }
     }
 
     pub(super) fn save_snapshot(
-        &self,
-        meta: crate::storage::WorldMeta,
-        player: Option<&crate::inventory::PlayerProfile>,
-    ) -> std::io::Result<()> {
-        if let Some(storage) = self.storage.as_deref() {
-            storage.commit_snapshot(meta, player)?;
-            self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
+        &mut self,
+        meta: WorldMeta,
+        player: Option<&PlayerProfile>,
+        mut cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
+    ) -> io::Result<()> {
+        let Some(storage) = self.storage.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        if let Some(in_flight) = storage.wait_in_flight_checkpoint() {
+            self.apply_checkpoint_result(in_flight, &mut cache_sky);
         }
+        if storage.is_fatal() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                storage
+                    .fatal_reason()
+                    .unwrap_or_else(|| "storage fatal error".to_owned()),
+            ));
+        }
+        let chunks = self.collect_dirty_payload();
+        let saved_coords = storage.save_checkpoint_blocking(SaveCheckpoint {
+            chunks,
+            meta,
+            player: player.cloned(),
+        })?;
+        for &coord in &saved_coords {
+            self.dirty_chunks.remove(&coord);
+        }
+        self.evict_completed_cold_chunks(&saved_coords, &mut cache_sky);
         Ok(())
     }
 
-    pub(super) fn shutdown_storage(&self) -> std::io::Result<()> {
-        self.storage
-            .as_deref()
-            .map_or(Ok(()), WorldStorage::flush_and_shutdown)
+    fn evict_completed_cold_chunks(
+        &mut self,
+        candidates: &[ChunkCoord],
+        cache_sky: &mut impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
+    ) {
+        let Some(storage) = self.storage.as_deref() else {
+            return;
+        };
+        if storage.is_fatal() {
+            return;
+        }
+        self.lod_overlay.evict_persisted_cold(
+            &self.chunks,
+            &self.dirty_chunks,
+            &self.flushing_chunks,
+            storage,
+        );
+        for &coord in candidates {
+            if self.chunks.contains_key(&coord)
+                || self.supply_refcounts.contains_key(&coord)
+                || self.is_chunk_dirty_or_flushing(coord)
+            {
+                continue;
+            }
+            if self.vdb_present.remove(&coord) {
+                if self.active_dirty_l0.contains(&coord) {
+                    let vdb = &self.vdb;
+                    cache_sky(
+                        coord,
+                        Box::new(move || {
+                            let Some(origin) = coord.origin_voxel() else {
+                                return [0; 4];
+                            };
+                            match vdb
+                                .query_region_summary(origin, voxel::CHUNK_EDGE.into())
+                                .state
+                            {
+                                voxel::RegionState::Empty => [0; 4],
+                                voxel::RegionState::Solid(sample) => {
+                                    if sample.block.0 != 0 || sample.natural.is_inside() {
+                                        [u64::MAX; 4]
+                                    } else {
+                                        [0; 4]
+                                    }
+                                }
+                                voxel::RegionState::Mixed => {
+                                    let data = vdb.get_chunk32(coord);
+                                    ChunkLightSummary::extract_col_blocked(&data)
+                                }
+                            }
+                        }),
+                    );
+                }
+                self.vdb
+                    .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
+            }
+        }
+    }
+
+    pub(super) fn shutdown_storage(&self) -> io::Result<()> {
+        self.storage.as_deref().map_or(Ok(()), WorldStorage::close)
     }
 
     pub(super) fn shutdown_storage_without_flush(&self) {
@@ -273,48 +455,26 @@ impl VoxelResidency {
         self.vdb.commit_edits(&[])
     }
 
-    pub(super) fn vdb_try_commit_edits_with_fallback(
+    pub(super) fn vdb_commit_edits_with_fallback(
         &mut self,
         edits: &[(WorldVoxel, VoxelSample)],
         cold_bases: &HashMap<ChunkCoord, Arc<ChunkData>>,
-    ) -> VdbCommitResult {
-        let storage = self.storage.as_deref();
-        self.vdb.try_commit_edits_with_fallback(
-            edits,
-            |page| {
-                let cc = ChunkCoord::new(page[0], page[1], page[2]);
-                cold_bases.get(&cc).map(Arc::as_ref)
-            },
-            |staged, _| {
-                if let Some(s) = storage {
-                    s.try_mark_dirty_batch(staged)
-                } else {
-                    Ok(())
-                }
-            },
-        )
+    ) -> (EditUndo, DirtyChunks) {
+        self.vdb.commit_edits_with_fallback(edits, |page| {
+            let cc = ChunkCoord::new(page[0], page[1], page[2]);
+            cold_bases.get(&cc).map(Arc::as_ref)
+        })
     }
 
-    pub(super) fn vdb_try_apply_undo_with_fallback(
+    pub(super) fn vdb_apply_undo_with_fallback(
         &mut self,
         undo: EditUndo,
         cold_bases: &HashMap<ChunkCoord, Arc<ChunkData>>,
-    ) -> VdbUndoResult {
-        let storage = self.storage.as_deref();
-        self.vdb.try_apply_undo_with_fallback(
-            undo,
-            |page| {
-                let cc = ChunkCoord::new(page[0], page[1], page[2]);
-                cold_bases.get(&cc).map(Arc::as_ref)
-            },
-            |staged| {
-                if let Some(s) = storage {
-                    s.try_mark_dirty_batch(staged)
-                } else {
-                    Ok(())
-                }
-            },
-        )
+    ) -> Result<DirtyChunks, UndoConflict> {
+        self.vdb.apply_undo_with_fallback(undo, |page| {
+            let cc = ChunkCoord::new(page[0], page[1], page[2]);
+            cold_bases.get(&cc).map(Arc::as_ref)
+        })
     }
 
     #[inline]
@@ -398,7 +558,7 @@ impl VoxelResidency {
         None
     }
 
-    /// 在编辑/撤销提交后同步更新单个脏块的持久化脏标记、表面脏标记、活跃脏标记与冷保留页折叠。
+    /// 在编辑/撤销提交后同步登记唯一内存脏集 `dirty_chunks`、持久化历史脏表与表面脏表。
     /// 若 `active_dirty_l0` 覆盖集合发生变化则返回 `true`。
     pub(super) fn sync_dirty_chunk_after_edit(
         &mut self,
@@ -411,6 +571,7 @@ impl VoxelResidency {
     ) -> bool {
         if self.storage.is_some() {
             self.persisted_dirty.insert(coord);
+            self.dirty_chunks.insert(coord);
         }
         if solid_matches_baseline {
             self.active_surface_dirty_l0.remove(&coord);
@@ -424,13 +585,10 @@ impl VoxelResidency {
                     affected.push(lod);
                 }
             }
-            if !self.chunks.contains_key(&coord)
-                && self
-                    .storage
-                    .as_deref()
-                    .is_none_or(|s| s.is_chunk_persisted_clean(coord))
-                && self.vdb_cold_retained.remove(&coord)
-            {
+            if self.storage.is_none() {
+                self.dirty_chunks.remove(&coord);
+            }
+            if !self.chunks.contains_key(&coord) && !self.is_chunk_dirty_or_flushing(coord) {
                 if self.supply_refcounts.contains_key(&coord) {
                     self.l0_supply_chunks.insert(coord, Arc::clone(chunk));
                 }
@@ -440,6 +598,9 @@ impl VoxelResidency {
             }
             coverage_changed
         } else {
+            if self.storage.is_none() {
+                self.dirty_chunks.insert(coord);
+            }
             self.active_dirty_l0.insert(coord)
         }
     }
@@ -509,7 +670,6 @@ impl VoxelResidency {
         self.l0_supply_chunks.remove(&coord);
         self.vdb.insert_chunk32(coord, (*chunk).clone());
         self.vdb_present.insert(coord);
-        self.vdb_cold_retained.remove(&coord);
         if let Some(prev) = self.chunks.insert(coord, Arc::clone(&chunk)) {
             self.sub_chunk_stats(&prev);
         }
@@ -523,134 +683,36 @@ impl VoxelResidency {
     ) {
         self.l0_supply_chunks.remove(&coord);
         self.vdb_present.insert(coord);
-        if self.chunks.contains_key(&coord) {
-            self.vdb_cold_retained.remove(&coord);
-            if let Some(prev) = self.chunks.insert(coord, Arc::clone(&chunk)) {
-                self.sub_chunk_stats(&prev);
-            }
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.chunks.entry(coord) {
+            let prev = e.insert(Arc::clone(&chunk));
+            self.sub_chunk_stats(&prev);
             self.add_chunk_stats(&chunk);
-        } else {
-            self.vdb_cold_retained.insert(coord);
         }
     }
 
-    /// 移除视觉驻留块并同步更新驻留统计、`vdb_cold_retained` / `vdb_present`；
-    /// 若该块即将从 VDB 淘汰且仍属于活跃脏块，返回需由光照子系统预存的天光列遮挡掩码。
+    /// 移除视觉驻留块并同步更新驻留统计与 `vdb_present`；
+    /// 只要 `dirty_chunks.contains(&coord) || flushing_chunks.contains(&coord)`，严禁从 `VdbVolume` 冷淘汰。
     pub(super) fn remove_chunk(
         &mut self,
         coord: ChunkCoord,
     ) -> Option<(Arc<ChunkData>, Option<[u64; 4]>)> {
         let prev = self.chunks.remove(&coord)?;
         self.sub_chunk_stats(&prev);
-        let has_dirty_history =
-            self.active_dirty_l0.contains(&coord) || self.persisted_dirty.contains(&coord);
-        let keep_in_vdb = !self.is_chunk_faulted(coord)
-            && has_dirty_history
-            && !self
-                .storage
-                .as_deref()
-                .is_some_and(|s| s.is_chunk_persisted_clean(coord));
+        let keep_in_vdb = self.is_chunk_dirty_or_flushing(coord);
         let mut sky_mask_to_cache = None;
-        if keep_in_vdb {
-            self.vdb_cold_retained.insert(coord);
-        } else {
-            // 仍属于已持久化脏块且即将从 VDB 淘汰前，预存 32 字节天光列遮挡摘要，避免同步编辑热路径回盘 load_chunk。
-            if !self.is_chunk_faulted(coord) && self.active_dirty_l0.contains(&coord) {
+        if !keep_in_vdb {
+            if self.active_dirty_l0.contains(&coord) {
                 sky_mask_to_cache = Some(ChunkLightSummary::extract_col_blocked(&prev));
             }
-            self.vdb_cold_retained.remove(&coord);
             if self.vdb_present.remove(&coord) {
                 self.vdb
                     .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
+            }
+            if self.storage.is_some() {
+                self.lod_overlay.remove_cached_chunk(coord);
             }
         }
         Some((prev, sky_mask_to_cache))
-    }
-
-    pub(super) fn evict_persisted_cold_on_flush_seq(
-        &mut self,
-        mut cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
-    ) {
-        let Some(storage) = self.storage.as_deref() else {
-            return;
-        };
-        let flushed_seq = storage.flushed_seq();
-        if flushed_seq == self.last_evict_flushed_seq {
-            return;
-        }
-        self.last_evict_flushed_seq = flushed_seq;
-        self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
-        self.evict_persisted_cold_vdb(&mut cache_sky);
-    }
-
-    pub(super) fn evict_persisted_cold_after_view_update(
-        &mut self,
-        mut cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
-    ) {
-        if let Some(storage) = self.storage.as_deref() {
-            self.last_evict_flushed_seq = storage.flushed_seq();
-            self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
-        }
-        self.evict_persisted_cold_vdb(&mut cache_sky);
-    }
-
-    fn evict_persisted_cold_vdb(
-        &mut self,
-        cache_sky: &mut impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
-    ) {
-        let Some(storage) = self.storage.as_deref() else {
-            return;
-        };
-        if storage.is_poisoned() || self.vdb_cold_retained.is_empty() {
-            return;
-        }
-        let to_evict: Vec<ChunkCoord> = self
-            .vdb_cold_retained
-            .iter()
-            .copied()
-            .filter(|&coord| {
-                !self.chunks.contains_key(&coord)
-                    && !self.supply_refcounts.contains_key(&coord)
-                    && ((!(self.active_dirty_l0.contains(&coord)
-                        || self.persisted_dirty.contains(&coord)))
-                        || storage.is_chunk_persisted_clean(coord))
-            })
-            .collect();
-        for coord in to_evict {
-            self.vdb_cold_retained.remove(&coord);
-            if self.vdb_present.remove(&coord) {
-                if self.active_dirty_l0.contains(&coord) {
-                    let vdb = &self.vdb;
-                    cache_sky(
-                        coord,
-                        Box::new(move || {
-                            let Some(origin) = coord.origin_voxel() else {
-                                return [0; 4];
-                            };
-                            match vdb
-                                .query_region_summary(origin, voxel::CHUNK_EDGE.into())
-                                .state
-                            {
-                                voxel::RegionState::Empty => [0; 4],
-                                voxel::RegionState::Solid(sample) => {
-                                    if sample.block.0 != 0 || sample.natural.is_inside() {
-                                        [u64::MAX; 4]
-                                    } else {
-                                        [0; 4]
-                                    }
-                                }
-                                voxel::RegionState::Mixed => {
-                                    let data = vdb.get_chunk32(coord);
-                                    ChunkLightSummary::extract_col_blocked(&data)
-                                }
-                            }
-                        }),
-                    );
-                }
-                self.vdb
-                    .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
-            }
-        }
     }
 
     #[inline]
@@ -707,7 +769,6 @@ impl VoxelResidency {
     ) -> Option<Arc<ChunkData>> {
         if self.supply_refcounts.contains_key(&coord)
             && !self.vdb_present.contains(&coord)
-            && !self.is_chunk_faulted(coord)
             && !is_clean_baseline
         {
             self.l0_supply_chunks.insert(coord, data);
@@ -761,154 +822,6 @@ impl VoxelResidency {
             }
         }
         released
-    }
-
-    #[inline]
-    pub(super) fn is_chunk_faulted(&self, coord: ChunkCoord) -> bool {
-        self.faulted_chunks.contains_key(&coord)
-            || self
-                .storage
-                .as_deref()
-                .is_some_and(|s| s.is_chunk_faulted(coord))
-    }
-
-    #[inline]
-    pub(super) fn is_local_chunk_faulted(&self, coord: ChunkCoord) -> bool {
-        self.faulted_chunks.contains_key(&coord)
-    }
-
-    #[inline]
-    pub(super) fn faulted_is_empty(&self) -> bool {
-        self.faulted_chunks.is_empty()
-    }
-
-    #[inline]
-    pub(super) fn local_faulted_len(&self) -> usize {
-        self.faulted_chunks.len()
-    }
-
-    pub(super) fn faulted_chunks(&self) -> Vec<(ChunkCoord, String)> {
-        let mut out: Vec<(ChunkCoord, String)> = self
-            .faulted_chunks
-            .iter()
-            .map(|(&c, r)| (c, r.clone()))
-            .collect();
-        if let Some(storage) = self.storage.as_deref() {
-            for (c, r) in storage.faulted_chunks() {
-                if !self.faulted_chunks.contains_key(&c) {
-                    out.push((c, r));
-                }
-            }
-        }
-        out.sort_unstable_by_key(|(c, _)| (c.z, c.y, c.x));
-        out
-    }
-
-    pub(super) fn has_faulted_in_chunk_box(&self, cmin: ChunkCoord, cmax: ChunkCoord) -> bool {
-        let in_box = |c: ChunkCoord| {
-            c.x >= cmin.x
-                && c.x <= cmax.x
-                && c.y >= cmin.y
-                && c.y <= cmax.y
-                && c.z >= cmin.z
-                && c.z <= cmax.z
-        };
-        if self.faulted_chunks.keys().any(|&c| in_box(c)) {
-            return true;
-        }
-        if let Some(storage) = self.storage.as_deref() {
-            if cmin == cmax {
-                return storage.is_chunk_faulted(cmin);
-            }
-            return storage.faulted_chunks().into_iter().any(|(c, _)| in_box(c));
-        }
-        false
-    }
-
-    pub(super) fn chunk_fault_reason(&self, coord: ChunkCoord) -> Option<String> {
-        if let Some(reason) = self.faulted_chunks.get(&coord) {
-            return Some(reason.clone());
-        }
-        self.storage.as_deref().and_then(|s| {
-            if !s.is_chunk_faulted(coord) {
-                return None;
-            }
-            Some(
-                s.faulted_chunks()
-                    .into_iter()
-                    .find(|(c, _)| *c == coord)
-                    .map_or_else(|| "storage chunk fault".to_owned(), |(_, r)| r),
-            )
-        })
-    }
-
-    pub(super) fn storage_fault_reason_or_default(&self, coord: ChunkCoord) -> String {
-        self.storage
-            .as_deref()
-            .and_then(|s| {
-                s.faulted_chunks()
-                    .into_iter()
-                    .find(|(c, _)| *c == coord)
-                    .map(|(_, r)| r)
-            })
-            .unwrap_or_else(|| "storage chunk fault".to_owned())
-    }
-
-    pub(super) fn neighborhood_faulted_mask(&self, coord: ChunkCoord) -> u32 {
-        let mut mask = self
-            .storage
-            .as_deref()
-            .map_or(0, |s| s.faulted_neighborhood_mask(coord));
-        if self.faulted_chunks.is_empty() {
-            return mask;
-        }
-        for slot in 0..27_u32 {
-            let dx = (slot % 3) as i64 - 1;
-            let dy = ((slot / 3) % 3) as i64 - 1;
-            let dz = (slot / 9) as i64 - 1;
-            if let Some(nb) = coord.offset(dx, dy, dz)
-                && self.faulted_chunks.contains_key(&nb)
-            {
-                mask |= 1_u32 << slot;
-            }
-        }
-        mask
-    }
-
-    #[inline]
-    pub(super) fn has_unsynced_storage_faults(&self) -> bool {
-        self.storage
-            .as_deref()
-            .is_some_and(|s| s.faulted_seq() != self.last_synced_storage_fault_seq)
-    }
-
-    pub(super) fn claim_newly_faulted_from_storage(&mut self) -> Vec<(ChunkCoord, String)> {
-        let Some(storage) = self.storage.as_deref() else {
-            return Vec::new();
-        };
-        let seq = storage.faulted_seq();
-        if seq == self.last_synced_storage_fault_seq {
-            return Vec::new();
-        }
-        self.last_synced_storage_fault_seq = seq;
-        storage
-            .faulted_chunks()
-            .into_iter()
-            .filter(|(c, _)| !self.faulted_chunks.contains_key(c))
-            .collect()
-    }
-
-    pub(super) fn mark_chunk_faulted_and_drop_cache(&mut self, coord: ChunkCoord, reason: String) {
-        self.faulted_chunks.insert(coord, reason);
-        self.l0_supply_chunks.remove(&coord);
-    }
-
-    pub(super) fn drop_vdb_page_for_fault(&mut self, coord: ChunkCoord) {
-        self.vdb_cold_retained.remove(&coord);
-        if self.vdb_present.remove(&coord) {
-            self.vdb
-                .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
-        }
     }
 
     #[inline]
@@ -977,15 +890,24 @@ impl VoxelResidency {
     }
 
     #[cfg(test)]
-    #[inline]
-    pub(super) fn evict_persisted_cold_for_test(&self, storage: &WorldStorage) {
-        self.lod_overlay.evict_persisted_cold(&self.chunks, storage);
+    pub(super) fn apply_checkpoint_result_for_test(
+        &mut self,
+        result: CheckpointResult,
+        cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
+    ) {
+        self.apply_checkpoint_result(result, cache_sky);
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn clone_l0_mesh_closures_for_test(&self) -> HashSet<ChunkCoord> {
-        self.l0_mesh_closures.clone()
+    pub(super) fn is_dirty_chunk(&self, coord: ChunkCoord) -> bool {
+        self.dirty_chunks.contains(&coord)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_flushing_chunk(&self, coord: ChunkCoord) -> bool {
+        self.flushing_chunks.contains(&coord)
     }
 
     #[cfg(test)]
@@ -1038,31 +960,6 @@ impl VoxelResidency {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn is_vdb_cold_retained(&self, coord: ChunkCoord) -> bool {
-        self.vdb_cold_retained.contains(&coord)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn drop_vdb_tracking_for_test(&mut self, coord: ChunkCoord) {
-        self.vdb_present.remove(&coord);
-        self.vdb_cold_retained.remove(&coord);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn insert_fault_for_test(&mut self, coord: ChunkCoord, reason: String) {
-        self.faulted_chunks.insert(coord, reason);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn remove_fault_for_test(&mut self, coord: ChunkCoord) {
-        self.faulted_chunks.remove(&coord);
-    }
-
-    #[cfg(test)]
-    #[inline]
     pub(super) fn insert_active_surface_dirty_for_test(&mut self, coord: ChunkCoord) {
         self.active_surface_dirty_l0.insert(coord);
     }
@@ -1097,12 +994,6 @@ impl VoxelResidency {
     #[inline]
     pub(super) fn remove_supply_ref_for_test(&mut self, coord: ChunkCoord) {
         self.supply_refcounts.remove(&coord);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn l0_mesh_closures_is_empty(&self) -> bool {
-        self.l0_mesh_closures.is_empty()
     }
 
     #[cfg(test)]

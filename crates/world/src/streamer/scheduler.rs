@@ -220,14 +220,14 @@ impl WorldStreamer {
     /// 按显式墙钟毫秒预算非阻塞推进流式收集、光照求解与后台派发（`None` 表示不限时全量消化）。
     ///
     /// 本入口与 [`Self::poll`] 是全部流式视觉与光照事件的唯一对外出口：
-    /// 先同步存储故障并消化后台回包、结算已就绪过渡与离场卸载，再按预算推进光照与派发后台任务，
+    /// 先收割后台检查点回执与工作线程回包、结算已就绪过渡与离场卸载，再按预算推进光照与派发后台任务，
     /// 最后收口派发期短路产生的过渡与待发 `LightUnloaded`。
     pub fn poll_with_budget(
         &mut self,
         events: &mut Vec<WorldEvent>,
         light_budget: Option<Duration>,
     ) {
-        let _ = self.sync_storage_faults();
+        self.poll_checkpoint();
         while let Ok(done) = self.done_rx.try_recv() {
             self.handle_done(done);
         }
@@ -240,11 +240,6 @@ impl WorldStreamer {
         let residency = &self.residency;
         self.lighting
             .flush_pending_unloads(events, |c| residency.has_chunk(c));
-        let lighting = &mut self.lighting;
-        self.residency
-            .evict_persisted_cold_on_flush_seq(|coord, compute| {
-                lighting.cache_sky_col_blocked_or_compute(coord, compute);
-            });
     }
 
     /// 按显式墙钟微批预算消费待求解光照脏块；每批内先完成故障记账与邻域失效，
@@ -336,7 +331,7 @@ impl WorldStreamer {
             self.delivery.staged_len(),
             light_unpushed,
             self.delivery.has_pending_transitions(),
-            self.has_unsynced_storage_faults(),
+            false,
         )
     }
 

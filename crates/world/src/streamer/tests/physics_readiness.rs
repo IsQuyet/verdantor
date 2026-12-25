@@ -68,15 +68,6 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
     );
     streamer.scheduling.remove_in_flight_mesh(local_coord);
     assert!(streamer.is_aabb_collision_ready(local_min, local_max));
-
-    // 3. 局部块发生故障时，绝不能当作安全空空气通行。
-    streamer
-        .residency
-        .insert_fault_for_test(local_coord, "injected read fault".to_owned());
-    assert!(
-        !streamer.is_aabb_collision_ready(local_min, local_max),
-        "局部故障块不得被误判为可安全通行的碰撞空气"
-    );
 }
 
 #[test]
@@ -150,136 +141,6 @@ fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swa
     ));
     assert!(!streamer.delivery.staged_contains(local_l0));
     assert!(!streamer.collider().contains(local_coord));
-}
-
-#[test]
-fn high_speed_fall_slope_slide_intercepts_faulted_neighbor_via_sweep_aabb() {
-    let generator = TerrainGenerator::new(TerrainConfig::default());
-    let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
-    streamer.update_view(view_params(
-        [15.2, 6.0, 8.0],
-        [0.0, 0.0, -1.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        2,
-    ));
-    let _ = wait_idle(&mut streamer);
-
-    // 将邻块 (1, 0, 0) 标记为故障块前，(0, 0, 0) 完整健康就绪；
-    // 邻块故障后 (0, 0, 0) 因无法获取完整 27 邻域必须显式暴露为 Faulted，绝不伪装正常 Loading。
-    assert!(streamer.is_chunk_collision_ready(ChunkCoord::new(0, 0, 0)));
-    let fault_nb = ChunkCoord::new(1, 0, 0);
-    streamer
-        .residency
-        .insert_fault_for_test(fault_nb, "fault neighbor".to_owned());
-    assert_eq!(
-        streamer.chunk_collision_readiness(ChunkCoord::new(0, 0, 0)),
-        AabbCollisionReadiness::Faulted
-    );
-
-    // 角色位于 x=15.2m，以 45 m/s 纯垂直下落（dt=0.05），若命中法线 (0.8, 0.6, 0) 陡坡可切向滑入邻块 x>16.0m；
-    // character_sweep_aabb 必须严格包络故障邻块并由 is_aabb_collision_ready 拦截移动。
-    let state = crate::character::CharacterState {
-        feet_pos: [15.2, 6.0, 8.0],
-        velocity: [0.0, -45.0, 0.0],
-        grounded: false,
-        ground_normal: [0.0, 1.0, 0.0],
-    };
-    let (smin, smax) = crate::character::character_sweep_aabb(
-        &state,
-        crate::character::CharacterInput::default(),
-        0.05,
-    );
-    assert!(smax[0] > 16.0);
-    assert_eq!(
-        streamer.aabb_collision_readiness(smin, smax),
-        AabbCollisionReadiness::Faulted,
-        "高速下落可能切向侧滑进入故障邻块时，局部碰撞就绪必须立即报告 Faulted"
-    );
-    assert!(
-        !streamer.is_aabb_collision_ready(smin, smax),
-        "高速下落可能切向侧滑进入故障邻块时，局部碰撞就绪必须拦截移动"
-    );
-}
-
-#[test]
-fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_precedence() {
-    let generator = TerrainGenerator::new(TerrainConfig::default());
-    let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
-    let cross_min = [15.0, 4.0, 7.5];
-    let cross_max = [17.0, 6.0, 8.5];
-    assert_eq!(
-        streamer.aabb_collision_readiness(cross_min, cross_max),
-        AabbCollisionReadiness::Loading,
-        "首次 update_view 前必须处于 Loading"
-    );
-
-    streamer.update_view(view_params(
-        [16.0, 8.0, 8.0],
-        [0.0, 0.0, -1.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        2,
-    ));
-    let _ = wait_idle(&mut streamer);
-
-    let left = ChunkCoord::new(0, 0, 0);
-    let right = ChunkCoord::new(1, 0, 0);
-    assert_eq!(
-        streamer.aabb_collision_readiness(cross_min, cross_max),
-        AabbCollisionReadiness::Ready
-    );
-    assert!(streamer.is_aabb_collision_ready(cross_min, cross_max));
-
-    // 仅左块处于构网中：报告 Loading。
-    let left_rev = streamer.surface_input_rev(left);
-    streamer.scheduling.insert_in_flight_mesh(
-        left,
-        InFlightL0Mesh {
-            ticket: 11,
-            key: DeliveryKey::L0Full {
-                input_rev: left_rev,
-            },
-            physics_producer: false,
-        },
-    );
-    assert_eq!(
-        streamer.aabb_collision_readiness(cross_min, cross_max),
-        AabbCollisionReadiness::Loading
-    );
-    assert!(!streamer.is_aabb_collision_ready(cross_min, cross_max));
-
-    // 左块仍在 Loading 且右块为 Faulted：故障优先级高于正常加载，绝不被提前的 Loading 掩盖。
-    streamer
-        .residency
-        .insert_fault_for_test(right, "corrupt right chunk".to_owned());
-    assert_eq!(
-        streamer.aabb_collision_readiness(cross_min, cross_max),
-        AabbCollisionReadiness::Faulted
-    );
-    assert!(!streamer.is_aabb_collision_ready(cross_min, cross_max));
-
-    // 反转顺序（左块 Faulted、右块 Loading）：同样返回 Faulted。
-    streamer.residency.remove_fault_for_test(right);
-    streamer.scheduling.remove_in_flight_mesh(left);
-    let right_rev = streamer.surface_input_rev(right);
-    streamer.scheduling.insert_in_flight_mesh(
-        right,
-        InFlightL0Mesh {
-            ticket: 12,
-            key: DeliveryKey::L0Full {
-                input_rev: right_rev,
-            },
-            physics_producer: false,
-        },
-    );
-    streamer
-        .residency
-        .insert_fault_for_test(left, "corrupt left chunk".to_owned());
-    assert_eq!(
-        streamer.aabb_collision_readiness(cross_min, cross_max),
-        AabbCollisionReadiness::Faulted
-    );
 }
 
 #[test]
@@ -467,21 +328,6 @@ fn pure_water_and_cleared_air_are_ready_without_freeze_while_solid_stays_distinc
         AabbCollisionReadiness::Ready
     );
     assert_eq!(streamer.walk_collision_retained_count(), 0);
-
-    // 3. 故障最高优先级：邻域存在故障块时，即使本体处于纯水/纯空气也必须返回 Faulted。
-    let water_nb = ChunkCoord::new(1, 0, 0);
-    streamer
-        .residency
-        .insert_fault_for_test(water_nb, "injected water neighbor fault".to_owned());
-    assert_eq!(
-        streamer.chunk_collision_readiness(water_cc),
-        AabbCollisionReadiness::Faulted
-    );
-    assert_eq!(
-        streamer.prepare_walk_collision_aabb([7.0, 6.0, 7.0], [9.0, 9.0, 9.0]),
-        AabbCollisionReadiness::Faulted
-    );
-
     drop(streamer);
 }
 
@@ -696,17 +542,6 @@ fn raycast_aim_truncates_on_unready_or_faulted_near_wall_supplies_on_demand_and_
     assert_eq!(streamer.raycast_collision_retained_count(), 0);
     assert!(!streamer.is_l0_collision_retained(near));
     assert!(!streamer.collider().contains(near));
-
-    // 4. 故障近墙：即使后墙已就绪，射线遇故障近墙也必须截断并返回 Faulted，拒绝误选后墙。
-    streamer
-        .residency
-        .insert_fault_for_test(near, "injected near wall fault".to_owned());
-    let faulted = streamer.raycast_aim(origin, dir, 12.0);
-    assert_eq!(faulted.readiness, AabbCollisionReadiness::Faulted);
-    assert!(
-        faulted.hit.is_none(),
-        "故障近墙同样必须截断射线、拒绝采纳后墙命中"
-    );
 }
 
 #[test]

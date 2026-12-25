@@ -1,4 +1,4 @@
-//! L0 供给闭包队列、存储故障同步、邻域组装与驻留/冷盘淘汰维护。
+//! L0 供给闭包队列、邻域组装与驻留维护。
 
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
     mesh_cache::L0GeometryStamp,
     streamer::{
-        L0NeighborSlots, ReadySyncL0Neighborhood, WorldStreamer,
+        L0NeighborSlots, WorldStreamer,
         delivery_key::{DeliveredNode, DeliveryKey},
         load_or_generate_chunk,
     },
@@ -72,10 +72,7 @@ impl WorldStreamer {
         coord: ChunkCoord,
         high_priority: bool,
     ) -> bool {
-        if self.is_chunk_faulted(coord)
-            || self.residency.has_chunk(coord)
-            || self.scheduling.has_in_flight_gen(coord)
-        {
+        if self.residency.has_chunk(coord) || self.scheduling.has_in_flight_gen(coord) {
             return false;
         }
         self.scheduling.enqueue_gen(coord, high_priority)
@@ -96,7 +93,7 @@ impl WorldStreamer {
     }
 
     pub(super) fn is_ready_to_mesh(&self, coord: ChunkCoord) -> bool {
-        if self.scheduling.has_in_flight_mesh(coord) || self.is_chunk_faulted(coord) {
+        if self.scheduling.has_in_flight_mesh(coord) {
             return false;
         }
         if !self.scheduling.lod_tree().contains_l0(coord) && !self.physics.has_demand(coord) {
@@ -108,7 +105,7 @@ impl WorldStreamer {
                     let Some(nb) = coord.offset(dx, dy, dz) else {
                         continue;
                     };
-                    if !self.is_chunk_faulted(nb) && !self.has_l0_chunk_data(nb) {
+                    if !self.has_l0_chunk_data(nb) {
                         return false;
                     }
                 }
@@ -129,7 +126,7 @@ impl WorldStreamer {
                     let Some(nb) = coord.offset(dx, dy, dz) else {
                         continue;
                     };
-                    if !self.is_chunk_faulted(nb) && !self.has_l0_chunk_data(nb) {
+                    if !self.has_l0_chunk_data(nb) {
                         need_sort |= self.enqueue_gen(nb, high_priority);
                     }
                 }
@@ -160,7 +157,7 @@ impl WorldStreamer {
         coord: ChunkCoord,
         high_priority: bool,
     ) -> bool {
-        if self.is_chunk_faulted(coord) || self.scheduling.has_in_flight_mesh(coord) {
+        if self.scheduling.has_in_flight_mesh(coord) {
             return false;
         }
         if high_priority {
@@ -200,14 +197,6 @@ impl WorldStreamer {
                 }
             }
         }
-    }
-
-    pub(super) fn record_faulted_from_storage(&mut self, coord: ChunkCoord) {
-        if self.residency.is_local_chunk_faulted(coord) {
-            return;
-        }
-        let reason = self.residency.storage_fault_reason_or_default(coord);
-        self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
     }
 
     /// 安装已加载的 `L0` 区块（先执行基线均匀脏块折叠，再按最新真实状态决定视觉驻留/供给留存并唤醒等待邻块）。
@@ -284,100 +273,11 @@ impl WorldStreamer {
                         }
                     }
                 }
-                DeliveryKey::L0FaultDegraded { .. } => {
-                    if !self.is_delivered_or_staged_matching(lod, target)
-                        && !self.is_in_flight_key_current(lod)
-                    {
-                        self.scheduling.remove_in_flight_mesh(coord);
-                        self.schedule_l0_mesh(coord, false);
-                    }
-                }
                 DeliveryKey::Coarse { .. } => unreachable!("L0 节点的 DeliveryKey 必为 L0 变体"),
             }
         }
         self.wake_waiting_l0_meshes_for_data(coord);
         true
-    }
-
-    #[inline]
-    pub(in crate::streamer) fn has_unsynced_storage_faults(&self) -> bool {
-        self.residency.has_unsynced_storage_faults()
-    }
-
-    /// 同步 `WorldStorage` 通过只读冷查询或后台刷盘新登记的故障块进入流式状态机。
-    /// 正常健康路径仅做一次无锁原子读比较，零开销。
-    pub(in crate::streamer) fn sync_storage_faults(&mut self) -> bool {
-        let newly_faulted = self.residency.claim_newly_faulted_from_storage();
-        if newly_faulted.is_empty() {
-            return false;
-        }
-        for (coord, reason) in &newly_faulted {
-            self.record_faulted_chunk_and_refresh_neighbors(*coord, reason.clone());
-        }
-        for (coord, _) in newly_faulted {
-            self.stage_center_faulted_l0(coord);
-        }
-        true
-    }
-
-    pub(in crate::streamer) fn record_faulted_chunk_and_refresh_neighbors(
-        &mut self,
-        coord: ChunkCoord,
-        reason: String,
-    ) {
-        self.residency
-            .mark_chunk_faulted_and_drop_cache(coord, reason);
-        self.scheduling.remove_in_flight_gen(coord);
-        self.scheduling.clear_priority_gen(coord);
-        self.scheduling.remove_pending_gen(coord);
-
-        let mut affected = Vec::with_capacity(27);
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    if let Some(nb) = coord.offset(dx, dy, dz) {
-                        affected.push(nb);
-                    }
-                }
-            }
-        }
-        // 故障邻居导致 3×3×3 受影响邻域表面输入不再完整，必须推进全部受影响邻块版本号并失效 LRU 缓存。
-        self.bump_surface_input_revs(affected.iter().copied());
-        self.cleanup_faulted_physics_demand(coord);
-        self.cancel_l0_mesh(coord);
-        self.scheduling.remove_in_flight_mesh(coord);
-        self.delivery.remove_staged(LodCoord::l0(coord));
-        if self.scheduling.remove_hysteresis(coord) && self.is_delivered(LodCoord::l0(coord)) {
-            self.insert_stale_delivered(LodCoord::l0(coord));
-        }
-        self.residency.drop_vdb_page_for_fault(coord);
-        if let Some(prev) = self.remove_chunk(coord) {
-            drop(prev);
-        }
-        let mut requeued_gen = false;
-        for nb in affected {
-            if nb == coord {
-                continue;
-            }
-            // 邻块因缺少故障邻居而不再拥有完整有效碰撞输入，立即清除共享槽、物理保活与碰撞体。
-            self.cleanup_faulted_physics_demand(nb);
-            self.scheduling.remove_in_flight_mesh(nb);
-            self.delivery.remove_staged(LodCoord::l0(nb));
-            if self.is_chunk_faulted(nb) {
-                // 已被邻居故障推进版本号并清空旧暂存的已故障邻块，必须以最新版本号补回故障降级空网格，
-                // 防止同批多块故障或 poll() 前跨次先后相邻故障丢弃降级交付导致假 idle。
-                self.stage_center_faulted_l0(nb);
-            } else if self.scheduling.lod_tree().contains_l0(nb) {
-                requeued_gen |= self.schedule_l0_mesh_deferred(nb, false);
-            } else {
-                self.cancel_l0_mesh(nb);
-            }
-        }
-        if requeued_gen {
-            self.sort_pending_gen();
-        }
-        self.wake_lod(LodCoord::l0(coord));
-        self.mark_all_transitions_dirty();
     }
 
     #[inline]
@@ -396,16 +296,9 @@ impl WorldStreamer {
         }
     }
 
-    pub(in crate::streamer) fn neighborhood_faulted_mask(&self, coord: ChunkCoord) -> u32 {
-        self.residency.neighborhood_faulted_mask(coord)
-    }
-
     #[inline]
     pub(super) fn clean_uniform_baseline_chunk(&self, coord: ChunkCoord) -> Option<VoxelSample> {
-        if self.residency.is_active_dirty(coord)
-            || self.residency.is_persisted_dirty(coord)
-            || self.is_chunk_faulted(coord)
-        {
+        if self.residency.is_active_dirty(coord) || self.residency.is_persisted_dirty(coord) {
             return None;
         }
         self.classify_chunk_uniform_cached(coord)
@@ -415,15 +308,11 @@ impl WorldStreamer {
         &self,
         coord: ChunkCoord,
     ) -> [Option<Arc<ChunkData>>; 27] {
-        let faulted_mask = self.neighborhood_faulted_mask(coord);
         std::array::from_fn(|slot| {
             let dx = (slot % 3) as i64 - 1;
             let dy = ((slot / 3) % 3) as i64 - 1;
             let dz = (slot / 9) as i64 - 1;
             let nb = coord.offset(dx, dy, dz)?;
-            if (faulted_mask & (1_u32 << slot)) != 0 {
-                return None;
-            }
             if let Some(chunk) = self.residency.chunk(nb) {
                 return Some(Arc::clone(chunk));
             }
@@ -438,84 +327,32 @@ impl WorldStreamer {
         })
     }
 
-    pub(in crate::streamer) fn stage_center_faulted_l0(&mut self, coord: ChunkCoord) {
-        self.cleanup_faulted_physics_demand(coord);
-        self.cancel_l0_mesh(coord);
-        self.scheduling.remove_in_flight_mesh(coord);
-        let lod = LodCoord::l0(coord);
-        let visual_active =
-            self.residency.has_chunk(coord) || self.is_desired(lod) || self.is_delivered(lod);
-        if !visual_active {
-            return;
-        }
-        let target = DeliveryKey::L0FaultDegraded {
-            input_rev: self.surface_input_rev(coord),
-        };
-        if self.is_delivered_or_staged_matching(lod, target) {
-            return;
-        }
-        self.stage_node(lod, target, Arc::clone(&self.empty_geometry));
-    }
-
-    fn resolve_l0_chunk_sync(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
-        if self.is_chunk_faulted(coord) {
-            return None;
-        }
+    fn resolve_l0_chunk_sync(&self, coord: ChunkCoord) -> Arc<ChunkData> {
         if let Some(chunk) = self.residency.chunk(coord) {
-            return Some(Arc::clone(chunk));
+            return Arc::clone(chunk);
         }
         if self.residency.vdb_contains(coord) {
-            return Some(Arc::new(self.residency.vdb_get_chunk32(coord)));
+            return Arc::new(self.residency.vdb_get_chunk32(coord));
         }
         if let Some(chunk) = self.residency.get_supply_chunk(coord) {
-            return Some(Arc::clone(chunk));
+            return Arc::clone(chunk);
         }
         if let Some(uni) = self.clean_uniform_baseline_chunk(coord) {
-            return Some(Arc::new(ChunkData::uniform(uni)));
+            return Arc::new(ChunkData::uniform(uni));
         }
-        match load_or_generate_chunk(self.residency.storage_ref(), &self.generator, coord) {
-            Ok(chunk) => Some(chunk),
-            Err(reason) => {
-                self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
-                None
-            }
-        }
+        load_or_generate_chunk(self.residency.storage_ref(), &self.generator, coord)
     }
 
     pub(in crate::streamer) fn collect_l0_neighborhood_sync(
-        &mut self,
+        &self,
         coord: ChunkCoord,
-    ) -> Option<ReadySyncL0Neighborhood> {
-        let center = self.resolve_l0_chunk_sync(coord)?;
-        let mut neighbor_faulted = self.neighborhood_faulted_mask(coord) != 0;
-        let mut slots: L0NeighborSlots = std::array::from_fn(|_| None);
-        slots[13] = Some(center);
-        for (slot, slot_entry) in slots.iter_mut().enumerate() {
-            if slot == 13 {
-                continue;
-            }
+    ) -> L0NeighborSlots {
+        std::array::from_fn(|slot| {
             let dx = (slot % 3) as i64 - 1;
             let dy = ((slot / 3) % 3) as i64 - 1;
             let dz = (slot / 9) as i64 - 1;
-            let Some(nb) = coord.offset(dx, dy, dz) else {
-                continue;
-            };
-            let was_faulted = self.is_chunk_faulted(nb);
-            match self.resolve_l0_chunk_sync(nb) {
-                Some(chunk) => {
-                    *slot_entry = Some(chunk);
-                }
-                None => {
-                    neighbor_faulted = true;
-                    if !was_faulted {
-                        self.stage_center_faulted_l0(nb);
-                    }
-                }
-            }
-        }
-        Some(ReadySyncL0Neighborhood {
-            slots,
-            neighbor_faulted,
+            let nb = coord.offset(dx, dy, dz)?;
+            Some(self.resolve_l0_chunk_sync(nb))
         })
     }
 
@@ -543,13 +380,5 @@ impl WorldStreamer {
         }
         self.lighting.remove_chunk(coord);
         Some(prev)
-    }
-
-    pub(in crate::streamer) fn evict_persisted_cold_vdb(&mut self) {
-        let lighting = &mut self.lighting;
-        self.residency
-            .evict_persisted_cold_after_view_update(|coord, compute| {
-                lighting.cache_sky_col_blocked_or_compute(coord, compute);
-            });
     }
 }

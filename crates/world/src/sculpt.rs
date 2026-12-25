@@ -213,7 +213,7 @@ pub fn execute_sdf_sculpt(
     radius: u8,
     strength: f32,
 ) -> SculptOutcome {
-    if streamer.is_storage_poisoned() {
+    if streamer.is_storage_fatal() {
         return SculptOutcome::default();
     }
     let edits = preview_sdf_sculpt(streamer, center, mode, radius, strength);
@@ -225,14 +225,12 @@ pub fn execute_sdf_sculpt(
         return SculptOutcome::default();
     };
     let edited_points: Vec<[i64; 3]> = edits.iter().map(|&(coord, _)| coord).collect();
-    let Ok(edit_outcome) = streamer.commit_chunk_batch(
+    let edit_outcome = streamer.commit_chunk_batch(
         prepared.modified_chunks,
         prepared.dirty_set,
         prepared.modified_voxels,
         crate::streamer::EditedVoxels::Points(&edited_points),
-    ) else {
-        return SculptOutcome::default();
-    };
+    );
     SculptOutcome {
         modified_voxels: edit_outcome.modified_voxels,
         edit_outcome,
@@ -450,7 +448,6 @@ mod tests {
             None,
             reg,
             &mound_req,
-            None,
         );
         let block_guard = [
             picked.place_coord[0] + 1,

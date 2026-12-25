@@ -709,12 +709,6 @@ impl VisualDelivery {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn remove_delivered_raw_for_test(&mut self, lod: LodCoord) {
-        self.delivered[lod.level as usize].remove(&lod.coord);
-    }
-
-    #[cfg(test)]
-    #[inline]
     pub(super) fn delivered_is_empty(&self) -> bool {
         self.delivered.iter().all(HashMap::is_empty)
     }

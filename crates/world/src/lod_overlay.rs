@@ -141,21 +141,25 @@ impl LodOverlay {
         self.refresh_pending.remove(&lod);
     }
 
-    /// 释放已确认持久化且已离开热区块驻留集的冷区块载荷，仅保留轻量坐标索引。
-    /// 会话已进入毒锁冻结态时无条件跳过淘汰，严防丢弃未确认落盘的内存新修改并回读旧盘版本。
+    /// 释放已脱离热区块驻留且既不在 `dirty_chunks` 也不在 `flushing_chunks` 中的冷区块载荷，仅保留轻量坐标索引。
+    /// 若存储已进入 `fatal_error`，跳过淘汰以保护内存与磁盘状态一致。
     pub(crate) fn evict_persisted_cold(
         &self,
         hot_chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
+        dirty_chunks: &HashSet<ChunkCoord>,
+        flushing_chunks: &HashSet<ChunkCoord>,
         storage: &WorldStorage,
     ) {
-        if storage.is_poisoned() {
+        if storage.is_fatal() {
             return;
         }
         if let Ok(mut guard) = self.chunk_cache.write()
             && !guard.is_empty()
         {
             guard.retain(|coord, _| {
-                hot_chunks.contains_key(coord) || !storage.is_chunk_persisted_clean(*coord)
+                hot_chunks.contains_key(coord)
+                    || dirty_chunks.contains(coord)
+                    || flushing_chunks.contains(coord)
             });
         }
     }
@@ -167,6 +171,13 @@ impl LodOverlay {
             .read()
             .ok()
             .and_then(|guard| guard.get(&coord).cloned())
+    }
+
+    /// 释放已确认持久化且已离开热驻留集的单个冷块缓存载荷。
+    pub(crate) fn remove_cached_chunk(&self, coord: ChunkCoord) {
+        if let Ok(mut guard) = self.chunk_cache.write() {
+            guard.remove(&coord);
+        }
     }
 
     #[cfg(test)]
@@ -339,7 +350,6 @@ impl LodOverlay {
 
 impl LodOverlayJob {
     /// 按可选叠加任务生成 LOD 网格（完整权威场 `TerrainFieldMode::Full`）；无叠加任务时直走纯程序化零开销快路径。
-    /// 返回加载过程中遇到的故障区块坐标及原因（不返回错误静默伪造为程序化地形）。
     #[cfg(test)]
     pub(crate) fn run_or_procedural(
         job: Option<Self>,
@@ -349,7 +359,7 @@ impl LodOverlayJob {
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
         out: &mut SurfaceGeometry,
-    ) -> Vec<(ChunkCoord, String)> {
+    ) {
         Self::run_or_procedural_in_mode(
             job,
             generator,
@@ -359,7 +369,7 @@ impl LodOverlayJob {
             surf_scratch,
             spec,
             out,
-        )
+        );
     }
 
     /// 按指定场求值域（`Full` 或 `MacroShell`）与可选叠加任务生成 LOD 网格。
@@ -376,10 +386,10 @@ impl LodOverlayJob {
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
         out: &mut SurfaceGeometry,
-    ) -> Vec<(ChunkCoord, String)> {
+    ) {
         match job {
             Some(job) => {
-                job.generate_in_mode_into(generator, mode, gen_scratch, surf_scratch, spec, out)
+                job.generate_in_mode_into(generator, mode, gen_scratch, surf_scratch, spec, out);
             }
             None => {
                 generator.generate_lod_mesh_in_mode_into(
@@ -390,7 +400,6 @@ impl LodOverlayJob {
                     spec,
                     out,
                 );
-                Vec::new()
             }
         }
     }
@@ -404,30 +413,24 @@ impl LodOverlayJob {
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
         out: &mut SurfaceGeometry,
-    ) -> Vec<(ChunkCoord, String)> {
+    ) {
         out.vertices.clear();
         out.indices.clear();
         out.enclosed_underground = false;
         let Some(lod_origin) = self.coord.origin_voxel() else {
-            return Vec::new();
+            return;
         };
 
         let mut resolved = Vec::with_capacity(self.dirty_coords.len());
-        let mut faulted = Vec::new();
         for (coord, cached_opt) in self
             .dirty_coords
             .iter()
             .copied()
             .zip(self.cached.iter().cloned())
         {
-            match self.resolve_dirty_chunk(coord, cached_opt) {
-                Ok(Some(chunk)) => resolved.push((coord, chunk)),
-                Ok(None) => {}
-                Err(reason) => faulted.push((coord, reason)),
+            if let Some(chunk) = self.resolve_dirty_chunk(coord, cached_opt) {
+                resolved.push((coord, chunk));
             }
-        }
-        if !faulted.is_empty() {
-            return faulted;
         }
         if resolved.is_empty() {
             generator.generate_lod_mesh_in_mode_into(
@@ -438,7 +441,7 @@ impl LodOverlayJob {
                 spec,
                 out,
             );
-            return Vec::new();
+            return;
         }
         resolved.sort_unstable_by_key(|(c, _)| (c.x, c.y, c.z));
 
@@ -517,31 +520,28 @@ impl LodOverlayJob {
         if halo_has_blocks {
             surf_scratch.apply_block_halo_to_surface(center_has_blocks, halo_has_blocks, out);
         }
-        Vec::new()
     }
 
     fn resolve_dirty_chunk(
         &self,
         coord: ChunkCoord,
         cached_opt: Option<Arc<ChunkData>>,
-    ) -> Result<Option<Arc<ChunkData>>, String> {
+    ) -> Option<Arc<ChunkData>> {
         if let Some(chunk) = cached_opt {
-            return Ok(Some(chunk));
+            return Some(chunk);
         }
         if let Ok(guard) = self.cache.read()
             && let Some(chunk) = guard.get(&coord)
         {
-            return Ok(Some(Arc::clone(chunk)));
+            return Some(Arc::clone(chunk));
         }
-        let Some(storage) = self.storage.as_deref() else {
-            return Ok(None);
-        };
+        let storage = self.storage.as_deref()?;
         match storage.load_chunk(coord) {
-            Ok(Some(chunk)) => Ok(Some(chunk)),
-            Ok(None) => Ok(None),
+            Ok(Some(chunk)) => Some(chunk),
+            Ok(None) => None,
             Err(err) => {
                 eprintln!("verdantor lod_overlay load failed for {coord:?}: {err}");
-                Err(err.to_string())
+                None
             }
         }
     }
@@ -1320,7 +1320,7 @@ mod tests {
 
         // 3. 冷重启新建 WorldStorage & WorldStreamer，从未踏入 L0 范围直接加载远景 L1/L2。
         let storage2 = Arc::new(WorldStorage::open_existing(&dir.path).expect("reopen storage"));
-        assert!(!storage2.dirty_coords().is_empty());
+        assert!(!storage2.saved_chunk_coords().is_empty());
         let mut streamer2 = WorldStreamer::with_storage(generator, cfg, storage2);
 
         let mut cold_l1_events = Vec::new();

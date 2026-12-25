@@ -394,7 +394,7 @@ fn reverted_air_and_baseline_chunks_fold_summaries_and_overlay_while_keeping_per
     // C. 落盘并重开世界：storage.dirty_coords() 仍含历史记录，但重开后两块均折叠为无活跃未折叠表面。
     streamer.shutdown().unwrap();
     let (reopened_storage, reopened) = reopen_persisted_streamer(dir.path(), generator, cfg);
-    let stored = reopened_storage.dirty_coords();
+    let stored = reopened_storage.saved_chunk_coords();
     assert!(stored.contains(&sky_cc) && stored.contains(&rock_cc));
     assert!(reopened.has_persisted_dirty(sky_cc) && reopened.has_persisted_dirty(rock_cc));
     assert!(!reopened.has_active_dirty_in_node(sky_l0));
@@ -457,15 +457,8 @@ fn cold_authoritative_preview_and_sculpt_decoupled_from_l0_write_boundary() {
     assert_eq!(preview.cost, 1);
     assert_eq!(preview.effective_voxels, vec![picked.place_coord]);
     let mut inv = SpatialInventory::default();
-    let tx = execute_placement_transaction(
-        &mut inv,
-        PlayMode::Creative,
-        &mut streamer,
-        None,
-        reg,
-        &req,
-        None,
-    );
+    let tx =
+        execute_placement_transaction(&mut inv, PlayMode::Creative, &mut streamer, None, reg, &req);
     match tx {
         PlacementOutcome::Placed {
             voxels_placed,
@@ -556,7 +549,6 @@ fn cross_hot_cold_slab_preview_and_transaction_keep_strict_one_to_one_cost() {
         None,
         reg,
         &req,
-        None,
     );
     assert!(matches!(
         denied,
@@ -574,15 +566,8 @@ fn cross_hot_cold_slab_preview_and_transaction_keep_strict_one_to_one_cost() {
         preview.cost <= inv.total_count("core:brick"),
         "背包 4 砖时预览成本应为 4 且不报缺料"
     );
-    let outcome = execute_placement_transaction(
-        &mut inv,
-        PlayMode::Survival,
-        &mut streamer,
-        None,
-        reg,
-        &req,
-        None,
-    );
+    let outcome =
+        execute_placement_transaction(&mut inv, PlayMode::Survival, &mut streamer, None, reg, &req);
     match outcome {
         PlacementOutcome::Placed {
             voxels_placed,
@@ -631,7 +616,7 @@ fn arbitrary_coordinate_edits_work_without_view_and_persist_with_accurate_summar
 
     // 1. 零视图（view.is_none()）下覆盖全部编辑入口：高空放发光块/拆块、深岩改块、自然单格放置、球形填充、建造事务与 SDF 塑形。
     {
-        let (storage, streamer) =
+        let (_storage, streamer) =
             create_persisted_streamer(dir.path(), generator, StreamerConfig::default());
         let mut streamer = streamer.with_content(Arc::clone(&content));
         assert!(streamer.chunks().is_empty());
@@ -690,7 +675,6 @@ fn arbitrary_coordinate_edits_work_without_view_and_persist_with_accurate_summar
         let preview = preview_placement(&streamer, None, &content, &place_req);
         assert_eq!(preview.cost, 4);
         let mut inv = SpatialInventory::default();
-        let tx_guard = storage.begin_edit_tx();
         assert!(matches!(
             execute_placement_transaction(
                 &mut inv,
@@ -699,14 +683,12 @@ fn arbitrary_coordinate_edits_work_without_view_and_persist_with_accurate_summar
                 None,
                 &content,
                 &place_req,
-                Some(&tx_guard),
             ),
             PlacementOutcome::Placed {
                 voxels_placed: 4,
                 ..
             }
         ));
-        tx_guard.commit(None, None).unwrap();
 
         assert!(
             streamer.chunks().is_empty(),

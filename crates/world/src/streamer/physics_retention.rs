@@ -310,15 +310,6 @@ impl PhysicsRetention {
         VisualReleaseOutcome::Removed(removed.geometry, removed.stamp)
     }
 
-    pub(super) fn clear_faulted_chunk(&mut self, coord: ChunkCoord) {
-        self.physics_l0_demand.remove(&coord);
-        self.walk_l0_demand.remove(&coord);
-        self.raycast_l0_demand.remove(&coord);
-        self.priority_l0_mesh.remove(&coord);
-        self.l0_geometries.remove(&coord);
-        let _ = self.collider.remove_geometry(coord);
-    }
-
     #[cfg(test)]
     #[inline]
     pub(super) fn walk_demand_len(&self) -> usize {
@@ -329,12 +320,6 @@ impl PhysicsRetention {
     #[inline]
     pub(super) fn raycast_demand_len(&self) -> usize {
         self.raycast_l0_demand.len()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn insert_walk_demand_for_test(&mut self, coord: ChunkCoord) {
-        self.walk_l0_demand.insert(coord);
     }
 
     #[cfg(test)]

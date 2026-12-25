@@ -982,12 +982,6 @@ impl ViewScheduler {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn pending_gen_set_is_empty(&self) -> bool {
-        self.pending_gen_set.is_empty()
-    }
-
-    #[cfg(test)]
-    #[inline]
     pub(super) fn is_in_flight_gen_empty(&self) -> bool {
         self.in_flight_gen.is_empty()
     }

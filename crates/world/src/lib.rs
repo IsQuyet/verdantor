@@ -59,12 +59,12 @@ pub use sculpt::{
     SculptMode, SculptOutcome, execute_sdf_sculpt, preview_sdf_sculpt,
 };
 pub use storage::{
-    ChunkRecordAnomaly, EditTxGuard, StorageStats, WorldMeta, WorldStorage, WorldStorageInspection,
-    inspect_world_storage,
+    CheckpointResult, ChunkRecordAnomaly, SaveCheckpoint, StorageStats, WorldMeta, WorldStorage,
+    WorldStorageInspection, inspect_world_storage,
 };
 pub use streamer::{
-    AabbCollisionReadiness, AimRaycastOutcome, ChunkFaultError, MeshSwapBatch, StreamerConfig,
-    ThreadBudget, VdbUndoError, WorldEvent, WorldStats, WorldStreamer, active_thread_budget,
+    AabbCollisionReadiness, AimRaycastOutcome, MeshSwapBatch, StreamerConfig, ThreadBudget,
+    VdbUndoError, WorldEvent, WorldStats, WorldStreamer, active_thread_budget,
     compute_thread_budget, world_worker_threads,
 };
 pub use worldgen::{

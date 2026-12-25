@@ -955,7 +955,11 @@ mod tests {
         profile.inventory.add_item("core:stone_pick", 1, reg);
         let meta = storage.meta();
         storage
-            .commit_snapshot(meta, Some(&profile))
+            .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+                chunks: Vec::new(),
+                meta,
+                player: Some(profile.clone()),
+            })
             .expect("commit player profile to world.redb");
         storage.flush_and_shutdown().expect("shutdown");
         assert!(!dir.0.join("player.toml").exists());
