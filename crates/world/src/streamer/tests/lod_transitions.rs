@@ -1,5 +1,5 @@
 use super::{
-    super::{transition::opposite_face, *},
+    super::{delivery_key::DeliveredNode, transition::opposite_face, *},
     fixtures::{
         TempWorldDir, brick_id, lod_config, m1_config, seed_corrupt_chunk_storage, view_params,
         view_params_vh, wait_idle,
@@ -175,8 +175,8 @@ fn cascaded_focus_shift_performs_atomic_parent_child_swaps_with_no_overlap_or_ho
         assert_eq!(stats.in_flight_gen, 0);
         assert_eq!(stats.pending_mesh, 0);
         assert_eq!(stats.in_flight_mesh, 0);
-        assert!(streamer.staged_meshes.is_empty());
-        assert!(streamer.stale_delivered.is_empty());
+        assert!(streamer.delivery.staged_is_empty());
+        assert!(streamer.delivery.stale_is_empty());
         assert_eq!(live.len(), stats.lod_chunks.iter().sum::<usize>());
         assert_eq!(stats.loaded_chunks, stats.lod_chunks[0]);
         assert_eq!(streamer.collider().len(), live_non_empty_l0.len());
@@ -227,11 +227,11 @@ fn immediate_edit_completing_refinement_delivers_single_channel_without_duplicat
     loop {
         streamer.cancel_l0_mesh(target_c0);
         streamer.scheduling.remove_in_flight_mesh(target_c0);
-        streamer.staged_meshes.remove(&target_lod);
+        streamer.delivery.remove_staged(target_lod);
         streamer.poll(&mut ev);
         streamer.cancel_l0_mesh(target_c0);
         streamer.scheduling.remove_in_flight_mesh(target_c0);
-        streamer.staged_meshes.remove(&target_lod);
+        streamer.delivery.remove_staged(target_lod);
         if streamer.scheduling.pending_lod_is_empty()
             && streamer.scheduling.in_flight_lod_is_empty()
             && streamer.scheduling.pending_gen_is_empty()
@@ -340,8 +340,8 @@ fn runtime_set_max_lod_transitions_cleanly_without_overlap_or_leaks() {
         assert_eq!(streamer.max_lod(), target_lod);
         step_until_idle(&mut streamer, &mut live, &mut ev);
         let stats = streamer.stats();
-        assert!(streamer.staged_meshes.is_empty());
-        assert!(streamer.stale_delivered.is_empty());
+        assert!(streamer.delivery.staged_is_empty());
+        assert!(streamer.delivery.stale_is_empty());
         assert_eq!(live.len(), stats.lod_chunks.iter().sum::<usize>());
         for lvl in ((target_lod as usize) + 1)..LOD_LEVEL_COUNT {
             assert_eq!(
@@ -413,12 +413,16 @@ fn dynamic_transition_face_mask_remeshes_boundary_coarse_chunks_and_isolates_cac
 
     // 验证 MeshLruCache 按 TransitionSpec 隔离：即使新掩码已写入缓存，查询其他掩码不得误命中。
     let mode = streamer.desired_lod_field_mode(lod);
-    let cached_new = streamer.scheduling.mesh_cache_mut().get_in_mode(lod, new_spec, mode);
+    let cached_new = streamer
+        .scheduling
+        .mesh_cache_mut()
+        .get_in_mode(lod, new_spec, mode);
     assert!(cached_new.is_some(), "新 TransitionSpec 粗网格应已入缓存");
     let diff_spec = TransitionSpec::uniform(old_spec.faces ^ 0b0011_1111);
     assert!(
         streamer
-            .scheduling.mesh_cache_mut()
+            .scheduling
+            .mesh_cache_mut()
             .get_in_mode(lod, diff_spec, mode)
             .is_none(),
         "不同 TransitionSpec 不得命中错误掩码的缓存粗网格"
@@ -519,17 +523,20 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
     let nb_mode = probe.desired_lod_field_mode(nb);
     let anc_mode = probe.desired_lod_field_mode(anc);
     let nb_new_geom = probe
-        .scheduling.mesh_cache_mut()
+        .scheduling
+        .mesh_cache_mut()
         .get_in_mode(nb, new_nb_spec, nb_mode)
         .or_else(|| probe.scheduling.mesh_cache_mut().get(nb, new_nb_spec))
         .expect("probe nb new_spec 必在缓存");
     let nb_old_geom = probe
-        .scheduling.mesh_cache_mut()
+        .scheduling
+        .mesh_cache_mut()
         .get_in_mode(nb, old_nb_spec, nb_mode)
         .or_else(|| probe.scheduling.mesh_cache_mut().get(nb, old_nb_spec))
         .expect("probe nb old_spec 必在缓存");
     let anc_geom = probe
-        .scheduling.mesh_cache_mut()
+        .scheduling
+        .mesh_cache_mut()
         .get_in_mode(anc, anc_spec, anc_mode)
         .or_else(|| probe.scheduling.mesh_cache_mut().get(anc, anc_spec))
         .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -539,12 +546,7 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
                               is_refine: bool,
                               cache_nb_new: bool,
                               cache_side_other: bool| {
-        let mut live: HashSet<LodCoord> = streamer
-            .delivered
-            .iter()
-            .enumerate()
-            .flat_map(|(lvl, map)| map.keys().map(move |&c| LodCoord::new(lvl as u8, c)))
-            .collect();
+        let mut live: HashSet<LodCoord> = streamer.delivery.delivered_all_coords();
         streamer.scheduling.mesh_cache_mut().clear();
         if cache_nb_new {
             let target_spec = if is_refine { new_nb_spec } else { old_nb_spec };
@@ -553,16 +555,25 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
             } else {
                 Arc::clone(&nb_old_geom)
             };
+            streamer.scheduling.mesh_cache_mut().insert_in_mode(
+                nb,
+                target_spec,
+                nb_mode,
+                Arc::clone(&target_geom),
+            );
             streamer
-                .scheduling.mesh_cache_mut()
-                .insert_in_mode(nb, target_spec, nb_mode, Arc::clone(&target_geom));
-            streamer.scheduling.mesh_cache_mut().insert(nb, target_spec, target_geom);
+                .scheduling
+                .mesh_cache_mut()
+                .insert(nb, target_spec, target_geom);
         }
         if cache_side_other {
             if is_refine {
                 for (c, g) in &anc_l0_geoms {
                     let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-                    streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+                    streamer
+                        .scheduling
+                        .mesh_cache_mut()
+                        .insert_l0(c.coord, stamp, Arc::clone(g));
                     streamer.scheduling.mesh_cache_mut().insert_l0_shell(
                         c.coord,
                         crate::worldgen::TerrainFieldMode::default_macro_shell(),
@@ -570,11 +581,15 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
                     );
                 }
             } else {
+                streamer.scheduling.mesh_cache_mut().insert_in_mode(
+                    anc,
+                    anc_spec,
+                    anc_mode,
+                    Arc::clone(&anc_geom),
+                );
                 streamer
-                    .scheduling.mesh_cache_mut()
-                    .insert_in_mode(anc, anc_spec, anc_mode, Arc::clone(&anc_geom));
-                streamer
-                    .scheduling.mesh_cache_mut()
+                    .scheduling
+                    .mesh_cache_mut()
                     .insert(anc, anc_spec, Arc::clone(&anc_geom));
             }
         }
@@ -583,12 +598,12 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
         // 刚执行 update_view（且已缓存一侧）时，若另一侧尚未完成，poll() 不得提前泄漏单边切换。
         if !(cache_nb_new && cache_side_other) {
             assert!(
-                streamer.staged_meshes.contains_key(&nb)
+                streamer.delivery.staged_contains(nb)
                     || anc
                         .children()
                         .into_iter()
-                        .any(|c| streamer.staged_meshes.contains_key(&c))
-                    || streamer.staged_meshes.contains_key(&anc),
+                        .any(|c| streamer.delivery.staged_contains(c))
+                    || streamer.delivery.staged_contains(anc),
                 "先到达的一侧必须留在 staged_meshes 等待栅栏"
             );
             let expected_nb_spec = if is_refine { old_nb_spec } else { new_nb_spec };
@@ -681,7 +696,7 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(saw_transition_frame, "必须观测到一次原子协同切换帧");
-        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+        assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
     };
 
     // 情形 1 & 2（细化 L1 -> L0）：nb 先就绪 vs L0 子块先就绪
@@ -780,8 +795,8 @@ fn simultaneous_refinement_and_coarsening_wave_converges_without_deadlock_or_sea
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(s.staged_meshes.is_empty());
-        assert!(s.stale_delivered.is_empty());
+        assert!(s.delivery.staged_is_empty());
+        assert!(s.delivery.stale_is_empty());
     };
 
     streamer.update_view(make_view(8.0, 8.0));
@@ -809,14 +824,19 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
     );
     // 直接把粗视距 Cut 标为已交付，省去测试内昂贵的后台生成。
     let content = streamer.generator.content_bounds();
-    let _ = streamer
-        .scheduling
-        .lod_tree_mut_for_test()
-        .update(coarse_view, content, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
-        });
+    let _ = streamer.scheduling.lod_tree_mut_for_test().update(
+        coarse_view,
+        content,
+        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+    );
     streamer.scheduling.set_view(coarse_view);
-    let coarse_desired: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let coarse_desired: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
     for lod in coarse_desired {
         let key = streamer.desired_delivery_key(lod);
         streamer.upsert_delivered(lod, DeliveredNode::new(key, lod.level > 0));
@@ -828,12 +848,11 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
         quality: LodQuality::Medium,
         ..coarse_view
     };
-    let diff = streamer
-        .scheduling
-        .lod_tree_mut_for_test()
-        .update(fine_view, content, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
-        });
+    let diff = streamer.scheduling.lod_tree_mut_for_test().update(
+        fine_view,
+        content,
+        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+    );
     streamer.scheduling.set_view(fine_view);
     for lod in diff.removed {
         if streamer.is_delivered(lod) {
@@ -843,7 +862,13 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
     streamer.rebuild_pending_spec_updates_full();
 
     // 选一个 L0 新叶作为故意未就绪的末端阻塞块，其余所有新期望节点与待改面粗块全部就绪进入 staged_meshes。
-    let all_desired: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let all_desired: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
     let held_back = all_desired
         .iter()
         .copied()
@@ -868,7 +893,7 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
             }
         }
     }
-    let initial_staged = streamer.staged_meshes.len();
+    let initial_staged = streamer.delivery.staged_len();
     assert!(
         initial_staged > 100,
         "回归场景应具备足够规模的待释放网格，实得 {initial_staged}"
@@ -878,14 +903,14 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
     // 首次 flush：不依赖 held_back 的独立节点必须照常释放，依赖 held_back 的巨团必须保持原子拦截。
     streamer.flush_ready_transitions(&mut events);
     assert!(
-        !streamer.staged_meshes.is_empty(),
+        !streamer.delivery.staged_is_empty(),
         "held_back 未就绪时，依赖它的换挡簇不得提前释放"
     );
     assert!(
-        streamer.staged_meshes.len() < initial_staged,
+        streamer.delivery.staged_len() < initial_staged,
         "与 held_back 无关的独立就绪节点不得被失败记忆化误杀"
     );
-    let blocked_remaining = streamer.staged_meshes.len();
+    let blocked_remaining = streamer.delivery.staged_len();
 
     // 连续 20 帧未就绪轮询：单帧线性记忆化应无 O(N²) 退化，且未释放节点数保持不变。
     let t0 = Instant::now();
@@ -893,7 +918,7 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
         events.clear();
         streamer.flush_ready_transitions(&mut events);
         assert!(events.is_empty());
-        assert_eq!(streamer.staged_meshes.len(), blocked_remaining);
+        assert_eq!(streamer.delivery.staged_len(), blocked_remaining);
     }
     let elapsed = t0.elapsed();
     assert!(
@@ -917,8 +942,8 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
     }
     events.clear();
     streamer.flush_ready_transitions(&mut events);
-    assert!(streamer.staged_meshes.is_empty());
-    assert!(streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty());
+    assert!(streamer.delivery.stale_is_empty());
     assert!(streamer.is_delivered(held_back));
     streamer.assert_transition_index_consistent();
 }
@@ -945,7 +970,10 @@ fn dirty_chunk_at_4096m_keeps_halo_affected_l4_root_ry15_when_camera_rises_to_41
     assert_eq!(outcome.modified_voxels, 1);
     let affected_root = LodCoord::new(4, ChunkCoord::new(0, 15, 0));
     assert!(
-        streamer.residency.lod_overlay().has_dirty_in_node(affected_root),
+        streamer
+            .residency
+            .lod_overlay()
+            .has_dirty_in_node(affected_root),
         "前置条件：cy=256 脏块必须命中下层粗根 L4(0,15,0) 的正侧 Halo"
     );
 
@@ -965,7 +993,7 @@ fn dirty_chunk_at_4096m_keeps_halo_affected_l4_root_ry15_when_camera_rises_to_41
     assert!(
         streamer
             .scheduling
-        .lod_tree()
+            .lod_tree()
             .desired()
             .iter()
             .any(|&n| n.has_ancestor(affected_root)),
@@ -1012,7 +1040,7 @@ fn cold_edit_and_revert_recompute_stationary_camera_render_cut() {
     assert!(
         streamer
             .scheduling
-        .lod_tree()
+            .lod_tree()
             .desired()
             .iter()
             .any(|&n| n.has_ancestor(affected_root))
@@ -1081,10 +1109,14 @@ fn downgrade_fold_then_upgrade_invalidates_stale_high_lod_cache() {
         .copied()
         .find(|&n| n.level >= 2 && LodCoord::l0(sky_cc).has_ancestor(n))
         .expect("远景视图下应存在包含 sky_cc 的 L2+ 节点");
-    let high_spec = streamer.scheduling.lod_tree().transition_spec(cached_high_lod);
+    let high_spec = streamer
+        .scheduling
+        .lod_tree()
+        .transition_spec(cached_high_lod);
     assert!(
         streamer
-            .scheduling.mesh_cache_mut()
+            .scheduling
+            .mesh_cache_mut()
             .get(cached_high_lod, high_spec)
             .is_some_and(|g| !g.is_empty()),
         "前置条件：降档前高层节点非空网格必须已进入 mesh_cache"
@@ -1095,7 +1127,8 @@ fn downgrade_fold_then_upgrade_invalidates_stale_high_lod_cache() {
     streamer.apply_vdb_undo(undo).unwrap();
     assert!(
         streamer
-            .scheduling.mesh_cache_mut()
+            .scheduling
+            .mesh_cache_mut()
             .get(cached_high_lod, high_spec)
             .is_none(),
         "降档期间撤销折叠必须连带失效高层 mesh_cache，不得在后续升档时复用"
@@ -1208,7 +1241,8 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -1228,7 +1262,10 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
     for (c, g) in &anc_l0_geoms {
         if !streamer.is_delivered(*c) {
             let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-            streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+            streamer
+                .scheduling
+                .mesh_cache_mut()
+                .insert_l0(c.coord, stamp, Arc::clone(g));
             streamer.scheduling.mesh_cache_mut().insert_l0_shell(
                 c.coord,
                 crate::worldgen::TerrainFieldMode::default_macro_shell(),
@@ -1252,14 +1289,14 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
     streamer.update_view(make_view(pose_fine));
 
     assert!(
-        streamer.is_delivered(anc) && streamer.stale_delivered.contains(&anc),
+        streamer.is_delivered(anc) && streamer.delivery.is_stale(anc),
         "poll() 结算前粗父块 anc 必须仍保持在屏覆盖"
     );
     let (target_a, parent_p, old_a_arc) = anc
         .children()
         .into_iter()
         .find_map(|lod| {
-            let staged = streamer.staged_meshes.get(&lod)?;
+            let staged = streamer.delivery.staged_node(lod)?;
             if !staged.geometry.is_empty()
                 && !streamer.residency.has_chunk(lod.coord)
                 && !streamer.is_l0_collision_retained(lod.coord)
@@ -1472,7 +1509,8 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -1491,7 +1529,10 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
     for (c, g) in &anc_l0_geoms {
         if !streamer.is_delivered(*c) {
             let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-            streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+            streamer
+                .scheduling
+                .mesh_cache_mut()
+                .insert_l0(c.coord, stamp, Arc::clone(g));
             streamer.scheduling.mesh_cache_mut().insert_l0_shell(
                 c.coord,
                 crate::worldgen::TerrainFieldMode::default_macro_shell(),
@@ -1515,17 +1556,16 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
     streamer.update_view(make_view(pose_fine));
 
     let old_nb_geom = Arc::clone(
-        &streamer
-            .staged_meshes
-            .get(&nb)
-            .expect("缓存细化后应暂存邻块 nb UpdateSpec 几何")
-            .geometry,
+        streamer
+            .delivery
+            .staged_geometry(nb)
+            .expect("缓存细化后应暂存邻块 nb UpdateSpec 几何"),
     );
     let target_a = anc
         .children()
         .into_iter()
         .find_map(|lod| {
-            let staged = streamer.staged_meshes.get(&lod)?;
+            let staged = streamer.delivery.staged_node(lod)?;
             let touches_nb = (dir[0] == 0 || (lod.coord.x & 1) == i64::from(dir[0] > 0))
                 && (dir[1] == 0 || (lod.coord.y & 1) == i64::from(dir[1] > 0))
                 && (dir[2] == 0 || (lod.coord.z & 1) == i64::from(dir[2] > 0));
@@ -1603,19 +1643,20 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
         "受本批编辑影响的粗邻块 nb 必须保持待刷新标记"
     );
     assert!(
-        !streamer.staged_meshes.contains_key(&nb),
+        !streamer.delivery.staged_contains(nb),
         "受本批编辑影响的旧 nb 暂存几何必须立即作废，严禁残留于 staged_meshes"
     );
     // 回归校验：回滚后 nb 完整恢复换挡前的原在屏交付键（old_nb_spec），
     // 且增量路径、全量重建与不变量真值保持完全一致，准确标出待更新的 nb。
     assert!(streamer.is_delivered(nb));
     assert_eq!(streamer.delivered_spec(nb), Some(old_nb_spec));
-    assert!(streamer.pending_spec_updates.contains(&nb));
+    assert!(streamer.delivery.pending_spec_updates().contains(&nb));
     streamer.assert_transition_index_consistent();
-    let expected_pending_before_rebuild = streamer.pending_spec_updates.clone();
+    let expected_pending_before_rebuild = streamer.delivery.pending_spec_updates().clone();
     streamer.rebuild_pending_spec_updates_full();
     assert_eq!(
-        streamer.pending_spec_updates, expected_pending_before_rebuild,
+        streamer.delivery.pending_spec_updates(),
+        &expected_pending_before_rebuild,
         "全量重建 pending_spec_updates 必须与回滚后的增量口径完全一致"
     );
     streamer.assert_transition_index_consistent();
@@ -1703,12 +1744,11 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
         LodQuality::Low,
         2,
     );
-    let _ = streamer
-        .scheduling
-        .lod_tree_mut_for_test()
-        .update(coarse_view, content, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
-        });
+    let _ = streamer.scheduling.lod_tree_mut_for_test().update(
+        coarse_view,
+        content,
+        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+    );
     streamer.scheduling.set_view(coarse_view);
     for lod in streamer
         .scheduling
@@ -1727,12 +1767,11 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
         quality: LodQuality::Medium,
         ..coarse_view
     };
-    let diff = streamer
-        .scheduling
-        .lod_tree_mut_for_test()
-        .update(fine_view, content, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
-        });
+    let diff = streamer.scheduling.lod_tree_mut_for_test().update(
+        fine_view,
+        content,
+        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+    );
     streamer.scheduling.set_view(fine_view);
     for lod in diff.removed {
         if streamer.is_delivered(lod) {
@@ -1741,7 +1780,13 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
     }
     streamer.rebuild_pending_spec_updates_full();
 
-    let all_desired: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let all_desired: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
     let held_back = all_desired
         .iter()
         .copied()
@@ -1768,8 +1813,8 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
 
     let mut events = Vec::new();
     streamer.flush_ready_transitions(&mut events);
-    assert!(!streamer.staged_meshes.is_empty());
-    let (lod_waiters, act_waiters) = streamer.transitions.waiter_entry_counts();
+    assert!(!streamer.delivery.staged_is_empty());
+    let (lod_waiters, act_waiters) = streamer.delivery.transitions().waiter_entry_counts();
     assert!(
         lod_waiters > 0 || act_waiters > 0,
         "阻塞后必须挂接精确反向等待者边，而非留待每帧全表重扫"
@@ -1777,14 +1822,14 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
     streamer.assert_transition_index_consistent();
 
     // 连续 30 帧无新状态变化时，增量过渡必须执行严格 0 次动作检查、0 次空祖先退场扫描。
-    streamer.transitions.reset_test_counters();
+    streamer.delivery.transitions_mut().reset_test_counters();
     for _ in 0..30 {
         events.clear();
         streamer.flush_ready_transitions(&mut events);
         assert!(events.is_empty());
     }
-    assert_eq!(streamer.transitions.flush_action_checks, 0);
-    assert_eq!(streamer.transitions.flush_empty_retire_runs, 0);
+    assert_eq!(streamer.delivery.transitions().flush_action_checks, 0);
+    assert_eq!(streamer.delivery.transitions().flush_empty_retire_runs, 0);
 
     // 放行最后 1 个阻塞叶节点：等待者链精确唤醒并一次性原子收口，且清理全部等待者残留。
     let empty = Arc::clone(&streamer.empty_geometry);
@@ -1798,10 +1843,13 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
     events.clear();
     streamer.flush_ready_transitions(&mut events);
 
-    assert!(streamer.staged_meshes.is_empty());
-    assert!(streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty());
+    assert!(streamer.delivery.stale_is_empty());
     assert!(streamer.is_delivered(held_back));
-    assert_eq!(streamer.transitions.waiter_entry_counts(), (0, 0));
+    assert_eq!(
+        streamer.delivery.transitions().waiter_entry_counts(),
+        (0, 0)
+    );
     streamer.assert_transition_index_consistent();
 }
 
@@ -1896,22 +1944,28 @@ fn incremental_transition_indices_stay_consistent_across_moves_turnaround_edits_
 
     // 收敛后屏幕交付集合必须与期望切面严丝合缝，且无任何残留等待者或无主过期项。
     assert_eq!(live_delivered, *streamer.scheduling.lod_tree().desired());
-    assert!(streamer.staged_meshes.is_empty());
-    assert!(streamer.stale_delivered.is_empty());
-    assert!(streamer.stale_ancestor_counts.is_empty());
-    assert!(streamer.pending_spec_updates.is_empty());
-    assert!(streamer.empty_stale_refine_candidates.is_empty());
-    assert_eq!(streamer.transitions.waiter_entry_counts(), (0, 0));
+    assert!(streamer.delivery.staged_is_empty());
+    assert!(streamer.delivery.stale_is_empty());
+    assert!(streamer.delivery.stale_ancestor_counts_is_empty());
+    assert!(streamer.delivery.pending_spec_updates().is_empty());
+    assert!(streamer.delivery.empty_stale_refine_candidates_is_empty());
+    assert_eq!(
+        streamer.delivery.transitions().waiter_entry_counts(),
+        (0, 0)
+    );
 
     // 3. 世界切换 / teardown 清理负路径（负路径 3：所有新增增量索引与等待者必须归零）。
     streamer.update_view(make_view([120.0, 16.0, 8.0], [1.0, 0.0, 0.0]));
     let _ = streamer.teardown_channels_and_take_storage();
     assert!(streamer.scheduling.pending_lod_is_empty());
     assert!(streamer.scheduling.in_flight_lod_is_empty());
-    assert!(streamer.stale_ancestor_counts.is_empty());
-    assert!(streamer.empty_stale_refine_candidates.is_empty());
-    assert!(streamer.pending_spec_updates.is_empty());
-    assert_eq!(streamer.transitions.waiter_entry_counts(), (0, 0));
+    assert!(streamer.delivery.stale_ancestor_counts_is_empty());
+    assert!(streamer.delivery.empty_stale_refine_candidates_is_empty());
+    assert!(streamer.delivery.pending_spec_updates().is_empty());
+    assert_eq!(
+        streamer.delivery.transitions().waiter_entry_counts(),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -2044,18 +2098,30 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
 
     // 建立 view1 切面，将除 S/R 外全部期望节点设为已交付；P 持有旧 spec=NONE 且已暂存最新 spec1（UpdateSpec(P) 本地就绪）；
     // R 滞留于 stale_delivered 且全部 8 个 L0 子块已暂存就绪；S 滞留于 stale_delivered 且故意缺 1 个 L0 子块。
-    let _ = streamer.scheduling.lod_tree_mut_for_test().update(view1, content, |_, min_m, max_m| {
-        streamer.generator.classify_region(min_m, max_m)
-    });
+    let _ =
+        streamer
+            .scheduling
+            .lod_tree_mut_for_test()
+            .update(view1, content, |_, min_m, max_m| {
+                streamer.generator.classify_region(min_m, max_m)
+            });
     streamer.scheduling.set_view(view1);
-    streamer.scheduling.set_focus_chunk(ChunkCoord::new(1, 0, 1));
+    streamer
+        .scheduling
+        .set_focus_chunk(ChunkCoord::new(1, 0, 1));
 
     let r_children: HashSet<LodCoord> = r.children().into_iter().collect();
     let s_children: Vec<LodCoord> = s.children().into_iter().collect();
     let s_missing = s_children[0];
     let s_children_set: HashSet<LodCoord> = s_children.iter().copied().collect();
 
-    let desired_v1: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let desired_v1: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
     for lod in desired_v1 {
         if r_children.contains(&lod) || s_children_set.contains(&lod) {
             continue;
@@ -2080,7 +2146,7 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
     streamer.insert_stale_delivered(s);
 
     streamer.rebuild_pending_spec_updates_full();
-    assert!(streamer.pending_spec_updates.contains(&p));
+    assert!(streamer.delivery.pending_spec_updates().contains(&p));
 
     let empty = Arc::clone(&streamer.empty_geometry);
     let p_spec = streamer.scheduling.lod_tree().transition_spec(p);
@@ -2111,19 +2177,19 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
 
     // 同轮先把 Refine(R) 压底、再把 UpdateSpec(P) 压顶：LIFO 先展开 UpdateSpec(P)，访问 Refine(R) 后撞上缺子块的 Refine(S)，
     // 使 Refine(R) 在同轮随后出队时命中 known_blocked 被跳过；修复后必须保留 P -> R 等待边。
-    streamer.transitions.clear();
+    streamer.delivery.transitions_mut().clear();
     streamer
-        .transitions
+        .delivery
         .mark_action_dirty(TransitionAction::Refine(r));
     streamer
-        .transitions
+        .delivery
         .mark_action_dirty(TransitionAction::UpdateSpec(p));
 
     let mut events = Vec::new();
     streamer.flush_ready_transitions(&mut events);
     assert!(events.is_empty());
-    assert!(streamer.stale_delivered.contains(&r));
-    assert!(streamer.stale_delivered.contains(&s));
+    assert!(streamer.delivery.is_stale(r));
+    assert!(streamer.delivery.is_stale(s));
     streamer.assert_transition_index_consistent();
 
     // 触发普通增量移动至 view2：P 细分离开 desired，而 R 的 L0 切面完全不变、S 仍缺子块。
@@ -2134,7 +2200,7 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
     streamer.poll(&mut events);
 
     assert!(
-        !streamer.stale_delivered.contains(&r) && !streamer.is_delivered(r),
+        !streamer.delivery.is_stale(r) && !streamer.is_delivered(r),
         "共享邻块 P 细分退出后，原先被连带标黑跳过的 Refine(R) 必须被立刻唤醒并卸载旧 R"
     );
     for &ch in &r_children {
@@ -2144,7 +2210,7 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
         );
     }
     assert!(
-        streamer.stale_delivered.contains(&s),
+        streamer.delivery.is_stale(s),
         "仍缺子块的 Refine(S) 必须继续保持原子拦截"
     );
     streamer.assert_transition_index_consistent();
@@ -2172,12 +2238,11 @@ fn transition_release_blocks_staged_coarse_with_stale_field_mode_for_deliver_upd
         3,
     );
     let content_bounds = streamer.generator.content_bounds();
-    let _ = streamer
-        .scheduling
-        .lod_tree_mut_for_test()
-        .update(view, content_bounds, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
-        });
+    let _ = streamer.scheduling.lod_tree_mut_for_test().update(
+        view,
+        content_bounds,
+        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+    );
     streamer.scheduling.set_view(view);
     streamer
         .scheduling
@@ -2228,7 +2293,13 @@ fn transition_release_blocks_staged_coarse_with_stale_field_mode_for_deliver_upd
     let update_node = extra_coarse[1];
 
     // 将其余全部 desired 节点预标为已交付，保证三处目标动作的邻域依赖图干净独立。
-    let all_desired: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let all_desired: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
     for lod in all_desired {
         if lod == deliver_node || lod == update_node || refine_children_set.contains(&lod) {
             continue;
@@ -2245,9 +2316,9 @@ fn transition_release_blocks_staged_coarse_with_stale_field_mode_for_deliver_upd
     let deliver_wrong =
         deliver_target.with_coarse_field_mode(flip_mode(deliver_target.field_mode()));
     streamer.stage_node(deliver_node, deliver_wrong, Arc::clone(&empty));
-    streamer.transitions.clear();
+    streamer.delivery.transitions_mut().clear();
     streamer
-        .transitions
+        .delivery
         .mark_action_dirty(TransitionAction::Deliver(deliver_node));
     streamer.flush_ready_transitions(&mut events);
     assert!(
@@ -2270,14 +2341,19 @@ fn transition_release_blocks_staged_coarse_with_stale_field_mode_for_deliver_upd
     let update_old_key = DeliveryKey::coarse(update_target.field_mode(), update_old_spec, 0);
     streamer.upsert_delivered(update_node, DeliveredNode::new(update_old_key, true));
     streamer.rebuild_pending_spec_updates_full();
-    assert!(streamer.pending_spec_updates.contains(&update_node));
+    assert!(
+        streamer
+            .delivery
+            .pending_spec_updates()
+            .contains(&update_node)
+    );
 
     let update_wrong = update_target.with_coarse_field_mode(flip_mode(update_target.field_mode()));
     streamer.stage_node(update_node, update_wrong, Arc::clone(&empty));
     events.clear();
-    streamer.transitions.clear();
+    streamer.delivery.transitions_mut().clear();
     streamer
-        .transitions
+        .delivery
         .mark_action_dirty(TransitionAction::UpdateSpec(update_node));
     streamer.flush_ready_transitions(&mut events);
     assert_eq!(
@@ -2321,13 +2397,13 @@ fn transition_release_blocks_staged_coarse_with_stale_field_mode_for_deliver_upd
     );
 
     events.clear();
-    streamer.transitions.clear();
+    streamer.delivery.transitions_mut().clear();
     streamer
-        .transitions
+        .delivery
         .mark_action_dirty(TransitionAction::Refine(refine_anc));
     streamer.flush_ready_transitions(&mut events);
     assert!(
-        streamer.is_delivered(refine_anc) && streamer.stale_delivered.contains(&refine_anc),
+        streamer.is_delivered(refine_anc) && streamer.delivery.is_stale(refine_anc),
         "存在 field_mode 失配粗后代时 Refine 严禁放行"
     );
     assert!(events.is_empty());
@@ -2336,7 +2412,7 @@ fn transition_release_blocks_staged_coarse_with_stale_field_mode_for_deliver_upd
     streamer.stage_node(bad_child, bad_child_target, Arc::clone(&empty));
     streamer.flush_ready_transitions(&mut events);
     assert!(
-        !streamer.is_delivered(refine_anc) && !streamer.stale_delivered.contains(&refine_anc),
+        !streamer.is_delivered(refine_anc) && !streamer.delivery.is_stale(refine_anc),
         "全部粗后代满足统一 DeliveryKey 后 Refine 必须原子释放旧祖先"
     );
     for &ch in &refine_children {
@@ -2370,12 +2446,11 @@ fn staged_cleanup_never_publishes_mismatched_spec_or_mode_on_same_spec_delivered
         3,
     );
     let content_bounds = streamer.generator.content_bounds();
-    let _ = streamer
-        .scheduling
-        .lod_tree_mut_for_test()
-        .update(view, content_bounds, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
-        });
+    let _ = streamer.scheduling.lod_tree_mut_for_test().update(
+        view,
+        content_bounds,
+        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+    );
     streamer.scheduling.set_view(view);
     streamer
         .scheduling
@@ -2406,22 +2481,18 @@ fn staged_cleanup_never_publishes_mismatched_spec_or_mode_on_same_spec_delivered
         TransitionSpec::uniform(target_spec.faces ^ 1),
         0,
     );
-    streamer.staged_meshes.insert(
-        node,
-        StagedNode {
-            geometry: Arc::clone(&streamer.empty_geometry),
-            key: stale_spec_key,
-        },
-    );
-    streamer.transitions.clear();
-    streamer.transitions.mark_staged_cleanup_dirty(node);
+    streamer
+        .delivery
+        .insert_staged(node, stale_spec_key, Arc::clone(&streamer.empty_geometry));
+    streamer.delivery.transitions_mut().clear();
+    streamer.delivery.mark_staged_cleanup_dirty(node);
     let mut events = Vec::new();
     streamer.flush_ready_transitions(&mut events);
     assert!(
         events.is_empty(),
         "pop_staged_cleanup 严禁将在屏同 spec 节点的过期 spec 暂存网格误发为 MeshReady"
     );
-    assert!(!streamer.staged_meshes.contains_key(&node));
+    assert!(!streamer.delivery.staged_contains(node));
     assert_eq!(streamer.delivered_key(node), Some(target));
 
     // 子用例 2：在屏节点 spec 相同但 field_mode 过时，暂存中残留同样过时的 wrong_mode 网格 ->
@@ -2429,22 +2500,18 @@ fn staged_cleanup_never_publishes_mismatched_spec_or_mode_on_same_spec_delivered
     streamer.scheduling.mesh_cache_mut().clear();
     let stale_mode_key = DeliveryKey::coarse(wrong_mode, target_spec, 0);
     streamer.upsert_delivered(node, DeliveredNode::new(stale_mode_key, true));
-    streamer.staged_meshes.insert(
-        node,
-        StagedNode {
-            geometry: Arc::clone(&streamer.empty_geometry),
-            key: stale_mode_key,
-        },
-    );
-    streamer.transitions.clear();
-    streamer.transitions.mark_staged_cleanup_dirty(node);
+    streamer
+        .delivery
+        .insert_staged(node, stale_mode_key, Arc::clone(&streamer.empty_geometry));
+    streamer.delivery.transitions_mut().clear();
+    streamer.delivery.mark_staged_cleanup_dirty(node);
     events.clear();
     streamer.flush_ready_transitions(&mut events);
     assert!(
         events.is_empty(),
         "pop_staged_cleanup 严禁把异 field_mode 的过期暂存网格误发给渲染层"
     );
-    assert!(!streamer.staged_meshes.contains_key(&node));
+    assert!(!streamer.delivery.staged_contains(node));
     assert_eq!(streamer.delivered_key(node), Some(stale_mode_key));
     assert!(
         streamer.scheduling.pending_lod_contains(node),
@@ -2569,7 +2636,8 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -2601,7 +2669,10 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
             continue;
         }
         let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-        streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+        streamer
+            .scheduling
+            .mesh_cache_mut()
+            .insert_l0(c.coord, stamp, Arc::clone(g));
     }
     for (lod, spec, geom) in fine_lod_geoms {
         if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
@@ -2612,10 +2683,10 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
     streamer.set_in_flight_limits(1, 0);
     streamer.update_view(make_view(pose_fine));
     assert!(
-        streamer.is_delivered(anc) && streamer.stale_delivered.contains(&anc),
+        streamer.is_delivered(anc) && streamer.delivery.is_stale(anc),
         "前置条件：walk_child 未就绪前 anc 必须保持在屏等待栅栏"
     );
-    assert!(!streamer.staged_meshes.contains_key(&walk_child));
+    assert!(!streamer.delivery.staged_contains(walk_child));
 
     // 4. 将 walk_child 放入 LRU 缓存并打开 1 个构网槽，经真实步行预取入口 prepare_walk_collision_aabb
     //    触发 dispatch_pending 将 walk_child 暂存入 staged_meshes；在 poll() 前在屏 delivered 严禁被提前推进。
@@ -2642,9 +2713,9 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
     let _ = streamer.prepare_walk_collision_aabb(min_m, max_m);
 
     assert!(
-        streamer.staged_meshes.contains_key(&walk_child)
-            && streamer.staged_meshes.contains_key(&cold_child)
-            && streamer.staged_meshes.contains_key(&nb),
+        streamer.delivery.staged_contains(walk_child)
+            && streamer.delivery.staged_contains(cold_child)
+            && streamer.delivery.staged_contains(nb),
         "步行预取入口命中缓存后应将 walk_child、cold_child 与 nb 均暂存入 staged_meshes"
     );
     assert_eq!(
@@ -2687,7 +2758,7 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
         "冻结 poll 后原非空父块 anc 必须精确无损保留原 DeliveredNode（含 non_empty=true 与原 DeliveryKey）"
     );
     assert!(streamer.delivered_non_empty(anc));
-    assert!(streamer.stale_delivered.contains(&anc));
+    assert!(streamer.delivery.is_stale(anc));
     assert!(
         streamer.residency.lod_overlay().has_refresh(anc)
             && streamer.residency.lod_overlay().content_rev(anc) >= anc_before_rev,
@@ -2698,7 +2769,7 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
         Some(nb_before_node),
         "冻结 poll 后 UpdateSpec 邻块 nb 必须精确无损保留换挡前完整 DeliveredNode"
     );
-    assert!(streamer.pending_spec_updates.contains(&nb));
+    assert!(streamer.delivery.pending_spec_updates().contains(&nb));
     streamer.assert_transition_index_consistent();
 
     // 恢复构网并确认正常收敛至 new_nb_spec。
@@ -2810,7 +2881,8 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -2848,7 +2920,10 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
     for (c, g) in &fine_l0_geoms {
         if !streamer.is_delivered(*c) {
             let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-            streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+            streamer
+                .scheduling
+                .mesh_cache_mut()
+                .insert_l0(c.coord, stamp, Arc::clone(g));
         }
     }
     for (lod, spec, geom) in fine_lod_geoms {
@@ -2860,11 +2935,11 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
     streamer.update_view(make_view(pose_fine));
 
     assert!(
-        streamer.is_delivered(anc) && streamer.stale_delivered.contains(&anc),
+        streamer.is_delivered(anc) && streamer.delivery.is_stale(anc),
         "前置条件：poll() 结算前父块 anc 必须仍在屏并处于 stale_delivered"
     );
     assert!(
-        streamer.staged_meshes.contains_key(&cold_child),
+        streamer.delivery.staged_contains(cold_child),
         "前置条件：缓存细化必须在 staged_meshes 中暂存冷子块 cold_child"
     );
     assert!(!streamer.residency.has_chunk(cold_child.coord));
@@ -2893,7 +2968,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
 
     // 回滚恢复 anc 后，本次新编辑登记的刷新义务必须完整保留，绝不得在回滚前被 clear_refresh 误清！
     assert!(
-        streamer.is_delivered(anc) && streamer.stale_delivered.contains(&anc),
+        streamer.is_delivered(anc) && streamer.delivery.is_stale(anc),
         "冷子块失效后待发细化 MeshSwap 必须回滚恢复父块 anc"
     );
     assert!(
@@ -3000,12 +3075,11 @@ fn coarse_delivery_key_monotonic_content_rev_never_accepts_older_rev() {
         3,
     );
     let content_bounds = streamer.generator.content_bounds();
-    let _ = streamer
-        .scheduling
-        .lod_tree_mut_for_test()
-        .update(view, content_bounds, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
-        });
+    let _ = streamer.scheduling.lod_tree_mut_for_test().update(
+        view,
+        content_bounds,
+        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+    );
     streamer.scheduling.set_view(view);
     streamer
         .scheduling
@@ -3027,7 +3101,9 @@ fn coarse_delivery_key_monotonic_content_rev_never_accepts_older_rev() {
     let newer_rev = streamer.residency.mark_lod_refresh(nb);
     let newer_key = DeliveryKey::coarse(nb_mode, nb_spec, newer_rev);
     streamer.upsert_delivered(nb, DeliveredNode::new(newer_key, true));
-    streamer.residency.complete_lod_refresh_if_matches(nb, newer_rev);
+    streamer
+        .residency
+        .complete_lod_refresh_if_matches(nb, newer_rev);
     assert!(
         !streamer.residency.lod_overlay().has_refresh(nb),
         "前置条件：后继更新已消费 refresh_pending，当前无待刷义务"
@@ -3142,7 +3218,8 @@ fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_un
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -3162,7 +3239,8 @@ fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_un
         .map(|(lod, spec)| {
             let mode = coarse_probe.desired_lod_field_mode(lod);
             let geom = coarse_probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| coarse_probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&coarse_probe.empty_geometry));
@@ -3202,7 +3280,10 @@ fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_un
             continue;
         }
         let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-        streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+        streamer
+            .scheduling
+            .mesh_cache_mut()
+            .insert_l0(c.coord, stamp, Arc::clone(g));
     }
     for (lod, spec, geom) in fine_lod_geoms {
         if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
@@ -3217,10 +3298,10 @@ fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_un
         "前置条件：切至 pose_fine 时应将供给块 fault_nb 装入 chunks，以便后续 remove_chunk 产出嵌套 LightUnloaded"
     );
     assert!(
-        streamer.staged_meshes.contains_key(&cold_child),
+        streamer.delivery.staged_contains(cold_child),
         "前置条件：缓存细化必须在 staged_meshes 中暂存冷子块 cold_child"
     );
-    assert!(streamer.is_delivered(anc) && streamer.stale_delivered.contains(&anc));
+    assert!(streamer.is_delivered(anc) && streamer.delivery.is_stale(anc));
 
     // 4. 在首次 poll 前经真实只读冷读盘触发 fault_nb 存储损坏报错（推进 storage.faulted_seq()），
     //    随后首次调用 poll（内部第一步执行 sync_storage_faults）。
@@ -3255,7 +3336,7 @@ fn storage_fault_sync_rolls_back_pending_mesh_swap_and_preserves_nested_light_un
         Some(anc_before_node),
         "故障阻断换挡后旧父块 anc 必须完整保留在 delivered 中"
     );
-    assert!(streamer.stale_delivered.contains(&anc));
+    assert!(streamer.delivery.is_stale(anc));
     assert!(!streamer.is_delivered(cold_child));
 
     // 核心断言 2：故障同步期间 remove_chunk(fault_nb) 登记的 LightUnloaded(fault_nb) 绝不得丢失。
@@ -3401,7 +3482,8 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -3427,7 +3509,10 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
             continue;
         }
         let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-        streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+        streamer
+            .scheduling
+            .mesh_cache_mut()
+            .insert_l0(c.coord, stamp, Arc::clone(g));
     }
     for (lod, spec, geom) in fine_lod_geoms {
         if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
@@ -3440,12 +3525,12 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
     streamer.update_view(make_view(pose_fine));
     assert!(
         streamer.is_delivered(anc)
-            && streamer.stale_delivered.contains(&anc)
-            && streamer.staged_meshes.contains_key(&nb)
-            && streamer.staged_meshes.contains_key(&far_cold_child),
+            && streamer.delivery.is_stale(anc)
+            && streamer.delivery.staged_contains(nb)
+            && streamer.delivery.staged_contains(far_cold_child),
         "前置条件：缓存细化后应暂存 nb 与 far_cold_child，同时在 poll() 前保持 anc 在屏"
     );
-    let nb_geom_rev0 = Arc::clone(&streamer.staged_meshes[&nb].geometry);
+    let nb_geom_rev0 = Arc::clone(streamer.delivery.staged_geometry(nb).unwrap());
 
     // 3. 在 nb 内部（远离 anc 共享面）编辑一批体素，仅开放构网槽让 nb 的新代次后台构网完成并收割进 staged_meshes，
     //    全程仍不调用 poll。
@@ -3497,7 +3582,7 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    let nb_geom_merged = Arc::clone(&streamer.staged_meshes[&nb].geometry);
+    let nb_geom_merged = Arc::clone(streamer.delivery.staged_geometry(nb).unwrap());
     assert!(
         nb_geom_merged.vertices != nb_geom_rev0.vertices
             || nb_geom_merged.indices != nb_geom_rev0.indices,
@@ -3580,16 +3665,16 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
         Some(anc_before_node),
         "回滚后父块 anc 必须保持在屏"
     );
-    assert!(streamer.stale_delivered.contains(&anc));
+    assert!(streamer.delivery.is_stale(anc));
     assert_eq!(
         streamer.delivered_spec(nb),
         Some(old_nb_spec),
         "回滚后邻块 nb 在屏状态必须恢复为换挡前旧规格，与在屏父块 anc 严格匹配"
     );
-    assert!(streamer.pending_spec_updates.contains(&nb));
+    assert!(streamer.delivery.pending_spec_updates().contains(&nb));
     let staged_nb = streamer
-        .staged_meshes
-        .get(&nb)
+        .delivery
+        .staged_node(nb)
         .expect("回滚后 nb 最新 rev1 几何必须安全回退至 staged_meshes 等待与 Refine(anc) 原子放行");
     assert_eq!(
         staged_nb.key,
@@ -3756,7 +3841,8 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
         .map(|(lod, spec)| {
             let mode = coarse_probe.desired_lod_field_mode(lod);
             let geom = coarse_probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| coarse_probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&coarse_probe.empty_geometry));
@@ -3789,7 +3875,8 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -3804,13 +3891,16 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
     streamer.config.max_in_flight_gen = 0;
     streamer.config.max_in_flight_mesh = 0;
     for (lod, spec, geom) in &coarse_lod_geoms {
-        streamer.scheduling.mesh_cache_mut().insert(*lod, *spec, Arc::clone(geom));
+        streamer
+            .scheduling
+            .mesh_cache_mut()
+            .insert(*lod, *spec, Arc::clone(geom));
     }
     streamer.update_view(make_view(pose_coarse));
     assert!(!streamer.is_delivered(anc));
     assert!(!streamer.is_delivered(nb));
-    assert!(streamer.staged_meshes.contains_key(&anc));
-    assert!(streamer.staged_meshes.contains_key(&nb));
+    assert!(streamer.delivery.staged_contains(anc));
+    assert!(streamer.delivery.staged_contains(nb));
 
     // 预热 pose_fine 所需的全部子块与新 spec 粗网格缓存，不 poll 直接细化。
     for (&c, g) in &fine_l0_geoms {
@@ -3818,7 +3908,10 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
             continue;
         }
         let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-        streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+        streamer
+            .scheduling
+            .mesh_cache_mut()
+            .insert_l0(c.coord, stamp, Arc::clone(g));
     }
     for (lod, spec, geom) in fine_lod_geoms {
         if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
@@ -3827,7 +3920,7 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
     }
     streamer.update_view(make_view(pose_fine));
     assert!(!streamer.is_delivered(anc));
-    assert!(streamer.staged_meshes.contains_key(&far_cold_child));
+    assert!(streamer.delivery.staged_contains(far_cold_child));
 
     // 3. 仍不 poll：在远离 nb 侧冷编辑 far_cold_child 外邻界使其失效。
     assert!(!streamer.residency.has_chunk(far_cold_child.coord));
@@ -4017,7 +4110,8 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -4067,33 +4161,45 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
             continue;
         }
         let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-        streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+        streamer
+            .scheduling
+            .mesh_cache_mut()
+            .insert_l0(c.coord, stamp, Arc::clone(g));
     }
     for (lod, spec, geom) in &fine_lod_geoms {
-        streamer.scheduling.mesh_cache_mut().insert(*lod, *spec, Arc::clone(geom));
+        streamer
+            .scheduling
+            .mesh_cache_mut()
+            .insert(*lod, *spec, Arc::clone(geom));
     }
     streamer.config.max_in_flight_gen = 0;
     streamer.config.max_in_flight_mesh = 0;
 
     // (a) 切至 pose_fine（暂存 nb(rev0)）
     streamer.update_view(make_view(pose_fine));
-    assert!(streamer.staged_meshes.contains_key(&nb));
+    assert!(streamer.delivery.staged_contains(nb));
 
     // (b) 移远至 pose_far（nb 离开切面进入 stale_delivered，尚未经 poll 卸载）
     let pose_far = pose_fine + 512.0;
     streamer.update_view(make_view(pose_far));
-    assert!(streamer.is_delivered(nb) && streamer.stale_delivered.contains(&nb));
+    assert!(streamer.is_delivered(nb) && streamer.delivery.is_stale(nb));
 
     // (c) 折返回 pose_fine 命中缓存重新暂存 nb(rev0)
     for (&c, g) in &fine_l0_geoms {
         let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-        streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+        streamer
+            .scheduling
+            .mesh_cache_mut()
+            .insert_l0(c.coord, stamp, Arc::clone(g));
     }
     for (lod, spec, geom) in &fine_lod_geoms {
-        streamer.scheduling.mesh_cache_mut().insert(*lod, *spec, Arc::clone(geom));
+        streamer
+            .scheduling
+            .mesh_cache_mut()
+            .insert(*lod, *spec, Arc::clone(geom));
     }
     streamer.update_view(make_view(pose_fine));
-    assert!(streamer.staged_meshes.contains_key(&nb));
+    assert!(streamer.delivery.staged_contains(nb));
 
     // (d) 仍不 poll：编辑 nb 内部推进内容代次至 rev1，仅开放构网槽并收割同规格 rev1 新几何进 staged_meshes。
     let nb_inner_l0 = nb
@@ -4303,7 +4409,8 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
             let geom = match key {
                 DeliveryKey::L0Pruned { .. } => Arc::clone(&probe.empty_geometry),
                 DeliveryKey::L0MacroShell { field_mode } => probe
-                    .scheduling.mesh_cache_mut()
+                    .scheduling
+                    .mesh_cache_mut()
                     .get_l0_shell(c.coord, field_mode)
                     .unwrap_or_else(|| Arc::clone(&probe.empty_geometry)),
                 DeliveryKey::L0Full { .. } => probe
@@ -4326,7 +4433,8 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -4374,20 +4482,28 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
         }
         match *key {
             DeliveryKey::L0MacroShell { field_mode } => {
-                streamer
-                    .scheduling.mesh_cache_mut()
-                    .insert_l0_shell(c.coord, field_mode, Arc::clone(g));
+                streamer.scheduling.mesh_cache_mut().insert_l0_shell(
+                    c.coord,
+                    field_mode,
+                    Arc::clone(g),
+                );
             }
             DeliveryKey::L0Full { .. } => {
                 let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-                streamer.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+                streamer
+                    .scheduling
+                    .mesh_cache_mut()
+                    .insert_l0(c.coord, stamp, Arc::clone(g));
             }
             _ => {}
         }
     }
     for (lod, spec, mode, geom) in fine_lod_geoms {
         if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
-            streamer.scheduling.mesh_cache_mut().insert_in_mode(lod, spec, mode, geom);
+            streamer
+                .scheduling
+                .mesh_cache_mut()
+                .insert_in_mode(lod, spec, mode, geom);
         }
     }
 
@@ -4401,9 +4517,9 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
     );
     assert!(
         streamer.is_delivered(anc)
-            && streamer.stale_delivered.contains(&anc)
-            && streamer.staged_meshes.contains_key(&nb)
-            && streamer.staged_meshes.contains_key(&far_cold_child),
+            && streamer.delivery.is_stale(anc)
+            && streamer.delivery.staged_contains(nb)
+            && streamer.delivery.staged_contains(far_cold_child),
         "前置条件：缓存细化后应暂存 nb 与 far_cold_child，并在 poll() 前保持 anc 在屏"
     );
 
@@ -4517,7 +4633,7 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
     assert_eq!(streamer.delivered_node(anc), Some(anc_before_node));
     assert_eq!(streamer.delivered_spec(nb), Some(old_nb_spec));
     assert_eq!(
-        streamer.staged_meshes.get(&nb).map(|s| s.key),
+        streamer.delivery.staged_node(nb).map(|s| s.key),
         Some(expected_full_key),
         "回滚后 nb 的最新 Full rev1 载荷必须安全暂存于 staged_meshes 等待原子重放"
     );
@@ -4640,7 +4756,8 @@ fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_
         .map(|(lod, spec)| {
             let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
-                .scheduling.mesh_cache_mut()
+                .scheduling
+                .mesh_cache_mut()
                 .get_in_mode(lod, spec, mode)
                 .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
@@ -4699,11 +4816,15 @@ fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_
                 continue;
             }
             let stamp = s.authoritative_complete_stamp(c.coord).unwrap();
-            s.scheduling.mesh_cache_mut().insert_l0(c.coord, stamp, Arc::clone(g));
+            s.scheduling
+                .mesh_cache_mut()
+                .insert_l0(c.coord, stamp, Arc::clone(g));
         }
         for (lod, spec, geom) in &fine_lod_geoms {
             if !s.is_delivered(*lod) || s.delivered_spec(*lod) != Some(*spec) {
-                s.scheduling.mesh_cache_mut().insert(*lod, *spec, Arc::clone(geom));
+                s.scheduling
+                    .mesh_cache_mut()
+                    .insert(*lod, *spec, Arc::clone(geom));
             }
         }
     };
@@ -4713,12 +4834,12 @@ fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_
     // (a) 细化切至 pose_fine（暂存全部子块，anc 仍在屏）
     prime_fine_cache(&mut streamer);
     streamer.update_view(make_view(pose_fine));
-    assert!(streamer.is_delivered(anc) && streamer.staged_meshes.contains_key(&cold_child));
+    assert!(streamer.is_delivered(anc) && streamer.delivery.staged_contains(cold_child));
 
     // (b) 移远至 pose_far（anc 仍等待 poll 卸载，暂存子块清空）
     let pose_far = pose_fine + 512.0;
     streamer.update_view(make_view(pose_far));
-    assert!(streamer.is_delivered(anc) && streamer.stale_delivered.contains(&anc));
+    assert!(streamer.is_delivered(anc) && streamer.delivery.is_stale(anc));
 
     // (c) 缓存折返 pose_fine 重新暂存全部子块
     prime_fine_cache(&mut streamer);
@@ -4726,7 +4847,7 @@ fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_
     assert!(
         anc_children
             .iter()
-            .all(|c| streamer.staged_meshes.contains_key(c)),
+            .all(|c| streamer.delivery.staged_contains(*c)),
         "步骤 (c)：缓存折返后全部 8 个子块应暂存于 staged_meshes"
     );
 
@@ -4789,15 +4910,15 @@ fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_
         anc_children.iter().all(|c| !client_live.contains_key(c)),
         "首次 poll 后所有折返兄弟子块必须已随 Swap 撤回，绝不与旧父 anc 重叠"
     );
-    assert!(streamer.is_delivered(anc) && streamer.stale_delivered.contains(&anc));
+    assert!(streamer.is_delivered(anc) && streamer.delivery.is_stale(anc));
     assert!(
         anc_children
             .iter()
             .filter(|&&c| c != cold_child)
-            .all(|c| streamer.staged_meshes.contains_key(c)),
+            .all(|c| streamer.delivery.staged_contains(*c)),
         "其余 7 个未受失效影响的折返兄弟必须安全转存进 staged_meshes 等待与 cold_child 原子放行"
     );
-    assert!(!streamer.staged_meshes.contains_key(&cold_child));
+    assert!(!streamer.delivery.staged_contains(cold_child));
     streamer.assert_transition_index_consistent();
 
     // 5. 解除冻结收敛并重放：cold_child 补齐新几何后随暂存的 7 个兄弟以单笔原子 MeshSwap 替换 anc（0+8），
@@ -4859,7 +4980,7 @@ fn poll_sole_exit_keeps_delivered_unchanged_across_non_poll_streaming_entries() 
     // 1. 首次 update_view 后在未调用 poll() 前，delivered 必须全空且 is_idle() == false。
     streamer.update_view(view_a);
     assert!(
-        streamer.delivered.iter().all(HashMap::is_empty),
+        streamer.delivery.delivered_is_empty(),
         "首次 update_view 在 poll() 前严禁提前推进 delivered"
     );
     assert!(!streamer.is_idle());
@@ -4889,16 +5010,8 @@ fn poll_sole_exit_keeps_delivered_unchanged_across_non_poll_streaming_entries() 
 
     let init_ev = wait_idle(&mut streamer);
     apply_events(&init_ev, &mut client_live);
-    let delivered_screen_state = |s: &WorldStreamer| -> HashMap<LodCoord, bool> {
-        s.delivered
-            .iter()
-            .enumerate()
-            .flat_map(|(lvl, map)| {
-                map.iter()
-                    .map(move |(&c, node)| (LodCoord::new(lvl as u8, c), node.non_empty))
-            })
-            .collect()
-    };
+    let delivered_screen_state =
+        |s: &WorldStreamer| -> HashMap<LodCoord, bool> { s.delivery.delivered_screen_state() };
     let screen_snapshot = delivered_screen_state(&streamer);
     assert!(!client_live.is_empty());
 
@@ -4940,12 +5053,7 @@ fn poll_sole_exit_keeps_delivered_unchanged_across_non_poll_streaming_entries() 
     // 3. 经 poll()/wait_until_idle 唯一出口收敛后，客户端事件流镜像必须与 delivered 完全一致。
     let final_ev = wait_idle(&mut streamer);
     apply_events(&final_ev, &mut client_live);
-    let delivered_set: HashSet<LodCoord> = streamer
-        .delivered
-        .iter()
-        .enumerate()
-        .flat_map(|(lvl, map)| map.keys().map(move |&c| LodCoord::new(lvl as u8, c)))
-        .collect();
+    let delivered_set: HashSet<LodCoord> = streamer.delivery.delivered_all_coords();
     assert_eq!(
         client_live, delivered_set,
         "经 poll() 唯一出口结算后，客户端实收屏幕集合必须与 streamer.delivered 逐项一致"

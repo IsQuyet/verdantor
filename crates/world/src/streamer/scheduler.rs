@@ -242,7 +242,7 @@ impl WorldStreamer {
             self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
         }
         self.dispatch_pending();
-        if self.transitions.has_pending_work() {
+        if self.delivery.has_pending_transitions() {
             self.flush_ready_transitions(events);
         }
         let residency = &self.residency;
@@ -289,9 +289,9 @@ impl WorldStreamer {
             pending_lod_len,
             light_dirty_len,
             light_unloads_len,
-            self.staged_meshes.len(),
+            self.delivery.staged_len(),
             light_unpushed,
-            self.transitions.has_pending_work(),
+            self.delivery.has_pending_transitions(),
             self.has_unsynced_storage_faults(),
         )
     }
@@ -329,20 +329,15 @@ impl WorldStreamer {
     /// 沿真实换挡依赖图（`push_action_dependencies`）从所有待交付粗化根节点前向传播粗化优先级，
     /// 覆盖直接粗化节点与多跳传递 `UpdateSpec`/`Refine` 粗尺度依赖，消除持续近景积压下的整批粗化饿死。
     pub(super) fn refresh_coarsening_priorities(&mut self) {
-        self.coarsening_priorities.clear();
-        self.coarsening_priorities_dirty = false;
-        if self.stale_ancestor_counts.is_empty() {
+        if self.delivery.stale_ancestor_counts_is_empty() {
+            self.delivery.clear_coarsening_priorities();
             return;
-        }
-        #[cfg(test)]
-        {
-            self.coarsening_priority_rebuilds += 1;
         }
         let mut best_act: crate::lod_tree::FastHashMap<TransitionAction, u8> =
             crate::lod_tree::FastHashMap::default();
         // 按层级从高到低分桶出队，保证每个动作至多被最高优先级展开一次（消除跨层级重复回访）。
         let mut buckets: [Vec<TransitionAction>; crate::lod::LOD_LEVEL_COUNT] = Default::default();
-        for &anc in self.stale_ancestor_counts.keys() {
+        for anc in self.delivery.stale_ancestor_keys() {
             if anc.level > 0 && self.is_desired(anc) && !self.is_delivered(anc) {
                 let root = TransitionAction::Deliver(anc);
                 let prio = anc.level;
@@ -394,12 +389,12 @@ impl WorldStreamer {
                 }
             }
         }
-        self.coarsening_priorities = priorities;
+        self.delivery.replace_coarsening_priorities(priorities);
     }
 
     #[inline]
     fn refresh_coarsening_priorities_if_dirty(&mut self) {
-        if self.coarsening_priorities_dirty {
+        if self.delivery.coarsening_priorities_dirty() {
             self.refresh_coarsening_priorities();
         }
     }
@@ -407,13 +402,7 @@ impl WorldStreamer {
     /// 判定粗节点 `lod` 当前是否服务于远景粗化（直接覆盖 `stale_delivered` 细块，或沿真实换挡依赖图
     /// 被粗化节点传递依赖的 `UpdateSpec`/`Refine` 粗尺度节点），若是则返回对应最高粗化层级。
     pub(super) fn coarsening_priority_level(&self, lod: LodCoord) -> Option<u8> {
-        if lod.level == 0 {
-            return None;
-        }
-        if self.stale_ancestor_count(lod) > 0 {
-            return Some(lod.level);
-        }
-        self.coarsening_priorities.get(&lod).copied()
+        self.delivery.coarsening_priority_level(lod)
     }
 
     pub(super) fn enqueue_pending_lod(
@@ -436,7 +425,7 @@ impl WorldStreamer {
             }
             return;
         }
-        if self.coarsening_priorities_dirty {
+        if self.delivery.coarsening_priorities_dirty() {
             self.scheduling.push_pending_lod_regular(dist2, lod);
             self.reclassify_and_sort_pending_lod(focus_chunk);
             return;
@@ -455,17 +444,12 @@ impl WorldStreamer {
         if self.scheduling.pending_lod_is_empty() {
             return;
         }
-        let stale_ancestor_counts = &self.stale_ancestor_counts;
-        let coarsening_priorities = &self.coarsening_priorities;
+        let delivery = &self.delivery;
         self.scheduling.reclassify_and_sort_pending_lod(|lod| {
-            let prio = if lod.level == 0 {
-                None
-            } else if stale_ancestor_counts.get(&lod).copied().unwrap_or(0) > 0 {
-                Some(lod.level)
-            } else {
-                coarsening_priorities.get(&lod).copied()
-            };
-            (prio, world_distance_sq(focus_chunk, lod))
+            (
+                delivery.coarsening_priority_level(lod),
+                world_distance_sq(focus_chunk, lod),
+            )
         });
     }
 }

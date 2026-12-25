@@ -109,7 +109,7 @@ fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swa
     let local_l0 = LodCoord::l0(local_coord);
     let mut staged_events = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !streamer.staged_meshes.contains_key(&local_l0) && !streamer.is_delivered(local_l0) {
+    while !streamer.delivery.staged_contains(local_l0) && !streamer.is_delivered(local_l0) {
         assert!(Instant::now() < deadline, "近处 L0 未能完成构网");
         streamer.poll(&mut staged_events);
         std::thread::sleep(Duration::from_millis(1));
@@ -122,7 +122,7 @@ fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swa
             || !streamer.scheduling.is_in_flight_gen_empty(),
         "测试场景需保持远处子孙未全部就绪以观察暂存态"
     );
-    assert!(streamer.staged_meshes.contains_key(&local_l0));
+    assert!(streamer.delivery.staged_contains(local_l0));
     assert!(streamer.is_delivered(l4_anc));
     assert!(!streamer.is_delivered(local_l0));
     assert!(
@@ -148,7 +148,7 @@ fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swa
         LodQuality::Medium,
         8,
     ));
-    assert!(!streamer.staged_meshes.contains_key(&local_l0));
+    assert!(!streamer.delivery.staged_contains(local_l0));
     assert!(!streamer.collider().contains(local_coord));
 }
 
@@ -512,7 +512,13 @@ fn walk_on_demand_collision_under_coarse_visual_loads_shared_l0_without_lod_spli
         "测试前置：目标地表块必须由粗视觉节点覆盖而非视觉 L0"
     );
     assert!(!streamer.collider().contains(target));
-    let desired_before: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let desired_before: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
 
     // 1. 步行扫掠覆盖目标地表：用 L0MeshPauseGate 确定性冻结构建期，验证返回 Loading 防止穿透。
     let sweep_min = [7.4, 3.6, 7.4];
@@ -546,7 +552,13 @@ fn walk_on_demand_collision_under_coarse_visual_loads_shared_l0_without_lod_spli
         visual_mesh_events, 0,
         "按需物理 L0 供给严禁触发任何视觉网格交付/换挡/卸载事件"
     );
-    let desired_after: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let desired_after: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
     assert_eq!(
         desired_after, desired_before,
         "按需物理 L0 供给严禁修改视觉 LodTree 或触发 2:1 平衡扩散"

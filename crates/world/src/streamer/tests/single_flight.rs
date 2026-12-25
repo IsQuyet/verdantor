@@ -50,7 +50,7 @@ fn cross_consumer_physics_retention_shares_arc_across_visual_unload_and_invalida
     streamer.wait_until_idle(&mut ev);
     streamer.scheduling.mesh_cache_mut().clear();
 
-    assert!(!streamer.delivered[0].contains_key(&target));
+    assert!(!streamer.delivery.is_delivered(LodCoord::l0(target)));
     assert!(streamer.is_l0_collision_retained(target));
     assert_eq!(
         streamer.chunk_collision_readiness(target),
@@ -92,7 +92,7 @@ fn cross_consumer_physics_retention_shares_arc_across_visual_unload_and_invalida
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
     ev.clear();
     streamer.wait_until_idle(&mut ev);
-    assert!(!streamer.delivered[0].contains_key(&target));
+    assert!(!streamer.delivery.is_delivered(LodCoord::l0(target)));
 
     let edit_v = WorldVoxel::new(16, 28, 16);
     let _ = streamer
@@ -177,7 +177,7 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
                 streamer.handle_done(more);
             }
             streamer.dispatch_pending();
-            if streamer.transitions.has_pending_work() {
+            if streamer.delivery.has_pending_transitions() {
                 streamer.flush_ready_transitions(ev);
             }
         }
@@ -191,13 +191,17 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
         streamer.set_in_flight_limits(16, 0);
         streamer.update_focus(target, 0);
         let mut ev = Vec::new();
-        drive_until(&mut streamer, &mut ev, &|s| s.scheduling.ready_mesh_contains(target));
+        drive_until(&mut streamer, &mut ev, &|s| {
+            s.scheduling.ready_mesh_contains(target)
+        });
         assert_eq!(hook.build_count(target), 0);
 
         // 占满视觉背压下物理保底槽，验证 target 仍停留在 ready_mesh 合并等待且提升优先级。
         let blockers = [ChunkCoord::new(100, 0, 0), ChunkCoord::new(101, 0, 0)];
         for (idx, &b) in blockers.iter().enumerate() {
-            streamer.physics.insert_demand_for_test(b, PHYSICS_HOLD_MANUAL);
+            streamer
+                .physics
+                .insert_demand_for_test(b, PHYSICS_HOLD_MANUAL);
             streamer.scheduling.insert_in_flight_mesh(
                 b,
                 InFlightL0Mesh {
@@ -341,7 +345,7 @@ fn visual_unload_during_in_flight_l0_mesh_keeps_producer_alive_for_retained_phys
             streamer.handle_done(more);
         }
         streamer.dispatch_pending();
-        if streamer.transitions.has_pending_work() {
+        if streamer.delivery.has_pending_transitions() {
             streamer.flush_ready_transitions(&mut ev);
         }
     }
@@ -368,7 +372,7 @@ fn visual_unload_during_in_flight_l0_mesh_keeps_producer_alive_for_retained_phys
     streamer.wait_until_idle(&mut ev);
     assert!(streamer.is_idle());
     assert_eq!(hook.build_count(target), 1);
-    assert!(!streamer.delivered[0].contains_key(&target));
+    assert!(!streamer.delivery.is_delivered(LodCoord::l0(target)));
     assert!(
         !ev.iter().any(|e| matches!(
             e,
@@ -426,7 +430,8 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         streamer.set_in_flight_limits(16, 0);
         streamer.update_view(far_view);
         let candidate = streamer
-            .stale_delivered
+            .delivery
+            .stale_delivered()
             .iter()
             .copied()
             .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
@@ -475,7 +480,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert!(
-            !streamer.delivered[0].contains_key(&candidate),
+            !streamer.delivery.is_delivered(LodCoord::l0(candidate)),
             "粗化完成后 stale_delivered 视觉槽位必须正常卸载而不泄漏"
         );
         assert!(streamer.is_l0_collision_retained(candidate));
@@ -513,8 +518,8 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         assert!(!streamer.residency.has_chunk(target));
         assert!(
             streamer
-                .staged_meshes
-                .get(&target_lod)
+                .delivery
+                .staged_node(target_lod)
                 .is_some_and(|s| Arc::ptr_eq(&s.geometry, &arc_old))
         );
 
@@ -525,8 +530,8 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
             .unwrap();
         assert!(
             streamer
-                .staged_meshes
-                .get(&target_lod)
+                .delivery
+                .staged_node(target_lod)
                 .is_none_or(|s| !Arc::ptr_eq(&s.geometry, &arc_old)),
             "冷编辑必须立即撤销 staged_meshes 中已暂存的编辑前旧几何"
         );
@@ -574,8 +579,8 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         s2.update_focus(target, 1);
         assert!(!s2.residency.has_chunk(target));
         assert!(
-            s2.staged_meshes
-                .get(&target_lod)
+            s2.delivery
+                .staged_node(target_lod)
                 .is_some_and(|s| Arc::ptr_eq(&s.geometry, &arc_init))
         );
 
@@ -590,8 +595,8 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         );
         assert!(!s2.collider().contains(target));
         assert!(
-            s2.staged_meshes
-                .get(&target_lod)
+            s2.delivery
+                .staged_node(target_lod)
                 .is_none_or(|s| !Arc::ptr_eq(&s.geometry, &arc_init)),
             "跨界冷编辑后必须立即清空 staged_meshes 中已暂存的旧几何"
         );
@@ -638,7 +643,7 @@ fn stale_unload_and_cold_edit_before_poll_never_revives_slot_or_collider() {
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
     assert!(!streamer.is_l0_collision_retained(target));
     assert!(!streamer.residency.has_chunk(target));
-    assert!(streamer.stale_delivered.contains(&target_lod));
+    assert!(streamer.delivery.stale_delivered().contains(&target_lod));
 
     // 2. 在卸载尚未经 poll() 发出前对已离开视距的 target 执行冷编辑：
     // 严禁复活无视觉/物理消费者的共享几何槽位与碰撞体，且后续 poll() 仅干净卸载，绝不重发旧 Arc。
@@ -729,7 +734,9 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     // 从而精确验证随后放开并发后 edit_block 期间 reconcile_view 不会抢先派发同版本异步构网。
     let phys_blockers = [ChunkCoord::new(100, 0, 0), ChunkCoord::new(101, 0, 0)];
     for (idx, &b) in phys_blockers.iter().enumerate() {
-        streamer.physics.insert_demand_for_test(b, PHYSICS_HOLD_MANUAL);
+        streamer
+            .physics
+            .insert_demand_for_test(b, PHYSICS_HOLD_MANUAL);
         streamer.scheduling.insert_in_flight_mesh(
             b,
             InFlightL0Mesh {
@@ -779,8 +786,8 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     );
     assert!(
         streamer
-            .staged_meshes
-            .get(&target_lod)
+            .delivery
+            .staged_node(target_lod)
             .is_some_and(|s| Arc::ptr_eq(&s.geometry, &shared_after_place)),
         "未曾交付在屏的 target 在同步构建后应暂存入 staged_meshes 等待 poll() 唯一出口交付"
     );
@@ -855,13 +862,14 @@ fn retained_stale_delivered_cold_edit_and_immediate_foldback_emits_fresh_visual_
     streamer.poll(&mut ev);
 
     let candidate = streamer
-        .stale_delivered
+        .delivery
+        .stale_delivered()
         .iter()
         .copied()
         .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
         .find(|&c| {
             !streamer.residency.has_chunk(c)
-                && streamer.delivered[0].contains_key(&c)
+                && streamer.delivery.is_delivered(LodCoord::l0(c))
                 && streamer.physics.l0_geometry_is_non_empty(c)
         })
         .expect("应存在处于 stale_delivered 的非空冷 L0 块");
@@ -948,7 +956,13 @@ fn visual_mesh_backpressure_allows_walk_and_raycast_on_demand_l0_without_visual_
         LodQuality::Medium,
         4,
     ));
-    let desired_under_bp: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let desired_under_bp: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
     assert!(!streamer.is_desired_l0(walk_target));
     assert!(!streamer.is_desired_l0(ray_target));
 
@@ -992,7 +1006,13 @@ fn visual_mesh_backpressure_allows_walk_and_raycast_on_demand_l0_without_visual_
     assert!(streamer.collider().contains(ray_target));
 
     // 3. 验证全程未修改视觉 LodTree，且纯视觉构网确实仍处于背压暂停态（未突破 GPU 视觉背压）。
-    let desired_after: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let desired_after: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
     assert_eq!(desired_after, desired_under_bp);
     assert!(
         ev.iter().all(|e| !matches!(
@@ -1008,8 +1028,7 @@ fn visual_mesh_backpressure_allows_walk_and_raycast_on_demand_l0_without_visual_
         "视觉背压 max_mesh=0 下不得派发粗视觉 LOD 构网"
     );
     assert!(
-        !streamer.scheduling.pending_lod_is_empty()
-            || !streamer.scheduling.ready_mesh_is_empty(),
+        !streamer.scheduling.pending_lod_is_empty() || !streamer.scheduling.ready_mesh_is_empty(),
         "视觉背压期间纯视觉待构网队列应保持受限而非被物理槽突破"
     );
 }
@@ -1067,7 +1086,8 @@ fn releasing_in_flight_physics_demand_preserves_single_flight_for_next_consumer(
     );
     assert!(streamer.is_l0_collision_retained(target));
     assert_eq!(
-        streamer.scheduling.in_flight_mesh_ticket(target), orig_ticket,
+        streamer.scheduling.in_flight_mesh_ticket(target),
+        orig_ticket,
         "接手同输入任务必须复用原在途票据"
     );
 
@@ -1210,7 +1230,10 @@ fn orphan_physics_producers_remain_bounded_under_visual_backpressure_and_reattac
         streamer.prepare_walk_collision_aabb(t0_min, t0_max),
         AabbCollisionReadiness::Loading
     );
-    assert_eq!(streamer.scheduling.in_flight_mesh_ticket(targets[0]), t0_ticket);
+    assert_eq!(
+        streamer.scheduling.in_flight_mesh_ticket(targets[0]),
+        t0_ticket
+    );
     assert_eq!(streamer.scheduling.in_flight_mesh_len(), 2);
 
     // 4. 放行全部暂停门并在持续 max_mesh == 0 下收敛：t0 仅构建一次、t1 孤儿干净收敛、t3 随后获槽就绪。

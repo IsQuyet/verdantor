@@ -691,19 +691,15 @@ fn persisted_evicted_cold_neighbor_matches_resident_geometry_and_culls_seam_bric
     let stale_geom = Arc::clone(&rebuilt_with_cold_b);
     let edge_lod = LodCoord::l0(hot_a);
     let stale_key = streamer.desired_delivery_key(edge_lod);
-    streamer.delivered[0].remove(&hot_a);
-    streamer.staged_meshes.insert(
-        edge_lod,
-        StagedNode {
-            geometry: Arc::clone(&stale_geom),
-            key: stale_key,
-        },
-    );
+    streamer.delivery.remove_delivered_raw_for_test(edge_lod);
+    streamer
+        .delivery
+        .insert_staged(edge_lod, stale_key, Arc::clone(&stale_geom));
     streamer.bump_surface_input_revs([hot_a]);
     ev.clear();
     streamer.flush_ready_transitions(&mut ev);
     assert!(
-        !streamer.delivered[0].contains_key(&hot_a),
+        !streamer.delivery.is_delivered(edge_lod),
         "过期暂存 L0 网格绝不得被 flush_ready_transitions 放行交付"
     );
     assert!(
@@ -1277,10 +1273,7 @@ fn poisoned_storage_forbids_cold_eviction_and_never_reverts_to_old_disk_a() {
     assert!(streamer.residency.is_vdb_cold_retained(c0));
     assert!(streamer.residency.vdb_contains(sky_cc));
     assert!(streamer.residency.is_vdb_cold_retained(sky_cc));
-    assert_eq!(
-        streamer.residency.vdb_get_voxel(vox_b).block,
-        wood
-    );
+    assert_eq!(streamer.residency.vdb_get_voxel(vox_b).block, wood);
     assert_eq!(
         streamer.residency.vdb_get_voxel(sky_vox).block,
         crate::BLOCK_AIR
@@ -1731,7 +1724,10 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
             &streamer.sample_chunk(cc).unwrap(),
             &chunk_before
         ));
-        assert!(same_chunk(streamer.residency.chunk(cc).unwrap(), &chunk_before));
+        assert!(same_chunk(
+            streamer.residency.chunk(cc).unwrap(),
+            &chunk_before
+        ));
         assert_eq!(
             streamer
                 .collider()
@@ -1902,9 +1898,15 @@ fn concurrent_fault_at_enqueue_gate_rejects_whole_batch_without_ok_or_revert() {
         assert!(streamer.sample_voxel([vox_x.x, vox_x.y, vox_x.z]).is_none());
         assert_eq!(streamer.vdb().generation(), vdb_gen_before + 1);
         assert!(same_chunk(&streamer.sample_chunk(y_cc).unwrap(), &y_chunk));
-        assert!(same_chunk(streamer.residency.chunk(y_cc).unwrap(), &y_chunk));
+        assert!(same_chunk(
+            streamer.residency.chunk(y_cc).unwrap(),
+            &y_chunk
+        ));
         assert_eq!(
-            streamer.residency.vdb_get_voxel([vox_y.x, vox_y.y, vox_y.z]).block,
+            streamer
+                .residency
+                .vdb_get_voxel([vox_y.x, vox_y.y, vox_y.z])
+                .block,
             brick
         );
         assert_eq!(
@@ -1975,9 +1977,15 @@ fn concurrent_fault_at_enqueue_gate_rejects_whole_batch_without_ok_or_revert() {
         assert!(streamer.sample_voxel([vox_x.x, vox_x.y, vox_x.z]).is_none());
         assert_eq!(streamer.vdb().generation(), vdb_gen_before + 1);
         assert!(same_chunk(&streamer.sample_chunk(y_cc).unwrap(), &y_before));
-        assert!(same_chunk(streamer.residency.chunk(y_cc).unwrap(), &y_before));
+        assert!(same_chunk(
+            streamer.residency.chunk(y_cc).unwrap(),
+            &y_before
+        ));
         assert_eq!(
-            streamer.residency.vdb_get_voxel([vox_y.x, vox_y.y, vox_y.z]).block,
+            streamer
+                .residency
+                .vdb_get_voxel([vox_y.x, vox_y.y, vox_y.z])
+                .block,
             wood
         );
         // 移远并冷淘汰 Y 后折返，确认 Y 与磁盘一致保留版本 B (wood)，绝不发生半批分裂或回退。

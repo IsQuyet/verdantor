@@ -123,10 +123,7 @@ impl PhysicsRetention {
     }
 
     #[inline]
-    pub(super) fn replace_walk_demand(
-        &mut self,
-        next: HashSet<ChunkCoord>,
-    ) -> HashSet<ChunkCoord> {
+    pub(super) fn replace_walk_demand(&mut self, next: HashSet<ChunkCoord>) -> HashSet<ChunkCoord> {
         std::mem::replace(&mut self.walk_l0_demand, next)
     }
 
@@ -220,7 +217,13 @@ impl PhysicsRetention {
         stamp: L0GeometryStamp,
     ) -> Option<(Arc<SurfaceGeometry>, bool, bool)> {
         let slot = self.l0_geometries.get(&coord)?;
-        (slot.stamp == stamp).then(|| (Arc::clone(&slot.geometry), slot.visual_held, slot.physics_held))
+        (slot.stamp == stamp).then(|| {
+            (
+                Arc::clone(&slot.geometry),
+                slot.visual_held,
+                slot.physics_held,
+            )
+        })
     }
 
     #[inline]

@@ -319,11 +319,11 @@ impl ViewScheduler {
         content: LodContentBounds,
         generator: &TerrainGenerator,
         mut classify_override: impl FnMut(LodCoord, [f32; 3], [f32; 3]) -> Option<RegionClass>,
-        use_macro_shell: bool,
-        shell_mode: TerrainFieldMode,
-        near_anchor: Option<[f32; 3]>,
         is_box_in_near_field: impl Fn([f32; 3], [f32; 3], [f32; 3]) -> bool,
     ) -> LodCutDiff {
+        let use_macro_shell = view.max_lod > 0 && generator.config().caves;
+        let shell_mode = TerrainFieldMode::default_macro_shell();
+        let near_anchor = self.near_field_anchor;
         let mut shell_cache = self.node_shell_cache.borrow_mut();
         let diff = self.lod_tree.update(view, content, |node, min_m, max_m| {
             if let Some(over) = classify_override(node, min_m, max_m) {
@@ -476,11 +476,7 @@ impl ViewScheduler {
     }
 
     #[inline]
-    pub(super) fn take_in_flight_gen_if_ticket(
-        &mut self,
-        coord: ChunkCoord,
-        ticket: u64,
-    ) -> bool {
+    pub(super) fn take_in_flight_gen_if_ticket(&mut self, coord: ChunkCoord, ticket: u64) -> bool {
         if self.in_flight_gen.get(&coord) == Some(&ticket) {
             self.in_flight_gen.remove(&coord);
             self.priority_gen.remove(&coord);
@@ -689,7 +685,12 @@ impl ViewScheduler {
     }
 
     #[inline]
-    pub(super) fn push_pending_lod_coarsen(&mut self, level: u8, dist2: i128, lod: LodCoord) -> bool {
+    pub(super) fn push_pending_lod_coarsen(
+        &mut self,
+        level: u8,
+        dist2: i128,
+        lod: LodCoord,
+    ) -> bool {
         self.pending_lod.push_coarsen(level, dist2, lod)
     }
 
@@ -818,8 +819,7 @@ impl ViewScheduler {
         field_mode: TerrainFieldMode,
         geometry: Arc<SurfaceGeometry>,
     ) {
-        self.mesh_cache
-            .insert_l0_shell(coord, field_mode, geometry);
+        self.mesh_cache.insert_l0_shell(coord, field_mode, geometry);
     }
 
     #[inline]
@@ -975,12 +975,7 @@ impl ViewScheduler {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn push_pending_gen_for_test(
-        &mut self,
-        prio: bool,
-        dist2: i128,
-        coord: ChunkCoord,
-    ) {
+    pub(super) fn push_pending_gen_for_test(&mut self, prio: bool, dist2: i128, coord: ChunkCoord) {
         self.pending_gen.push((prio, dist2, coord));
         self.pending_gen_set.insert(coord);
     }

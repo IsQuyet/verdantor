@@ -19,6 +19,10 @@ use crate::{
     worldgen::TerrainGenerator,
 };
 
+type DirtyChunks = Vec<(ChunkCoord, Arc<ChunkData>)>;
+type VdbCommitResult = Result<(EditUndo, DirtyChunks), DirtyBatchEnqueueError>;
+type VdbUndoResult = Result<DirtyChunks, Result<UndoConflict, DirtyBatchEnqueueError>>;
+
 /// 权威体素驻留、脏区折叠、供给闭包与持久化故障状态机（全部字段严格私有）。
 pub(super) struct VoxelResidency {
     storage: Option<Arc<WorldStorage>>,
@@ -273,7 +277,7 @@ impl VoxelResidency {
         &mut self,
         edits: &[(WorldVoxel, VoxelSample)],
         cold_bases: &HashMap<ChunkCoord, Arc<ChunkData>>,
-    ) -> Result<(EditUndo, Vec<(ChunkCoord, Arc<ChunkData>)>), DirtyBatchEnqueueError> {
+    ) -> VdbCommitResult {
         let storage = self.storage.as_deref();
         self.vdb.try_commit_edits_with_fallback(
             edits,
@@ -295,8 +299,7 @@ impl VoxelResidency {
         &mut self,
         undo: EditUndo,
         cold_bases: &HashMap<ChunkCoord, Arc<ChunkData>>,
-    ) -> Result<Vec<(ChunkCoord, Arc<ChunkData>)>, Result<UndoConflict, DirtyBatchEnqueueError>>
-    {
+    ) -> VdbUndoResult {
         let storage = self.storage.as_deref();
         self.vdb.try_apply_undo_with_fallback(
             undo,
@@ -400,7 +403,6 @@ impl VoxelResidency {
         solid_matches_baseline: bool,
         full_matches_baseline: bool,
         affected: &mut Vec<LodCoord>,
-        active_upsert: &mut Vec<(ChunkCoord, Arc<ChunkData>)>,
     ) -> bool {
         if self.storage.is_some() {
             self.persisted_dirty.insert(coord);
@@ -412,10 +414,7 @@ impl VoxelResidency {
         }
         if full_matches_baseline {
             let coverage_changed = self.active_dirty_l0.remove(&coord);
-            for lod in self
-                .lod_overlay
-                .remove_dirty_coord(coord, affected_max_lod)
-            {
+            for lod in self.lod_overlay.remove_dirty_coord(coord, affected_max_lod) {
                 if !affected.contains(&lod) {
                     affected.push(lod);
                 }
@@ -436,9 +435,7 @@ impl VoxelResidency {
             }
             coverage_changed
         } else {
-            let coverage_changed = self.active_dirty_l0.insert(coord);
-            active_upsert.push((coord, Arc::clone(chunk)));
-            coverage_changed
+            self.active_dirty_l0.insert(coord)
         }
     }
 

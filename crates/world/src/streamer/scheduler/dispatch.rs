@@ -148,8 +148,11 @@ impl WorldStreamer {
                         && input_rev == self.surface_input_rev(coord)
                     {
                         let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                        self.scheduling
-                            .cache_insert_l0(coord, L0GeometryStamp::new(input_rev), geom);
+                        self.scheduling.cache_insert_l0(
+                            coord,
+                            L0GeometryStamp::new(input_rev),
+                            geom,
+                        );
                     }
                     return;
                 }
@@ -168,8 +171,7 @@ impl WorldStreamer {
                     if current_fault_degraded {
                         self.cleanup_faulted_physics_demand(coord);
                     }
-                    let still_phys =
-                        !current_fault_degraded && self.physics.has_demand(coord);
+                    let still_phys = !current_fault_degraded && self.physics.has_demand(coord);
                     if !still_phys
                         && need_visual
                         && (self.is_l0_deep_interior_pruned(coord)
@@ -251,8 +253,12 @@ impl WorldStreamer {
                 }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                 if !has_faulted {
-                    self.scheduling
-                        .cache_insert_in_mode(coord, spec, field_mode, Arc::clone(&geom));
+                    self.scheduling.cache_insert_in_mode(
+                        coord,
+                        spec,
+                        field_mode,
+                        Arc::clone(&geom),
+                    );
                 }
                 if !self.is_desired(coord) {
                     if !self.is_delivered(coord) {
@@ -470,11 +476,9 @@ impl WorldStreamer {
             && (visual_l0_budget > 0 || (has_ready_physics && physics_mesh_budget > 0))
         {
             let physics_ref = &self.physics;
-            let ready = self
-                .scheduling
-                .collect_sorted_ready_mesh(center, |coord| {
-                    physics_ref.has_demand(coord) || physics_ref.is_priority_mesh(coord)
-                });
+            let ready = self.scheduling.collect_sorted_ready_mesh(center, |coord| {
+                physics_ref.has_demand(coord) || physics_ref.is_priority_mesh(coord)
+            });
 
             let mut short_circuited = 0_usize;
             let mut requeued_gen_for_mesh = false;
@@ -708,7 +712,7 @@ impl WorldStreamer {
 
         let lod_slots = visual_mesh_slots.saturating_sub(spawned_visual_l0);
         if lod_slots > 0
-            && self.coarsening_priorities_dirty
+            && self.delivery.coarsening_priorities_dirty()
             && !self.scheduling.pending_lod_is_empty()
         {
             self.reclassify_and_sort_pending_lod(center);
@@ -733,7 +737,7 @@ impl WorldStreamer {
                 continue;
             }
             // 至此若仍有暂存条目必为过期版本，直接清除以防阻挡新任务派发。
-            self.staged_meshes.remove(&coord);
+            self.delivery.remove_staged(coord);
             if self.is_delivered_key_current(coord) {
                 continue;
             }

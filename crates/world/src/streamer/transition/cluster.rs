@@ -1,15 +1,11 @@
 //! 原子换挡簇释放状态机与闭环依赖收集。
 
-#[cfg(test)]
-use std::collections::HashMap;
 use std::{collections::HashSet, sync::Arc};
 
 use mesher::{SurfaceGeometry, TransitionSpec};
 use voxel::ChunkCoord;
 
 use super::{ClusterAttempt, ClusterScratch, LocalReadiness, TransitionAction, opposite_face};
-#[cfg(test)]
-use crate::lod::MAX_LOD_LEVEL;
 use crate::{
     lod::LodCoord,
     lod_tree::TRANSITION_FACE_DIRS,
@@ -24,21 +20,21 @@ impl WorldStreamer {
     /// 唯一视觉过渡与离场卸载结算出口（仅由 `poll` / `poll_with_budget` 调用）：
     /// 统一发射离场 `MeshUnloaded`、安全空祖先退场、原位 `MeshReady` 与原子 `MeshSwap`。
     pub(in crate::streamer) fn flush_ready_transitions(&mut self, events: &mut Vec<WorldEvent>) {
-        if self.staged_meshes.is_empty() && self.stale_delivered.is_empty() {
-            self.transitions.clear_when_idle();
+        if self.delivery.staged_is_empty() && self.delivery.stale_is_empty() {
+            self.delivery.clear_transitions_when_idle();
             return;
         }
-        if !self.transitions.has_pending_work() {
+        if !self.delivery.has_pending_transitions() {
             return;
         }
-        let mut scratch = std::mem::take(&mut self.transitions.scratch);
+        let mut scratch = self.delivery.take_transition_scratch();
         scratch.known_blocked.clear();
 
         loop {
             let mut progressed = false;
 
-            while let Some(stale) = self.transitions.pop_stale_cleanup() {
-                if !self.stale_delivered.contains(&stale) {
+            while let Some(stale) = self.delivery.pop_stale_cleanup() {
+                if !self.delivery.is_stale(stale) {
                     continue;
                 }
                 if let Some(anc) = self.find_desired_ancestor(stale) {
@@ -51,7 +47,7 @@ impl WorldStreamer {
                         }
                     }
                 } else if self.is_eligible_refine(stale) {
-                    self.transitions
+                    self.delivery
                         .mark_action_dirty(TransitionAction::Refine(stale));
                 } else {
                     self.remove_stale_delivered(stale);
@@ -63,16 +59,13 @@ impl WorldStreamer {
                 }
             }
 
-            if self.transitions.empty_retire_dirty {
-                self.transitions.empty_retire_dirty = false;
-                if self.retire_safe_empty_ancestors(events) {
-                    scratch.known_blocked.clear();
-                    progressed = true;
-                }
+            if self.delivery.take_empty_retire_dirty() && self.retire_safe_empty_ancestors(events) {
+                scratch.known_blocked.clear();
+                progressed = true;
             }
 
-            while let Some(lod) = self.transitions.pop_staged_cleanup() {
-                if !self.staged_meshes.contains_key(&lod) {
+            while let Some(lod) = self.delivery.pop_staged_cleanup() {
+                if !self.delivery.staged_contains(lod) {
                     continue;
                 }
                 if !self.is_desired(lod) {
@@ -88,8 +81,8 @@ impl WorldStreamer {
                                 && self.is_staged_current(lod)))
                     {
                         let staged = self
-                            .staged_meshes
-                            .remove(&lod)
+                            .delivery
+                            .remove_staged(lod)
                             .expect("方才已确认存在暂存网格");
                         self.commit_direct_delivery(lod, staged.key, staged.geometry, events);
                         scratch.known_blocked.clear();
@@ -131,19 +124,19 @@ impl WorldStreamer {
                 }
                 if !self.is_delivered(lod) {
                     if let Some(anc) = self.find_delivered_ancestor(lod) {
-                        self.transitions
+                        self.delivery
                             .mark_action_dirty(TransitionAction::Refine(anc));
                     } else {
-                        self.transitions
+                        self.delivery
                             .mark_action_dirty(TransitionAction::Deliver(lod));
                     }
                 } else if self.needs_delivered_spec_update(lod) {
-                    self.transitions
+                    self.delivery
                         .mark_action_dirty(TransitionAction::UpdateSpec(lod));
                 } else {
                     let staged = self
-                        .staged_meshes
-                        .remove(&lod)
+                        .delivery
+                        .remove_staged(lod)
                         .expect("方才已确认存在暂存网格");
                     if !self.is_delivered_key_current(lod) {
                         self.commit_direct_delivery(lod, staged.key, staged.geometry, events);
@@ -153,10 +146,10 @@ impl WorldStreamer {
                 }
             }
 
-            while let Some(act) = self.transitions.pop_action() {
+            while let Some(act) = self.delivery.pop_action() {
                 #[cfg(test)]
                 {
-                    self.transitions.flush_action_checks += 1;
+                    self.delivery.note_flush_action_check();
                 }
                 if self.try_release_cluster(act, &mut scratch, events) {
                     scratch.known_blocked.clear();
@@ -164,14 +157,14 @@ impl WorldStreamer {
                 }
             }
 
-            if !progressed && !self.transitions.has_pending_work() {
+            if !progressed && !self.delivery.has_pending_transitions() {
                 break;
             }
         }
 
-        self.transitions.scratch = scratch;
-        if self.staged_meshes.is_empty() && self.stale_delivered.is_empty() {
-            self.transitions.clear_when_idle();
+        self.delivery.restore_transition_scratch(scratch);
+        if self.delivery.staged_is_empty() && self.delivery.stale_is_empty() {
+            self.delivery.clear_transitions_when_idle();
         }
     }
 
@@ -183,7 +176,7 @@ impl WorldStreamer {
     ) -> bool {
         let attempt = self.try_collect_ready_cluster(root, scratch);
         if attempt != ClusterAttempt::Ready {
-            self.transitions
+            self.delivery
                 .record_failed_attempt(attempt, &scratch.blocked_waiter_edges);
             return false;
         }
@@ -194,7 +187,7 @@ impl WorldStreamer {
             match act {
                 TransitionAction::Refine(anc) => {
                     self.release_refinement(anc, &mut install, &mut unload);
-                    self.transitions
+                    self.delivery
                         .wake_action_waiters(TransitionAction::Refine(anc));
                 }
                 TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
@@ -202,7 +195,7 @@ impl WorldStreamer {
                         self.remove_staged_and_release_l0(lod);
                         continue;
                     }
-                    if let Some(staged) = self.staged_meshes.remove(&lod) {
+                    if let Some(staged) = self.delivery.remove_staged(lod) {
                         self.remove_stale_delivered(lod);
                         self.upsert_delivered(
                             lod,
@@ -219,8 +212,8 @@ impl WorldStreamer {
                         if matches!(act, TransitionAction::Deliver(_)) {
                             self.unload_stale_descendants(lod, &mut unload);
                         }
-                        self.transitions.wake_lod(lod);
-                        self.transitions.wake_action_waiters(act);
+                        self.delivery.wake_lod(lod);
+                        self.delivery.wake_action_waiters(act);
                     }
                 }
             }
@@ -334,7 +327,7 @@ impl WorldStreamer {
     #[inline]
     pub(in crate::streamer) fn is_eligible_refine(&self, anc: LodCoord) -> bool {
         anc.level > 0
-            && self.stale_delivered.contains(&anc)
+            && self.delivery.is_stale(anc)
             && self.overlaps_desired_space(anc)
             && self.find_desired_ancestor(anc).is_none()
     }
@@ -586,17 +579,17 @@ impl WorldStreamer {
     /// 无待更新 `TransitionSpec` 且无未交付刷新义务时直接退场，让空域首砖无需等待异步链即可当帧上屏。
     /// 任何存在待更新 `UpdateSpec`、非空在屏邻块或未交付内容刷新的情况一律保守留待原子换挡簇统一结算。
     fn retire_safe_empty_ancestors(&mut self, events: &mut Vec<WorldEvent>) -> bool {
-        if self.empty_stale_refine_candidates.is_empty() {
+        if !self.delivery.has_empty_stale_candidates() {
             return false;
         }
         #[cfg(test)]
         {
-            self.transitions.flush_empty_retire_runs += 1;
+            self.delivery.note_flush_empty_retire_run();
         }
         let mut candidates: HashSet<LodCoord> = self
-            .empty_stale_refine_candidates
-            .iter()
-            .copied()
+            .delivery
+            .empty_stale_candidates_copied()
+            .into_iter()
             .filter(|&anc| self.is_eligible_refine(anc) && !self.delivered_non_empty(anc))
             .collect();
         if candidates.is_empty() {
@@ -627,12 +620,12 @@ impl WorldStreamer {
                 self.push_mesh_unloaded_event(anc, events);
                 let mut staged_leaves = Vec::new();
                 self.for_each_desired_leaf(anc, &mut |leaf| {
-                    if self.staged_meshes.contains_key(&leaf) {
+                    if self.delivery.staged_contains(leaf) {
                         staged_leaves.push(leaf);
                     }
                 });
                 for leaf in staged_leaves {
-                    self.transitions
+                    self.delivery
                         .mark_action_dirty(TransitionAction::Deliver(leaf));
                 }
                 progressed = true;
@@ -763,7 +756,7 @@ impl WorldStreamer {
                 self.remove_staged_and_release_l0(lod);
                 return;
             }
-            if let Some(staged) = self.staged_meshes.remove(&lod) {
+            if let Some(staged) = self.delivery.remove_staged(lod) {
                 self.remove_stale_delivered(lod);
                 self.upsert_delivered(
                     lod,
@@ -778,7 +771,7 @@ impl WorldStreamer {
                 }
                 install.push((lod, staged.geometry));
                 self.unload_stale_descendants(lod, unload);
-                self.transitions
+                self.delivery
                     .wake_action_waiters(TransitionAction::Deliver(lod));
             }
             return;
@@ -826,7 +819,7 @@ impl WorldStreamer {
             return;
         }
         for child in node.children() {
-            if self.stale_delivered.contains(&child) {
+            if self.delivery.is_stale(child) {
                 out.push(child);
             }
             if child.level > 0 && self.stale_ancestor_count(child) > 0 {
@@ -880,77 +873,17 @@ impl WorldStreamer {
     /// 并核查无漏放行的就绪簇。
     #[cfg(test)]
     pub(in crate::streamer) fn assert_transition_index_consistent(&self) {
-        for (coord, node) in &self.delivered[0] {
-            assert!(
-                !matches!(node.key, DeliveryKey::Coarse { .. }),
-                "delivered[0] 节点 {coord:?} 不得携带 Coarse 交付键"
-            );
-        }
-        for lvl in 1..=MAX_LOD_LEVEL {
-            for (&coord, node) in &self.delivered[lvl as usize] {
-                let lod = LodCoord::new(lvl, coord);
-                let DeliveryKey::Coarse { content_rev, .. } = node.key else {
-                    panic!(
-                        "delivered[{lvl}] 节点 {coord:?} 必须携带 Coarse 交付键，实得 {:?}",
-                        node.key
-                    );
-                };
-                assert!(
-                    content_rev <= self.residency.lod_overlay().content_rev(lod),
-                    "delivered[{lvl}] 节点 {coord:?} 的 content_rev({content_rev}) 不得超前于权威代次({})",
-                    self.residency.lod_overlay().content_rev(lod)
-                );
-            }
-        }
-        for (&lod, staged) in &self.staged_meshes {
-            assert_eq!(
-                lod.level == 0,
-                !matches!(staged.key, DeliveryKey::Coarse { .. }),
-                "staged_meshes 节点 {lod:?} 的 DeliveryKey 变体必须与层级一致"
-            );
-        }
+        self.delivery.assert_delivery_indexes(
+            |lod| self.residency.lod_overlay().content_rev(lod),
+            |lod| self.needs_delivered_spec_update(lod),
+        );
         self.scheduling.assert_in_flight_keys_valid();
-
-        let mut expected_anc_counts: HashMap<LodCoord, u32> = HashMap::new();
-        let mut expected_empty_candidates: HashSet<LodCoord> = HashSet::new();
-        for &d in &self.stale_delivered {
-            if d.level > 0 && !self.delivered_non_empty(d) {
-                expected_empty_candidates.insert(d);
-            }
-            let mut cur = d;
-            while cur.level < MAX_LOD_LEVEL {
-                cur = cur.parent();
-                *expected_anc_counts.entry(cur).or_insert(0) += 1;
-            }
-        }
-        assert_eq!(
-            self.stale_ancestor_counts, expected_anc_counts,
-            "stale_ancestor_counts 必须与 stale_delivered 逐项一致"
-        );
-        assert_eq!(
-            self.empty_stale_refine_candidates, expected_empty_candidates,
-            "empty_stale_refine_candidates 必须与空覆盖 stale 粗节点集合一致"
-        );
-
-        let mut expected_pending_specs: HashSet<LodCoord> = HashSet::new();
-        for lvl in 1..=MAX_LOD_LEVEL {
-            for &coord in self.delivered[lvl as usize].keys() {
-                let lod = LodCoord::new(lvl, coord);
-                if self.needs_delivered_spec_update(lod) {
-                    expected_pending_specs.insert(lod);
-                }
-            }
-        }
-        assert_eq!(
-            self.pending_spec_updates, expected_pending_specs,
-            "pending_spec_updates 必须与已交付粗块中 needs_delivered_spec_update 全集逐项一致"
-        );
         self.scheduling.assert_pending_lod_consistent();
 
         // 若当前无待处理增量脏项，全表扫描复核不得存在任何可释放的簇。
-        if !self.transitions.has_pending_work() {
+        if !self.delivery.has_pending_transitions() {
             let mut scratch = ClusterScratch::default();
-            for &stale in &self.stale_delivered {
+            for stale in self.delivery.stale_keys() {
                 if let Some(anc) = self.find_desired_ancestor(stale) {
                     assert!(
                         !self.is_delivered(anc),
@@ -969,7 +902,7 @@ impl WorldStreamer {
                     panic!("存在漏卸载的无替代 stale 节点 {stale:?}");
                 }
             }
-            for &lod in self.staged_meshes.keys() {
+            for lod in self.delivery.staged_keys() {
                 assert!(
                     self.is_desired(lod),
                     "staged_meshes 存在漏清理的非期望节点 {lod:?}"

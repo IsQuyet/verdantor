@@ -80,7 +80,7 @@ enum LocalReadiness {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClusterAttempt {
+pub(super) enum ClusterAttempt {
     Ready,
     AlreadyKnownBlocked,
     Irrelevant(TransitionAction),
@@ -96,16 +96,16 @@ enum ClusterAttempt {
 }
 
 #[derive(Default)]
-struct ClusterScratch {
-    cluster: Vec<TransitionAction>,
+pub(super) struct ClusterScratch {
+    pub(super) cluster: Vec<TransitionAction>,
     visited: HashSet<TransitionAction>,
     queue: Vec<TransitionAction>,
     /// 单轮（两次状态变更之间）已确证因依赖未就绪而不可释放的动作集合，消除失败巨团的 O(N²) 重复 BFS。
-    known_blocked: HashSet<TransitionAction>,
+    pub(super) known_blocked: HashSet<TransitionAction>,
     /// 本次簇搜索记录的反向依赖边 `dep -> [act, ...]`，命中未就绪点时精确回溯标黑全部可达祖先并生成完整唤醒边。
     rev_edges: HashMap<TransitionAction, Vec<TransitionAction>>,
     /// 本次反向标黑新加入 `known_blocked` 的无环单跳唤醒边 `(dep, parent)`，确保每个被标黑跳过的分支动作均有通向真实阻塞点的唤醒链。
-    blocked_waiter_edges: Vec<(TransitionAction, TransitionAction)>,
+    pub(super) blocked_waiter_edges: Vec<(TransitionAction, TransitionAction)>,
     back_queue: Vec<TransitionAction>,
 }
 
@@ -175,7 +175,7 @@ impl TransitionDirtyState {
         self.scratch.clear_all();
     }
 
-    fn clear_when_idle(&mut self) {
+    pub(super) fn clear_when_idle(&mut self) {
         self.dirty_actions.clear();
         self.dirty_actions_set.clear();
         self.dirty_stale_cleanup.clear();
@@ -186,6 +186,21 @@ impl TransitionDirtyState {
         self.lod_waiters.clear();
         self.action_waiters.clear();
         self.scratch.known_blocked.clear();
+    }
+
+    pub(super) fn clear_waiters(&mut self) {
+        self.lod_waiters.clear();
+        self.action_waiters.clear();
+    }
+
+    #[inline]
+    pub(super) fn take_scratch(&mut self) -> ClusterScratch {
+        std::mem::take(&mut self.scratch)
+    }
+
+    #[inline]
+    pub(super) fn restore_scratch(&mut self, scratch: ClusterScratch) {
+        self.scratch = scratch;
     }
 
     #[inline]
@@ -204,7 +219,7 @@ impl TransitionDirtyState {
     }
 
     #[inline]
-    fn pop_action(&mut self) -> Option<TransitionAction> {
+    pub(super) fn pop_action(&mut self) -> Option<TransitionAction> {
         let act = self.dirty_actions.pop()?;
         self.dirty_actions_set.remove(&act);
         Some(act)
@@ -218,7 +233,7 @@ impl TransitionDirtyState {
     }
 
     #[inline]
-    fn pop_stale_cleanup(&mut self) -> Option<LodCoord> {
+    pub(super) fn pop_stale_cleanup(&mut self) -> Option<LodCoord> {
         let lod = self.dirty_stale_cleanup.pop()?;
         self.dirty_stale_cleanup_set.remove(&lod);
         Some(lod)
@@ -232,7 +247,7 @@ impl TransitionDirtyState {
     }
 
     #[inline]
-    fn pop_staged_cleanup(&mut self) -> Option<LodCoord> {
+    pub(super) fn pop_staged_cleanup(&mut self) -> Option<LodCoord> {
         let lod = self.dirty_staged_cleanup.pop()?;
         self.dirty_staged_cleanup_set.remove(&lod);
         Some(lod)
@@ -273,7 +288,7 @@ impl TransitionDirtyState {
         }
     }
 
-    fn record_failed_attempt(
+    pub(super) fn record_failed_attempt(
         &mut self,
         attempt: ClusterAttempt,
         blocked_waiter_edges: &[(TransitionAction, TransitionAction)],

@@ -1,5 +1,5 @@
 use super::{
-    super::{scheduling::InFlightL0Mesh, *},
+    super::{delivery_key::DeliveredNode, scheduling::InFlightL0Mesh, *},
     fixtures::{
         TempWorldDir, brick_id, create_persisted_streamer, lod_config, m1_config, view_params,
         view_params_vh, wait_idle,
@@ -131,7 +131,7 @@ fn incremental_reconcile_ignores_360_rotation_and_matches_full_desired_on_move()
         assert_eq!(live, *streamer.scheduling.lod_tree().desired());
         let expected_resident_l0: HashSet<ChunkCoord> = streamer
             .scheduling
-        .lod_tree()
+            .lod_tree()
             .desired_l0()
             .iter()
             .copied()
@@ -141,7 +141,7 @@ fn incremental_reconcile_ignores_360_rotation_and_matches_full_desired_on_move()
             streamer.chunks().keys().copied().collect::<HashSet<_>>(),
             expected_resident_l0
         );
-        for (&pruned, node) in &streamer.delivered[0] {
+        for (&pruned, node) in streamer.delivery.delivered_bucket(0) {
             if node.key.is_l0_pruned() {
                 assert!(
                     streamer.is_l0_deep_interior_pruned(pruned),
@@ -149,8 +149,8 @@ fn incremental_reconcile_ignores_360_rotation_and_matches_full_desired_on_move()
                 );
             }
         }
-        assert!(streamer.staged_meshes.is_empty());
-        assert!(streamer.stale_delivered.is_empty());
+        assert!(streamer.delivery.staged_is_empty());
+        assert!(streamer.delivery.stale_is_empty());
     }
 }
 
@@ -279,7 +279,7 @@ fn dirty_neighbor_during_in_flight_mesh_requeues_instead_of_dropping() {
         geometry: None,
     });
     assert!(
-        !streamer.staged_meshes.contains_key(&LodCoord::l0(origin)),
+        !streamer.delivery.staged_contains(LodCoord::l0(origin)),
         "过期印记的在途构网结果不得暂存或交付给渲染层"
     );
     assert!(streamer.scheduling.ready_mesh_contains(origin));
@@ -298,8 +298,8 @@ fn boundary_pacing_reuses_mesh_lru_with_zero_inflation_and_invalidates_on_edit()
     let mut ev = Vec::new();
     streamer.update_view(make_view(8.0));
     streamer.wait_until_idle(&mut ev);
-    let baseline_l0 = streamer.delivered[0].clone();
-    let baseline_l1 = streamer.delivered[1].clone();
+    let baseline_l0 = streamer.delivery.delivered_bucket(0).clone();
+    let baseline_l1 = streamer.delivery.delivered_bucket(1).clone();
     let mut live_arcs: HashMap<LodCoord, Arc<SurfaceGeometry>> = HashMap::new();
     for e in ev.drain(..) {
         match e {
@@ -330,8 +330,16 @@ fn boundary_pacing_reuses_mesh_lru_with_zero_inflation_and_invalidates_on_edit()
     streamer.update_view(make_view(8.0));
     streamer.wait_until_idle(&mut ev);
 
-    assert_eq!(streamer.delivered[0], baseline_l0, "返回原点后 L0 不得膨胀");
-    assert_eq!(streamer.delivered[1], baseline_l1, "返回原点后 L1 不得膨胀");
+    assert_eq!(
+        streamer.delivery.delivered_bucket(0),
+        &baseline_l0,
+        "返回原点后 L0 不得膨胀"
+    );
+    assert_eq!(
+        streamer.delivery.delivered_bucket(1),
+        &baseline_l1,
+        "返回原点后 L1 不得膨胀"
+    );
     assert!(
         streamer.scheduling.mesh_cache().hits() > hits_before_return,
         "边界折返必须命中 CPU MeshLruCache"
@@ -695,7 +703,10 @@ fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
     ev.clear();
     streamer.wait_until_idle(&mut ev);
     assert!(
-        streamer.delivered[0].contains_key(&target_cc),
+        streamer
+            .delivery
+            .delivered_bucket(0)
+            .contains_key(&target_cc),
         "脏块覆盖应在 39m 处细化并交付 L0"
     );
     assert!(
@@ -714,7 +725,10 @@ fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
     ev.clear();
     streamer.wait_until_idle(&mut ev);
     assert!(
-        !streamer.delivered[0].contains_key(&target_cc),
+        !streamer
+            .delivery
+            .delivered_bucket(0)
+            .contains_key(&target_cc),
         "原地撤销折叠后 Cut 应收缩并卸载目标 L0"
     );
     assert!(
@@ -736,7 +750,10 @@ fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
     ev.clear();
     streamer.wait_until_idle(&mut ev);
     assert!(
-        !streamer.delivered[0].contains_key(&target_cc),
+        !streamer
+            .delivery
+            .delivered_bucket(0)
+            .contains_key(&target_cc),
         "移除相机强制 L0 球后，纯空高空靠近至 [8, 4104, 8] 不应强拆多余 L0 块"
     );
     let sibling_v = WorldVoxel::new(32 + 16, 8208, 16);
@@ -746,7 +763,10 @@ fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
     ev.clear();
     streamer.wait_until_idle(&mut ev);
     assert!(
-        streamer.delivered[0].contains_key(&target_cc),
+        streamer
+            .delivery
+            .delivered_bucket(0)
+            .contains_key(&target_cc),
         "同父 L1 兄弟块放砖后目标块应重新进入 L0 交付集合"
     );
     assert!(
@@ -806,7 +826,13 @@ fn coarsening_work_makes_progress_under_near_backlog_and_cold_load_stays_nearest
 
     // 2. 建立稳态在屏切面后大步前移，同时制造近景常规积压与远景粗化滞留。
     streamer.scheduling.clear_pending_lod_for_test();
-    let initial_desired: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
+    let initial_desired: Vec<LodCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .collect();
     for lod in initial_desired {
         let key = streamer.desired_delivery_key(lod);
         streamer.upsert_delivered(lod, DeliveredNode::new(key, lod.level > 0));
@@ -815,16 +841,18 @@ fn coarsening_work_makes_progress_under_near_backlog_and_cold_load_stays_nearest
         camera_pos: [320.0, 16.0, 8.0],
         ..initial_view
     };
-    streamer.coarsening_priority_rebuilds = 0;
+    streamer.delivery.reset_coarsening_priority_rebuilds();
     streamer.reconcile_view_inner(moved_view, false, false);
     assert_eq!(
-        streamer.coarsening_priority_rebuilds, 1,
+        streamer.delivery.coarsening_priority_rebuilds(),
+        1,
         "多层级大步前移整批仅允许触发 1 次粗化优先级依赖传播"
     );
     streamer.assert_transition_index_consistent();
 
     assert!(
-        streamer.scheduling.pending_lod().coarsen_len() > 0 && streamer.scheduling.pending_lod().regular_len() > 0,
+        streamer.scheduling.pending_lod().coarsen_len() > 0
+            && streamer.scheduling.pending_lod().regular_len() > 0,
         "前移视图必须同时产生远景粗化任务（{}）与近景常规任务（{}）",
         streamer.scheduling.pending_lod().coarsen_len(),
         streamer.scheduling.pending_lod().regular_len()
@@ -946,11 +974,17 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
         .expect("平地 L1 切面应存在 C 粗化、B 失过渡面、D 仅失 neighbor_faces 的 2-hop 方格拓扑");
 
     // 按 view1 建立全量已交付态，再切换至 view2（冻结派发）。
-    let _ = streamer.scheduling.lod_tree_mut_for_test().update(view1, content, |_, min_m, max_m| {
-        streamer.generator.classify_region(min_m, max_m)
-    });
+    let _ =
+        streamer
+            .scheduling
+            .lod_tree_mut_for_test()
+            .update(view1, content, |_, min_m, max_m| {
+                streamer.generator.classify_region(min_m, max_m)
+            });
     streamer.scheduling.set_view(view1);
-    streamer.scheduling.set_focus_chunk(ChunkCoord::new(1, 0, 1));
+    streamer
+        .scheduling
+        .set_focus_chunk(ChunkCoord::new(1, 0, 1));
     for lod in streamer
         .scheduling
         .lod_tree()
@@ -964,17 +998,18 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
     }
 
     streamer.set_in_flight_limits(0, 0);
-    streamer.coarsening_priority_rebuilds = 0;
+    streamer.delivery.reset_coarsening_priority_rebuilds();
     streamer.reconcile_view_inner(view2, false, false);
 
     // 验证同批存在多个（K >= 3）失配待改面粗块时，整批仅触发常数次（严格 1 次）粗化优先级全图重建，绝不随 K 线性膨胀。
-    let batch_mismatched = streamer.pending_spec_updates.len();
+    let batch_mismatched = streamer.delivery.pending_spec_updates().len();
     assert!(
         batch_mismatched >= 3,
         "回归场景同批应包含多个失配粗块以覆盖批量入队路径，实得 {batch_mismatched}"
     );
     assert_eq!(
-        streamer.coarsening_priority_rebuilds, 1,
+        streamer.delivery.coarsening_priority_rebuilds(),
+        1,
         "同批 {batch_mismatched} 个失配粗块入队仅允许在批末触发 1 次粗化优先级依赖传播，不得逐块重建"
     );
 
@@ -1033,11 +1068,16 @@ fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propa
 
     // 1. x=4 建切面，仅标记 L1(1,0,0) 与非空 R=L2(1,0,0) 已交付并填当前 spec。
     let v0 = make_view(4.0);
-    let _ = streamer.scheduling.lod_tree_mut_for_test().update(v0, content, |_, min_m, max_m| {
-        streamer.generator.classify_region(min_m, max_m)
-    });
+    let _ = streamer
+        .scheduling
+        .lod_tree_mut_for_test()
+        .update(v0, content, |_, min_m, max_m| {
+            streamer.generator.classify_region(min_m, max_m)
+        });
     streamer.scheduling.set_view(v0);
-    streamer.scheduling.set_focus_chunk(ChunkCoord::new(0, 0, 1));
+    streamer
+        .scheduling
+        .set_focus_chunk(ChunkCoord::new(0, 0, 1));
 
     let stale_child = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
     let refine_r = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
@@ -1054,17 +1094,18 @@ fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propa
     //    C=L2(0,0,0) 两次均需粗化且 Deliver(C)->Refine(R) 持续成立，
     //    而第二次移动中 R 内 D=L1(3,0,0) 由分裂变为目标粗叶（既无 stale 增删也无在屏改面）。
     streamer.set_in_flight_limits(0, 0);
-    streamer.coarsening_priority_rebuilds = 0;
+    streamer.delivery.reset_coarsening_priority_rebuilds();
     streamer.reconcile_view_inner(make_view(124.0), false, false);
-    assert_eq!(streamer.coarsening_priority_rebuilds, 1);
+    assert_eq!(streamer.delivery.coarsening_priority_rebuilds(), 1);
     assert!(streamer.is_desired(coarsen_c) && streamer.stale_ancestor_count(coarsen_c) > 0);
-    assert!(streamer.stale_delivered.contains(&refine_r) && streamer.is_eligible_refine(refine_r));
+    assert!(streamer.delivery.is_stale(refine_r) && streamer.is_eligible_refine(refine_r));
     assert!(!streamer.is_desired(target_d));
 
-    streamer.coarsening_priority_rebuilds = 0;
+    streamer.delivery.reset_coarsening_priority_rebuilds();
     streamer.reconcile_view_inner(make_view(151.0), false, false);
     assert_eq!(
-        streamer.coarsening_priority_rebuilds, 1,
+        streamer.delivery.coarsening_priority_rebuilds(),
+        1,
         "Refine 子树换叶批次仍须保持批末严格 1 次粗化优先级重建"
     );
 
@@ -1101,10 +1142,11 @@ fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propa
     );
 
     // 验证增量路径得到的整张 coarsening_priorities 与全量重算完全一致。
-    let incremental_priorities = streamer.coarsening_priorities.clone();
+    let incremental_priorities = streamer.delivery.coarsening_priorities().clone();
     streamer.refresh_coarsening_priorities();
     assert_eq!(
-        incremental_priorities, streamer.coarsening_priorities,
+        &incremental_priorities,
+        streamer.delivery.coarsening_priorities(),
         "三视点增量路径的粗化优先级映射必须与全量传播结果逐项一致"
     );
 }
@@ -1123,14 +1165,15 @@ fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
         LodQuality::Medium,
         3,
     );
-    let _ = streamer
-        .scheduling
-        .lod_tree_mut_for_test()
-        .update(initial_view, content, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
-        });
+    let _ = streamer.scheduling.lod_tree_mut_for_test().update(
+        initial_view,
+        content,
+        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+    );
     streamer.scheduling.set_view(initial_view);
-    streamer.scheduling.set_focus_chunk(ChunkCoord::new(0, 1, 0));
+    streamer
+        .scheduling
+        .set_focus_chunk(ChunkCoord::new(0, 1, 0));
     for lod in streamer
         .scheduling
         .lod_tree()
@@ -1150,7 +1193,10 @@ fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
         ..initial_view
     };
     streamer.reconcile_view_inner(moved_view, false, false);
-    assert!(streamer.scheduling.pending_lod().coarsen_len() >= 2 && streamer.scheduling.pending_lod().regular_len() >= 2);
+    assert!(
+        streamer.scheduling.pending_lod().coarsen_len() >= 2
+            && streamer.scheduling.pending_lod().regular_len() >= 2
+    );
 
     // 模拟 max_in_flight_mesh=2 且 L0 持续占用 1 槽：每轮仅剩 1 个 LOD 空槽且平手 (0 == 0)。
     streamer.set_in_flight_limits(4, 2);
@@ -1205,11 +1251,16 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
         2,
     );
     let content = streamer.generator.content_bounds();
-    let _ = streamer.scheduling.lod_tree_mut_for_test().update(view, content, |_, min_m, max_m| {
-        streamer.generator.classify_region(min_m, max_m)
-    });
+    let _ = streamer
+        .scheduling
+        .lod_tree_mut_for_test()
+        .update(view, content, |_, min_m, max_m| {
+            streamer.generator.classify_region(min_m, max_m)
+        });
     streamer.scheduling.set_view(view);
-    streamer.scheduling.set_focus_chunk(ChunkCoord::new(0, 1, 0));
+    streamer
+        .scheduling
+        .set_focus_chunk(ChunkCoord::new(0, 1, 0));
 
     // 选取若干真实期望 L0 与粗节点作为候选队列。
     let l0_candidates: Vec<ChunkCoord> = streamer
@@ -1451,7 +1502,8 @@ fn hysteresis_and_stale_delivered_foldback_rebuilds_after_edit_and_reuses_unchan
     stale_s.set_in_flight_limits(16, 0);
     stale_s.update_view(far_view);
     let candidate = stale_s
-        .stale_delivered
+        .delivery
+        .stale_delivered()
         .iter()
         .copied()
         .filter_map(|lod| (lod.level == 0).then_some(lod.coord))
@@ -1521,7 +1573,10 @@ fn l0_input_closure_builds_complete_edge_chunks_at_radius_1_and_allows_walking_a
         "纯数据供给块绝不得递归加入视觉需求"
     );
     assert!(
-        !streamer.delivered[0].contains_key(&outer_supply),
+        !streamer
+            .delivery
+            .delivered_bucket(0)
+            .contains_key(&outer_supply),
         "纯数据供给块绝不得生成网格并交付视觉"
     );
     assert!(
@@ -2132,7 +2187,11 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
         );
     }
     assert_eq!(
-        streamer.lighting.light().sample_cell(deep_cc, [8, 12, 8]).unwrap()[3],
+        streamer
+            .lighting
+            .light()
+            .sample_cell(deep_cc, [8, 12, 8])
+            .unwrap()[3],
         0,
         "深地下 y=-80m 无自身岩顶洞室在首编时天光必须严格为 0（完全由未驻留程序化岩层遮挡）"
     );
@@ -2145,7 +2204,11 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
     events.clear();
     streamer.wait_until_idle(&mut events);
     assert_eq!(
-        streamer.lighting.light().sample_cell(deep_cc, [8, 12, 8]).unwrap()[3],
+        streamer
+            .lighting
+            .light()
+            .sample_cell(deep_cc, [8, 12, 8])
+            .unwrap()[3],
         0,
         "poll()/wait_until_idle 收敛后深地下无自身岩顶洞室仍必须严格为 0 天光"
     );
@@ -2184,7 +2247,11 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
     }
     let _ = streamer.commit_vdb_edits(&room_edits).unwrap();
     assert_eq!(
-        streamer.lighting.light().sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
+        streamer
+            .lighting
+            .light()
+            .sample_cell(lower_cc, [8, 10, 8])
+            .unwrap()[3],
         0,
         "未开天窗时跨块受未驻留 upper_cc 岩层遮挡，底部洞室天光应为 0"
     );
@@ -2208,7 +2275,11 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
         "跨块冷开窗不应强行将 upper_cc 拉入视觉 L0"
     );
     assert_eq!(
-        streamer.lighting.light().sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
+        streamer
+            .lighting
+            .light()
+            .sample_cell(lower_cc, [8, 10, 8])
+            .unwrap()[3],
         15,
         "跨块高空凿穿山顶天窗后，底部 lower_cc 洞室正下方天光必须贯通升至 15"
     );
@@ -2242,7 +2313,11 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
         "冷高空封顶编辑不应强行加载视觉 L0 块"
     );
     assert_eq!(
-        streamer.lighting.light().sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
+        streamer
+            .lighting
+            .light()
+            .sample_cell(lower_cc, [8, 10, 8])
+            .unwrap()[3],
         0,
         "头顶高空冷封顶盖板后，VDB 摘要必须立即使底部洞室天光归 0"
     );
@@ -2253,7 +2328,11 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
         "无视觉 L0 高空封顶块时，VDB 摘要仍必须保持底部洞室 0 漏光"
     );
     assert_eq!(
-        streamer.lighting.light().sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
+        streamer
+            .lighting
+            .light()
+            .sample_cell(lower_cc, [8, 10, 8])
+            .unwrap()[3],
         0,
         "重算后底部洞室天光仍必须严格为 0"
     );
@@ -2367,7 +2446,7 @@ fn pruning_emits_light_unloaded_clears_full_collider_and_set_max_lod_zero_restor
     assert!(
         !streamer
             .scheduling
-        .lod_tree()
+            .lod_tree()
             .desired_l0()
             .iter()
             .any(|&c| streamer.is_l0_pruned_visual(c)),
@@ -2489,7 +2568,11 @@ fn faulted_cold_dirty_roof_conservatively_blocks_skylight_without_leak() {
     streamer.update_focus(open_cc, 0);
     streamer.wait_until_idle(&mut events);
     assert_eq!(
-        streamer.lighting.light().sample_cell(open_cc, [8, 8, 8]).unwrap()[3],
+        streamer
+            .lighting
+            .light()
+            .sample_cell(open_cc, [8, 8, 8])
+            .unwrap()[3],
         15
     );
 
@@ -2517,7 +2600,11 @@ fn faulted_cold_dirty_roof_conservatively_blocks_skylight_without_leak() {
 
     let _ = streamer.relight_dirty_chunks(&[open_cc]);
     assert_eq!(
-        streamer.lighting.light().sample_cell(open_cc, [8, 8, 8]).unwrap()[3],
+        streamer
+            .lighting
+            .light()
+            .sample_cell(open_cc, [8, 8, 8])
+            .unwrap()[3],
         0,
         "故障冷脏屋顶块必须保守按全不透明遮挡，杜绝坏档屋顶漏天光"
     );
@@ -2634,11 +2721,13 @@ fn mode_flip_survives_deadband_focus_move_and_stale_full_mesh_never_overwrites_s
     // 横移 2m（95m -> 97m）：真实跨过焦点格边界 x=96m（focus_chunk.x: 5 -> 6），同时保持在 8m 滞回死区内。
     streamer.update_view(make_view(97.0));
     assert_ne!(
-        streamer.scheduling.focus_chunk(), prev_focus,
+        streamer.scheduling.focus_chunk(),
+        prev_focus,
         "位移 95m -> 97m 必须真实跨过焦点格边界，确保进入 reconcile_view_inner 而非早退"
     );
     assert_eq!(
-        streamer.scheduling.near_field_anchor(), prev_anchor,
+        streamer.scheduling.near_field_anchor(),
+        prev_anchor,
         "位移 2m <= 8m 滞回死区，near_field_anchor 必须保持不变"
     );
     assert!(
@@ -2790,10 +2879,13 @@ fn coarse_mode_and_spec_bounce_without_poll_never_drops_producer() {
         "前置条件：x=75 时 L1(0,-1,0) 必须进入 Full 近身域"
     );
     assert!(
-        streamer.scheduling.in_flight_lod_get(target).is_some_and(|meta| {
-            meta.key.field_mode() == crate::worldgen::TerrainFieldMode::Full
-                && meta.key.coarse_spec() == Some(mid_spec)
-        }),
+        streamer
+            .scheduling
+            .in_flight_lod_get(target)
+            .is_some_and(|meta| {
+                meta.key.field_mode() == crate::worldgen::TerrainFieldMode::Full
+                    && meta.key.coarse_spec() == Some(mid_spec)
+            }),
         "前置条件：update_view(75) 必须为 L1(0,-1,0) 派发 (Full, new_spec) 在途任务"
     );
     streamer.update_view(make_view(85.0));
@@ -3129,7 +3221,8 @@ fn wait_until_idle_drains_more_than_two_empty_short_circuit_batches_without_in_f
             && streamer.scheduling.is_in_flight_gen_empty()
             && streamer.lighting.pending_dirty_is_empty()
             && !streamer.lighting.light().has_unpushed_tiles()
-            && streamer.scheduling.ready_mesh_len() > 2 * super::super::MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH
+            && streamer.scheduling.ready_mesh_len()
+                > 2 * super::super::MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH
         {
             break;
         }
@@ -3146,7 +3239,8 @@ fn wait_until_idle_drains_more_than_two_empty_short_circuit_batches_without_in_f
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     assert!(
-        streamer.scheduling.ready_mesh_len() > 2 * super::super::MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH,
+        streamer.scheduling.ready_mesh_len()
+            > 2 * super::super::MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH,
         "前置条件：待短路纯空块数应超过两轮单次短路上限，当前 {}",
         streamer.scheduling.ready_mesh_len()
     );
@@ -3228,7 +3322,10 @@ fn node_shell_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
             generator.classify_lod_node_in_mode(node, shell_mode)
         }
     });
-    assert_eq!(streamer.scheduling.lod_tree().desired(), uncached_tree.desired());
+    assert_eq!(
+        streamer.scheduling.lod_tree().desired(),
+        uncached_tree.desired()
+    );
     prev_uncached_desired.clone_from(uncached_tree.desired());
 
     streamer.scheduling.reset_node_shell_cache_counters();
@@ -3267,10 +3364,20 @@ fn node_shell_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
             uncached_tree.desired(),
             "缓存路径与无缓存直接求值 Cut 在 {cam:?} (max_lod={max_lod}) 必须逐位一致"
         );
-        let cached_added: std::collections::HashSet<LodCoord> =
-            streamer.scheduling.last_cut_diff().added.iter().copied().collect();
-        let cached_removed: std::collections::HashSet<LodCoord> =
-            streamer.scheduling.last_cut_diff().removed.iter().copied().collect();
+        let cached_added: std::collections::HashSet<LodCoord> = streamer
+            .scheduling
+            .last_cut_diff()
+            .added
+            .iter()
+            .copied()
+            .collect();
+        let cached_removed: std::collections::HashSet<LodCoord> = streamer
+            .scheduling
+            .last_cut_diff()
+            .removed
+            .iter()
+            .copied()
+            .collect();
         let uncached_added: std::collections::HashSet<LodCoord> =
             uncached_diff.added.iter().copied().collect();
         let uncached_removed: std::collections::HashSet<LodCoord> =
@@ -3353,9 +3460,7 @@ fn node_shell_cache_never_masks_dynamic_edits_or_undo_collapse() {
             .classify_lod_node_cached(air_node, TerrainFieldMode::Full)
             .is_air()
     );
-    assert!(
-        streamer.scheduling.node_shell_cache_contains(air_node)
-    );
+    assert!(streamer.scheduling.node_shell_cache_contains(air_node));
 
     // 2. 选定一个位于近身域之外且在 MacroShell 下被判为 AlwaysSolid 的深腹节点（优先选取落入局部热缓存的块）。
     let deep_candidates: Vec<ChunkCoord> = (6_i64..=12)
@@ -3388,9 +3493,7 @@ fn node_shell_cache_never_masks_dynamic_edits_or_undo_collapse() {
         .try_classify_macro_shell_lod_node_analytic(deep_node)
         .is_none()
     {
-        assert!(
-            streamer.scheduling.node_shell_cache_contains(deep_node)
-        );
+        assert!(streamer.scheduling.node_shell_cache_contains(deep_node));
     }
     assert!(streamer.is_l0_deep_interior_pruned(deep_coord));
 
@@ -3422,7 +3525,10 @@ fn node_shell_cache_never_masks_dynamic_edits_or_undo_collapse() {
         "纯空块编辑必须击穿缓存并登记活跃脏叠层"
     );
     assert!(
-        streamer.residency.lod_overlay().has_dirty_in_node(deep_node),
+        streamer
+            .residency
+            .lod_overlay()
+            .has_dirty_in_node(deep_node),
         "深腹块编辑必须击穿缓存并登记活跃脏叠层"
     );
     assert!(
@@ -3444,7 +3550,10 @@ fn node_shell_cache_never_masks_dynamic_edits_or_undo_collapse() {
         "撤销纯空块编辑后应折叠清除活跃脏标记"
     );
     assert!(
-        !streamer.residency.lod_overlay().has_dirty_in_node(deep_node),
+        !streamer
+            .residency
+            .lod_overlay()
+            .has_dirty_in_node(deep_node),
         "撤销深腹块编辑后应折叠清除活跃脏标记"
     );
     assert!(
@@ -3469,9 +3578,7 @@ fn node_shell_cache_stays_strictly_bounded_across_long_one_way_travel() {
     ));
     let origin_probe = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
     let _ = streamer.classify_lod_node_cached(origin_probe, TerrainFieldMode::Full);
-    assert!(
-        streamer.scheduling.node_shell_cache_contains(origin_probe)
-    );
+    assert!(streamer.scheduling.node_shell_cache_contains(origin_probe));
 
     let mut peak_len = 0_usize;
     // 单向行进 2048m（跨越 8 个 L4 根格），验证离窗条目被实时回收且缓存不随距离线性增长。
@@ -3632,7 +3739,8 @@ fn cold_loaded_uniform_dirty_fold_reconciles_far_field_coarse_and_l0_keys() {
         .register_dirty_for_test(far_l0_c, MAX_LOD_LEVEL);
     streamer.reconcile_view_inner(view, true, false);
     assert!(
-        streamer.scheduling.lod_tree().contains_l0(far_l0_c) && streamer.scheduling.lod_tree().contains_l0(far_l0_nb),
+        streamer.scheduling.lod_tree().contains_l0(far_l0_c)
+            && streamer.scheduling.lod_tree().contains_l0(far_l0_nb),
         "脏覆盖未折叠前 far_l0_c 及其邻块应强制裂入 desired_l0()"
     );
     let nb_full_key = streamer.desired_delivery_key(LodCoord::l0(far_l0_nb));
@@ -3773,7 +3881,8 @@ fn gen_fold_to_l0_pruned_skips_chunks_and_light_and_wakes_waiting_physics_neighb
     streamer.physics.insert_demand_for_test(phys_nb, 1);
     streamer.schedule_l0_mesh(phys_nb, true);
     assert!(
-        streamer.scheduling.needs_mesh_contains(phys_nb) && !streamer.scheduling.ready_mesh_contains(phys_nb),
+        streamer.scheduling.needs_mesh_contains(phys_nb)
+            && !streamer.scheduling.ready_mesh_contains(phys_nb),
         "前置条件：phys_nb 必须正在等待唯一缺失块 pruned_c"
     );
     assert!(streamer.residency.has_supply_ref(pruned_c));
@@ -3798,7 +3907,8 @@ fn gen_fold_to_l0_pruned_skips_chunks_and_light_and_wakes_waiting_physics_neighb
         "经 Gen 回包折叠为 L0Pruned 后绝不得写入 light"
     );
     assert!(
-        streamer.scheduling.ready_mesh_contains(phys_nb) && !streamer.scheduling.needs_mesh_contains(phys_nb),
+        streamer.scheduling.ready_mesh_contains(phys_nb)
+            && !streamer.scheduling.needs_mesh_contains(phys_nb),
         "pruned_c 折叠剪枝后仍必须唤醒等待其数据的物理保活邻块 phys_nb"
     );
 

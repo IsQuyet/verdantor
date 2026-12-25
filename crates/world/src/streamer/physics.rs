@@ -26,8 +26,9 @@ impl WorldStreamer {
     /// 故障降级视觉绝不通过本共享认证出口。
     #[must_use]
     pub fn shared_l0_geometry(&self, coord: ChunkCoord) -> Option<&Arc<SurfaceGeometry>> {
-        self.physics
-            .shared_geometry_if_valid(coord, |stamp| self.is_l0_stamp_complete_and_valid(coord, stamp))
+        self.physics.shared_geometry_if_valid(coord, |stamp| {
+            self.is_l0_stamp_complete_and_valid(coord, stamp)
+        })
     }
 
     /// 查询指定 `L0` 区块当前是否由任一物理/交互消费者独立保活（含异步单飞等待中）。
@@ -81,7 +82,10 @@ impl WorldStreamer {
         }
 
         if let Some((geom, _, physics_held)) = self.physics.slot_clone_if_stamp(coord, expected) {
-            if physics_held && !self.scheduling.needs_mesh_contains(coord) && !self.scheduling.ready_mesh_contains(coord) {
+            if physics_held
+                && !self.scheduling.needs_mesh_contains(coord)
+                && !self.scheduling.ready_mesh_contains(coord)
+            {
                 return AabbCollisionReadiness::Ready;
             }
             self.install_physics_reused_l0(coord, &geom, expected);
@@ -485,7 +489,8 @@ impl WorldStreamer {
         if self.neighborhood_faulted_mask(coord) != 0 {
             return AabbCollisionReadiness::Faulted;
         }
-        if self.is_l0_slot_complete_and_valid(coord) && !self.scheduling.has_pending_l0_mesh(coord) {
+        if self.is_l0_slot_complete_and_valid(coord) && !self.scheduling.has_pending_l0_mesh(coord)
+        {
             return AabbCollisionReadiness::Ready;
         }
         if self.is_l0_known_surface_free(coord) {
@@ -597,13 +602,15 @@ impl WorldStreamer {
 
     #[inline]
     pub(super) fn is_l0_slot_complete_and_valid(&self, coord: ChunkCoord) -> bool {
-        self.physics
-            .has_valid_slot(coord, |stamp| self.is_l0_stamp_complete_and_valid(coord, stamp))
+        self.physics.has_valid_slot(coord, |stamp| {
+            self.is_l0_stamp_complete_and_valid(coord, stamp)
+        })
     }
 
     pub(super) fn has_valid_physics_l0(&self, coord: ChunkCoord) -> bool {
-        self.physics
-            .has_valid_physics_slot(coord, |stamp| self.is_l0_stamp_complete_and_valid(coord, stamp))
+        self.physics.has_valid_physics_slot(coord, |stamp| {
+            self.is_l0_stamp_complete_and_valid(coord, stamp)
+        })
     }
 
     pub(super) fn try_reuse_complete_l0_geometry(
@@ -646,7 +653,7 @@ impl WorldStreamer {
         let prev_visual_same = self.physics.slot_is_visual_same(coord, stamp, geom)
             && self.is_delivered_or_staged_matching(lod, key);
         let needs_visual =
-            self.is_desired(lod) || self.is_delivered(lod) || self.staged_meshes.contains_key(&lod);
+            self.is_desired(lod) || self.is_delivered(lod) || self.delivery.staged_contains(lod);
 
         self.cancel_l0_mesh(coord);
         self.scheduling.remove_in_flight_mesh(coord);
@@ -663,7 +670,7 @@ impl WorldStreamer {
 
     pub(super) fn release_visual_l0_geometry(&mut self, coord: ChunkCoord) {
         let lod = LodCoord::l0(coord);
-        if self.is_delivered(lod) || self.staged_meshes.contains_key(&lod) {
+        if self.is_delivered(lod) || self.delivery.staged_contains(lod) {
             return;
         }
         self.release_visual_full_l0_slot(coord);

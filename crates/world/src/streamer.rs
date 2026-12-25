@@ -1,3 +1,4 @@
+mod delivery;
 mod delivery_key;
 mod edits;
 mod lighting_state;
@@ -10,7 +11,7 @@ mod transition;
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         Arc, OnceLock,
         mpsc::{self, Receiver, Sender},
@@ -22,12 +23,8 @@ use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch};
 use voxel::{BlockId, ChunkCoord, ChunkData, MemoryBreakdown, UndoConflict, VdbVolume};
 
 use self::{
-    delivery_key::{DeliveredNode, DeliveryKey, StagedNode},
-    lighting_state::LightingScheduler,
-    physics_retention::PhysicsRetention,
-    residency::VoxelResidency,
-    scheduling::ViewScheduler,
-    transition::TransitionDirtyState,
+    delivery::VisualDelivery, delivery_key::DeliveryKey, lighting_state::LightingScheduler,
+    physics_retention::PhysicsRetention, residency::VoxelResidency, scheduling::ViewScheduler,
 };
 use crate::{
     collision::{CHUNK_SIZE_METERS, RaycastHit, WorldCollider},
@@ -458,25 +455,7 @@ pub struct WorldStreamer {
     lighting: LightingScheduler,
     scheduling: ViewScheduler,
     physics: PhysicsRetention,
-    /// 按 LOD 层级分桶的唯一权威已交付节点表（统一封装 `DeliveryKey` 与 `non_empty` 标记）。
-    delivered: [HashMap<ChunkCoord, DeliveredNode>; LOD_LEVEL_COUNT],
-    /// 等待原子换挡栅栏的唯一权威暂存网格表（网格与完整 `DeliveryKey` 不可分割）。
-    staged_meshes: HashMap<LodCoord, StagedNode>,
-    stale_delivered: HashSet<LodCoord>,
-    /// 每个粗祖先当前覆盖的 `stale_delivered` 严格后代计数（替代每帧全表重建 `stale_ancestors`）。
-    stale_ancestor_counts: HashMap<LodCoord, u32>,
-    /// `stale_delivered` 中当前处于空覆盖（`!delivered_non_empty`）的粗节点候选子集，供空祖先退场增量检查。
-    empty_stale_refine_candidates: HashSet<LodCoord>,
-    /// 当前在屏且期望 `TransitionSpec` 与已交付 `DeliveryKey` 不一致的粗节点增量集合。
-    pending_spec_updates: HashSet<LodCoord>,
-    /// 由真实换挡依赖图前向传播得到的粗化优先级映射（覆盖直接粗化节点及多跳传递 `UpdateSpec` 依赖）。
-    coarsening_priorities: HashMap<LodCoord, u8>,
-    /// 粗化优先级映射脏标志；仅在 `stale_ancestor_counts` 或 `pending_spec_updates` 变化时按需重算。
-    coarsening_priorities_dirty: bool,
-    #[cfg(test)]
-    coarsening_priority_rebuilds: usize,
-    /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
-    transitions: TransitionDirtyState,
+    delivery: VisualDelivery,
     empty_geometry: Arc<SurfaceGeometry>,
     done_tx: Sender<WorkerDone>,
     done_rx: Receiver<WorkerDone>,
@@ -503,17 +482,7 @@ impl WorldStreamer {
             lighting: LightingScheduler::new(),
             scheduling: ViewScheduler::new(),
             physics: PhysicsRetention::new(),
-            delivered: std::array::from_fn(|_| HashMap::new()),
-            staged_meshes: HashMap::new(),
-            stale_delivered: HashSet::new(),
-            stale_ancestor_counts: HashMap::new(),
-            empty_stale_refine_candidates: HashSet::new(),
-            pending_spec_updates: HashSet::new(),
-            coarsening_priorities: HashMap::new(),
-            coarsening_priorities_dirty: false,
-            #[cfg(test)]
-            coarsening_priority_rebuilds: 0,
-            transitions: TransitionDirtyState::default(),
+            delivery: VisualDelivery::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
             done_tx,
             done_rx,
@@ -541,7 +510,9 @@ impl WorldStreamer {
                     .full
                     .is_some_and(|uni| streamer.uniform_matches_baseline(coord, uni))
                 {
-                    streamer.residency.init_storage_dirty_coord(coord, false, false);
+                    streamer
+                        .residency
+                        .init_storage_dirty_coord(coord, false, false);
                     continue;
                 }
                 let surface_active = !streamer.solid_uniform_matches_baseline(coord, summary.solid);
@@ -550,7 +521,9 @@ impl WorldStreamer {
                     .init_storage_dirty_coord(coord, true, surface_active);
                 active_stored.push(coord);
             } else {
-                streamer.residency.init_storage_dirty_coord(coord, true, true);
+                streamer
+                    .residency
+                    .init_storage_dirty_coord(coord, true, true);
                 active_stored.push(coord);
             }
         }
@@ -584,9 +557,10 @@ impl WorldStreamer {
     /// 统一天光求解入口：委托 [`LightingScheduler`] 通过真 3D 宏壳与 `VdbVolume` 摘要计算未驻留列天光遮挡，
     /// 并将新发现的冷盘读取故障补记入驻留故障表。
     pub(super) fn relight_dirty_chunks(&mut self, dirty_coords: &[ChunkCoord]) -> Vec<ChunkCoord> {
-        let (relit, newly_faulted) = self
-            .lighting
-            .relight_dirty_chunks(dirty_coords, self.residency.sky_occlusion_context(self.generator));
+        let (relit, newly_faulted) = self.lighting.relight_dirty_chunks(
+            dirty_coords,
+            self.residency.sky_occlusion_context(self.generator),
+        );
         for (fc, reason) in newly_faulted {
             self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
         }
@@ -668,7 +642,8 @@ impl WorldStreamer {
         node: LodCoord,
         mode: TerrainFieldMode,
     ) -> RegionClass {
-        self.scheduling.classify_lod_node(&self.generator, node, mode)
+        self.scheduling
+            .classify_lod_node(&self.generator, node, mode)
     }
 
     #[inline]
@@ -820,21 +795,7 @@ impl WorldStreamer {
     fn teardown_channels_and_take_storage(&mut self) -> Option<Arc<WorldStorage>> {
         self.scheduling.clear();
         self.physics.clear();
-        for bucket in &mut self.delivered {
-            bucket.clear();
-        }
-        self.staged_meshes.clear();
-        self.stale_delivered.clear();
-        self.stale_ancestor_counts.clear();
-        self.empty_stale_refine_candidates.clear();
-        self.pending_spec_updates.clear();
-        self.coarsening_priorities.clear();
-        self.coarsening_priorities_dirty = false;
-        #[cfg(test)]
-        {
-            self.coarsening_priority_rebuilds = 0;
-        }
-        self.transitions.clear();
+        self.delivery.clear();
         self.lighting.clear_pending_and_sky_cache();
 
         let (dummy_tx, dummy_rx) = mpsc::channel();
@@ -938,7 +899,7 @@ impl WorldStreamer {
     pub fn is_idle(&self) -> bool {
         self.scheduling.is_idle()
             && self.lighting.is_idle()
-            && !self.transitions.has_pending_work()
+            && !self.delivery.has_pending_transitions()
             && !self.has_unsynced_storage_faults()
     }
 
@@ -959,13 +920,13 @@ impl WorldStreamer {
             total_chunk_bytes,
             bytes_per_voxel,
             mesh_cache_bytes,
-            lod_chunks: std::array::from_fn(|i| self.delivered[i].len()),
+            lod_chunks: self.delivery.lod_delivered_counts(),
         }
     }
 
     #[inline]
     fn is_target_delivered(&self, lod: LodCoord) -> bool {
-        if self.staged_meshes.contains_key(&lod) || !self.is_delivered_key_current(lod) {
+        if self.delivery.staged_contains(lod) || !self.is_delivered_key_current(lod) {
             return false;
         }
         if lod.level == 0 {
@@ -1057,7 +1018,8 @@ impl WorldStreamer {
                 Some(Err(_)) => false,
                 None | Some(Ok(None)) => {
                     !self.residency.lod_overlay().has_dirty_in_node(l0)
-                        && desired.is_none_or(|d| !self.residency.lod_overlay().has_dirty_in_node(d))
+                        && desired
+                            .is_none_or(|d| !self.residency.lod_overlay().has_dirty_in_node(d))
                         && self.generator.is_chunk_uniform_sky(l0_coord)
                 }
             }

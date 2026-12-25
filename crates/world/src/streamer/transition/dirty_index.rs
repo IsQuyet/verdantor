@@ -9,82 +9,31 @@ use voxel::ChunkCoord;
 
 use super::TransitionAction;
 use crate::{
-    lod::{LodCoord, MAX_LOD_LEVEL},
-    lod_tree::TRANSITION_FACE_DIRS,
-    streamer::{
-        WorldStreamer,
-        delivery_key::{DeliveryKey, StagedNode},
-    },
+    lod::LodCoord,
+    streamer::{WorldStreamer, delivery_key::DeliveryKey},
 };
 
 impl WorldStreamer {
     #[inline]
     pub(in crate::streamer) fn stale_ancestor_count(&self, lod: LodCoord) -> u32 {
-        self.stale_ancestor_counts.get(&lod).copied().unwrap_or(0)
+        self.delivery.stale_ancestor_count(lod)
     }
 
     pub(in crate::streamer) fn insert_stale_delivered(&mut self, lod: LodCoord) -> bool {
-        if !self.stale_delivered.insert(lod) {
+        if !self.delivery.insert_stale_raw(lod) {
             return false;
         }
-        self.coarsening_priorities_dirty = true;
-        if lod.level > 0 && !self.delivered_non_empty(lod) {
-            self.empty_stale_refine_candidates.insert(lod);
-            self.transitions.empty_retire_dirty = true;
-        }
-        let mut cur = lod;
-        while cur.level < MAX_LOD_LEVEL {
-            cur = cur.parent();
-            *self.stale_ancestor_counts.entry(cur).or_insert(0) += 1;
-        }
-        self.transitions.wake_lod(lod);
-        self.transitions
-            .wake_action_waiters(TransitionAction::Deliver(lod));
-        self.transitions
-            .wake_action_waiters(TransitionAction::UpdateSpec(lod));
         if self.is_eligible_refine(lod) {
-            self.transitions
+            self.delivery
                 .mark_action_dirty(TransitionAction::Refine(lod));
         } else {
-            self.transitions.mark_stale_cleanup_dirty(lod);
+            self.delivery.mark_stale_cleanup_dirty(lod);
         }
         true
     }
 
     pub(in crate::streamer) fn remove_stale_delivered(&mut self, lod: LodCoord) -> bool {
-        if !self.stale_delivered.remove(&lod) {
-            return false;
-        }
-        self.coarsening_priorities_dirty = true;
-        self.empty_stale_refine_candidates.remove(&lod);
-        self.transitions
-            .wake_action_waiters(TransitionAction::Refine(lod));
-        let mut cur = lod;
-        while cur.level < MAX_LOD_LEVEL {
-            cur = cur.parent();
-            let mut became_zero = false;
-            if let Some(count) = self.stale_ancestor_counts.get_mut(&cur) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    became_zero = true;
-                }
-            }
-            if became_zero {
-                self.stale_ancestor_counts.remove(&cur);
-                // 当粗祖先 `cur` 的最后一份 stale 后代退场后，邻接 `cur` 且待改面的同层粗邻块
-                // 不再受 `stale_ancestors.contains(&nb_same)` 约束，精确唤醒其 UpdateSpec。
-                for (_, dir) in TRANSITION_FACE_DIRS {
-                    if let Some(nb_c) = cur.coord.offset(dir[0], dir[1], dir[2]) {
-                        let nb = LodCoord::new(cur.level, nb_c);
-                        if self.pending_spec_updates.contains(&nb) {
-                            self.transitions
-                                .mark_action_dirty(TransitionAction::UpdateSpec(nb));
-                        }
-                    }
-                }
-            }
-        }
-        true
+        self.delivery.remove_stale(lod)
     }
 
     /// 唯一写入暂存网格表的入口（网格载荷与完整 [`DeliveryKey`] 原子绑定并唤醒过渡索引）。
@@ -94,11 +43,7 @@ impl WorldStreamer {
         key: DeliveryKey,
         geometry: Arc<SurfaceGeometry>,
     ) {
-        debug_assert!(
-            (lod.level == 0) == !matches!(key, DeliveryKey::Coarse { .. }),
-            "暂存节点 DeliveryKey 变体必须与层级一致: {lod:?} vs {key:?}"
-        );
-        self.staged_meshes.insert(lod, StagedNode { geometry, key });
+        self.delivery.insert_staged(lod, key, geometry);
         self.on_mesh_staged(lod);
     }
 
@@ -125,24 +70,24 @@ impl WorldStreamer {
     }
 
     pub(in crate::streamer) fn on_mesh_staged(&mut self, lod: LodCoord) {
-        self.transitions.wake_lod(lod);
+        self.delivery.wake_lod(lod);
         if !self.is_desired(lod) || !self.is_staged_current(lod) {
-            self.transitions.mark_staged_cleanup_dirty(lod);
+            self.delivery.mark_staged_cleanup_dirty(lod);
             return;
         }
         if !self.is_delivered(lod) {
             if let Some(anc) = self.find_delivered_ancestor(lod) {
-                self.transitions
+                self.delivery
                     .mark_action_dirty(TransitionAction::Refine(anc));
             } else {
-                self.transitions
+                self.delivery
                     .mark_action_dirty(TransitionAction::Deliver(lod));
             }
         } else if self.needs_delivered_spec_update(lod) {
-            self.transitions
+            self.delivery
                 .mark_action_dirty(TransitionAction::UpdateSpec(lod));
         } else {
-            self.transitions.mark_staged_cleanup_dirty(lod);
+            self.delivery.mark_staged_cleanup_dirty(lod);
         }
     }
 
@@ -151,7 +96,7 @@ impl WorldStreamer {
             return false;
         }
         let needs = self.needs_delivered_spec_update(lod);
-        self.apply_pending_spec_update(lod, needs)
+        self.delivery.apply_pending_spec_update(lod, needs)
     }
 
     pub(in crate::streamer) fn sync_pending_spec_update_with_spec(
@@ -165,78 +110,33 @@ impl WorldStreamer {
         let needs = self.is_desired(lod)
             && self.is_delivered(lod)
             && self.delivered_spec(lod) != Some(new_spec);
-        self.apply_pending_spec_update(lod, needs)
-    }
-
-    fn apply_pending_spec_update(&mut self, lod: LodCoord, needs: bool) -> bool {
-        if needs {
-            if self.pending_spec_updates.insert(lod) {
-                self.coarsening_priorities_dirty = true;
-            }
-        } else if self.pending_spec_updates.remove(&lod) {
-            self.coarsening_priorities_dirty = true;
-            self.transitions
-                .wake_action_waiters(TransitionAction::UpdateSpec(lod));
-            if !self.empty_stale_refine_candidates.is_empty() {
-                self.transitions.empty_retire_dirty = true;
-            }
-        }
-        needs
+        self.delivery.apply_pending_spec_update(lod, needs)
     }
 
     pub(in crate::streamer) fn rebuild_pending_spec_updates_full(&mut self) {
-        let prev = std::mem::take(&mut self.pending_spec_updates);
-        for lvl in 1..=MAX_LOD_LEVEL {
-            for &coord in self.delivered[lvl as usize].keys() {
-                let lod = LodCoord::new(lvl, coord);
-                if self.needs_delivered_spec_update(lod) {
-                    self.pending_spec_updates.insert(lod);
-                }
-            }
-        }
-        for lod in prev {
-            if !self.pending_spec_updates.contains(&lod) {
-                self.transitions
-                    .wake_action_waiters(TransitionAction::UpdateSpec(lod));
-            }
-        }
-        self.coarsening_priorities_dirty = true;
+        let lod_tree = self.scheduling.lod_tree();
+        self.delivery
+            .rebuild_pending_spec_updates_full(|lod, delivered_spec| {
+                lod.level > 0
+                    && lod_tree.is_desired(lod)
+                    && delivered_spec != Some(lod_tree.transition_spec(lod))
+            });
     }
 
     pub(in crate::streamer) fn on_lod_delivered(&mut self, lod: LodCoord) {
-        if lod.level > 0 && !self.stale_ancestor_counts.is_empty() {
-            self.coarsening_priorities_dirty = true;
-        }
-        self.transitions.wake_lod(lod);
-        self.transitions
-            .wake_action_waiters(TransitionAction::Deliver(lod));
-        if !self.empty_stale_refine_candidates.is_empty() {
-            self.transitions.empty_retire_dirty = true;
-        }
+        self.delivery.on_lod_delivered(lod);
     }
 
     pub(in crate::streamer) fn on_lod_unloaded(&mut self, lod: LodCoord) {
-        self.transitions.wake_lod(lod);
-        self.transitions
-            .wake_action_waiters(TransitionAction::Refine(lod));
-        self.transitions
-            .wake_action_waiters(TransitionAction::Deliver(lod));
-        self.transitions
-            .wake_action_waiters(TransitionAction::UpdateSpec(lod));
-        if !self.empty_stale_refine_candidates.is_empty() {
-            self.transitions.empty_retire_dirty = true;
-        }
+        self.delivery.on_lod_unloaded(lod);
     }
 
     pub(in crate::streamer) fn on_lod_refresh_completed(&mut self, lod: LodCoord) {
-        if !self.empty_stale_refine_candidates.is_empty() {
-            self.transitions.empty_retire_dirty = true;
-        }
-        self.transitions.wake_lod(lod);
+        self.delivery.on_lod_refresh_completed(lod);
     }
 
     pub(in crate::streamer) fn wake_lod(&mut self, lod: LodCoord) {
-        self.transitions.wake_lod(lod);
+        self.delivery.wake_lod(lod);
     }
 
     pub(in crate::streamer) fn wake_lod_and_action(
@@ -244,37 +144,28 @@ impl WorldStreamer {
         lod: LodCoord,
         act: TransitionAction,
     ) {
-        self.transitions.wake_lod(lod);
-        self.transitions.wake_action_waiters(act);
+        self.delivery.wake_lod_and_action(lod, act);
     }
 
     pub(in crate::streamer) fn mark_staged_l0_invalidated(&mut self, coord: ChunkCoord) {
-        let lod = LodCoord::l0(coord);
-        if self.staged_meshes.contains_key(&lod) {
-            self.transitions.mark_staged_cleanup_dirty(lod);
-        }
+        self.delivery.mark_staged_l0_invalidated(coord);
     }
 
     /// 供低频全局状态变化（`force` 切面重算、`max_lod` 切换、编辑修改 `active_surface_dirty_l0` 或故障事件）
     /// 将当前活跃的过渡候选重新入队，并清空可能失效的旧等待链。
     pub(in crate::streamer) fn mark_all_transitions_dirty(&mut self) {
-        self.transitions.lod_waiters.clear();
-        self.transitions.action_waiters.clear();
-        if !self.empty_stale_refine_candidates.is_empty() {
-            self.transitions.empty_retire_dirty = true;
-        }
-        let stale_lods: Vec<LodCoord> = self.stale_delivered.iter().copied().collect();
-        for stale in stale_lods {
-            if self.is_eligible_refine(stale) {
-                self.transitions
-                    .mark_action_dirty(TransitionAction::Refine(stale));
-            } else {
-                self.transitions.mark_stale_cleanup_dirty(stale);
-            }
-        }
-        let staged_lods: Vec<LodCoord> = self.staged_meshes.keys().copied().collect();
-        for lod in staged_lods {
-            self.transitions.mark_staged_cleanup_dirty(lod);
-        }
+        let lod_tree = self.scheduling.lod_tree();
+        let max_lod = self.config.max_lod;
+        let stale_keys = self.delivery.stale_keys();
+        let eligible: std::collections::HashSet<LodCoord> = stale_keys
+            .into_iter()
+            .filter(|&stale| {
+                stale.level > 0
+                    && lod_tree.overlaps_desired_space(stale)
+                    && lod_tree.find_desired_ancestor(stale, max_lod).is_none()
+            })
+            .collect();
+        self.delivery
+            .mark_all_transitions_dirty_with(|stale| eligible.contains(&stale));
     }
 }

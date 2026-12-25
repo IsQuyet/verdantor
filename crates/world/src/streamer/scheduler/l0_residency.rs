@@ -23,7 +23,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(in crate::streamer) fn is_delivered(&self, lod: LodCoord) -> bool {
-        self.delivered[lod.level as usize].contains_key(&lod.coord)
+        self.delivery.is_delivered(lod)
     }
 
     pub(in crate::streamer) fn find_delivered_ancestor(&self, lod: LodCoord) -> Option<LodCoord> {
@@ -49,20 +49,7 @@ impl WorldStreamer {
         lod: LodCoord,
         node: DeliveredNode,
     ) -> Option<DeliveredNode> {
-        debug_assert!(
-            (lod.level == 0) == !matches!(node.key, DeliveryKey::Coarse { .. }),
-            "DeliveryKey 变体必须与 LodCoord 层级一致: {lod:?} vs {:?}",
-            node.key
-        );
-        if lod.level > 0 {
-            if node.non_empty {
-                self.empty_stale_refine_candidates.remove(&lod);
-            } else if self.stale_delivered.contains(&lod) {
-                self.empty_stale_refine_candidates.insert(lod);
-                self.transitions.empty_retire_dirty = true;
-            }
-        }
-        let prev = self.delivered[lod.level as usize].insert(lod.coord, node);
+        let prev = self.delivery.insert_delivered(lod, node);
         if prev.is_none() {
             self.on_lod_delivered(lod);
         }
@@ -73,13 +60,7 @@ impl WorldStreamer {
     }
 
     pub(in crate::streamer) fn remove_delivered(&mut self, lod: LodCoord) -> Option<DeliveredNode> {
-        if lod.level > 0 {
-            if self.pending_spec_updates.remove(&lod) {
-                self.coarsening_priorities_dirty = true;
-            }
-            self.empty_stale_refine_candidates.remove(&lod);
-        }
-        let removed = self.delivered[lod.level as usize].remove(&lod.coord);
+        let removed = self.delivery.remove_delivered(lod);
         if removed.is_some() {
             self.on_lod_unloaded(lod);
         }
@@ -254,7 +235,8 @@ impl WorldStreamer {
             .then(|| self.desired_delivery_key(LodCoord::l0(coord)));
         if matches!(target_if_desired, Some(DeliveryKey::L0Pruned { .. })) {
             let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
-            self.residency.insert_supply_if_needed(coord, data, is_clean);
+            self.residency
+                .insert_supply_if_needed(coord, data, is_clean);
             self.wake_waiting_l0_meshes_for_data(coord);
             return false;
         }
@@ -343,7 +325,8 @@ impl WorldStreamer {
         coord: ChunkCoord,
         reason: String,
     ) {
-        self.residency.mark_chunk_faulted_and_drop_cache(coord, reason);
+        self.residency
+            .mark_chunk_faulted_and_drop_cache(coord, reason);
         self.scheduling.remove_in_flight_gen(coord);
         self.scheduling.clear_priority_gen(coord);
         self.scheduling.remove_pending_gen(coord);
@@ -363,7 +346,7 @@ impl WorldStreamer {
         self.cleanup_faulted_physics_demand(coord);
         self.cancel_l0_mesh(coord);
         self.scheduling.remove_in_flight_mesh(coord);
-        self.staged_meshes.remove(&LodCoord::l0(coord));
+        self.delivery.remove_staged(LodCoord::l0(coord));
         if self.scheduling.remove_hysteresis(coord) && self.is_delivered(LodCoord::l0(coord)) {
             self.insert_stale_delivered(LodCoord::l0(coord));
         }
@@ -379,7 +362,7 @@ impl WorldStreamer {
             // 邻块因缺少故障邻居而不再拥有完整有效碰撞输入，立即清除共享槽、物理保活与碰撞体。
             self.cleanup_faulted_physics_demand(nb);
             self.scheduling.remove_in_flight_mesh(nb);
-            self.staged_meshes.remove(&LodCoord::l0(nb));
+            self.delivery.remove_staged(LodCoord::l0(nb));
             if self.is_chunk_faulted(nb) {
                 // 已被邻居故障推进版本号并清空旧暂存的已故障邻块，必须以最新版本号补回故障降级空网格，
                 // 防止同批多块故障或 poll() 前跨次先后相邻故障丢弃降级交付导致假 idle。

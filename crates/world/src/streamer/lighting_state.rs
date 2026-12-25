@@ -7,9 +7,7 @@ use std::{
 
 use voxel::{ChunkCoord, ChunkData, VdbVolume};
 
-use super::{
-    DEFAULT_INTERACTIVE_LIGHT_BUDGET, LIGHT_MICRO_BATCH_SEEDS, WorldEvent, distance_sq,
-};
+use super::{DEFAULT_INTERACTIVE_LIGHT_BUDGET, LIGHT_MICRO_BATCH_SEEDS, WorldEvent, distance_sq};
 use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod_overlay::LodOverlay,
@@ -364,8 +362,9 @@ impl LightingScheduler {
 
         // 交互期按距焦点从近到远消费，并以墙钟微批时间预算限流（每帧至少消化 1 批保证前向推进）。
         let mut seen = HashSet::with_capacity(self.pending_light_dirty.len());
-        self.pending_light_dirty
-            .retain(|c| (chunks.contains_key(c) || self.light.has_column_below(*c)) && seen.insert(*c));
+        self.pending_light_dirty.retain(|c| {
+            (chunks.contains_key(c) || self.light.has_column_below(*c)) && seen.insert(*c)
+        });
         if self.pending_light_dirty.is_empty() {
             return Vec::new();
         }

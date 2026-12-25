@@ -192,7 +192,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
             streamer.scheduling.lod_tree().desired_l0().is_empty(),
             "+4000m 纯空高空不得强拆多余 L0 块"
         );
-        assert!(streamer.delivered[0].is_empty());
+        assert!(streamer.delivery.delivered_bucket(0).is_empty());
         assert!(streamer.residency.chunks_is_empty());
     }
     assert_eq!(
@@ -229,9 +229,9 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
         "+4000m 纯空首砖必须在当帧 poll() 结算返回非空 L0 网格"
     );
     assert!(streamer.is_delivered(sky_lod));
-    assert!(!streamer.staged_meshes.contains_key(&sky_lod));
+    assert!(!streamer.delivery.staged_contains(sky_lod));
     assert!(streamer.find_delivered_ancestor(sky_lod).is_none());
-    assert!(streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.stale_is_empty());
 
     let hit_brick = streamer.raycast_aim([2.25, 4_006.0, 2.25], [0.0, -1.0, 0.0], 8.0);
     assert_eq!(hit_brick.readiness, AabbCollisionReadiness::Ready);
@@ -245,7 +245,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
     );
     ev.clear();
     streamer.wait_until_idle(&mut ev);
-    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
 
     // 3. -1000m 深岩闲置与移动：零多余视觉 L0 块，步行/瞄准按需物理收敛且不冻结，首格编辑当帧交付。
     let deep_view = LodViewParams {
@@ -268,7 +268,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
             streamer.scheduling.lod_tree().desired_l0().is_empty(),
             "-1000m 深岩闲置/移动不得强拆多余 L0 块"
         );
-        assert!(streamer.delivered[0].is_empty());
+        assert!(streamer.delivery.delivered_bucket(0).is_empty());
     }
     let _ = streamer.prepare_walk_collision_aabb([7.6, -1_001.0, 7.6], [8.4, -999.0, 8.4]);
     ev.clear();
@@ -307,8 +307,8 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
         "-1000m 深岩首格编辑同样必须在当帧 poll() 结算交付非空 L0 网格"
     );
     assert!(streamer.is_delivered(deep_lod));
-    assert!(!streamer.staged_meshes.contains_key(&deep_lod));
-    assert!(streamer.stale_delivered.is_empty());
+    assert!(!streamer.delivery.staged_contains(deep_lod));
+    assert!(streamer.delivery.stale_is_empty());
 }
 
 #[test]
@@ -370,7 +370,7 @@ fn cleared_high_altitude_many_dirty_chunks_first_brick_delivers_in_single_frame(
     assert_eq!(streamer.residency.persisted_dirty_len(), 270);
     assert!(streamer.residency.active_dirty_is_empty());
     assert!(streamer.scheduling.lod_tree().desired_l0().is_empty());
-    assert!(streamer.delivered[0].is_empty());
+    assert!(streamer.delivery.delivered_bucket(0).is_empty());
 
     let target_c0 = ChunkCoord::new(0, 250, 0);
     let target_lod = LodCoord::l0(target_c0);
@@ -394,13 +394,13 @@ fn cleared_high_altitude_many_dirty_chunks_first_brick_delivers_in_single_frame(
         "已清空高空 270 历史脏块后放首砖必须在当帧 poll() 交付，不得滞留或被粗节点上限截断"
     );
     assert!(streamer.is_delivered(target_lod));
-    assert!(!streamer.staged_meshes.contains_key(&target_lod));
-    assert!(streamer.stale_delivered.is_empty());
+    assert!(!streamer.delivery.staged_contains(target_lod));
+    assert!(streamer.delivery.stale_is_empty());
     assert!(streamer.find_delivered_ancestor(target_lod).is_none());
 
     ev.clear();
     streamer.wait_until_idle(&mut ev);
-    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
     streamer.shutdown_discard();
     drop(storage);
 }
@@ -448,14 +448,14 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         let outcome = streamer.edit_block([63, 500 * 32 + 4, 4], brick);
         assert_eq!(outcome.modified_voxels, 1);
         assert!(
-            streamer.stale_delivered.contains(&anc) && streamer.is_delivered(anc),
+            streamer.delivery.is_stale(anc) && streamer.is_delivered(anc),
             "共享面权威非无表面时，空祖先 anc 严禁提前退场"
         );
         assert!(
             streamer.needs_delivered_spec_update(nb_face),
             "共享面存在权威表面时，nb_face 必须等待 spec 更新"
         );
-        assert!(streamer.staged_meshes.contains_key(&target_lod));
+        assert!(streamer.delivery.staged_contains(target_lod));
 
         ev.clear();
         streamer.wait_until_idle(&mut ev);
@@ -470,7 +470,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
             }),
             "保守等待收敛时必须经同一原子 MeshSwap 同步卸载 anc、安装 target_lod 并更新 nb_face"
         );
-        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+        assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
     }
 
     // 子场景 B：仅共享棱角（neighbor_faces 变化）的非空接缝，空祖先禁止退场并保守走原子换挡。
@@ -512,10 +512,10 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         let outcome = streamer.edit_block([63, 500 * 32 + 4, 63], brick);
         assert_eq!(outcome.modified_voxels, 1);
         assert!(
-            streamer.stale_delivered.contains(&anc) && streamer.is_delivered(anc),
+            streamer.delivery.is_stale(anc) && streamer.is_delivered(anc),
             "棱角接缝非无表面时，空祖先 anc 禁止退场"
         );
-        assert!(streamer.staged_meshes.contains_key(&target_lod));
+        assert!(streamer.delivery.staged_contains(target_lod));
 
         ev.clear();
         streamer.wait_until_idle(&mut ev);
@@ -525,7 +525,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
             0,
             "原子换挡收敛后 nb_diag 必须更新共享棱角 neighbor_faces"
         );
-        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+        assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
     }
 
     // 子场景 C：旧非空粗祖先内直接编辑，严禁提前退场，保守走异步原子换挡等待。
@@ -565,22 +565,22 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
             ..far_view
         };
         streamer.reconcile_view_inner(near_view, true, false);
-        assert!(streamer.stale_delivered.contains(&anc) && streamer.is_delivered(anc));
+        assert!(streamer.delivery.is_stale(anc) && streamer.is_delivered(anc));
 
         let target_c0 = ChunkCoord::new(2, 500, 0);
         let target_lod = LodCoord::l0(target_c0);
         let outcome = streamer.edit_block([64 + 12, 500 * 32 + 12, 12], brick);
         assert_eq!(outcome.modified_voxels, 1);
         assert!(
-            streamer.is_delivered(anc) && streamer.stale_delivered.contains(&anc),
+            streamer.is_delivered(anc) && streamer.delivery.is_stale(anc),
             "旧非空粗祖先绝不可提前退场造成画面空洞"
         );
-        assert!(streamer.staged_meshes.contains_key(&target_lod));
+        assert!(streamer.delivery.staged_contains(target_lod));
 
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert!(streamer.is_delivered(target_lod) && !streamer.is_delivered(anc));
-        assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+        assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
     }
 }
 
@@ -684,7 +684,7 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
         last_b_non_empty,
         "流式事件流中 B 最终交付给渲染层的网格必须非空"
     );
-    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
 }
 
 #[test]
@@ -799,7 +799,7 @@ fn clearing_non_empty_cross_boundary_seam_under_single_slot_swaps_atomically() {
     assert!(streamer.is_delivered(nb_b) && !streamer.delivered_non_empty(nb_b));
     assert_eq!(streamer.delivered_spec(nb_b), Some(TransitionSpec::NONE));
     assert!(!streamer.residency.lod_overlay().has_refresh(nb_b));
-    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
 }
 
 #[test]
@@ -877,7 +877,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     streamer.update_view(split_b_view);
     assert!(!streamer.is_desired(nb_b));
     assert!(
-        streamer.is_delivered(nb_b) && streamer.stale_delivered.contains(&nb_b),
+        streamer.is_delivered(nb_b) && streamer.delivery.is_stale(nb_b),
         "前置条件：派发暂停时 B 离开 desired 但仍停留在屏上"
     );
     assert!(
@@ -973,7 +973,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
         final_max_x >= 22.0,
         "最终交付 B 几何必须实际包含第二块砖 (108,16016,16)（局部粗坐标 X>=22），实测 max_x={final_max_x}"
     );
-    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
 }
 
 #[test]
@@ -1016,7 +1016,7 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
     streamer.set_max_lod(0);
     assert!(!streamer.is_desired(nb_b));
     assert!(
-        streamer.is_delivered(nb_b) && streamer.stale_delivered.contains(&nb_b),
+        streamer.is_delivered(nb_b) && streamer.delivery.is_stale(nb_b),
         "前置条件：临时降档且暂停派发时旧非空 B 必须仍停留在屏上"
     );
 
@@ -1094,7 +1094,7 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
         final_max_x >= 22.0,
         "最终交付 B 必须实际包含降档期间写入的第二块砖 (108,16016,16)（X>=22），实测 max_x={final_max_x}"
     );
-    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
 }
 
 #[test]
@@ -1187,12 +1187,12 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
     };
     streamer.update_view(split_view);
     assert!(streamer.is_desired(nb_b) && streamer.needs_delivered_spec_update(nb_b));
-    assert!(streamer.stale_delivered.contains(&anc_a) && streamer.is_delivered(anc_a));
+    assert!(streamer.delivery.is_stale(anc_a) && streamer.is_delivered(anc_a));
 
     ev.clear();
     streamer.poll(&mut ev);
     assert!(
-        streamer.is_delivered(anc_a) && streamer.stale_delivered.contains(&anc_a),
+        streamer.is_delivered(anc_a) && streamer.delivery.is_stale(anc_a),
         "邻块 B 含活跃脏块时，空祖先 A 严禁仅凭 delivered_non_empty==false 提前退场"
     );
     assert!(
@@ -1245,7 +1245,7 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
         }),
         "A 尚未就绪时严禁单边释放 UpdateSpec(B) 产生半边接缝"
     );
-    assert!(streamer.is_delivered(anc_a) && streamer.staged_meshes.contains_key(&nb_b));
+    assert!(streamer.is_delivered(anc_a) && streamer.delivery.staged_contains(nb_b));
 
     // 解冻等待收敛：A 卸载与非空 B 更新必须落在同一笔原子 MeshSwap 中。
     streamer.set_in_flight_limits(8, 8);
@@ -1263,7 +1263,7 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
     );
     assert!(streamer.delivered_non_empty(nb_b));
     assert_eq!(streamer.delivered_spec(nb_b), Some(new_b_spec));
-    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
 }
 
 #[test]
@@ -1324,8 +1324,8 @@ fn physics_retained_coarsening_l0_undo_does_not_emit_standalone_mesh_ready() {
         !streamer.collider().contains(seam_l0.coord),
         "物理碰撞体应随同步撤销立即移除空几何"
     );
-    assert!(!streamer.staged_meshes.contains_key(&seam_l0));
-    assert!(streamer.is_delivered(seam_l0) && streamer.stale_delivered.contains(&seam_l0));
+    assert!(!streamer.delivery.staged_contains(seam_l0));
+    assert!(streamer.is_delivered(seam_l0) && streamer.delivery.is_stale(seam_l0));
 
     ev.clear();
     streamer.poll(&mut ev);
@@ -1340,7 +1340,7 @@ fn physics_retained_coarsening_l0_undo_does_not_emit_standalone_mesh_ready() {
         }),
         "纯物理保活待粗化 L0 撤销期间严禁发出单边 MeshReady/MeshUnloaded 撕裂粗化换挡"
     );
-    assert!(streamer.is_delivered(seam_l0) && streamer.stale_delivered.contains(&seam_l0));
+    assert!(streamer.is_delivered(seam_l0) && streamer.delivery.is_stale(seam_l0));
     assert!(streamer.delivered_non_empty(nb_b));
 
     // 恢复单构网槽等待收敛：A 粗化卸载旧 seam_l0 与 B 清空过渡面必须落在同一原子 MeshSwap。
@@ -1359,5 +1359,5 @@ fn physics_retained_coarsening_l0_undo_does_not_emit_standalone_mesh_ready() {
         "解冻收敛后必须经同一笔原子 MeshSwap 卸载 seam_l0、安装 A 并清空 B"
     );
     streamer.release_l0_collision(seam_l0.coord);
-    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+    assert!(streamer.delivery.staged_is_empty() && streamer.delivery.stale_is_empty());
 }

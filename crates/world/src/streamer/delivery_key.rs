@@ -175,7 +175,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(in crate::streamer) fn delivered_node(&self, lod: LodCoord) -> Option<DeliveredNode> {
-        self.delivered[lod.level as usize].get(&lod.coord).copied()
+        self.delivery.delivered_node(lod)
     }
 
     #[inline]
@@ -203,7 +203,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(in crate::streamer) fn staged_key(&self, lod: LodCoord) -> Option<DeliveryKey> {
-        self.staged_meshes.get(&lod).map(|s| s.key)
+        self.delivery.staged_key(lod)
     }
 
     #[inline]
@@ -298,23 +298,12 @@ impl WorldStreamer {
         lod: LodCoord,
         desired_mode: TerrainFieldMode,
     ) -> bool {
-        debug_assert!(lod.level > 0);
-        if let Some(node) = self.delivered[lod.level as usize].get_mut(&lod.coord) {
-            node.key = node.key.with_coarse_field_mode(desired_mode);
-        }
-        let mut staged_promoted = false;
-        if let Some(staged) = self.staged_meshes.get_mut(&lod)
-            && staged.key.field_mode() != desired_mode
-        {
-            staged.key = staged.key.with_coarse_field_mode(desired_mode);
-            staged_promoted = true;
-        }
-        staged_promoted
+        self.delivery.promote_coarse_field_mode(lod, desired_mode)
     }
 
     #[inline]
     pub(in crate::streamer) fn remove_staged_and_release_l0(&mut self, lod: LodCoord) {
-        if self.staged_meshes.remove(&lod).is_some() && lod.level == 0 {
+        if self.delivery.remove_staged(lod).is_some() && lod.level == 0 {
             self.release_visual_l0_geometry(lod.coord);
         }
     }
@@ -323,14 +312,6 @@ impl WorldStreamer {
     pub(in crate::streamer) fn delivered_coarse_specs(
         &self,
     ) -> std::collections::HashMap<LodCoord, TransitionSpec> {
-        let mut out = std::collections::HashMap::new();
-        for (lvl, map) in self.delivered.iter().enumerate().skip(1) {
-            for (&coord, node) in map {
-                if let Some(spec) = node.key.coarse_spec() {
-                    out.insert(LodCoord::new(lvl as u8, coord), spec);
-                }
-            }
-        }
-        out
+        self.delivery.delivered_coarse_specs()
     }
 }
