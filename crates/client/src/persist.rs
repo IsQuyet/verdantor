@@ -132,12 +132,20 @@ impl Drop for TempWorldDir {
 const AUTOSAVE_INTERVAL_SECS: f32 = 30.0;
 const AUTOSAVE_DIRTY_THRESHOLD: usize = 128;
 
+struct PendingAutosave {
+    expected_seq: u64,
+    profile_rev: u64,
+    pose: Option<([f32; 3], [f32; 2], bool)>,
+}
+
 #[derive(Resource)]
 struct PersistExitGuard {
     flushed: bool,
     last_storage_ptr: Option<usize>,
-    profile_dirty: bool,
+    profile_rev: u64,
+    saved_profile_rev: u64,
     last_pose: Option<([f32; 3], [f32; 2], bool)>,
+    pending_autosave: Option<PendingAutosave>,
     autosave_timer: Timer,
 }
 
@@ -146,10 +154,28 @@ impl Default for PersistExitGuard {
         Self {
             flushed: false,
             last_storage_ptr: None,
-            profile_dirty: false,
+            profile_rev: 0,
+            saved_profile_rev: 0,
             last_pose: None,
+            pending_autosave: None,
             autosave_timer: Timer::from_seconds(AUTOSAVE_INTERVAL_SECS, TimerMode::Repeating),
         }
+    }
+}
+
+impl PersistExitGuard {
+    fn reset_tracking(&mut self, storage_ptr: Option<usize>) {
+        self.last_storage_ptr = storage_ptr;
+        self.profile_rev = 0;
+        self.saved_profile_rev = 0;
+        self.last_pose = None;
+        self.pending_autosave = None;
+        self.autosave_timer.reset();
+    }
+
+    #[inline]
+    fn has_dirty_profile(&self) -> bool {
+        self.profile_rev != self.saved_profile_rev
     }
 }
 
@@ -181,42 +207,51 @@ fn autosave_world_checkpoint(
     mut guard: ResMut<PersistExitGuard>,
 ) {
     let Some(streamer) = streamer_host.streamer.as_mut() else {
-        guard.last_storage_ptr = None;
-        guard.profile_dirty = false;
-        guard.last_pose = None;
-        guard.autosave_timer.reset();
+        guard.reset_tracking(None);
         return;
     };
     streamer.poll_checkpoint();
     let Some(storage) = streamer.storage() else {
-        guard.last_storage_ptr = None;
-        guard.profile_dirty = false;
-        guard.last_pose = None;
-        guard.autosave_timer.reset();
+        guard.reset_tracking(None);
         return;
     };
     let ptr = Arc::as_ptr(storage) as usize;
     if guard.last_storage_ptr != Some(ptr) {
-        guard.last_storage_ptr = Some(ptr);
-        guard.profile_dirty = false;
-        guard.last_pose = None;
-        guard.autosave_timer.reset();
+        guard.reset_tracking(Some(ptr));
     }
+
+    // 使用单调回执序号对账，确保即使 poll_with_budget 已提前收割回执，也不会漏掉或误判自动保存结果。
+    let (completed_seq, completed_ok) = streamer.last_checkpoint_outcome();
+    if let Some(pending) = guard.pending_autosave.as_ref()
+        && completed_seq >= pending.expected_seq
+    {
+        let pending_seq = pending.expected_seq;
+        let pending_profile_rev = pending.profile_rev;
+        let pending_pose = pending.pose;
+        guard.pending_autosave = None;
+        if completed_seq == pending_seq && completed_ok {
+            guard.saved_profile_rev = pending_profile_rev;
+            guard.last_pose = pending_pose;
+        }
+    }
+
     if let Some(sync) = sync.as_deref_mut()
         && sync.sync_storage_status(streamer)
     {
-        guard.profile_dirty = false;
+        guard.pending_autosave = None;
+        guard.saved_profile_rev = guard.profile_rev;
         return;
     }
     if storage.is_fatal() {
-        guard.profile_dirty = false;
+        guard.pending_autosave = None;
+        guard.saved_profile_rev = guard.profile_rev;
         return;
     }
 
     if let Some(inv) = ctx.inventory.as_ref()
         && inv.is_changed()
     {
-        guard.profile_dirty = true;
+        guard.profile_rev = guard.profile_rev.wrapping_add(1);
     }
 
     let dirty_chunks = streamer.pending_dirty_chunks();
@@ -232,18 +267,26 @@ fn autosave_world_checkpoint(
     let pose_changed = cur_pose.is_some() && cur_pose != guard.last_pose;
 
     guard.autosave_timer.tick(ctx.time.delta());
+    if guard.pending_autosave.is_some() {
+        return;
+    }
     let hit_threshold = dirty_chunks >= AUTOSAVE_DIRTY_THRESHOLD;
     let timer_due = guard.autosave_timer.just_finished()
-        && (dirty_chunks > 0 || guard.profile_dirty || pose_changed);
+        && (dirty_chunks > 0 || guard.has_dirty_profile() || pose_changed);
     if !hit_threshold && !timer_due {
         return;
     }
 
     let meta = updated_meta.unwrap_or_else(|| storage.meta());
     let profile = ctx.inventory.as_deref().map(|inv| &inv.profile);
+    let target_profile_rev = guard.profile_rev;
     if streamer.try_submit_checkpoint(meta, profile) {
-        guard.profile_dirty = false;
-        guard.last_pose = cur_pose;
+        // 投递瞬间不推进 saved_profile_rev 与 last_pose；仅在确认成功回执后提交已保存状态。
+        guard.pending_autosave = Some(PendingAutosave {
+            expected_seq: completed_seq.wrapping_add(1),
+            profile_rev: target_profile_rev,
+            pose: cur_pose,
+        });
         guard.autosave_timer.reset();
     }
 }
@@ -706,9 +749,8 @@ uv_scale = 1.0
         ));
         assert!(profile.dock.select(2));
 
-        // Inject a real write failure on `world.meta.tmp`.
-        let barrier = world_dir.path().join("world.meta.tmp");
-        fs::create_dir_all(&barrier).expect("create barrier dir");
+        // Inject a pre-commit failure via non-finite yaw so WorldMeta::encode fails before redb commit.
+        cam_state.yaw = f32::NAN;
 
         let err = save_active_world(
             &mut streamer,
@@ -717,7 +759,7 @@ uv_scale = 1.0
             Some(&cam_tf),
             Some(&profile),
         )
-        .expect_err("write barrier must cause save_active_world to fail");
+        .expect_err("non-finite meta must cause save_active_world to fail");
         assert!(
             err.contains("Failed to save world state"),
             "unexpected error message: {err}"
@@ -728,8 +770,8 @@ uv_scale = 1.0
         let lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
         assert_eq!(streamer.chunk(cc).unwrap().get(lp.index()).block, brick);
 
-        // Remove barrier and retry save.
-        fs::remove_dir(&barrier).expect("remove barrier dir");
+        // Restore valid yaw and retry save.
+        cam_state.yaw = 0.91;
         save_active_world(
             &mut streamer,
             &cam_state,
@@ -790,9 +832,6 @@ uv_scale = 1.0
         let mut ev = Vec::new();
         streamer.wait_until_idle(&mut ev);
 
-        let barrier = world_dir.path().join("world.meta.tmp");
-        fs::create_dir_all(&barrier).expect("create world.meta.tmp barrier");
-
         let mut cam_state = CameraState::new(true);
         cam_state.yaw = 1.45;
         cam_state.pitch = -0.35;
@@ -815,20 +854,24 @@ uv_scale = 1.0
         assert_eq!(streamer.pending_dirty_chunks(), 1);
         assert_eq!(storage_ref.saved_chunk_count(), 0);
 
+        // Inject pre-commit failure via non-finite yaw so commit is rolled back before redb write.
+        let mut bad_cam_state = CameraState::new(true);
+        bad_cam_state.yaw = f32::NAN;
+        bad_cam_state.pitch = cam_state.pitch;
+        bad_cam_state.anchor = cam_state.anchor;
         let err = save_and_shutdown_streamer(
             streamer,
-            &cam_state,
+            &bad_cam_state,
             &player,
             Some(&cam_tf),
             Some(&profile),
         )
-        .expect_err("world.meta barrier must roll back atomic save and report error");
+        .expect_err("non-finite meta must roll back atomic save and report error");
         assert!(
             err.contains("Failed to save world state"),
             "unexpected error: {err}"
         );
 
-        fs::remove_dir(&barrier).expect("remove barrier");
         assert!(!world_dir.path().join("player.toml").exists());
 
         let (reopened, restored_meta, bound_reopen) =
@@ -890,6 +933,191 @@ uv_scale = 1.0
             profile
         );
         verified.flush_and_shutdown().expect("shutdown verified");
+    }
+
+    #[test]
+    fn autosave_advances_profile_and_pose_only_after_checkpoint_succeeds() {
+        let world_dir = TempWorldDir::prepare().expect("temp world dir");
+        let base_reg = ContentRegistry::builtin_core();
+        let (storage, initial_meta, bound) =
+            create_world_storage(world_dir.path(), TerrainConfig::default().seed, base_reg)
+                .expect("create");
+        let generator = TerrainGenerator::from_registry(
+            TerrainConfig {
+                seed: initial_meta.seed,
+                ..TerrainConfig::default()
+            },
+            &bound,
+        )
+        .unwrap();
+        let streamer = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_lod: 0,
+                ..StreamerConfig::default()
+            },
+            Arc::clone(&storage),
+        );
+
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.insert_resource(PersistExitGuard::default());
+        let mut cam_state = CameraState::new(true);
+        cam_state.yaw = 0.25;
+        cam_state.pitch = -0.1;
+        app.insert_resource(cam_state);
+        app.insert_resource(PlayerState::default());
+        let mut inv = PlayerInventory::default();
+        assert_eq!(inv.profile.inventory.add_item("core:brick", 2, &bound), 0);
+        app.insert_resource(inv);
+        let cam_entity = app
+            .world_mut()
+            .spawn((FlyCamera, Transform::from_xyz(4.0, 20.0, 4.0)))
+            .id();
+        app.insert_non_send(StreamerHost::from_streamer(streamer));
+        app.add_systems(Update, autosave_world_checkpoint);
+
+        // 1. 首次自动保存失败（非有限位置）：投递瞬间与失败回执后均不得清零脏位或推进 last_pose。
+        app.world_mut()
+            .get_mut::<Transform>(cam_entity)
+            .unwrap()
+            .translation
+            .y = f32::NAN;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(
+                AUTOSAVE_INTERVAL_SECS + 0.1,
+            ));
+        app.update();
+        {
+            let guard = app.world().resource::<PersistExitGuard>();
+            assert!(guard.pending_autosave.is_some());
+            assert!(guard.has_dirty_profile(), "投递瞬间不得提前清除背包脏状态");
+            assert!(guard.last_pose.is_none(), "投递瞬间不得提前推进位姿快照");
+        }
+        while app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .storage()
+            .unwrap()
+            .has_in_flight_checkpoint()
+        {
+            std::thread::yield_now();
+            app.world_mut()
+                .non_send_mut::<StreamerHost>()
+                .streamer
+                .as_mut()
+                .unwrap()
+                .poll_checkpoint();
+        }
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(0.1));
+        app.update();
+        {
+            let guard = app.world().resource::<PersistExitGuard>();
+            assert!(guard.pending_autosave.is_none());
+            assert!(
+                guard.has_dirty_profile(),
+                "后台失败后必须保留背包脏状态以便重试"
+            );
+            assert!(guard.last_pose.is_none(), "后台失败后不得推进位姿快照");
+        }
+
+        // 2. 恢复有效位姿并到达下一次自动保存周期：重试提交，仅在成功回执后推进状态并停止重复提交。
+        let saved_tf = Transform::from_xyz(4.0, 20.0, 4.0);
+        *app.world_mut().get_mut::<Transform>(cam_entity).unwrap() = saved_tf;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(
+                AUTOSAVE_INTERVAL_SECS + 0.1,
+            ));
+        app.update();
+        assert!(
+            app.world()
+                .resource::<PersistExitGuard>()
+                .has_dirty_profile(),
+            "重试投递瞬间仍不得提前清除脏状态"
+        );
+        while app
+            .world()
+            .resource::<PersistExitGuard>()
+            .pending_autosave
+            .is_some()
+        {
+            std::thread::yield_now();
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.05));
+            app.update();
+        }
+        let seq_after_success = app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .last_checkpoint_outcome()
+            .0;
+        {
+            let guard = app.world().resource::<PersistExitGuard>();
+            assert!(
+                !guard.has_dirty_profile(),
+                "确认成功回执后必须推进背包已保存修订"
+            );
+            assert_eq!(
+                guard.last_pose,
+                Some(([4.0, 20.0, 4.0], [0.25, -0.1], false))
+            );
+        }
+
+        // 3. 无新改动再过一个周期：不得重复发起检查点。
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(
+                AUTOSAVE_INTERVAL_SECS + 0.1,
+            ));
+        app.update();
+        assert!(
+            app.world()
+                .resource::<PersistExitGuard>()
+                .pending_autosave
+                .is_none()
+        );
+        assert_eq!(
+            app.world()
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .last_checkpoint_outcome()
+                .0,
+            seq_after_success
+        );
+
+        let streamer = app
+            .world_mut()
+            .non_send_mut::<StreamerHost>()
+            .streamer
+            .take()
+            .unwrap();
+        streamer.shutdown().unwrap();
+        let (reopened, reopened_meta, bound_reopen) =
+            open_world_storage(world_dir.path(), base_reg).unwrap();
+        assert_eq!(reopened_meta.player_pos, [4.0, 20.0, 4.0]);
+        assert_eq!(
+            reopened
+                .load_player_profile(&bound_reopen)
+                .unwrap()
+                .inventory
+                .instances()[0]
+                .count,
+            2
+        );
+        reopened.flush_and_shutdown().unwrap();
     }
 
     #[test]

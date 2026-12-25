@@ -2571,9 +2571,15 @@ mod tests {
             GameMode::Paused
         );
 
-        // Inject real write failure on `world.meta.tmp` so Phase 1 atomic snapshot fails.
-        let barrier = world_dir.join("world.meta.tmp");
-        fs::create_dir_all(&barrier).expect("create world.meta.tmp barrier");
+        // Inject a pre-commit failure via non-finite camera position so Phase 1 atomic snapshot fails.
+        let orig_y = {
+            let world = app.world_mut();
+            let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+            let mut tf = cam_q.single_mut(world).expect("single FlyCamera");
+            let y = tf.translation.y;
+            tf.translation.y = f32::NAN;
+            y
+        };
 
         click_menu(&mut app, MenuAction::SaveAndTitle);
 
@@ -2640,8 +2646,16 @@ mod tests {
             assert_eq!(save_title_vis, Display::None);
         }
 
-        // Remove barrier and click Retry Save -> Phase 1 + Phase 2 succeed cleanly.
-        fs::remove_dir(&barrier).expect("remove barrier");
+        // Restore valid camera position and click Retry Save -> Phase 1 + Phase 2 succeed cleanly.
+        {
+            let world = app.world_mut();
+            let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+            cam_q
+                .single_mut(world)
+                .expect("single FlyCamera")
+                .translation
+                .y = orig_y;
+        }
         click_menu(&mut app, MenuAction::RetrySave);
 
         {
@@ -2700,7 +2714,6 @@ mod tests {
         click_title(&mut app, TitleAction::CreateAndPlay);
         step_until_world_settled(&mut app);
 
-        let world_dir = guard.0.join("world-1");
         let initial_yaw = app.world().resource::<CameraState>().yaw;
         {
             let world = app.world_mut();
@@ -2712,9 +2725,16 @@ mod tests {
 
         press_key(&mut app, KeyCode::Escape);
 
-        // Inject real write failure on `world.meta.tmp` before Save & Title.
-        let barrier = world_dir.join("world.meta.tmp");
-        fs::create_dir_all(&barrier).expect("create world.meta.tmp barrier");
+        // Inject a pre-commit failure via non-finite camera position before Save & Title.
+        {
+            let world = app.world_mut();
+            let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+            cam_q
+                .single_mut(world)
+                .expect("single FlyCamera")
+                .translation
+                .y = f32::NAN;
+        }
 
         click_menu(&mut app, MenuAction::SaveAndTitle);
         assert_eq!(
@@ -2756,8 +2776,7 @@ mod tests {
             );
         }
 
-        // Remove barrier and reopen world -> discarded yaw and inventory were not saved.
-        fs::remove_dir(&barrier).expect("remove barrier");
+        // Reopen world -> discarded yaw and inventory were not saved.
         click_title(&mut app, TitleAction::PlayRow(0));
         step_until_world_settled(&mut app);
         assert!((app.world().resource::<CameraState>().yaw - initial_yaw).abs() < 1e-5);
