@@ -1998,3 +1998,229 @@ fn concurrent_fault_at_enqueue_gate_rejects_whole_batch_without_ok_or_revert() {
         streamer.shutdown_discard();
     }
 }
+
+#[test]
+fn unreconciled_async_batch_drop_never_evicts_healthy_sibling_back_to_old_disk_a() {
+    let reg = ContentRegistry::builtin_core();
+    let brick = reg.block_id_by_name("core:brick").unwrap();
+    let wood = reg.block_id_by_name("core:wood").unwrap();
+    let stone = reg.block_id_by_name("core:stone").unwrap();
+    let wood_sample = VoxelSample {
+        block: wood,
+        ..VoxelSample::AIR
+    };
+    let stone_sample = VoxelSample {
+        block: stone,
+        ..VoxelSample::AIR
+    };
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let x_cc = ChunkCoord::new(0, 0, 0);
+    let y_cc = ChunkCoord::new(1, 0, 0);
+    let z_cc = ChunkCoord::new(2, 0, 0);
+    let vox_x = WorldVoxel::new(4, 24, 4);
+    let vox_y = WorldVoxel::new(36, 24, 4);
+    let vox_z = WorldVoxel::new(68, 24, 4);
+
+    let seed_corrupt_x_world = |tag: &str| {
+        let dir = TempWorldDir::new(tag);
+        let (x_chunk, y_chunk, z_chunk) = {
+            let s1 = Arc::new(
+                WorldStorage::create_new(
+                    dir.path(),
+                    crate::WorldMeta::with_seed(generator.config().seed),
+                )
+                .expect("create storage"),
+            );
+            let mut st1 = WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&s1));
+            st1.update_focus(y_cc, 1);
+            let _ = wait_idle(&mut st1);
+            assert_eq!(
+                st1.edit_block([vox_x.x, vox_x.y, vox_x.z], brick)
+                    .modified_voxels,
+                1
+            );
+            assert_eq!(
+                st1.edit_block([vox_y.x, vox_y.y, vox_y.z], brick)
+                    .modified_voxels,
+                1
+            );
+            assert_eq!(
+                st1.edit_block([vox_z.x, vox_z.y, vox_z.z], brick)
+                    .modified_voxels,
+                1
+            );
+            st1.flush_storage().expect("flush version A");
+            let xc = st1.sample_chunk(x_cc).unwrap();
+            let yc = st1.sample_chunk(y_cc).unwrap();
+            let zc = st1.sample_chunk(z_cc).unwrap();
+            st1.shutdown().expect("shutdown s1");
+            (xc, yc, zc)
+        };
+        crate::storage::inject_corrupt_chunk_record_for_test(
+            dir.path(),
+            x_cc,
+            b"VDCK_CORRUPT_ASYNC_UNRECONCILED_X",
+        );
+        let storage = Arc::new(WorldStorage::open_existing(dir.path()).expect("reopen"));
+        let mut streamer = WorldStreamer::with_storage(
+            generator,
+            StreamerConfig {
+                max_lod: 1,
+                unload_hysteresis: 0,
+                ..m1_config(16, 1)
+            },
+            Arc::clone(&storage),
+        );
+        streamer.insert_chunk(x_cc, Arc::new(x_chunk));
+        streamer.insert_chunk(y_cc, Arc::new(y_chunk));
+        streamer.insert_chunk(z_cc, Arc::new(z_chunk));
+        // 让 X/Y/Z 纳入 lod_tree 期望集，确保后续移远视角真实触发 remove_chunk(Y) 路径。
+        streamer.update_focus(y_cc, 1);
+        assert!(!streamer.is_chunk_faulted(x_cc));
+        assert!(storage.is_chunk_persisted_clean(y_cc));
+        (dir, storage, streamer)
+    };
+
+    // 1. 整批原子中止路径（atomic_aborted && !paired_atomic_abort）：
+    //    无事务批量写入 (X, Y) 在入队期通过，后台落盘验盘发现 X 损坏并整批丢弃记录 Unreconciled。
+    {
+        let (_dir, storage, mut streamer) = seed_corrupt_x_world("async_unreconciled_abort");
+        let (out, _undo) = streamer
+            .commit_vdb_edits(&[(vox_x, wood_sample), (vox_y, wood_sample)])
+            .expect("enqueue succeeds before background disk verify");
+        assert_eq!(out.modified_voxels, 2);
+
+        let flush_err = streamer
+            .flush_storage()
+            .expect_err("background verify must reject corrupt X batch");
+        assert_eq!(flush_err.kind(), std::io::ErrorKind::InvalidData);
+        // 即便二次 flush 消费并清空 last_error，Y 仍不得被误判为已干净落盘。
+        storage
+            .flush()
+            .expect("subsequent flush returns Ok after last_error drained");
+        assert!(!storage.is_poisoned());
+        assert_eq!(storage.pending_dirty_count(), 0);
+        assert!(
+            !storage.is_chunk_persisted_clean(y_cc),
+            "dropped sibling Y must never be reported persisted clean"
+        );
+        // 对照前提：盘上 Y 仍为旧版 A (brick)。
+        assert_eq!(
+            storage
+                .load_chunk(y_cc)
+                .unwrap()
+                .unwrap()
+                .get(LocalPos::from_world_voxel(vox_y.x, vox_y.y, vox_y.z).index())
+                .block,
+            brick
+        );
+
+        // 移远并显式冷淘汰，再折返点查：内存新版 B (wood) 必须原样保留而绝不退回旧盘 A。
+        streamer.update_focus(ChunkCoord::new(40, 0, 40), 1);
+        let _ = wait_idle(&mut streamer);
+        streamer
+            .lod_overlay
+            .evict_persisted_cold(&streamer.chunks, &storage);
+        streamer.evict_persisted_cold_vdb();
+        assert!(!streamer.chunks.contains_key(&y_cc));
+        assert!(streamer.vdb_present.contains(&y_cc));
+        assert!(streamer.vdb_cold_retained.contains(&y_cc));
+        assert_eq!(
+            streamer
+                .lod_overlay
+                .get_cached_chunk(y_cc)
+                .expect("unreconciled Y must remain in LodOverlay cache")
+                .get(LocalPos::from_world_voxel(vox_y.x, vox_y.y, vox_y.z).index())
+                .block,
+            wood
+        );
+        assert_eq!(
+            streamer
+                .sample_voxel([vox_y.x, vox_y.y, vox_y.z])
+                .unwrap()
+                .block,
+            wood
+        );
+        streamer.update_focus(y_cc, 0);
+        let _ = wait_idle(&mut streamer);
+        assert_eq!(
+            streamer
+                .sample_voxel([vox_y.x, vox_y.y, vox_y.z])
+                .unwrap()
+                .block,
+            wood
+        );
+
+        // 后续健康单块批次实际提交 Y 后，unreconciled 状态正常清除并恢复可淘汰。
+        assert_eq!(
+            streamer
+                .edit_block([vox_y.x, vox_y.y, vox_y.z], stone)
+                .modified_voxels,
+            1
+        );
+        streamer.flush_storage().expect("healthy Y re-flush");
+        assert!(storage.is_chunk_persisted_clean(y_cc));
+        streamer.shutdown_discard();
+    }
+
+    // 2. 部分批拒收路径（!atomic_aborted）：
+    //    同轮刷盘内 Batch 1 (X, Y=wood) 因 X 坏块被丢弃，而 Batch 2 (Z=stone) 正常落盘；
+    //    此时 Y 同样必须保持 is_chunk_persisted_clean(Y) == false 且绝不退回旧盘 A。
+    {
+        let (_dir, storage, mut streamer) = seed_corrupt_x_world("async_unreconciled_partial");
+        let _ = streamer
+            .commit_vdb_edits(&[(vox_x, wood_sample), (vox_y, wood_sample)])
+            .expect("batch 1 (X, Y) enqueued");
+        let _ = streamer
+            .commit_vdb_edits(&[(vox_z, stone_sample)])
+            .expect("batch 2 (Z) enqueued");
+
+        let flush_err = streamer
+            .flush_storage()
+            .expect_err("partial batch rejection must surface Unreconciled error");
+        assert_eq!(flush_err.kind(), std::io::ErrorKind::InvalidData);
+        storage
+            .flush()
+            .expect("subsequent flush returns Ok after last_error drained");
+        assert!(!storage.is_poisoned());
+        assert_eq!(storage.pending_dirty_count(), 0);
+        assert!(storage.is_chunk_persisted_clean(z_cc));
+        assert!(
+            !storage.is_chunk_persisted_clean(y_cc),
+            "partially dropped sibling Y must remain unreconciled"
+        );
+        assert_eq!(
+            storage
+                .load_chunk(z_cc)
+                .unwrap()
+                .unwrap()
+                .get(LocalPos::from_world_voxel(vox_z.x, vox_z.y, vox_z.z).index())
+                .block,
+            stone
+        );
+        assert_eq!(
+            storage
+                .load_chunk(y_cc)
+                .unwrap()
+                .unwrap()
+                .get(LocalPos::from_world_voxel(vox_y.x, vox_y.y, vox_y.z).index())
+                .block,
+            brick
+        );
+
+        streamer.update_focus(ChunkCoord::new(40, 0, 40), 1);
+        let _ = wait_idle(&mut streamer);
+        streamer
+            .lod_overlay
+            .evict_persisted_cold(&streamer.chunks, &storage);
+        streamer.evict_persisted_cold_vdb();
+        assert_eq!(
+            streamer
+                .sample_voxel([vox_y.x, vox_y.y, vox_y.z])
+                .unwrap()
+                .block,
+            wood
+        );
+        streamer.shutdown_discard();
+    }
+}

@@ -931,15 +931,15 @@ impl WorldStorage {
                 *kind, msg,
             )));
         }
-        let faulted_hit = {
-            let disk = self.disk.read().map_err(|_| {
-                DirtyBatchEnqueueError::Poisoned("storage disk lock poisoned".to_owned())
-            })?;
-            chunks
-                .iter()
-                .find_map(|(coord, _)| disk.faulted_chunks.get(coord).map(|r| (*coord, r.clone())))
-        };
+        // 全程按统一锁序 `shared -> disk` 持读锁直至入队完成，消除检查坏块与 push_back 之间的插队窗口。
+        let disk = self.disk.read().map_err(|_| {
+            DirtyBatchEnqueueError::Poisoned("storage disk lock poisoned".to_owned())
+        })?;
+        let faulted_hit = chunks
+            .iter()
+            .find_map(|(coord, _)| disk.faulted_chunks.get(coord).map(|r| (*coord, r.clone())));
         if let Some((coord, reason)) = faulted_hit {
+            drop(disk);
             let has_paired = state.active_edit_txs.iter().any(|tx| tx.thread == tid)
                 || state.staged_meta.is_some()
                 || state.staged_player.is_some();
@@ -973,6 +973,7 @@ impl WorldStorage {
             chunks: chunks.iter().map(|(c, ch)| (*c, Arc::clone(ch))).collect(),
         });
         recompute_published_seq(&mut state);
+        drop(disk);
         if owner_tx.is_none() && has_publishable_pending(&state) {
             let queued_chunks = publishable_chunk_count(&state);
             let urgent = queued_chunks >= BATCH_FLUSH_CHUNKS || state.shutdown;
@@ -1182,9 +1183,9 @@ impl WorldStorage {
         if self.is_poisoned() {
             return false;
         }
-        let pending = match self.shared.lock() {
+        let dirty_in_memory = match self.shared.lock() {
             Ok(s) => {
-                if s.poisoned_error.is_some() {
+                if s.poisoned_error.is_some() || s.unreconciled_coords.contains(&coord) {
                     return false;
                 }
                 s.pending
@@ -1193,7 +1194,7 @@ impl WorldStorage {
             }
             Err(_) => return false,
         };
-        if pending {
+        if dirty_in_memory {
             return false;
         }
         let clean_on_disk = self.disk.read().is_ok_and(|d| {

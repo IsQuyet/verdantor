@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -202,6 +202,8 @@ pub(super) struct SharedState {
     pub(super) discard_pending: bool,
     pub(super) writer_exited: bool,
     pub(super) last_error: Option<PendingError>,
+    /// 后台异步坏块拒批/回滚后已被移出 `pending` 但尚未真正落盘的区块坐标（`flush` 消费 `last_error` 后仍保留，直至后续健康批次实际提交该块）。
+    pub(super) unreconciled_coords: HashSet<ChunkCoord>,
     /// 不可恢复的 ACID 批次/编码故障永久锁存：读取不清除，直至会话显式放弃或重开。
     pub(super) poisoned_error: Option<StoredIoError>,
     #[cfg(test)]
@@ -612,6 +614,9 @@ pub(super) fn writer_loop(
                                     {
                                         state.pending.pop_front();
                                     }
+                                    for coord in outcome.dropped_coords {
+                                        state.unreconciled_coords.insert(coord);
+                                    }
                                     if let Some(mseq) = committed_meta_seq
                                         && state
                                             .staged_meta
@@ -703,6 +708,12 @@ pub(super) fn writer_loop(
                                 .is_some_and(|b| b.seq <= batch_max_seq)
                             {
                                 state.pending.pop_front();
+                            }
+                            for coord in &outcome.committed_coords {
+                                state.unreconciled_coords.remove(coord);
+                            }
+                            for coord in outcome.dropped_coords {
+                                state.unreconciled_coords.insert(coord);
                             }
                             if outcome.meta_committed
                                 && let Some(mseq) = committed_meta_seq
@@ -920,6 +931,8 @@ struct FlushOutcome {
     paired_atomic_abort: bool,
     meta_committed: bool,
     player_committed: bool,
+    committed_coords: Vec<ChunkCoord>,
+    dropped_coords: Vec<ChunkCoord>,
 }
 
 #[expect(
@@ -967,6 +980,7 @@ fn flush_batch(
     let mut newly_verified = Vec::new();
     let mut newly_faulted: Vec<(ChunkCoord, String)> = Vec::new();
     let mut committed_coords = Vec::new();
+    let mut dropped_coords = Vec::new();
     let mut has_faulted_batch = false;
     let mut rejected_reason: Option<String> = None;
     let mut atomic_aborted = false;
@@ -1030,8 +1044,12 @@ fn flush_batch(
             if has_faulted_batch && (has_paired_player_or_meta || valid_batches.is_empty()) {
                 drop(table);
                 atomic_aborted = true;
+                dropped_coords = collect_dropped_coords(batches, &[], true);
                 write_txn.abort()?;
                 return Ok(());
+            }
+            if has_faulted_batch {
+                dropped_coords = collect_dropped_coords(batches, &valid_batches, false);
             }
 
             // 写盘前先全量预编码所有待写区块，避免中途状态分裂。
@@ -1142,12 +1160,14 @@ fn flush_batch(
             paired_atomic_abort: has_paired_player_or_meta,
             meta_committed: false,
             player_committed: false,
+            committed_coords: Vec::new(),
+            dropped_coords,
         });
     }
 
     let db_bytes = fs::metadata(db_path).map_or(0, |m| m.len());
     let mut disk_guard = disk.write().map_err(|_| lock_poisoned())?;
-    for coord in committed_coords {
+    for &coord in &committed_coords {
         disk_guard.known_coords.insert(coord);
         disk_guard.verified_coords.insert(coord);
     }
@@ -1158,5 +1178,31 @@ fn flush_batch(
         paired_atomic_abort: false,
         meta_committed,
         player_committed,
+        committed_coords,
+        dropped_coords,
     })
+}
+
+/// 按 FIFO 顺序计算本轮被坏块拒批后最终未落盘的区块坐标（若后批成功提交同坐标则覆盖前批拒收状态）。
+fn collect_dropped_coords(
+    batches: &[PendingBatch],
+    valid_batches: &[&PendingBatch],
+    atomic_aborted: bool,
+) -> Vec<ChunkCoord> {
+    let valid_seqs: HashSet<u64> = if atomic_aborted {
+        HashSet::new()
+    } else {
+        valid_batches.iter().map(|b| b.seq).collect()
+    };
+    let mut latest_committed: HashMap<ChunkCoord, bool> = HashMap::new();
+    for batch in batches {
+        let ok = !atomic_aborted && valid_seqs.contains(&batch.seq);
+        for (coord, _) in &batch.chunks {
+            latest_committed.insert(*coord, ok);
+        }
+    }
+    latest_committed
+        .into_iter()
+        .filter_map(|(coord, ok)| (!ok).then_some(coord))
+        .collect()
 }
