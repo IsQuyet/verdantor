@@ -1,11 +1,9 @@
 use std::{
-    collections::{HashMap, HashSet},
-    fs, io,
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io,
     path::Path,
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use redb::{
@@ -14,13 +12,17 @@ use redb::{
 };
 use voxel::ChunkCoord;
 
+#[cfg(test)]
+use super::codec::encode_chunk_key;
+#[cfg(test)]
+use super::meta::REDB_FILE;
 use super::{
     WorldStorage,
     codec::{decode_chunk_key, decode_player_record_toml, encode_player_record},
-    meta::{META_FILE, WorldMeta, write_meta_atomic},
+    meta::{
+        META_FILE, REDB_BAK_FILE, REDB_BAK_TMP_FILE, WorldMeta, replace_file, write_meta_atomic,
+    },
 };
-#[cfg(test)]
-use super::{codec::encode_chunk_key, meta::REDB_FILE};
 use crate::{content::ContentRegistry, inventory::PlayerProfile};
 
 pub(super) const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -38,14 +40,6 @@ pub(super) const COARSE_LOD_CACHE_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("coarse_lod_cache");
 pub(super) const REGION_ENTITIES_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("region_entities");
-
-#[derive(Default)]
-pub(super) struct DiskState {
-    pub(super) known_coords: HashSet<ChunkCoord>,
-    pub(super) verified_coords: HashSet<ChunkCoord>,
-    pub(super) faulted_chunks: HashMap<ChunkCoord, String>,
-    pub(super) db_bytes: u64,
-}
 
 pub(super) fn lock_poisoned() -> io::Error {
     io::Error::other("storage mutex poisoned")
@@ -76,10 +70,18 @@ pub(super) fn is_db_format_io_error(err: &io::Error) -> bool {
 }
 
 #[inline]
-pub(super) fn is_redb_io_latch(err: &redb::Error) -> bool {
+pub(super) fn is_redb_fatal(err: &redb::Error) -> bool {
     matches!(
         err,
-        redb::Error::Io(_) | redb::Error::PreviousIo | redb::Error::Backend(_)
+        redb::Error::Corrupted(_)
+            | redb::Error::PreviousIo
+            | redb::Error::Backend(_)
+            | redb::Error::TableDoesNotExist(_)
+            | redb::Error::TableTypeMismatch(_)
+            | redb::Error::TableIsMultimap(_)
+            | redb::Error::TableIsNotMultimap(_)
+            | redb::Error::TypeDefinitionChanged(_)
+            | redb::Error::UpgradeRequired(_)
     )
 }
 
@@ -137,29 +139,9 @@ pub(super) fn read_existing_meta(
     Ok((meta, instance_id))
 }
 
-fn validate_readable_schema(
-    db: &impl ReadableDatabase,
-    expected_identity: Option<(u64, [u8; 16])>,
-) -> io::Result<WorldMeta> {
+fn validate_readable_schema(db: &impl ReadableDatabase) -> io::Result<WorldMeta> {
     let read_txn = db.begin_read().map_err(|e| redb_err_to_io(e.into()))?;
-    let (db_meta, instance_id) = read_existing_meta(&read_txn)?;
-    if let Some((seed, expected_id)) = expected_identity {
-        if db_meta.seed != seed {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "world.redb seed mismatch on reopen (expected {seed}, found {})",
-                    db_meta.seed
-                ),
-            ));
-        }
-        if instance_id != Some(expected_id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "world.redb world_instance_id mismatch on reopen",
-            ));
-        }
-    }
+    let (db_meta, _) = read_existing_meta(&read_txn)?;
     let player_table = read_txn
         .open_table(PLAYER_STATE_TABLE)
         .map_err(|e| match e {
@@ -191,19 +173,16 @@ fn validate_readable_schema(
     Ok(db_meta)
 }
 
-pub(super) fn open_validated_existing_db(
-    db_path: &Path,
-    expected_identity: Option<(u64, [u8; 16])>,
-) -> io::Result<Database> {
+pub(super) fn open_validated_existing_db(db_path: &Path) -> io::Result<Database> {
     match ReadOnlyDatabase::open(db_path) {
         Ok(ro_db) => {
-            let schema_res = validate_readable_schema(&ro_db, expected_identity);
+            let schema_res = validate_readable_schema(&ro_db);
             let close_res = ro_db.close().map_err(|e| redb_err_to_io(e.into()));
             let _ = schema_res?;
             close_res?;
         }
         Err(redb::DatabaseError::RepairAborted) => {
-            // PreviousIo 或异常退出使 redb 处于待恢复态，ReadOnlyDatabase 会返回 RepairAborted；
+            // 异常退出使 redb 处于待恢复态，ReadOnlyDatabase 会返回 RepairAborted；
             // 放行给读写打开完成崩溃恢复，并在任何写事务前立即严格验表。
         }
         Err(err) => return Err(redb_err_to_io(err.into())),
@@ -213,14 +192,14 @@ pub(super) fn open_validated_existing_db(
         .set_check_integrity_on_open(true)
         .open(db_path)
         .map_err(|e| redb_err_to_io(e.into()))?;
-    let _ = validate_readable_schema(&db, expected_identity)?;
+    let _ = validate_readable_schema(&db)?;
     Ok(db)
 }
 
 pub(super) fn load_existing_db_state(
     dir: &Path,
     db: &Database,
-) -> io::Result<(WorldMeta, [u8; 16], HashSet<ChunkCoord>)> {
+) -> io::Result<(WorldMeta, HashSet<ChunkCoord>)> {
     let read_txn = db.begin_read().map_err(|e| redb_err_to_io(e.into()))?;
     let (db_meta, maybe_instance_id) = read_existing_meta(&read_txn)?;
 
@@ -233,32 +212,28 @@ pub(super) fn load_existing_db_state(
             ),
             other => redb_err_to_io(other.into()),
         })?;
-    let mut known_coords =
+    let mut saved_coords =
         HashSet::with_capacity(chunks_table.len().map_err(|e| redb_err_to_io(e.into()))? as usize);
     for item in chunks_table.iter().map_err(|e| redb_err_to_io(e.into()))? {
         let (key, _) = item.map_err(|e| redb_err_to_io(e.into()))?;
-        known_coords.insert(decode_chunk_key(&key.value()));
+        saved_coords.insert(decode_chunk_key(&key.value()));
     }
     drop(chunks_table);
     drop(read_txn);
 
-    let instance_id = match maybe_instance_id {
-        Some(id) => id,
-        None => {
-            let fresh = generate_world_instance_id();
-            let write_txn = db.begin_write().map_err(|e| redb_err_to_io(e.into()))?;
-            {
-                let mut table = write_txn
-                    .open_table(META_TABLE)
-                    .map_err(|e| redb_err_to_io(e.into()))?;
-                table
-                    .insert(WORLD_INSTANCE_ID_KEY, fresh.as_slice())
-                    .map_err(|e| redb_err_to_io(e.into()))?;
-            }
-            write_txn.commit().map_err(|e| redb_err_to_io(e.into()))?;
-            fresh
+    if maybe_instance_id.is_none() {
+        let fresh = generate_world_instance_id();
+        let write_txn = db.begin_write().map_err(|e| redb_err_to_io(e.into()))?;
+        {
+            let mut table = write_txn
+                .open_table(META_TABLE)
+                .map_err(|e| redb_err_to_io(e.into()))?;
+            table
+                .insert(WORLD_INSTANCE_ID_KEY, fresh.as_slice())
+                .map_err(|e| redb_err_to_io(e.into()))?;
         }
-    };
+        write_txn.commit().map_err(|e| redb_err_to_io(e.into()))?;
+    }
 
     let sidecar_matches = match fs::symlink_metadata(dir.join(META_FILE)) {
         Ok(_) => WorldStorage::read_meta(dir).is_ok_and(|s| s == db_meta),
@@ -274,10 +249,10 @@ pub(super) fn load_existing_db_state(
         })?;
     }
 
-    Ok((db_meta, instance_id, known_coords))
+    Ok((db_meta, saved_coords))
 }
 
-pub(super) fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Result<[u8; 16]> {
+pub(super) fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Result<()> {
     let instance_id = generate_world_instance_id();
     let encoded_player = encode_player_record(&PlayerProfile::default())?;
     let write_txn = db.begin_write().map_err(|e| redb_err_to_io(e.into()))?;
@@ -302,7 +277,7 @@ pub(super) fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Resu
             .map_err(|e| redb_err_to_io(e.into()))?;
     }
     write_txn.commit().map_err(|e| redb_err_to_io(e.into()))?;
-    Ok(instance_id)
+    Ok(())
 }
 
 pub(super) fn read_player_profile_from_db_inner(
@@ -344,89 +319,39 @@ pub(super) fn read_player_profile_from_readable(
     }
 }
 
-pub(super) fn ensure_db_ready(
-    db_path: &Path,
-    db: &Arc<RwLock<Option<Database>>>,
-    needs_reopen: &AtomicBool,
-    closed: &AtomicBool,
-    disk: &Arc<RwLock<DiskState>>,
-    expected_identity: (u64, [u8; 16]),
-) -> io::Result<()> {
-    if closed.load(Ordering::Acquire) {
-        return Err(io::Error::other("world.redb closed"));
-    }
-    if !needs_reopen.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    reopen_db_after_io_error(db_path, db, needs_reopen, closed, disk, expected_identity)
+pub(super) fn compact_db(db_mut: &mut Database) -> Result<(), redb::Error> {
+    db_mut
+        .compact(CompactionMode::Maximum)
+        .map(|_| ())
+        .map_err(Into::into)
 }
 
-fn reopen_db_after_io_error(
-    db_path: &Path,
-    db: &Arc<RwLock<Option<Database>>>,
-    needs_reopen: &AtomicBool,
-    closed: &AtomicBool,
-    disk: &Arc<RwLock<DiskState>>,
-    expected_identity: (u64, [u8; 16]),
-) -> io::Result<()> {
-    let mut db_guard = db.write().map_err(|_| lock_poisoned())?;
-    if closed.load(Ordering::Acquire) {
-        return Err(io::Error::other("world.redb closed"));
+/// 最佳努力轮转备份 `world.redb` -> `world.redb.bak.tmp` -> `world.redb.bak`。
+///
+/// 调用前必须确保主库已校验健康且未进入 `fatal_error`；备份写入失败仅记录日志并清理临时文件，
+/// 绝不中断打开、保存或关闭主流程。
+pub(super) fn rotate_backup_best_effort(db_path: &Path, dir: &Path) {
+    let tmp_path = dir.join(REDB_BAK_TMP_FILE);
+    let dst_path = dir.join(REDB_BAK_FILE);
+    let result = (|| -> io::Result<()> {
+        let mut src = File::open(db_path)?;
+        let mut dst = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        drop(dst);
+        replace_file(&tmp_path, &dst_path)
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp_path);
+        eprintln!(
+            "verdantor: failed to rotate backup '{}': {err}",
+            dst_path.display()
+        );
     }
-    if !needs_reopen.load(Ordering::Acquire) && db_guard.is_some() {
-        return Ok(());
-    }
-    // 释放陷入 PreviousIo 锁存的旧 Database 句柄以解除文件锁，再先只读验表（含 world_instance_id）后安全重开。
-    *db_guard = None;
-    let fs_meta = fs::symlink_metadata(db_path)?;
-    if !fs_meta.is_file() || fs_meta.len() == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "corrupted or empty world.redb",
-        ));
-    }
-    let reopened = open_validated_existing_db(db_path, Some(expected_identity))?;
-    *db_guard = Some(reopened);
-    if let Ok(mut disk_guard) = disk.write() {
-        disk_guard.verified_coords.clear();
-    }
-    needs_reopen.store(false, Ordering::Release);
-    Ok(())
-}
-
-pub(super) fn compact_db(
-    db_path: &Path,
-    expected_identity: (u64, [u8; 16]),
-    db: &Arc<RwLock<Option<Database>>>,
-    needs_reopen: &AtomicBool,
-    closed: &AtomicBool,
-    disk: &Arc<RwLock<DiskState>>,
-) -> io::Result<()> {
-    ensure_db_ready(db_path, db, needs_reopen, closed, disk, expected_identity)?;
-    {
-        let mut db_guard = db.write().map_err(|_| lock_poisoned())?;
-        if let Some(db_mut) = db_guard.as_mut()
-            && let Err(err) = db_mut.compact(CompactionMode::Maximum)
-        {
-            let redb_err: redb::Error = err.into();
-            if is_redb_io_latch(&redb_err) {
-                needs_reopen.store(true, Ordering::Release);
-            }
-            return Err(redb_err_to_io(redb_err));
-        }
-    }
-    let db_bytes = fs::metadata(db_path).map_or(0, |m| m.len());
-    disk.write().map_err(|_| lock_poisoned())?.db_bytes = db_bytes;
-    Ok(())
-}
-
-pub(super) fn close_db(db: &Arc<RwLock<Option<Database>>>, closed: &AtomicBool) -> io::Result<()> {
-    closed.store(true, Ordering::Release);
-    let taken = db.write().map_err(|_| lock_poisoned())?.take();
-    if let Some(db_owned) = taken {
-        db_owned.close().map_err(|e| redb_err_to_io(e.into()))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

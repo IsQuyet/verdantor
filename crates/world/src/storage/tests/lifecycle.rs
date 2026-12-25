@@ -8,7 +8,7 @@ use voxel::{ChunkCoord, ChunkIndex};
 
 use super::{
     super::{
-        LEGACY_LOG_FILE, META_FILE, META_TMP_FILE, PendingBatch, REDB_CACHE_BYTES, REDB_FILE,
+        LEGACY_LOG_FILE, META_FILE, META_TMP_FILE, REDB_CACHE_BYTES, REDB_FILE, SaveCheckpoint,
         WorldMeta, WorldStorage, init_new_db_tables,
         meta::{
             META_FORMAT_VERSION, META_SIZE, write_initial_meta_exclusive,
@@ -79,22 +79,20 @@ fn shutdown_without_flush_discards_pending_chunks_without_writing() {
             WorldStorage::create_new(&dir.path, WorldMeta::with_seed(generator.config().seed))
                 .unwrap();
         {
-            // Queue a pending chunk without notifying the writer so it stays pending
-            // deterministically until `shutdown_without_flush()` runs.
+            // Hold a queued checkpoint without allowing a blocking flush; shutdown_without_flush drops it.
             let mut state = storage.shared.lock().unwrap();
-            state.next_seq += 1;
-            let seq = state.next_seq;
-            state.published_seq = seq;
-            state.pending.push_back(PendingBatch {
-                seq,
-                owner_tx: None,
+            state.in_flight_count = 1;
+            state.busy = true;
+            state.in_flight = Some(SaveCheckpoint {
                 chunks: vec![(coord, edited)],
+                meta: storage.meta(),
+                player: None,
             });
         }
-        assert_eq!(storage.pending_dirty_count(), 1);
+        assert_eq!(storage.stats().pending_dirty, 1);
         storage.shutdown_without_flush();
-        assert_eq!(storage.pending_dirty_count(), 0);
-        // Subsequent Drop (`flush_and_shutdown`) must be a clean no-op.
+        assert_eq!(storage.stats().pending_dirty, 0);
+        // Subsequent Drop (`close`) must be a clean no-op.
     }
 
     let reopened = WorldStorage::open_existing(&dir.path).unwrap();

@@ -1,4 +1,3 @@
-mod fault_isolation;
+mod checkpoint;
 mod fixtures;
 mod lifecycle;
-mod transactions;

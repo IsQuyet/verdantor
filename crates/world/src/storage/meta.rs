@@ -12,8 +12,10 @@ use crate::worldgen::TerrainConfig;
 pub(crate) const META_FILE: &str = "world.meta";
 pub(super) const META_TMP_FILE: &str = "world.meta.tmp";
 pub(crate) const REDB_FILE: &str = "world.redb";
+pub(crate) const REDB_BAK_FILE: &str = "world.redb.bak";
+pub(crate) const REDB_BAK_TMP_FILE: &str = "world.redb.bak.tmp";
 pub(crate) const LEGACY_LOG_FILE: &str = "chunks.log";
-pub(crate) const WORLD_ARTIFACT_FILES: [&str; 7] = [
+pub(crate) const WORLD_ARTIFACT_FILES: [&str; 9] = [
     META_TMP_FILE,
     LEGACY_LOG_FILE,
     "chunks.log.tmp",
@@ -21,6 +23,8 @@ pub(crate) const WORLD_ARTIFACT_FILES: [&str; 7] = [
     "player.toml.tmp",
     REDB_FILE,
     "world.redb.tmp",
+    REDB_BAK_FILE,
+    REDB_BAK_TMP_FILE,
 ];
 
 const META_MAGIC: &[u8; 4] = b"VDMT";
@@ -394,4 +398,5 @@ pub(super) fn replace_file(tmp: &Path, dst: &Path) -> io::Result<()> {
 
 pub(super) fn cleanup_stale_tmp(dir: &Path) {
     let _ = fs::remove_file(dir.join(META_TMP_FILE));
+    let _ = fs::remove_file(dir.join(REDB_BAK_TMP_FILE));
 }
