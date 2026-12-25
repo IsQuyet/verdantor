@@ -519,7 +519,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         assert!(!streamer.chunks.contains_key(&target));
         assert!(streamer.pending_events.iter().any(|e| matches!(
             e,
-            WorldEvent::MeshReady { coord, geometry }
+            PendingEvent::Other(WorldEvent::MeshReady { coord, geometry })
                 if *coord == target_lod && Arc::ptr_eq(geometry, &arc_old)
         )));
 
@@ -531,7 +531,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         assert!(
             !streamer.pending_events.iter().any(|e| matches!(
                 e,
-                WorldEvent::MeshReady { coord, geometry }
+                PendingEvent::Other(WorldEvent::MeshReady { coord, geometry })
                     if *coord == target_lod && Arc::ptr_eq(geometry, &arc_old)
             )),
             "冷编辑必须立即撤销 pending_events 中已排队的编辑前旧 MeshReady"
@@ -581,7 +581,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         assert!(!s2.chunks.contains_key(&target));
         assert!(s2.pending_events.iter().any(|e| matches!(
             e,
-            WorldEvent::MeshReady { coord, geometry }
+            PendingEvent::Other(WorldEvent::MeshReady { coord, geometry })
                 if *coord == target_lod && Arc::ptr_eq(geometry, &arc_init)
         )));
 
@@ -598,7 +598,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         assert!(
             !s2.pending_events.iter().any(|e| matches!(
                 e,
-                WorldEvent::MeshReady { coord, geometry }
+                PendingEvent::Other(WorldEvent::MeshReady { coord, geometry })
                     if *coord == target_lod && Arc::ptr_eq(geometry, &arc_init)
             )),
             "跨界冷编辑后必须立即清空 pending_events 中已排队的旧 MeshReady"
@@ -643,12 +643,35 @@ fn stale_pending_mesh_swap_after_unload_and_cold_edit_never_revives_slot_or_coll
     assert!(!old_arc.is_empty());
 
     // 1. 模拟尚未 poll 消费的历史待发 MeshSwap 仍留在 pending_events 中，随后相机远移卸载 target（无物理保活）。
-    streamer
-        .pending_events
-        .push(WorldEvent::MeshSwap(MeshSwapBatch {
+    let target_key = streamer.desired_delivery_key(target_lod);
+    let parent_lod = target_lod.parent();
+    let parent_key = DeliveryKey::coarse(
+        crate::worldgen::TerrainFieldMode::Full,
+        mesher::TransitionSpec::NONE,
+        0,
+    );
+    streamer.pending_events.push(PendingEvent::MeshSwap {
+        batch: MeshSwapBatch {
             install: vec![(target_lod, Arc::clone(&old_arc))],
-            unload: vec![target_lod.parent()],
-        }));
+            unload: vec![parent_lod],
+        },
+        rollback: super::super::delivery_key::PendingSwapRollback {
+            unload: vec![(
+                parent_lod,
+                super::super::delivery_key::SwapUnloadRollback {
+                    delivered: DeliveredNode::new(parent_key, true),
+                    refresh: None,
+                },
+            )],
+            install: vec![(
+                target_lod,
+                super::super::delivery_key::SwapInstallRollback {
+                    key: target_key,
+                    prev_delivered: None,
+                },
+            )],
+        },
+    });
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
     assert!(!streamer.delivered[0].contains_key(&target));
     assert!(!streamer.is_l0_collision_retained(target));
@@ -670,11 +693,14 @@ fn stale_pending_mesh_swap_after_unload_and_cold_edit_never_revives_slot_or_coll
     );
     assert!(streamer.shared_l0_geometry(target).is_none());
     assert!(
-        !streamer.pending_events.iter().any(|e| matches!(
-            e,
-            WorldEvent::MeshSwap(batch)
-                if batch.install.iter().any(|(c, g)| *c == target_lod && Arc::ptr_eq(g, &old_arc))
-        )),
+        !streamer.pending_events.iter().any(|e| {
+            e.as_mesh_swap().is_some_and(|batch| {
+                batch
+                    .install
+                    .iter()
+                    .any(|(c, g)| *c == target_lod && Arc::ptr_eq(g, &old_arc))
+            })
+        }),
         "历史待发 MeshSwap 中不得继续携带冷编辑前的过期旧 Arc"
     );
 

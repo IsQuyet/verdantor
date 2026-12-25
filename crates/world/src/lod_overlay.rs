@@ -47,6 +47,8 @@ pub(crate) struct LodOverlay {
     lod_to_dirty: HashMap<LodCoord, Vec<ChunkCoord>>,
     chunk_cache: Arc<RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>>,
     refresh_pending: HashMap<LodCoord, LodRefreshState>,
+    /// 各粗节点最新生效的权威内容代次（`0` 表示从未受编辑影响；仅随编辑单调递增，刷新消费后绝不回退）。
+    content_revs: HashMap<LodCoord, u64>,
     next_refresh_rev: u64,
     max_registered_lod: u8,
 }
@@ -119,6 +121,7 @@ impl LodOverlay {
     ) -> u64 {
         self.next_refresh_rev = self.next_refresh_rev.wrapping_add(1).max(1);
         let rev = self.next_refresh_rev;
+        self.content_revs.insert(lod, rev);
         self.refresh_pending
             .entry(lod)
             .and_modify(|state| {
@@ -136,14 +139,14 @@ impl LodOverlay {
 
     #[inline]
     #[must_use]
-    pub(crate) fn has_refresh(&self, lod: LodCoord) -> bool {
-        self.refresh_pending.contains_key(&lod)
+    pub(crate) fn content_rev(&self, lod: LodCoord) -> u64 {
+        self.content_revs.get(&lod).copied().unwrap_or(0)
     }
 
     #[inline]
     #[must_use]
-    pub(crate) fn refresh_rev(&self, lod: LodCoord) -> Option<u64> {
-        self.refresh_pending.get(&lod).map(|s| s.rev)
+    pub(crate) fn has_refresh(&self, lod: LodCoord) -> bool {
+        self.refresh_pending.contains_key(&lod)
     }
 
     #[inline]
@@ -172,21 +175,31 @@ impl LodOverlay {
     pub(crate) fn complete_refresh_if_matches(
         &mut self,
         lod: LodCoord,
-        delivered_rev: Option<u64>,
+        delivered_content_rev: u64,
     ) {
-        if let Some(rev) = delivered_rev
-            && self.refresh_pending.get(&lod).is_some_and(|s| s.rev == rev)
+        if delivered_content_rev != 0
+            && self
+                .refresh_pending
+                .get(&lod)
+                .is_some_and(|s| s.rev == delivered_content_rev)
         {
             self.refresh_pending.remove(&lod);
         }
     }
 
-    /// 回滚未发出的 `MeshSwap` 卸载项时，恢复旧在屏粗节点原本携带的内容刷新义务与接缝脏掩码。
+    /// 回滚未发出的 `MeshSwap` 卸载/覆写项时，恢复旧在屏粗节点原本携带的内容刷新义务与接缝脏掩码，
+    /// 并保留滞留期间可能已写入的更新刷新代次。
     #[inline]
     pub(crate) fn merge_or_restore_refresh(&mut self, lod: LodCoord, restored: LodRefreshState) {
+        self.next_refresh_rev = self.next_refresh_rev.max(restored.rev);
+        self.content_revs
+            .entry(lod)
+            .and_modify(|rev| *rev = (*rev).max(restored.rev))
+            .or_insert(restored.rev);
         self.refresh_pending
             .entry(lod)
             .and_modify(|state| {
+                state.rev = state.rev.max(restored.rev);
                 state.dirty_face_mask |= restored.dirty_face_mask;
                 state.dirty_edge_mask |= restored.dirty_edge_mask;
             })

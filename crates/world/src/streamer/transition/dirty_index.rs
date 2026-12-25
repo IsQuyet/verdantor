@@ -16,7 +16,7 @@ use crate::{
     lod_tree::TRANSITION_FACE_DIRS,
     streamer::{
         MeshSwapBatch, WorldEvent, WorldStreamer,
-        delivery_key::{DeliveredNode, DeliveryKey, PendingSwapRollback, StagedNode},
+        delivery_key::{DeliveryKey, PendingEvent, PendingSwapRollback, StagedNode},
     },
 };
 
@@ -25,7 +25,7 @@ impl WorldStreamer {
     /// - 历史已卸载块或自身故障块仅更新批次载荷为 `empty_geometry`，严禁复活已释放槽位或碰撞体；
     /// - 仍在活跃视觉切面且已有最新有效几何的成员原地替换为最新 `Arc` 并同步其回滚交付键；
     /// - 仍在活跃视觉切面但缺有效结果（待异步重算）的成员绝不冒充为 `empty_geometry` 照发父卸载，
-    ///   而是依据该批次携带的完整回滚快照将整批尚未发出的 `MeshSwap` 精确回退至 `staged_meshes` 与 `stale_delivered`。
+    ///   而是依据该批次结构化绑定的完整回滚快照将整批尚未发出的 `MeshSwap` 精确回退至 `staged_meshes` 与 `stale_delivered`。
     pub(in crate::streamer) fn reconcile_pending_mesh_swaps(
         &mut self,
         affected: &HashSet<ChunkCoord>,
@@ -36,22 +36,20 @@ impl WorldStreamer {
             return;
         }
         let old_events = std::mem::take(&mut self.pending_events);
-        let mut old_rollbacks = std::mem::take(&mut self.pending_swap_rollbacks);
         let mut new_events = Vec::with_capacity(old_events.len());
-        let mut new_rollbacks = Vec::with_capacity(old_rollbacks.len());
         let mut rolled_back_lods: HashSet<LodCoord> = HashSet::new();
         let mut in_place_updated_l0: HashSet<ChunkCoord> = HashSet::new();
         let mut requeued_gen = false;
 
         for ev in old_events {
-            let WorldEvent::MeshSwap(mut batch) = ev else {
+            let PendingEvent::MeshSwap {
+                mut batch,
+                mut rollback,
+            } = ev
+            else {
                 new_events.push(ev);
                 continue;
             };
-            let mut rollback = old_rollbacks
-                .iter()
-                .position(|r| r.matches_batch(&batch))
-                .map(|idx| old_rollbacks.remove(idx));
 
             let mut touches_affected = false;
             let mut needs_rollback = false;
@@ -75,10 +73,7 @@ impl WorldStreamer {
             }
 
             if !touches_affected {
-                new_events.push(WorldEvent::MeshSwap(batch));
-                if let Some(rec) = rollback {
-                    new_rollbacks.push(rec);
-                }
+                new_events.push(PendingEvent::MeshSwap { batch, rollback });
                 continue;
             }
 
@@ -100,9 +95,7 @@ impl WorldStreamer {
                 let coord = lod.coord;
                 if let Some((fresh_key, fresh_geom)) = fresh_visuals.get(&coord) {
                     *geom = Arc::clone(fresh_geom);
-                    if let Some(rec) = rollback.as_mut()
-                        && let Some((_, meta)) = rec.install.get_mut(idx)
-                    {
+                    if let Some((_, meta)) = rollback.install.get_mut(idx) {
                         meta.key = *fresh_key;
                     }
                     in_place_updated_l0.insert(coord);
@@ -110,9 +103,7 @@ impl WorldStreamer {
                     && self.is_l0_slot_complete_and_valid(coord)
                 {
                     *geom = Arc::clone(&self.l0_geometries[&coord].geometry);
-                    if let Some(rec) = rollback.as_mut()
-                        && let Some((_, meta)) = rec.install.get_mut(idx)
-                    {
+                    if let Some((_, meta)) = rollback.install.get_mut(idx) {
                         meta.key = DeliveryKey::L0Full {
                             input_rev: self.surface_input_rev(coord),
                         };
@@ -120,24 +111,19 @@ impl WorldStreamer {
                     in_place_updated_l0.insert(coord);
                 } else {
                     *geom = Arc::clone(&self.empty_geometry);
-                    if let Some(rec) = rollback.as_mut()
-                        && let Some((_, meta)) = rec.install.get_mut(idx)
-                    {
+                    if let Some((_, meta)) = rollback.install.get_mut(idx) {
                         meta.key = DeliveryKey::L0FaultDegraded {
                             input_rev: self.surface_input_rev(coord),
                         };
                     }
                 }
             }
-            new_events.push(WorldEvent::MeshSwap(batch));
-            if let Some(rec) = rollback {
-                new_rollbacks.push(rec);
-            }
+            new_events.push(PendingEvent::MeshSwap { batch, rollback });
         }
 
         if !rolled_back_lods.is_empty() || !in_place_updated_l0.is_empty() {
             new_events.retain(|ev| match ev {
-                WorldEvent::MeshReady { coord, .. } => {
+                PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) => {
                     !rolled_back_lods.contains(coord)
                         && !(coord.level == 0 && in_place_updated_l0.contains(&coord.coord))
                 }
@@ -151,70 +137,86 @@ impl WorldStreamer {
             self.sort_pending_gen();
         }
         self.pending_events = new_events;
-        self.pending_swap_rollbacks = new_rollbacks;
     }
 
     fn rollback_pending_mesh_swap(
         &mut self,
         batch: MeshSwapBatch,
-        rollback: Option<PendingSwapRollback>,
+        rollback: PendingSwapRollback,
         affected: &HashSet<ChunkCoord>,
         fresh_visuals: &HashMap<ChunkCoord, (DeliveryKey, Arc<SurfaceGeometry>)>,
         rolled_back_lods: &mut HashSet<LodCoord>,
     ) -> bool {
+        debug_assert!(
+            rollback.matches_batch(&batch),
+            "待发 MeshSwap 与其绑定 PendingSwapRollback 必须逐项一致"
+        );
         let mut requeued_gen = false;
         let mut requeued_lod = false;
 
-        // 1. 恢复尚未发送给客户端的待卸载旧节点（含完整原交付键、非空标记与原刷新义务）。
-        if let Some(ref rec) = rollback {
-            for &(u, prev) in &rec.unload {
+        // 1. 恢复尚未发送给客户端的待卸载旧节点（含完整原交付键、非空标记与原刷新义务，同时保留滞留期新编辑刷新）。
+        for &(u, prev) in &rollback.unload {
+            let newer_delivered = self
+                .delivered_key(u)
+                .and_then(DeliveryKey::coarse_content_rev)
+                .zip(prev.delivered.key.coarse_content_rev())
+                .is_some_and(|(cur_rev, prev_rev)| cur_rev > prev_rev);
+            if !newer_delivered {
                 self.upsert_delivered(u, prev.delivered);
-                if let Some(prev_refresh) = prev.refresh {
-                    self.lod_overlay.merge_or_restore_refresh(u, prev_refresh);
-                }
-                if !self.is_desired(u) {
-                    self.insert_stale_delivered(u);
-                }
             }
-        } else {
-            for &u in &batch.unload {
-                let fallback_key = self.desired_delivery_key(u);
-                self.upsert_delivered(u, DeliveredNode::new(fallback_key, false));
-                if !self.is_desired(u) {
-                    self.insert_stale_delivered(u);
-                }
+            if let Some(prev_refresh) = prev.refresh {
+                self.lod_overlay.merge_or_restore_refresh(u, prev_refresh);
+            }
+            if !self.is_desired(u) {
+                self.insert_stale_delivered(u);
+            } else if u.level > 0
+                && !self.is_delivered_key_current(u)
+                && !self.is_staged_key_current(u)
+                && !self.is_in_flight_key_current(u)
+                && !self.pending_lod.contains(u)
+            {
+                self.enqueue_pending_lod(u, self.focus_chunk, false);
+                requeued_lod = true;
             }
         }
 
         // 2. 撤销本批次中尚未发出的安装项并依据其真实构建交付键决定回退暂存或重新调度。
-        let install_metas = rollback.map(|r| r.install);
-        for (idx, (lod, geom)) in batch.install.into_iter().enumerate() {
-            let meta_opt = install_metas
-                .as_ref()
-                .and_then(|v| v.get(idx))
-                .map(|(_, m)| *m);
+        for ((lod, geom), (meta_lod, meta)) in batch.install.into_iter().zip(rollback.install) {
+            debug_assert_eq!(lod, meta_lod);
 
-            if let Some(meta) = meta_opt
-                && let Some(prev) = meta.prev_delivered
-            {
-                // 原地更新项（如 UpdateSpec）：精确恢复屏幕上的旧交付键与旧刷新义务，绝不按当前目标反推旧几何模式。
-                self.upsert_delivered(lod, prev.delivered);
-                if let Some(prev_refresh) = prev.refresh {
-                    self.lod_overlay.merge_or_restore_refresh(lod, prev_refresh);
+            if let Some(prev) = meta.prev_delivered {
+                // 原地更新项（如 UpdateSpec）：若后续更新尚未推进到更新内容代次，则精确恢复屏幕上的旧交付键与旧刷新义务；
+                // 若当前已交付更高内容代次，则严禁倒退覆写 delivered，也绝不把历史旧载荷复活回 staged_meshes。
+                let newer_delivered = self
+                    .delivered_key(lod)
+                    .and_then(DeliveryKey::coarse_content_rev)
+                    .zip(meta.key.coarse_content_rev())
+                    .is_some_and(|(cur_rev, meta_rev)| cur_rev > meta_rev);
+                if !newer_delivered {
+                    self.upsert_delivered(lod, prev.delivered);
+                    if let Some(prev_refresh) = prev.refresh {
+                        self.lod_overlay.merge_or_restore_refresh(lod, prev_refresh);
+                    }
                 }
                 if !self.is_desired(lod) {
                     self.insert_stale_delivered(lod);
                     continue;
                 }
                 let target = self.desired_delivery_key(lod);
-                if meta.key.satisfies(target) && self.is_key_backed(lod, meta.key) {
+                if !newer_delivered
+                    && meta.key.satisfies(target)
+                    && self.is_key_backed(lod, meta.key)
+                {
                     if !self.is_in_flight_key_current(lod) {
                         self.stage_node(lod, meta.key, geom);
                     }
                 } else {
-                    self.staged_meshes.remove(&lod);
+                    if !self.is_staged_key_current(lod) {
+                        self.staged_meshes.remove(&lod);
+                    }
                     if lod.level > 0
                         && !self.is_delivered_key_current(lod)
+                        && !self.is_staged_key_current(lod)
                         && !self.is_in_flight_key_current(lod)
                         && !self.pending_lod.contains(lod)
                     {
@@ -225,7 +227,16 @@ impl WorldStreamer {
                 continue;
             }
 
-            let install_key = meta_opt.map(|m| m.key).or_else(|| self.delivered_key(lod));
+            let install_key = meta.key;
+            let newer_delivered = lod.level > 0
+                && self
+                    .delivered_key(lod)
+                    .and_then(DeliveryKey::coarse_content_rev)
+                    .zip(install_key.coarse_content_rev())
+                    .is_some_and(|(cur_rev, meta_rev)| cur_rev > meta_rev);
+            if newer_delivered {
+                continue;
+            }
             let _ = self.remove_delivered(lod);
             self.remove_stale_delivered(lod);
             rolled_back_lods.insert(lod);
@@ -277,11 +288,8 @@ impl WorldStreamer {
                     }
                 } else {
                     let target = self.desired_delivery_key(lod);
-                    if let Some(key) = install_key
-                        && key.satisfies(target)
-                        && self.is_key_backed(lod, key)
-                    {
-                        self.stage_node(lod, key, geom);
+                    if install_key.satisfies(target) && self.is_key_backed(lod, install_key) {
+                        self.stage_node(lod, install_key, geom);
                     } else {
                         self.staged_meshes.remove(&lod);
                         match target {
@@ -309,14 +317,14 @@ impl WorldStreamer {
                 }
             } else {
                 let target = self.desired_delivery_key(lod);
-                if let Some(key) = install_key
-                    && key.satisfies(target)
-                {
+                if install_key.satisfies(target) {
                     if !self.is_in_flight_key_current(lod) {
-                        self.stage_node(lod, key, geom);
+                        self.stage_node(lod, install_key, geom);
                     }
                 } else {
-                    self.staged_meshes.remove(&lod);
+                    if !self.is_staged_key_current(lod) {
+                        self.staged_meshes.remove(&lod);
+                    }
                     if !self.is_in_flight_key_current(lod) && !self.pending_lod.contains(lod) {
                         self.enqueue_pending_lod(lod, self.focus_chunk, false);
                         requeued_lod = true;
@@ -431,7 +439,8 @@ impl WorldStreamer {
     ) {
         debug_assert!(lod.level > 0);
         let mode = self.desired_lod_field_mode(lod);
-        self.stage_node(lod, DeliveryKey::coarse(mode, spec, refresh_rev), geom);
+        let content_rev = refresh_rev.unwrap_or_else(|| self.lod_overlay.content_rev(lod));
+        self.stage_node(lod, DeliveryKey::coarse(mode, spec, content_rev), geom);
     }
 
     pub(in crate::streamer) fn on_mesh_staged(&mut self, lod: LodCoord) {

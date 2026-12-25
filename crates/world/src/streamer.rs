@@ -20,7 +20,7 @@ use voxel::{
 };
 
 use self::{
-    delivery_key::{DeliveredNode, DeliveryKey, PendingSwapRollback, StagedNode},
+    delivery_key::{DeliveredNode, DeliveryKey, PendingEvent, StagedNode},
     scheduler::PendingLodQueue,
     transition::TransitionDirtyState,
 };
@@ -545,8 +545,6 @@ pub struct WorldStreamer {
     delivered: [HashMap<ChunkCoord, DeliveredNode>; LOD_LEVEL_COUNT],
     /// 稀疏脏块 16×16 天光列遮挡缓存（供 `#76` 天光列顶解耦在未驻留脏块列上 O(1) 复用，编辑/撤销/折叠时失效）。
     dirty_sky_col_blocked: HashMap<ChunkCoord, [u64; 4]>,
-    /// 记录尚留在 `pending_events` 中未发出 `MeshSwap` 的完整回滚快照（含原交付键、非空标记与刷新义务）。
-    pending_swap_rollbacks: Vec<PendingSwapRollback>,
     hysteresis_l0: HashSet<ChunkCoord>,
     /// 等待原子换挡栅栏的唯一权威暂存网格表（网格与完整 `DeliveryKey` 不可分割）。
     staged_meshes: HashMap<LodCoord, StagedNode>,
@@ -567,7 +565,7 @@ pub struct WorldStreamer {
     next_lod_prefer_coarsen: bool,
     /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
     transitions: TransitionDirtyState,
-    pending_events: Vec<WorldEvent>,
+    pending_events: Vec<PendingEvent>,
     collider: WorldCollider,
     empty_geometry: Arc<SurfaceGeometry>,
     mesh_cache: MeshLruCache,
@@ -636,7 +634,6 @@ impl WorldStreamer {
             in_flight_lod: HashMap::new(),
             delivered: std::array::from_fn(|_| HashMap::new()),
             dirty_sky_col_blocked: HashMap::new(),
-            pending_swap_rollbacks: Vec::new(),
             hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
             stale_delivered: HashSet::new(),
@@ -717,7 +714,8 @@ impl WorldStreamer {
             }
             let changed = self.relight_dirty_chunks(&dirty);
             for tile in self.collect_light_tile_updates(&dirty, &changed) {
-                self.pending_events.push(WorldEvent::LightUpdated(tile));
+                self.pending_events
+                    .push(PendingEvent::Other(WorldEvent::LightUpdated(tile)));
             }
         }
         self
@@ -1114,7 +1112,6 @@ impl WorldStreamer {
         for bucket in &mut self.delivered {
             bucket.clear();
         }
-        self.pending_swap_rollbacks.clear();
         self.staged_meshes.clear();
         self.stale_delivered.clear();
         self.stale_ancestor_counts.clear();
@@ -1280,9 +1277,11 @@ impl WorldStreamer {
     fn has_pending_mesh_ready(&self, lod: LodCoord) -> bool {
         !self.pending_events.is_empty()
             && self.pending_events.iter().any(|ev| match ev {
-                WorldEvent::MeshReady { coord, .. } => *coord == lod,
-                WorldEvent::MeshSwap(batch) => batch.install.iter().any(|(c, _)| *c == lod),
-                _ => false,
+                PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) => *coord == lod,
+                PendingEvent::MeshSwap { batch, .. } => {
+                    batch.install.iter().any(|(c, _)| *c == lod)
+                }
+                PendingEvent::Other(_) => false,
             })
     }
 

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use mesher::{SurfaceGeometry, TransitionSpec};
 use voxel::ChunkCoord;
 
-use super::{MeshSwapBatch, WorldStreamer};
+use super::{MeshSwapBatch, WorldEvent, WorldStreamer};
 use crate::{
     lod::LodCoord, lod_overlay::LodRefreshState, mesh_cache::L0GeometryStamp,
     worldgen::TerrainFieldMode,
@@ -30,11 +30,14 @@ pub(in crate::streamer) enum DeliveryKey {
     L0Full { input_rev: u64 },
     /// 视觉 `L0` 自身故障或邻域故障降级视觉态（绝不入 `l0_geometries` / `WorldCollider` / `mesh_cache`）。
     L0FaultDegraded { input_rev: u64 },
-    /// 粗尺度节点（`L1..=L4`）的完整交付键：场求值域、过渡面规格与内容刷新版本不可分割。
+    /// 粗尺度节点（`L1..=L4`）的完整交付键：场求值域、过渡面规格与单调内容代次不可分割。
+    ///
+    /// `content_rev` 初始为 `0`，每次体素编辑触及该粗节点采样带时严格单调递增，刷新消费后
+    /// 仍保留最新代次而不回退，从类型与等价关系上杜绝历史旧载荷覆盖更新代次。
     Coarse {
         field_mode: TerrainFieldMode,
         spec: TransitionSpec,
-        refresh_rev: Option<u64>,
+        content_rev: u64,
     },
 }
 
@@ -43,55 +46,21 @@ impl DeliveryKey {
     pub(in crate::streamer) const fn coarse(
         field_mode: TerrainFieldMode,
         spec: TransitionSpec,
-        refresh_rev: Option<u64>,
+        content_rev: u64,
     ) -> Self {
         Self::Coarse {
             field_mode,
             spec,
-            refresh_rev,
-        }
-    }
-
-    /// 规范化为写入 `delivered` 表的在屏交付键（粗节点完成交付时会同步消费对应 `refresh_rev`，
-    /// 因此在屏键统一记录 `refresh_rev: None`；若后续产生新刷新，目标键带 `Some(new_rev)` 自动失配）。
-    #[inline]
-    pub(in crate::streamer) const fn for_delivered(self) -> Self {
-        match self {
-            Self::Coarse {
-                field_mode, spec, ..
-            } => Self::Coarse {
-                field_mode,
-                spec,
-                refresh_rev: None,
-            },
-            other => other,
+            content_rev,
         }
     }
 
     /// 全系统唯一交付键匹配判定（共用覆盖 `delivered`、`staged`、`in_flight` 与回滚条目）：
-    /// - 粗节点要求场求值域与过渡面规格逐位一致，且若目标存在未决刷新 `Some(rev)` 则必须精确命中该版本；
-    /// - 视觉 `L0` 节点要求变体（剪枝/宏壳/完整/故障降级）及其场模式或输入版本号完全一致。
+    /// 所有变体均要求严格全字段相等（粗节点须场求值域、过渡面规格与权威内容代次三者逐位一致；
+    /// 视觉 `L0` 节点须变体及其场模式或输入版本号完全一致），绝不放行落后内容代次的历史载荷。
     #[inline]
     pub(in crate::streamer) fn satisfies(self, target: Self) -> bool {
-        match (self, target) {
-            (
-                Self::Coarse {
-                    field_mode: actual_mode,
-                    spec: actual_spec,
-                    refresh_rev: actual_rev,
-                },
-                Self::Coarse {
-                    field_mode: target_mode,
-                    spec: target_spec,
-                    refresh_rev: target_rev,
-                },
-            ) => {
-                actual_mode == target_mode
-                    && actual_spec == target_spec
-                    && (target_rev.is_none() || actual_rev == target_rev)
-            }
-            _ => self == target,
-        }
+        self == target
     }
 
     #[inline]
@@ -113,9 +82,9 @@ impl DeliveryKey {
     }
 
     #[inline]
-    pub(in crate::streamer) const fn refresh_rev(self) -> Option<u64> {
+    pub(in crate::streamer) const fn coarse_content_rev(self) -> Option<u64> {
         match self {
-            Self::Coarse { refresh_rev, .. } => refresh_rev,
+            Self::Coarse { content_rev, .. } => Some(content_rev),
             _ => None,
         }
     }
@@ -142,11 +111,11 @@ impl DeliveryKey {
     ) -> Self {
         match self {
             Self::Coarse {
-                spec, refresh_rev, ..
+                spec, content_rev, ..
             } => Self::Coarse {
                 field_mode,
                 spec,
-                refresh_rev,
+                content_rev,
             },
             other => other,
         }
@@ -159,10 +128,10 @@ impl DeliveryKey {
         field_mode: TerrainFieldMode,
     ) -> Self {
         match self {
-            Self::Coarse { refresh_rev, .. } => Self::Coarse {
+            Self::Coarse { content_rev, .. } => Self::Coarse {
                 field_mode,
                 spec,
-                refresh_rev,
+                content_rev,
             },
             other => other,
         }
@@ -179,10 +148,7 @@ pub(in crate::streamer) struct DeliveredNode {
 impl DeliveredNode {
     #[inline]
     pub(in crate::streamer) const fn new(key: DeliveryKey, non_empty: bool) -> Self {
-        Self {
-            key: key.for_delivered(),
-            non_empty,
-        }
+        Self { key, non_empty }
     }
 }
 
@@ -229,6 +195,97 @@ impl PendingSwapRollback {
                 .zip(&batch.install)
                 .all(|((a, _), (b, _))| a == b)
     }
+
+    pub(in crate::streamer) fn references_rollback_delivered(&self, lod: LodCoord) -> bool {
+        self.unload.iter().any(|&(u, _)| u == lod)
+            || self
+                .install
+                .iter()
+                .any(|&(c, meta)| c == lod && meta.prev_delivered.is_some())
+    }
+
+    pub(in crate::streamer) fn max_lod_level(&self) -> u8 {
+        let unload_max = self.unload.iter().map(|&(u, _)| u.level).max().unwrap_or(0);
+        let install_max = self
+            .install
+            .iter()
+            .filter(|(_, meta)| meta.prev_delivered.is_some())
+            .map(|&(c, _)| c.level)
+            .max()
+            .unwrap_or(0);
+        unload_max.max(install_max)
+    }
+}
+
+/// 暂存在 `WorldStreamer::pending_events` 中的待发事件条目：
+/// 每笔滞留 `MeshSwap` 在类型层面强制绑定不可分割的 [`PendingSwapRollback`]，
+/// 彻底杜绝按调用点忘开快照或回滚猜键兜底。
+#[derive(Debug, Clone)]
+pub(in crate::streamer) enum PendingEvent {
+    Other(WorldEvent),
+    MeshSwap {
+        batch: MeshSwapBatch,
+        rollback: PendingSwapRollback,
+    },
+}
+
+impl PendingEvent {
+    #[inline]
+    pub(in crate::streamer) fn into_world_event(self) -> WorldEvent {
+        match self {
+            Self::Other(ev) => ev,
+            Self::MeshSwap { batch, .. } => WorldEvent::MeshSwap(batch),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::streamer) fn as_mesh_swap(&self) -> Option<&MeshSwapBatch> {
+        match self {
+            Self::MeshSwap { batch, .. } => Some(batch),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+/// 流式事件写入汇：外部 `poll` 路径直出 `WorldEvent`（零回滚快照分配）；
+/// 内部 `pending_events` 路径强制将 `MeshSwap` 与 `PendingSwapRollback` 结构化绑定。
+pub(in crate::streamer) enum EventSink<'a> {
+    External(&'a mut Vec<WorldEvent>),
+    Pending(&'a mut Vec<PendingEvent>),
+}
+
+impl EventSink<'_> {
+    #[inline]
+    pub(in crate::streamer) fn push(&mut self, event: WorldEvent) {
+        debug_assert!(
+            !matches!(event, WorldEvent::MeshSwap(_)),
+            "MeshSwap 必须经 push_mesh_swap 结构化绑定回滚快照"
+        );
+        match self {
+            Self::External(out) => out.push(event),
+            Self::Pending(out) => out.push(PendingEvent::Other(event)),
+        }
+    }
+
+    #[inline]
+    pub(in crate::streamer) fn push_mesh_swap(
+        &mut self,
+        batch: MeshSwapBatch,
+        build_rollback: impl FnOnce() -> PendingSwapRollback,
+    ) {
+        match self {
+            Self::External(out) => out.push(WorldEvent::MeshSwap(batch)),
+            Self::Pending(out) => {
+                let rollback = build_rollback();
+                debug_assert!(
+                    rollback.matches_batch(&batch),
+                    "PendingEvent::MeshSwap 绑定回滚快照必须与批次逐项对齐"
+                );
+                out.push(PendingEvent::MeshSwap { batch, rollback });
+            }
+        }
+    }
 }
 
 impl WorldStreamer {
@@ -259,8 +316,57 @@ impl WorldStreamer {
             DeliveryKey::coarse(
                 self.desired_lod_field_mode(lod),
                 self.lod_tree.transition_spec(lod),
-                self.lod_overlay.refresh_rev(lod),
+                self.lod_overlay.content_rev(lod),
             )
+        }
+    }
+
+    /// 判断节点是否被尚未发给客户端的待发 `MeshSwap` 引用为可回滚旧在屏节点（卸载项或原地覆写前态）。
+    ///
+    /// 这些节点在客户端屏幕上仍处于在屏状态，编辑刷新义务在 `MeshSwap` 真正经 `poll` 发出前不得清除。
+    #[inline]
+    pub(in crate::streamer) fn is_in_pending_swap_rollback(&self, lod: LodCoord) -> bool {
+        self.pending_events.iter().any(|ev| match ev {
+            PendingEvent::MeshSwap { rollback, .. } => rollback.references_rollback_delivered(lod),
+            PendingEvent::Other(_) => false,
+        })
+    }
+
+    /// 查询所有待发 `MeshSwap` 可回滚旧在屏节点中的最高 LOD 层级，供编辑影响枚举兜底。
+    #[inline]
+    pub(in crate::streamer) fn highest_pending_swap_rollback_lod(&self) -> u8 {
+        self.pending_events
+            .iter()
+            .filter_map(|ev| match ev {
+                PendingEvent::MeshSwap { rollback, .. } => Some(rollback.max_lod_level()),
+                PendingEvent::Other(_) => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 将滞留在 `pending_events` 中的所有待发事件交付至外部渲染事件流，
+    /// 并在已发出的 `MeshSwap` 真正完成出屏后清理其卸载粗节点的滞留刷新保护。
+    pub(in crate::streamer) fn drain_pending_events_into(&mut self, out: &mut Vec<WorldEvent>) {
+        if self.pending_events.is_empty() {
+            return;
+        }
+        let drained = std::mem::take(&mut self.pending_events);
+        let mut unloaded_coarse = Vec::new();
+        for ev in drained {
+            if let PendingEvent::MeshSwap { ref batch, .. } = ev {
+                for &u in &batch.unload {
+                    if u.level > 0 {
+                        unloaded_coarse.push(u);
+                    }
+                }
+            }
+            out.push(ev.into_world_event());
+        }
+        for u in unloaded_coarse {
+            if !self.is_desired(u) && !self.is_delivered(u) {
+                self.lod_overlay.clear_refresh(u);
+            }
         }
     }
 

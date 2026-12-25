@@ -7,7 +7,8 @@ use voxel::ChunkCoord;
 
 use super::{
     AabbCollisionReadiness, AimRaycastOutcome, L0GeometrySlot, PHYSICS_HOLD_MANUAL,
-    PHYSICS_HOLD_RAYCAST, PHYSICS_HOLD_WALK, WorldEvent, WorldStreamer, delivery_key::DeliveryKey,
+    PHYSICS_HOLD_RAYCAST, PHYSICS_HOLD_WALK, WorldEvent, WorldStreamer,
+    delivery_key::{DeliveryKey, EventSink, PendingEvent},
 };
 use crate::{
     collision::{
@@ -123,8 +124,9 @@ impl WorldStreamer {
             self.sort_pending_gen();
         }
         let mut pending = std::mem::take(&mut self.pending_events);
-        if self.dispatch_pending(&mut pending) {
-            self.flush_ready_transitions_tracked(&mut pending, true);
+        let mut sink = EventSink::Pending(&mut pending);
+        if self.dispatch_pending_into(&mut sink) {
+            self.flush_ready_transitions_into(&mut sink);
         }
         self.pending_events = pending;
 
@@ -186,8 +188,9 @@ impl WorldStreamer {
             && (self.is_l0_deep_interior_pruned(coord) || self.use_l0_macro_shell_mesh(coord))
         {
             let mut pending = std::mem::take(&mut self.pending_events);
-            self.reconcile_single_l0_field_mode(coord, &mut pending);
-            self.flush_ready_transitions_tracked(&mut pending, true);
+            let mut sink = EventSink::Pending(&mut pending);
+            self.reconcile_single_l0_field_mode(coord, &mut sink);
+            self.flush_ready_transitions_into(&mut sink);
             if !self.pending_events.is_empty() {
                 pending.append(&mut self.pending_events);
             }
@@ -343,8 +346,9 @@ impl WorldStreamer {
         }
         if need_dispatch {
             let mut pending = std::mem::take(&mut self.pending_events);
-            if self.dispatch_pending(&mut pending) {
-                self.flush_ready_transitions(&mut pending);
+            let mut sink = EventSink::Pending(&mut pending);
+            if self.dispatch_pending_into(&mut sink) {
+                self.flush_ready_transitions_into(&mut sink);
             }
             self.pending_events = pending;
         }
@@ -743,13 +747,14 @@ impl WorldStreamer {
         }
 
         if !self.pending_events.is_empty() {
-            self.pending_events.retain(
-                |ev| !matches!(ev, WorldEvent::MeshReady { coord: ev_lod, .. } if *ev_lod == lod),
-            );
+            self.pending_events.retain(|ev| {
+                !matches!(ev, PendingEvent::Other(WorldEvent::MeshReady { coord: ev_lod, .. }) if *ev_lod == lod)
+            });
         }
         let mut pending = std::mem::take(&mut self.pending_events);
-        if self.deliver_l0_visual_event_with_key(coord, key, Arc::clone(geom), &mut pending) {
-            self.flush_ready_transitions_tracked(&mut pending, true);
+        let mut sink = EventSink::Pending(&mut pending);
+        if self.deliver_l0_visual_event_with_key(coord, key, Arc::clone(geom), &mut sink) {
+            self.flush_ready_transitions_into(&mut sink);
         }
         self.pending_events = pending;
     }

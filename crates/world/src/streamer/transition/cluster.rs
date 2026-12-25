@@ -13,7 +13,7 @@ use crate::{
     streamer::{
         MeshSwapBatch, WorldEvent, WorldStreamer,
         delivery_key::{
-            DeliveredNode, DeliveryKey, PendingSwapRollback, SwapInstallRollback,
+            DeliveredNode, DeliveryKey, EventSink, PendingSwapRollback, SwapInstallRollback,
             SwapUnloadRollback,
         },
     },
@@ -21,14 +21,10 @@ use crate::{
 
 impl WorldStreamer {
     pub(in crate::streamer) fn flush_ready_transitions(&mut self, events: &mut Vec<WorldEvent>) {
-        self.flush_ready_transitions_tracked(events, false);
+        self.flush_ready_transitions_into(&mut EventSink::External(events));
     }
 
-    pub(in crate::streamer) fn flush_ready_transitions_tracked(
-        &mut self,
-        events: &mut Vec<WorldEvent>,
-        record_rollback: bool,
-    ) {
+    pub(in crate::streamer) fn flush_ready_transitions_into(&mut self, sink: &mut EventSink<'_>) {
         if self.staged_meshes.is_empty() && self.stale_delivered.is_empty() {
             self.transitions.clear_when_idle();
             return;
@@ -44,7 +40,7 @@ impl WorldStreamer {
 
             if self.transitions.empty_retire_dirty {
                 self.transitions.empty_retire_dirty = false;
-                if self.retire_safe_empty_ancestors(events) {
+                if self.retire_safe_empty_ancestors(sink) {
                     scratch.known_blocked.clear();
                     progressed = true;
                 }
@@ -64,7 +60,7 @@ impl WorldStreamer {
                     if self.is_delivered(anc) {
                         self.remove_stale_delivered(stale);
                         if self.remove_delivered(stale).is_some() {
-                            self.push_mesh_unloaded_event(stale, events);
+                            self.push_mesh_unloaded_event(stale, sink);
                             scratch.known_blocked.clear();
                             progressed = true;
                         }
@@ -75,7 +71,7 @@ impl WorldStreamer {
                 } else {
                     self.remove_stale_delivered(stale);
                     if self.remove_delivered(stale).is_some() {
-                        self.push_mesh_unloaded_event(stale, events);
+                        self.push_mesh_unloaded_event(stale, sink);
                         scratch.known_blocked.clear();
                         progressed = true;
                     }
@@ -95,7 +91,7 @@ impl WorldStreamer {
                     if lod.level == 0 && !self.is_chunk_faulted(lod.coord) {
                         let target = self.desired_delivery_key(lod);
                         if matches!(target, DeliveryKey::L0Pruned { .. }) {
-                            self.reconcile_single_l0_field_mode(lod.coord, events);
+                            self.reconcile_single_l0_field_mode(lod.coord, sink);
                         } else if !self.is_in_flight_key_current(lod) {
                             let prio = self.physics_l0_demand.contains_key(&lod.coord);
                             let mut need_sort = false;
@@ -137,7 +133,7 @@ impl WorldStreamer {
                         .remove(&lod)
                         .expect("方才已确认存在暂存网格");
                     if !self.is_delivered_key_current(lod) {
-                        self.commit_direct_delivery(lod, staged.key, staged.geometry, events);
+                        self.commit_direct_delivery(lod, staged.key, staged.geometry, sink);
                         scratch.known_blocked.clear();
                         progressed = true;
                     }
@@ -149,7 +145,7 @@ impl WorldStreamer {
                 {
                     self.transitions.flush_action_checks += 1;
                 }
-                if self.try_release_cluster(act, &mut scratch, events, record_rollback) {
+                if self.try_release_cluster(act, &mut scratch, sink) {
                     scratch.known_blocked.clear();
                     progressed = true;
                 }
@@ -170,8 +166,7 @@ impl WorldStreamer {
         &mut self,
         root: TransitionAction,
         scratch: &mut ClusterScratch,
-        events: &mut Vec<WorldEvent>,
-        record_rollback: bool,
+        sink: &mut EventSink<'_>,
     ) -> bool {
         let attempt = self.try_collect_ready_cluster(root, scratch);
         if attempt != ClusterAttempt::Ready {
@@ -208,8 +203,10 @@ impl WorldStreamer {
                             DeliveredNode::new(staged.key, !staged.geometry.is_empty()),
                         );
                         if lod.level > 0 {
-                            self.lod_overlay
-                                .complete_refresh_if_matches(lod, staged.key.refresh_rev());
+                            if let Some(content_rev) = staged.key.coarse_content_rev() {
+                                self.lod_overlay
+                                    .complete_refresh_if_matches(lod, content_rev);
+                            }
                             self.on_lod_refresh_completed(lod);
                         }
                         install_entries.push((
@@ -233,43 +230,28 @@ impl WorldStreamer {
         let total_events = install_entries.len() + unload_entries.len();
         if total_events <= 1 {
             for (coord, geometry, _) in install_entries {
-                self.push_mesh_ready_event(coord, geometry, events);
+                self.push_mesh_ready_event(coord, geometry, sink);
             }
             for (coord, _) in unload_entries {
-                events.push(WorldEvent::MeshUnloaded(coord));
+                sink.push(WorldEvent::MeshUnloaded(coord));
             }
         } else {
             let mut install = Vec::with_capacity(install_entries.len());
             let mut unload = Vec::with_capacity(unload_entries.len());
-            let mut rollback_install = if record_rollback {
-                Vec::with_capacity(install_entries.len())
-            } else {
-                Vec::new()
-            };
-            let mut rollback_unload = if record_rollback {
-                Vec::with_capacity(unload_entries.len())
-            } else {
-                Vec::new()
-            };
+            let mut rollback_install = Vec::with_capacity(install_entries.len());
+            let mut rollback_unload = Vec::with_capacity(unload_entries.len());
             for (coord, geometry, meta) in install_entries {
                 install.push((coord, geometry));
-                if record_rollback {
-                    rollback_install.push((coord, meta));
-                }
+                rollback_install.push((coord, meta));
             }
             for (coord, meta) in unload_entries {
                 unload.push(coord);
-                if record_rollback {
-                    rollback_unload.push((coord, meta));
-                }
+                rollback_unload.push((coord, meta));
             }
-            if record_rollback {
-                self.pending_swap_rollbacks.push(PendingSwapRollback {
-                    unload: rollback_unload,
-                    install: rollback_install,
-                });
-            }
-            events.push(WorldEvent::MeshSwap(MeshSwapBatch { install, unload }));
+            sink.push_mesh_swap(MeshSwapBatch { install, unload }, || PendingSwapRollback {
+                unload: rollback_unload,
+                install: rollback_install,
+            });
         }
         true
     }

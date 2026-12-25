@@ -13,7 +13,7 @@ use crate::{
     mesh_cache::L0GeometryStamp,
     streamer::{
         L0NeighborSlots, ReadySyncL0Neighborhood, WorldEvent, WorldStreamer,
-        delivery_key::{DeliveredNode, DeliveryKey},
+        delivery_key::{DeliveredNode, DeliveryKey, EventSink, PendingEvent},
         distance_sq, load_or_generate_chunk,
     },
 };
@@ -302,7 +302,7 @@ impl WorldStreamer {
         coord: ChunkCoord,
         data: Arc<ChunkData>,
         summary: ChunkLightSummary,
-        events: &mut Vec<WorldEvent>,
+        sink: &mut EventSink<'_>,
     ) -> bool {
         self.maybe_fold_loaded_uniform_dirty(coord, &data);
         self.insert_chunk(coord, data);
@@ -324,7 +324,7 @@ impl WorldStreamer {
                             self.in_flight_mesh.remove(&coord);
                             self.release_visual_full_l0_slot(coord);
                             need_transition_flush |=
-                                self.deliver_l0_visual_event_with_key(coord, target, geom, events);
+                                self.deliver_l0_visual_event_with_key(coord, target, geom, sink);
                         } else if !self.is_in_flight_key_current(lod) {
                             self.in_flight_mesh.remove(&coord);
                             self.needs_mesh.remove(&coord);
@@ -353,7 +353,7 @@ impl WorldStreamer {
                             let phys_held = self.physics_l0_demand.contains_key(&coord);
                             self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
                             need_transition_flush |=
-                                self.deliver_l0_visual_event_with_key(coord, target, geom, events);
+                                self.deliver_l0_visual_event_with_key(coord, target, geom, sink);
                         }
                         _ => {
                             if !self.is_in_flight_key_current(lod) {
@@ -383,7 +383,7 @@ impl WorldStreamer {
 
     /// 同步 `WorldStorage` 通过只读冷查询或后台刷盘新登记的故障块进入流式状态机。
     /// 正常健康路径仅做一次无锁原子读比较，零开销。
-    pub(super) fn sync_storage_faults(&mut self, events: &mut Vec<WorldEvent>) -> bool {
+    pub(super) fn sync_storage_faults(&mut self, sink: &mut EventSink<'_>) -> bool {
         let Some(storage) = self.storage.as_deref() else {
             return false;
         };
@@ -404,22 +404,18 @@ impl WorldStreamer {
         for (coord, reason) in newly_faulted {
             self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
             if self.is_desired(LodCoord::l0(coord)) {
-                need_transition_flush |= self.deliver_l0_visual_degraded(
-                    coord,
-                    Arc::clone(&self.empty_geometry),
-                    events,
-                );
+                need_transition_flush |=
+                    self.deliver_l0_visual_degraded(coord, Arc::clone(&self.empty_geometry), sink);
             }
         }
         need_transition_flush
     }
 
     pub(in crate::streamer) fn sync_storage_faults_into_pending(&mut self) -> bool {
-        let mut degraded_events = Vec::new();
-        let need_flush = self.sync_storage_faults(&mut degraded_events);
-        if !degraded_events.is_empty() {
-            self.pending_events.extend(degraded_events);
-        }
+        let mut pending = std::mem::take(&mut self.pending_events);
+        let mut sink = EventSink::Pending(&mut pending);
+        let need_flush = self.sync_storage_faults(&mut sink);
+        self.pending_events = pending;
         need_flush
     }
 
@@ -453,7 +449,7 @@ impl WorldStreamer {
             self.pending_events.retain(|ev| {
                 !matches!(
                     ev,
-                    WorldEvent::MeshReady { coord: lod, .. }
+                    PendingEvent::Other(WorldEvent::MeshReady { coord: lod, .. })
                         if lod.level == 0 && affected_set.contains(&lod.coord)
                 )
             });
@@ -596,8 +592,9 @@ impl WorldStreamer {
             return;
         }
         let mut pending = std::mem::take(&mut self.pending_events);
-        if self.deliver_l0_visual_degraded(coord, Arc::clone(&self.empty_geometry), &mut pending) {
-            self.flush_ready_transitions_tracked(&mut pending, true);
+        let mut sink = EventSink::Pending(&mut pending);
+        if self.deliver_l0_visual_degraded(coord, Arc::clone(&self.empty_geometry), &mut sink) {
+            self.flush_ready_transitions_into(&mut sink);
         }
         self.pending_events = pending;
     }
@@ -697,16 +694,16 @@ impl WorldStreamer {
         &mut self,
         coord: ChunkCoord,
     ) -> Option<Arc<ChunkData>> {
-        let mut emitted = Vec::new();
-        let prev = self.remove_chunk_into(coord, &mut emitted);
-        self.pending_events.extend(emitted);
+        let mut pending = std::mem::take(&mut self.pending_events);
+        let prev = self.remove_chunk_into(coord, &mut EventSink::Pending(&mut pending));
+        self.pending_events = pending;
         prev
     }
 
     pub(in crate::streamer) fn remove_chunk_into(
         &mut self,
         coord: ChunkCoord,
-        events: &mut Vec<WorldEvent>,
+        sink: &mut EventSink<'_>,
     ) -> Option<Arc<ChunkData>> {
         let prev = self.chunks.remove(&coord)?;
         self.sub_chunk_stats(&prev);
@@ -733,7 +730,7 @@ impl WorldStreamer {
         }
         let light_dirty = self.light.remove_chunk(coord);
         self.pending_light_dirty.extend(light_dirty);
-        events.push(WorldEvent::LightUnloaded(coord));
+        sink.push(WorldEvent::LightUnloaded(coord));
         Some(prev)
     }
 

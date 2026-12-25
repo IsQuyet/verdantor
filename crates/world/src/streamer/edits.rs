@@ -15,7 +15,8 @@ use voxel::{
 use super::{
     ChunkFaultError, DirtyL0Refresh, EditedVoxels, GEN_SCRATCH, L0NeighborSlots, MESH_SCRATCH,
     ReadySyncL0Neighborhood, VdbUndoError, WorldEvent, WorldStreamer, build_l0_mesh,
-    delivery_key::DeliveryKey, is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
+    delivery_key::{DeliveryKey, EventSink, PendingEvent},
+    is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
     transition::compute_lod_edit_impact,
 };
 use crate::{
@@ -750,9 +751,10 @@ impl WorldStreamer {
                 let summary = ChunkLightSummary::extract(&data, &self.content);
                 let needs_sky_roof = !summary.is_all_opaque();
                 let mut pending = std::mem::take(&mut self.pending_events);
-                let need_flush = self.install_loaded_l0_chunk(coord, data, summary, &mut pending);
+                let mut sink = EventSink::Pending(&mut pending);
+                let need_flush = self.install_loaded_l0_chunk(coord, data, summary, &mut sink);
                 if need_flush {
-                    self.flush_ready_transitions_tracked(&mut pending, true);
+                    self.flush_ready_transitions_into(&mut sink);
                 }
                 self.pending_events = pending;
                 needs_sky_roof
@@ -804,8 +806,9 @@ impl WorldStreamer {
             self.dirty_sky_col_blocked.remove(coord);
             if self.lod_tree.contains_l0(*coord) && self.is_l0_deep_interior_pruned(*coord) {
                 let mut pending = std::mem::take(&mut self.pending_events);
-                self.reconcile_single_l0_field_mode(*coord, &mut pending);
-                self.flush_ready_transitions_tracked(&mut pending, true);
+                let mut sink = EventSink::Pending(&mut pending);
+                self.reconcile_single_l0_field_mode(*coord, &mut sink);
+                self.flush_ready_transitions_into(&mut sink);
                 self.pending_events = pending;
                 if self.light.has_column_below(*coord) {
                     self.pending_light_dirty.push(*coord);
@@ -1115,8 +1118,9 @@ impl WorldStreamer {
         }
         if dispatch_after_refresh {
             let mut pending = std::mem::take(&mut self.pending_events);
-            if self.dispatch_pending(&mut pending) {
-                self.flush_ready_transitions_tracked(&mut pending, true);
+            let mut sink = EventSink::Pending(&mut pending);
+            if self.dispatch_pending_into(&mut sink) {
+                self.flush_ready_transitions_into(&mut sink);
             }
             self.pending_events = pending;
         }
@@ -1130,12 +1134,12 @@ impl WorldStreamer {
         let mut swap_affected = HashSet::new();
         if !self.pending_events.is_empty() {
             self.pending_events.retain(|ev| match ev {
-                WorldEvent::MeshReady { coord, .. }
+                PendingEvent::Other(WorldEvent::MeshReady { coord, .. })
                     if coord.level == 0 && dirty_set.contains(&coord.coord) =>
                 {
                     false
                 }
-                WorldEvent::MeshSwap(batch) => {
+                PendingEvent::MeshSwap { batch, .. } => {
                     for (lod, _) in &batch.install {
                         if lod.level == 0 && dirty_set.contains(&lod.coord) {
                             swap_affected.insert(lod.coord);
@@ -1199,8 +1203,9 @@ impl WorldStreamer {
             // （深腹剪枝或 MacroShell），严禁撤掉 Shell 工作后误交付 Full 并残留旧 Full 碰撞槽。
             if !physics_active && self.is_desired(lod) && target_key.is_l0_pruned() {
                 let mut pending = std::mem::take(&mut self.pending_events);
-                self.reconcile_single_l0_field_mode(coord, &mut pending);
-                self.flush_ready_transitions_tracked(&mut pending, true);
+                let mut sink = EventSink::Pending(&mut pending);
+                self.reconcile_single_l0_field_mode(coord, &mut sink);
+                self.flush_ready_transitions_into(&mut sink);
                 self.pending_events = pending;
                 let empty = Arc::clone(&self.empty_geometry);
                 fresh_visuals.insert(coord, (target_key, Arc::clone(&empty)));
@@ -1252,13 +1257,14 @@ impl WorldStreamer {
                 self.staged_meshes.remove(&lod);
                 self.release_visual_full_l0_slot(coord);
                 let mut pending = std::mem::take(&mut self.pending_events);
+                let mut sink = EventSink::Pending(&mut pending);
                 if self.deliver_l0_visual_event_with_key(
                     coord,
                     target_key,
                     Arc::clone(&geom),
-                    &mut pending,
+                    &mut sink,
                 ) {
-                    self.flush_ready_transitions_tracked(&mut pending, true);
+                    self.flush_ready_transitions_into(&mut sink);
                 }
                 self.pending_events = pending;
                 fresh_visuals.insert(coord, (target_key, Arc::clone(&geom)));
@@ -1366,13 +1372,14 @@ impl WorldStreamer {
                             input_rev: self.surface_input_rev(coord),
                         };
                         let mut pending = std::mem::take(&mut self.pending_events);
+                        let mut sink = EventSink::Pending(&mut pending);
                         if self.deliver_l0_visual_event_with_key(
                             coord,
                             degraded_key,
                             Arc::clone(&geom),
-                            &mut pending,
+                            &mut sink,
                         ) {
-                            self.flush_ready_transitions_tracked(&mut pending, true);
+                            self.flush_ready_transitions_into(&mut sink);
                         }
                         self.pending_events = pending;
                         fresh_visuals.insert(coord, (degraded_key, Arc::clone(&geom)));
@@ -1391,13 +1398,14 @@ impl WorldStreamer {
 
                 if visual_active {
                     let mut pending = std::mem::take(&mut self.pending_events);
+                    let mut sink = EventSink::Pending(&mut pending);
                     if self.deliver_l0_visual_event_with_key(
                         coord,
                         full_key,
                         Arc::clone(&geom),
-                        &mut pending,
+                        &mut sink,
                     ) {
-                        self.flush_ready_transitions_tracked(&mut pending, true);
+                        self.flush_ready_transitions_into(&mut sink);
                     }
                     self.pending_events = pending;
                     fresh_visuals.insert(coord, (full_key, Arc::clone(&geom)));
@@ -1418,7 +1426,7 @@ impl WorldStreamer {
             self.pending_events.retain(|ev| {
                 !matches!(
                     ev,
-                    WorldEvent::MeshReady { coord, .. }
+                    PendingEvent::Other(WorldEvent::MeshReady { coord, .. })
                         if updated_meshes.iter().any(|(u, _)| u == coord)
                 )
             });
@@ -1498,10 +1506,11 @@ impl WorldStreamer {
 
     #[inline]
     fn highest_delivered_lod(&self) -> u8 {
-        (1..=MAX_LOD_LEVEL)
+        let delivered_max = (1..=MAX_LOD_LEVEL)
             .rev()
             .find(|&lvl| !self.delivered[lvl as usize].is_empty())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        delivered_max.max(self.highest_pending_swap_rollback_lod())
     }
 
     fn record_dirty_l0_chunks(
@@ -1601,8 +1610,9 @@ impl WorldStreamer {
         let mut queued = 0_usize;
         for lod in impacted_lods {
             if !self.is_desired(lod) {
-                // 仍在屏（stale_delivered）的粗节点必须保留其未交付内容刷新义务，直至真正退场或折返后完成刷新交付。
-                if !self.is_delivered(lod) {
+                // 仍在屏（stale_delivered）或位于尚未发出待发 MeshSwap 回滚快照中的粗节点必须保留
+                // 本次新编辑的未交付内容刷新义务，直至真正出屏或回滚/折返后完成刷新交付。
+                if !self.is_delivered(lod) && !self.is_in_pending_swap_rollback(lod) {
                     self.lod_overlay.clear_refresh(lod);
                 }
                 continue;

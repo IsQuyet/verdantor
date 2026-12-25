@@ -25,7 +25,9 @@ use crate::{
     lod_tree::TRANSITION_FACE_DIRS,
     streamer::{
         WorldEvent, WorldStreamer,
-        delivery_key::{DeliveredNode, SwapInstallRollback, SwapUnloadRollback},
+        delivery_key::{
+            DeliveredNode, EventSink, PendingEvent, SwapInstallRollback, SwapUnloadRollback,
+        },
     },
 };
 
@@ -74,6 +76,9 @@ impl WorldStreamer {
         let Some(old_spec) = old_key.coarse_spec() else {
             return false;
         };
+        if old_key.coarse_content_rev() != Some(self.lod_overlay.content_rev(lod)) {
+            return false;
+        }
         if old_spec == new_spec {
             self.pending_spec_updates.remove(&lod);
             return false;
@@ -123,7 +128,7 @@ impl WorldStreamer {
 
     /// 统一空祖先退场转局部新增：仅在增量候选子集 `empty_stale_refine_candidates` 非空且状态变更后触发，
     /// 保留整组协同退场语义（`retiring.contains(&nb_cov)`），避免每帧全表扫描 `stale_delivered`。
-    pub(super) fn retire_safe_empty_ancestors(&mut self, events: &mut Vec<WorldEvent>) -> bool {
+    pub(super) fn retire_safe_empty_ancestors(&mut self, sink: &mut EventSink<'_>) -> bool {
         if self.empty_stale_refine_candidates.is_empty() {
             return false;
         }
@@ -162,7 +167,7 @@ impl WorldStreamer {
         for anc in retired {
             self.remove_stale_delivered(anc);
             if self.remove_delivered(anc).is_some() {
-                self.push_mesh_unloaded_event(anc, events);
+                self.push_mesh_unloaded_event(anc, sink);
                 let mut staged_leaves = Vec::new();
                 self.for_each_desired_leaf(anc, &mut |leaf| {
                     if self.staged_meshes.contains_key(&leaf) {
@@ -677,8 +682,10 @@ impl WorldStreamer {
                     DeliveredNode::new(staged.key, !staged.geometry.is_empty()),
                 );
                 if lod.level > 0 {
-                    self.lod_overlay
-                        .complete_refresh_if_matches(lod, staged.key.refresh_rev());
+                    if let Some(content_rev) = staged.key.coarse_content_rev() {
+                        self.lod_overlay
+                            .complete_refresh_if_matches(lod, content_rev);
+                    }
                     self.on_lod_refresh_completed(lod);
                 }
                 install_entries.push((
@@ -706,12 +713,12 @@ impl WorldStreamer {
     pub(in crate::streamer) fn unload_stale_descendants(
         &mut self,
         anc: LodCoord,
-        events: &mut Vec<WorldEvent>,
+        sink: &mut EventSink<'_>,
     ) {
         let mut unload_entries = Vec::new();
         self.unload_stale_descendants_tracked(anc, &mut unload_entries);
         for (coord, _) in unload_entries {
-            events.push(WorldEvent::MeshUnloaded(coord));
+            sink.push(WorldEvent::MeshUnloaded(coord));
         }
     }
 
@@ -764,9 +771,9 @@ impl WorldStreamer {
         &mut self,
         lod: LodCoord,
         geom: Arc<SurfaceGeometry>,
-        events: &mut Vec<WorldEvent>,
+        sink: &mut EventSink<'_>,
     ) {
-        events.push(WorldEvent::MeshReady {
+        sink.push(WorldEvent::MeshReady {
             coord: lod,
             geometry: geom,
         });
@@ -778,20 +785,21 @@ impl WorldStreamer {
         }
     }
 
-    pub(super) fn push_mesh_unloaded_event(&mut self, lod: LodCoord, events: &mut Vec<WorldEvent>) {
+    pub(super) fn push_mesh_unloaded_event(&mut self, lod: LodCoord, sink: &mut EventSink<'_>) {
         self.release_unloaded_l0(lod);
-        if lod.level > 0 {
+        if lod.level > 0 && !self.is_in_pending_swap_rollback(lod) {
             self.lod_overlay.clear_refresh(lod);
         }
-        events.push(WorldEvent::MeshUnloaded(lod));
+        sink.push(WorldEvent::MeshUnloaded(lod));
     }
 
     pub(in crate::streamer) fn emit_mesh_unloaded_pending(&mut self, lod: LodCoord) {
         self.release_unloaded_l0(lod);
-        if lod.level > 0 {
+        if lod.level > 0 && !self.is_in_pending_swap_rollback(lod) {
             self.lod_overlay.clear_refresh(lod);
         }
-        self.pending_events.push(WorldEvent::MeshUnloaded(lod));
+        self.pending_events
+            .push(PendingEvent::Other(WorldEvent::MeshUnloaded(lod)));
     }
 
     pub(in crate::streamer) fn first_unready_desired_descendant(
@@ -832,17 +840,18 @@ impl WorldStreamer {
             );
         }
         for lvl in 1..=MAX_LOD_LEVEL {
-            for (coord, node) in &self.delivered[lvl as usize] {
+            for (&coord, node) in &self.delivered[lvl as usize] {
+                let lod = LodCoord::new(lvl, coord);
+                let DeliveryKey::Coarse { content_rev, .. } = node.key else {
+                    panic!(
+                        "delivered[{lvl}] 节点 {coord:?} 必须携带 Coarse 交付键，实得 {:?}",
+                        node.key
+                    );
+                };
                 assert!(
-                    matches!(
-                        node.key,
-                        DeliveryKey::Coarse {
-                            refresh_rev: None,
-                            ..
-                        }
-                    ),
-                    "delivered[{lvl}] 节点 {coord:?} 必须携带规范化 Coarse(refresh_rev=None) 交付键，实得 {:?}",
-                    node.key
+                    content_rev <= self.lod_overlay.content_rev(lod),
+                    "delivered[{lvl}] 节点 {coord:?} 的 content_rev({content_rev}) 不得超前于权威代次({})",
+                    self.lod_overlay.content_rev(lod)
                 );
             }
         }

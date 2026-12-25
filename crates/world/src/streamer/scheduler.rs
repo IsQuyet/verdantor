@@ -236,10 +236,7 @@ impl WorldStreamer {
         light_budget: Option<Duration>,
     ) {
         let mut need_transition_flush = self.sync_storage_faults_into_pending();
-        if !self.pending_events.is_empty() {
-            events.append(&mut self.pending_events);
-        }
-        self.pending_swap_rollbacks.clear();
+        self.drain_pending_events_into(events);
         while let Ok(done) = self.done_rx.try_recv() {
             need_transition_flush |= self.handle_done(done, events);
         }
@@ -247,9 +244,6 @@ impl WorldStreamer {
         need_transition_flush |= self.dispatch_pending(events);
         if need_transition_flush {
             self.flush_ready_transitions(events);
-        }
-        if self.pending_events.is_empty() {
-            self.pending_swap_rollbacks.clear();
         }
         if let Some(storage) = self.storage.as_deref() {
             let flushed_seq = storage.flushed_seq();
@@ -266,8 +260,7 @@ impl WorldStreamer {
         self.poll_with_budget(events, None);
         while !self.is_idle() {
             if !self.pending_events.is_empty() {
-                events.append(&mut self.pending_events);
-                self.pending_swap_rollbacks.clear();
+                self.drain_pending_events_into(events);
                 if self.is_idle() {
                     break;
                 }
@@ -282,12 +275,7 @@ impl WorldStreamer {
                 if self.dispatch_pending(events) {
                     self.flush_ready_transitions(events);
                 }
-                if !self.pending_events.is_empty() {
-                    events.append(&mut self.pending_events);
-                }
-                if self.pending_events.is_empty() {
-                    self.pending_swap_rollbacks.clear();
-                }
+                self.drain_pending_events_into(events);
                 if self.is_idle() {
                     break;
                 }
@@ -405,7 +393,7 @@ impl WorldStreamer {
         self.pending_events.retain(|ev| {
             !matches!(
                 ev,
-                WorldEvent::LightUnloaded(unloaded)
+                super::delivery_key::PendingEvent::Other(WorldEvent::LightUnloaded(unloaded))
                     if emitted.iter().any(|t| t.coord == *unloaded)
             )
         });
