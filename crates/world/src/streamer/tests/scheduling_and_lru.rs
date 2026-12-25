@@ -370,6 +370,7 @@ fn boundary_pacing_reuses_mesh_lru_with_zero_inflation_and_invalidates_on_edit()
         .cloned()
         .expect("原点 L0 应已交付");
     let edit_out = streamer.edit_block([4, 16, 4], stone);
+    assert_eq!(edit_out.modified_voxels, 1);
     let expected_stamp = streamer.authoritative_complete_stamp(edit_coord).unwrap();
     assert!(
         streamer
@@ -378,12 +379,22 @@ fn boundary_pacing_reuses_mesh_lru_with_zero_inflation_and_invalidates_on_edit()
             .is_none(),
         "编辑后受影响 L0 的缓存条目必须立刻失效"
     );
-    let post_edit_arc = edit_out
-        .updated_meshes
+    let mut edit_ev = Vec::new();
+    streamer.poll(&mut edit_ev);
+    let post_edit_arc = edit_ev
         .iter()
-        .find(|(lod, _)| *lod == LodCoord::l0(edit_coord))
-        .map(|(_, geom)| Arc::clone(geom))
-        .expect("编辑后原点 L0 应有新几何");
+        .find_map(|ev| match ev {
+            WorldEvent::MeshReady { coord, geometry } if *coord == LodCoord::l0(edit_coord) => {
+                Some(Arc::clone(geometry))
+            }
+            WorldEvent::MeshSwap(b) => b
+                .install
+                .iter()
+                .find(|(c, _)| *c == LodCoord::l0(edit_coord))
+                .map(|(_, g)| Arc::clone(g)),
+            _ => None,
+        })
+        .expect("编辑后原点 L0 应经 poll() 交付新几何");
     assert!(!Arc::ptr_eq(&pre_edit_arc, &post_edit_arc));
 }
 
@@ -2964,7 +2975,7 @@ fn out_of_view_deep_interior_undo_never_prunes_or_emits_phantom_mesh() {
     streamer.wait_until_idle(&mut events);
 
     events.clear();
-    let outcome = streamer
+    let _outcome = streamer
         .apply_vdb_undo(undo)
         .expect("视距外 apply_vdb_undo 应成功");
     streamer.wait_until_idle(&mut events);
@@ -2976,13 +2987,6 @@ fn out_of_view_deep_interior_undo_never_prunes_or_emits_phantom_mesh() {
     assert!(
         !streamer.is_delivered(cold_lod),
         "视距外纯岩块撤销折叠后绝不得进入 delivered"
-    );
-    assert!(
-        !outcome
-            .updated_meshes
-            .iter()
-            .any(|(lod, _)| *lod == cold_lod),
-        "视距外纯岩块撤销折叠后 updated_meshes 不得包含幽灵网格"
     );
     assert!(
         !events

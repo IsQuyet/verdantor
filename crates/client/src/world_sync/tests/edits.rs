@@ -4,11 +4,13 @@ use super::super::pack_install::pack_with_tls;
 use super::super::*;
 use super::harness::{
     SyncHarness, TempDirGuard, coarse_lod1_view, fine_lod1_view, make_lod1_streamer,
-    sample_geometry, sample_packed, sample_quad_geometry, sky_4000m_view,
+    sample_geometry, sample_packed, sky_4000m_view,
 };
 
 #[test]
 fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
     let mut h = SyncHarness::new(false);
     let mut streamer = WorldStreamer::new(
         TerrainGenerator::new(TerrainConfig::default()),
@@ -16,18 +18,37 @@ fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
             max_lod: 0,
             ..StreamerConfig::default()
         },
-    );
+    )
+    .with_content(content);
+
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let mut ev = Vec::new();
+    streamer.wait_until_idle(&mut ev);
+    for e in ev.drain(..) {
+        h.sync.apply_world_event(e);
+    }
+    h.drain_pending_packs(None);
+    while !h.sync.pending_install.is_empty() {
+        h.step_ecs();
+    }
 
     let coord = LodCoord::l0(ChunkCoord::new(0, 0, 0));
-    h.finish_pack_sample(coord);
-    h.step_ecs();
-    assert_eq!(h.sync.total_triangles, 1);
+    let before_tris = h.sync.installed[&coord].triangles;
+    let before_total = h.sync.total_triangles;
 
     // 模拟存在在途旧异步打包票据 99。
     h.sync.insert_in_flight_pack(coord, 99);
-    h.apply_edit_immediately(&mut streamer, &[(coord, sample_quad_geometry())]);
+    let outcome = streamer.edit_block([4, 16, 4], brick);
+    assert_eq!(outcome.modified_voxels, 1);
+    assert!(outcome.dirty_chunks.contains(&coord.coord));
+    h.apply_edit_immediately(&mut streamer, &outcome.dirty_chunks);
 
-    assert_eq!(h.sync.total_triangles, 2);
+    let after_tris = h.sync.installed[&coord].triangles;
+    assert_ne!(after_tris, before_tris, "编辑后三角形数必须反映新网格");
+    assert_eq!(
+        h.sync.total_triangles,
+        before_total - before_tris + after_tris
+    );
     assert!(h.sync.in_flight_pack.is_empty());
 
     // 滞后的旧异步打包结果到达必须被丢弃，不能覆写编辑结果。
@@ -37,7 +58,7 @@ fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
         packed: Some(sample_packed()),
         source_geom: Weak::new(),
     });
-    assert_eq!(h.sync.total_triangles, 2);
+    assert_eq!(h.sync.installed[&coord].triangles, after_tris);
     assert!(h.sync.pending_install.is_empty());
 }
 
@@ -70,7 +91,7 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
     // 2. 切入近距触发连续 L1 -> L0 细化，并在打包交错途中对已交付 L0 块执行即时本地编辑。
     streamer.update_view(fine_lod1_view());
     let edited_lod = LodCoord::l0(ChunkCoord::new(0, 0, 0));
-    let mut edited_arc: Option<Arc<SurfaceGeometry>> = None;
+    let mut did_edit = false;
     let settle_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < settle_deadline {
         events.clear();
@@ -82,36 +103,30 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
         // 每次仅打包少量队列，刻意拉长多帧细化换挡窗口并插入即时编辑。
         h.drain_pending_packs(Some(2));
 
-        if edited_arc.is_none()
+        if !did_edit
             && h.sync.installed.contains_key(&edited_lod)
             && streamer.chunk(edited_lod.coord).is_some()
         {
             let outcome = streamer.edit_block([4, 16, 4], brick);
             assert_eq!(outcome.modified_voxels, 1);
-            edited_arc = outcome
-                .updated_meshes
-                .iter()
-                .find(|(c, _)| *c == edited_lod)
-                .map(|(_, g)| Arc::clone(g));
-            assert!(edited_arc.is_some(), "编辑区块必须出现在 updated_meshes 中");
+            assert!(outcome.dirty_chunks.contains(&edited_lod.coord));
+            h.apply_edit_immediately(&mut streamer, &outcome.dirty_chunks);
+            h.assert_installed_no_overlap_and_bytes_conserved();
 
-            // 先断言 poll() 不重复发射已由 updated_meshes 返回的 MeshReady，再消费单通道更新。
+            // poll() 单通道交付后，紧随的二次 poll() 不得重复发射相同 MeshReady。
             let mut poll_check = Vec::new();
             streamer.poll(&mut poll_check);
             assert!(
                 !poll_check.iter().any(|ev| matches!(
                     ev,
-                    WorldEvent::MeshReady { coord, .. }
-                        if outcome.updated_meshes.iter().any(|(c, _)| c == coord)
+                    WorldEvent::MeshReady { coord, .. } if *coord == edited_lod
                 )),
-                "单通道交付后 poll() 不得重复发射 MeshReady"
+                "单通道交付后后续 poll() 不得重复发射 MeshReady"
             );
             for ev in poll_check {
                 h.sync.apply_world_event(ev);
             }
-
-            h.apply_edit_immediately(&mut streamer, &outcome.updated_meshes);
-            h.assert_installed_no_overlap_and_bytes_conserved();
+            did_edit = true;
         }
 
         h.step_ecs();
@@ -126,7 +141,7 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
         }
     }
 
-    let _edited_arc = edited_arc.expect("细化过程中应完成一次即时编辑");
+    assert!(did_edit, "细化过程中应完成一次即时编辑");
     assert!(h.sync.is_settled(), "连续细化与编辑交错后必须完全收敛");
     assert_eq!(h.sync.superseded_count(), 0);
     assert!(!h.sync.installed.contains_key(&anc), "粗祖先细化后必须退役");
@@ -190,15 +205,12 @@ fn staged_edit_before_siblings_ready_defers_delivery_without_overlap_while_paren
     streamer.set_in_flight_limits(1, 0);
     streamer.update_view(fine_lod1_view());
 
-    // 在兄弟尚未齐备时编辑子块：updated_meshes 不得提前返回暂存子块，也不得抢装造成重叠。
+    // 在兄弟尚未齐备时编辑子块：经 poll() 单通道也不得提前发射暂存子块，也不得抢装造成重叠。
     let target_lod = LodCoord::l0(ChunkCoord::new(2, 0, 0));
     let outcome = streamer.edit_block([2 * 32 + 4, 16, 4], brick);
     assert_eq!(outcome.modified_voxels, 1);
-    assert!(
-        outcome.updated_meshes.is_empty(),
-        "兄弟未齐时暂存子块绝不能通过 updated_meshes 提前交付"
-    );
-    h.apply_edit_immediately(&mut streamer, &outcome.updated_meshes);
+    assert!(outcome.dirty_chunks.contains(&target_lod.coord));
+    h.apply_edit_immediately(&mut streamer, &outcome.dirty_chunks);
     assert!(!h.sync.installed.contains_key(&target_lod));
     h.step_ecs();
     h.assert_ecs_visible_no_overlap_and_bytes_conserved();
@@ -339,39 +351,22 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         assert!(h.sync.installed.contains_key(&anc));
         let anc_entity = h.sync.installed[&anc].entity;
 
-        // 2. 切入细化视图并让 7 个空兄弟及其 26 邻域（dist_sq <= 9）先就绪短路进 staged_meshes，
-        //    而 target_c0=(2,2,0) 因邻块 (1,1,-1) (dist_sq = 12) 尚未生成而停留在 needs_mesh。
-        //    焦点保持在 (3,3,1) 且使相邻 L1(0,1,0)/L1(1,1,-1) 位于相机近域半径内，确保挖空折叠后不触发邻块回粗挡住 anc 细化。
+        // 2. 切入细化视图（仅令 anc 自身因相机落入其包围盒而细分，邻块保持 L1 不触发全图连带裂分），
+        //    让 7 个空兄弟及其邻域先就绪，仅保留 target_c0 的远角邻块 (1,1,-1) 未生成以维持 anc 编辑前在屏。
         let fine_view = LodViewParams {
-            camera_pos: [48.0, 56.0, 16.0],
-            viewport_height_px: 1440.0,
+            camera_pos: [48.0, 48.0, 16.0],
+            viewport_height_px: 16.0,
             root_radius: 3,
             ..coarse_view
         };
         streamer.set_in_flight_limits(1, 64);
         streamer.update_view(fine_view);
-        let seven_siblings_meshed_ready = |s: &WorldStreamer| {
-            anc.children()
-                .into_iter()
-                .filter(|&c| c != target_lod)
-                .all(|c| {
-                    for dz in -1_i64..=1 {
-                        for dy in -1_i64..=1 {
-                            for dx in -1_i64..=1 {
-                                let nb =
-                                    ChunkCoord::new(c.coord.x + dx, c.coord.y + dy, c.coord.z + dz);
-                                if s.is_desired_l0(nb) && s.chunk(nb).is_none() {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    true
-                })
-        };
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !seven_siblings_meshed_ready(&streamer) || streamer.stats().in_flight_mesh > 0 {
-            assert!(Instant::now() < deadline, "7 个空兄弟构网就绪轮询超时");
+        while streamer.stats().pending_mesh > 1 || streamer.stats().in_flight_mesh > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "7 个空兄弟与 L1 邻块就绪轮询超时"
+            );
             ev.clear();
             streamer.poll_with_budget(&mut ev, None);
             for e in ev.drain(..) {
@@ -400,17 +395,17 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             outcome.dirty_chunks.contains(&target_c0),
             "编辑结果应包含目标脏块"
         );
-        assert!(
-            outcome.updated_meshes.iter().all(|(c, _)| *c != target_lod),
-            "尚未交付在屏的 L0 子块不得绕过 poll() 提前进入 EditOutcome::updated_meshes"
-        );
-        h.apply_edit_with_dirty_immediately(
-            &mut streamer,
-            &outcome.dirty_chunks,
-            &outcome.updated_meshes,
-        );
+        h.apply_edit_immediately(&mut streamer, &outcome.dirty_chunks);
 
-        // 4. 严苛断言当帧（下帧 Stream 运行前）ECS 可见性绝无父子重叠、粗父块已隐藏/销毁且字节守恒。
+        // 4. 移除逐面 surface_free 证明器后，anc 的原子换挡簇会保守纳入非空邻块 L1(1,0,0) 的 UpdateSpec；
+        //    当批内存在未同步打包的邻块时必须保持 anc 在屏零重叠等待，并在邻块打包完毕后同帧原子隐藏/销毁 anc。
+        if !h.sync.pending_swaps.is_empty() {
+            assert!(h.sync.installed.contains_key(&anc));
+            assert!(!h.sync.installed.contains_key(&target_lod));
+            h.assert_ecs_visible_no_overlap_and_bytes_conserved();
+            h.drain_pending_packs(None);
+            h.step_ecs();
+        }
         assert_eq!(h.sync.installed.contains_key(&target_lod), !carve_to_empty);
         assert!(!h.sync.installed.contains_key(&anc));
         if keep_parent_arc {
@@ -458,19 +453,19 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
         let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
         assert_eq!(outcome.modified_voxels, 1);
         assert!(outcome.dirty_chunks.contains(&target_c0));
-        assert!(
-            outcome.updated_meshes.iter().all(|(c, _)| *c != target_lod),
-            "空祖先裂开产生的新 L0 应经 poll() 唯一出口结算而非提前放入 updated_meshes"
-        );
-        h.apply_edit_with_dirty_immediately(
-            &mut streamer,
-            &outcome.dirty_chunks,
-            &outcome.updated_meshes,
-        );
+        h.apply_edit_immediately(&mut streamer, &outcome.dirty_chunks);
         assert!(
             h.sync.installed.contains_key(&target_lod),
             "+4000m 纯空首砖必须在编辑当帧完成客户端 GPU 打包并安装上屏"
         );
+        assert!(
+            h.sync
+                .pending_swaps
+                .values()
+                .all(|b| b.remaining_packs == 0),
+            "首砖上屏当帧不应残留未打包完成的 pending_swaps"
+        );
+        h.step_ecs();
         assert!(h.sync.pending_swaps.is_empty());
         h.assert_ecs_visible_no_overlap_and_bytes_conserved();
     }
@@ -528,15 +523,19 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
         let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
         assert_eq!(outcome.modified_voxels, 1);
         assert!(outcome.dirty_chunks.contains(&target_c0));
-        h.apply_edit_with_dirty_immediately(
-            &mut streamer,
-            &outcome.dirty_chunks,
-            &outcome.updated_meshes,
-        );
+        h.apply_edit_immediately(&mut streamer, &outcome.dirty_chunks);
         assert!(
             h.sync.installed.contains_key(&target_lod),
             "已清空高空 270 历史脏块后放首砖必须在编辑当帧上屏"
         );
+        assert!(
+            h.sync
+                .pending_swaps
+                .values()
+                .all(|b| b.remaining_packs == 0),
+            "已清空高空放首砖当帧不应残留未打包完成的 pending_swaps"
+        );
+        h.step_ecs();
         assert!(h.sync.pending_swaps.is_empty());
         h.assert_ecs_visible_no_overlap_and_bytes_conserved();
         streamer.shutdown_discard();
@@ -599,15 +598,7 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
     assert_eq!(outcome.modified_voxels, 1);
     assert!(outcome.dirty_chunks.contains(&target_c0));
-    assert!(
-        outcome.updated_meshes.iter().all(|(c, _)| *c != target_lod),
-        "未交付的空天首砖 L0 应经 poll() 唯一出口结算而非提前进入 updated_meshes"
-    );
-    h.apply_edit_with_dirty_immediately(
-        &mut streamer,
-        &outcome.dirty_chunks,
-        &outcome.updated_meshes,
-    );
+    h.apply_edit_immediately(&mut streamer, &outcome.dirty_chunks);
 
     // 当帧瞬态窗口：other_l1 仍在打包，old_anc 必须继续在屏，target_lod 绝不抢装重叠。
     assert_eq!(h.sync.pending_swaps.len(), 1);
@@ -667,7 +658,6 @@ fn breaking_last_high_sky_brick_unloads_gpu_light_volume_slot_via_edit_fast_path
         &mut streamer,
         &place.updated_lights,
         &place.dirty_chunks,
-        &place.updated_meshes,
         Some(&mut lv),
     );
     assert_eq!(
@@ -685,7 +675,6 @@ fn breaking_last_high_sky_brick_unloads_gpu_light_volume_slot_via_edit_fast_path
         &mut streamer,
         &remove.updated_lights,
         &remove.dirty_chunks,
-        &remove.updated_meshes,
         Some(&mut lv),
     );
     assert!(

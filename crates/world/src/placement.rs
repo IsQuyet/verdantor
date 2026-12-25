@@ -1463,7 +1463,17 @@ mod tests {
                 assert_eq!(voxels_placed, preview.cost);
                 assert_eq!(consumed, preview.cost);
                 assert_eq!(edit_outcome.modified_voxels, preview.cost as usize);
-                assert!(!edit_outcome.updated_meshes.is_empty());
+                let mut ev = Vec::new();
+                streamer.poll(&mut ev);
+                assert!(ev.iter().any(|e| match e {
+                    crate::streamer::WorldEvent::MeshReady { coord, geometry } => {
+                        coord.level == 0 && !geometry.is_empty()
+                    }
+                    crate::streamer::WorldEvent::MeshSwap(b) => {
+                        b.install.iter().any(|(c, g)| c.level == 0 && !g.is_empty())
+                    }
+                    _ => false,
+                }));
             }
             other => panic!("unexpected placement outcome: {other:?}"),
         }
@@ -1801,11 +1811,21 @@ active_slot = 8
             PlacementOutcome::Placed {
                 voxels_placed,
                 consumed,
-                edit_outcome,
+                edit_outcome: _,
             } => {
                 assert_eq!(voxels_placed, adp_preview.cost);
                 assert_eq!(consumed, adp_preview.cost);
-                assert!(!edit_outcome.updated_meshes.is_empty());
+                let mut ev = Vec::new();
+                streamer.poll(&mut ev);
+                assert!(ev.iter().any(|e| match e {
+                    crate::streamer::WorldEvent::MeshReady { coord, geometry } => {
+                        coord.level == 0 && !geometry.is_empty()
+                    }
+                    crate::streamer::WorldEvent::MeshSwap(b) => {
+                        b.install.iter().any(|(c, g)| c.level == 0 && !g.is_empty())
+                    }
+                    _ => false,
+                }));
             }
             other => panic!("unexpected adaptive outcome: {other:?}"),
         }
@@ -1847,9 +1867,20 @@ active_slot = 8
             PlacementOutcome::Placed {
                 voxels_placed: 1,
                 consumed: 1,
-                ref edit_outcome,
-            } if edit_outcome.updated_meshes.iter().any(|(_, g)| !g.is_empty())
+                ..
+            }
         ));
+        let mut iso_ev = Vec::new();
+        streamer.poll(&mut iso_ev);
+        assert!(iso_ev.iter().any(|e| match e {
+            crate::streamer::WorldEvent::MeshReady { coord, geometry } => {
+                coord.level == 0 && !geometry.is_empty()
+            }
+            crate::streamer::WorldEvent::MeshSwap(b) => {
+                b.install.iter().any(|(c, g)| c.level == 0 && !g.is_empty())
+            }
+            _ => false,
+        }));
         let iso_nat = sample_at(streamer.chunks(), iso_coord).unwrap().natural;
         assert!(iso_nat.is_inside() && iso_nat.density() < NaturalSample::SURFACE);
 

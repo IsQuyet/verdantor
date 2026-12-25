@@ -11,8 +11,7 @@ use voxel::{
 
 use super::{
     ChunkFaultError, EditedVoxels, GEN_SCRATCH, L0NeighborSlots, MESH_SCRATCH,
-    ReadySyncL0Neighborhood, VdbUndoError, WorldStreamer, build_l0_mesh,
-    delivery_key::{DeliveredNode, DeliveryKey},
+    ReadySyncL0Neighborhood, VdbUndoError, WorldStreamer, build_l0_mesh, delivery_key::DeliveryKey,
     is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
     transition::edited_voxels_touch_lod_halo,
 };
@@ -863,7 +862,7 @@ impl WorldStreamer {
             }
         }
 
-        let (dirty_chunks, updated_meshes) =
+        let dirty_chunks =
             self.finish_dirty_l0_geometry_refresh(&dirty_set, dispatch_after_refresh);
 
         // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，通过宏壳 + VDB 权威列顶遮挡保证 0 漏光。
@@ -874,7 +873,6 @@ impl WorldStreamer {
         EditOutcome {
             modified_voxels,
             dirty_chunks,
-            updated_meshes,
             updated_lights,
         }
     }
@@ -1078,22 +1076,13 @@ impl WorldStreamer {
         )
     }
 
-    #[inline]
-    fn can_deliver_edit_in_place(&self, lod: LodCoord) -> bool {
-        debug_assert_eq!(lod.level, 0);
-        self.is_delivered(lod)
-            && (self.is_desired(lod)
-                || self.hysteresis_l0.contains(&lod.coord)
-                || self.find_desired_ancestor(lod).is_some())
-    }
-
     fn finish_dirty_l0_geometry_refresh(
         &mut self,
         dirty_set: &HashSet<ChunkCoord>,
         dispatch_after_refresh: bool,
-    ) -> (Vec<ChunkCoord>, Vec<(LodCoord, Arc<SurfaceGeometry>)>) {
+    ) -> Vec<ChunkCoord> {
         if dirty_set.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
 
         let dirty_chunks: Vec<ChunkCoord> = dirty_set
@@ -1101,11 +1090,11 @@ impl WorldStreamer {
             .copied()
             .filter(|c| self.chunks.contains_key(c))
             .collect();
-        let updated_meshes = self.rebuild_dirty_l0_targets(dirty_set);
+        self.rebuild_dirty_l0_targets(dirty_set);
         if dispatch_after_refresh {
             self.dispatch_pending();
         }
-        (dirty_chunks, updated_meshes)
+        dirty_chunks
     }
 
     fn invalidate_dirty_l0_detached(&mut self, dirty_set: &HashSet<ChunkCoord>) {
@@ -1148,15 +1137,10 @@ impl WorldStreamer {
     }
 
     /// 即时编辑热路径的统一同步构建入口：对所有受影响且存在活跃消费者（驻留视觉 ∪ 物理保活）的 `L0` 区块，
-    /// 按权威完整 `3×3×3` 邻域（含已淘汰冷盘邻块）同步构建一次并统一安装：
-    /// - 若该 `L0` 区块已处于在屏 `delivered` 且无换挡阻塞，直接原位更新 `delivered` 并随 `EditOutcome::updated_meshes` 当场交付；
-    /// - 其余未交付子块或需要父子换挡/空祖先退场的节点仅写入 `staged_meshes`，留待 `poll()` 唯一出口原子结算与发射。
-    fn rebuild_dirty_l0_targets(
-        &mut self,
-        dirty_set: &HashSet<ChunkCoord>,
-    ) -> Vec<(LodCoord, Arc<SurfaceGeometry>)> {
+    /// 按权威完整 `3×3×3` 邻域（含已淘汰冷盘邻块）同步构建一次并立即更新共享 `l0_geometries` / `WorldCollider`；
+    /// 全部视觉网格变更统一写入 `staged_meshes`，留待紧随其后的 `poll()` 唯一出口原子结算与发射。
+    fn rebuild_dirty_l0_targets(&mut self, dirty_set: &HashSet<ChunkCoord>) {
         let mut targets = Vec::with_capacity(dirty_set.len());
-        let mut updated_meshes = Vec::new();
         for &coord in dirty_set {
             if self.is_chunk_faulted(coord) {
                 continue;
@@ -1168,11 +1152,6 @@ impl WorldStreamer {
             // （深腹剪枝或 MacroShell），严禁撤掉 Shell 工作后误交付 Full 并残留旧 Full 碰撞槽。
             if !physics_active && self.is_desired(lod) && target_key.is_l0_pruned() {
                 self.reconcile_single_l0_field_mode(coord);
-                if self.can_deliver_edit_in_place(lod) {
-                    self.staged_meshes.remove(&lod);
-                    self.upsert_delivered(lod, DeliveredNode::new(target_key, false));
-                    updated_meshes.push((lod, Arc::clone(&self.empty_geometry)));
-                }
                 continue;
             }
             if !physics_active
@@ -1219,12 +1198,7 @@ impl WorldStreamer {
                 self.in_flight_mesh.remove(&coord);
                 self.staged_meshes.remove(&lod);
                 self.release_visual_full_l0_slot(coord);
-                if self.can_deliver_edit_in_place(lod) {
-                    self.upsert_delivered(lod, DeliveredNode::new(target_key, !geom.is_empty()));
-                    updated_meshes.push((lod, geom));
-                } else {
-                    self.stage_node(lod, target_key, geom);
-                }
+                self.stage_node(lod, target_key, geom);
                 continue;
             }
             let visual_resident_active = self.chunks.contains_key(&coord)
@@ -1308,7 +1282,6 @@ impl WorldStreamer {
                 built.extend(parallel_built);
             }
 
-            updated_meshes.reserve(built.len());
             for (coord, geom, fault_degraded) in built {
                 let lod = LodCoord::l0(coord);
                 let now_faulted = fault_degraded || self.neighborhood_faulted_mask(coord) != 0;
@@ -1326,14 +1299,7 @@ impl WorldStreamer {
                         let degraded_key = DeliveryKey::L0FaultDegraded {
                             input_rev: self.surface_input_rev(coord),
                         };
-                        if visual_resident_active && self.can_deliver_edit_in_place(lod) {
-                            self.staged_meshes.remove(&lod);
-                            self.upsert_delivered(
-                                lod,
-                                DeliveredNode::new(degraded_key, !geom.is_empty()),
-                            );
-                            updated_meshes.push((lod, geom));
-                        } else if visual_desired || visual_delivered {
+                        if visual_desired || visual_delivered {
                             self.stage_node(lod, degraded_key, geom);
                         }
                     }
@@ -1346,19 +1312,15 @@ impl WorldStreamer {
                 let visual_held = visual_active || self.staged_meshes.contains_key(&lod);
                 self.install_complete_l0_slot(coord, &geom, stamp, visual_held, need_physics);
 
-                if visual_active {
-                    if visual_resident_active && self.can_deliver_edit_in_place(lod) {
-                        self.staged_meshes.remove(&lod);
-                        self.upsert_delivered(lod, DeliveredNode::new(full_key, !geom.is_empty()));
-                        updated_meshes.push((lod, geom));
-                    } else if visual_desired {
-                        self.stage_node(lod, full_key, geom);
-                    }
+                if visual_desired
+                    || (visual_delivered
+                        && (self.hysteresis_l0.contains(&lod.coord)
+                            || self.find_desired_ancestor(lod).is_some()))
+                {
+                    self.stage_node(lod, full_key, geom);
                 }
             }
         }
-
-        updated_meshes
     }
 
     fn chunk_matches_uniform_baseline(&self, coord: ChunkCoord, chunk: &ChunkData) -> bool {

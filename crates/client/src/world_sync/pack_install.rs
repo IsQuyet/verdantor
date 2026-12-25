@@ -632,18 +632,17 @@ impl WorldSyncState {
     ///
     /// - 先同步应用 `updated_lights`，再通过 `streamer.poll()` 经与常规流式完全一致的 `apply_stream_event`
     ///   消费全部网格与光照事件（含 `LightUpdated` / `LightUnloaded`），最后一次性刷入 GPU 光照上传队列；
-    /// - 仅对 `updated_meshes` 与本轮 `poll()` 中落入 `dirty_chunks` 的 L0 网格执行当帧同步打包与原位/换挡提交，
+    /// - 仅对本轮 `poll()` 中落入 `dirty_chunks` 的 L0 网格执行当帧同步打包与原位/换挡提交，
     ///   不把远处常规流式 L0 拖入同步打包，且保留对在途 `pending_swaps` 的保守原子等待。
     #[expect(
         clippy::too_many_arguments,
-        reason = "编辑热路径需要同时传入光照、脏块集合、原位网格与 ECS/资产/光照体上下文"
+        reason = "编辑热路径需要同时传入光照、脏块集合与 ECS/资产/光照体上下文"
     )]
     pub(crate) fn apply_edit_immediately(
         &mut self,
         streamer: &mut WorldStreamer,
         updated_lights: &[LightChunkUpdate],
         dirty_chunks: &[ChunkCoord],
-        updated_meshes: &[(LodCoord, Arc<SurfaceGeometry>)],
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
         shared_mat: &SharedTerrainMaterial,
@@ -694,18 +693,11 @@ impl WorldSyncState {
             lv.flush_to_render_queue();
         }
         self.events = events;
-        for (coord, _) in updated_meshes {
-            poll_dirty_geoms.remove(coord);
-        }
 
         let mut pack_targets: Vec<(LodCoord, &Arc<SurfaceGeometry>)> =
-            Vec::with_capacity(updated_meshes.len() + poll_dirty_geoms.len());
+            Vec::with_capacity(poll_dirty_geoms.len());
         let mut touched_swaps = Vec::new();
-        for (coord, geometry) in updated_meshes
-            .iter()
-            .map(|(c, g)| (*c, g))
-            .chain(poll_dirty_geoms.iter().map(|(c, g)| (*c, g)))
-        {
+        for (&coord, geometry) in &poll_dirty_geoms {
             self.cancel_pending_pack(coord);
             self.despawn_gpu_lru_immediately(commands, meshes, coord);
             if let Some(swap_id) = self.find_overlapping_ancestor_swap(coord) {
@@ -953,5 +945,31 @@ impl WorldSyncState {
 
     pub(super) fn remove_pending_install(&mut self, coord: LodCoord) -> Option<PendingInstallItem> {
         self.pending_install.remove(&coord)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_meshes_immediately_for_test(
+        &mut self,
+        ready: &[(LodCoord, Arc<SurfaceGeometry>)],
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        shared_mat: &SharedTerrainMaterial,
+        anchor: ChunkCoord,
+    ) {
+        for (coord, geom) in ready {
+            if let Some(packed) = pack_with_tls(geom) {
+                self.replace_or_install_immediate(
+                    commands,
+                    meshes,
+                    shared_mat,
+                    anchor,
+                    *coord,
+                    packed,
+                    Arc::downgrade(geom),
+                );
+            } else {
+                self.despawn_live_immediately(commands, meshes, *coord);
+            }
+        }
     }
 }

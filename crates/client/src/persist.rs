@@ -563,10 +563,21 @@ uv_scale = 1.0
         let copper_vox = [brick_vox[0], brick_vox[1] + 1, brick_vox[2]];
         let copper_out = streamer2.edit_block(copper_vox, copper_id);
         assert_eq!(copper_out.modified_voxels, 1);
-        assert!(copper_out.updated_meshes.iter().any(|(_, g)| {
-            g.vertices
-                .iter()
-                .any(|v| mesher::decode_block_material(v.materials[0]) == Some(copper_id))
+        let mut copper_ev = Vec::new();
+        streamer2.poll(&mut copper_ev);
+        assert!(copper_ev.iter().any(|ev| {
+            match ev {
+                world::WorldEvent::MeshReady { geometry, .. } => geometry
+                    .vertices
+                    .iter()
+                    .any(|v| mesher::decode_block_material(v.materials[0]) == Some(copper_id)),
+                world::WorldEvent::MeshSwap(b) => b.install.iter().any(|(_, g)| {
+                    g.vertices
+                        .iter()
+                        .any(|v| mesher::decode_block_material(v.materials[0]) == Some(copper_id))
+                }),
+                _ => false,
+            }
         }));
         streamer2.shutdown_storage().expect("flush v2");
 

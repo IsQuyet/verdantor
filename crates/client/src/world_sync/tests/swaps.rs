@@ -1,7 +1,7 @@
 use bevy::light::NotShadowCaster;
 
 use super::super::*;
-use super::harness::{SyncHarness, sample_geometry, sample_quad_geometry};
+use super::harness::{SyncHarness, sample_geometry};
 
 #[test]
 fn refinement_holds_parent_until_all_children_pack_then_swaps_atomically() {
@@ -100,14 +100,22 @@ fn coarsening_and_out_of_range_unloads_never_leak_entities_or_holes() {
 
 #[test]
 fn edit_during_refinement_shares_superseded_swap_rule_without_parent_child_overlap() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
     let mut h = SyncHarness::new(false);
     let mut streamer = WorldStreamer::new(
         TerrainGenerator::new(TerrainConfig::default()),
         StreamerConfig {
-            max_lod: 1,
+            max_lod: 0,
             ..StreamerConfig::default()
         },
-    );
+    )
+    .with_content(content);
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let mut ev = Vec::new();
+    streamer.wait_until_idle(&mut ev);
+    ev.clear();
+    streamer.poll(&mut ev);
 
     // 1. 安装 L1 粗父块。
     let anc = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
@@ -126,9 +134,20 @@ fn edit_during_refinement_shares_superseded_swap_rule_without_parent_child_overl
     assert_eq!(h.sync.superseded_count(), 1);
     assert_eq!(h.sync.installed.len(), 1);
 
-    // 3. 在兄弟块 c1 仍在 pending_pack 时，即时编辑 c0：
+    // 3. 在兄弟块 c1 仍在 pending_pack 时，即时编辑 c0 并经 poll() 唯一出口交付：
     //    必须与流式安装共用换挡规则——不得提前安装 c0 导致父子同屏重叠！
-    h.apply_edit_immediately(&mut streamer, &[(c0, sample_quad_geometry())]);
+    let outcome = streamer.edit_block([4, 16, 4], brick);
+    assert_eq!(outcome.modified_voxels, 1);
+    assert!(outcome.dirty_chunks.contains(&c0.coord));
+    let expected_tris = streamer
+        .collider()
+        .get(c0.coord)
+        .unwrap()
+        .geometry()
+        .indices
+        .len()
+        / 3;
+    h.apply_edit_immediately(&mut streamer, &outcome.dirty_chunks);
     assert!(
         !h.sync.installed.contains_key(&c0),
         "兄弟块未打包完成前，编辑子块不得提前安装造成父子 Z-fighting"
@@ -136,7 +155,7 @@ fn edit_during_refinement_shares_superseded_swap_rule_without_parent_child_overl
     assert!(h.sync.pending_install.contains_key(&c0));
     assert!(h.world.get_entity(anc_entity).is_ok());
 
-    // 4. 兄弟块 c1 完成打包：整组（含编辑后的 2-tri c0）原子替换并退役粗父块。
+    // 4. 兄弟块 c1 完成打包：整组（含编辑后的 c0）原子替换并退役粗父块。
     h.finish_pack_sample(c1);
     h.step_ecs();
 
@@ -145,7 +164,7 @@ fn edit_during_refinement_shares_superseded_swap_rule_without_parent_child_overl
     assert!(h.sync.installed.contains_key(&c0));
     assert!(h.sync.installed.contains_key(&c1));
     assert_eq!(
-        h.sync.installed[&c0].triangles, 2,
+        h.sync.installed[&c0].triangles, expected_tris,
         "原子替换后必须使用编辑后的新几何"
     );
 }
@@ -256,14 +275,22 @@ fn chained_and_reversed_swap_batches_compose_cleanly_without_overlap_or_leak() {
 
 #[test]
 fn independent_child_mesh_ready_and_edit_inherit_pending_ancestor_unload_swap() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
     let mut h = SyncHarness::new(false);
     let mut streamer = WorldStreamer::new(
         TerrainGenerator::new(TerrainConfig::default()),
         StreamerConfig {
-            max_lod: 1,
+            max_lod: 0,
             ..StreamerConfig::default()
         },
-    );
+    )
+    .with_content(content);
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let mut ev = Vec::new();
+    streamer.wait_until_idle(&mut ev);
+    ev.clear();
+    streamer.poll(&mut ev);
 
     // 1. 安装 L1 父块 P。
     let parent = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
@@ -294,9 +321,12 @@ fn independent_child_mesh_ready_and_edit_inherit_pending_ancestor_unload_swap() 
         "C1 必须等待所属父块 P 换挡批次一起提交，不得与 P 同屏重叠"
     );
 
-    // 4. 在 P 仍未退役时，另一子块 C2 经即时编辑直达 apply_edit_meshes_immediately：
+    // 4. 在 P 仍未退役时，另一子块 C2 经即时编辑与 poll() 唯一出口进入 apply_edit_immediately：
     //    不得被 has_installed_ancestor 吞掉，而应并入 P 的换挡批次，随 C0 就绪后同帧原子上屏。
-    h.apply_edit_immediately(&mut streamer, &[(c2, sample_geometry())]);
+    let outcome = streamer.edit_block([4, 16, 36], brick);
+    assert_eq!(outcome.modified_voxels, 1);
+    assert!(outcome.dirty_chunks.contains(&c2.coord));
+    h.apply_edit_immediately(&mut streamer, &outcome.dirty_chunks);
     assert!(
         h.sync.installed.contains_key(&parent) && !h.sync.installed.contains_key(&c2),
         "C0 未打包前 C2 必须挂在 P 的换挡批次内等待，不得提前安装也不得被静默丢弃"

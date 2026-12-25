@@ -313,7 +313,6 @@ fn pure_liquid_edit_skips_l0_remesh_and_no_view_aabb_matches_chunk_readiness() {
             .unwrap();
         assert_eq!(outcome.modified_voxels, 1);
         assert!(outcome.dirty_chunks.is_empty());
-        assert!(outcome.updated_meshes.is_empty());
         assert_eq!(streamer.surface_input_rev(center), rev_before);
         assert!(
             Arc::ptr_eq(streamer.shared_l0_geometry(center).unwrap(), &arc_before),
@@ -333,7 +332,6 @@ fn pure_liquid_edit_skips_l0_remesh_and_no_view_aabb_matches_chunk_readiness() {
 
         let undo_outcome = streamer.apply_vdb_undo(undo).unwrap();
         assert!(undo_outcome.dirty_chunks.is_empty());
-        assert!(undo_outcome.updated_meshes.is_empty());
         assert_eq!(streamer.surface_input_rev(center), rev_before);
         assert!(Arc::ptr_eq(
             streamer.shared_l0_geometry(center).unwrap(),

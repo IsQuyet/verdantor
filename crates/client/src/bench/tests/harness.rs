@@ -528,15 +528,11 @@ fn drive_real_streamer_sync_test(
         }
         let mat = SharedTerrainMaterial(Handle::default());
         if !ready.is_empty() {
-            sync.apply_edit_immediately(
-                streamer,
-                &[],
-                &[],
+            sync.install_meshes_immediately_for_test(
                 &ready,
                 &mut commands,
                 &mut meshes,
                 &mat,
-                None,
                 cam_state.anchor,
             );
         }

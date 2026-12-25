@@ -76,10 +76,13 @@ impl WorldStreamer {
                 if !self.is_desired(lod) {
                     if lod.level == 0
                         && self.is_delivered(lod)
-                        && self
+                        && !self.is_delivered_key_current(lod)
+                        && (self
                             .staged_key(lod)
                             .is_some_and(DeliveryKey::is_l0_fault_degraded)
-                        && !self.is_delivered_key_current(lod)
+                            || ((self.hysteresis_l0.contains(&lod.coord)
+                                || self.find_desired_ancestor(lod).is_some())
+                                && self.is_staged_current(lod)))
                     {
                         let staged = self
                             .staged_meshes

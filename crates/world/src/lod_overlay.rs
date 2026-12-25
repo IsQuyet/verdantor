@@ -1437,8 +1437,6 @@ mod tests {
 
         let outcome = streamer.edit_natural_sphere(hit.point_m, 2.0, 255, NaturalId(0));
         assert!(outcome.modified_voxels > 0);
-        // 同步编辑只输出 L0，不阻塞做 L1 重构。
-        assert!(outcome.updated_meshes.iter().all(|(c, _)| c.level == 0));
 
         let mut refresh_events = Vec::new();
         streamer.wait_until_idle(&mut refresh_events);

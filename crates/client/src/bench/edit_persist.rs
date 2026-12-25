@@ -234,7 +234,7 @@ pub(super) fn step_benchmark_edit(
                     light_volume.as_deref_mut(),
                     |s| s.edit_block(voxel, block),
                 ) {
-                    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, _outcome)) => {
+                    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, _outcome, _mesh_dims)) => {
                         runner.world_dirty = true;
                         runner.edit_exec.pending = Some(PendingEditAck {
                             seq,
@@ -294,7 +294,7 @@ pub(super) fn step_benchmark_edit(
                     light_volume.as_deref_mut(),
                     |s| s.edit_natural_sphere(center, EDIT_BENCH_SCULPT_RADIUS_M, delta, mat),
                 ) {
-                    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, _outcome)) => {
+                    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, _outcome, _mesh_dims)) => {
                         runner.world_dirty = true;
                         runner.edit_exec.pending = Some(PendingEditAck {
                             seq,
@@ -382,16 +382,13 @@ pub(super) fn step_benchmark_edit(
                     light_volume.as_deref_mut(),
                     |s| s.edit_block(voxel, block),
                 ) {
-                    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, outcome)) => {
+                    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, outcome, mesh_dims)) => {
                         runner.world_dirty = true;
                         for &c in &outcome.dirty_chunks {
                             runner.persist_exec.target_chunks.insert(c);
                         }
-                        for (lod, geom) in &outcome.updated_meshes {
-                            runner
-                                .persist_exec
-                                .mesh_dims
-                                .insert(lod.coord, (geom.vertices.len(), geom.indices.len()));
+                        for (coord, dims) in mesh_dims {
+                            runner.persist_exec.mesh_dims.insert(coord, dims);
                         }
                         runner.persist_exec.pending = Some(PendingEditAck {
                             seq,
@@ -436,16 +433,13 @@ pub(super) fn step_benchmark_edit(
                 light_volume.as_deref_mut(),
                 |s| s.edit_natural_sphere(center, PERSIST_SCULPT_RADIUS_M, 255, NaturalId(0)),
             ) {
-                Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, outcome)) => {
+                Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, outcome, mesh_dims)) => {
                     runner.world_dirty = true;
                     for &c in &outcome.dirty_chunks {
                         runner.persist_exec.target_chunks.insert(c);
                     }
-                    for (lod, geom) in &outcome.updated_meshes {
-                        runner
-                            .persist_exec
-                            .mesh_dims
-                            .insert(lod.coord, (geom.vertices.len(), geom.indices.len()));
+                    for (coord, dims) in mesh_dims {
+                        runner.persist_exec.mesh_dims.insert(coord, dims);
                     }
                     runner.persist_exec.pending = Some(PendingEditAck {
                         seq,
@@ -476,6 +470,10 @@ pub(super) fn step_benchmark_edit(
     clippy::too_many_arguments,
     reason = "同步执行实时体素编辑、光照/网格替换并提交渲染回签序号"
 )]
+#[expect(
+    clippy::type_complexity,
+    reason = "基准局部辅助返回序号、分项耗时、编辑结果与受影响 L0 几何尺寸"
+)]
 fn execute_live_edit(
     commands: &mut Commands,
     cam_state: &CameraState,
@@ -486,7 +484,16 @@ fn execute_live_edit(
     sync: &mut WorldSyncState,
     light_volume: Option<&mut LightVolumeState>,
     op: impl FnOnce(&mut WorldStreamer) -> world::EditOutcome,
-) -> Result<(u64, f64, f64, world::EditOutcome), String> {
+) -> Result<
+    (
+        u64,
+        f64,
+        f64,
+        world::EditOutcome,
+        Vec<(ChunkCoord, (usize, usize))>,
+    ),
+    String,
+> {
     let streamer = streamer_host
         .and_then(|h| h.streamer.as_mut())
         .ok_or_else(|| "编辑/持久化基准缺少活跃 WorldStreamer".to_owned())?;
@@ -501,7 +508,6 @@ fn execute_live_edit(
         streamer,
         &outcome.updated_lights,
         &outcome.dirty_chunks,
-        &outcome.updated_meshes,
         commands,
         meshes,
         shared_mat,
@@ -509,12 +515,27 @@ fn execute_live_edit(
         cam_state.anchor,
     );
     let gpu_pack_swap_cpu_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let mesh_dims = outcome
+        .dirty_chunks
+        .iter()
+        .map(|&c| {
+            let dims = streamer
+                .collider()
+                .get(c)
+                .map(|entry| {
+                    let g = entry.geometry();
+                    (g.vertices.len(), g.indices.len())
+                })
+                .unwrap_or((0, 0));
+            (c, dims)
+        })
+        .collect();
     let seq = telemetry
         .0
         .submitted_edit_seq
         .fetch_add(1, Ordering::Release)
         + 1;
-    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, outcome))
+    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, outcome, mesh_dims))
 }
 
 #[expect(

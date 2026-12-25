@@ -175,15 +175,24 @@ fn placing_and_breaking_lantern_stone_updates_neighbor_light_tiles_without_remes
     // 应同帧产出邻块 (1, 1, 0) 的 RGB 光照切片更新，且不触发邻块几何重构网。
     let wall_pos = [32, 40, 16];
     let _ = streamer.edit_block(wall_pos, stone);
+    let mut wall_ev = Vec::new();
+    streamer.poll(&mut wall_ev);
     let lantern_pos = [28, 40, 16];
     let place_out = streamer.edit_block(lantern_pos, lantern);
     let neighbor = ChunkCoord::new(1, 1, 0);
+    assert!(
+        !place_out.dirty_chunks.contains(&neighbor),
+        "纯光场跨块传播不得将未改体素邻块标记为几何脏块"
+    );
+    let mut place_ev = Vec::new();
+    streamer.poll(&mut place_ev);
 
     assert!(
-        !place_out
-            .updated_meshes
-            .iter()
-            .any(|(lod, _)| *lod == LodCoord::l0(neighbor)),
+        !place_ev.iter().any(|ev| match ev {
+            WorldEvent::MeshReady { coord, .. } => *coord == LodCoord::l0(neighbor),
+            WorldEvent::MeshSwap(b) => b.install.iter().any(|(c, _)| *c == LodCoord::l0(neighbor)),
+            _ => false,
+        }),
         "纯光场跨块传播不得触发未改体素邻块的几何重构网"
     );
     assert!(

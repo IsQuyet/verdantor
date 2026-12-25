@@ -484,14 +484,25 @@ mod tests {
                 sharpen_density_changes += out.modified_voxels;
             }
             if out.modified_voxels > 0 {
+                let mut step_ev = Vec::new();
+                streamer.poll(&mut step_ev);
+                let step_geoms: Vec<_> = step_ev
+                    .iter()
+                    .flat_map(|e| match e {
+                        crate::streamer::WorldEvent::MeshReady { coord, geometry } => {
+                            vec![(*coord, geometry)]
+                        }
+                        crate::streamer::WorldEvent::MeshSwap(b) => {
+                            b.install.iter().map(|(c, g)| (*c, g)).collect()
+                        }
+                        _ => Vec::new(),
+                    })
+                    .collect();
                 assert!(
-                    out.edit_outcome
-                        .updated_meshes
-                        .iter()
-                        .any(|(_, geom)| !geom.is_empty()),
-                    "step {step} must produce valid updated surface meshes"
+                    step_geoms.iter().any(|(_, geom)| !geom.is_empty()),
+                    "step {step} must produce valid updated surface meshes via poll()"
                 );
-                for (_, geom) in &out.edit_outcome.updated_meshes {
+                for (_, geom) in step_geoms {
                     for v in &geom.vertices {
                         assert!(v.position.iter().all(|c| c.is_finite()));
                         assert!(v.normal.iter().all(|c| c.is_finite()));

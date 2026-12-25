@@ -1,8 +1,9 @@
 #[cfg(test)]
 use std::collections::HashMap;
-use std::{num::NonZeroU16, sync::Arc};
+use std::num::NonZeroU16;
+#[cfg(test)]
+use std::sync::Arc;
 
-use mesher::SurfaceGeometry;
 use voxel::{
     BRICK_EDGE, BRICK_VOLUME, BlockId, BrickIndex, BrickView, BrickVoxel, CHUNK_EDGE, ChunkCoord,
     ChunkData, LocalPos, NaturalId, NaturalSample, VoxelSample,
@@ -12,7 +13,6 @@ use crate::{
     collision::{RaycastHit, VOXEL_SIZE_METERS},
     content::{ContentRegistry, MaterialForm},
     lighting::LightChunkUpdate,
-    lod::LodCoord,
 };
 
 /// 空方块（空气）。
@@ -32,12 +32,11 @@ pub(crate) const CARDINAL_OFFSETS: [[i64; 3]; 6] = [
     [0, 0, -1],
 ];
 
-/// 单次体素编辑结果（供权威端立即同步网格、碰撞体与客户端优先光照/网格更新）。
+/// 单次体素编辑结果（同步更新权威碰撞体、光照切片与脏 L0 集合；视觉网格统一经 `poll()` 单通道交付）。
 #[derive(Debug, Clone, Default)]
 pub struct EditOutcome {
     pub modified_voxels: usize,
     pub dirty_chunks: Vec<ChunkCoord>,
-    pub updated_meshes: Vec<(LodCoord, Arc<SurfaceGeometry>)>,
     pub updated_lights: Vec<LightChunkUpdate>,
 }
 
@@ -803,12 +802,20 @@ mod tests {
             picked.place_coord[1],
             picked.place_coord[2],
         );
-        assert!(
-            place_out
-                .updated_meshes
-                .iter()
-                .any(|(lod, geom)| lod.coord == place_cc && !geom.is_empty())
-        );
+        let mut place_ev = Vec::new();
+        streamer.poll(&mut place_ev);
+        assert!(place_ev.iter().any(|ev| {
+            match ev {
+                crate::streamer::WorldEvent::MeshReady { coord, geometry } => {
+                    coord.coord == place_cc && coord.level == 0 && !geometry.is_empty()
+                }
+                crate::streamer::WorldEvent::MeshSwap(b) => b
+                    .install
+                    .iter()
+                    .any(|(c, g)| c.coord == place_cc && c.level == 0 && !g.is_empty()),
+                _ => false,
+            }
+        }));
 
         let placed_sample = sample_at(streamer.chunks(), picked.place_coord).unwrap();
         assert!(placed_sample.natural.is_inside());

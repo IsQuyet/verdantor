@@ -65,19 +65,6 @@ pub(super) fn sample_geometry() -> Arc<SurfaceGeometry> {
     })
 }
 
-pub(super) fn sample_quad_geometry() -> Arc<SurfaceGeometry> {
-    Arc::new(SurfaceGeometry {
-        vertices: vec![
-            sample_vertex([0.0, 0.0, 0.0]),
-            sample_vertex([1.0, 0.0, 0.0]),
-            sample_vertex([1.0, 0.0, 1.0]),
-            sample_vertex([0.0, 0.0, 1.0]),
-        ],
-        indices: vec![0, 1, 2, 0, 2, 3],
-        enclosed_underground: false,
-    })
-}
-
 pub(super) fn pack_geom(geom: &SurfaceGeometry) -> PackedTerrainMesh {
     let mut scratch = MeshPackScratch::default();
     pack_terrain_mesh(geom, &mut scratch).expect("测试几何必能成功打包")
@@ -244,18 +231,9 @@ impl SyncHarness {
     pub(super) fn apply_edit_immediately(
         &mut self,
         streamer: &mut WorldStreamer,
-        updates: &[(LodCoord, Arc<SurfaceGeometry>)],
-    ) {
-        self.apply_edit_with_dirty_immediately(streamer, &[], updates);
-    }
-
-    pub(super) fn apply_edit_with_dirty_immediately(
-        &mut self,
-        streamer: &mut WorldStreamer,
         dirty_chunks: &[ChunkCoord],
-        updates: &[(LodCoord, Arc<SurfaceGeometry>)],
     ) {
-        self.apply_edit_full_immediately(streamer, &[], dirty_chunks, updates, None);
+        self.apply_edit_full_immediately(streamer, &[], dirty_chunks, None);
     }
 
     pub(super) fn apply_edit_full_immediately(
@@ -263,7 +241,6 @@ impl SyncHarness {
         streamer: &mut WorldStreamer,
         updated_lights: &[LightChunkUpdate],
         dirty_chunks: &[ChunkCoord],
-        updates: &[(LodCoord, Arc<SurfaceGeometry>)],
         light_volume: Option<&mut crate::light_volume::LightVolumeState>,
     ) {
         let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
@@ -273,7 +250,6 @@ impl SyncHarness {
             streamer,
             updated_lights,
             dirty_chunks,
-            updates,
             &mut commands,
             &mut meshes,
             &self.mat,

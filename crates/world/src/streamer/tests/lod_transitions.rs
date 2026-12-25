@@ -254,13 +254,6 @@ fn immediate_edit_completing_refinement_delivers_single_channel_without_duplicat
         "编辑结果应包含目标脏块"
     );
     assert!(
-        outcome
-            .updated_meshes
-            .iter()
-            .all(|(coord, _)| *coord != target_lod),
-        "尚未交付在屏的 L0 子块不得绕过 poll() 提前进入 outcome.updated_meshes"
-    );
-    assert!(
         streamer.is_delivered(anc) && !streamer.is_delivered(target_lod),
         "poll() 结算前粗祖先 anc 必须仍保持在屏，目标子块仅暂存于 staged_meshes"
     );
@@ -1007,6 +1000,7 @@ fn cold_edit_and_revert_recompute_stationary_camera_render_cut() {
             },
         )])
         .unwrap();
+    assert_eq!(outcome.modified_voxels, 1);
     assert_eq!(
         streamer.lod_tree.root_y_span(),
         Some((15, 16)),
@@ -1021,14 +1015,13 @@ fn cold_edit_and_revert_recompute_stationary_camera_render_cut() {
     );
     ev.clear();
     streamer.wait_until_idle(&mut ev);
-    let has_non_empty_immediate = outcome.updated_meshes.iter().any(|(_, g)| !g.is_empty());
     let has_non_empty_async = ev.iter().any(|e| match e {
         WorldEvent::MeshReady { geometry, .. } => !geometry.is_empty(),
         WorldEvent::MeshSwap(b) => b.install.iter().any(|(_, g)| !g.is_empty()),
         _ => false,
     });
     assert!(
-        has_non_empty_immediate || has_non_empty_async,
+        has_non_empty_async,
         "静止相机下冷写入高空建筑后必须交付非空远景/局部网格"
     );
 

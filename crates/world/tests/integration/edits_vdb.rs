@@ -48,7 +48,13 @@ fn direct_cow_edits_update_shared_collider_and_raycast_immediately() {
 
     let place_out = streamer.edit_block(target, brick_id());
     assert_eq!(place_out.modified_voxels, 1);
-    assert!(!place_out.updated_meshes.is_empty());
+    let mut place_ev = Vec::new();
+    streamer.poll(&mut place_ev);
+    assert!(place_ev.iter().any(|ev| match ev {
+        WorldEvent::MeshReady { geometry, .. } => !geometry.is_empty(),
+        WorldEvent::MeshSwap(b) => b.install.iter().any(|(_, g)| !g.is_empty()),
+        _ => false,
+    }));
 
     let block_hit = streamer
         .collider()
@@ -67,7 +73,7 @@ fn direct_cow_edits_update_shared_collider_and_raycast_immediately() {
     assert!(!after_remove.is_block);
     assert!((after_remove.distance - before_place.distance).abs() < 1e-4);
 
-    // 2. 平滑球形挖坑后射线命中深度明显加深，且编辑更新仅通过 outcome.updated_meshes 单通道交付（poll 不重复发射 MeshReady）。
+    // 2. 平滑球形挖坑后射线命中深度明显加深，且编辑更新经 poll() 单通道交付一次（后续 poll 不重复发射 MeshReady）。
     let mut pre_drain = Vec::new();
     streamer.poll(&mut pre_drain);
 
@@ -78,7 +84,16 @@ fn direct_cow_edits_update_shared_collider_and_raycast_immediately() {
     ];
     let carve_out = streamer.edit_natural_sphere(carve_center, 1.5, 255, NaturalId(0));
     assert!(carve_out.modified_voxels > 0);
-    assert!(!carve_out.updated_meshes.is_empty());
+    let mut carve_ev = Vec::new();
+    streamer.poll(&mut carve_ev);
+    let carved_coords: Vec<_> = carve_ev
+        .iter()
+        .filter_map(|ev| match ev {
+            WorldEvent::MeshReady { coord, geometry } if !geometry.is_empty() => Some(*coord),
+            _ => None,
+        })
+        .collect();
+    assert!(!carved_coords.is_empty());
 
     let carved_hit = streamer
         .collider()
@@ -92,10 +107,9 @@ fn direct_cow_edits_update_shared_collider_and_raycast_immediately() {
     assert!(
         !drained.iter().any(|ev| matches!(
             ev,
-            WorldEvent::MeshReady { coord, .. }
-                if carve_out.updated_meshes.iter().any(|(c, _)| c == coord)
+            WorldEvent::MeshReady { coord, .. } if carved_coords.contains(coord)
         )),
-        "即时本地编辑网格只能通过 outcome.updated_meshes 单通道交付，poll() 不得重复发射 MeshReady"
+        "poll() 单通道交付后，后续 poll() 不得重复发射 MeshReady"
     );
 }
 

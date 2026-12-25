@@ -39,7 +39,13 @@ fn edits_persist_across_restart_with_matching_voxels_mesh_raycast_and_collision(
 
         let place_out = streamer.edit_block(brick_voxel, brick_id());
         assert_eq!(place_out.modified_voxels, 1);
-        assert!(place_out.updated_meshes.iter().any(|(_, g)| !g.is_empty()));
+        let mut place_ev = Vec::new();
+        streamer.poll(&mut place_ev);
+        assert!(place_ev.iter().any(|ev| match ev {
+            WorldEvent::MeshReady { geometry, .. } => !geometry.is_empty(),
+            WorldEvent::MeshSwap(b) => b.install.iter().any(|(_, g)| !g.is_empty()),
+            _ => false,
+        }));
 
         // 偏移 3m 球形挖坑，避免与刚砌的硬砖重叠。
         let carve_hit = streamer
@@ -53,7 +59,13 @@ fn edits_persist_across_restart_with_matching_voxels_mesh_raycast_and_collision(
         ];
         let carve_out = streamer.edit_natural_sphere(carve_center, 1.5, 255, NaturalId(0));
         assert!(carve_out.modified_voxels > 0);
-        assert!(carve_out.updated_meshes.iter().any(|(_, g)| !g.is_empty()));
+        let mut carve_ev = Vec::new();
+        streamer.poll(&mut carve_ev);
+        assert!(carve_ev.iter().any(|ev| match ev {
+            WorldEvent::MeshReady { geometry, .. } => !geometry.is_empty(),
+            WorldEvent::MeshSwap(b) => b.install.iter().any(|(_, g)| !g.is_empty()),
+            _ => false,
+        }));
 
         let carved_hit = streamer
             .collider()
