@@ -20,6 +20,55 @@ use crate::{
     },
 };
 
+/// `pending_events` 中各 `L0` 区块当前的最近有效安装归属（按事件因果顺序统计）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::streamer) enum PendingL0Owner {
+    /// 当前由 `pending_events[idx]` 的 `MeshSwap` 承载该 `L0` 的安装生命周期（包含尚未被卸载的同周期原位更新）。
+    Swap(usize),
+    /// 当前由 `pending_events[idx]` 的独立 `MeshReady` 承载该 `L0` 的安装生命周期。
+    StandaloneReady(usize),
+}
+
+/// 按事件顺序统计 `pending_events` 中每个 `L0` 的当前有效安装归属与最近一次卸载位置。
+pub(in crate::streamer) fn pending_l0_lifecycle_state(
+    events: &[PendingEvent],
+) -> (
+    HashMap<ChunkCoord, PendingL0Owner>,
+    HashMap<ChunkCoord, usize>,
+) {
+    let mut owners: HashMap<ChunkCoord, PendingL0Owner> = HashMap::new();
+    let mut last_unload: HashMap<ChunkCoord, usize> = HashMap::new();
+    for (idx, ev) in events.iter().enumerate() {
+        match ev {
+            PendingEvent::MeshSwap { batch, .. } => {
+                for u in &batch.unload {
+                    if u.level == 0 {
+                        owners.remove(&u.coord);
+                        last_unload.insert(u.coord, idx);
+                    }
+                }
+                for (lod, _) in &batch.install {
+                    if lod.level == 0 {
+                        owners.insert(lod.coord, PendingL0Owner::Swap(idx));
+                    }
+                }
+            }
+            PendingEvent::Other(WorldEvent::MeshUnloaded(coord)) if coord.level == 0 => {
+                owners.remove(&coord.coord);
+                last_unload.insert(coord.coord, idx);
+            }
+            PendingEvent::Other(WorldEvent::MeshReady { coord, .. })
+                if coord.level == 0
+                    && !matches!(owners.get(&coord.coord), Some(PendingL0Owner::Swap(_))) =>
+            {
+                owners.insert(coord.coord, PendingL0Owner::StandaloneReady(idx));
+            }
+            _ => {}
+        }
+    }
+    (owners, last_unload)
+}
+
 impl WorldStreamer {
     /// 对 `pending_events` 中受影响的待发 `MeshSwap` 做严格分类处理：
     /// - 历史已卸载块或自身故障块仅更新批次载荷为 `empty_geometry`，严禁复活已释放槽位或碰撞体；
@@ -36,12 +85,13 @@ impl WorldStreamer {
             return;
         }
         let old_events = std::mem::take(&mut self.pending_events);
+        let (active_l0_owners, _) = pending_l0_lifecycle_state(&old_events);
         let mut new_events = Vec::with_capacity(old_events.len());
         let mut rolled_back_lods: HashSet<LodCoord> = HashSet::new();
         let mut in_place_updated_l0: HashSet<ChunkCoord> = HashSet::new();
         let mut requeued_gen = false;
 
-        for ev in old_events {
+        for (ev_idx, ev) in old_events.into_iter().enumerate() {
             let (mut batch, mut rollback) = match ev {
                 PendingEvent::Other(WorldEvent::MeshReady { coord, geometry }) => {
                     if !rolled_back_lods.contains(&coord)
@@ -76,6 +126,12 @@ impl WorldStreamer {
                     continue;
                 }
                 touches_affected = true;
+                // 仅对仍承载该 L0 当前有效交付归属的待发 MeshSwap 判定回滚；
+                // 若历史 Swap 的子块在后继事件中已被 MeshUnloaded 卸载或被更晚周期取代，
+                // 严禁跨卸载回滚历史 Swap 复活旧父块造成与折返子块重叠（仅在下方清空过期旧 Arc）。
+                if active_l0_owners.get(&lod.coord).copied() != Some(PendingL0Owner::Swap(ev_idx)) {
+                    continue;
+                }
                 let coord = lod.coord;
                 let has_fresh = fresh_visuals.contains_key(&coord)
                     || (self.neighborhood_faulted_mask(coord) == 0
@@ -108,6 +164,11 @@ impl WorldStreamer {
 
             for (idx, (lod, geom)) in batch.install.iter_mut().enumerate() {
                 if lod.level != 0 || !affected.contains(&lod.coord) {
+                    continue;
+                }
+                if active_l0_owners.get(&lod.coord).copied() != Some(PendingL0Owner::Swap(ev_idx)) {
+                    // 已作废的历史 Swap（后继已被卸载或被新周期取代）：释放过期旧 Arc，绝不干扰后续新周期。
+                    *geom = Arc::clone(&self.empty_geometry);
                     continue;
                 }
                 let coord = lod.coord;

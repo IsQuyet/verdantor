@@ -1138,21 +1138,30 @@ impl WorldStreamer {
     ) -> HashSet<ChunkCoord> {
         let mut swap_affected = HashSet::new();
         if !self.pending_events.is_empty() {
-            self.pending_events.retain(|ev| match ev {
-                PendingEvent::Other(WorldEvent::MeshReady { coord, .. })
-                    if coord.level == 0 && dirty_set.contains(&coord.coord) =>
-                {
-                    false
-                }
-                PendingEvent::MeshSwap { batch, .. } => {
-                    for (lod, _) in &batch.install {
-                        if lod.level == 0 && dirty_set.contains(&lod.coord) {
-                            swap_affected.insert(lod.coord);
-                        }
+            let (_, last_unload) =
+                super::transition::pending_l0_lifecycle_state(&self.pending_events);
+            let mut idx = 0usize;
+            self.pending_events.retain(|ev| {
+                let cur = idx;
+                idx += 1;
+                match ev {
+                    PendingEvent::Other(WorldEvent::MeshReady { coord, .. })
+                        if coord.level == 0
+                            && dirty_set.contains(&coord.coord)
+                            && last_unload.get(&coord.coord).is_none_or(|&u| cur > u) =>
+                    {
+                        false
                     }
-                    true
+                    PendingEvent::MeshSwap { batch, .. } => {
+                        for (lod, _) in &batch.install {
+                            if lod.level == 0 && dirty_set.contains(&lod.coord) {
+                                swap_affected.insert(lod.coord);
+                            }
+                        }
+                        true
+                    }
+                    _ => true,
                 }
-                _ => true,
             });
         }
 

@@ -392,9 +392,11 @@ fn try_update_pending_swap_slice(
             PendingEvent::MeshSwap { batch, rollback } => {
                 if let Some(idx) = batch.install.iter().position(|(c, _)| *c == lod) {
                     let (_, meta) = &mut rollback.install[idx];
-                    if meta.key.field_mode() != key.field_mode()
-                        || meta.key.coarse_spec() != Some(new_spec)
-                    {
+                    // 同一待发 MeshSwap 栅栏锁定的是过渡面拓扑 spec：当最近触及该节点的事件恰好是
+                    // 同 spec 的待发 MeshSwap 安装项时，即使内部编辑或近身锚点切换使 field_mode 改变
+                    // （如 MacroShell -> Full），也必须原地替换为最新完整 DeliveryKey 与几何，
+                    // 绝不得绕开原子换挡栅栏发出独立 MeshReady。
+                    if meta.key.coarse_spec() != Some(new_spec) {
                         return PendingSwapSliceScan::StoppedNoMatch;
                     }
                     if meta
@@ -442,10 +444,11 @@ impl WorldStreamer {
     }
 
     /// 若粗节点 `lod` 当前最近一次触及它的待发事件（倒序扫描当前 `EventSink::Pending` 缓冲与
-    /// `self.pending_events`）恰好是同 `(field_mode, spec)` 的未出屏 `MeshSwap` 安装项，
-    /// 则将更新内容代次的新几何原地并回该 `MeshSwap`（同时把被消费的刷新状态并入回滚前态），
-    /// 避免脱离原子换挡栅栏发出独立的 `MeshReady(lod)`；若最近触及 `lod` 的事件为卸载、
-    /// 独立 `MeshReady` 或异 `(field_mode, spec)` 批次，则立即停止扫描，绝不越界并入更早的 `MeshSwap`。
+    /// `self.pending_events`）恰好是同 `spec` 的未出屏 `MeshSwap` 安装项，则无论其 `field_mode`
+    /// 是否因内部编辑或锚点切换发生变化，都将更新内容代次/求值域的新几何与完整 `DeliveryKey`
+    /// 原地并回该 `MeshSwap`（同时把被消费的刷新状态并入回滚前态），避免脱离原子换挡栅栏发出独立
+    /// `MeshReady(lod)`；若最近触及 `lod` 的事件为卸载、独立 `MeshReady` 或异 `spec` 批次，
+    /// 则立即停止扫描，绝不越界并入更早的 `MeshSwap`。
     pub(in crate::streamer) fn try_update_pending_mesh_swap_install(
         &mut self,
         lod: LodCoord,

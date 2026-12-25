@@ -445,11 +445,18 @@ impl WorldStreamer {
         // 故障邻居导致 3×3×3 受影响邻域表面输入不再完整，必须推进全部受影响邻块版本号并失效 LRU 缓存。
         self.bump_surface_input_revs(affected.iter().copied());
         if !self.pending_events.is_empty() {
+            let (_, last_unload) =
+                crate::streamer::transition::pending_l0_lifecycle_state(&self.pending_events);
+            let mut idx = 0usize;
             self.pending_events.retain(|ev| {
+                let cur = idx;
+                idx += 1;
                 !matches!(
                     ev,
                     PendingEvent::Other(WorldEvent::MeshReady { coord: lod, .. })
-                        if lod.level == 0 && affected_set.contains(&lod.coord)
+                        if lod.level == 0
+                            && affected_set.contains(&lod.coord)
+                            && last_unload.get(&lod.coord).is_none_or(|&u| cur > u)
                 )
             });
         }

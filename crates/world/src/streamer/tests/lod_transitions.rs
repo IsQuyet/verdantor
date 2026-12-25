@@ -4628,3 +4628,664 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
     assert_eq!(client_nb_final.indices, expected_rev1.indices);
     streamer.assert_transition_index_consistent();
 }
+
+#[test]
+fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_atomically() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    // 开启洞穴并拉高视口高度，使 48m 外的 L1 邻块 nb 在未编辑时处于 MacroShell 求值域。
+    let generator = TerrainGenerator::new(TerrainConfig {
+        caves: true,
+        ..TerrainConfig::default()
+    });
+    let make_view = |cam_x: f32| {
+        view_params_vh(
+            [cam_x, 8.0, 8.0],
+            [1.0, 0.0, 0.0],
+            720.0,
+            3,
+            LodQuality::High,
+            3,
+        )
+    };
+
+    // 1. 探测 L1->L0 细化且邻接 48m 外非空 MacroShell 粗块 nb 发生 UpdateSpec 的场景，
+    //    并取 anc 远离 nb 侧在 pose_coarse 下未加载的冷非空子块 far_cold_child。
+    let mut probe =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    probe.update_view(make_view(8.0));
+    let mut ev = wait_idle(&mut probe);
+
+    let mut scenario = None;
+    let mut prev_pos = 8.0_f32;
+    for next_pos in [24.0_f32, 40.0, 56.0, 72.0, 88.0] {
+        let prev_cut = probe.lod_tree.desired().clone();
+        let prev_chunks: HashSet<ChunkCoord> = probe.chunks.keys().copied().collect();
+        let prev_supply: HashSet<ChunkCoord> = probe.l0_supply_chunks.keys().copied().collect();
+        let prev_specs = probe.delivered_coarse_specs();
+        let prev_non_empty: HashSet<LodCoord> = prev_cut
+            .iter()
+            .copied()
+            .filter(|&n| probe.delivered_non_empty(n))
+            .collect();
+        probe.update_view(make_view(next_pos));
+        ev.clear();
+        probe.wait_until_idle(&mut ev);
+        'find_pair: for &anc in &prev_cut {
+            if anc.level != 1 || probe.is_desired(anc) || !prev_non_empty.contains(&anc) {
+                continue;
+            }
+            let children = anc.children();
+            if !children.iter().all(|&c| probe.is_desired(c)) {
+                continue;
+            }
+            for (face, dir) in TRANSITION_FACE_DIRS {
+                let Some(nb_c) = anc.coord.offset(dir[0], dir[1], dir[2]) else {
+                    continue;
+                };
+                let nb = LodCoord::new(1, nb_c);
+                let opp = opposite_face(face);
+                let (Some(&old_s), Some(new_s)) = (prev_specs.get(&nb), probe.delivered_spec(nb))
+                else {
+                    continue;
+                };
+                if !(prev_cut.contains(&nb)
+                    && prev_non_empty.contains(&nb)
+                    && probe.is_desired(nb)
+                    && probe.desired_lod_field_mode(nb) != TerrainFieldMode::Full
+                    && (old_s.faces & opp.bit()) == 0
+                    && (new_s.faces & opp.bit()) != 0)
+                {
+                    continue;
+                }
+                let far_child = children.into_iter().find(|&c| {
+                    if prev_chunks.contains(&c.coord) || prev_supply.contains(&c.coord) {
+                        return false;
+                    }
+                    if !probe.delivered_non_empty(c) {
+                        return false;
+                    }
+                    (dir[0] > 0 && (c.coord.x & 1) == 0)
+                        || (dir[0] < 0 && (c.coord.x & 1) == 1)
+                        || (dir[1] > 0 && (c.coord.y & 1) == 0)
+                        || (dir[1] < 0 && (c.coord.y & 1) == 1)
+                        || (dir[2] > 0 && (c.coord.z & 1) == 0)
+                        || (dir[2] < 0 && (c.coord.z & 1) == 1)
+                });
+                if let Some(far_cold_child) = far_child {
+                    scenario = Some((
+                        prev_pos,
+                        next_pos,
+                        anc,
+                        nb,
+                        old_s,
+                        new_s,
+                        dir,
+                        far_cold_child,
+                    ));
+                    break 'find_pair;
+                }
+            }
+        }
+        if scenario.is_some() {
+            break;
+        }
+        prev_pos = next_pos;
+    }
+    let (pose_coarse, pose_fine, anc, nb, old_nb_spec, new_nb_spec, dir, far_cold_child) = scenario
+        .expect("开启洞穴时应能找到 48m 外 MacroShell 邻块 nb 参与 Refine(P)+UpdateSpec(B) 的场景");
+    assert_ne!(old_nb_spec, new_nb_spec);
+
+    let fine_l0_coords: Vec<LodCoord> = probe
+        .lod_tree
+        .desired()
+        .iter()
+        .copied()
+        .filter(|lod| lod.level == 0)
+        .collect();
+    let fine_l0_geoms: HashMap<LodCoord, (DeliveryKey, Arc<SurfaceGeometry>)> = fine_l0_coords
+        .into_iter()
+        .filter_map(|c| {
+            let key = probe.delivered_key(c)?;
+            let geom = match key {
+                DeliveryKey::L0Pruned { .. } => Arc::clone(&probe.empty_geometry),
+                DeliveryKey::L0MacroShell { field_mode } => probe
+                    .mesh_cache
+                    .get_l0_shell(c.coord, field_mode)
+                    .unwrap_or_else(|| Arc::clone(&probe.empty_geometry)),
+                DeliveryKey::L0Full { .. } => probe
+                    .shared_l0_geometry(c.coord)
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::clone(&probe.empty_geometry)),
+                DeliveryKey::L0FaultDegraded { .. } | DeliveryKey::Coarse { .. } => return None,
+            };
+            Some((c, (key, geom)))
+        })
+        .collect();
+    let fine_lod_geoms: Vec<(
+        LodCoord,
+        TransitionSpec,
+        TerrainFieldMode,
+        Arc<SurfaceGeometry>,
+    )> = probe
+        .delivered_coarse_specs()
+        .into_iter()
+        .map(|(lod, spec)| {
+            let mode = probe.desired_lod_field_mode(lod);
+            let geom = probe
+                .mesh_cache
+                .get_in_mode(lod, spec, mode)
+                .or_else(|| probe.mesh_cache.get(lod, spec))
+                .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
+            (lod, spec, mode, geom)
+        })
+        .collect();
+
+    // 2. 新流式器收敛至 pose_coarse 并重放至模拟客户端，记录换挡前状态。
+    let mut streamer =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    streamer.update_view(make_view(pose_coarse));
+    let mut client_live: HashMap<LodCoord, Arc<SurfaceGeometry>> = HashMap::new();
+    let apply_events = |events: &[WorldEvent],
+                        live: &mut HashMap<LodCoord, Arc<SurfaceGeometry>>| {
+        for ev in events {
+            match ev {
+                WorldEvent::MeshReady { coord, geometry } => {
+                    live.insert(*coord, Arc::clone(geometry));
+                }
+                WorldEvent::MeshUnloaded(coord) => {
+                    live.remove(coord);
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for u in &batch.unload {
+                        live.remove(u);
+                    }
+                    for (c, g) in &batch.install {
+                        live.insert(*c, Arc::clone(g));
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    let init_ev = wait_idle(&mut streamer);
+    apply_events(&init_ev, &mut client_live);
+    let old_nb_client_geom = Arc::clone(client_live.get(&nb).expect("换挡前客户端必须持有 nb"));
+    let anc_before_node = streamer.delivered_node(anc).unwrap();
+
+    // 预热 pose_fine 缓存（含 MacroShell 模式），冻结生成/构网切至 pose_fine 产出未出屏 MeshSwap。
+    streamer.mesh_cache.clear();
+    for (&c, (key, g)) in &fine_l0_geoms {
+        if streamer.is_delivered(c) {
+            continue;
+        }
+        match *key {
+            DeliveryKey::L0MacroShell { field_mode } => {
+                streamer
+                    .mesh_cache
+                    .insert_l0_shell(c.coord, field_mode, Arc::clone(g));
+            }
+            DeliveryKey::L0Full { .. } => {
+                let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
+                streamer.mesh_cache.insert_l0(c.coord, stamp, Arc::clone(g));
+            }
+            _ => {}
+        }
+    }
+    for (lod, spec, mode, geom) in fine_lod_geoms {
+        if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
+            streamer.mesh_cache.insert_in_mode(lod, spec, mode, geom);
+        }
+    }
+
+    streamer.config.max_in_flight_gen = 0;
+    streamer.config.max_in_flight_mesh = 0;
+    streamer.update_view(make_view(pose_fine));
+    assert_ne!(
+        streamer.delivered_key(nb).unwrap().field_mode(),
+        TerrainFieldMode::Full,
+        "前置条件：未编辑前待发 MeshSwap 中 nb 必须处于 MacroShell 求值域"
+    );
+    assert!(
+        streamer.pending_events.iter().any(|e| {
+            e.as_mesh_swap().is_some_and(|b| {
+                b.unload.contains(&anc)
+                    && b.install.iter().any(|(c, _)| *c == nb)
+                    && b.install.iter().any(|(c, _)| *c == far_cold_child)
+            })
+        }),
+        "前置条件：pending_events 中必须存在未出屏的 Refine(anc)+UpdateSpec(nb) MeshSwap"
+    );
+
+    // 3. 在 nb 内部远离 anc 处提交 VDB 编辑，使 nb 从 MacroShell 翻为 Full 并升级 content_rev，
+    //    仅开放构网槽收割 nb(Full, new_nb_spec, rev1) 回包（全程不 poll）。
+    let nb_inner_l0 = nb
+        .children()
+        .into_iter()
+        .find(|&c| {
+            (dir[0] > 0 && (c.coord.x & 1) == 1)
+                || (dir[0] < 0 && (c.coord.x & 1) == 0)
+                || (dir[1] > 0 && (c.coord.y & 1) == 1)
+                || (dir[1] < 0 && (c.coord.y & 1) == 0)
+                || (dir[2] > 0 && (c.coord.z & 1) == 1)
+                || (dir[2] < 0 && (c.coord.z & 1) == 0)
+        })
+        .unwrap();
+    let nb_orig = nb_inner_l0.coord.origin_voxel().unwrap();
+    let mut nb_edits = Vec::new();
+    for dy in 20..26 {
+        for dz in 14..18 {
+            for dx in 14..18 {
+                nb_edits.push((
+                    WorldVoxel::new(nb_orig[0] + dx, nb_orig[1] + dy, nb_orig[2] + dz),
+                    brick_sample,
+                ));
+            }
+        }
+    }
+    let _ = streamer.commit_vdb_edits(&nb_edits).unwrap();
+    let nb_rev1 = streamer.lod_overlay.content_rev(nb);
+    assert!(nb_rev1 > 0);
+    assert_eq!(
+        streamer.desired_lod_field_mode(nb),
+        TerrainFieldMode::Full,
+        "前置条件：内部 VDB 编辑必须使 nb 求值域由 MacroShell 切换为 Full"
+    );
+
+    streamer.config.max_in_flight_gen = 0;
+    streamer.config.max_in_flight_mesh = 4;
+    let mut emitted = Vec::new();
+    let _ = streamer.dispatch_pending_into(&mut delivery_key::EventSink::Pending(&mut emitted));
+    streamer.push_pending_events(&mut emitted);
+    let expected_full_key = DeliveryKey::coarse(TerrainFieldMode::Full, new_nb_spec, nb_rev1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while streamer.delivered_key(nb) != Some(expected_full_key) {
+        assert!(
+            Instant::now() < deadline,
+            "等待 nb Full rev1 后台构网收割超时"
+        );
+        streamer.drain_ready_worker_results_into_pending();
+        let mut step_emitted = Vec::new();
+        let _ = streamer
+            .dispatch_pending_into(&mut delivery_key::EventSink::Pending(&mut step_emitted));
+        streamer.push_pending_events(&mut step_emitted);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 核心断言 1：同 spec 异 field_mode（MacroShell -> Full）新载荷必须原地并回同一待发 MeshSwap，
+    // 绝不得绕开栅栏发出独立 MeshReady(nb)。
+    assert!(
+        !streamer.pending_events.iter().any(|e| matches!(
+            e,
+            PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) if *coord == nb
+        )),
+        "同 spec 下由 MacroShell 切为 Full 的后继回包严禁绕开未出屏 MeshSwap 发出独立 MeshReady(nb)"
+    );
+    let merged_meta_key = streamer
+        .pending_events
+        .iter()
+        .find_map(|e| match e {
+            PendingEvent::MeshSwap { rollback, .. } => rollback
+                .install
+                .iter()
+                .find(|(c, _)| *c == nb)
+                .map(|(_, m)| m.key),
+            _ => None,
+        })
+        .expect("待发 MeshSwap 必须包含原地升级后的 nb 安装项");
+    assert_eq!(
+        merged_meta_key, expected_full_key,
+        "待发 MeshSwap 中 nb 的 rollback meta.key 必须原地升级为新的完整 Full DeliveryKey"
+    );
+
+    // 4. 再次冻结生成/构网，远离 nb 侧冷编辑 far_cold_child 外邻界触发回滚，按顺序重放 poll 事件流。
+    streamer.config.max_in_flight_gen = 0;
+    streamer.config.max_in_flight_mesh = 0;
+    assert!(!streamer.chunks.contains_key(&far_cold_child.coord));
+    let far_orig = far_cold_child.coord.origin_voxel().unwrap();
+    let far_border_voxel = WorldVoxel::new(
+        far_orig[0]
+            + if dir[0] > 0 {
+                -1
+            } else if dir[0] < 0 {
+                32
+            } else {
+                16
+            },
+        far_orig[1]
+            + if dir[1] > 0 {
+                -1
+            } else if dir[1] < 0 {
+                32
+            } else {
+                24
+            },
+        far_orig[2]
+            + if dir[2] > 0 {
+                -1
+            } else if dir[2] < 0 {
+                32
+            } else {
+                16
+            },
+    );
+    let _ = streamer
+        .commit_vdb_edits(&[(far_border_voxel, brick_sample)])
+        .unwrap();
+
+    let mut frozen_ev = Vec::new();
+    streamer.poll(&mut frozen_ev);
+    apply_events(&frozen_ev, &mut client_live);
+
+    // 核心断言 2：按顺序重放 poll 事件流后，客户端旧父 anc 仍在屏，且 nb 严格维持换挡前旧规格几何，
+    // 绝不出现旧父保留而 nb 单边换面。
+    assert!(
+        client_live.contains_key(&anc),
+        "回滚后客户端屏幕上旧父 anc 必须保持在屏"
+    );
+    let client_nb_during_freeze = client_live.get(&nb).expect("客户端必须仍持有 nb");
+    assert_eq!(
+        client_nb_during_freeze.vertices, old_nb_client_geom.vertices,
+        "ADR-0006：旧父 anc 保留期间，客户端 nb 绝不得单边切换至新规格几何"
+    );
+    assert_eq!(client_nb_during_freeze.indices, old_nb_client_geom.indices);
+    assert_eq!(streamer.delivered_node(anc), Some(anc_before_node));
+    assert_eq!(streamer.delivered_spec(nb), Some(old_nb_spec));
+    assert_eq!(
+        streamer.staged_meshes.get(&nb).map(|s| s.key),
+        Some(expected_full_key),
+        "回滚后 nb 的最新 Full rev1 载荷必须安全暂存于 staged_meshes 等待原子重放"
+    );
+    streamer.assert_transition_index_consistent();
+
+    // 5. 解冻收敛并顺序重放：anc 卸载与 nb(Full, new_nb_spec, rev1) 在同一原子 MeshSwap 中交付。
+    streamer.set_in_flight_limits(16, 16);
+    let final_ev = wait_idle(&mut streamer);
+    apply_events(&final_ev, &mut client_live);
+    assert!(!client_live.contains_key(&anc));
+    let client_nb_final = client_live.get(&nb).expect("收敛后客户端必须持有 nb");
+
+    let overlay_job = streamer
+        .lod_overlay
+        .prepare_lod_job(nb, streamer.storage.as_ref());
+    assert!(overlay_job.is_some());
+    let mut gs = WorldgenScratch::default();
+    let mut ms = SurfaceScratch::default();
+    let mut expected_nb = SurfaceGeometry::default();
+    let faulted = LodOverlayJob::run_or_procedural(
+        overlay_job,
+        &generator,
+        nb,
+        &mut gs,
+        &mut ms,
+        new_nb_spec,
+        &mut expected_nb,
+    );
+    assert!(faulted.is_empty());
+    assert_eq!(client_nb_final.vertices, expected_nb.vertices);
+    assert_eq!(client_nb_final.indices, expected_nb.indices);
+    streamer.assert_transition_index_consistent();
+}
+
+#[test]
+fn invalidated_cold_child_after_unload_and_reinstall_never_rolls_back_stale_history_swap() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    let generator = TerrainGenerator::new(TerrainConfig {
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let make_view = |cam_x: f32| {
+        view_params_vh(
+            [cam_x, 8.0, 8.0],
+            [1.0, 0.0, 0.0],
+            180.0,
+            2,
+            LodQuality::Medium,
+            2,
+        )
+    };
+
+    // 1. 探测 L1->L0 细化场景：找到非空父块 anc 与其在 pose_coarse 下未驻留 chunks/supply 的冷非空子块 cold_child。
+    let mut probe =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    probe.update_view(make_view(8.0));
+    let mut ev = wait_idle(&mut probe);
+
+    let mut scenario = None;
+    let mut prev_pos = 8.0_f32;
+    for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
+        let prev_cut = probe.lod_tree.desired().clone();
+        let prev_chunks: HashSet<ChunkCoord> = probe.chunks.keys().copied().collect();
+        let prev_supply: HashSet<ChunkCoord> = probe.l0_supply_chunks.keys().copied().collect();
+        let prev_non_empty: HashSet<LodCoord> = prev_cut
+            .iter()
+            .copied()
+            .filter(|&n| probe.delivered_non_empty(n))
+            .collect();
+        probe.update_view(make_view(next_pos));
+        ev.clear();
+        probe.wait_until_idle(&mut ev);
+        'find_anc: for &anc in &prev_cut {
+            if anc.level != 1 || probe.is_desired(anc) || !prev_non_empty.contains(&anc) {
+                continue;
+            }
+            let children = anc.children();
+            if !children.iter().all(|&c| probe.is_desired(c)) {
+                continue;
+            }
+            if let Some(cold_child) = children.into_iter().find(|&c| {
+                !prev_chunks.contains(&c.coord)
+                    && !prev_supply.contains(&c.coord)
+                    && probe
+                        .shared_l0_geometry(c.coord)
+                        .is_some_and(|g| !g.is_empty())
+            }) {
+                scenario = Some((prev_pos, next_pos, anc, cold_child));
+                break 'find_anc;
+            }
+        }
+        if scenario.is_some() {
+            break;
+        }
+        prev_pos = next_pos;
+    }
+    let (pose_coarse, pose_fine, anc, cold_child) =
+        scenario.expect("必须能找到带冷非空子块的 L1->L0 细化场景");
+    let anc_children = anc.children();
+
+    let fine_l0_geoms: HashMap<LodCoord, Arc<SurfaceGeometry>> = probe
+        .lod_tree
+        .desired()
+        .iter()
+        .copied()
+        .filter(|lod| lod.level == 0)
+        .filter_map(|c| {
+            probe
+                .shared_l0_geometry(c.coord)
+                .map(|g| (c, Arc::clone(g)))
+        })
+        .collect();
+    let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = probe
+        .delivered_coarse_specs()
+        .into_iter()
+        .map(|(lod, spec)| {
+            let mode = probe.desired_lod_field_mode(lod);
+            let geom = probe
+                .mesh_cache
+                .get_in_mode(lod, spec, mode)
+                .or_else(|| probe.mesh_cache.get(lod, spec))
+                .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
+            (lod, spec, geom)
+        })
+        .collect();
+
+    // 2. 新流式器收敛至 pose_coarse 并重放至模拟客户端（此时客户端屏幕持有旧父 anc）。
+    let mut streamer =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    streamer.update_view(make_view(pose_coarse));
+    let mut client_live: HashSet<LodCoord> = HashSet::new();
+    let apply_events = |events: &[WorldEvent], live: &mut HashSet<LodCoord>| {
+        for ev in events {
+            match ev {
+                WorldEvent::MeshReady { coord, .. } => {
+                    live.insert(*coord);
+                }
+                WorldEvent::MeshUnloaded(coord) => {
+                    live.remove(coord);
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for u in &batch.unload {
+                        live.remove(u);
+                    }
+                    for (c, _) in &batch.install {
+                        live.insert(*c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    let init_ev = wait_idle(&mut streamer);
+    apply_events(&init_ev, &mut client_live);
+    assert!(client_live.contains(&anc));
+    assert!(streamer.pending_events.is_empty());
+
+    // 3. 全程不 poll，冻结生成与构网，连续构造：
+    //    (a) 细化 Swap #1（unload anc, install anc_children）
+    //    (b) 移远至 pose_far 卸载全部子块（MeshUnloaded）
+    //    (c) 缓存折返 pose_fine 独立重装全部子块（MeshReady）
+    //    (d) 冷编辑 cold_child 邻界使其失效（冻结重算）
+    let prime_fine_cache = |s: &mut WorldStreamer| {
+        s.mesh_cache.clear();
+        for (&c, g) in &fine_l0_geoms {
+            if s.is_delivered(c) {
+                continue;
+            }
+            let stamp = s.authoritative_complete_stamp(c.coord).unwrap();
+            s.mesh_cache.insert_l0(c.coord, stamp, Arc::clone(g));
+        }
+        for (lod, spec, geom) in &fine_lod_geoms {
+            if !s.is_delivered(*lod) || s.delivered_spec(*lod) != Some(*spec) {
+                s.mesh_cache.insert(*lod, *spec, Arc::clone(geom));
+            }
+        }
+    };
+    streamer.config.max_in_flight_gen = 0;
+    streamer.config.max_in_flight_mesh = 0;
+
+    // (a) 细化 Swap #1
+    prime_fine_cache(&mut streamer);
+    streamer.update_view(make_view(pose_fine));
+    let swap_idx = streamer
+        .pending_events
+        .iter()
+        .position(|e| {
+            e.as_mesh_swap().is_some_and(|b| {
+                b.unload.contains(&anc) && b.install.iter().any(|(c, _)| *c == cold_child)
+            })
+        })
+        .expect("步骤 (a)：必须产出卸载 anc 并安装 cold_child 的历史细化 MeshSwap");
+
+    // (b) 移远卸载全部子块
+    let pose_far = pose_fine + 512.0;
+    streamer.update_view(make_view(pose_far));
+    let unload_idx = streamer
+        .pending_events
+        .iter()
+        .enumerate()
+        .skip(swap_idx + 1)
+        .find_map(|(i, e)| {
+            matches!(e, PendingEvent::Other(WorldEvent::MeshUnloaded(c)) if *c == cold_child)
+                .then_some(i)
+        })
+        .expect("步骤 (b)：移远必须在历史 Swap 之后产生 MeshUnloaded(cold_child)");
+
+    // (c) 缓存折返重装全部子块
+    prime_fine_cache(&mut streamer);
+    streamer.update_view(make_view(pose_fine));
+    let reinstall_idx = streamer
+        .pending_events
+        .iter()
+        .enumerate()
+        .skip(unload_idx + 1)
+        .find_map(|(i, e)| {
+            matches!(
+                e,
+                PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) if *coord == cold_child
+            )
+            .then_some(i)
+        })
+        .expect("步骤 (c)：缓存折返必须在 MeshUnloaded 之后产生独立 MeshReady(cold_child)");
+    assert!(swap_idx < unload_idx && unload_idx < reinstall_idx);
+
+    // (d) 冻结重算下冷编辑 cold_child 朝向 anc 外部的邻界使其失效（不波及 anc 其他 7 个兄弟子块）：
+    //     绝不得跨卸载回滚历史 Swap #1 复活旧父 anc！
+    assert!(!streamer.chunks.contains_key(&cold_child.coord));
+    let cold_orig = cold_child.coord.origin_voxel().unwrap();
+    let dx_out = if (cold_child.coord.x & 1) == 0 {
+        -1
+    } else {
+        32
+    };
+    let border_voxel = WorldVoxel::new(cold_orig[0] + dx_out, cold_orig[1] + 24, cold_orig[2] + 16);
+    let border_chunk = ChunkCoord::from_world_voxel(border_voxel.x, border_voxel.y, border_voxel.z);
+    assert_ne!(border_chunk, cold_child.coord);
+    assert!(
+        !anc_children.contains(&LodCoord::l0(border_chunk)),
+        "测试前置条件：编辑的外邻界块必须位于 anc 之外，仅使 cold_child 失效"
+    );
+    let _ = streamer
+        .commit_vdb_edits(&[(border_voxel, brick_sample)])
+        .unwrap();
+
+    // 4. 按事件流顺序重放首次 poll 事件至模拟客户端：
+    //    历史 Swap #1 必须正常保留以卸载旧父 anc，折返失效子块 cold_child 被撤销待重算，
+    //    客户端屏幕上绝不出现旧父 anc 与折返子块重叠！
+    let mut frozen_ev = Vec::new();
+    streamer.poll(&mut frozen_ev);
+    assert!(
+        frozen_ev
+            .iter()
+            .any(|e| matches!(e, WorldEvent::MeshSwap(b) if b.unload.contains(&anc))),
+        "已被后继 MeshUnloaded 作废的历史细化 Swap 严禁被跨卸载回滚删除，否则旧父 anc 永不卸载"
+    );
+    apply_events(&frozen_ev, &mut client_live);
+
+    assert!(
+        !client_live.contains(&anc),
+        "按事件流顺序重放后客户端严禁残留旧父块 anc 与折返 L0 子块重叠"
+    );
+    assert!(
+        anc_children
+            .iter()
+            .filter(|&&c| c != cold_child)
+            .all(|c| client_live.contains(c)),
+        "其余未受失效影响的折返子块必须正常驻留在客户端屏幕上"
+    );
+    assert!(
+        !client_live.contains(&cold_child),
+        "折返后失效的 cold_child 独立 MeshReady 应被撤销，冻结期间不向客户端发出过期几何"
+    );
+    assert!(!streamer.is_delivered(anc));
+    streamer.assert_transition_index_consistent();
+
+    // 5. 解除冻结收敛并重放：cold_child 补齐重算交付，客户端完整持有 8 个子块且仍无 anc 重叠。
+    streamer.set_in_flight_limits(16, 16);
+    let final_ev = wait_idle(&mut streamer);
+    apply_events(&final_ev, &mut client_live);
+    assert!(!client_live.contains(&anc));
+    assert!(
+        anc_children.iter().all(|c| client_live.contains(c)),
+        "解冻收敛后客户端必须完整持有 anc 的全部 8 个子块"
+    );
+    streamer.assert_transition_index_consistent();
+}

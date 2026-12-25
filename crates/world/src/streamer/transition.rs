@@ -7,6 +7,7 @@ mod surface_free;
 
 use std::collections::{HashMap, HashSet};
 
+pub(super) use self::dirty_index::pending_l0_lifecycle_state;
 pub(super) use self::geometry::compute_lod_edit_impact;
 #[cfg(test)]
 pub(super) use self::geometry::{
