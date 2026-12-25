@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::{collections::HashSet, sync::Arc};
 
 use mesher::{SurfaceGeometry, TransitionSpec};
+use voxel::ChunkCoord;
 
 use super::{ClusterAttempt, ClusterScratch, LocalReadiness, TransitionAction, opposite_face};
 #[cfg(test)]
@@ -16,6 +17,7 @@ use crate::{
         MeshSwapBatch, WorldEvent, WorldStreamer,
         delivery_key::{DeliveredNode, DeliveryKey},
     },
+    worldgen::TerrainFieldMode,
 };
 
 impl WorldStreamer {
@@ -80,8 +82,9 @@ impl WorldStreamer {
                         && (self
                             .staged_key(lod)
                             .is_some_and(DeliveryKey::is_l0_fault_degraded)
-                            || ((self.hysteresis_l0.contains(&lod.coord)
-                                || self.find_desired_ancestor(lod).is_some())
+                            || (self.chunks.contains_key(&lod.coord)
+                                && (self.hysteresis_l0.contains(&lod.coord)
+                                    || self.find_desired_ancestor(lod).is_some())
                                 && self.is_staged_current(lod)))
                     {
                         let staged = self
@@ -663,15 +666,12 @@ impl WorldStreamer {
                         if self.is_desired(nb_cov) {
                             if nb_cov.level == m.level
                                 && self.needs_delivered_spec_update(nb_cov)
-                                && (self.delivered_non_empty(nb_cov)
-                                    || self.lod_overlay.has_refresh(nb_cov))
+                                && !self.is_node_guaranteed_surface_free(nb_cov)
                             {
                                 safe = false;
                                 return;
                             }
-                        } else if self.delivered_non_empty(nb_cov)
-                            || self.lod_overlay.has_refresh(nb_cov)
-                        {
+                        } else if !self.is_node_guaranteed_surface_free(nb_cov) {
                             safe = false;
                             return;
                         }
@@ -680,6 +680,47 @@ impl WorldStreamer {
             }
         });
         safe
+    }
+
+    /// 节点级保守判空：仅当粗节点在屏为空、无未交付内容刷新、无活跃脏块覆盖（含构网边带）、
+    /// 无未同步存储故障或 Halo 内故障块，且 `Full` 域宏壳分类为单态均匀体素时返回 `true`。
+    /// 既阻断粗网格漏采孤立奇数点后改面显形造成的半边撕裂，也不引入逐面/逐棱/子盒证明器。
+    #[inline]
+    fn is_node_guaranteed_surface_free(&self, node: LodCoord) -> bool {
+        if node.level == 0
+            || self.delivered_non_empty(node)
+            || self.lod_overlay.has_refresh(node)
+            || self.lod_overlay.has_dirty_in_node(node)
+        {
+            return false;
+        }
+        if let Some(storage) = self.storage.as_deref()
+            && storage.faulted_seq() != self.last_synced_storage_fault_seq
+        {
+            return false;
+        }
+        if !self.faulted_chunks.is_empty() {
+            let step = 1_i128 << node.level;
+            let margin_neg = (2 * step + 31) / 32;
+            let margin_pos = (step + 31) / 32;
+            let (Ok(x0), Ok(y0), Ok(z0), Ok(x1), Ok(y1), Ok(z1)) = (
+                i64::try_from(i128::from(node.coord.x) * step - margin_neg),
+                i64::try_from(i128::from(node.coord.y) * step - margin_neg),
+                i64::try_from(i128::from(node.coord.z) * step - margin_neg),
+                i64::try_from((i128::from(node.coord.x) + 1) * step - 1 + margin_pos),
+                i64::try_from((i128::from(node.coord.y) + 1) * step - 1 + margin_pos),
+                i64::try_from((i128::from(node.coord.z) + 1) * step - 1 + margin_pos),
+            ) else {
+                return false;
+            };
+            if self
+                .has_faulted_in_chunk_box(ChunkCoord::new(x0, y0, z0), ChunkCoord::new(x1, y1, z1))
+            {
+                return false;
+            }
+        }
+        let class = self.classify_lod_node_cached(node, TerrainFieldMode::Full);
+        self.generator.uniform_sample_for_class(class).is_some()
     }
 
     fn for_each_split_in_subtree(&self, node: LodCoord, f: &mut impl FnMut(LodCoord)) {

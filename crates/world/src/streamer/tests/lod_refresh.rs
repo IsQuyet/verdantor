@@ -1133,3 +1133,236 @@ fn edited_voxels_touch_lod_halo_rejects_stale_half_step() {
         "空输入保守返回 true，避免漏刷"
     );
 }
+
+#[test]
+fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_seam() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        base_height: -64,
+        relief: 0.0,
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let cfg = lod_config(1, 8, 0);
+    let mut streamer = WorldStreamer::new(generator, cfg);
+    let far_view = view_params_vh(
+        [-48.0, 8_008.0, 8.0],
+        [1.0, 0.0, 0.0],
+        180.0,
+        1,
+        LodQuality::Medium,
+        4,
+    );
+    streamer.update_view(far_view);
+    let mut ev = wait_idle(&mut streamer);
+
+    let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
+    let nb_b = LodCoord::new(1, ChunkCoord::new(1, 250, 0));
+    assert!(streamer.is_desired(anc_a) && streamer.is_delivered(anc_a));
+    assert!(streamer.is_desired(nb_b) && streamer.is_delivered(nb_b));
+
+    // 在 A/B 共享面奇数坐标 (64, 16017, 17) 放置单个实心自然样本：
+    // L1 粗采样步长为 2 会漏采该奇数点，导致旧 A/B 均 delivered_non_empty == false 且无待刷义务。
+    let natural_solid = VoxelSample {
+        natural: NaturalSample::saturated(NaturalId(1)),
+        ..VoxelSample::AIR
+    };
+    let (out, _undo) = streamer
+        .commit_vdb_edits(&[(WorldVoxel::new(64, 16_017, 17), natural_solid)])
+        .unwrap();
+    assert_eq!(out.modified_voxels, 1);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+
+    assert!(!streamer.delivered_non_empty(anc_a));
+    assert!(!streamer.delivered_non_empty(nb_b));
+    assert!(!streamer.lod_overlay.has_refresh(nb_b));
+    assert!(
+        streamer.has_active_dirty_in_node(nb_b),
+        "前置条件：奇数实心点所在 L0 块必须仍在 B 的活跃脏索引内"
+    );
+
+    // 冻结新任务派发并移至 x=-16m 仅裂开 A：B 的新 NegX 过渡板条按细分辨率可采到该奇数点，
+    // 空祖先 A 严禁提前退场，且 B 先就绪时严禁绕开 Refine(A) 单边发出半边接缝。
+    streamer.set_in_flight_limits(1, 0);
+    let split_view = LodViewParams {
+        camera_pos: [-16.0, 8_008.0, 8.0],
+        ..far_view
+    };
+    streamer.update_view(split_view);
+    assert!(streamer.is_desired(nb_b) && streamer.needs_delivered_spec_update(nb_b));
+    assert!(streamer.stale_delivered.contains(&anc_a) && streamer.is_delivered(anc_a));
+
+    ev.clear();
+    streamer.poll(&mut ev);
+    assert!(
+        streamer.is_delivered(anc_a) && streamer.stale_delivered.contains(&anc_a),
+        "邻块 B 含活跃脏块时，空祖先 A 严禁仅凭 delivered_non_empty==false 提前退场"
+    );
+    assert!(
+        !ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, .. } => {
+                *coord == anc_a || *coord == nb_b || coord.has_ancestor(anc_a)
+            }
+            WorldEvent::MeshUnloaded(coord) => *coord == anc_a || *coord == nb_b,
+            WorldEvent::MeshSwap(b) => {
+                b.unload.contains(&anc_a)
+                    || b.unload.contains(&nb_b)
+                    || b.install
+                        .iter()
+                        .any(|(c, _)| *c == anc_a || *c == nb_b || c.has_ancestor(anc_a))
+            }
+            _ => false,
+        }),
+        "A 子块尚未就绪前不得发出任何涉及 A/B 的换挡或单边卸载事件"
+    );
+
+    // 模拟 UpdateSpec(B) 先于 A 的子块就绪并暂存：核实新网格非空且绝不单边释放。
+    let new_b_spec = streamer.lod_tree.transition_spec(nb_b);
+    assert_ne!(new_b_spec.faces & TransitionFace::NegX.bit(), 0);
+    let job_b = streamer
+        .lod_overlay
+        .prepare_lod_job(nb_b, streamer.storage.as_ref());
+    let mut b_geom = SurfaceGeometry::default();
+    let mut gs = WorldgenScratch::default();
+    let mut ms = SurfaceScratch::default();
+    let faulted = LodOverlayJob::run_or_procedural(
+        job_b,
+        &streamer.generator,
+        nb_b,
+        &mut gs,
+        &mut ms,
+        new_b_spec,
+        &mut b_geom,
+    );
+    assert!(faulted.is_empty());
+    assert!(
+        !b_geom.is_empty(),
+        "前置条件：B 激活 NegX 过渡板条后必须读出奇数实心点的非空半边表面"
+    );
+    streamer.stage_lod_mesh(nb_b, new_b_spec, None, Arc::new(b_geom));
+    ev.clear();
+    streamer.poll(&mut ev);
+    assert!(
+        !ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, .. } => *coord == nb_b,
+            WorldEvent::MeshSwap(b) => b.install.iter().any(|(c, _)| *c == nb_b),
+            _ => false,
+        }),
+        "A 尚未就绪时严禁单边释放 UpdateSpec(B) 产生半边接缝"
+    );
+    assert!(streamer.is_delivered(anc_a) && streamer.staged_meshes.contains_key(&nb_b));
+
+    // 解冻等待收敛：A 卸载与非空 B 更新必须落在同一笔原子 MeshSwap 中。
+    streamer.set_in_flight_limits(8, 8);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(
+        ev.iter().any(|e| match e {
+            WorldEvent::MeshSwap(b) => {
+                b.unload.contains(&anc_a)
+                    && b.install.iter().any(|(c, g)| *c == nb_b && !g.is_empty())
+            }
+            _ => false,
+        }),
+        "解冻收敛后必须以同一笔原子 MeshSwap 同时卸载 A 并交付非空 B"
+    );
+    assert!(streamer.delivered_non_empty(nb_b));
+    assert_eq!(streamer.delivered_spec(nb_b), Some(new_b_spec));
+    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+}
+
+#[test]
+fn physics_retained_coarsening_l0_undo_does_not_emit_standalone_mesh_ready() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        base_height: -64,
+        relief: 0.0,
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let cfg = lod_config(1, 8, 0);
+    let mut streamer = WorldStreamer::new(generator, cfg);
+    let view = view_params_vh(
+        [-16.0, 8_008.0, 8.0],
+        [1.0, 0.0, 0.0],
+        180.0,
+        1,
+        LodQuality::Medium,
+        4,
+    );
+    streamer.update_view(view);
+    let mut ev = wait_idle(&mut streamer);
+
+    let anc_a = LodCoord::new(1, ChunkCoord::new(0, 250, 0));
+    let nb_b = LodCoord::new(1, ChunkCoord::new(1, 250, 0));
+    let seam_l0 = LodCoord::l0(ChunkCoord::new(1, 500, 0));
+
+    let natural_solid = VoxelSample {
+        natural: NaturalSample::saturated(NaturalId(1)),
+        ..VoxelSample::AIR
+    };
+    let mut fill_edits = Vec::new();
+    for z in 16..24_i64 {
+        for y in 16_016..16_024_i64 {
+            for x in 64..68_i64 {
+                fill_edits.push((WorldVoxel::new(x, y, z), natural_solid));
+            }
+        }
+    }
+    let (_out, undo) = streamer.commit_vdb_edits(&fill_edits).unwrap();
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(streamer.is_desired(seam_l0) && streamer.is_delivered(seam_l0));
+    assert!(streamer.collider().contains(seam_l0.coord));
+    assert!(streamer.delivered_non_empty(nb_b));
+
+    // 对 seam_l0 登记物理保活并暂停粗网格构网后撤销清空跨界自然体：
+    // 物理碰撞体立即同步清空，但视觉侧严禁把已离视觉驻留、待粗化的 seam_l0 写入 staged_meshes 单边发空 MeshReady。
+    let _ = streamer.retain_l0_collision(seam_l0.coord);
+    streamer.set_in_flight_limits(1, 0);
+    let undo_out = streamer.apply_vdb_undo(undo).unwrap();
+    assert_eq!(undo_out.modified_voxels, fill_edits.len());
+    assert!(
+        !streamer.is_desired(seam_l0) && streamer.chunk(seam_l0.coord).is_none(),
+        "前置条件：撤销折叠后 seam_l0 必须已离开视觉 desired 与 chunks 驻留"
+    );
+    assert!(
+        !streamer.collider().contains(seam_l0.coord),
+        "物理碰撞体应随同步撤销立即移除空几何"
+    );
+    assert!(!streamer.staged_meshes.contains_key(&seam_l0));
+    assert!(streamer.is_delivered(seam_l0) && streamer.stale_delivered.contains(&seam_l0));
+
+    ev.clear();
+    streamer.poll(&mut ev);
+    assert!(
+        !ev.iter().any(|e| match e {
+            WorldEvent::MeshReady { coord, .. } => *coord == seam_l0,
+            WorldEvent::MeshUnloaded(coord) => *coord == seam_l0,
+            WorldEvent::MeshSwap(b) => {
+                b.unload.contains(&seam_l0) || b.install.iter().any(|(c, _)| *c == seam_l0)
+            }
+            _ => false,
+        }),
+        "纯物理保活待粗化 L0 撤销期间严禁发出单边 MeshReady/MeshUnloaded 撕裂粗化换挡"
+    );
+    assert!(streamer.is_delivered(seam_l0) && streamer.stale_delivered.contains(&seam_l0));
+    assert!(streamer.delivered_non_empty(nb_b));
+
+    // 恢复单构网槽等待收敛：A 粗化卸载旧 seam_l0 与 B 清空过渡面必须落在同一原子 MeshSwap。
+    streamer.set_in_flight_limits(1, 1);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(
+        ev.iter().any(|e| match e {
+            WorldEvent::MeshSwap(b) => {
+                b.unload.contains(&seam_l0)
+                    && b.install.iter().any(|(c, _)| *c == anc_a)
+                    && b.install.iter().any(|(c, g)| *c == nb_b && g.is_empty())
+            }
+            _ => false,
+        }),
+        "解冻收敛后必须经同一笔原子 MeshSwap 卸载 seam_l0、安装 A 并清空 B"
+    );
+    streamer.release_l0_collision(seam_l0.coord);
+    assert!(streamer.staged_meshes.is_empty() && streamer.stale_delivered.is_empty());
+}

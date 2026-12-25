@@ -1313,7 +1313,8 @@ impl WorldStreamer {
                 self.install_complete_l0_slot(coord, &geom, stamp, visual_held, need_physics);
 
                 if visual_desired
-                    || (visual_delivered
+                    || (visual_resident_active
+                        && visual_delivered
                         && (self.hysteresis_l0.contains(&lod.coord)
                             || self.find_desired_ancestor(lod).is_some()))
                 {
