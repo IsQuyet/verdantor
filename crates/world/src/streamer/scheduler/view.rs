@@ -366,8 +366,8 @@ impl WorldStreamer {
             self.lod_overlay.clear_refresh(lod);
         }
 
-        let mut flushed = std::mem::take(&mut self.pending_events);
-        let mut sink = EventSink::Pending(&mut flushed);
+        let mut emitted = Vec::new();
+        let mut sink = EventSink::Pending(&mut emitted);
         for &lod in &diff.added {
             self.remove_stale_delivered(lod);
             self.wake_lod(lod);
@@ -649,6 +649,7 @@ impl WorldStreamer {
         if near_field_moved || force || prev_max_lod != Some(view.max_lod) {
             self.reconcile_near_field_mode_flips(focus_chunk, &mut sink);
         }
+        self.push_pending_events(&mut emitted);
 
         // 升序排列 (priority, Reverse(dist2))，使 pop() 优先弹出高优先级且距焦点最近的区块。
         if !self.pending_gen.is_empty() {
@@ -658,14 +659,13 @@ impl WorldStreamer {
             self.reclassify_and_sort_pending_lod(focus_chunk);
         }
 
-        self.flush_ready_transitions_into(&mut sink);
-        if dispatch_async && self.dispatch_pending_into(&mut sink) {
-            self.flush_ready_transitions_into(&mut sink);
+        self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
+        self.push_pending_events(&mut emitted);
+        if dispatch_async && self.dispatch_pending_into(&mut EventSink::Pending(&mut emitted)) {
+            self.push_pending_events(&mut emitted);
+            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
         }
-        if !self.pending_events.is_empty() {
-            flushed.append(&mut self.pending_events);
-        }
-        self.pending_events = flushed;
+        self.push_pending_events(&mut emitted);
     }
 
     pub(in crate::streamer) fn reconcile_single_l0_field_mode(

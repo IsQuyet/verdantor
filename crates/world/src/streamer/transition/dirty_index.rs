@@ -136,6 +136,9 @@ impl WorldStreamer {
         if requeued_gen {
             self.sort_pending_gen();
         }
+        if !self.pending_events.is_empty() {
+            new_events.append(&mut self.pending_events);
+        }
         self.pending_events = new_events;
     }
 
@@ -197,6 +200,7 @@ impl WorldStreamer {
                     if let Some(prev_refresh) = prev.refresh {
                         self.lod_overlay.merge_or_restore_refresh(lod, prev_refresh);
                     }
+                    rolled_back_lods.insert(lod);
                 }
                 if !self.is_desired(lod) {
                     self.insert_stale_delivered(lod);

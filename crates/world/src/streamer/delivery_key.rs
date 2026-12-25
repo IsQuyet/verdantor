@@ -344,6 +344,117 @@ impl WorldStreamer {
             .max()
             .unwrap_or(0)
     }
+}
+
+/// 粗节点原地交付尝试并回未出屏 `PendingEvent::MeshSwap` 的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::streamer) enum PendingSwapMerge {
+    /// 未命中任何尚未发给客户端的 `MeshSwap` 安装项，可正常发出独立 `MeshReady`。
+    NotInPendingSwap,
+    /// 已原地升级对应待发 `MeshSwap` 的安装几何与 `meta.key`，严禁再发独立 `MeshReady`。
+    Merged,
+    /// 待发 `MeshSwap` 中已存在更新的同规格内容代次，本次迟到的旧代次应直接忽略。
+    SupersededByNewer,
+}
+
+fn try_update_pending_swap_slice(
+    events: &mut [PendingEvent],
+    lod: LodCoord,
+    key: DeliveryKey,
+    new_spec: TransitionSpec,
+    new_rev: u64,
+    geom: &Arc<SurfaceGeometry>,
+    consumed_refresh: Option<LodRefreshState>,
+) -> PendingSwapMerge {
+    for ev in events.iter_mut().rev() {
+        let PendingEvent::MeshSwap { batch, rollback } = ev else {
+            continue;
+        };
+        let Some(idx) = batch.install.iter().position(|(c, _)| *c == lod) else {
+            continue;
+        };
+        let (_, meta) = &mut rollback.install[idx];
+        if meta.key.coarse_spec() != Some(new_spec) {
+            continue;
+        }
+        if meta
+            .key
+            .coarse_content_rev()
+            .is_some_and(|old_rev| new_rev < old_rev)
+        {
+            return PendingSwapMerge::SupersededByNewer;
+        }
+        batch.install[idx].1 = Arc::clone(geom);
+        meta.key = key;
+        if let Some(prev) = meta.prev_delivered.as_mut()
+            && let Some(refreshed) = consumed_refresh
+        {
+            prev.refresh = Some(match prev.refresh {
+                Some(existing) => LodRefreshState {
+                    rev: existing.rev.max(refreshed.rev),
+                    dirty_face_mask: existing.dirty_face_mask | refreshed.dirty_face_mask,
+                    dirty_edge_mask: existing.dirty_edge_mask | refreshed.dirty_edge_mask,
+                },
+                None => refreshed,
+            });
+        }
+        return PendingSwapMerge::Merged;
+    }
+    PendingSwapMerge::NotInPendingSwap
+}
+
+impl WorldStreamer {
+    /// 将局部事件缓冲追加回 `self.pending_events`，全程不掏空原队列，确保嵌套故障同步、
+    /// 回滚对账与 `LightUnloaded` 始终看到完整真实的待发队列。
+    #[inline]
+    pub(in crate::streamer) fn push_pending_events(&mut self, emitted: &mut Vec<PendingEvent>) {
+        if !emitted.is_empty() {
+            self.pending_events.append(emitted);
+        }
+    }
+
+    /// 若粗节点 `lod` 当前已作为同规格安装成员滞留在尚未出屏的待发 `MeshSwap` 中
+    /// （含本次调用尚未刷回的 `EventSink::Pending` 局部缓冲以及 `self.pending_events`），
+    /// 则将更新内容代次的新几何原地并回该 `MeshSwap`（同时把被消费的刷新状态并入回滚前态），
+    /// 避免脱离原子换挡栅栏发出独立的 `MeshReady(lod)`。
+    pub(in crate::streamer) fn try_update_pending_mesh_swap_install(
+        &mut self,
+        lod: LodCoord,
+        key: DeliveryKey,
+        geom: &Arc<SurfaceGeometry>,
+        consumed_refresh: Option<LodRefreshState>,
+        sink: &mut EventSink<'_>,
+    ) -> PendingSwapMerge {
+        if lod.level == 0 {
+            return PendingSwapMerge::NotInPendingSwap;
+        }
+        let (Some(new_spec), Some(new_rev)) = (key.coarse_spec(), key.coarse_content_rev()) else {
+            return PendingSwapMerge::NotInPendingSwap;
+        };
+        if let EventSink::Pending(buf) = sink {
+            let res = try_update_pending_swap_slice(
+                buf,
+                lod,
+                key,
+                new_spec,
+                new_rev,
+                geom,
+                consumed_refresh,
+            );
+            if res != PendingSwapMerge::NotInPendingSwap {
+                return res;
+            }
+        }
+        try_update_pending_swap_slice(
+            &mut self.pending_events,
+            lod,
+            key,
+            new_spec,
+            new_rev,
+            geom,
+            consumed_refresh,
+        )
+    }
 
     /// 将滞留在 `pending_events` 中的所有待发事件交付至外部渲染事件流，
     /// 并在已发出的 `MeshSwap` 真正完成出屏后清理其卸载粗节点的滞留刷新保护。

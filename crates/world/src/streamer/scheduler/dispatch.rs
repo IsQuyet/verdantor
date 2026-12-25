@@ -13,7 +13,7 @@ use crate::{
     streamer::{
         GEN_SCRATCH, InFlightL0Mesh, InFlightLodMesh, MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH,
         MESH_SCRATCH, WorkerDone, WorldEvent, WorldStreamer, build_l0_mesh,
-        delivery_key::{DeliveredNode, DeliveryKey, EventSink},
+        delivery_key::{DeliveredNode, DeliveryKey, EventSink, PendingSwapMerge},
         distance_sq, is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
     },
     worldgen::{TerrainFieldMode, WorldgenScratch},
@@ -300,16 +300,17 @@ impl WorldStreamer {
     }
 
     pub(in crate::streamer) fn drain_ready_worker_results_into_pending(&mut self) {
-        let mut pending = std::mem::take(&mut self.pending_events);
-        let mut sink = EventSink::Pending(&mut pending);
+        let mut emitted = Vec::new();
         let mut need_transition_flush = false;
         while let Ok(done) = self.done_rx.try_recv() {
-            need_transition_flush |= self.handle_done_into(done, &mut sink);
+            need_transition_flush |=
+                self.handle_done_into(done, &mut EventSink::Pending(&mut emitted));
+            self.push_pending_events(&mut emitted);
         }
         if need_transition_flush {
-            self.flush_ready_transitions_into(&mut sink);
+            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
+            self.push_pending_events(&mut emitted);
         }
-        self.pending_events = pending;
     }
 
     pub(super) fn enqueue_or_deliver_cached_lod(
@@ -338,6 +339,9 @@ impl WorldStreamer {
     }
 
     /// 对无需跨邻块栅栏的节点执行原位直接交付，统一同步 `delivered`、刷新完成标记与事件发射。
+    ///
+    /// 若粗节点当前正作为同规格安装成员滞留在尚未出屏的待发 `MeshSwap` 中，则直接原地并回该
+    /// `MeshSwap` 而不发出脱离原子换挡栅栏的独立 `MeshReady`。
     pub(in crate::streamer) fn commit_direct_delivery(
         &mut self,
         lod: LodCoord,
@@ -345,6 +349,14 @@ impl WorldStreamer {
         geom: Arc<SurfaceGeometry>,
         sink: &mut EventSink<'_>,
     ) {
+        let consumed_refresh = (lod.level > 0)
+            .then(|| self.lod_overlay.refresh_state(lod))
+            .flatten();
+        let merge =
+            self.try_update_pending_mesh_swap_install(lod, key, &geom, consumed_refresh, sink);
+        if merge == PendingSwapMerge::SupersededByNewer {
+            return;
+        }
         if self.is_desired(lod) {
             self.remove_stale_delivered(lod);
         }
@@ -355,7 +367,9 @@ impl WorldStreamer {
             self.lod_overlay
                 .complete_refresh_if_matches(lod, content_rev);
         }
-        self.push_mesh_ready_event(lod, geom, sink);
+        if merge == PendingSwapMerge::NotInPendingSwap {
+            self.push_mesh_ready_event(lod, geom, sink);
+        }
         if lod.level > 0 {
             self.unload_stale_descendants(lod, sink);
             self.on_lod_refresh_completed(lod);

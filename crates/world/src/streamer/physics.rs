@@ -123,12 +123,12 @@ impl WorldStreamer {
         if need_sort_gen {
             self.sort_pending_gen();
         }
-        let mut pending = std::mem::take(&mut self.pending_events);
-        let mut sink = EventSink::Pending(&mut pending);
-        if self.dispatch_pending_into(&mut sink) {
-            self.flush_ready_transitions_into(&mut sink);
+        let mut emitted = Vec::new();
+        if self.dispatch_pending_into(&mut EventSink::Pending(&mut emitted)) {
+            self.push_pending_events(&mut emitted);
+            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
         }
-        self.pending_events = pending;
+        self.push_pending_events(&mut emitted);
 
         if self.neighborhood_faulted_mask(coord) != 0 {
             self.cleanup_faulted_physics_demand(coord);
@@ -187,14 +187,11 @@ impl WorldStreamer {
         if self.lod_tree.contains_l0(coord)
             && (self.is_l0_deep_interior_pruned(coord) || self.use_l0_macro_shell_mesh(coord))
         {
-            let mut pending = std::mem::take(&mut self.pending_events);
-            let mut sink = EventSink::Pending(&mut pending);
-            self.reconcile_single_l0_field_mode(coord, &mut sink);
-            self.flush_ready_transitions_into(&mut sink);
-            if !self.pending_events.is_empty() {
-                pending.append(&mut self.pending_events);
-            }
-            self.pending_events = pending;
+            let mut emitted = Vec::new();
+            self.reconcile_single_l0_field_mode(coord, &mut EventSink::Pending(&mut emitted));
+            self.push_pending_events(&mut emitted);
+            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
+            self.push_pending_events(&mut emitted);
         }
     }
 
@@ -345,12 +342,12 @@ impl WorldStreamer {
             self.sort_pending_gen();
         }
         if need_dispatch {
-            let mut pending = std::mem::take(&mut self.pending_events);
-            let mut sink = EventSink::Pending(&mut pending);
-            if self.dispatch_pending_into(&mut sink) {
-                self.flush_ready_transitions_into(&mut sink);
+            let mut emitted = Vec::new();
+            if self.dispatch_pending_into(&mut EventSink::Pending(&mut emitted)) {
+                self.push_pending_events(&mut emitted);
+                self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
             }
-            self.pending_events = pending;
+            self.push_pending_events(&mut emitted);
         }
 
         if any_faulted {
@@ -751,12 +748,17 @@ impl WorldStreamer {
                 !matches!(ev, PendingEvent::Other(WorldEvent::MeshReady { coord: ev_lod, .. }) if *ev_lod == lod)
             });
         }
-        let mut pending = std::mem::take(&mut self.pending_events);
-        let mut sink = EventSink::Pending(&mut pending);
-        if self.deliver_l0_visual_event_with_key(coord, key, Arc::clone(geom), &mut sink) {
-            self.flush_ready_transitions_into(&mut sink);
+        let mut emitted = Vec::new();
+        if self.deliver_l0_visual_event_with_key(
+            coord,
+            key,
+            Arc::clone(geom),
+            &mut EventSink::Pending(&mut emitted),
+        ) {
+            self.push_pending_events(&mut emitted);
+            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
         }
-        self.pending_events = pending;
+        self.push_pending_events(&mut emitted);
     }
 
     pub(super) fn release_visual_l0_geometry(&mut self, coord: ChunkCoord) {

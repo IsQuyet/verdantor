@@ -412,10 +412,9 @@ impl WorldStreamer {
     }
 
     pub(in crate::streamer) fn sync_storage_faults_into_pending(&mut self) -> bool {
-        let mut pending = std::mem::take(&mut self.pending_events);
-        let mut sink = EventSink::Pending(&mut pending);
-        let need_flush = self.sync_storage_faults(&mut sink);
-        self.pending_events = pending;
+        let mut emitted = Vec::new();
+        let need_flush = self.sync_storage_faults(&mut EventSink::Pending(&mut emitted));
+        self.push_pending_events(&mut emitted);
         need_flush
     }
 
@@ -591,12 +590,15 @@ impl WorldStreamer {
         if self.is_delivered_or_staged_matching(lod, target) {
             return;
         }
-        let mut pending = std::mem::take(&mut self.pending_events);
-        let mut sink = EventSink::Pending(&mut pending);
-        if self.deliver_l0_visual_degraded(coord, Arc::clone(&self.empty_geometry), &mut sink) {
-            self.flush_ready_transitions_into(&mut sink);
+        let mut emitted = Vec::new();
+        if self.deliver_l0_visual_degraded(
+            coord,
+            Arc::clone(&self.empty_geometry),
+            &mut EventSink::Pending(&mut emitted),
+        ) {
+            self.flush_ready_transitions_into(&mut EventSink::Pending(&mut emitted));
         }
-        self.pending_events = pending;
+        self.push_pending_events(&mut emitted);
     }
 
     fn resolve_l0_chunk_sync(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
@@ -694,9 +696,9 @@ impl WorldStreamer {
         &mut self,
         coord: ChunkCoord,
     ) -> Option<Arc<ChunkData>> {
-        let mut pending = std::mem::take(&mut self.pending_events);
-        let prev = self.remove_chunk_into(coord, &mut EventSink::Pending(&mut pending));
-        self.pending_events = pending;
+        let mut emitted = Vec::new();
+        let prev = self.remove_chunk_into(coord, &mut EventSink::Pending(&mut emitted));
+        self.push_pending_events(&mut emitted);
         prev
     }
 
