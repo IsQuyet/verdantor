@@ -695,8 +695,10 @@ impl WorldStreamer {
     ) -> Option<Arc<ChunkData>> {
         let prev = self.chunks.remove(&coord)?;
         self.sub_chunk_stats(&prev);
+        let has_dirty_history =
+            self.active_dirty_l0.contains(&coord) || self.persisted_dirty.contains(&coord);
         let keep_in_vdb = !self.is_chunk_faulted(coord)
-            && self.active_dirty_l0.contains(&coord)
+            && has_dirty_history
             && !self
                 .storage
                 .as_deref()
@@ -726,7 +728,7 @@ impl WorldStreamer {
         let Some(storage) = self.storage.as_deref() else {
             return;
         };
-        if self.vdb_cold_retained.is_empty() {
+        if storage.is_poisoned() || self.vdb_cold_retained.is_empty() {
             return;
         }
         let to_evict: Vec<ChunkCoord> = self
@@ -736,7 +738,8 @@ impl WorldStreamer {
             .filter(|&coord| {
                 !self.chunks.contains_key(&coord)
                     && !self.supply_refcounts.contains_key(&coord)
-                    && (!self.active_dirty_l0.contains(&coord)
+                    && ((!(self.active_dirty_l0.contains(&coord)
+                        || self.persisted_dirty.contains(&coord)))
                         || storage.is_chunk_persisted_clean(coord))
             })
             .collect();

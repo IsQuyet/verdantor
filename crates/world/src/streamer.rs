@@ -228,13 +228,15 @@ impl std::fmt::Display for ChunkFaultError {
 
 impl std::error::Error for ChunkFaultError {}
 
-/// `WorldStreamer::apply_vdb_undo` 的显式错误语义：严格区分真实撤销冲突与区块存储/读取故障。
+/// `WorldStreamer::apply_vdb_undo` 的显式错误语义：严格区分真实撤销冲突、区块存储/读取故障与会话毒锁冻结。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VdbUndoError {
     /// 撤销记录与卷实例不匹配或目标体素已被后续编辑修改。
     Conflict(UndoConflict),
     /// 目标区块处于不可读故障态（磁盘损坏或 I/O 读取失败），整批拒绝且保持零修改。
     ChunkFaulted(ChunkFaultError),
+    /// 关联的 `WorldStorage` 已进入会话级毒锁只读冻结态，整批拒绝且保持零修改。
+    StoragePoisoned(String),
 }
 
 impl std::fmt::Display for VdbUndoError {
@@ -242,6 +244,9 @@ impl std::fmt::Display for VdbUndoError {
         match self {
             Self::Conflict(conflict) => write!(f, "vdb undo conflict: {conflict:?}"),
             Self::ChunkFaulted(err) => write!(f, "vdb undo blocked by {err}"),
+            Self::StoragePoisoned(reason) => {
+                write!(f, "vdb undo blocked by poisoned storage: {reason}")
+            }
         }
     }
 }
@@ -1176,6 +1181,22 @@ impl WorldStreamer {
     #[must_use]
     pub fn storage_stats(&self) -> Option<StorageStats> {
         self.storage.as_deref().map(WorldStorage::stats)
+    }
+
+    /// 查询关联的持久化存储是否已进入不可恢复毒锁（只读冻结态）。
+    #[must_use]
+    pub fn is_storage_poisoned(&self) -> bool {
+        self.storage
+            .as_deref()
+            .is_some_and(WorldStorage::is_poisoned)
+    }
+
+    /// 返回关联持久化存储的毒锁原因；无持久化存储或处于正常读写态时返回 `None`。
+    #[must_use]
+    pub fn storage_poison_reason(&self) -> Option<String> {
+        self.storage
+            .as_deref()
+            .and_then(WorldStorage::poison_reason)
     }
 
     pub fn flush_storage(&self) -> std::io::Result<()> {

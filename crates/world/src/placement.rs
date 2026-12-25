@@ -629,6 +629,8 @@ pub enum PlacementOutcome {
         needed: u32,
         available: u32,
     },
+    /// 关联的 `WorldStorage` 已进入会话级毒锁只读冻结态，拒绝写入且保持零库存扣减。
+    StoragePoisoned,
     /// 生存模式下 `WorldStreamer` 绑定了持久化存储时，调用方必须提供归属同一 `WorldStorage` 的活跃 [`EditTxGuard`]，
     /// 防止地形脏块在未配对玩家背包/位姿快照前被后台刷盘拆裂。
     RequiresEditTx,
@@ -1086,6 +1088,9 @@ pub fn execute_placement_transaction(
     req: &PlacementRequest,
     edit_tx: Option<&EditTxGuard<'_>>,
 ) -> PlacementOutcome {
+    if streamer.is_storage_poisoned() {
+        return PlacementOutcome::StoragePoisoned;
+    }
     if play_mode == PlayMode::Survival
         && let Some(storage) = streamer.storage()
         && !edit_tx.is_some_and(|tx| tx.is_active_for(storage))

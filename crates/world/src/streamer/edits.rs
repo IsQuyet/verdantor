@@ -522,12 +522,21 @@ impl WorldStreamer {
 
     /// 经由稀疏体素权威目录 `VdbVolume` 原子批量提交体素编辑，返回构网/光照结果与可冲突校验的 [`EditUndo`]。
     ///
-    /// 若任一目标区块处于不可读故障态（或冷读取存储失败），返回 [`ChunkFaultError`] 并保持整批零修改，
-    /// 绝不静默伪装为空提交。
+    /// 若存储会话已进入毒锁只读冻结态，或任一目标区块处于不可读故障态（或冷读取存储失败），
+    /// 返回 [`ChunkFaultError`] 并保持整批零修改，绝不静默伪装为空提交。
     pub fn commit_vdb_edits(
         &mut self,
         edits: &[(WorldVoxel, VoxelSample)],
     ) -> Result<(EditOutcome, EditUndo), ChunkFaultError> {
+        if let Some(reason) = self.storage_poison_reason() {
+            let coord = edits.first().map_or_else(ChunkCoord::default, |(w, _)| {
+                ChunkCoord::from_world_voxel(w.x, w.y, w.z)
+            });
+            return Err(ChunkFaultError {
+                coord,
+                reason: format!("storage poisoned: {reason}"),
+            });
+        }
         if edits.is_empty() {
             let empty_undo = self.vdb.commit_edits(&[]);
             return Ok((EditOutcome::default(), empty_undo));
@@ -584,9 +593,13 @@ impl WorldStreamer {
         Ok((outcome, undo))
     }
 
-    /// 原子校验并应用 [`EditUndo`]：严格区分真实撤销冲突（[`VdbUndoError::Conflict`]）与区块存储故障（[`VdbUndoError::ChunkFaulted`]），
+    /// 原子校验并应用 [`EditUndo`]：严格区分真实撤销冲突（[`VdbUndoError::Conflict`]）、
+    /// 区块存储故障（[`VdbUndoError::ChunkFaulted`]）与会话毒锁冻结（[`VdbUndoError::StoragePoisoned`]），
     /// 任一失败均整批拒绝且保持零修改。
     pub fn apply_vdb_undo(&mut self, undo: EditUndo) -> Result<EditOutcome, VdbUndoError> {
+        if let Some(reason) = self.storage_poison_reason() {
+            return Err(VdbUndoError::StoragePoisoned(reason));
+        }
         if undo.is_empty() {
             return Ok(EditOutcome::default());
         }
@@ -703,9 +716,9 @@ impl WorldStreamer {
 
     /// 经由唯一权威体素目录读取或按需生成任意有效 3D 区块用于编辑（与当前 `LodTree` 视觉 L0 切分解耦）。
     ///
-    /// 若区块已故障或持久化读取失败，记录故障并通知等待邻块，返回 `None` 拒绝写入。
+    /// 若存储已毒化则直接返回 `None`；若区块已故障或持久化读取失败，记录故障并通知等待邻块，返回 `None` 拒绝写入。
     pub(crate) fn resolve_chunk_for_edit(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
-        if self.is_chunk_faulted(coord) {
+        if self.is_storage_poisoned() || self.is_chunk_faulted(coord) {
             return None;
         }
         if let Some(chunk) = self.chunks.get(&coord) {
@@ -766,7 +779,8 @@ impl WorldStreamer {
         write_to_vdb: bool,
         edited_voxels: EditedVoxels<'_>,
     ) -> EditOutcome {
-        if modified_voxels == 0
+        if self.is_storage_poisoned()
+            || modified_voxels == 0
             || modified_chunks.is_empty()
             || modified_chunks
                 .iter()
@@ -903,6 +917,9 @@ impl WorldStreamer {
 
     /// 直接权威 COW 编辑任意有效 3D 坐标的单格硬方块（解耦于 `LodTree` 视觉 L0 切分，按需同步 L0 或刷新远距 `Ln`）。
     pub fn edit_block(&mut self, world_voxel: [i64; 3], block: BlockId) -> EditOutcome {
+        if self.is_storage_poisoned() {
+            return EditOutcome::default();
+        }
         let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
         let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
         let Some(chunk) = self.resolve_chunk_for_edit(center) else {
@@ -932,6 +949,9 @@ impl WorldStreamer {
         world_voxel: [i64; 3],
         material: NaturalId,
     ) -> EditOutcome {
+        if self.is_storage_poisoned() {
+            return EditOutcome::default();
+        }
         let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
         let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
         let Some(chunk) = self.resolve_chunk_for_edit(center) else {
@@ -961,6 +981,9 @@ impl WorldStreamer {
             LocalPos,
         ) -> Option<(ChunkData, MinedVoxel, Vec<ChunkCoord>)>,
     ) -> (EditOutcome, Option<MinedVoxel>) {
+        if self.is_storage_poisoned() {
+            return (EditOutcome::default(), None);
+        }
         let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
         let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
         let Some(chunk) = self.resolve_chunk_for_edit(center) else {
@@ -1010,7 +1033,7 @@ impl WorldStreamer {
         delta_density: i16,
         material: NaturalId,
     ) -> EditOutcome {
-        if delta_density == 0 {
+        if self.is_storage_poisoned() || delta_density == 0 {
             return EditOutcome::default();
         }
         let Some((min_c, max_c)) = edit::sphere_candidate_chunks(center_m, radius_m) else {
@@ -1438,7 +1461,13 @@ impl WorldStreamer {
                         affected.push(lod);
                     }
                 }
-                if !self.chunks.contains_key(&coord) && self.vdb_cold_retained.remove(&coord) {
+                if !self.chunks.contains_key(&coord)
+                    && self
+                        .storage
+                        .as_deref()
+                        .is_none_or(|s| s.is_chunk_persisted_clean(coord))
+                    && self.vdb_cold_retained.remove(&coord)
+                {
                     if self.supply_refcounts.contains_key(&coord) {
                         self.l0_supply_chunks.insert(coord, Arc::clone(chunk));
                     }

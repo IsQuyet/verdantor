@@ -1185,3 +1185,342 @@ fn adjacent_l0_chunks_faulting_simultaneously_or_sequentially_before_poll_both_d
         drop(storage);
     }
 }
+
+#[test]
+fn poisoned_storage_forbids_cold_eviction_and_never_reverts_to_old_disk_a() {
+    let dir = TempWorldDir::new("poison_no_evict_ab");
+    let reg = ContentRegistry::builtin_core();
+    let brick = reg.block_id_by_name("core:brick").unwrap();
+    let wood = reg.block_id_by_name("core:wood").unwrap();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let storage = Arc::new(
+        WorldStorage::create_new(
+            dir.path(),
+            crate::WorldMeta::with_seed(generator.config().seed),
+        )
+        .expect("create storage"),
+    );
+    let mut streamer = WorldStreamer::with_storage(
+        generator,
+        StreamerConfig {
+            max_lod: 1,
+            unload_hysteresis: 0,
+            ..m1_config(16, 1)
+        },
+        Arc::clone(&storage),
+    );
+    let c0 = ChunkCoord::new(0, 0, 0);
+    let sky_cc = ChunkCoord::new(0, 2, 0);
+    let vox_a = [4, 24, 4];
+    let vox_b = [8, 24, 4];
+    let sky_vox = [4, 68, 4];
+
+    // 1. 先向两块写入版本 A 并确认完整落盘：
+    //    - c0: 非均匀砖块 A，后续改为另一非均匀木块 B；
+    //    - sky_cc: 非均匀砖块 A，后续拆回与程序化空气基线一致的均匀态 B。
+    streamer.update_focus(c0, 1);
+    let _ = wait_idle(&mut streamer);
+    assert_eq!(streamer.edit_block(vox_a, brick).modified_voxels, 1);
+    assert_eq!(streamer.edit_block(sky_vox, brick).modified_voxels, 1);
+    streamer.flush_storage().expect("flush version A");
+    assert!(storage.is_chunk_persisted_clean(c0));
+    assert!(storage.is_chunk_persisted_clean(sky_cc));
+    assert!(!storage.is_poisoned());
+    assert!(storage.poison_reason().is_none());
+
+    // 2. 在 EditTxGuard 屏障内写入新版本 B，再不提交直接 drop 确定性触发会话毒锁（清空 pending 而盘上仍留旧版 A）。
+    {
+        let tx = storage.begin_edit_tx();
+        assert_eq!(streamer.edit_block(vox_b, wood).modified_voxels, 1);
+        assert_eq!(
+            streamer
+                .edit_block(sky_vox, crate::BLOCK_AIR)
+                .modified_voxels,
+            1
+        );
+        drop(tx);
+    }
+    assert!(storage.is_poisoned());
+    assert!(streamer.is_storage_poisoned());
+    assert!(storage.poison_reason().is_some());
+    assert!(streamer.storage_poison_reason().is_some());
+    assert_eq!(storage.pending_dirty_count(), 0);
+    assert!(!storage.is_chunk_persisted_clean(c0));
+    assert!(!storage.is_chunk_persisted_clean(sky_cc));
+    // 对照前提：底层磁盘仍保留旧版 A，防止测试空转。
+    let disk_c0 = storage.load_chunk(c0).unwrap().unwrap();
+    let disk_sky = storage.load_chunk(sky_cc).unwrap().unwrap();
+    assert_eq!(
+        disk_c0
+            .get(LocalPos::from_world_voxel(vox_b[0], vox_b[1], vox_b[2]).index())
+            .block,
+        crate::BLOCK_AIR
+    );
+    assert_eq!(
+        disk_sky
+            .get(LocalPos::from_world_voxel(sky_vox[0], sky_vox[1], sky_vox[2]).index())
+            .block,
+        brick
+    );
+    assert!(storage.flush().is_err());
+
+    // 3. 移远视角触发 remove_chunk 与显式冷淘汰入口，内存版本 B 必须原样保留在 VDB 与 LodOverlay 中。
+    streamer.update_focus(ChunkCoord::new(40, 0, 40), 1);
+    let _ = wait_idle(&mut streamer);
+    streamer
+        .lod_overlay
+        .evict_persisted_cold(&streamer.chunks, &storage);
+    streamer.evict_persisted_cold_vdb();
+
+    assert!(!streamer.chunks.contains_key(&c0));
+    assert!(!streamer.chunks.contains_key(&sky_cc));
+    assert!(streamer.vdb_present.contains(&c0));
+    assert!(streamer.vdb_cold_retained.contains(&c0));
+    assert!(streamer.vdb_present.contains(&sky_cc));
+    assert!(streamer.vdb_cold_retained.contains(&sky_cc));
+    assert_eq!(
+        streamer.vdb.get_voxel(vox_b[0], vox_b[1], vox_b[2]).block,
+        wood
+    );
+    assert_eq!(
+        streamer
+            .vdb
+            .get_voxel(sky_vox[0], sky_vox[1], sky_vox[2])
+            .block,
+        crate::BLOCK_AIR
+    );
+    let cached_c0 = streamer
+        .lod_overlay
+        .get_cached_chunk(c0)
+        .expect("poisoned storage must retain version B in LodOverlay cache");
+    assert_eq!(
+        cached_c0
+            .get(LocalPos::from_world_voxel(vox_b[0], vox_b[1], vox_b[2]).index())
+            .block,
+        wood
+    );
+    let overlay_job = streamer
+        .lod_overlay
+        .prepare_lod_job(LodCoord::new(1, ChunkCoord::new(0, 0, 0)), Some(&storage))
+        .expect("c0 overlay job must remain active");
+    let mut overlay_geom = SurfaceGeometry::default();
+    let mut gen_scratch = crate::worldgen::WorldgenScratch::default();
+    let mut surf_scratch = mesher::SurfaceScratch::default();
+    let overlay_faults = overlay_job.generate_in_mode_into(
+        streamer.generator(),
+        crate::worldgen::TerrainFieldMode::Full,
+        &mut gen_scratch,
+        &mut surf_scratch,
+        mesher::TransitionSpec::NONE,
+        &mut overlay_geom,
+    );
+    assert!(overlay_faults.is_empty());
+    assert!(
+        overlay_geom
+            .vertices
+            .iter()
+            .any(|v| { mesher::decode_block_material(v.materials[0]) == Some(wood) }),
+        "LodOverlay rebuild must keep version B (wood) rather than falling back to disk A"
+    );
+
+    // 4. 移远态点查与折返重载点查均必须严格返回 B 而绝不退回旧盘 A。
+    assert_eq!(streamer.sample_voxel(vox_b).unwrap().block, wood);
+    assert_eq!(
+        streamer.sample_voxel(sky_vox).unwrap().block,
+        crate::BLOCK_AIR
+    );
+    streamer.update_focus(c0, 1);
+    let _ = wait_idle(&mut streamer);
+    assert_eq!(streamer.sample_voxel(vox_b).unwrap().block, wood);
+    assert_eq!(
+        streamer
+            .sample_chunk(c0)
+            .unwrap()
+            .get(LocalPos::from_world_voxel(vox_b[0], vox_b[1], vox_b[2]).index())
+            .block,
+        wood
+    );
+    assert_eq!(
+        streamer.sample_voxel(sky_vox).unwrap().block,
+        crate::BLOCK_AIR
+    );
+    assert_eq!(
+        streamer
+            .sample_chunk(sky_cc)
+            .unwrap()
+            .get(LocalPos::from_world_voxel(sky_vox[0], sky_vox[1], sky_vox[2]).index())
+            .block,
+        crate::BLOCK_AIR
+    );
+
+    streamer.shutdown_discard();
+}
+
+#[test]
+fn poisoned_storage_freezes_all_write_and_undo_paths_with_read_only_browsing_intact() {
+    let dir = TempWorldDir::new("poison_readonly_freeze");
+    let reg = ContentRegistry::builtin_core();
+    let brick = reg.block_id_by_name("core:brick").unwrap();
+    let wood = reg.block_id_by_name("core:wood").unwrap();
+    let rock = reg.natural_id_by_name("core:rock").unwrap();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let storage = Arc::new(
+        WorldStorage::create_new(
+            dir.path(),
+            crate::WorldMeta::with_seed(generator.config().seed),
+        )
+        .expect("create storage"),
+    );
+    let mut streamer =
+        WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage));
+    let c0 = ChunkCoord::new(0, 0, 0);
+    streamer.update_focus(c0, 1);
+    let _ = wait_idle(&mut streamer);
+
+    // 准备有效 EditUndo、破坏目标与自然表面目标。
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    let (_, saved_undo) = streamer
+        .commit_vdb_edits(&[(WorldVoxel::new(4, 24, 4), brick_sample)])
+        .expect("healthy commit_vdb_edits");
+    assert_eq!(streamer.edit_block([6, 24, 4], brick).modified_voxels, 1);
+    let ground_hit = streamer
+        .collider()
+        .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+        .expect("ground hit");
+    let picked = streamer
+        .pick_voxel_from_hit(ground_hit)
+        .expect("picked ground");
+    assert!(!picked.is_block);
+
+    let mut inv = crate::SpatialInventory::default();
+    assert_eq!(inv.add_item("core:brick", 16, reg), 0);
+    let place_req = crate::PlacementRequest {
+        item_id: "core:brick".to_owned(),
+        anchor: picked.place_coord,
+        place_normal: ground_hit.normal,
+        context: crate::PlacementContext::default(),
+    };
+
+    // 确定性触发会话毒锁。
+    {
+        let tx = storage.begin_edit_tx();
+        assert_eq!(streamer.edit_block([7, 24, 4], brick).modified_voxels, 1);
+        drop(tx);
+    }
+    assert!(streamer.is_storage_poisoned());
+
+    let vdb_gen_before = streamer.vdb().generation();
+    let chunk_before = streamer.sample_chunk(c0).unwrap();
+    let inv_before = inv.total_count("core:brick");
+
+    // 全部写入口与撤销入口均必须拒绝修改且保持零 VDB/chunks/背包变化。
+    assert_eq!(streamer.edit_block([8, 24, 4], wood).modified_voxels, 0);
+    assert_eq!(
+        streamer
+            .place_natural_voxel([8, 24, 5], rock)
+            .modified_voxels,
+        0
+    );
+    let (brk_out, brk_mined) = streamer.break_voxel([6, 24, 4], reg);
+    assert_eq!(brk_out.modified_voxels, 0);
+    assert!(brk_mined.is_none());
+    let (nat_out, nat_mined) = streamer.break_natural_voxel(picked.break_coord, reg);
+    assert_eq!(nat_out.modified_voxels, 0);
+    assert!(nat_mined.is_none());
+    assert_eq!(
+        streamer
+            .edit_natural_sphere([8.25, 16.0, 8.25], 2.0, 255, rock)
+            .modified_voxels,
+        0
+    );
+    let vdb_err = streamer
+        .commit_vdb_edits(&[(WorldVoxel::new(9, 24, 4), brick_sample)])
+        .expect_err("poisoned commit_vdb_edits must reject");
+    assert!(vdb_err.reason.contains("poisoned"), "got: {vdb_err}");
+    assert!(
+        streamer.commit_vdb_edits(&[]).is_err(),
+        "poisoned empty commit_vdb_edits must reject"
+    );
+    let undo_err = streamer
+        .apply_vdb_undo(saved_undo)
+        .expect_err("poisoned apply_vdb_undo must reject");
+    assert!(
+        matches!(undo_err, VdbUndoError::StoragePoisoned(_)),
+        "expected StoragePoisoned, got: {undo_err:?}"
+    );
+    assert!(matches!(
+        crate::execute_placement_transaction(
+            &mut inv,
+            crate::PlayMode::Survival,
+            &mut streamer,
+            None,
+            reg,
+            &place_req,
+            None,
+        ),
+        crate::PlacementOutcome::StoragePoisoned
+    ));
+    let inactive_tx = storage.begin_edit_tx();
+    assert!(matches!(
+        crate::execute_placement_transaction(
+            &mut inv,
+            crate::PlayMode::Survival,
+            &mut streamer,
+            None,
+            reg,
+            &place_req,
+            Some(&inactive_tx),
+        ),
+        crate::PlacementOutcome::StoragePoisoned
+    ));
+    assert!(matches!(
+        crate::execute_placement_transaction(
+            &mut inv,
+            crate::PlayMode::Creative,
+            &mut streamer,
+            None,
+            reg,
+            &place_req,
+            None,
+        ),
+        crate::PlacementOutcome::StoragePoisoned
+    ));
+    assert_eq!(
+        crate::execute_sdf_sculpt(
+            &mut streamer,
+            picked.break_coord,
+            crate::SculptMode::Smooth,
+            2,
+            0.85
+        )
+        .modified_voxels,
+        0
+    );
+
+    assert_eq!(streamer.vdb().generation(), vdb_gen_before);
+    let chunk_after = streamer.sample_chunk(c0).unwrap();
+    assert!(
+        voxel::ChunkIndex::all().all(|idx| chunk_after.get(idx) == chunk_before.get(idx)),
+        "poisoned write/undo paths must leave chunk data unchanged"
+    );
+    assert_eq!(inv.total_count("core:brick"), inv_before);
+
+    // 只读浏览、移动视图与碰撞查询继续正常工作。
+    streamer.update_focus(ChunkCoord::new(2, 0, 0), 1);
+    let _ = wait_idle(&mut streamer);
+    assert!(streamer.sample_chunk(ChunkCoord::new(2, 0, 0)).is_some());
+    streamer.update_focus(c0, 1);
+    let _ = wait_idle(&mut streamer);
+    assert!(
+        streamer
+            .collider()
+            .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+            .is_some()
+    );
+    assert_eq!(streamer.sample_voxel([7, 24, 4]).unwrap().block, brick);
+
+    streamer.shutdown_discard();
+}

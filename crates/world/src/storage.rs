@@ -213,7 +213,12 @@ impl EditTxGuard<'_> {
             }
             let had_owned_batches = state.pending.iter().any(|b| b.owner_tx == Some(self.tx_id));
             if had_owned_batches {
-                poison_session(&mut state, (kind, msg), &self.storage.flushed_seq_atomic);
+                poison_session(
+                    &mut state,
+                    (kind, msg),
+                    &self.storage.flushed_seq_atomic,
+                    &self.storage.poisoned_atomic,
+                );
             } else {
                 recompute_published_seq(&mut state);
             }
@@ -245,6 +250,7 @@ impl Drop for EditTxGuard<'_> {
                             .to_owned(),
                     ),
                     &self.storage.flushed_seq_atomic,
+                    &self.storage.poisoned_atomic,
                 );
             } else {
                 recompute_published_seq(&mut state);
@@ -269,6 +275,7 @@ pub struct WorldStorage {
     disk: Arc<RwLock<DiskState>>,
     flushed_seq_atomic: Arc<AtomicU64>,
     faulted_seq_atomic: Arc<AtomicU64>,
+    poisoned_atomic: Arc<AtomicBool>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -472,6 +479,7 @@ impl WorldStorage {
         let closed = Arc::new(AtomicBool::new(false));
         let flushed_seq_atomic = Arc::new(AtomicU64::new(0));
         let faulted_seq_atomic = Arc::new(AtomicU64::new(0));
+        let poisoned_atomic = Arc::new(AtomicBool::new(false));
 
         let authoritative_identity = (
             meta_lock.lock().expect("meta lock poisoned").seed,
@@ -488,6 +496,7 @@ impl WorldStorage {
         let writer_disk = Arc::clone(&disk);
         let writer_flushed_seq = Arc::clone(&flushed_seq_atomic);
         let writer_faulted_seq = Arc::clone(&faulted_seq_atomic);
+        let writer_poisoned = Arc::clone(&poisoned_atomic);
         let handle = thread::Builder::new()
             .name("verdantor-storage".to_owned())
             .spawn(move || {
@@ -504,6 +513,7 @@ impl WorldStorage {
                     writer_disk,
                     writer_flushed_seq,
                     writer_faulted_seq,
+                    writer_poisoned,
                 );
             })?;
 
@@ -521,6 +531,7 @@ impl WorldStorage {
             disk,
             flushed_seq_atomic,
             faulted_seq_atomic,
+            poisoned_atomic,
             join_handle: Mutex::new(Some(handle)),
         })
     }
@@ -611,7 +622,12 @@ impl WorldStorage {
         if let Ok(mut state) = self.shared.lock()
             && !state.pending.is_empty()
         {
-            poison_session(&mut state, (kind, msg), &self.flushed_seq_atomic);
+            poison_session(
+                &mut state,
+                (kind, msg),
+                &self.flushed_seq_atomic,
+                &self.poisoned_atomic,
+            );
             self.cvar.notify_all();
         }
     }
@@ -776,7 +792,12 @@ impl WorldStorage {
             if matches!(state.last_error, Some(PendingError::Unreconciled(_))) {
                 let err = state.last_error.take().expect("checked unreconciled error");
                 let parts = err.into_parts();
-                poison_session(&mut state, parts.clone(), &self.flushed_seq_atomic);
+                poison_session(
+                    &mut state,
+                    parts.clone(),
+                    &self.flushed_seq_atomic,
+                    &self.poisoned_atomic,
+                );
                 self.cvar.notify_all();
                 return Err(io::Error::new(parts.0, parts.1));
             }
@@ -882,6 +903,7 @@ impl WorldStorage {
                         &mut state,
                         (io::ErrorKind::InvalidData, reason),
                         &self.flushed_seq_atomic,
+                        &self.poisoned_atomic,
                     );
                     self.cvar.notify_all();
                 } else {
@@ -1076,19 +1098,56 @@ impl WorldStorage {
         out
     }
 
+    /// 查询当前持久化会话是否已进入不可恢复毒锁（只读冻结态）。
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned_atomic.load(Ordering::Acquire)
+    }
+
+    /// 返回当前会话毒锁原因；正常读写态返回 `None`。
+    #[must_use]
+    pub fn poison_reason(&self) -> Option<String> {
+        if !self.is_poisoned() {
+            return None;
+        }
+        match self.shared.lock() {
+            Ok(state) => Some(state.poisoned_error.as_ref().map_or_else(
+                || "storage session poisoned".to_owned(),
+                |(kind, msg)| {
+                    if msg.is_empty() {
+                        format!("{kind:?}")
+                    } else {
+                        msg.clone()
+                    }
+                },
+            )),
+            Err(_) => Some("storage state lock poisoned".to_owned()),
+        }
+    }
+
     #[must_use]
     pub fn is_chunk_persisted_clean(&self, coord: ChunkCoord) -> bool {
-        let pending = self.shared.lock().is_ok_and(|s| {
-            s.pending
-                .iter()
-                .any(|b| b.chunks.iter().any(|(c, _)| *c == coord))
-        });
+        if self.is_poisoned() {
+            return false;
+        }
+        let pending = match self.shared.lock() {
+            Ok(s) => {
+                if s.poisoned_error.is_some() {
+                    return false;
+                }
+                s.pending
+                    .iter()
+                    .any(|b| b.chunks.iter().any(|(c, _)| *c == coord))
+            }
+            Err(_) => return false,
+        };
         if pending {
             return false;
         }
-        self.disk.read().is_ok_and(|d| {
+        let clean_on_disk = self.disk.read().is_ok_and(|d| {
             d.known_coords.contains(&coord) && !d.faulted_chunks.contains_key(&coord)
-        })
+        });
+        clean_on_disk && !self.is_poisoned()
     }
 
     #[must_use]

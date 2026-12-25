@@ -142,11 +142,15 @@ impl LodOverlay {
     }
 
     /// 释放已确认持久化且已离开热区块驻留集的冷区块载荷，仅保留轻量坐标索引。
+    /// 会话已进入毒锁冻结态时无条件跳过淘汰，严防丢弃未确认落盘的内存新修改并回读旧盘版本。
     pub(crate) fn evict_persisted_cold(
         &self,
         hot_chunks: &HashMap<ChunkCoord, Arc<ChunkData>>,
         storage: &WorldStorage,
     ) {
+        if storage.is_poisoned() {
+            return;
+        }
         if let Ok(mut guard) = self.chunk_cache.write()
             && !guard.is_empty()
         {

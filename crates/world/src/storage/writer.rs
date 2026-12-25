@@ -115,10 +115,12 @@ pub(super) fn poison_session(
     state: &mut SharedState,
     err: StoredIoError,
     flushed_seq_atomic: &AtomicU64,
+    poisoned_atomic: &AtomicBool,
 ) {
     if state.poisoned_error.is_none() {
         state.poisoned_error = Some(err.clone());
     }
+    poisoned_atomic.store(true, Ordering::Release);
     state.pending.clear();
     state.staged_meta = None;
     state.staged_player = None;
@@ -275,6 +277,7 @@ pub(super) fn writer_loop(
     disk: Arc<RwLock<DiskState>>,
     flushed_seq_atomic: Arc<AtomicU64>,
     faulted_seq_atomic: Arc<AtomicU64>,
+    poisoned_atomic: Arc<AtomicBool>,
 ) {
     let mut encoded_scratch: Vec<(ChunkCoord, [u8; 24], Vec<u8>)> = Vec::new();
 
@@ -382,7 +385,12 @@ pub(super) fn writer_loop(
                 let snap = state.snapshot_req.take().expect("checked snapshot_req");
                 let err = state.last_error.take().expect("checked unreconciled error");
                 let parts = err.into_parts();
-                poison_session(&mut state, parts.clone(), &flushed_seq_atomic);
+                poison_session(
+                    &mut state,
+                    parts.clone(),
+                    &flushed_seq_atomic,
+                    &poisoned_atomic,
+                );
                 state.snapshot_result = Some((snap.id, Err(parts)));
                 cvar.notify_all();
                 continue;
@@ -435,7 +443,12 @@ pub(super) fn writer_loop(
                 let snap = state.snapshot_req.take().expect("checked snapshot_req");
                 let err = state.last_error.take().expect("checked unreconciled error");
                 let parts = err.into_parts();
-                poison_session(&mut state, parts.clone(), &flushed_seq_atomic);
+                poison_session(
+                    &mut state,
+                    parts.clone(),
+                    &flushed_seq_atomic,
+                    &poisoned_atomic,
+                );
                 state.snapshot_result = Some((snap.id, Err(parts)));
                 cvar.notify_all();
                 continue;
@@ -582,6 +595,7 @@ pub(super) fn writer_loop(
                                         &mut state,
                                         (io::ErrorKind::InvalidData, reason.clone()),
                                         &flushed_seq_atomic,
+                                        &poisoned_atomic,
                                     );
                                     if let Some(snap) = snapshot {
                                         state.snapshot_result = Some((

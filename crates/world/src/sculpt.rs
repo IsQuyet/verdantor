@@ -213,6 +213,9 @@ pub fn execute_sdf_sculpt(
     radius: u8,
     strength: f32,
 ) -> SculptOutcome {
+    if streamer.is_storage_poisoned() {
+        return SculptOutcome::default();
+    }
     let edits = preview_sdf_sculpt(streamer, center, mode, radius, strength);
     if edits.is_empty() {
         return SculptOutcome::default();
