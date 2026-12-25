@@ -42,13 +42,31 @@ impl WorldStreamer {
         let mut requeued_gen = false;
 
         for ev in old_events {
-            let PendingEvent::MeshSwap {
-                mut batch,
-                mut rollback,
-            } = ev
-            else {
-                new_events.push(ev);
-                continue;
+            let (mut batch, mut rollback) = match ev {
+                PendingEvent::Other(WorldEvent::MeshReady { coord, geometry }) => {
+                    if !rolled_back_lods.contains(&coord)
+                        && !(coord.level == 0 && in_place_updated_l0.contains(&coord.coord))
+                    {
+                        new_events.push(PendingEvent::Other(WorldEvent::MeshReady {
+                            coord,
+                            geometry,
+                        }));
+                    }
+                    continue;
+                }
+                PendingEvent::Other(WorldEvent::MeshUnloaded(coord)) => {
+                    rolled_back_lods.remove(&coord);
+                    if coord.level == 0 {
+                        in_place_updated_l0.remove(&coord.coord);
+                    }
+                    new_events.push(PendingEvent::Other(WorldEvent::MeshUnloaded(coord)));
+                    continue;
+                }
+                PendingEvent::Other(other) => {
+                    new_events.push(PendingEvent::Other(other));
+                    continue;
+                }
+                PendingEvent::MeshSwap { batch, rollback } => (batch, rollback),
             };
 
             let mut touches_affected = false;
@@ -121,17 +139,10 @@ impl WorldStreamer {
             new_events.push(PendingEvent::MeshSwap { batch, rollback });
         }
 
-        if !rolled_back_lods.is_empty() || !in_place_updated_l0.is_empty() {
-            new_events.retain(|ev| match ev {
-                PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) => {
-                    !rolled_back_lods.contains(coord)
-                        && !(coord.level == 0 && in_place_updated_l0.contains(&coord.coord))
-                }
-                _ => true,
-            });
-            if let Some(updated) = updated_meshes {
-                updated.retain(|(lod, _)| !rolled_back_lods.contains(lod));
-            }
+        if !rolled_back_lods.is_empty()
+            && let Some(updated) = updated_meshes
+        {
+            updated.retain(|(lod, _)| !rolled_back_lods.contains(lod));
         }
         if requeued_gen {
             self.sort_pending_gen();

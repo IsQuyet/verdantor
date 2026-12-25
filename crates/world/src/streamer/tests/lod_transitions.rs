@@ -3995,3 +3995,636 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
     assert_eq!(delivered_nb.vertices, expected_nb.vertices);
     assert_eq!(delivered_nb.indices, expected_nb.indices);
 }
+
+#[test]
+fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    let generator = TerrainGenerator::new(TerrainConfig {
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let make_view = |cam_x: f32| {
+        view_params_vh(
+            [cam_x, 8.0, 8.0],
+            [1.0, 0.0, 0.0],
+            180.0,
+            2,
+            LodQuality::Medium,
+            2,
+        )
+    };
+
+    // 1. 探测 L1->L0 细化且邻接非空粗块 nb 发生 UpdateSpec 的场景，并取 anc 远离 nb 侧冷非空子块。
+    let mut probe =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    probe.update_view(make_view(8.0));
+    let mut ev = wait_idle(&mut probe);
+
+    let mut scenario = None;
+    let mut prev_pos = 8.0_f32;
+    for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
+        let prev_cut = probe.lod_tree.desired().clone();
+        let prev_chunks: HashSet<ChunkCoord> = probe.chunks.keys().copied().collect();
+        let prev_supply: HashSet<ChunkCoord> = probe.l0_supply_chunks.keys().copied().collect();
+        let prev_specs = probe.delivered_coarse_specs();
+        let prev_non_empty: HashSet<LodCoord> = prev_cut
+            .iter()
+            .copied()
+            .filter(|&n| probe.delivered_non_empty(n))
+            .collect();
+        probe.update_view(make_view(next_pos));
+        ev.clear();
+        probe.wait_until_idle(&mut ev);
+        'find_pair: for &anc in &prev_cut {
+            if anc.level != 1 || probe.is_desired(anc) || !prev_non_empty.contains(&anc) {
+                continue;
+            }
+            let children = anc.children();
+            if !children.iter().all(|&c| probe.is_desired(c)) {
+                continue;
+            }
+            for (face, dir) in TRANSITION_FACE_DIRS {
+                let Some(nb_c) = anc.coord.offset(dir[0], dir[1], dir[2]) else {
+                    continue;
+                };
+                let nb = LodCoord::new(1, nb_c);
+                let opp = opposite_face(face);
+                let (Some(&old_s), Some(new_s)) = (prev_specs.get(&nb), probe.delivered_spec(nb))
+                else {
+                    continue;
+                };
+                if !(prev_cut.contains(&nb)
+                    && prev_non_empty.contains(&nb)
+                    && probe.is_desired(nb)
+                    && (old_s.faces & opp.bit()) == 0
+                    && (new_s.faces & opp.bit()) != 0)
+                {
+                    continue;
+                }
+                let far_child = children.into_iter().find(|&c| {
+                    if prev_chunks.contains(&c.coord) || prev_supply.contains(&c.coord) {
+                        return false;
+                    }
+                    let non_empty = probe
+                        .shared_l0_geometry(c.coord)
+                        .is_some_and(|g| !g.is_empty());
+                    if !non_empty {
+                        return false;
+                    }
+                    (dir[0] > 0 && (c.coord.x & 1) == 0)
+                        || (dir[0] < 0 && (c.coord.x & 1) == 1)
+                        || (dir[1] > 0 && (c.coord.y & 1) == 0)
+                        || (dir[1] < 0 && (c.coord.y & 1) == 1)
+                        || (dir[2] > 0 && (c.coord.z & 1) == 0)
+                        || (dir[2] < 0 && (c.coord.z & 1) == 1)
+                });
+                if let Some(far_cold_child) = far_child {
+                    scenario = Some((
+                        prev_pos,
+                        next_pos,
+                        anc,
+                        nb,
+                        old_s,
+                        new_s,
+                        dir,
+                        far_cold_child,
+                    ));
+                    break 'find_pair;
+                }
+            }
+        }
+        if scenario.is_some() {
+            break;
+        }
+        prev_pos = next_pos;
+    }
+    let (pose_coarse, pose_fine, anc, nb, old_nb_spec, new_nb_spec, dir, far_cold_child) =
+        scenario.expect("必须能找到带冷非空子块的 Refine(P)+UpdateSpec(B) 场景");
+
+    // 分别收集 pose_coarse 与 pose_fine 所需的全部粗网格与 L0 缓存几何。
+    let mut coarse_probe =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    coarse_probe.update_view(make_view(pose_coarse));
+    ev.clear();
+    coarse_probe.wait_until_idle(&mut ev);
+    let coarse_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = coarse_probe
+        .delivered_coarse_specs()
+        .into_iter()
+        .map(|(lod, spec)| {
+            let mode = coarse_probe.desired_lod_field_mode(lod);
+            let geom = coarse_probe
+                .mesh_cache
+                .get_in_mode(lod, spec, mode)
+                .or_else(|| coarse_probe.mesh_cache.get(lod, spec))
+                .unwrap_or_else(|| Arc::clone(&coarse_probe.empty_geometry));
+            (lod, spec, geom)
+        })
+        .collect();
+    let old_nb_geom = coarse_lod_geoms
+        .iter()
+        .find(|(lod, spec, _)| *lod == nb && *spec == old_nb_spec)
+        .map(|(_, _, g)| Arc::clone(g))
+        .expect("pose_coarse 必须包含 nb 的 old_nb_spec 几何");
+    assert!(!old_nb_geom.is_empty());
+
+    let fine_l0_geoms: HashMap<LodCoord, Arc<SurfaceGeometry>> = probe
+        .lod_tree
+        .desired()
+        .iter()
+        .copied()
+        .filter(|lod| lod.level == 0)
+        .filter_map(|c| {
+            probe
+                .shared_l0_geometry(c.coord)
+                .map(|g| (c, Arc::clone(g)))
+        })
+        .collect();
+    let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = probe
+        .delivered_coarse_specs()
+        .into_iter()
+        .map(|(lod, spec)| {
+            let mode = probe.desired_lod_field_mode(lod);
+            let geom = probe
+                .mesh_cache
+                .get_in_mode(lod, spec, mode)
+                .or_else(|| probe.mesh_cache.get(lod, spec))
+                .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
+            (lod, spec, geom)
+        })
+        .collect();
+
+    // 2. 全程不 poll：新建空流式器，先用缓存首装 pose_coarse（产生 MeshReady(nb, old_nb_spec)），
+    //    紧接着用缓存细化切至 pose_fine（在之后追加 Refine(anc)+UpdateSpec(nb) 的 MeshSwap）。
+    let mut streamer =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    streamer.config.max_in_flight_gen = 0;
+    streamer.config.max_in_flight_mesh = 0;
+    for (lod, spec, geom) in &coarse_lod_geoms {
+        streamer.mesh_cache.insert(*lod, *spec, Arc::clone(geom));
+    }
+    streamer.update_view(make_view(pose_coarse));
+
+    let init_nb_pos = streamer
+        .pending_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) if *coord == nb
+            )
+        })
+        .expect("前置条件：缓存粗视图首装必须在 pending_events 中产生独立 MeshReady(nb, old_spec)");
+    assert!(streamer.is_delivered(anc));
+    assert_eq!(streamer.delivered_spec(nb), Some(old_nb_spec));
+
+    // 预热 pose_fine 所需的全部子块与新 spec 粗网格缓存，不 poll 直接细化。
+    for (&c, g) in &fine_l0_geoms {
+        if streamer.is_delivered(c) {
+            continue;
+        }
+        let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
+        streamer.mesh_cache.insert_l0(c.coord, stamp, Arc::clone(g));
+    }
+    for (lod, spec, geom) in fine_lod_geoms {
+        if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
+            streamer.mesh_cache.insert(lod, spec, geom);
+        }
+    }
+    streamer.update_view(make_view(pose_fine));
+
+    let swap_pos = streamer
+        .pending_events
+        .iter()
+        .position(|e| {
+            e.as_mesh_swap().is_some_and(|b| {
+                b.unload.contains(&anc)
+                    && b.install.iter().any(|(c, _)| *c == nb)
+                    && b.install.iter().any(|(c, _)| *c == far_cold_child)
+            })
+        })
+        .expect("前置条件：不 poll 细化必须在 MeshReady(nb) 之后追加 Refine(anc)+UpdateSpec(nb) 的 MeshSwap");
+    assert!(
+        init_nb_pos < swap_pos,
+        "前置条件：前序首装 MeshReady(nb, old_spec) 必须严格排在待发 MeshSwap 之前"
+    );
+
+    // 3. 仍不 poll：在远离 nb 侧冷编辑 far_cold_child 外邻界，触发该待发 MeshSwap 回滚。
+    assert!(!streamer.chunks.contains_key(&far_cold_child.coord));
+    let far_orig = far_cold_child.coord.origin_voxel().unwrap();
+    let far_border_voxel = WorldVoxel::new(
+        far_orig[0]
+            + if dir[0] > 0 {
+                -1
+            } else if dir[0] < 0 {
+                32
+            } else {
+                16
+            },
+        far_orig[1]
+            + if dir[1] > 0 {
+                -1
+            } else if dir[1] < 0 {
+                32
+            } else {
+                24
+            },
+        far_orig[2]
+            + if dir[2] > 0 {
+                -1
+            } else if dir[2] < 0 {
+                32
+            } else {
+                16
+            },
+    );
+    let _ = streamer
+        .commit_vdb_edits(&[(far_border_voxel, brick_sample)])
+        .unwrap();
+
+    // 4. 按事件流顺序向模拟客户端重放首次 poll 事件：
+    //    回滚只能撤销被回滚 MeshSwap 之后的后继事件，严禁误删排在其之前的前序首装 MeshReady(nb, old_spec)！
+    let mut poll_ev = Vec::new();
+    streamer.poll(&mut poll_ev);
+
+    let mut client_live: HashMap<LodCoord, Arc<SurfaceGeometry>> = HashMap::new();
+    let apply_events = |events: &[WorldEvent],
+                        live: &mut HashMap<LodCoord, Arc<SurfaceGeometry>>| {
+        for ev in events {
+            match ev {
+                WorldEvent::MeshReady { coord, geometry } => {
+                    live.insert(*coord, Arc::clone(geometry));
+                }
+                WorldEvent::MeshUnloaded(coord) => {
+                    live.remove(coord);
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for u in &batch.unload {
+                        live.remove(u);
+                    }
+                    for (c, g) in &batch.install {
+                        live.insert(*c, Arc::clone(g));
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    apply_events(&poll_ev, &mut client_live);
+
+    let client_nb = client_live
+        .get(&nb)
+        .expect("回滚后排在 MeshSwap 之前的前序首装 MeshReady(nb, old_spec) 必须被保留，客户端绝不得永久缺 nb");
+    assert_eq!(
+        client_nb.vertices, old_nb_geom.vertices,
+        "客户端在 nb 上必须收到并保留换挡前首装的 old_spec 几何"
+    );
+    assert_eq!(client_nb.indices, old_nb_geom.indices);
+    assert!(
+        client_live.contains_key(&anc),
+        "回滚后父块 anc 必须保留在客户端屏幕上"
+    );
+    assert_eq!(streamer.delivered_spec(nb), Some(old_nb_spec));
+    streamer.assert_transition_index_consistent();
+
+    // 5. 解除冻结并收敛：客户端顺序重放后应精准切换至 pose_fine（anc 卸载，nb 更新为 new_nb_spec）。
+    streamer.set_in_flight_limits(16, 16);
+    let final_ev = wait_idle(&mut streamer);
+    apply_events(&final_ev, &mut client_live);
+    assert!(!client_live.contains_key(&anc));
+    assert!(client_live.contains_key(&nb));
+    assert_eq!(streamer.delivered_spec(nb), Some(new_nb_spec));
+    streamer.assert_transition_index_consistent();
+}
+
+#[test]
+fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and_reinstall() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    let generator = TerrainGenerator::new(TerrainConfig {
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let make_view = |cam_x: f32| {
+        view_params_vh(
+            [cam_x, 8.0, 8.0],
+            [1.0, 0.0, 0.0],
+            180.0,
+            2,
+            LodQuality::Medium,
+            2,
+        )
+    };
+
+    // 1. 探测 L1->L0 细化场景：选定在 pose_fine 下经 MeshSwap 安装的非空粗块 nb。
+    let mut probe =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    probe.update_view(make_view(8.0));
+    let mut ev = wait_idle(&mut probe);
+
+    let mut scenario = None;
+    let mut prev_pos = 8.0_f32;
+    for next_pos in [24.0_f32, 40.0, 56.0, 72.0] {
+        let prev_cut = probe.lod_tree.desired().clone();
+        let prev_specs = probe.delivered_coarse_specs();
+        let prev_non_empty: HashSet<LodCoord> = prev_cut
+            .iter()
+            .copied()
+            .filter(|&n| probe.delivered_non_empty(n))
+            .collect();
+        probe.update_view(make_view(next_pos));
+        ev.clear();
+        probe.wait_until_idle(&mut ev);
+        'find_pair: for &anc in &prev_cut {
+            if anc.level != 1 || probe.is_desired(anc) || !prev_non_empty.contains(&anc) {
+                continue;
+            }
+            if !anc.children().into_iter().all(|c| probe.is_desired(c)) {
+                continue;
+            }
+            for (face, dir) in TRANSITION_FACE_DIRS {
+                let Some(nb_c) = anc.coord.offset(dir[0], dir[1], dir[2]) else {
+                    continue;
+                };
+                let nb = LodCoord::new(1, nb_c);
+                let opp = opposite_face(face);
+                let (Some(&old_s), Some(new_s)) = (prev_specs.get(&nb), probe.delivered_spec(nb))
+                else {
+                    continue;
+                };
+                if prev_cut.contains(&nb)
+                    && prev_non_empty.contains(&nb)
+                    && probe.is_desired(nb)
+                    && (old_s.faces & opp.bit()) == 0
+                    && (new_s.faces & opp.bit()) != 0
+                {
+                    scenario = Some((prev_pos, next_pos, anc, nb, old_s, new_s, dir));
+                    break 'find_pair;
+                }
+            }
+        }
+        if scenario.is_some() {
+            break;
+        }
+        prev_pos = next_pos;
+    }
+    let (pose_coarse, pose_fine, anc, nb, _old_nb_spec, new_nb_spec, dir) =
+        scenario.expect("必须能找到带 UpdateSpec 邻块 nb 的 L1->L0 细化场景");
+
+    let fine_l0_geoms: HashMap<LodCoord, Arc<SurfaceGeometry>> = probe
+        .lod_tree
+        .desired()
+        .iter()
+        .copied()
+        .filter(|lod| lod.level == 0)
+        .filter_map(|c| {
+            probe
+                .shared_l0_geometry(c.coord)
+                .map(|g| (c, Arc::clone(g)))
+        })
+        .collect();
+    let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = probe
+        .delivered_coarse_specs()
+        .into_iter()
+        .map(|(lod, spec)| {
+            let mode = probe.desired_lod_field_mode(lod);
+            let geom = probe
+                .mesh_cache
+                .get_in_mode(lod, spec, mode)
+                .or_else(|| probe.mesh_cache.get(lod, spec))
+                .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
+            (lod, spec, geom)
+        })
+        .collect();
+    let nb_rev0_geom = fine_lod_geoms
+        .iter()
+        .find(|(lod, spec, _)| *lod == nb && *spec == new_nb_spec)
+        .map(|(_, _, g)| Arc::clone(g))
+        .expect("pose_fine 必须包含 nb 的 rev0 几何");
+
+    // 2. 新流式器先在 pose_coarse 收敛并排空历史事件，随后全程不 poll。
+    let mut streamer =
+        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
+    streamer.update_view(make_view(pose_coarse));
+    let mut client_live: HashMap<LodCoord, Arc<SurfaceGeometry>> = HashMap::new();
+    let apply_events = |events: &[WorldEvent],
+                        live: &mut HashMap<LodCoord, Arc<SurfaceGeometry>>| {
+        for ev in events {
+            match ev {
+                WorldEvent::MeshReady { coord, geometry } => {
+                    live.insert(*coord, Arc::clone(geometry));
+                }
+                WorldEvent::MeshUnloaded(coord) => {
+                    live.remove(coord);
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for u in &batch.unload {
+                        live.remove(u);
+                    }
+                    for (c, g) in &batch.install {
+                        live.insert(*c, Arc::clone(g));
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    let init_ev = wait_idle(&mut streamer);
+    apply_events(&init_ev, &mut client_live);
+    assert!(streamer.pending_events.is_empty());
+
+    // 3. 预热 pose_fine 缓存，冻结生成/构网，全程不 poll 连续构造：
+    //    (a) Swap 安装 nb(new_nb_spec, rev0)
+    //    (b) 移远卸载 MeshUnloaded(nb)
+    //    (c) 缓存折返 pose_fine 独立安装 MeshReady(nb, new_nb_spec, rev0)
+    streamer.mesh_cache.clear();
+    for (&c, g) in &fine_l0_geoms {
+        if streamer.is_delivered(c) {
+            continue;
+        }
+        let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
+        streamer.mesh_cache.insert_l0(c.coord, stamp, Arc::clone(g));
+    }
+    for (lod, spec, geom) in &fine_lod_geoms {
+        streamer.mesh_cache.insert(*lod, *spec, Arc::clone(geom));
+    }
+    streamer.config.max_in_flight_gen = 0;
+    streamer.config.max_in_flight_mesh = 0;
+
+    // (a) Swap 安装 nb(rev0)
+    streamer.update_view(make_view(pose_fine));
+    let swap_idx = streamer
+        .pending_events
+        .iter()
+        .position(|e| {
+            e.as_mesh_swap()
+                .is_some_and(|b| b.unload.contains(&anc) && b.install.iter().any(|(c, _)| *c == nb))
+        })
+        .expect("步骤 (a)：pending_events 必须产出安装 nb 的待发 MeshSwap");
+
+    // (b) 移远至 pose_far 卸载 nb（与所有邻块彻底离开视距）
+    let pose_far = pose_fine + 512.0;
+    streamer.update_view(make_view(pose_far));
+    assert!(
+        !streamer.is_delivered(nb),
+        "步骤 (b)：移远后 nb 必须从 delivered 卸载"
+    );
+    let unload_idx = streamer
+        .pending_events
+        .iter()
+        .enumerate()
+        .skip(swap_idx + 1)
+        .find_map(|(i, e)| {
+            matches!(e, PendingEvent::Other(WorldEvent::MeshUnloaded(c)) if *c == nb).then_some(i)
+        })
+        .expect("步骤 (b)：移远必须在 Swap 之后产生 MeshUnloaded(nb)");
+
+    // (c) 折返回 pose_fine 命中缓存直接产生独立 MeshReady(nb, rev0)
+    for (&c, g) in &fine_l0_geoms {
+        let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
+        streamer.mesh_cache.insert_l0(c.coord, stamp, Arc::clone(g));
+    }
+    for (lod, spec, geom) in &fine_lod_geoms {
+        streamer.mesh_cache.insert(*lod, *spec, Arc::clone(geom));
+    }
+    streamer.update_view(make_view(pose_fine));
+    assert_eq!(streamer.delivered_spec(nb), Some(new_nb_spec));
+    let reinstall_ready_idx = streamer
+        .pending_events
+        .iter()
+        .enumerate()
+        .skip(unload_idx + 1)
+        .find_map(|(i, e)| {
+            matches!(
+                e,
+                PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) if *coord == nb
+            )
+            .then_some(i)
+        })
+        .expect("步骤 (c)：缓存折返必须在 MeshUnloaded(nb) 之后产生独立 MeshReady(nb, rev0)");
+    assert!(swap_idx < unload_idx && unload_idx < reinstall_ready_idx);
+
+    // (d) 仍不 poll：编辑 nb 内部推进内容代次至 rev1，仅开放构网槽并收割同规格 rev1 新几何。
+    let nb_inner_l0 = nb
+        .children()
+        .into_iter()
+        .find(|&c| {
+            (dir[0] > 0 && (c.coord.x & 1) == 1)
+                || (dir[0] < 0 && (c.coord.x & 1) == 0)
+                || (dir[1] > 0 && (c.coord.y & 1) == 1)
+                || (dir[1] < 0 && (c.coord.y & 1) == 0)
+                || (dir[2] > 0 && (c.coord.z & 1) == 1)
+                || (dir[2] < 0 && (c.coord.z & 1) == 0)
+        })
+        .unwrap();
+    let nb_orig = nb_inner_l0.coord.origin_voxel().unwrap();
+    let mut nb_edits = Vec::new();
+    for dy in 20..26 {
+        for dz in 14..18 {
+            for dx in 14..18 {
+                nb_edits.push((
+                    WorldVoxel::new(nb_orig[0] + dx, nb_orig[1] + dy, nb_orig[2] + dz),
+                    brick_sample,
+                ));
+            }
+        }
+    }
+    let _ = streamer.commit_vdb_edits(&nb_edits).unwrap();
+    let nb_rev1 = streamer.lod_overlay.content_rev(nb);
+    assert!(nb_rev1 > 0);
+
+    streamer.config.max_in_flight_gen = 0;
+    streamer.config.max_in_flight_mesh = 4;
+    let mut emitted = Vec::new();
+    let _ = streamer.dispatch_pending_into(&mut delivery_key::EventSink::Pending(&mut emitted));
+    streamer.push_pending_events(&mut emitted);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while streamer
+        .delivered_key(nb)
+        .and_then(DeliveryKey::coarse_content_rev)
+        != Some(nb_rev1)
+    {
+        assert!(Instant::now() < deadline, "等待 nb rev1 后台构网收割超时");
+        streamer.drain_ready_worker_results_into_pending();
+        let mut step_emitted = Vec::new();
+        let _ = streamer
+            .dispatch_pending_into(&mut delivery_key::EventSink::Pending(&mut step_emitted));
+        streamer.push_pending_events(&mut step_emitted);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 核心断言 1：最早的 Swap #1 中 nb 载荷必须保持原 rev0（严禁越过 MeshUnloaded + MeshReady 把 rev1 吞进最早的 Swap）。
+    let swap_nb_geom_after = streamer.pending_events[swap_idx]
+        .as_mesh_swap()
+        .and_then(|b| {
+            b.install
+                .iter()
+                .find(|(c, _)| *c == nb)
+                .map(|(_, g)| Arc::clone(g))
+        })
+        .expect("最早的 Swap 必须保持原状");
+    assert_eq!(
+        swap_nb_geom_after.vertices, nb_rev0_geom.vertices,
+        "倒序并回必须在最近一次触及 nb 的 MeshReady(rev0) 处停止，严禁越界篡改更早的 Swap"
+    );
+    assert_eq!(swap_nb_geom_after.indices, nb_rev0_geom.indices);
+
+    // 核心断言 2：在独立 MeshReady(nb, rev0) 之后必须追加了最新 rev1 的 MeshReady(nb)。
+    assert!(
+        streamer
+            .pending_events
+            .iter()
+            .skip(reinstall_ready_idx + 1)
+            .any(|e| matches!(
+                e,
+                PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) if *coord == nb
+            )),
+        "停止越界合并后必须在最近独立 MeshReady(nb, rev0) 之后正常追加最新 rev1 的 MeshReady(nb)"
+    );
+
+    // 核心断言 3：按事件流顺序重放 poll 事件至客户端，客户端最终在 nb 上精确停留在 rev1 几何！
+    let mut poll_ev = Vec::new();
+    streamer.poll(&mut poll_ev);
+    apply_events(&poll_ev, &mut client_live);
+
+    let overlay_job = streamer
+        .lod_overlay
+        .prepare_lod_job(nb, streamer.storage.as_ref());
+    assert!(overlay_job.is_some());
+    let mut gs = WorldgenScratch::default();
+    let mut ms = SurfaceScratch::default();
+    let mut expected_rev1 = SurfaceGeometry::default();
+    let faulted = LodOverlayJob::run_or_procedural(
+        overlay_job,
+        &generator,
+        nb,
+        &mut gs,
+        &mut ms,
+        new_nb_spec,
+        &mut expected_rev1,
+    );
+    assert!(faulted.is_empty());
+    assert!(
+        expected_rev1.vertices != nb_rev0_geom.vertices
+            || expected_rev1.indices != nb_rev0_geom.indices,
+        "测试前置校验：rev1 编辑必须确实改变 nb 几何"
+    );
+
+    let client_nb_final = client_live
+        .get(&nb)
+        .expect("按事件流顺序播放后客户端必须持有 nb");
+    assert_eq!(
+        client_nb_final.vertices, expected_rev1.vertices,
+        "按事件流顺序播放后客户端最终必须停留在 rev1 几何，绝不得被中间旧 MeshReady(rev0) 覆盖"
+    );
+    assert_eq!(client_nb_final.indices, expected_rev1.indices);
+    streamer.assert_transition_index_consistent();
+}

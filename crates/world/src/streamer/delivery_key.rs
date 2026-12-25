@@ -357,6 +357,20 @@ pub(in crate::streamer) enum PendingSwapMerge {
     SupersededByNewer,
 }
 
+/// 倒序扫描单段事件切片以查找最近一次触及 `lod` 的事件结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingSwapSliceScan {
+    /// 本段切片未触及 `lod`，可继续向前扫描更早的事件段。
+    Untouched,
+    /// 已命中最近一次触及 `lod` 的事件，但其不是同 `(field_mode, spec)` 的 `MeshSwap` 安装项，
+    /// 必须立即停止扫描，严禁越界并入更早的 `MeshSwap`。
+    StoppedNoMatch,
+    /// 最近一次触及 `lod` 的事件恰好是同 `(field_mode, spec)` 的 `MeshSwap` 安装项，已原地并回。
+    Merged,
+    /// 最近一次触及 `lod` 的事件恰好是同 `(field_mode, spec)` 的 `MeshSwap` 安装项且代次更新，忽略本次迟到回包。
+    SupersededByNewer,
+}
+
 fn try_update_pending_swap_slice(
     events: &mut [PendingEvent],
     lod: LodCoord,
@@ -365,42 +379,56 @@ fn try_update_pending_swap_slice(
     new_rev: u64,
     geom: &Arc<SurfaceGeometry>,
     consumed_refresh: Option<LodRefreshState>,
-) -> PendingSwapMerge {
+) -> PendingSwapSliceScan {
     for ev in events.iter_mut().rev() {
-        let PendingEvent::MeshSwap { batch, rollback } = ev else {
-            continue;
-        };
-        let Some(idx) = batch.install.iter().position(|(c, _)| *c == lod) else {
-            continue;
-        };
-        let (_, meta) = &mut rollback.install[idx];
-        if meta.key.coarse_spec() != Some(new_spec) {
-            continue;
+        match ev {
+            PendingEvent::Other(WorldEvent::MeshReady { coord, .. }) if *coord == lod => {
+                return PendingSwapSliceScan::StoppedNoMatch;
+            }
+            PendingEvent::Other(WorldEvent::MeshUnloaded(coord)) if *coord == lod => {
+                return PendingSwapSliceScan::StoppedNoMatch;
+            }
+            PendingEvent::Other(_) => continue,
+            PendingEvent::MeshSwap { batch, rollback } => {
+                if let Some(idx) = batch.install.iter().position(|(c, _)| *c == lod) {
+                    let (_, meta) = &mut rollback.install[idx];
+                    if meta.key.field_mode() != key.field_mode()
+                        || meta.key.coarse_spec() != Some(new_spec)
+                    {
+                        return PendingSwapSliceScan::StoppedNoMatch;
+                    }
+                    if meta
+                        .key
+                        .coarse_content_rev()
+                        .is_some_and(|old_rev| new_rev < old_rev)
+                    {
+                        return PendingSwapSliceScan::SupersededByNewer;
+                    }
+                    batch.install[idx].1 = Arc::clone(geom);
+                    meta.key = key;
+                    if let Some(prev) = meta.prev_delivered.as_mut()
+                        && let Some(refreshed) = consumed_refresh
+                    {
+                        prev.refresh = Some(match prev.refresh {
+                            Some(existing) => LodRefreshState {
+                                rev: existing.rev.max(refreshed.rev),
+                                dirty_face_mask: existing.dirty_face_mask
+                                    | refreshed.dirty_face_mask,
+                                dirty_edge_mask: existing.dirty_edge_mask
+                                    | refreshed.dirty_edge_mask,
+                            },
+                            None => refreshed,
+                        });
+                    }
+                    return PendingSwapSliceScan::Merged;
+                }
+                if batch.unload.contains(&lod) {
+                    return PendingSwapSliceScan::StoppedNoMatch;
+                }
+            }
         }
-        if meta
-            .key
-            .coarse_content_rev()
-            .is_some_and(|old_rev| new_rev < old_rev)
-        {
-            return PendingSwapMerge::SupersededByNewer;
-        }
-        batch.install[idx].1 = Arc::clone(geom);
-        meta.key = key;
-        if let Some(prev) = meta.prev_delivered.as_mut()
-            && let Some(refreshed) = consumed_refresh
-        {
-            prev.refresh = Some(match prev.refresh {
-                Some(existing) => LodRefreshState {
-                    rev: existing.rev.max(refreshed.rev),
-                    dirty_face_mask: existing.dirty_face_mask | refreshed.dirty_face_mask,
-                    dirty_edge_mask: existing.dirty_edge_mask | refreshed.dirty_edge_mask,
-                },
-                None => refreshed,
-            });
-        }
-        return PendingSwapMerge::Merged;
     }
-    PendingSwapMerge::NotInPendingSwap
+    PendingSwapSliceScan::Untouched
 }
 
 impl WorldStreamer {
@@ -413,10 +441,11 @@ impl WorldStreamer {
         }
     }
 
-    /// 若粗节点 `lod` 当前已作为同规格安装成员滞留在尚未出屏的待发 `MeshSwap` 中
-    /// （含本次调用尚未刷回的 `EventSink::Pending` 局部缓冲以及 `self.pending_events`），
+    /// 若粗节点 `lod` 当前最近一次触及它的待发事件（倒序扫描当前 `EventSink::Pending` 缓冲与
+    /// `self.pending_events`）恰好是同 `(field_mode, spec)` 的未出屏 `MeshSwap` 安装项，
     /// 则将更新内容代次的新几何原地并回该 `MeshSwap`（同时把被消费的刷新状态并入回滚前态），
-    /// 避免脱离原子换挡栅栏发出独立的 `MeshReady(lod)`。
+    /// 避免脱离原子换挡栅栏发出独立的 `MeshReady(lod)`；若最近触及 `lod` 的事件为卸载、
+    /// 独立 `MeshReady` 或异 `(field_mode, spec)` 批次，则立即停止扫描，绝不越界并入更早的 `MeshSwap`。
     pub(in crate::streamer) fn try_update_pending_mesh_swap_install(
         &mut self,
         lod: LodCoord,
@@ -431,8 +460,8 @@ impl WorldStreamer {
         let (Some(new_spec), Some(new_rev)) = (key.coarse_spec(), key.coarse_content_rev()) else {
             return PendingSwapMerge::NotInPendingSwap;
         };
-        if let EventSink::Pending(buf) = sink {
-            let res = try_update_pending_swap_slice(
+        let scan = if let EventSink::Pending(buf) = sink {
+            match try_update_pending_swap_slice(
                 buf,
                 lod,
                 key,
@@ -440,20 +469,36 @@ impl WorldStreamer {
                 new_rev,
                 geom,
                 consumed_refresh,
-            );
-            if res != PendingSwapMerge::NotInPendingSwap {
-                return res;
+            ) {
+                PendingSwapSliceScan::Untouched => try_update_pending_swap_slice(
+                    &mut self.pending_events,
+                    lod,
+                    key,
+                    new_spec,
+                    new_rev,
+                    geom,
+                    consumed_refresh,
+                ),
+                other => other,
             }
+        } else {
+            try_update_pending_swap_slice(
+                &mut self.pending_events,
+                lod,
+                key,
+                new_spec,
+                new_rev,
+                geom,
+                consumed_refresh,
+            )
+        };
+        match scan {
+            PendingSwapSliceScan::Untouched | PendingSwapSliceScan::StoppedNoMatch => {
+                PendingSwapMerge::NotInPendingSwap
+            }
+            PendingSwapSliceScan::Merged => PendingSwapMerge::Merged,
+            PendingSwapSliceScan::SupersededByNewer => PendingSwapMerge::SupersededByNewer,
         }
-        try_update_pending_swap_slice(
-            &mut self.pending_events,
-            lod,
-            key,
-            new_spec,
-            new_rev,
-            geom,
-            consumed_refresh,
-        )
     }
 
     /// 将滞留在 `pending_events` 中的所有待发事件交付至外部渲染事件流，
