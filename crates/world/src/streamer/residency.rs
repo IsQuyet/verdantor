@@ -328,6 +328,11 @@ impl VoxelResidency {
     }
 
     #[inline]
+    pub(super) fn is_active_surface_dirty(&self, coord: ChunkCoord) -> bool {
+        self.active_surface_dirty_l0.contains(&coord)
+    }
+
+    #[inline]
     pub(super) fn has_active_surface_dirty_in_neighborhood(&self, coord: ChunkCoord) -> bool {
         if self.active_surface_dirty_l0.is_empty() {
             return false;
@@ -1068,12 +1073,6 @@ impl VoxelResidency {
         self.persisted_dirty.insert(coord);
         self.active_dirty_l0.insert(coord);
         self.lod_overlay.register_stored_coords(&[coord], max_lod);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn is_active_surface_dirty(&self, coord: ChunkCoord) -> bool {
-        self.active_surface_dirty_l0.contains(&coord)
     }
 
     #[cfg(test)]

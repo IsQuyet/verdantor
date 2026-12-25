@@ -1361,8 +1361,13 @@ impl WorldStreamer {
         coord: ChunkCoord,
         chunk: &ChunkData,
     ) -> bool {
-        let solid_matches = self.chunk_solid_matches_baseline(coord, chunk);
-        let full_matches = self.chunk_matches_uniform_baseline(coord, chunk);
+        let is_surface_dirty = self.residency.is_active_surface_dirty(coord);
+        let is_active_dirty = self.residency.is_active_dirty(coord);
+        if !is_surface_dirty && !is_active_dirty {
+            return false;
+        }
+        let solid_matches = is_surface_dirty && self.chunk_solid_matches_baseline(coord, chunk);
+        let full_matches = is_active_dirty && self.chunk_matches_uniform_baseline(coord, chunk);
         let Some(affected_lods) = self.residency.fold_uniform_dirty(
             coord,
             self.config.max_lod,

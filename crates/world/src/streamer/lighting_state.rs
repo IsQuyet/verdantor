@@ -1,13 +1,10 @@
 //! 光照调度子系统：独占管理 `LightWorld`、待求解光照脏块、待发送卸载与稀疏脏块天光列遮挡缓存。
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::{Duration, Instant},
-};
+use std::collections::{HashMap, HashSet};
 
 use voxel::{ChunkCoord, ChunkData, VdbVolume};
 
-use super::{DEFAULT_INTERACTIVE_LIGHT_BUDGET, LIGHT_MICRO_BATCH_SEEDS, WorldEvent, distance_sq};
+use super::{LIGHT_MICRO_BATCH_SEEDS, WorldEvent, distance_sq};
 use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod_overlay::LodOverlay,
@@ -320,96 +317,65 @@ impl LightingScheduler {
         }
     }
 
-    /// 按显式墙钟微批预算消费待求解光照脏块，并返回需要上层补记的只读存储故障清单。
-    pub(super) fn flush_pending(
-        &mut self,
-        budget: Option<Duration>,
-        focus_chunk: ChunkCoord,
-        ctx: SkyOcclusionContext<'_>,
-        events: &mut Vec<WorldEvent>,
-    ) -> Vec<(ChunkCoord, String)> {
-        if self.pending_light_dirty.is_empty() {
-            if self.light.has_unpushed_tiles() {
-                let tiles = self.light.drain_unpushed_tile_updates();
-                for tile in tiles {
-                    self.pending_light_unloads.remove(&tile.coord);
-                    events.push(WorldEvent::LightUpdated(tile));
-                }
-            }
-            return Vec::new();
-        }
-        let chunks = ctx.chunks;
-        if budget.is_none() {
-            let mut seeds = std::mem::take(&mut self.pending_light_dirty);
-            seeds.retain(|c| chunks.contains_key(c) || self.light.has_column_below(*c));
-            let mut newly_faulted = Vec::new();
-            if !seeds.is_empty() {
-                let (changed, faults) = self.relight_dirty_chunks(&seeds, ctx);
-                newly_faulted = faults;
-                for tile in self.collect_tile_updates(&seeds, &changed) {
-                    events.push(WorldEvent::LightUpdated(tile));
-                }
-            }
-            if self.light.has_unpushed_tiles() {
-                let tiles = self.light.drain_unpushed_tile_updates();
-                for tile in tiles {
-                    self.pending_light_unloads.remove(&tile.coord);
-                    events.push(WorldEvent::LightUpdated(tile));
-                }
-            }
-            return newly_faulted;
-        }
+    #[inline]
+    pub(super) fn pending_dirty_is_empty(&self) -> bool {
+        self.pending_light_dirty.is_empty()
+    }
 
-        // 交互期按距焦点从近到远消费，并以墙钟微批时间预算限流（每帧至少消化 1 批保证前向推进）。
+    /// 推送尚未同步给 GPU 3D 光照体的已脏光照切片，并取消其待卸载标记。
+    pub(super) fn drain_unpushed_tile_events(&mut self, events: &mut Vec<WorldEvent>) {
+        if self.light.has_unpushed_tiles() {
+            let tiles = self.light.drain_unpushed_tile_updates();
+            for tile in tiles {
+                self.pending_light_unloads.remove(&tile.coord);
+                events.push(WorldEvent::LightUpdated(tile));
+            }
+        }
+    }
+
+    /// 非交互全量模式下取出并过滤所有仍有效的待求解光照种子。
+    pub(super) fn take_active_pending_dirty(
+        &mut self,
+        is_chunk_resident: impl Fn(ChunkCoord) -> bool,
+    ) -> Vec<ChunkCoord> {
+        let mut seeds = std::mem::take(&mut self.pending_light_dirty);
+        seeds.retain(|c| is_chunk_resident(*c) || self.light.has_column_below(*c));
+        seeds
+    }
+
+    /// 交互模式下对 `pending_light_dirty` 去重、过滤并按距焦点远到近排序（便于 `pop` 近到远消费）；
+    /// 返回是否仍有待消费种子。
+    pub(super) fn prepare_interactive_dirty(
+        &mut self,
+        focus_chunk: ChunkCoord,
+        is_chunk_resident: impl Fn(ChunkCoord) -> bool,
+    ) -> bool {
         let mut seen = HashSet::with_capacity(self.pending_light_dirty.len());
         self.pending_light_dirty.retain(|c| {
-            (chunks.contains_key(c) || self.light.has_column_below(*c)) && seen.insert(*c)
+            (is_chunk_resident(*c) || self.light.has_column_below(*c)) && seen.insert(*c)
         });
         if self.pending_light_dirty.is_empty() {
-            return Vec::new();
+            return false;
         }
         self.pending_light_dirty
             .sort_unstable_by_key(|&c| std::cmp::Reverse(distance_sq(focus_chunk, c)));
+        true
+    }
 
-        let max_dur = budget.unwrap_or(DEFAULT_INTERACTIVE_LIGHT_BUDGET);
-        let start = Instant::now();
-        let mut batch = Vec::with_capacity(LIGHT_MICRO_BATCH_SEEDS);
-        let mut all_faults = Vec::new();
-        loop {
-            batch.clear();
-            while batch.len() < LIGHT_MICRO_BATCH_SEEDS {
-                let Some(coord) = self.pending_light_dirty.pop() else {
-                    break;
-                };
-                if chunks.contains_key(&coord) || self.light.has_column_below(coord) {
-                    batch.push(coord);
-                }
-            }
-            if batch.is_empty() {
+    /// 从队尾弹出最多 `LIGHT_MICRO_BATCH_SEEDS` 个有效种子填入 `batch`。
+    pub(super) fn pop_interactive_batch(
+        &mut self,
+        batch: &mut Vec<ChunkCoord>,
+        is_chunk_resident: impl Fn(ChunkCoord) -> bool,
+    ) {
+        while batch.len() < LIGHT_MICRO_BATCH_SEEDS {
+            let Some(coord) = self.pending_light_dirty.pop() else {
                 break;
-            }
-            let (changed, faults) = self.relight_dirty_chunks(
-                &batch,
-                SkyOcclusionContext {
-                    generator: ctx.generator,
-                    vdb: ctx.vdb,
-                    vdb_present: ctx.vdb_present,
-                    chunks: ctx.chunks,
-                    supply: ctx.supply,
-                    faulted_chunks: ctx.faulted_chunks,
-                    storage: ctx.storage,
-                    overlay: ctx.overlay,
-                },
-            );
-            all_faults.extend(faults);
-            for tile in self.collect_tile_updates(&batch, &changed) {
-                events.push(WorldEvent::LightUpdated(tile));
-            }
-            if self.pending_light_dirty.is_empty() || start.elapsed() >= max_dur {
-                break;
+            };
+            if is_chunk_resident(coord) || self.light.has_column_below(coord) {
+                batch.push(coord);
             }
         }
-        all_faults
     }
 
     #[cfg(test)]
@@ -428,12 +394,6 @@ impl LightingScheduler {
     #[inline]
     pub(super) fn pending_dirty_len(&self) -> usize {
         self.pending_light_dirty.len()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn pending_dirty_is_empty(&self) -> bool {
-        self.pending_light_dirty.is_empty()
     }
 
     #[cfg(test)]

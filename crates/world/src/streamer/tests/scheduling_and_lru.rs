@@ -3460,7 +3460,7 @@ fn node_shell_cache_never_masks_dynamic_edits_or_undo_collapse() {
             .classify_lod_node_cached(air_node, TerrainFieldMode::Full)
             .is_air()
     );
-    assert!(streamer.scheduling.node_shell_cache_contains(air_node));
+    assert!(streamer.scheduling.node_shell_cache_hot_contains(air_node));
 
     // 2. 选定一个位于近身域之外且在 MacroShell 下被判为 AlwaysSolid 的深腹节点（优先选取落入局部热缓存的块）。
     let deep_candidates: Vec<ChunkCoord> = (6_i64..=12)
@@ -3493,7 +3493,7 @@ fn node_shell_cache_never_masks_dynamic_edits_or_undo_collapse() {
         .try_classify_macro_shell_lod_node_analytic(deep_node)
         .is_none()
     {
-        assert!(streamer.scheduling.node_shell_cache_contains(deep_node));
+        assert!(streamer.scheduling.node_shell_cache_hot_contains(deep_node));
     }
     assert!(streamer.is_l0_deep_interior_pruned(deep_coord));
 
@@ -3578,7 +3578,11 @@ fn node_shell_cache_stays_strictly_bounded_across_long_one_way_travel() {
     ));
     let origin_probe = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
     let _ = streamer.classify_lod_node_cached(origin_probe, TerrainFieldMode::Full);
-    assert!(streamer.scheduling.node_shell_cache_contains(origin_probe));
+    assert!(
+        streamer
+            .scheduling
+            .node_shell_cache_hot_contains(origin_probe)
+    );
 
     let mut peak_len = 0_usize;
     // 单向行进 2048m（跨越 8 个 L4 根格），验证离窗条目被实时回收且缓存不随距离线性增长。

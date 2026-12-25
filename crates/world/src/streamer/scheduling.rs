@@ -1047,6 +1047,12 @@ impl ViewScheduler {
 
     #[cfg(test)]
     #[inline]
+    pub(super) fn node_shell_cache_hot_contains(&self, node: LodCoord) -> bool {
+        self.node_shell_cache.borrow().hot.contains_key(&node)
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(super) fn node_shell_cache_last_roots_is_none(&self) -> bool {
         self.node_shell_cache.borrow().last_roots.is_none()
     }

@@ -6,14 +6,14 @@ mod view;
 
 use std::{
     collections::{HashMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use voxel::ChunkCoord;
 
 use super::{
-    DEFAULT_INTERACTIVE_LIGHT_BUDGET, INTERACTIVE_GEN_LIMIT_THRESHOLD, WorldEvent, WorldStreamer,
-    transition::TransitionAction, world_distance_sq,
+    DEFAULT_INTERACTIVE_LIGHT_BUDGET, INTERACTIVE_GEN_LIMIT_THRESHOLD, LIGHT_MICRO_BATCH_SEEDS,
+    WorldEvent, WorldStreamer, transition::TransitionAction, world_distance_sq,
 };
 use crate::lod::LodCoord;
 
@@ -232,15 +232,7 @@ impl WorldStreamer {
             self.handle_done(done);
         }
         self.flush_ready_transitions(events);
-        let newly_faulted = self.lighting.flush_pending(
-            light_budget,
-            self.scheduling.focus_chunk(),
-            self.residency.sky_occlusion_context(self.generator),
-            events,
-        );
-        for (fc, reason) in newly_faulted {
-            self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
-        }
+        self.flush_pending_light(events, light_budget);
         self.dispatch_pending();
         if self.delivery.has_pending_transitions() {
             self.flush_ready_transitions(events);
@@ -253,6 +245,58 @@ impl WorldStreamer {
             .evict_persisted_cold_on_flush_seq(|coord, compute| {
                 lighting.cache_sky_col_blocked_or_compute(coord, compute);
             });
+    }
+
+    /// 按显式墙钟微批预算消费待求解光照脏块；每批内先完成故障记账与邻域失效，
+    /// 再发射 `LightUpdated` 并校验预算上限。
+    fn flush_pending_light(&mut self, events: &mut Vec<WorldEvent>, budget: Option<Duration>) {
+        if self.lighting.pending_dirty_is_empty() {
+            self.lighting.drain_unpushed_tile_events(events);
+            return;
+        }
+        if budget.is_none() {
+            let residency = &self.residency;
+            let seeds = self
+                .lighting
+                .take_active_pending_dirty(|c| residency.has_chunk(c));
+            if !seeds.is_empty() {
+                let changed = self.relight_dirty_chunks(&seeds);
+                for tile in self.lighting.collect_tile_updates(&seeds, &changed) {
+                    events.push(WorldEvent::LightUpdated(tile));
+                }
+            }
+            self.lighting.drain_unpushed_tile_events(events);
+            return;
+        }
+
+        // 交互期按距焦点从近到远消费，并以墙钟微批时间预算限流（每帧至少消化 1 批保证前向推进）。
+        let focus_chunk = self.scheduling.focus_chunk();
+        let residency = &self.residency;
+        if !self
+            .lighting
+            .prepare_interactive_dirty(focus_chunk, |c| residency.has_chunk(c))
+        {
+            return;
+        }
+        let max_dur = budget.unwrap_or(DEFAULT_INTERACTIVE_LIGHT_BUDGET);
+        let start = Instant::now();
+        let mut batch = Vec::with_capacity(LIGHT_MICRO_BATCH_SEEDS);
+        loop {
+            batch.clear();
+            let residency = &self.residency;
+            self.lighting
+                .pop_interactive_batch(&mut batch, |c| residency.has_chunk(c));
+            if batch.is_empty() {
+                break;
+            }
+            let changed = self.relight_dirty_chunks(&batch);
+            for tile in self.lighting.collect_tile_updates(&batch, &changed) {
+                events.push(WorldEvent::LightUpdated(tile));
+            }
+            if self.lighting.pending_dirty_is_empty() || start.elapsed() >= max_dur {
+                break;
+            }
+        }
     }
 
     #[inline]
