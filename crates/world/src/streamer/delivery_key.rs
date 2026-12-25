@@ -362,12 +362,13 @@ pub(in crate::streamer) enum PendingSwapMerge {
 enum PendingSwapSliceScan {
     /// 本段切片未触及 `lod`，可继续向前扫描更早的事件段。
     Untouched,
-    /// 已命中最近一次触及 `lod` 的事件，但其不是同 `(field_mode, spec)` 的 `MeshSwap` 安装项，
+    /// 已命中最近一次触及 `lod` 的事件，但其不是同 `spec` 的 `MeshSwap` 安装项
+    /// （如 `MeshReady`、`MeshUnloaded`、`MeshSwap.unload` 或异 `spec` 安装项），
     /// 必须立即停止扫描，严禁越界并入更早的 `MeshSwap`。
     StoppedNoMatch,
-    /// 最近一次触及 `lod` 的事件恰好是同 `(field_mode, spec)` 的 `MeshSwap` 安装项，已原地并回。
+    /// 最近一次触及 `lod` 的事件恰好是同 `spec` 的 `MeshSwap` 安装项（允许 `field_mode` 原地升级），已原地并回。
     Merged,
-    /// 最近一次触及 `lod` 的事件恰好是同 `(field_mode, spec)` 的 `MeshSwap` 安装项且代次更新，忽略本次迟到回包。
+    /// 最近一次触及 `lod` 的事件恰好是同 `spec` 的 `MeshSwap` 安装项且代次更新，忽略本次迟到回包。
     SupersededByNewer,
 }
 

@@ -29,7 +29,19 @@ pub(in crate::streamer) enum PendingL0Owner {
     StandaloneReady(usize),
 }
 
-/// 按事件顺序统计 `pending_events` 中每个 `L0` 的当前有效安装归属与最近一次卸载位置。
+/// 判定 `desc` 是否为粗祖先节点 `anc` 空间覆盖范围内的严格后代。
+#[inline]
+pub(in crate::streamer) fn is_strict_descendant(desc: LodCoord, anc: LodCoord) -> bool {
+    if desc.level >= anc.level {
+        return false;
+    }
+    let shift = anc.level - desc.level;
+    desc.coord.x.div_euclid(1 << shift) == anc.coord.x
+        && desc.coord.y.div_euclid(1 << shift) == anc.coord.y
+        && desc.coord.z.div_euclid(1 << shift) == anc.coord.z
+}
+
+/// 按事件顺序统计 `pending_events` 中各 `L0` 区块当前的最近有效安装归属与最近一次卸载位置。
 pub(in crate::streamer) fn pending_l0_lifecycle_state(
     events: &[PendingEvent],
 ) -> (
@@ -88,15 +100,54 @@ impl WorldStreamer {
         let (active_l0_owners, _) = pending_l0_lifecycle_state(&old_events);
         let mut new_events = Vec::with_capacity(old_events.len());
         let mut rolled_back_lods: HashSet<LodCoord> = HashSet::new();
+        let mut restored_unloads: HashSet<LodCoord> = HashSet::new();
         let mut in_place_updated_l0: HashSet<ChunkCoord> = HashSet::new();
         let mut requeued_gen = false;
+
+        let l0_needs_recovery = |streamer: &Self, coord: ChunkCoord| -> bool {
+            let lod = LodCoord::l0(coord);
+            let has_fresh = fresh_visuals.contains_key(&coord)
+                || (streamer.neighborhood_faulted_mask(coord) == 0
+                    && streamer.is_l0_slot_complete_and_valid(coord));
+            !has_fresh
+                && !streamer.is_chunk_faulted(coord)
+                && (streamer.is_desired(lod) || streamer.is_delivered(lod))
+        };
 
         for (ev_idx, ev) in old_events.into_iter().enumerate() {
             let (mut batch, mut rollback) = match ev {
                 PendingEvent::Other(WorldEvent::MeshReady { coord, geometry }) => {
-                    if !rolled_back_lods.contains(&coord)
-                        && !(coord.level == 0 && in_place_updated_l0.contains(&coord.coord))
-                    {
+                    let descendant_of_restored = restored_unloads
+                        .iter()
+                        .any(|&u| is_strict_descendant(coord, u));
+                    if rolled_back_lods.contains(&coord) || descendant_of_restored {
+                        // 排在已回滚 MeshSwap 之后的后继重装（含移远卸载后的折返兄弟 MeshReady 或关联邻面更新）
+                        // 必须一并撤回，严禁与回滚保留在屏的旧父块 P 重叠或单边换面；
+                        // 若该节点未受失效影响且仍在当前切面中，则把匹配目标键的新载荷转存进 staged_meshes 等待原子放行。
+                        if descendant_of_restored && !rolled_back_lods.contains(&coord) {
+                            let _ = self.remove_delivered(coord);
+                            self.remove_stale_delivered(coord);
+                            rolled_back_lods.insert(coord);
+                        }
+                        if self.is_desired(coord)
+                            && !(coord.level == 0 && affected.contains(&coord.coord))
+                        {
+                            let target = self.desired_delivery_key(coord);
+                            if self.is_key_backed(coord, target)
+                                && !self.is_in_flight_key_current(coord)
+                            {
+                                if let Some(staged) = self.staged_meshes.get_mut(&coord) {
+                                    if staged.key == target {
+                                        staged.geometry = geometry;
+                                    }
+                                } else {
+                                    self.stage_node(coord, target, geometry);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if !(coord.level == 0 && in_place_updated_l0.contains(&coord.coord)) {
                         new_events.push(PendingEvent::Other(WorldEvent::MeshReady {
                             coord,
                             geometry,
@@ -105,7 +156,13 @@ impl WorldStreamer {
                     continue;
                 }
                 PendingEvent::Other(WorldEvent::MeshUnloaded(coord)) => {
-                    rolled_back_lods.remove(&coord);
+                    let suppressed_by_rollback = rolled_back_lods.contains(&coord)
+                        || restored_unloads
+                            .iter()
+                            .any(|&u| coord == u || is_strict_descendant(coord, u));
+                    if suppressed_by_rollback {
+                        continue;
+                    }
                     if coord.level == 0 {
                         in_place_updated_l0.remove(&coord.coord);
                     }
@@ -122,27 +179,35 @@ impl WorldStreamer {
             let mut touches_affected = false;
             let mut needs_rollback = false;
             for (lod, _) in &batch.install {
-                if lod.level != 0 || !affected.contains(&lod.coord) {
-                    continue;
+                if lod.level == 0 && affected.contains(&lod.coord) {
+                    touches_affected = true;
+                    if l0_needs_recovery(self, lod.coord) {
+                        needs_rollback = true;
+                        break;
+                    }
                 }
-                touches_affected = true;
-                // 仅对仍承载该 L0 当前有效交付归属的待发 MeshSwap 判定回滚；
-                // 若历史 Swap 的子块在后继事件中已被 MeshUnloaded 卸载或被更晚周期取代，
-                // 严禁跨卸载回滚历史 Swap 复活旧父块造成与折返子块重叠（仅在下方清空过期旧 Arc）。
-                if active_l0_owners.get(&lod.coord).copied() != Some(PendingL0Owner::Swap(ev_idx)) {
-                    continue;
-                }
-                let coord = lod.coord;
-                let has_fresh = fresh_visuals.contains_key(&coord)
-                    || (self.neighborhood_faulted_mask(coord) == 0
-                        && self.is_l0_slot_complete_and_valid(coord));
-                if has_fresh || self.is_chunk_faulted(coord) {
-                    continue;
-                }
-                let active_in_cut = self.is_desired(*lod) || self.is_delivered(*lod);
-                if active_in_cut {
+                if rolled_back_lods.contains(lod)
+                    || restored_unloads
+                        .iter()
+                        .any(|&u| is_strict_descendant(*lod, u) && !batch.unload.contains(&u))
+                {
+                    touches_affected = true;
                     needs_rollback = true;
                     break;
+                }
+            }
+            if !needs_rollback {
+                for &u in &batch.unload {
+                    if u.level > 0
+                        && affected.iter().any(|&coord| {
+                            is_strict_descendant(LodCoord::l0(coord), u)
+                                && l0_needs_recovery(self, coord)
+                        })
+                    {
+                        touches_affected = true;
+                        needs_rollback = true;
+                        break;
+                    }
                 }
             }
 
@@ -158,6 +223,7 @@ impl WorldStreamer {
                     affected,
                     fresh_visuals,
                     &mut rolled_back_lods,
+                    &mut restored_unloads,
                 );
                 continue;
             }
@@ -167,7 +233,7 @@ impl WorldStreamer {
                     continue;
                 }
                 if active_l0_owners.get(&lod.coord).copied() != Some(PendingL0Owner::Swap(ev_idx)) {
-                    // 已作废的历史 Swap（后继已被卸载或被新周期取代）：释放过期旧 Arc，绝不干扰后续新周期。
+                    // 未折返的已作废历史 Swap（后继已被卸载且当前切面不再需要该 L0）：释放过期旧 Arc，绝不复活槽位。
                     *geom = Arc::clone(&self.empty_geometry);
                     continue;
                 }
@@ -221,6 +287,7 @@ impl WorldStreamer {
         affected: &HashSet<ChunkCoord>,
         fresh_visuals: &HashMap<ChunkCoord, (DeliveryKey, Arc<SurfaceGeometry>)>,
         rolled_back_lods: &mut HashSet<LodCoord>,
+        restored_unloads: &mut HashSet<LodCoord>,
     ) -> bool {
         debug_assert!(
             rollback.matches_batch(&batch),
@@ -239,6 +306,7 @@ impl WorldStreamer {
             if !newer_delivered {
                 self.upsert_delivered(u, prev.delivered);
             }
+            restored_unloads.insert(u);
             if let Some(prev_refresh) = prev.refresh {
                 self.lod_overlay.merge_or_restore_refresh(u, prev_refresh);
             }

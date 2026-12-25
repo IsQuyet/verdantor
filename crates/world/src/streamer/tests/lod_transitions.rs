@@ -5032,7 +5032,7 @@ fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_ato
 }
 
 #[test]
-fn invalidated_cold_child_after_unload_and_reinstall_never_rolls_back_stale_history_swap() {
+fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_cover() {
     let content = ContentRegistry::builtin_core_arc();
     let brick = content.block_id_by_name("core:brick").unwrap();
     let brick_sample = VoxelSample {
@@ -5129,15 +5129,17 @@ fn invalidated_cold_child_after_unload_and_reinstall_never_rolls_back_stale_hist
         .collect();
 
     // 2. 新流式器收敛至 pose_coarse 并重放至模拟客户端（此时客户端屏幕持有旧父 anc）。
+    let old_cold_arc = Arc::clone(&fine_l0_geoms[&cold_child]);
     let mut streamer =
         WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
     streamer.update_view(make_view(pose_coarse));
-    let mut client_live: HashSet<LodCoord> = HashSet::new();
-    let apply_events = |events: &[WorldEvent], live: &mut HashSet<LodCoord>| {
+    let mut client_live: HashMap<LodCoord, Arc<SurfaceGeometry>> = HashMap::new();
+    let apply_events = |events: &[WorldEvent],
+                        live: &mut HashMap<LodCoord, Arc<SurfaceGeometry>>| {
         for ev in events {
             match ev {
-                WorldEvent::MeshReady { coord, .. } => {
-                    live.insert(*coord);
+                WorldEvent::MeshReady { coord, geometry } => {
+                    live.insert(*coord, Arc::clone(geometry));
                 }
                 WorldEvent::MeshUnloaded(coord) => {
                     live.remove(coord);
@@ -5146,17 +5148,27 @@ fn invalidated_cold_child_after_unload_and_reinstall_never_rolls_back_stale_hist
                     for u in &batch.unload {
                         live.remove(u);
                     }
-                    for (c, _) in &batch.install {
-                        live.insert(*c);
+                    for (c, g) in &batch.install {
+                        live.insert(*c, Arc::clone(g));
                     }
                 }
                 _ => {}
             }
         }
     };
+    let assert_single_layer_cover = |live: &HashMap<LodCoord, Arc<SurfaceGeometry>>,
+                                     stage: &str| {
+        let has_anc = live.contains_key(&anc);
+        let child_count = anc_children.iter().filter(|c| live.contains_key(c)).count();
+        assert!(
+            (has_anc && child_count == 0) || (!has_anc && child_count == anc_children.len()),
+            "ADR-0006 单层完整覆盖违背（{stage}）：has_anc={has_anc}, child_count={child_count}（只允许 P+0 或 0+8，严禁缺子白洞或 P+子块重叠）"
+        );
+    };
     let init_ev = wait_idle(&mut streamer);
     apply_events(&init_ev, &mut client_live);
-    assert!(client_live.contains(&anc));
+    assert!(client_live.contains_key(&anc));
+    assert_single_layer_cover(&client_live, "pose_coarse 初始态");
     assert!(streamer.pending_events.is_empty());
 
     // 3. 全程不 poll，冻结生成与构网，连续构造：
@@ -5193,7 +5205,7 @@ fn invalidated_cold_child_after_unload_and_reinstall_never_rolls_back_stale_hist
                 b.unload.contains(&anc) && b.install.iter().any(|(c, _)| *c == cold_child)
             })
         })
-        .expect("步骤 (a)：必须产出卸载 anc 并安装 cold_child 的历史细化 MeshSwap");
+        .expect("步骤 (a)：必须产出卸载 anc 并安装 cold_child 的细化 MeshSwap");
 
     // (b) 移远卸载全部子块
     let pose_far = pose_fine + 512.0;
@@ -5207,7 +5219,7 @@ fn invalidated_cold_child_after_unload_and_reinstall_never_rolls_back_stale_hist
             matches!(e, PendingEvent::Other(WorldEvent::MeshUnloaded(c)) if *c == cold_child)
                 .then_some(i)
         })
-        .expect("步骤 (b)：移远必须在历史 Swap 之后产生 MeshUnloaded(cold_child)");
+        .expect("步骤 (b)：移远必须在细化 Swap 之后产生 MeshUnloaded(cold_child)");
 
     // (c) 缓存折返重装全部子块
     prime_fine_cache(&mut streamer);
@@ -5227,8 +5239,9 @@ fn invalidated_cold_child_after_unload_and_reinstall_never_rolls_back_stale_hist
         .expect("步骤 (c)：缓存折返必须在 MeshUnloaded 之后产生独立 MeshReady(cold_child)");
     assert!(swap_idx < unload_idx && unload_idx < reinstall_idx);
 
-    // (d) 冻结重算下冷编辑 cold_child 朝向 anc 外部的邻界使其失效（不波及 anc 其他 7 个兄弟子块）：
-    //     绝不得跨卸载回滚历史 Swap #1 复活旧父 anc！
+    // (d) 冻结重算下冷编辑 cold_child 朝向 anc 外部的邻界使其失效：
+    //     在首次 poll 出屏前客户端仍持有 P，必须回滚卸载 P 的 Swap 并一并撤回后继折返子块重装，
+    //     将未受影响的 7 个兄弟转存进 staged_meshes，绝不留下缺 cold_child 白洞或 P+子块重叠！
     assert!(!streamer.chunks.contains_key(&cold_child.coord));
     let cold_orig = cold_child.coord.origin_voxel().unwrap();
     let dx_out = if (cold_child.coord.x & 1) == 0 {
@@ -5248,44 +5261,79 @@ fn invalidated_cold_child_after_unload_and_reinstall_never_rolls_back_stale_hist
         .unwrap();
 
     // 4. 按事件流顺序重放首次 poll 事件至模拟客户端：
-    //    历史 Swap #1 必须正常保留以卸载旧父 anc，折返失效子块 cold_child 被撤销待重算，
-    //    客户端屏幕上绝不出现旧父 anc 与折返子块重叠！
+    //    首次 poll 后必须严格保持 P+0 单层完整覆盖，且绝不发出或复用冷子 cold_child 的过期旧 Arc！
     let mut frozen_ev = Vec::new();
     streamer.poll(&mut frozen_ev);
-    assert!(
-        frozen_ev
-            .iter()
-            .any(|e| matches!(e, WorldEvent::MeshSwap(b) if b.unload.contains(&anc))),
-        "已被后继 MeshUnloaded 作废的历史细化 Swap 严禁被跨卸载回滚删除，否则旧父 anc 永不卸载"
-    );
+    for ev in &frozen_ev {
+        match ev {
+            WorldEvent::MeshReady { coord, geometry } if *coord == cold_child => {
+                assert!(
+                    !Arc::ptr_eq(geometry, &old_cold_arc),
+                    "冻结期间绝不得发出冷子 cold_child 的过期旧 Arc"
+                );
+            }
+            WorldEvent::MeshSwap(batch) => {
+                assert!(
+                    !batch.unload.contains(&anc),
+                    "cold_child 尚未补齐前绝不得卸载仍在屏保护覆盖的父块 anc"
+                );
+                assert!(
+                    !batch
+                        .install
+                        .iter()
+                        .any(|(c, g)| *c == cold_child && Arc::ptr_eq(g, &old_cold_arc)),
+                    "绝不得在待发 MeshSwap 中复用冷子 cold_child 的过期旧 Arc"
+                );
+            }
+            _ => {}
+        }
+    }
     apply_events(&frozen_ev, &mut client_live);
-
+    assert_single_layer_cover(&client_live, "首次 poll 冻结回滚态");
     assert!(
-        !client_live.contains(&anc),
-        "按事件流顺序重放后客户端严禁残留旧父块 anc 与折返 L0 子块重叠"
+        client_live.contains_key(&anc),
+        "首次 poll 后客户端必须保持 P+0（旧父 anc 留在屏上避免缺 cold_child 白洞）"
     );
+    assert!(
+        anc_children.iter().all(|c| !client_live.contains_key(c)),
+        "首次 poll 后所有折返兄弟子块必须已随 Swap 撤回，绝不与旧父 anc 重叠"
+    );
+    assert!(streamer.is_delivered(anc) && streamer.stale_delivered.contains(&anc));
     assert!(
         anc_children
             .iter()
             .filter(|&&c| c != cold_child)
-            .all(|c| client_live.contains(c)),
-        "其余未受失效影响的折返子块必须正常驻留在客户端屏幕上"
+            .all(|c| streamer.staged_meshes.contains_key(c)),
+        "其余 7 个未受失效影响的折返兄弟必须安全转存进 staged_meshes 等待与 cold_child 原子放行"
     );
-    assert!(
-        !client_live.contains(&cold_child),
-        "折返后失效的 cold_child 独立 MeshReady 应被撤销，冻结期间不向客户端发出过期几何"
-    );
-    assert!(!streamer.is_delivered(anc));
+    assert!(!streamer.staged_meshes.contains_key(&cold_child));
     streamer.assert_transition_index_consistent();
 
-    // 5. 解除冻结收敛并重放：cold_child 补齐重算交付，客户端完整持有 8 个子块且仍无 anc 重叠。
+    // 5. 解除冻结收敛并重放：cold_child 补齐新几何后随暂存的 7 个兄弟以单笔原子 MeshSwap 替换 anc（0+8），
+    //    且最终 cold_child 绝不复用旧 Arc。
     streamer.set_in_flight_limits(16, 16);
     let final_ev = wait_idle(&mut streamer);
-    apply_events(&final_ev, &mut client_live);
-    assert!(!client_live.contains(&anc));
     assert!(
-        anc_children.iter().all(|c| client_live.contains(c)),
-        "解冻收敛后客户端必须完整持有 anc 的全部 8 个子块"
+        final_ev.iter().any(|e| {
+            matches!(
+                e,
+                WorldEvent::MeshSwap(b)
+                    if b.unload.contains(&anc)
+                        && anc_children.iter().all(|c| b.install.iter().any(|(ic, _)| ic == c))
+            )
+        }),
+        "解冻补齐 cold_child 后必须以单笔原子 MeshSwap 同时卸载 anc 并安装全部 8 个子块"
+    );
+    for ev in &final_ev {
+        apply_events(std::slice::from_ref(ev), &mut client_live);
+        assert_single_layer_cover(&client_live, "解冻收敛逐事件重放");
+    }
+    assert!(!client_live.contains_key(&anc));
+    assert!(anc_children.iter().all(|c| client_live.contains_key(c)));
+    let final_cold_geom = client_live.get(&cold_child).unwrap();
+    assert!(
+        !Arc::ptr_eq(final_cold_geom, &old_cold_arc),
+        "收敛后 cold_child 必须交付重算后的新几何，绝不复用冷编辑前的过期旧 Arc"
     );
     streamer.assert_transition_index_consistent();
 }

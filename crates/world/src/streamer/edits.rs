@@ -1158,6 +1158,18 @@ impl WorldStreamer {
                                 swap_affected.insert(lod.coord);
                             }
                         }
+                        for &u in &batch.unload {
+                            if u.level > 0 {
+                                for &coord in dirty_set {
+                                    if super::transition::is_strict_descendant(
+                                        LodCoord::l0(coord),
+                                        u,
+                                    ) {
+                                        swap_affected.insert(coord);
+                                    }
+                                }
+                            }
+                        }
                         true
                     }
                     _ => true,
