@@ -144,3 +144,15 @@ pub(super) fn seed_corrupt_chunk_storage(
     crate::storage::inject_corrupt_chunk_record_for_test(dir, bad_coord, corrupt_payload);
     Arc::new(WorldStorage::open_existing(dir).expect("reopen storage"))
 }
+
+pub(super) fn seed_runtime_corrupt_chunk_storage(
+    dir: &Path,
+    generator: TerrainGenerator,
+    bad_coord: ChunkCoord,
+) -> Arc<WorldStorage> {
+    let raw = crate::storage::make_valid_crc_bad_payload_chunk_record_for_test(
+        bad_coord,
+        b"INVALID_CHUNK_PAYLOAD",
+    );
+    seed_corrupt_chunk_storage(dir, generator, bad_coord, &raw)
+}

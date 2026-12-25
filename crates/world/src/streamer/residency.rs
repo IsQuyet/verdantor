@@ -55,6 +55,8 @@ pub(super) struct VoxelResidency {
     /// 仅稀疏记录影响表面几何的权威体素输入版本号（未修改基线块隐式为 `0`，零内存开销）。
     surface_input_revs: HashMap<ChunkCoord, u64>,
     next_surface_input_rev: u64,
+    completed_checkpoint_seq: u64,
+    last_checkpoint_ok: bool,
     lod_overlay: LodOverlay,
 }
 
@@ -78,6 +80,8 @@ impl VoxelResidency {
             total_chunk_bytes: 0,
             surface_input_revs: HashMap::new(),
             next_surface_input_rev: 1,
+            completed_checkpoint_seq: 0,
+            last_checkpoint_ok: true,
             lod_overlay: LodOverlay::default(),
         }
     }
@@ -183,19 +187,27 @@ impl VoxelResidency {
         self.storage.as_deref().and_then(WorldStorage::fatal_reason)
     }
 
+    #[inline]
+    pub(super) fn last_checkpoint_outcome(&self) -> (u64, bool) {
+        (self.completed_checkpoint_seq, self.last_checkpoint_ok)
+    }
+
     fn apply_checkpoint_result(
         &mut self,
         result: CheckpointResult,
         mut cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
     ) {
+        self.completed_checkpoint_seq = self.completed_checkpoint_seq.wrapping_add(1);
         match result {
             Ok(saved_coords) => {
+                self.last_checkpoint_ok = true;
                 for &coord in &saved_coords {
                     self.flushing_chunks.remove(&coord);
                 }
                 self.evict_completed_cold_chunks(&saved_coords, &mut cache_sky);
             }
             Err((failed_coords, _err)) => {
+                self.last_checkpoint_ok = false;
                 for coord in failed_coords {
                     self.flushing_chunks.remove(&coord);
                     self.dirty_chunks.insert(coord);
@@ -216,6 +228,20 @@ impl VoxelResidency {
             .storage
             .as_deref()
             .and_then(WorldStorage::poll_checkpoint_result)
+        else {
+            return;
+        };
+        self.apply_checkpoint_result(result, cache_sky);
+    }
+
+    pub(super) fn wait_and_apply_in_flight_checkpoint(
+        &mut self,
+        cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
+    ) {
+        let Some(result) = self
+            .storage
+            .as_deref()
+            .and_then(WorldStorage::wait_in_flight_checkpoint)
         else {
             return;
         };

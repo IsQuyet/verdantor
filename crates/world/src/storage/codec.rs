@@ -125,7 +125,7 @@ pub(super) fn encode_chunk_record(key: &[u8; 24], chunk: &ChunkData, out: &mut V
     out[4..8].copy_from_slice(&crc.to_le_bytes());
 }
 
-pub(super) fn decode_chunk_record(coord: ChunkCoord, bytes: &[u8]) -> io::Result<ChunkData> {
+pub(super) fn validate_chunk_record(coord: ChunkCoord, bytes: &[u8]) -> io::Result<&[u8]> {
     if bytes.len() < CHUNK_RECORD_HEADER_SIZE || &bytes[0..4] != CHUNK_RECORD_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -141,6 +141,11 @@ pub(super) fn decode_chunk_record(coord: ChunkCoord, bytes: &[u8]) -> io::Result
             "chunk_diffs record CRC32 mismatch",
         ));
     }
+    Ok(payload)
+}
+
+pub(super) fn decode_chunk_record(coord: ChunkCoord, bytes: &[u8]) -> io::Result<ChunkData> {
+    let payload = validate_chunk_record(coord, bytes)?;
     ChunkData::decode_bytes(payload)
 }
 

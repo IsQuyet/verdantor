@@ -729,6 +729,12 @@ impl WorldStreamer {
         self.residency.storage_fatal_reason()
     }
 
+    /// 返回最近一次已收割后台检查点的单调序号与是否成功（供自动保存确认推进状态）。
+    #[must_use]
+    pub fn last_checkpoint_outcome(&self) -> (u64, bool) {
+        self.residency.last_checkpoint_outcome()
+    }
+
     /// 非阻塞收割已完成的后台检查点回执（同时更新冷淘汰保护集）。
     pub fn poll_checkpoint(&mut self) {
         let lighting = &mut self.lighting;
@@ -760,8 +766,27 @@ impl WorldStreamer {
             })
     }
 
-    /// 使用当前持久化 `meta` 同步落盘全部未保存地形脏块（供测试与工具调用）。
+    /// 等待任何在途检查点完成并合并回执；若仍有未保存地形脏块，再读取最新持久化 `meta` 同步落盘。
     pub fn flush_storage(&mut self) -> std::io::Result<()> {
+        if self.residency.storage().is_none() {
+            return Ok(());
+        }
+        let lighting = &mut self.lighting;
+        self.residency
+            .wait_and_apply_in_flight_checkpoint(|coord, compute| {
+                lighting.cache_sky_col_blocked_or_compute(coord, compute);
+            });
+        if self.residency.pending_dirty_chunks() == 0 {
+            return Ok(());
+        }
+        if self.residency.is_storage_fatal() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                self.residency
+                    .storage_fatal_reason()
+                    .unwrap_or_else(|| "storage fatal error".to_owned()),
+            ));
+        }
         let Some(meta) = self.residency.storage_ref().map(WorldStorage::meta) else {
             return Ok(());
         };
@@ -769,12 +794,11 @@ impl WorldStreamer {
     }
 
     pub fn shutdown_storage(&mut self) -> std::io::Result<()> {
-        let flush_res =
-            if self.residency.storage().is_some() && self.residency.pending_dirty_chunks() > 0 {
-                self.flush_storage()
-            } else {
-                Ok(())
-            };
+        let flush_res = if self.residency.storage().is_some() {
+            self.flush_storage()
+        } else {
+            Ok(())
+        };
         let close_res = self.residency.shutdown_storage();
         flush_res.and(close_res)
     }
@@ -794,14 +818,13 @@ impl WorldStreamer {
         self.residency.teardown_and_take_storage()
     }
 
-    /// 清空调度队列、等待全部在途异步任务结束，必要时刷盘剩余脏块并关闭持久化存储。
+    /// 清空调度队列、等待全部在途异步任务结束，等待并按需刷盘剩余脏块后关闭持久化存储。
     pub fn shutdown(mut self) -> std::io::Result<()> {
-        let flush_res =
-            if self.residency.storage().is_some() && self.residency.pending_dirty_chunks() > 0 {
-                self.flush_storage()
-            } else {
-                Ok(())
-            };
+        let flush_res = if self.residency.storage().is_some() {
+            self.flush_storage()
+        } else {
+            Ok(())
+        };
         let storage = self.teardown_channels_and_take_storage();
         drop(self);
         let close_res = match storage {

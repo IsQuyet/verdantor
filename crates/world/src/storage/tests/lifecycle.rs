@@ -305,6 +305,7 @@ fn create_new_rollback_after_touching_redb_leaves_zero_partial_files_and_chains_
         },
         init_new_db_tables,
         write_initial_meta_exclusive,
+        None,
     )
     .err()
     .expect("injected open_db failure must return Err");
@@ -341,6 +342,7 @@ fn create_new_rollback_after_touching_redb_leaves_zero_partial_files_and_chains_
                 ))
             })
         },
+        None,
     )
     .err()
     .expect("post-create world.meta write failure must fail create_new");
@@ -379,6 +381,7 @@ fn create_new_rollback_after_touching_redb_leaves_zero_partial_files_and_chains_
             fs::write(&tmp_preexisting, b"PREEXISTING_TMP_SENTINEL").map_err(|e| (e, false))?;
             write_initial_meta_exclusive(meta_path, encoded)
         },
+        None,
     )
     .err()
     .expect("pre-existing world.meta must fail exclusive initial meta write");

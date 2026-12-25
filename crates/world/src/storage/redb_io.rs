@@ -1,7 +1,6 @@
 use std::{
     collections::HashSet,
-    fs::{self, File, OpenOptions},
-    io,
+    fs, io,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -18,10 +17,10 @@ use super::codec::encode_chunk_key;
 use super::meta::REDB_FILE;
 use super::{
     WorldStorage,
-    codec::{decode_chunk_key, decode_player_record_toml, encode_player_record},
-    meta::{
-        META_FILE, REDB_BAK_FILE, REDB_BAK_TMP_FILE, WorldMeta, replace_file, write_meta_atomic,
+    codec::{
+        decode_chunk_key, decode_player_record_toml, encode_player_record, validate_chunk_record,
     },
+    meta::{META_FILE, WorldMeta, write_meta_atomic},
 };
 use crate::{content::ContentRegistry, inventory::PlayerProfile};
 
@@ -70,18 +69,24 @@ pub(super) fn is_db_format_io_error(err: &io::Error) -> bool {
 }
 
 #[inline]
-pub(super) fn is_redb_fatal(err: &redb::Error) -> bool {
+pub(super) fn is_redb_schema_or_corrupt(err: &redb::Error) -> bool {
     matches!(
         err,
         redb::Error::Corrupted(_)
-            | redb::Error::PreviousIo
-            | redb::Error::Backend(_)
             | redb::Error::TableDoesNotExist(_)
             | redb::Error::TableTypeMismatch(_)
             | redb::Error::TableIsMultimap(_)
             | redb::Error::TableIsNotMultimap(_)
             | redb::Error::TypeDefinitionChanged(_)
             | redb::Error::UpgradeRequired(_)
+    )
+}
+
+#[inline]
+pub(super) fn is_redb_io_latch(err: &redb::Error) -> bool {
+    matches!(
+        err,
+        redb::Error::Io(_) | redb::Error::PreviousIo | redb::Error::Backend(_)
     )
 }
 
@@ -215,8 +220,11 @@ pub(super) fn load_existing_db_state(
     let mut saved_coords =
         HashSet::with_capacity(chunks_table.len().map_err(|e| redb_err_to_io(e.into()))? as usize);
     for item in chunks_table.iter().map_err(|e| redb_err_to_io(e.into()))? {
-        let (key, _) = item.map_err(|e| redb_err_to_io(e.into()))?;
-        saved_coords.insert(decode_chunk_key(&key.value()));
+        let (key, val) = item.map_err(|e| redb_err_to_io(e.into()))?;
+        let coord = decode_chunk_key(&key.value());
+        // 打开阶段纯字节校验 VDCK 魔数/头长度/CRC32（不解码体素），坏记录直接拒载。
+        let _ = validate_chunk_record(coord, val.value())?;
+        saved_coords.insert(coord);
     }
     drop(chunks_table);
     drop(read_txn);
@@ -326,34 +334,6 @@ pub(super) fn compact_db(db_mut: &mut Database) -> Result<(), redb::Error> {
         .map_err(Into::into)
 }
 
-/// 最佳努力轮转备份 `world.redb` -> `world.redb.bak.tmp` -> `world.redb.bak`。
-///
-/// 调用前必须确保主库已校验健康且未进入 `fatal_error`；备份写入失败仅记录日志并清理临时文件，
-/// 绝不中断打开、保存或关闭主流程。
-pub(super) fn rotate_backup_best_effort(db_path: &Path, dir: &Path) {
-    let tmp_path = dir.join(REDB_BAK_TMP_FILE);
-    let dst_path = dir.join(REDB_BAK_FILE);
-    let result = (|| -> io::Result<()> {
-        let mut src = File::open(db_path)?;
-        let mut dst = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        io::copy(&mut src, &mut dst)?;
-        dst.sync_all()?;
-        drop(dst);
-        replace_file(&tmp_path, &dst_path)
-    })();
-    if let Err(err) = result {
-        let _ = fs::remove_file(&tmp_path);
-        eprintln!(
-            "verdantor: failed to rotate backup '{}': {err}",
-            dst_path.display()
-        );
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn inject_corrupt_chunk_record_for_test(dir: &Path, coord: ChunkCoord, raw: &[u8]) {
     let db = Database::open(dir.join(REDB_FILE)).expect("open redb for fault injection");
@@ -365,4 +345,127 @@ pub(crate) fn inject_corrupt_chunk_record_for_test(dir: &Path, coord: ChunkCoord
             .expect("insert corrupt bytes");
     }
     txn.commit().expect("commit fault injection");
+}
+
+#[cfg(test)]
+pub(crate) fn make_valid_crc_bad_payload_chunk_record_for_test(
+    coord: ChunkCoord,
+    bad_payload: &[u8],
+) -> Vec<u8> {
+    let key = encode_chunk_key(coord);
+    let mut out = Vec::with_capacity(8 + bad_payload.len());
+    out.extend_from_slice(b"VDCK");
+    out.extend_from_slice(&[0_u8; 4]);
+    out.extend_from_slice(bad_payload);
+    let crc = super::codec::crc32_update(super::codec::crc32(&key), bad_payload);
+    out[4..8].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// 可在测试中按需注入真实 `io::Error` 的 `FileBackend` 包装器，用于验证 `redb 5.0.0` `PreviousIo` 丢句柄重开恢复。
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ToggleableFileBackend {
+    inner: redb::backends::FileBackend,
+    fail_writes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+impl ToggleableFileBackend {
+    pub(crate) fn open_path(
+        path: &Path,
+        fail_writes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Self> {
+        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let inner = redb::backends::FileBackend::new(file);
+        Ok(Self { inner, fail_writes })
+    }
+
+    fn check_write(&self) -> Result<(), redb::BackendError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(redb::BackendError::Io(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected transient write io error",
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl redb::StorageBackend for ToggleableFileBackend {
+    fn len(&self) -> Result<u64, redb::BackendError> {
+        self.inner.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+        self.inner.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+        self.check_write()?;
+        self.inner.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
+        self.check_write()?;
+        self.inner.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+        self.check_write()?;
+        self.inner.write(offset, data)
+    }
+
+    fn close(&self) -> Result<(), redb::BackendError> {
+        self.inner.close()
+    }
+
+    fn try_lock_range(
+        &self,
+        start: std::ops::Bound<u64>,
+        end: std::ops::Bound<u64>,
+    ) -> Result<bool, redb::BackendError> {
+        self.inner.try_lock_range(start, end)
+    }
+
+    fn try_lock_shared_range(
+        &self,
+        start: std::ops::Bound<u64>,
+        end: std::ops::Bound<u64>,
+    ) -> Result<bool, redb::BackendError> {
+        self.inner.try_lock_shared_range(start, end)
+    }
+
+    fn lock_range(
+        &self,
+        start: std::ops::Bound<u64>,
+        end: std::ops::Bound<u64>,
+    ) -> Result<(), redb::BackendError> {
+        self.inner.lock_range(start, end)
+    }
+
+    fn lock_shared_range(
+        &self,
+        start: std::ops::Bound<u64>,
+        end: std::ops::Bound<u64>,
+    ) -> Result<(), redb::BackendError> {
+        self.inner.lock_shared_range(start, end)
+    }
+
+    fn unlock_range(
+        &self,
+        start: std::ops::Bound<u64>,
+        end: std::ops::Bound<u64>,
+    ) -> Result<(), redb::BackendError> {
+        self.inner.unlock_range(start, end)
+    }
+
+    fn query_lock_range(
+        &self,
+        start: std::ops::Bound<u64>,
+        end: std::ops::Bound<u64>,
+    ) -> Result<bool, redb::BackendError> {
+        self.inner.query_lock_range(start, end)
+    }
 }

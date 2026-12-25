@@ -1,4 +1,4 @@
-use std::{fs, sync::Arc};
+use std::sync::Arc;
 
 use mesher::SurfaceGeometry;
 use voxel::{BlockId, ChunkCoord, ChunkData, LocalPos, VoxelSample, WorldVoxel};
@@ -9,7 +9,8 @@ use super::{
         scheduling::InFlightL0Mesh,
     },
     fixtures::{
-        TempWorldDir, brick_id, m1_config, seed_corrupt_chunk_storage, view_params, wait_idle,
+        TempWorldDir, brick_id, m1_config, seed_runtime_corrupt_chunk_storage, view_params,
+        wait_idle,
     },
 };
 use crate::{
@@ -295,12 +296,29 @@ fn checkpoint_protects_dirty_and_flushing_from_cold_eviction_and_preserves_reedi
 
 #[test]
 fn checkpoint_failure_merges_flushing_back_to_dirty_and_recovers_on_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let dir = TempWorldDir::new("checkpoint_retry");
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let brick = brick_id();
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let fail_clone = Arc::clone(&fail_writes);
+    let opener = Arc::new(move |db_path: &std::path::Path| {
+        let backend =
+            crate::storage::ToggleableFileBackend::open_path(db_path, Arc::clone(&fail_clone))?;
+        redb::Builder::new()
+            .set_cache_size(32 * 1024 * 1024)
+            .set_check_integrity_on_open(true)
+            .create_with_backend(backend)
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    });
     let storage = Arc::new(
-        WorldStorage::create_new(dir.path(), WorldMeta::with_seed(generator.config().seed))
-            .unwrap(),
+        WorldStorage::create_new_with_opener_for_test(
+            dir.path(),
+            WorldMeta::with_seed(generator.config().seed),
+            opener,
+        )
+        .unwrap(),
     );
     let mut streamer =
         WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage));
@@ -308,8 +326,7 @@ fn checkpoint_failure_merges_flushing_back_to_dirty_and_recovers_on_retry() {
     let cc = ChunkCoord::from_world_voxel(v[0], v[1], v[2]);
     assert_eq!(streamer.edit_block(v, brick).modified_voxels, 1);
 
-    let barrier = dir.path().join("world.meta.tmp");
-    fs::create_dir_all(&barrier).unwrap();
+    fail_writes.store(true, Ordering::SeqCst);
     assert!(streamer.try_submit_checkpoint(storage.meta(), None));
     assert!(streamer.residency.is_flushing_chunk(cc));
 
@@ -325,10 +342,11 @@ fn checkpoint_failure_merges_flushing_back_to_dirty_and_recovers_on_retry() {
         });
     assert!(!streamer.residency.is_flushing_chunk(cc));
     assert!(streamer.residency.is_dirty_chunk(cc));
+    assert!(!streamer.is_storage_fatal());
     assert!(streamer.last_save_error().is_some());
     assert_eq!(streamer.sample_voxel(v).unwrap().block, brick);
 
-    fs::remove_dir(&barrier).unwrap();
+    fail_writes.store(false, Ordering::SeqCst);
     streamer.save_snapshot(storage.meta(), None).unwrap();
     assert!(streamer.last_save_error().is_none());
     assert_eq!(streamer.pending_dirty_chunks(), 0);
@@ -350,7 +368,7 @@ fn fatal_corrupt_chunk_falls_back_to_baseline_and_blocks_edits() {
     let dir = TempWorldDir::new("fatal_fallback_baseline");
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let bad_cc = ChunkCoord::new(0, 0, 0);
-    let storage = seed_corrupt_chunk_storage(dir.path(), generator, bad_cc, b"CORRUPT_VDCK_DATA");
+    let storage = seed_runtime_corrupt_chunk_storage(dir.path(), generator, bad_cc);
     let mut streamer =
         WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage));
 
@@ -381,4 +399,154 @@ fn fatal_corrupt_chunk_falls_back_to_baseline_and_blocks_edits() {
     );
     assert!(streamer.save_snapshot(storage.meta(), None).is_err());
     streamer.shutdown_discard();
+}
+
+#[test]
+fn cold_corrupt_chunk_aborts_vdb_edits_and_undo_with_zero_mutation() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let brick = brick_id();
+    let bad_cc = ChunkCoord::new(3, 0, 3);
+    let target_vox = [3 * 32 + 4, 24, 3 * 32 + 4];
+
+    // 1. 尚未锁存 fatal_error 时首次 commit_vdb_edits 命中冷坏块：
+    //    在 load_cold_bases_for_vdb 触发 fatal 后必须立即中止，零 VDB 写入、零记脏。
+    let edit_dir = TempWorldDir::new("cold_corrupt_commit");
+    let edit_storage = seed_runtime_corrupt_chunk_storage(edit_dir.path(), generator, bad_cc);
+    let mut edit_streamer =
+        WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&edit_storage));
+    assert!(!edit_streamer.is_storage_fatal());
+    assert!(!edit_streamer.residency.vdb_contains(bad_cc));
+    assert!(
+        edit_streamer
+            .commit_vdb_edits(&[(
+                WorldVoxel::new(target_vox[0], target_vox[1], target_vox[2]),
+                VoxelSample {
+                    block: brick,
+                    ..VoxelSample::AIR
+                }
+            )])
+            .is_err()
+    );
+    assert!(edit_streamer.is_storage_fatal());
+    assert!(
+        !edit_streamer.residency.vdb_contains(bad_cc),
+        "commit_vdb_edits 取基线触发 fatal 后绝不可写入 VdbVolume"
+    );
+    assert_eq!(edit_streamer.pending_dirty_chunks(), 0);
+    edit_streamer.shutdown_discard();
+
+    // 2. 尚未锁存 fatal_error 时首次 apply_vdb_undo 命中冷坏块：同样必须中止且零修改、零记脏。
+    let undo_dir = TempWorldDir::new("cold_corrupt_undo");
+    let undo_storage = Arc::new(
+        WorldStorage::create_new(
+            undo_dir.path(),
+            WorldMeta::with_seed(generator.config().seed),
+        )
+        .unwrap(),
+    );
+    let mut undo_streamer =
+        WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&undo_storage));
+    let (_, undo) = undo_streamer
+        .commit_vdb_edits(&[(
+            WorldVoxel::new(target_vox[0], target_vox[1], target_vox[2]),
+            VoxelSample {
+                block: brick,
+                ..VoxelSample::AIR
+            },
+        )])
+        .unwrap();
+    undo_streamer
+        .save_snapshot(undo_storage.meta(), None)
+        .unwrap();
+    assert!(!undo_streamer.residency.vdb_contains(bad_cc));
+    assert_eq!(undo_streamer.pending_dirty_chunks(), 0);
+    let bad_record = crate::storage::make_valid_crc_bad_payload_chunk_record_for_test(
+        bad_cc,
+        b"INVALID_CHUNK_PAYLOAD",
+    );
+    undo_storage.corrupt_live_chunk_for_test(bad_cc, &bad_record);
+    assert!(!undo_streamer.is_storage_fatal());
+    assert!(matches!(
+        undo_streamer.apply_vdb_undo(undo),
+        Err(crate::streamer::VdbUndoError::StorageFatal(_))
+    ));
+    assert!(undo_streamer.is_storage_fatal());
+    assert!(
+        !undo_streamer.residency.vdb_contains(bad_cc),
+        "apply_vdb_undo 取基线触发 fatal 后绝不可写入 VdbVolume"
+    );
+    assert_eq!(undo_streamer.pending_dirty_chunks(), 0);
+    undo_streamer.shutdown_discard();
+}
+
+#[test]
+fn flush_storage_and_shutdown_wait_in_flight_without_overwriting_newer_meta() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let brick = brick_id();
+
+    // 1. flush_storage 等待在途检查点完成后，若无剩余脏块则不得用旧 meta 覆盖刚落盘的新位姿。
+    let dir_flush = TempWorldDir::new("flush_waits_in_flight");
+    let storage_flush = Arc::new(
+        WorldStorage::create_new(
+            dir_flush.path(),
+            WorldMeta::with_seed(generator.config().seed),
+        )
+        .unwrap(),
+    );
+    let mut streamer_flush =
+        WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage_flush));
+    let v = [10, 28, 10];
+    let cc = ChunkCoord::from_world_voxel(v[0], v[1], v[2]);
+    assert_eq!(streamer_flush.edit_block(v, brick).modified_voxels, 1);
+    let mut newer_meta = storage_flush.meta();
+    newer_meta.player_pos = [42.0, 31.5, -11.25];
+    newer_meta.walk_mode = true;
+    assert!(streamer_flush.try_submit_checkpoint(newer_meta.clone(), None));
+    streamer_flush.flush_storage().unwrap();
+    assert_eq!(streamer_flush.pending_dirty_chunks(), 0);
+    assert_eq!(storage_flush.meta(), newer_meta);
+    streamer_flush.shutdown().unwrap();
+
+    let reopened_flush = WorldStorage::open_existing(dir_flush.path()).unwrap();
+    assert_eq!(reopened_flush.meta(), newer_meta);
+    assert_eq!(
+        reopened_flush
+            .load_chunk(cc)
+            .unwrap()
+            .unwrap()
+            .get(LocalPos::from_world_voxel(v[0], v[1], v[2]).index())
+            .block,
+        brick
+    );
+    reopened_flush.close().unwrap();
+
+    // 2. shutdown 同样等待在途检查点并跳过过期 meta 覆盖写。
+    let dir_shutdown = TempWorldDir::new("shutdown_waits_in_flight");
+    let storage_shutdown = Arc::new(
+        WorldStorage::create_new(
+            dir_shutdown.path(),
+            WorldMeta::with_seed(generator.config().seed),
+        )
+        .unwrap(),
+    );
+    let mut streamer_shutdown =
+        WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage_shutdown));
+    assert_eq!(streamer_shutdown.edit_block(v, brick).modified_voxels, 1);
+    let mut shutdown_meta = storage_shutdown.meta();
+    shutdown_meta.player_pos = [-18.0, 29.0, 64.5];
+    assert!(streamer_shutdown.try_submit_checkpoint(shutdown_meta.clone(), None));
+    streamer_shutdown.shutdown().unwrap();
+
+    let reopened_shutdown = WorldStorage::open_existing(dir_shutdown.path()).unwrap();
+    assert_eq!(reopened_shutdown.meta(), shutdown_meta);
+    assert_eq!(
+        reopened_shutdown
+            .load_chunk(cc)
+            .unwrap()
+            .unwrap()
+            .get(LocalPos::from_world_voxel(v[0], v[1], v[2]).index())
+            .block,
+        brick
+    );
+    reopened_shutdown.close().unwrap();
 }

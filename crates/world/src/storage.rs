@@ -30,21 +30,27 @@ use self::{
     },
     redb_io::{
         CHUNK_DIFFS_TABLE, META_RECORD_KEY, META_TABLE, PLAYER_STATE_KEY, PLAYER_STATE_TABLE,
-        REDB_CACHE_BYTES, compact_db, init_new_db_tables, is_db_format_io_error, is_redb_fatal,
-        load_existing_db_state, lock_poisoned, open_validated_existing_db,
-        read_player_profile_from_db_inner, read_player_profile_from_readable, redb_err_to_io,
-        rotate_backup_best_effort,
+        REDB_CACHE_BYTES, compact_db, init_new_db_tables, is_db_format_io_error, is_redb_io_latch,
+        is_redb_schema_or_corrupt, load_existing_db_state, lock_poisoned,
+        open_validated_existing_db, read_player_profile_from_db_inner,
+        read_player_profile_from_readable, redb_err_to_io,
     },
 };
 use crate::{content::ContentRegistry, inventory::PlayerProfile};
 
 pub use inspect::{ChunkRecordAnomaly, WorldStorageInspection, inspect_world_storage};
+#[cfg(test)]
+use meta::META_TMP_FILE;
 pub use meta::WorldMeta;
 pub(crate) use meta::{LEGACY_LOG_FILE, META_FILE, REDB_FILE, WORLD_ARTIFACT_FILES};
 #[cfg(test)]
-use meta::{META_TMP_FILE, REDB_BAK_FILE};
+pub(crate) use redb_io::{
+    ToggleableFileBackend, inject_corrupt_chunk_record_for_test,
+    make_valid_crc_bad_payload_chunk_record_for_test,
+};
+
 #[cfg(test)]
-pub(crate) use redb_io::inject_corrupt_chunk_record_for_test;
+type DbOpener = dyn Fn(&Path) -> io::Result<Database> + Send + Sync;
 
 /// 单次整世界原子检查点载荷：全部待落盘地形块、世界元数据与可选玩家档案。
 #[derive(Debug, Clone)]
@@ -93,16 +99,19 @@ struct WriterShared {
     fatal_error: Option<String>,
 }
 
-/// 极简整世界检查点快照持久化存储（单文件 ACID `redb` + 旁侧 `world.meta` + 滚动 `.bak`）。
+/// 极简整世界检查点快照持久化存储（单文件 ACID `redb` + 旁侧 `world.meta`）。
 ///
 /// 后台单写者线程最多同时处理 1 个在途 Checkpoint，零无限队列、零微事务屏障、零单块故障隔离状态机：
-/// - 瞬态写盘失败回滚单笔事务并退回脏块坐标，记录 `last_save_error`，后续任意 Checkpoint 成功即清除；
-/// - 数据库格式/读取损坏锁存 `fatal_error`，停止后续一切写入且绝不覆盖已有 `world.redb.bak`。
+/// - 瞬态写盘失败回滚单笔事务并丢弃可能锁存 `PreviousIo` 的旧 `Database` 句柄（后续操作透明重开），
+///   退回脏块坐标并记录 `last_save_error`，后续任意 Checkpoint 提交成功即清除；
+/// - 数据库格式/schema 或读取损坏锁存 `fatal_error`，在 `db` 写锁内彻底停止后续一切写入与压缩。
 pub struct WorldStorage {
     dir: PathBuf,
     db_path: PathBuf,
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
+    #[cfg(test)]
+    db_opener: Option<Arc<DbOpener>>,
     closed: Arc<AtomicBool>,
     fatal_atomic: Arc<AtomicBool>,
     disk: Arc<RwLock<DiskIndex>>,
@@ -125,6 +134,30 @@ impl WorldStorage {
             },
             init_new_db_tables,
             write_initial_meta_exclusive,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_new_with_opener_for_test(
+        dir: impl AsRef<Path>,
+        meta: WorldMeta,
+        db_opener: Arc<DbOpener>,
+    ) -> io::Result<Self> {
+        let dir_ref = dir.as_ref();
+        let db_path = dir_ref.join(REDB_FILE);
+        let opener_for_create = Arc::clone(&db_opener);
+        Self::create_new_with(
+            dir_ref,
+            meta,
+            move |file| {
+                drop(file);
+                opener_for_create(&db_path)
+            },
+            init_new_db_tables,
+            write_initial_meta_exclusive,
+            Some(db_opener),
         )
     }
 
@@ -134,6 +167,7 @@ impl WorldStorage {
         open_db: FOpen,
         init_db: FInit,
         write_meta: FMeta,
+        #[cfg(test)] db_opener: Option<Arc<DbOpener>>,
     ) -> io::Result<Self>
     where
         FOpen: FnOnce(fs::File) -> io::Result<Database>,
@@ -200,13 +234,21 @@ impl WorldStorage {
             ));
         }
 
-        match Self::spawn_with_db(dir, db_path.clone(), db, meta, HashSet::new()) {
+        match Self::spawn_with_db(
+            dir,
+            db_path.clone(),
+            db,
+            meta,
+            HashSet::new(),
+            #[cfg(test)]
+            db_opener,
+        ) {
             Ok(storage) => Ok(storage),
             Err(err) => Err(rollback_created_files(err, &db_path, Some(&meta_path))),
         }
     }
 
-    /// 打开已有世界存储目录（严格验表校验；缺失或损坏直接报错且绝不覆盖已有 `world.redb.bak`）。
+    /// 打开已有世界存储目录（严格验表校验并遍历校验全部 `chunk_diffs` 头与 CRC32；缺失或损坏直接报错拒载）。
     pub fn open_existing(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let db_path = dir.join(REDB_FILE);
@@ -239,14 +281,15 @@ impl WorldStorage {
         let db = open_validated_existing_db(&db_path)?;
         let (meta, saved_coords) = load_existing_db_state(&dir, &db)?;
         cleanup_stale_tmp(&dir);
-        // 在 Windows 上 redb 持有文件字节锁期间禁止跨句柄读取；先显式关闭已验健康的主库再轮转 `.bak`，随后重开。
-        db.close().map_err(|e| redb_err_to_io(e.into()))?;
-        rotate_backup_best_effort(&db_path, &dir);
-        let db = redb::Builder::new()
-            .set_cache_size(REDB_CACHE_BYTES)
-            .open(&db_path)
-            .map_err(|e| redb_err_to_io(e.into()))?;
-        Self::spawn_with_db(dir, db_path, db, meta, saved_coords)
+        Self::spawn_with_db(
+            dir,
+            db_path,
+            db,
+            meta,
+            saved_coords,
+            #[cfg(test)]
+            None,
+        )
     }
 
     /// 从完好主库重建旁侧 `world.meta` 并打开已有世界（与 [`Self::open_existing`] 共用同一验库路径）。
@@ -266,6 +309,7 @@ impl WorldStorage {
         db: Database,
         meta: WorldMeta,
         saved_coords: HashSet<ChunkCoord>,
+        #[cfg(test)] db_opener: Option<Arc<DbOpener>>,
     ) -> io::Result<Self> {
         let db_bytes = fs::metadata(&db_path).map_or(0, |m| m.len());
         let meta_lock = Arc::new(Mutex::new(meta));
@@ -284,6 +328,8 @@ impl WorldStorage {
             db_path: db_path.clone(),
             meta: Arc::clone(&meta_lock),
             db: Arc::clone(&db_lock),
+            #[cfg(test)]
+            db_opener: db_opener.clone(),
             closed: Arc::clone(&closed),
             fatal_atomic: Arc::clone(&fatal_atomic),
             disk: Arc::clone(&disk),
@@ -299,6 +345,8 @@ impl WorldStorage {
             db_path,
             meta: meta_lock,
             db: db_lock,
+            #[cfg(test)]
+            db_opener,
             closed,
             fatal_atomic,
             disk,
@@ -350,18 +398,39 @@ impl WorldStorage {
         Ok(profile)
     }
 
+    fn with_open_db_read<T>(
+        &self,
+        read_op: impl Fn(&Database) -> Result<T, Result<redb::Error, io::Error>>,
+    ) -> Result<T, Result<redb::Error, io::Error>> {
+        {
+            let db_guard = self.db.read().map_err(|_| Err(lock_poisoned()))?;
+            if let Some(db) = db_guard.as_ref() {
+                return read_op(db);
+            }
+        }
+        let mut db_guard = self.db.write().map_err(|_| Err(lock_poisoned()))?;
+        reopen_db_locked(
+            &self.db_path,
+            &self.closed,
+            &self.fatal_atomic,
+            &self.shared,
+            &mut db_guard,
+            #[cfg(test)]
+            self.db_opener.as_deref(),
+        )
+        .map_err(Err)?;
+        let db = db_guard
+            .as_ref()
+            .ok_or_else(|| Err(io::Error::other("world.redb closed")))?;
+        read_op(db)
+    }
+
     /// 从当前已打开的 `world.redb` 加载权威玩家状态；损坏或不可读时锁存 `fatal_error` 并报错。
     pub fn load_player_profile(&self, content: &ContentRegistry) -> io::Result<PlayerProfile> {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::other("world.redb closed"));
         }
-        let res: Result<PlayerProfile, Result<redb::Error, io::Error>> = (|| {
-            let db_guard = self.db.read().map_err(|_| Err(lock_poisoned()))?;
-            let db = db_guard
-                .as_ref()
-                .ok_or_else(|| Err(io::Error::other("world.redb closed")))?;
-            read_player_profile_from_db_inner(db, content)
-        })();
+        let res = self.with_open_db_read(|db| read_player_profile_from_db_inner(db, content));
         match res {
             Ok(profile) => Ok(profile),
             Err(Ok(redb_err)) => {
@@ -430,8 +499,7 @@ impl WorldStorage {
     }
 
     /// 阻塞等待任何在途检查点完成，随后在一笔 `redb` ACID 写事务内原子写入 `cp`
-    /// （即使 `cp.chunks` 为空也写入 `world_meta` 与可选 `player_state`），并刷新旁侧 `world.meta`；
-    /// 成功且无 `fatal_error` 时最佳努力轮转 `world.redb.bak`。
+    /// （即使 `cp.chunks` 为空也写入 `world_meta` 与可选 `player_state`），并最佳努力刷新旁侧 `world.meta`。
     pub fn save_checkpoint_blocking(&self, cp: SaveCheckpoint) -> io::Result<Vec<ChunkCoord>> {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::other("world.redb closed"));
@@ -456,6 +524,8 @@ impl WorldStorage {
             db_path: self.db_path.clone(),
             meta: Arc::clone(&self.meta),
             db: Arc::clone(&self.db),
+            #[cfg(test)]
+            db_opener: self.db_opener.clone(),
             closed: Arc::clone(&self.closed),
             fatal_atomic: Arc::clone(&self.fatal_atomic),
             disk: Arc::clone(&self.disk),
@@ -463,9 +533,6 @@ impl WorldStorage {
             cvar: Arc::clone(&self.cvar),
         };
         let res = execute_checkpoint_commit(&ctx, &cp);
-        if res.is_ok() && !self.is_fatal() {
-            self.rotate_backup_while_idle();
-        }
         if let Ok(mut state) = self.shared.lock() {
             state.busy = false;
             state.in_flight_count = 0;
@@ -474,35 +541,6 @@ impl WorldStorage {
         match res {
             Ok(saved) => Ok(saved),
             Err((_, err)) => Err(err),
-        }
-    }
-
-    /// 仅在 `busy == true` 且 `!is_fatal()` 时安全关闭、轮转 `world.redb.bak` 并重开主库（规避 Windows 文件字节锁）。
-    fn rotate_backup_while_idle(&self) {
-        if self.closed.load(Ordering::Acquire) || self.is_fatal() {
-            return;
-        }
-        let Ok(mut db_guard) = self.db.write() else {
-            return;
-        };
-        let Some(db_owned) = db_guard.take() else {
-            return;
-        };
-        if let Err(err) = db_owned.close() {
-            let io_err = redb_err_to_io(err.into());
-            self.latch_fatal(io_err.to_string());
-            return;
-        }
-        rotate_backup_best_effort(&self.db_path, &self.dir);
-        match redb::Builder::new()
-            .set_cache_size(REDB_CACHE_BYTES)
-            .open(&self.db_path)
-        {
-            Ok(reopened) => *db_guard = Some(reopened),
-            Err(err) => {
-                let io_err = redb_err_to_io(err.into());
-                self.latch_fatal(io_err.to_string());
-            }
         }
     }
 
@@ -529,11 +567,7 @@ impl WorldStorage {
             return Err(io::Error::other("world.redb closed"));
         }
         let key = encode_chunk_key(coord);
-        let decoded: Result<ChunkData, Result<redb::Error, io::Error>> = (|| {
-            let db_guard = self.db.read().map_err(|_| Err(lock_poisoned()))?;
-            let db = db_guard
-                .as_ref()
-                .ok_or_else(|| Err(io::Error::other("world.redb closed")))?;
+        let decoded = self.with_open_db_read(|db| {
             let read_txn = db.begin_read().map_err(|e| Ok(e.into()))?;
             let table = read_txn
                 .open_table(CHUNK_DIFFS_TABLE)
@@ -545,7 +579,7 @@ impl WorldStorage {
                 ))
             })?;
             decode_chunk_record(coord, value.value()).map_err(Err)
-        })();
+        });
 
         match decoded {
             Ok(chunk) => Ok(Some(Arc::new(chunk))),
@@ -555,7 +589,9 @@ impl WorldStorage {
                 Err(io_err)
             }
             Err(Err(io_err)) => {
-                self.latch_fatal(io_err.to_string());
+                if is_db_format_io_error(&io_err) {
+                    self.latch_fatal(io_err.to_string());
+                }
                 Err(io_err)
             }
         }
@@ -683,11 +719,11 @@ impl WorldStorage {
     /// 对当前已打开的 `world.redb` 执行只读诊断检查。
     pub fn inspect(&self) -> io::Result<WorldStorageInspection> {
         let db_bytes = fs::metadata(&self.db_path)?.len();
-        let db_guard = self.db.read().map_err(|_| lock_poisoned())?;
-        let db = db_guard
-            .as_ref()
-            .ok_or_else(|| io::Error::other("world.redb closed"))?;
-        inspect_readable_db(db, &self.dir, db_bytes)
+        self.with_open_db_read(|db| inspect_readable_db(db, &self.dir, db_bytes).map_err(Err))
+            .map_err(|e| match e {
+                Ok(redb_err) => redb_err_to_io(redb_err),
+                Err(io_err) => io_err,
+            })
     }
 
     /// 等待在途检查点完成后对 `world.redb` 执行一次 CoW 空闲页压缩回收。
@@ -707,17 +743,38 @@ impl WorldStorage {
         }
         let res = (|| -> io::Result<()> {
             let mut db_guard = self.db.write().map_err(|_| lock_poisoned())?;
-            if let Some(db_mut) = db_guard.as_mut()
-                && let Err(redb_err) = compact_db(db_mut)
-            {
-                let fatal = is_redb_fatal(&redb_err);
-                let io_err = redb_err_to_io(redb_err);
-                if fatal {
+            if let Err(io_err) = reopen_db_locked(
+                &self.db_path,
+                &self.closed,
+                &self.fatal_atomic,
+                &self.shared,
+                &mut db_guard,
+                #[cfg(test)]
+                self.db_opener.as_deref(),
+            ) {
+                if is_db_format_io_error(&io_err) {
                     self.latch_fatal(io_err.to_string());
                 }
                 return Err(io_err);
             }
-            drop(db_guard);
+            if let Some(db_mut) = db_guard.as_mut()
+                && let Err(redb_err) = compact_db(db_mut)
+            {
+                let corrupt = is_redb_schema_or_corrupt(&redb_err);
+                let drop_handle = is_redb_io_latch(&redb_err);
+                let io_err = redb_err_to_io(redb_err);
+                if corrupt {
+                    self.latch_fatal(io_err.to_string());
+                } else {
+                    if drop_handle {
+                        let _ = db_guard.take();
+                    }
+                    if let Ok(mut state) = self.shared.lock() {
+                        state.last_save_error = Some(io_err.to_string());
+                    }
+                }
+                return Err(io_err);
+            }
             let db_bytes = fs::metadata(&self.db_path).map_or(0, |m| m.len());
             self.disk.write().map_err(|_| lock_poisoned())?.db_bytes = db_bytes;
             Ok(())
@@ -729,7 +786,7 @@ impl WorldStorage {
         res
     }
 
-    fn shutdown_inner(&self, rotate_backup: bool) -> io::Result<()> {
+    fn shutdown_inner(&self) -> io::Result<()> {
         {
             let mut state = self.shared.lock().map_err(|_| lock_poisoned())?;
             state.shutdown = true;
@@ -741,25 +798,17 @@ impl WorldStorage {
         {
             return Err(io::Error::other("storage writer thread panicked"));
         }
-        let should_rotate =
-            rotate_backup && !self.is_fatal() && !self.closed.load(Ordering::Acquire);
-        let close_res = {
-            self.closed.store(true, Ordering::Release);
-            let taken = self.db.write().map_err(|_| lock_poisoned())?.take();
-            match taken {
-                Some(db_owned) => db_owned.close().map_err(|e| redb_err_to_io(e.into())),
-                None => Ok(()),
-            }
-        };
-        if close_res.is_ok() && should_rotate {
-            rotate_backup_best_effort(&self.db_path, &self.dir);
+        self.closed.store(true, Ordering::Release);
+        let taken = self.db.write().map_err(|_| lock_poisoned())?.take();
+        match taken {
+            Some(db_owned) => db_owned.close().map_err(|e| redb_err_to_io(e.into())),
+            None => Ok(()),
         }
-        close_res
     }
 
-    /// 等待在途检查点结束、关闭 `world.redb` 并在无 `fatal_error` 时轮转 `world.redb.bak`（幂等）。
+    /// 等待在途检查点结束并关闭 `world.redb`（幂等）。
     pub fn close(&self) -> io::Result<()> {
-        self.shutdown_inner(true)
+        self.shutdown_inner()
     }
 
     /// [`Self::close`] 的语义别名。
@@ -767,7 +816,21 @@ impl WorldStorage {
         self.close()
     }
 
-    /// 退出后台写者线程并关闭 `world.redb`（不等待业务侧新提交，也不覆写 `world.redb.bak`）。
+    #[cfg(test)]
+    pub(crate) fn corrupt_live_chunk_for_test(&self, coord: ChunkCoord, raw: &[u8]) {
+        let db_guard = self.db.write().expect("db write lock");
+        let db = db_guard.as_ref().expect("db open");
+        let txn = db.begin_write().expect("begin write");
+        {
+            let mut table = txn.open_table(CHUNK_DIFFS_TABLE).expect("open chunk_diffs");
+            table
+                .insert(&encode_chunk_key(coord), raw)
+                .expect("overwrite chunk record");
+        }
+        txn.commit().expect("commit live corruption");
+    }
+
+    /// 退出后台写者线程并关闭 `world.redb`（丢弃尚未执行的后台检查点）。
     pub fn shutdown_without_flush(&self) {
         if let Ok(mut state) = self.shared.lock() {
             state.in_flight = None;
@@ -775,7 +838,7 @@ impl WorldStorage {
             state.shutdown = true;
             self.cvar.notify_all();
         }
-        let _ = self.shutdown_inner(false);
+        let _ = self.shutdown_inner();
     }
 }
 
@@ -790,6 +853,8 @@ struct WriterCtx {
     db_path: PathBuf,
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
+    #[cfg(test)]
+    db_opener: Option<Arc<DbOpener>>,
     closed: Arc<AtomicBool>,
     fatal_atomic: Arc<AtomicBool>,
     disk: Arc<RwLock<DiskIndex>>,
@@ -848,6 +913,67 @@ fn writer_loop(ctx: WriterCtx) {
     }
 }
 
+fn reopen_db_locked(
+    db_path: &Path,
+    closed: &AtomicBool,
+    fatal_atomic: &AtomicBool,
+    shared: &Mutex<WriterShared>,
+    db_guard: &mut Option<Database>,
+    #[cfg(test)] db_opener: Option<&DbOpener>,
+) -> io::Result<()> {
+    if closed.load(Ordering::Acquire) {
+        return Err(io::Error::other("world.redb closed"));
+    }
+    if fatal_atomic.load(Ordering::Acquire) {
+        let msg = shared
+            .lock()
+            .ok()
+            .and_then(|s| s.fatal_error.clone())
+            .unwrap_or_else(|| "storage fatal error".to_owned());
+        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+    }
+    if db_guard.is_some() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    let reopened = match db_opener {
+        Some(open_fn) => open_fn(db_path)?,
+        None => redb::Builder::new()
+            .set_cache_size(REDB_CACHE_BYTES)
+            .set_check_integrity_on_open(true)
+            .open(db_path)
+            .map_err(|e| redb_err_to_io(e.into()))?,
+    };
+    #[cfg(not(test))]
+    let reopened = redb::Builder::new()
+        .set_cache_size(REDB_CACHE_BYTES)
+        .set_check_integrity_on_open(true)
+        .open(db_path)
+        .map_err(|e| redb_err_to_io(e.into()))?;
+    *db_guard = Some(reopened);
+    Ok(())
+}
+
+fn refresh_sidecar_meta_best_effort(dir: &Path, encoded_meta: &[u8]) {
+    match write_synced_temp_file(dir, SIDECAR_META_TMP_FILE, encoded_meta) {
+        Ok(tmp_path) => {
+            if let Err(err) = replace_file(&tmp_path, &dir.join(META_FILE)) {
+                let _ = fs::remove_file(&tmp_path);
+                eprintln!(
+                    "verdantor: failed to replace sidecar world.meta in '{}': {err}",
+                    dir.display()
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "verdantor: failed to write sidecar world.meta.tmp in '{}': {err}",
+                dir.display()
+            );
+        }
+    }
+}
+
 fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> CheckpointResult {
     let coords: Vec<ChunkCoord> = cp.chunks.iter().map(|(c, _)| *c).collect();
     if ctx.closed.load(Ordering::Acquire) {
@@ -865,6 +991,7 @@ fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> Checkpoint
         return Err((coords, io::Error::new(io::ErrorKind::InvalidData, msg)));
     }
 
+    // 全部编码与校验在获取写锁、开启 redb 写事务之前完成，确保事务内零校验失败路径。
     let encoded_meta = match cp.meta.encode() {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -882,72 +1009,81 @@ fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> Checkpoint
         },
         None => None,
     };
+    let mut chunk_entries = Vec::with_capacity(cp.chunks.len());
+    let mut chunk_buf = Vec::new();
+    let mut scratch = Vec::new();
+    for (coord, chunk) in &cp.chunks {
+        let key = encode_chunk_key(*coord);
+        encode_chunk_record(&key, chunk, &mut scratch);
+        let start = chunk_buf.len();
+        chunk_buf.extend_from_slice(&scratch);
+        chunk_entries.push((key, start, chunk_buf.len()));
+    }
 
-    // 在开启数据库提交前先落盘并同步旁侧临时文件：若磁盘满或路径受阻，事务未提交且零部分写入。
-    let tmp_meta_path = match write_synced_temp_file(&ctx.dir, SIDECAR_META_TMP_FILE, &encoded_meta)
-    {
-        Ok(path) => path,
-        Err(err) => {
+    let mut db_guard = match ctx.db.write() {
+        Ok(guard) => guard,
+        Err(_) => {
+            let err = lock_poisoned();
             ctx.record_transient_error(err.to_string());
             return Err((coords, err));
         }
     };
 
-    let commit_res: Result<(), Result<redb::Error, io::Error>> = (|| {
-        let db_guard = ctx.db.read().map_err(|_| Err(lock_poisoned()))?;
+    // 必须在持有 db 写锁的临界区内再次复查 closed/fatal_error，杜绝与并发 load_chunk 锁存竞态。
+    if let Err(io_err) = reopen_db_locked(
+        &ctx.db_path,
+        &ctx.closed,
+        &ctx.fatal_atomic,
+        &ctx.shared,
+        &mut db_guard,
+        #[cfg(test)]
+        ctx.db_opener.as_deref(),
+    ) {
+        if is_db_format_io_error(&io_err) {
+            ctx.latch_fatal(io_err.to_string());
+        } else if !ctx.fatal_atomic.load(Ordering::Acquire) {
+            ctx.record_transient_error(io_err.to_string());
+        }
+        return Err((coords, io_err));
+    }
+
+    let commit_res: Result<(), redb::Error> = (|| {
         let db = db_guard
             .as_ref()
-            .ok_or_else(|| Err(io::Error::other("world.redb closed")))?;
-        let write_txn = db.begin_write().map_err(|e| Ok(e.into()))?;
+            .expect("reopen_db_locked guarantees open Database handle");
+        let write_txn = db.begin_write()?;
         {
-            let mut meta_table = write_txn.open_table(META_TABLE).map_err(|e| Ok(e.into()))?;
-            meta_table
-                .insert(META_RECORD_KEY, encoded_meta.as_slice())
-                .map_err(|e| Ok(e.into()))?;
+            let mut meta_table = write_txn.open_table(META_TABLE)?;
+            meta_table.insert(META_RECORD_KEY, encoded_meta.as_slice())?;
             if let Some(player_bytes) = encoded_player.as_deref() {
-                let mut player_table = write_txn
-                    .open_table(PLAYER_STATE_TABLE)
-                    .map_err(|e| Ok(e.into()))?;
-                player_table
-                    .insert(PLAYER_STATE_KEY, player_bytes)
-                    .map_err(|e| Ok(e.into()))?;
+                let mut player_table = write_txn.open_table(PLAYER_STATE_TABLE)?;
+                player_table.insert(PLAYER_STATE_KEY, player_bytes)?;
             }
-            if !cp.chunks.is_empty() {
-                let mut chunks_table = write_txn
-                    .open_table(CHUNK_DIFFS_TABLE)
-                    .map_err(|e| Ok(e.into()))?;
-                let mut scratch = Vec::with_capacity(4096);
-                for (coord, chunk) in &cp.chunks {
-                    let key = encode_chunk_key(*coord);
-                    encode_chunk_record(&key, chunk, &mut scratch);
-                    chunks_table
-                        .insert(&key, scratch.as_slice())
-                        .map_err(|e| Ok(e.into()))?;
+            if !chunk_entries.is_empty() {
+                let mut chunks_table = write_txn.open_table(CHUNK_DIFFS_TABLE)?;
+                for &(key, start, end) in &chunk_entries {
+                    chunks_table.insert(&key, &chunk_buf[start..end])?;
                 }
             }
         }
-        write_txn.commit().map_err(|e| Ok(e.into()))?;
+        write_txn.commit()?;
         Ok(())
     })();
 
-    match commit_res {
-        Ok(()) => {}
-        Err(Ok(redb_err)) => {
-            let _ = fs::remove_file(&tmp_meta_path);
-            let fatal = is_redb_fatal(&redb_err);
-            let io_err = redb_err_to_io(redb_err);
-            if fatal {
-                ctx.latch_fatal(io_err.to_string());
-            } else {
-                ctx.record_transient_error(io_err.to_string());
+    if let Err(redb_err) = commit_res {
+        let corrupt = is_redb_schema_or_corrupt(&redb_err);
+        let drop_handle = is_redb_io_latch(&redb_err);
+        let io_err = redb_err_to_io(redb_err);
+        if corrupt {
+            ctx.latch_fatal(io_err.to_string());
+        } else {
+            // redb 5.0.0 在首次写盘 io::Error 后永久锁存 PreviousIo；立即丢弃旧句柄，后续操作透明重开恢复。
+            if drop_handle {
+                let _ = db_guard.take();
             }
-            return Err((coords, io_err));
-        }
-        Err(Err(io_err)) => {
-            let _ = fs::remove_file(&tmp_meta_path);
             ctx.record_transient_error(io_err.to_string());
-            return Err((coords, io_err));
         }
+        return Err((coords, io_err));
     }
 
     let db_bytes = fs::metadata(&ctx.db_path).map_or(0, |m| m.len());
@@ -960,15 +1096,15 @@ fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> Checkpoint
         }
         disk.db_bytes = db_bytes;
     }
-
-    if let Err(err) = replace_file(&tmp_meta_path, &ctx.dir.join(META_FILE)) {
-        let _ = fs::remove_file(&tmp_meta_path);
-        ctx.record_transient_error(err.to_string());
-        return Err((coords, err));
-    }
-
-    if let Ok(mut state) = ctx.shared.lock() {
+    if let Ok(mut state) = ctx.shared.lock()
+        && !ctx.fatal_atomic.load(Ordering::Acquire)
+        && state.fatal_error.is_none()
+    {
         state.last_save_error = None;
     }
+    drop(db_guard);
+
+    // 主库 commit() 已权威落盘：旁侧 world.meta 刷新仅最佳努力告警，绝不推翻或退回已提交坐标。
+    refresh_sidecar_meta_best_effort(&ctx.dir, &encoded_meta);
     Ok(coords)
 }

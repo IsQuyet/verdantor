@@ -434,6 +434,9 @@ impl WorldStreamer {
         target_chunks.dedup();
 
         let cold_bases = self.load_cold_bases_for_vdb(&target_chunks);
+        if let Some(reason) = self.storage_fatal_reason() {
+            return Err(reason);
+        }
         let (undo, modified_chunks) = self
             .residency
             .vdb_commit_edits_with_fallback(edits, &cold_bases);
@@ -473,6 +476,9 @@ impl WorldStreamer {
             .map(|e| [e.world.x, e.world.y, e.world.z])
             .collect();
         let cold_bases = self.load_cold_bases_for_vdb(&modified_coords);
+        if let Some(reason) = self.storage_fatal_reason() {
+            return Err(VdbUndoError::StorageFatal(reason));
+        }
         let modified_voxels = undo.entries().len();
         let modified_chunks = self
             .residency
