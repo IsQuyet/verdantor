@@ -294,24 +294,47 @@ impl WorldStreamer {
         self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
     }
 
+    /// 安装已加载的 `L0` 区块（先执行基线均匀脏块折叠，再按最新真实状态决定视觉驻留/供给留存并唤醒等待邻块）。
+    /// 若实际写入视觉 `chunks` 与 `light`，返回 `true`。
     pub(in crate::streamer) fn install_loaded_l0_chunk(
         &mut self,
         coord: ChunkCoord,
         data: Arc<ChunkData>,
         summary: ChunkLightSummary,
-    ) {
+    ) -> bool {
         self.maybe_fold_loaded_uniform_dirty(coord, &data);
+        self.install_loaded_l0_chunk_folded(coord, data, summary)
+    }
+
+    pub(in crate::streamer) fn install_loaded_l0_chunk_folded(
+        &mut self,
+        coord: ChunkCoord,
+        data: Arc<ChunkData>,
+        summary: ChunkLightSummary,
+    ) -> bool {
+        let target_if_desired = self
+            .lod_tree
+            .contains_l0(coord)
+            .then(|| self.desired_delivery_key(LodCoord::l0(coord)));
+        if matches!(target_if_desired, Some(DeliveryKey::L0Pruned { .. })) {
+            if self.supply_refcounts.contains_key(&coord)
+                && !self.vdb_present.contains(&coord)
+                && !self.chunks.contains_key(&coord)
+                && self.clean_uniform_baseline_chunk(coord).is_none()
+            {
+                self.l0_supply_chunks.insert(coord, data);
+            }
+            self.wake_waiting_l0_meshes_for_data(coord);
+            return false;
+        }
         self.insert_chunk(coord, data);
         if self.light.upsert_summary(coord, summary) {
             self.pending_light_dirty.push(coord);
         }
-        if self.lod_tree.contains_l0(coord) {
+        if let Some(target) = target_if_desired {
             let lod = LodCoord::l0(coord);
-            let target = self.desired_delivery_key(lod);
             match target {
-                DeliveryKey::L0Pruned { .. } => {
-                    return;
-                }
+                DeliveryKey::L0Pruned { .. } => unreachable!("已前置处理 L0Pruned"),
                 DeliveryKey::L0MacroShell { field_mode } => {
                     if !self.is_delivered_or_staged_matching(lod, target) {
                         if let Some(geom) = self.mesh_cache.get_l0_shell(coord, field_mode) {
@@ -326,7 +349,7 @@ impl WorldStreamer {
                         }
                     }
                     self.wake_waiting_l0_meshes_for_data(coord);
-                    return;
+                    return true;
                 }
                 DeliveryKey::L0Full { input_rev } => {
                     let expected = L0GeometryStamp::new(input_rev);
@@ -371,6 +394,7 @@ impl WorldStreamer {
             }
         }
         self.wake_waiting_l0_meshes_for_data(coord);
+        true
     }
 
     #[inline]

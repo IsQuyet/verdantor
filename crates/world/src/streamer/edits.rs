@@ -749,8 +749,7 @@ impl WorldStreamer {
             Ok(data) => {
                 let summary = ChunkLightSummary::extract(&data, &self.content);
                 let needs_sky_roof = !summary.is_all_opaque();
-                self.install_loaded_l0_chunk(coord, data, summary);
-                needs_sky_roof
+                self.install_loaded_l0_chunk(coord, data, summary) && needs_sky_roof
             }
             Err(reason) => {
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason);

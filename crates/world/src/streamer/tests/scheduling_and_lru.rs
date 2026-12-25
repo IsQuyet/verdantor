@@ -3593,31 +3593,46 @@ fn cold_loaded_uniform_dirty_fold_reconciles_far_field_coarse_and_l0_keys() {
     streamer.update_view(view);
     let _ = wait_idle(&mut streamer);
 
-    // 1. 选取远场粗叶（Full 与 MacroShell 有差异）内一个基线均匀的 L0 区块。
-    let (far_lod, dirty_coarse_c, coarse_base_chunk) = streamer
+    // 1. 确定性挑选稳定处于粗叶区间的远场粗叶（已为 MaybeSurface，登记内部脏块不会改变其分类或触发拆分，
+    //    且区分 Full / MacroShell），并选择不触及同层邻块边带的基线均匀 L0 区块，消除 HashSet 遍历随机性。
+    let mut coarse_candidates: Vec<LodCoord> = streamer
         .lod_tree
         .desired()
         .iter()
         .copied()
         .filter(|&lod| {
-            lod.level > 0
+            lod.level >= 2
                 && !streamer.is_lod_in_near_field(lod)
+                && generator
+                    .classify_lod_node_in_mode(lod, shell_mode)
+                    .may_have_surface()
                 && generator.may_have_deep_caves_beyond_mouth(
                     lod,
                     crate::worldgen::DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
                 )
         })
+        .collect();
+    coarse_candidates
+        .sort_unstable_by_key(|lod| (lod.level, lod.coord.z, lod.coord.y, lod.coord.x));
+    let (far_lod, dirty_coarse_c, coarse_base_chunk) = coarse_candidates
+        .into_iter()
         .find_map(|lod| {
             let factor = 1_i64 << lod.level;
-            for dz in 0..factor {
-                for dy in 0..factor {
-                    for dx in 0..factor {
+            for dz in 1..(factor - 1) {
+                for dy in 1..(factor - 1) {
+                    for dx in 1..(factor - 1) {
                         let c = ChunkCoord::new(
                             lod.coord.x * factor + dx,
                             lod.coord.y * factor + dy,
                             lod.coord.z * factor + dz,
                         );
-                        if let Some(uni) = generator.classify_chunk_uniform(c) {
+                        let mut affects_sibling = false;
+                        crate::lod_overlay::for_each_affected_lod(c, MAX_LOD_LEVEL, |a| {
+                            if a.level == lod.level && a != lod {
+                                affects_sibling = true;
+                            }
+                        });
+                        if !affects_sibling && let Some(uni) = generator.classify_chunk_uniform(c) {
                             return Some((lod, c, Arc::new(ChunkData::uniform(uni))));
                         }
                     }
@@ -3625,7 +3640,7 @@ fn cold_loaded_uniform_dirty_fold_reconciles_far_field_coarse_and_l0_keys() {
             }
             None
         })
-        .expect("应存在包含基线均匀 L0 且区分 Full/MacroShell 的远场粗叶");
+        .expect("应存在稳定处于粗叶区间且包含内部基线均匀 L0 的远场粗叶");
 
     // 2. 单独验证远场 L0 邻居在关联历史脏块冷加载折叠后立即由 L0Full 重对账回 L0Pruned。
     let far_l0_c = ChunkCoord::new(6, -5, 0);
@@ -3761,6 +3776,197 @@ fn cold_loaded_uniform_dirty_fold_reconciles_far_field_coarse_and_l0_keys() {
             "锚点平移收敛后节点 {lod:?} 交付键必须严格对齐目标"
         );
     }
+    streamer.shutdown_discard();
+}
+
+#[test]
+fn gen_fold_to_l0_pruned_skips_chunks_and_light_and_wakes_waiting_physics_neighbor() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let shell_mode = TerrainFieldMode::default_macro_shell();
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 32, 2));
+    let view = view_params(
+        [8.0, 14.0, 8.0],
+        [1.0, 0.0, 0.0],
+        MAX_LOD_LEVEL,
+        LodQuality::High,
+        4,
+    );
+    streamer.update_view(view);
+    let _ = wait_idle(&mut streamer);
+
+    // 远场深岩 L0（MacroShell 判为 AlwaysSolid）作为残留历史脏块强制裂入 desired_l0，
+    // 紧邻的 phys_nb 作为物理保活块仅缺 pruned_c 一块数据。
+    let pruned_c = ChunkCoord::new(6, -5, 0);
+    let phys_nb = ChunkCoord::new(6, -5, 1);
+    assert!(!streamer.is_lod_in_near_field(LodCoord::l0(pruned_c)));
+    assert!(
+        generator
+            .classify_lod_node_in_mode(LodCoord::l0(pruned_c), shell_mode)
+            .is_solid()
+    );
+    let base_uni = generator
+        .classify_chunk_uniform(pruned_c)
+        .expect("cy = -5 深岩块必为基线均匀岩体");
+    let base_chunk = Arc::new(ChunkData::uniform(base_uni));
+
+    streamer.persisted_dirty.insert(pruned_c);
+    streamer.active_dirty_l0.insert(pruned_c);
+    streamer
+        .lod_overlay
+        .register_stored_coords(&[pruned_c], MAX_LOD_LEVEL);
+    streamer.reconcile_view_inner(view, true, false);
+    assert!(streamer.lod_tree.contains_l0(pruned_c));
+
+    // 仅给 phys_nb 的其余 26 个邻域槽位补齐数据，留下 pruned_c 作为唯一缺失供给。
+    for dz in -1_i64..=1 {
+        for dy in -1_i64..=1 {
+            for dx in -1_i64..=1 {
+                let nb = phys_nb.offset(dx, dy, dz).unwrap();
+                if nb == pruned_c || streamer.chunks.contains_key(&nb) {
+                    continue;
+                }
+                let data = Arc::new(generator.generate_chunk(nb));
+                streamer.l0_supply_chunks.insert(nb, data);
+            }
+        }
+    }
+    streamer.physics_l0_demand.insert(phys_nb, 1);
+    streamer.schedule_l0_mesh(phys_nb, true);
+    assert!(
+        streamer.needs_mesh.contains(&phys_nb) && !streamer.ready_mesh.contains(&phys_nb),
+        "前置条件：phys_nb 必须正在等待唯一缺失块 pruned_c"
+    );
+    assert!(streamer.supply_refcounts.contains_key(&pruned_c));
+    assert!(!streamer.chunks.contains_key(&pruned_c));
+
+    streamer.next_ticket += 1;
+    let ticket = streamer.next_ticket;
+    streamer.in_flight_gen.insert(pruned_c, ticket);
+    let summary = crate::lighting::ChunkLightSummary::extract(&base_chunk, &streamer.content);
+    streamer.handle_done(WorkerDone::Gen {
+        coord: pruned_c,
+        ticket,
+        data: base_chunk,
+        summary: Some(summary),
+    });
+
+    assert!(
+        !streamer.chunks.contains_key(&pruned_c),
+        "经 Gen 回包折叠为 L0Pruned 后绝不得写入视觉 chunks"
+    );
+    assert!(
+        streamer.light_sample_at(pruned_c, [0, 0, 0]).is_none(),
+        "经 Gen 回包折叠为 L0Pruned 后绝不得写入 light"
+    );
+    assert!(
+        streamer.ready_mesh.contains(&phys_nb) && !streamer.needs_mesh.contains(&phys_nb),
+        "pruned_c 折叠剪枝后仍必须唤醒等待其数据的物理保活邻块 phys_nb"
+    );
+
+    let _ = wait_idle(&mut streamer);
+    assert_eq!(
+        streamer.chunk_collision_readiness(phys_nb),
+        AabbCollisionReadiness::Ready
+    );
+    assert!(streamer.is_l0_pruned_visual(pruned_c));
+    assert!(!streamer.chunks.contains_key(&pruned_c));
+    assert!(streamer.light_sample_at(pruned_c, [0, 0, 0]).is_none());
+
+    streamer.release_l0_collision(phys_nb);
+    assert!(
+        !streamer.l0_supply_chunks.contains_key(&pruned_c)
+            && !streamer.supply_refcounts.contains_key(&pruned_c),
+        "物理保活释放后供给缓存与引用计数必须彻底回收"
+    );
+    streamer.shutdown_discard();
+}
+
+#[test]
+fn gen_supply_only_fold_releases_last_refcount_without_orphan_supply_chunk() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let shell_mode = TerrainFieldMode::default_macro_shell();
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 32, 2));
+    // High 质量 720p 45° FOV 下 L1 拆分半径约 193.1m；相机置于 x=-2.0, y=-144.0 时，
+    // L1(5,-5,0) [160..192m) 裂出 L0 inner_c=(11,-9,0)，而紧邻的 L1(6,-5,0) [192..224m)
+    // 距离 194m > 193.1m，即使含脏块也保持为未裂开 L1 叶子，使 outer_c=(12,-9,0) 天然处于 desired_l0 之外。
+    let view = view_params(
+        [-2.0, -144.0, 8.0],
+        [1.0, 0.0, 0.0],
+        MAX_LOD_LEVEL,
+        LodQuality::High,
+        4,
+    );
+    let inner_c = ChunkCoord::new(11, -9, 0);
+    let outer_c = ChunkCoord::new(12, -9, 0);
+    let base_uni = generator
+        .classify_chunk_uniform(outer_c)
+        .expect("outer_c 深岩块必为基线均匀岩体");
+    let base_chunk = Arc::new(ChunkData::uniform(base_uni));
+
+    streamer.persisted_dirty.insert(outer_c);
+    streamer.active_dirty_l0.insert(outer_c);
+    streamer
+        .lod_overlay
+        .register_stored_coords(&[outer_c], MAX_LOD_LEVEL);
+    streamer.reconcile_view_inner(view, true, false);
+
+    assert!(!streamer.is_lod_in_near_field(LodCoord::l0(inner_c)));
+    assert!(
+        generator
+            .classify_lod_node_in_mode(LodCoord::l0(inner_c), shell_mode)
+            .is_solid()
+    );
+    assert!(
+        streamer.lod_tree.contains_l0(inner_c),
+        "inner_c 应落入 L1 裂开后的 desired_l0()"
+    );
+    assert!(
+        !streamer.lod_tree.contains_l0(outer_c),
+        "outer_c 应位于未裂开 L1 叶子内（不在 desired_l0()）"
+    );
+    assert_eq!(
+        streamer.desired_delivery_key(LodCoord::l0(inner_c)),
+        DeliveryKey::L0Full {
+            input_rev: streamer.surface_input_rev(inner_c)
+        }
+    );
+
+    streamer.clear_pending_gen();
+    streamer.needs_mesh.clear();
+    streamer.ready_mesh.clear();
+    streamer.l0_mesh_closures.clear();
+    streamer.supply_refcounts.clear();
+    streamer.schedule_l0_mesh(inner_c, false);
+    assert_eq!(streamer.supply_refcounts.get(&outer_c), Some(&1));
+
+    // 纯供给 Gen 回包（summary = None）：折叠后 inner_c 转为 L0Pruned 并撤销对 outer_c 的最后一份引用。
+    streamer.next_ticket += 1;
+    let ticket = streamer.next_ticket;
+    streamer.in_flight_gen.insert(outer_c, ticket);
+    streamer.handle_done(WorkerDone::Gen {
+        coord: outer_c,
+        ticket,
+        data: base_chunk,
+        summary: None,
+    });
+
+    assert!(
+        !streamer.supply_refcounts.contains_key(&outer_c),
+        "纯供给折叠后应撤销 inner_c 的唯一供给引用"
+    );
+    assert!(
+        !streamer.l0_supply_chunks.contains_key(&outer_c),
+        "最后一份引用撤空后 l0_supply_chunks 绝不得残留无引用 outer_c"
+    );
+    assert!(!streamer.chunks.contains_key(&outer_c));
+    assert!(streamer.light_sample_at(outer_c, [0, 0, 0]).is_none());
+    let _ = wait_idle(&mut streamer);
+    assert_eq!(
+        streamer.delivered_key(LodCoord::l0(inner_c)),
+        Some(DeliveryKey::L0Pruned {
+            field_mode: shell_mode
+        })
+    );
     streamer.shutdown_discard();
 }
 

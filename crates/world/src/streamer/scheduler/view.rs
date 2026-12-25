@@ -395,6 +395,7 @@ impl WorldStreamer {
                             {
                                 self.l0_supply_chunks.insert(coord, supply);
                             }
+                            self.wake_waiting_l0_meshes_for_data(coord);
                             continue;
                         }
                     }

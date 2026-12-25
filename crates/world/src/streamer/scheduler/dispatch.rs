@@ -34,38 +34,43 @@ impl WorldStreamer {
                 self.in_flight_gen.remove(&coord);
                 self.priority_gen.remove(&coord);
 
-                let keep_visual = (self.lod_tree.contains_l0(coord)
+                let had_visual = (self.lod_tree.contains_l0(coord)
                     || self.hysteresis_l0.contains(&coord))
                     && !self.is_l0_deep_interior_pruned(coord);
-                let keep_supply = self.supply_refcounts.contains_key(&coord);
-                if !keep_visual && !keep_supply {
+                let had_supply = self.supply_refcounts.contains_key(&coord);
+                if !had_visual && !had_supply {
                     return;
                 }
 
                 // 防止在途旧基线生成结果覆写已在 VDB 权威目录生效的写入或撤销。
-                let (auth_data, auth_summary) = if self.vdb_present.contains(&coord) {
-                    let current = Arc::new(self.vdb.get_chunk32(coord));
-                    let fresh_summary =
-                        keep_visual.then(|| ChunkLightSummary::extract(&current, &self.content));
-                    (current, fresh_summary)
+                let (auth_data, vdb_override) = if self.vdb_present.contains(&coord) {
+                    (Arc::new(self.vdb.get_chunk32(coord)), true)
                 } else {
-                    let s = if keep_visual {
-                        summary.or_else(|| Some(ChunkLightSummary::extract(&data, &self.content)))
-                    } else {
-                        None
-                    };
-                    (data, s)
+                    (data, false)
                 };
 
+                // 先执行基线均匀脏块折叠，再基于折叠后的最新真实状态判定视觉驻留与供给留存。
+                self.maybe_fold_loaded_uniform_dirty(coord, &auth_data);
+                let keep_visual = (self.lod_tree.contains_l0(coord)
+                    || self.hysteresis_l0.contains(&coord))
+                    && !self.is_l0_deep_interior_pruned(coord);
+                let keep_supply = self.supply_refcounts.contains_key(&coord);
+
                 if keep_visual {
-                    self.install_loaded_l0_chunk(
-                        coord,
-                        auth_data,
-                        auth_summary.expect("视觉驻留块必具光照摘要"),
-                    );
+                    let auth_summary = if vdb_override {
+                        ChunkLightSummary::extract(&auth_data, &self.content)
+                    } else {
+                        summary.unwrap_or_else(|| {
+                            ChunkLightSummary::extract(&auth_data, &self.content)
+                        })
+                    };
+                    let _ = self.install_loaded_l0_chunk_folded(coord, auth_data, auth_summary);
                 } else {
-                    self.maybe_fold_loaded_uniform_dirty(coord, &auth_data);
-                    if !self.vdb_present.contains(&coord) && !self.chunks.contains_key(&coord) {
+                    if keep_supply
+                        && !self.vdb_present.contains(&coord)
+                        && !self.chunks.contains_key(&coord)
+                        && self.clean_uniform_baseline_chunk(coord).is_none()
+                    {
                         self.l0_supply_chunks.insert(coord, auth_data);
                     }
                     self.wake_waiting_l0_meshes_for_data(coord);
