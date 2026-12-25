@@ -659,6 +659,7 @@ mod tests {
 
     use super::*;
     use crate::camera::{CameraPlugin, FlyCamera, ViewConfig};
+    use crate::data_paths::LocalDataPaths;
     use crate::dock_ui::{
         DockRoot, DockUiPlugin, ItemContextAction, ItemContextButton, ItemContextOverlay,
     };
@@ -669,7 +670,7 @@ mod tests {
     use crate::menu::MenuPlugin;
     use crate::persist::PersistExitPlugin;
     use crate::player::{ColliderHoldState, MoveMode, PlayerPlugin, PlayerState};
-    use crate::title::{BaseContentRegistry, SavesRoot, TitleAction, TitleButton, TitlePlugin};
+    use crate::title::{BaseContentRegistry, TitleAction, TitleButton, TitlePlugin};
     use crate::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
 
     struct TempSaves(PathBuf);
@@ -717,7 +718,7 @@ mod tests {
             })
             .insert_resource(CameraState::new(true))
             .insert_resource(PauseMenuState::for_mode(GameMode::Title))
-            .insert_resource(SavesRoot(saves))
+            .insert_resource(LocalDataPaths::from_root(saves))
             .insert_resource(BaseContentRegistry::default());
 
         app.world_mut().spawn((

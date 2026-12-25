@@ -1103,13 +1103,14 @@ mod tests {
 
     use super::*;
     use crate::camera::{CameraPlugin, ViewConfig};
+    use crate::data_paths::LocalDataPaths;
     use crate::editing::EditingPlugin;
     use crate::hud::HudPlugin;
     use crate::material::{SharedTerrainMaterial, TerrainMaterial};
     use crate::menu::{GameMode, MenuAction, MenuButton, MenuPlugin};
     use crate::persist::PersistExitPlugin;
     use crate::player::PlayerPlugin;
-    use crate::title::{BaseContentRegistry, SavesRoot, TitleAction, TitlePlugin};
+    use crate::title::{BaseContentRegistry, TitleAction, TitlePlugin};
     use crate::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
 
     struct TempSaves(PathBuf);
@@ -1157,7 +1158,7 @@ mod tests {
             })
             .insert_resource(CameraState::new(true))
             .insert_resource(PauseMenuState::for_mode(GameMode::Title))
-            .insert_resource(SavesRoot(saves))
+            .insert_resource(LocalDataPaths::from_root(saves))
             .insert_resource(BaseContentRegistry::default());
 
         app.world_mut().spawn((
@@ -1620,8 +1621,9 @@ mod tests {
             0
         );
         let reg = Arc::clone(&app.world().resource::<BaseContentRegistry>().0);
-        assert!(!saves.0.join("world-1").join("player.toml").exists());
-        let saved_a = WorldStorage::read_player_profile(saves.0.join("world-1"), &reg).unwrap();
+        let saves_dir = LocalDataPaths::from_root(saves.0.clone()).saves_dir();
+        assert!(!saves_dir.join("world-1").join("player.toml").exists());
+        let saved_a = WorldStorage::read_player_profile(saves_dir.join("world-1"), &reg).unwrap();
         assert_eq!(saved_a.inventory.instances().len(), 1);
         assert_eq!(
             (

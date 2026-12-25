@@ -331,7 +331,7 @@ fn diagnostic_snapshot_serializes_clean_toml_and_writes_to_disk() {
             storage_pending_dirty: 0,
         },
     };
-    let path = write_diagnostic_snapshot(dir.path(), "diag-1700000000000-s0001.toml", &snap)
+    let path = write_diagnostic_snapshot(&dir.diag_dir(), "diag-1700000000000-s0001.toml", &snap)
         .expect("write snapshot");
     let text = fs::read_to_string(&path).expect("read snapshot");
     assert!(text.contains("[hardware]"));

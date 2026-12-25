@@ -762,7 +762,9 @@ fn auto_freeze_skips_only_one_boundary_frame_after_unpause_and_focus_regain_whil
     step_synthetic_frame(&mut app, 25_000);
     assert_eq!(app.world().resource::<FrameDiagnostics>().total_spikes(), 1);
 
-    // 4. 未挂载 SavesRoot 的无头测试环境（如 bench 单元测试）遇 >=100ms 停顿时不得触发落盘或污染 ./saves。
+    // 4. 未挂载 LocalDataPaths 的无头测试环境（如 bench 单元测试）：
+    //    遇 >=100ms 停顿不触发自动冻结；手动 F10 / F9 停止 / F9 满容均跳过写盘且绝不回退 ./saves。
+    let saves_existed_before = Path::new("saves").exists();
     let mut headless_app = build_plugin_diag_app(
         None,
         Arc::new(crate::world_sync::RenderTelemetry::default()),
@@ -776,7 +778,61 @@ fn auto_freeze_skips_only_one_boundary_frame_after_unpause_and_focus_regain_whil
             .world()
             .resource::<FrameDiagnostics>()
             .has_active_freeze_capture(),
-        "auto-freeze must stay disabled when SavesRoot is not mounted"
+        "auto-freeze must stay disabled when LocalDataPaths is not mounted"
+    );
+
+    press_key_synthetic(&mut headless_app, KeyCode::F10, 5_000);
+    {
+        let now = headless_app.world().resource::<Time<Real>>().elapsed();
+        let toast = headless_app
+            .world()
+            .resource::<FrameDiagnostics>()
+            .active_toast(now)
+            .expect("F10 without LocalDataPaths must report skipped toast");
+        assert!(toast.contains("not configured"), "toast={toast}");
+    }
+
+    press_key_synthetic(&mut headless_app, KeyCode::F9, 5_000);
+    assert!(
+        headless_app
+            .world()
+            .resource::<FrameDiagnostics>()
+            .is_recording_trace()
+    );
+    press_key_synthetic(&mut headless_app, KeyCode::F9, 5_000);
+    {
+        let diag = headless_app.world().resource::<FrameDiagnostics>();
+        assert!(!diag.is_recording_trace());
+        let now = headless_app.world().resource::<Time<Real>>().elapsed();
+        let toast = diag
+            .active_toast(now)
+            .expect("F9 stop without LocalDataPaths must report skipped toast");
+        assert!(toast.contains("not configured"), "toast={toast}");
+    }
+
+    // 模拟 F9 满容触发自动落盘路径，同样必须跳过且不创建 ./saves。
+    {
+        let now = headless_app.world().resource::<Time<Real>>().elapsed();
+        let mut diag = headless_app.world_mut().resource_mut::<FrameDiagnostics>();
+        diag.start_trace(now);
+        diag.trace_rows
+            .resize(TRACE_MAX_SAMPLES, TraceRow::default());
+    }
+    step_synthetic_frame(&mut headless_app, 5_000);
+    {
+        let diag = headless_app.world().resource::<FrameDiagnostics>();
+        assert!(!diag.is_recording_trace());
+        assert!(diag.trace_rows.is_empty());
+        let now = headless_app.world().resource::<Time<Real>>().elapsed();
+        let toast = diag
+            .active_toast(now)
+            .expect("F9 auto-flush without LocalDataPaths must report skipped toast");
+        assert!(toast.contains("not configured"), "toast={toast}");
+    }
+    assert_eq!(
+        Path::new("saves").exists(),
+        saves_existed_before,
+        "headless diagnostics without LocalDataPaths must never create ./saves"
     );
 }
 

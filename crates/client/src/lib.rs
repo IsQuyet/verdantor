@@ -1,5 +1,6 @@
 mod bench;
 mod camera;
+mod data_paths;
 mod day_night;
 mod diagnostics;
 mod dock_ui;
@@ -20,7 +21,7 @@ mod world_sync;
 
 use std::env;
 use std::num::NonZero;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -30,10 +31,7 @@ use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy::winit::WinitSettings;
 use bevy_framepace::{FramepacePlugin, FramepaceSettings, Limiter};
-use world::{
-    ContentRegistry, LodQuality, MAX_LOD_LEVEL, ThreadBudget, active_thread_budget,
-    parse_seed_input,
-};
+use world::{LodQuality, MAX_LOD_LEVEL, ThreadBudget, active_thread_budget, parse_seed_input};
 
 use crate::bench::{
     BenchConfig, BenchOutcome, BenchPlugin, BenchStage, BenchSuite, RunnerIdentity,
@@ -43,6 +41,7 @@ use crate::bench::{
 use crate::camera::{
     CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
 };
+use crate::data_paths::{LocalDataPaths, load_base_content};
 use crate::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use crate::diagnostics::{
     DiagnosticsPlugin, ReproPose, default_world_seed, install_panic_diagnostic_hook,
@@ -64,7 +63,7 @@ use crate::settings::{
     UserSettings, parse_anti_aliasing_arg, parse_max_fps_arg, parse_render_scale_arg,
     parse_resolution_arg,
 };
-use crate::title::{BaseContentRegistry, SavesRoot, TitlePlugin};
+use crate::title::{BaseContentRegistry, TitlePlugin};
 use crate::world_sync::{InitialWorldSeed, SharedRenderTelemetry, WorldSyncPlugin, WorldSyncState};
 
 struct CliOptions {
@@ -85,7 +84,7 @@ struct CliOptions {
     bench_edit: bool,
     bench_persist: bool,
     bench_speed_mps: Option<f32>,
-    saves_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     pack_dir: Option<PathBuf>,
     texture_size: Option<u32>,
     no_hud: bool,
@@ -124,7 +123,7 @@ where
     let mut bench_edit = false;
     let mut bench_persist = false;
     let mut bench_speed_mps = None;
-    let mut saves_dir = None;
+    let mut data_dir = None;
     let mut pack_dir = None;
     let mut texture_size = None;
     let mut no_hud = false;
@@ -145,9 +144,9 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--saves-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene [--bench-suite <render|streaming|edit|persist|full> | --bench-stages <s1,s2,...>] [--bench-out <path>] [--bench-warmup-secs <sec>] [--bench-steady-secs <sec>] [--bench-timeout-secs <sec>] [--bench-expected-res <WxH>] [--bench-max-throughput] | --bench-edit | --bench-persist] [--speed <mps>]\n\
-                     --saves-dir <dir>         覆盖多世界存档根目录（默认 ./saves）\n\
-                     --pack <dir>              覆盖官方内容包目录（默认查找 ./packs/core，不存在则回退内嵌核心包）\n\
+                     用法: verdantor [--data-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene [--bench-suite <render|streaming|edit|persist|full> | --bench-stages <s1,s2,...>] [--bench-out <path>] [--bench-warmup-secs <sec>] [--bench-steady-secs <sec>] [--bench-timeout-secs <sec>] [--bench-expected-res <WxH>] [--bench-max-throughput] | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     --data-dir <dir>          覆盖本地游戏数据根目录（优先于 VERDANTOR_DATA_DIR；默认使用系统标准应用数据目录）\n\
+                     --pack <dir>              覆盖官方内容包目录（默认按可执行文件位置探测 packs/core，缺失则告警并回退内嵌核心包）\n\
                      --texture-size <px>       覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
                      --radius <chunks>         基础视距半径（根网格半径，默认 8；L0-L4 有效半径 2048m）\n\
                      --lod-max <0..=4>         最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
@@ -175,11 +174,14 @@ where
                 );
                 return Ok(None);
             }
-            "--saves-dir" => {
+            "--data-dir" => {
                 let Some(val) = args.next() else {
-                    return Err("--saves-dir 缺少目录路径参数".to_owned());
+                    return Err("--data-dir 缺少目录路径参数".to_owned());
                 };
-                saves_dir = Some(PathBuf::from(val.as_ref()));
+                if val.as_ref().trim().is_empty() {
+                    return Err("--data-dir 不能为空或纯空白路径".to_owned());
+                }
+                data_dir = Some(PathBuf::from(val.as_ref()));
             }
             "--pack" => {
                 let Some(val) = args.next() else {
@@ -477,7 +479,7 @@ where
         bench_edit,
         bench_persist,
         bench_speed_mps,
-        saves_dir,
+        data_dir,
         pack_dir,
         texture_size,
         no_hud,
@@ -529,14 +531,6 @@ fn parse_cli_seed_arg(raw: &str) -> Result<u64, String> {
             .map_err(|e| format!("--seed 十六进制参数 '{raw}' 无效: {e}"));
     }
     Ok(parse_seed_input(trimmed))
-}
-
-fn load_base_content(pack_dir: Option<&Path>) -> Result<ContentRegistry, String> {
-    match pack_dir {
-        Some(dir) => ContentRegistry::load_from_dir(dir),
-        None if Path::new("packs/core").is_dir() => ContentRegistry::load_from_dir("packs/core"),
-        None => Ok(ContentRegistry::builtin_core().clone()),
-    }
 }
 
 #[inline]
@@ -703,8 +697,8 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let base_registry = match load_base_content(opts.pack_dir.as_deref()) {
-        Ok(reg) => reg,
+    let (base_registry, content_warning) = match load_base_content(opts.pack_dir.as_deref()) {
+        Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::FAILURE;
@@ -715,13 +709,20 @@ pub fn run() -> ExitCode {
     let bench_plan = resolve_bench_plan(&opts);
     let is_bench = bench_plan.is_some();
     let is_repro = !is_bench && (opts.repro_pose.is_some() || opts.seed.is_some());
-    let saves_root = opts
-        .saves_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("saves"));
-    install_panic_diagnostic_hook(&saves_root);
+    let data_paths = match LocalDataPaths::resolve_for_startup(is_bench, opts.data_dir.as_deref()) {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    install_panic_diagnostic_hook(data_paths.as_ref());
 
-    let mut settings_warnings = Vec::new();
+    let mut startup_warnings = Vec::new();
+    if let Some(msg) = content_warning {
+        eprintln!("verdantor: warning: {msg}");
+        startup_warnings.push(msg);
+    }
     let (
         interactive_settings,
         lod_max,
@@ -774,12 +775,17 @@ pub fn run() -> ExitCode {
             cam_state,
         )
     } else {
-        // --bench-* 分支绝不触碰 settings.toml；仅交互模式按 CLI > settings.toml > 默认 优先级加载。
-        let (disk, warnings) = UserSettings::load_or_default_with_warnings(&saves_root);
+        // --bench-* 分支绝不触碰 settings.toml 与玩家默认 OS 应用数据目录；仅交互模式按 CLI > settings.toml > 默认 优先级加载。
+        let interactive_data_paths = data_paths
+            .as_ref()
+            .expect("交互模式启动前已完成 LocalDataPaths 解析与校验");
+        let (disk, warnings) = UserSettings::load_or_default_from_path_with_warnings(
+            &interactive_data_paths.settings_path(),
+        );
         for msg in &warnings {
             eprintln!("verdantor: warning: {msg}");
         }
-        settings_warnings = warnings;
+        startup_warnings.extend(warnings);
         let resolved = resolve_interactive_startup(&opts, &disk);
         let mut cam_state = if let Some(pose) = opts.repro_pose {
             CameraState::from_pose(true, pose.pos, pose.yaw, pose.pitch)
@@ -858,7 +864,7 @@ pub fn run() -> ExitCode {
     .insert_resource(RenderScalePresenter::new(render_scale).with_anti_aliasing(anti_aliasing))
     .insert_resource(initial_time);
     // LogPlugin 在 DefaultPlugins::build 中完成全局 tracing 订阅者初始化，此处同步写入日志系统。
-    for msg in &settings_warnings {
+    for msg in &startup_warnings {
         warn!("{msg}");
     }
     let initial_player = if let Some(pose) = opts.repro_pose {
@@ -883,7 +889,6 @@ pub fn run() -> ExitCode {
             ..default()
         })
         .insert_resource(BaseContentRegistry(Arc::new(base_registry.clone())))
-        .insert_resource(SavesRoot(saves_root.clone()))
         .insert_resource(view_config)
         .insert_resource(cam_state)
         .insert_resource(initial_player)
@@ -912,6 +917,10 @@ pub fn run() -> ExitCode {
             DayNightPlugin,
         ));
 
+    if let Some(paths) = data_paths.clone() {
+        app.insert_resource(paths);
+    }
+
     if is_bench {
         app.world()
             .resource::<SharedRenderTelemetry>()
@@ -928,12 +937,13 @@ pub fn run() -> ExitCode {
         let mut menu_state = PauseMenuState::for_mode(initial_mode);
         menu_state.bg_mode = effective_settings.menu_bg_mode;
         menu_state.sensitivity_scale = effective_settings.sensitivity_scale;
+        let interactive_data_paths = data_paths.expect("交互模式必已解析 LocalDataPaths");
         app.insert_resource(menu_state).add_plugins((
             SettingsPlugin {
                 initial: effective_settings,
                 persisted: Some(persisted_settings),
                 cli_overrides,
-                saves_root,
+                data_paths: interactive_data_paths,
             },
             MenuPlugin,
             TitlePlugin,
@@ -1040,6 +1050,7 @@ fn resolve_scene_bench_exit_code(app_exit: ExitCode, outcome: Option<&BenchOutco
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
     use bevy::winit::UpdateMode;
@@ -1087,18 +1098,21 @@ mod tests {
         let with_pack = parse_args_from([
             "--pack",
             "custom_pack",
-            "--saves-dir",
-            "custom_saves",
+            "--data-dir",
+            "custom_data",
             "--texture-size",
             "512",
         ])
         .unwrap()
         .unwrap();
         assert_eq!(with_pack.pack_dir, Some(PathBuf::from("custom_pack")));
-        assert_eq!(with_pack.saves_dir, Some(PathBuf::from("custom_saves")));
+        assert_eq!(with_pack.data_dir, Some(PathBuf::from("custom_data")));
         assert_eq!(with_pack.texture_size, Some(512));
         assert!(parse_args_from(["--pack"]).is_err());
-        assert!(parse_args_from(["--saves-dir"]).is_err());
+        assert!(parse_args_from(["--data-dir"]).is_err());
+        assert!(parse_args_from(["--data-dir", ""]).is_err());
+        assert!(parse_args_from(["--data-dir", "   "]).is_err());
+        assert!(parse_args_from(["--saves-dir", "legacy_saves"]).is_err());
         assert!(parse_args_from(["--texture-size"]).is_err());
         assert!(parse_args_from(["--texture-size", "0"]).is_err());
         assert!(parse_args_from(["--world", "saves/w1"]).is_err());
@@ -1754,11 +1768,11 @@ mod tests {
     }
 
     #[test]
-    fn scene_bench_default_output_is_decoupled_from_saves_dir() {
-        let opts = parse_args_from(["--bench-scene", "--saves-dir", "custom_saves_root"])
+    fn scene_bench_default_output_is_decoupled_from_data_dir() {
+        let opts = parse_args_from(["--bench-scene", "--data-dir", "custom_data_root"])
             .unwrap()
             .unwrap();
-        assert_eq!(opts.saves_dir, Some(PathBuf::from("custom_saves_root")));
+        assert_eq!(opts.data_dir, Some(PathBuf::from("custom_data_root")));
         assert_eq!(opts.bench_out, None);
 
         let (suite_label, stages) = resolve_bench_plan(&opts).expect("bench plan");
@@ -1775,7 +1789,7 @@ mod tests {
                 .is_some_and(|p| p.ends_with(Path::new(".local").join("benchmarks")))
         );
         assert!(!resolved.components().any(|c| {
-            c.as_os_str() == std::ffi::OsStr::new("custom_saves_root")
+            c.as_os_str() == std::ffi::OsStr::new("custom_data_root")
                 || c.as_os_str() == std::ffi::OsStr::new("saves")
         }));
     }

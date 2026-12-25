@@ -26,7 +26,7 @@ impl TempDiagDir {
 
     pub(super) fn freeze_dir(&self) -> PathBuf {
         let expected = self.0.join("diagnostics").join("auto-freeze");
-        assert_eq!(auto_freeze_dir(&self.0), expected);
+        assert_eq!(auto_freeze_dir(&self.diag_dir()), expected);
         expected
     }
 
@@ -92,7 +92,7 @@ pub(super) fn dummy_spike(frame_index: u64, frame_ms: f32) -> SpikeEvent {
 
 /// 搭建最小诊断 `App`（仅挂载 `sample_frame_diagnostics` + `handle_debug_hotkeys`，不启用完整 `DiagnosticsPlugin`）。
 pub(super) fn build_minimal_diag_app(
-    saves_root: &Path,
+    data_root: &Path,
     sync: WorldSyncState,
     telemetry: Arc<crate::world_sync::RenderTelemetry>,
 ) -> App {
@@ -105,7 +105,7 @@ pub(super) fn build_minimal_diag_app(
         .insert_resource(CameraState::new(false))
         .insert_resource(sync)
         .insert_resource(SharedRenderTelemetry(telemetry))
-        .insert_resource(SavesRoot(saves_root.to_path_buf()))
+        .insert_resource(LocalDataPaths::from_root(data_root.to_path_buf()))
         .init_resource::<FrameDiagnostics>()
         .init_resource::<DebugViewMode>()
         .add_systems(
@@ -115,9 +115,9 @@ pub(super) fn build_minimal_diag_app(
     app
 }
 
-/// 搭建完整 `DiagnosticsPlugin` 测试 `App`（可选择是否挂载 `SavesRoot` 与 `PauseMenuState`）。
+/// 搭建完整 `DiagnosticsPlugin` 测试 `App`（可选择是否挂载 `LocalDataPaths` 与 `PauseMenuState`）。
 pub(super) fn build_plugin_diag_app(
-    saves_root: Option<&Path>,
+    data_root: Option<&Path>,
     telemetry: Arc<crate::world_sync::RenderTelemetry>,
     with_menu: bool,
     world_label: Option<(&str, u64)>,
@@ -136,8 +136,8 @@ pub(super) fn build_plugin_diag_app(
         .insert_resource(sync)
         .insert_resource(SharedRenderTelemetry(telemetry))
         .add_plugins(DiagnosticsPlugin);
-    if let Some(dir) = saves_root {
-        app.insert_resource(SavesRoot(dir.to_path_buf()));
+    if let Some(dir) = data_root {
+        app.insert_resource(LocalDataPaths::from_root(dir.to_path_buf()));
     }
     if with_menu {
         app.insert_resource(PauseMenuState::for_mode(GameMode::Playing));

@@ -13,15 +13,15 @@ use super::{
     AUTO_COALESCED_MAX_EVENTS, AUTO_FREEZE_SUBDIR, AUTO_RENDER_ACK_WAIT_FRAMES,
     AUTO_RENDER_ACK_WAIT_MS, AUTO_SHUTDOWN_DRAIN_TIMEOUT, AutoFreezeLimits, CaptureSection,
     CoalescedStallSummary, DebugViewMode, DiagnosticSnapshot, DiagnosticSources, ExportStamp,
-    FrameDiagnostics, FreezeSeverity, TraceRow, allocate_unique_export_stamp,
-    build_diagnostic_snapshot, diagnostics_dir, format_csv_rows,
+    FrameDiagnostics, FreezeSeverity, LocalDataPaths, TraceRow, allocate_unique_export_stamp,
+    build_diagnostic_snapshot, format_csv_rows,
 };
 
 pub(super) struct ActiveFreezeCapture {
     pub(super) stamp: ExportStamp,
     pub(super) severity: FreezeSeverity,
     pub(super) world_epoch: u64,
-    pub(super) saves_root: PathBuf,
+    pub(super) diag_dir: PathBuf,
     pub(super) pre_rows: Vec<TraceRow>,
     pub(super) event_row: TraceRow,
     pub(super) post_rows: Vec<TraceRow>,
@@ -34,7 +34,7 @@ pub(super) struct ActiveFreezeCapture {
 }
 
 pub(super) struct FreezeWriteJob {
-    saves_root: PathBuf,
+    diag_dir: PathBuf,
     toml_name: String,
     csv_name: String,
     severity: FreezeSeverity,
@@ -270,8 +270,8 @@ enum FreezeWriteOutcome {
 }
 
 #[inline]
-pub(super) fn auto_freeze_dir(saves_root: &Path) -> PathBuf {
-    diagnostics_dir(saves_root).join(AUTO_FREEZE_SUBDIR)
+pub(super) fn auto_freeze_dir(diag_dir: &Path) -> PathBuf {
+    diag_dir.join(AUTO_FREEZE_SUBDIR)
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -334,7 +334,7 @@ pub(super) fn ensure_safe_auto_freeze_dir(dir: &Path) -> Result<(), String> {
 }
 
 fn execute_freeze_write_job(job: FreezeWriteJob) -> FreezeWriteOutcome {
-    let dir = auto_freeze_dir(&job.saves_root);
+    let dir = auto_freeze_dir(&job.diag_dir);
     if let Err(err) = ensure_safe_auto_freeze_dir(&dir) {
         return FreezeWriteOutcome::Failed(err);
     }
@@ -470,7 +470,7 @@ impl FrameDiagnostics {
         cap.snapshot.perf.gpu_pass_ms = cap.event_row.gpu_pass_ms;
 
         let job = FreezeWriteJob {
-            saves_root: cap.saves_root,
+            diag_dir: cap.diag_dir,
             toml_name,
             csv_name,
             severity: cap.severity,
@@ -840,7 +840,11 @@ pub(super) fn step_auto_freeze_capture(
     let Some(severity) = FreezeSeverity::from_frame_ms(event_row.frame_ms) else {
         return;
     };
-    let Some(saves_root) = sources.saves_root.as_deref().map(|r| r.0.clone()) else {
+    let Some(diag_dir) = sources
+        .data_paths
+        .as_deref()
+        .map(LocalDataPaths::diagnostics_dir)
+    else {
         return;
     };
     if !diag.admit_burst_window(event_row.mono_ms, severity) {
@@ -849,7 +853,7 @@ pub(super) fn step_auto_freeze_capture(
 
     let (pre_rows, pre_covered_ms, pre_gap_reason) = diag.snapshot_pre_history_for_event(event_row);
     let suffix = format!("-{}.toml", severity.file_code());
-    let freeze_dir = auto_freeze_dir(&saves_root);
+    let freeze_dir = auto_freeze_dir(&diag_dir);
     let stamp = allocate_unique_export_stamp(&freeze_dir, "freeze", &suffix);
     let stem = format!("freeze-{}-{}", stamp.tag(), severity.file_code());
     let event_id = format!("freeze-{}", stamp.tag());
@@ -895,7 +899,7 @@ pub(super) fn step_auto_freeze_capture(
         stamp,
         severity,
         world_epoch: event_row.world_epoch,
-        saves_root,
+        diag_dir,
         pre_rows,
         event_row,
         post_rows: Vec::with_capacity(diag.auto_limits.post_max_rows.min(256)),

@@ -1659,6 +1659,7 @@ mod tests {
 
     use super::*;
     use crate::camera::{CameraPlugin, FlyCamera, ViewConfig};
+    use crate::data_paths::LocalDataPaths;
     use crate::editing::EditingPlugin;
     use crate::hud::HudPlugin;
     use crate::inventory_ui::{InventoryOverlay, InventoryUiPlugin};
@@ -1666,7 +1667,7 @@ mod tests {
     use crate::menu::{GameMode, MenuAction, MenuButton, MenuPlugin};
     use crate::persist::PersistExitPlugin;
     use crate::player::{ColliderHoldState, MoveMode, PlayerPlugin, PlayerState};
-    use crate::title::{BaseContentRegistry, SavesRoot, TitleAction, TitleButton, TitlePlugin};
+    use crate::title::{BaseContentRegistry, TitleAction, TitleButton, TitlePlugin};
     use crate::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
 
     struct TempSaves(PathBuf);
@@ -1714,7 +1715,7 @@ mod tests {
             })
             .insert_resource(CameraState::new(true))
             .insert_resource(PauseMenuState::for_mode(GameMode::Title))
-            .insert_resource(SavesRoot(saves))
+            .insert_resource(LocalDataPaths::from_root(saves))
             .insert_resource(BaseContentRegistry::default());
 
         app.world_mut().spawn((
@@ -2167,8 +2168,9 @@ mod tests {
         press_key(&mut app, KeyCode::Escape);
         click_title_or_menu(&mut app, None, Some(MenuAction::SaveAndTitle));
         let reg = Arc::clone(&app.world().resource::<BaseContentRegistry>().0);
-        assert!(!saves.0.join("world-1").join("player.toml").exists());
-        let saved = WorldStorage::read_player_profile(saves.0.join("world-1"), &reg).unwrap();
+        let saves_dir = LocalDataPaths::from_root(saves.0.clone()).saves_dir();
+        assert!(!saves_dir.join("world-1").join("player.toml").exists());
+        let saved = WorldStorage::read_player_profile(saves_dir.join("world-1"), &reg).unwrap();
         assert_eq!(saved.dock.active_slot(), 1);
         assert_eq!(
             saved.dock.entry(0).unwrap().context,

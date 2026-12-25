@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(windows)]
 use std::thread;
 use std::time::Duration;
@@ -21,9 +21,10 @@ use world::toml;
 use world::{LodQuality, MAX_LOD_LEVEL};
 
 use crate::camera::{CameraPostStartupSync, ClientStep, RenderScalePresenter, ViewConfig};
+use crate::data_paths::LocalDataPaths;
+pub use crate::data_paths::SETTINGS_FILE_NAME;
 use crate::menu::{MenuBgMode, MenuStep, PauseMenuState};
 
-pub const SETTINGS_FILE_NAME: &str = "settings.toml";
 const SETTINGS_TMP_FILE_NAME: &str = "settings.toml.tmp";
 
 pub const MIN_WINDOW_WIDTH: u32 = 320;
@@ -84,7 +85,7 @@ impl TimeMode {
     }
 }
 
-/// 客户端显示模式（持久化至 `<saves_root>/settings.toml`）。
+/// 客户端显示模式（持久化至 `<data_root>/settings.toml`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(crate = "world::serde", rename_all = "lowercase")]
 pub enum DisplayMode {
@@ -475,7 +476,7 @@ pub(crate) fn limiter_eq(a: &Limiter, b: &Limiter) -> bool {
     }
 }
 
-/// 跨世界全局用户设置（持久化至 `<saves_root>/settings.toml`，加载时自动限幅）。
+/// 跨世界全局用户设置（持久化至 `<data_root>/settings.toml`，加载时自动限幅）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "world::serde", default)]
 pub struct UserSettings {
@@ -598,11 +599,10 @@ impl UserSettings {
         settings
     }
 
-    /// 从 `<saves_root>/settings.toml` 读取设置并返回告警列表（文件缺失视为首次启动，不产生告警）。
+    /// 从指定 `settings.toml` 文件路径读取设置并返回告警列表（文件缺失视为首次启动，不产生告警）。
     #[must_use]
-    pub fn load_or_default_with_warnings(saves_root: &Path) -> (Self, Vec<String>) {
-        let path = saves_root.join(SETTINGS_FILE_NAME);
-        match fs::read_to_string(&path) {
+    pub fn load_or_default_from_path_with_warnings(path: &Path) -> (Self, Vec<String>) {
+        match fs::read_to_string(path) {
             Ok(text) => Self::from_toml_str_with_warnings(&text),
             Err(err) if err.kind() == io::ErrorKind::NotFound => (Self::default(), Vec::new()),
             Err(err) => (
@@ -615,11 +615,18 @@ impl UserSettings {
         }
     }
 
-    /// 从 `<saves_root>/settings.toml` 读取设置；文件缺失或损坏时安全回退默认。
+    /// 从 `<data_root>/settings.toml` 读取设置并返回告警列表（文件缺失视为首次启动，不产生告警）。
     #[cfg(test)]
     #[must_use]
-    pub fn load_or_default(saves_root: &Path) -> Self {
-        let (settings, warnings) = Self::load_or_default_with_warnings(saves_root);
+    pub fn load_or_default_with_warnings(data_root: &Path) -> (Self, Vec<String>) {
+        Self::load_or_default_from_path_with_warnings(&data_root.join(SETTINGS_FILE_NAME))
+    }
+
+    /// 从 `<data_root>/settings.toml` 读取设置；文件缺失或损坏时安全回退默认。
+    #[cfg(test)]
+    #[must_use]
+    pub fn load_or_default(data_root: &Path) -> Self {
+        let (settings, warnings) = Self::load_or_default_with_warnings(data_root);
         for msg in &warnings {
             warn!("{msg}");
             eprintln!("verdantor: warning: {msg}");
@@ -627,29 +634,38 @@ impl UserSettings {
         settings
     }
 
-    /// 原子写入 `<saves_root>/settings.toml`（必要时自动创建父目录）。
-    pub fn save_to_dir(&self, saves_root: &Path) -> Result<(), String> {
-        fs::create_dir_all(saves_root).map_err(|e| {
+    /// 原子写入指定 `settings.toml` 文件路径（必要时自动创建父目录）。
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(SETTINGS_FILE_NAME);
+        let tmp_name = if file_name == SETTINGS_FILE_NAME {
+            SETTINGS_TMP_FILE_NAME.to_owned()
+        } else {
+            format!("{file_name}.tmp")
+        };
+        fs::create_dir_all(dir).map_err(|e| {
             format!(
                 "Failed to create settings directory '{}': {e}",
-                saves_root.display()
+                dir.display()
             )
         })?;
         let normalized = self.clone().clamped();
         let text = toml::to_string_pretty(&normalized)
-            .map_err(|e| format!("Failed to serialize {SETTINGS_FILE_NAME}: {e}"))?;
-        write_atomic_file(
-            saves_root,
-            SETTINGS_TMP_FILE_NAME,
-            SETTINGS_FILE_NAME,
-            text.as_bytes(),
-        )
-        .map_err(|e| {
-            format!(
-                "Failed to write '{}/{SETTINGS_FILE_NAME}': {e}",
-                saves_root.display()
-            )
-        })
+            .map_err(|e| format!("Failed to serialize {file_name}: {e}"))?;
+        write_atomic_file(dir, &tmp_name, file_name, text.as_bytes())
+            .map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+    }
+
+    /// 原子写入 `<data_root>/settings.toml`（必要时自动创建父目录）。
+    #[cfg(test)]
+    pub fn save_to_dir(&self, data_root: &Path) -> Result<(), String> {
+        self.save_to_path(&data_root.join(SETTINGS_FILE_NAME))
     }
 }
 
@@ -852,7 +868,7 @@ pub(crate) struct SettingsState {
     persisted: UserSettings,
     cli_overrides: CliOverrideFlags,
     pending_graphics_intents: Vec<GraphicsSettingIntent>,
-    pub(crate) saves_root: PathBuf,
+    pub(crate) data_paths: LocalDataPaths,
     pub(crate) startup_applied: bool,
     pending_windowed_restore: Option<((u32, u32), u8)>,
     last_observed_windowed_phys: Option<(u32, u32)>,
@@ -860,14 +876,14 @@ pub(crate) struct SettingsState {
 }
 
 impl SettingsState {
-    pub(crate) fn new(initial: UserSettings, saves_root: PathBuf) -> Self {
+    pub(crate) fn new(initial: UserSettings, data_paths: LocalDataPaths) -> Self {
         let clamped = initial.clamped();
         Self {
             settings: clamped.clone(),
             persisted: clamped,
             cli_overrides: CliOverrideFlags::default(),
             pending_graphics_intents: Vec::new(),
-            saves_root,
+            data_paths,
             startup_applied: false,
             pending_windowed_restore: None,
             last_observed_windowed_phys: None,
@@ -879,14 +895,14 @@ impl SettingsState {
         effective: UserSettings,
         persisted: UserSettings,
         cli_overrides: CliOverrideFlags,
-        saves_root: PathBuf,
+        data_paths: LocalDataPaths,
     ) -> Self {
         Self {
             settings: effective.clamped(),
             persisted: persisted.clamped(),
             cli_overrides,
             pending_graphics_intents: Vec::new(),
-            saves_root,
+            data_paths,
             startup_applied: false,
             pending_windowed_restore: None,
             last_observed_windowed_phys: None,
@@ -911,7 +927,10 @@ impl SettingsState {
     }
 
     pub(crate) fn save_quietly(&self) {
-        if let Err(err) = self.persisted.save_to_dir(&self.saves_root) {
+        if let Err(err) = self
+            .persisted
+            .save_to_path(&self.data_paths.settings_path())
+        {
             eprintln!("verdantor: {err}");
         }
     }
@@ -1045,7 +1064,7 @@ pub struct SettingsPlugin {
     pub initial: UserSettings,
     pub persisted: Option<UserSettings>,
     pub cli_overrides: CliOverrideFlags,
-    pub saves_root: PathBuf,
+    pub data_paths: LocalDataPaths,
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1114,9 +1133,9 @@ impl Plugin for SettingsPlugin {
                 self.initial.clone(),
                 persisted.clone(),
                 self.cli_overrides,
-                self.saves_root.clone(),
+                self.data_paths.clone(),
             ),
-            None => SettingsState::new(self.initial.clone(), self.saves_root.clone()),
+            None => SettingsState::new(self.initial.clone(), self.data_paths.clone()),
         };
         app.insert_resource(state)
             .add_systems(
@@ -1480,6 +1499,7 @@ fn replace_file(tmp: &Path, dst: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use bevy::window::WindowResolution;
@@ -1512,7 +1532,7 @@ mod tests {
     #[test]
     fn settings_toml_round_trip_partial_defaults_corrupt_fallback_and_clamping() {
         let dir = TempSettingsDir::new("roundtrip");
-        let missing_dir = dir.0.join("nested").join("saves");
+        let missing_dir = dir.0.join("nested").join("data");
         let defaults = UserSettings::load_or_default(&missing_dir);
         assert_eq!(defaults, UserSettings::default());
         assert_eq!(defaults.display_mode, DisplayMode::Borderless);
@@ -1673,7 +1693,7 @@ mod tests {
             UserSettings::default()
         );
 
-        // 顶层 settings.toml 必须被 world::list_worlds 安全忽略。
+        // 即使误放入 saves/ 目录，顶层 settings.toml 普通文件仍被 world::list_worlds 安全忽略。
         custom.save_to_dir(&missing_dir).unwrap();
         assert!(list_worlds(&missing_dir).is_empty());
     }
@@ -1785,7 +1805,7 @@ mod tests {
             initial,
             persisted: None,
             cli_overrides: CliOverrideFlags::default(),
-            saves_root: dir.0.clone(),
+            data_paths: LocalDataPaths::from_root(dir.0.clone()),
         });
 
         let mut win_res = WindowResolution::new(1280, 720);
@@ -1927,7 +1947,7 @@ mod tests {
             initial: UserSettings::default(),
             persisted: None,
             cli_overrides: CliOverrideFlags::default(),
-            saves_root: dir.0.clone(),
+            data_paths: LocalDataPaths::from_root(dir.0.clone()),
         });
 
         let monitor_entity = app
@@ -2061,7 +2081,7 @@ mod tests {
                 max_fps: true,
                 ..CliOverrideFlags::default()
             },
-            saves_root: dir.0.clone(),
+            data_paths: LocalDataPaths::from_root(dir.0.clone()),
         });
         app.update();
 
@@ -2164,7 +2184,7 @@ mod tests {
             initial: UserSettings::default(),
             persisted: None,
             cli_overrides: CliOverrideFlags::default(),
-            saves_root: dir.0.clone(),
+            data_paths: LocalDataPaths::from_root(dir.0.clone()),
         });
         app.add_plugins(FramepacePlugin);
         app.add_systems(

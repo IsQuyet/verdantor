@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::time::Duration;
 #[cfg(any(feature = "gpu-timing", test))]
 use std::time::Instant;
@@ -14,7 +13,7 @@ use super::{
     CRASH_CTX_SYNC_INTERVAL, DebugViewMode, DiagnosticSources, FrameContextTag, FrameDiagnostics,
     FrameRuntimeState, FrameTimingSample, GameMode, MainCpuFrameTimer, PrevFrameTelemetry,
     RENDER_CPU_RING_CAP, RenderCpuSample, TRACE_MAX_SAMPLES, flush_trace_to_disk,
-    format_repro_command, step_auto_freeze_capture,
+    format_repro_command, skip_trace_flush_without_data_paths, step_auto_freeze_capture,
 };
 
 #[cfg(any(feature = "gpu-timing", test))]
@@ -685,16 +684,16 @@ pub(super) fn sample_frame_diagnostics(
     );
 
     if diag.trace_recording && diag.trace_rows.len() >= TRACE_MAX_SAMPLES {
-        let saves_root = sources
-            .saves_root
-            .as_deref()
-            .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
         let cur_seq = sources
             .main_cpu_timer
             .as_deref()
             .map_or(0, MainCpuFrameTimer::current_seq);
         diag.suppress_export_frame_seq = Some(cur_seq);
-        flush_trace_to_disk(&mut diag, &saves_root, now);
+        if let Some(paths) = sources.data_paths.as_deref() {
+            flush_trace_to_disk(&mut diag, &paths.diagnostics_dir(), now);
+        } else {
+            skip_trace_flush_without_data_paths(&mut diag, now);
+        }
     }
     sources
         .telemetry

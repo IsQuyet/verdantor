@@ -50,6 +50,7 @@ use world::toml;
 use world::{LOD_LEVEL_COUNT, TerrainConfig};
 
 use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
+use crate::data_paths::LocalDataPaths;
 use crate::day_night::TimeOfDay;
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
@@ -59,7 +60,6 @@ use crate::menu::{GameMode, PauseMenuState};
 use crate::pbr_atlas::PbrAtlasStats;
 use crate::player::{MoveMode, PlayerState};
 use crate::settings::SettingsState;
-use crate::title::SavesRoot;
 use crate::world_sync::{
     RENDER_CPU_RING_CAP, RenderCpuSample, SharedRenderTelemetry, WorldSyncState,
 };
@@ -138,7 +138,7 @@ pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
 /// 3. 提供 `F10` 一键导出纯文本 `diag-<ts>.toml` 诊断包与 `ring-<ts>.csv` 事后回溯波形，以及 Panic Hook 崩溃留档。
 ///
 /// # Requires / Pitfalls
-/// - 依赖 `WorldSyncState`、`SharedRenderTelemetry`、`CameraState` 与 `ViewConfig`；手动 `F9`/`F10` 未挂 `SavesRoot` 时退回 `./saves`，无人值守自动冻结仅在已挂载 `SavesRoot` 时写入 `<diagnostics_dir>/auto-freeze/`。
+/// - 依赖 `WorldSyncState`、`SharedRenderTelemetry`、`CameraState` 与 `ViewConfig`；未挂载 `LocalDataPaths` 时禁用自动冻结并跳过 `F9`/`F10` 落盘，绝不回退 `./saves`；已挂载时统一写入 `LocalDataPaths::diagnostics_dir()`（自动冻结位于其下 `auto-freeze/`）。
 /// - `LodMap` / `Lighting` 复用 `TerrainUniform.world_offset.w` 空闲通道，仅在模式切换瞬间写入材质，正常游玩零脏标。
 /// - HUD 尖刺黑匣子录制仅在 `Playing` 态且通过 60 帧冷启动预热后生效，避免标题页/暂停态 33ms 响应式休眠污染卡顿日志；自动冻结与之解耦，仅跳过状态切换的 1 帧边界帧。
 ///
@@ -739,11 +739,6 @@ impl Default for AutoFreezeLimits {
             burst_max_priority: AUTO_BURST_MAX_PRIORITY,
         }
     }
-}
-
-#[inline]
-fn diagnostics_dir(saves_root: &Path) -> PathBuf {
-    saves_root.join("diagnostics")
 }
 
 /// 零堆分配热路径的帧耗环形缓冲、平滑 EMA、尖刺黑匣子、`F9` 连续录制与 `F10` 保存提示状态。
@@ -1572,12 +1567,14 @@ pub(crate) fn format_repro_command(
     )
 }
 
-/// 安装进程级 Panic 诊断钩子：发生崩溃时自动在 `<saves_root>/diagnostics/crash-<ts>.toml` 留档。
-pub(crate) fn install_panic_diagnostic_hook(saves_root: &Path) {
-    let diag_dir = diagnostics_dir(saves_root);
+/// 安装进程级 Panic 诊断钩子：已配置路径契约时在 `diagnostics_dir()/crash-<ts>.toml` 留档；
+/// 未配置（如默认隔离的基准模式）时清空目标目录并跳过写盘，绝不回退 `./saves`。
+pub(crate) fn install_panic_diagnostic_hook(data_paths: Option<&LocalDataPaths>) {
+    let diag_dir = data_paths.map(LocalDataPaths::diagnostics_dir);
     let ctx = CRASH_CONTEXT.get_or_init(|| Arc::new(Mutex::new(CrashContext::default())));
     if let Ok(mut guard) = ctx.lock() {
-        guard.diagnostics_dir = diag_dir.to_string_lossy().into_owned();
+        guard.diagnostics_dir =
+            diag_dir.map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
     }
 
     let prev_hook = std::panic::take_hook();
@@ -1658,7 +1655,7 @@ struct DiagnosticSources<'w, 's> {
     inventory: Option<Res<'w, PlayerInventory>>,
     edit: Option<Res<'w, EditState>>,
     time_of_day: Option<Res<'w, TimeOfDay>>,
-    saves_root: Option<Res<'w, SavesRoot>>,
+    data_paths: Option<Res<'w, LocalDataPaths>>,
 }
 
 fn handle_debug_hotkeys(
@@ -1680,16 +1677,16 @@ fn handle_debug_hotkeys(
             .as_deref()
             .map_or(Duration::ZERO, Time::elapsed);
         if diag.trace_recording {
-            let saves_root = sources
-                .saves_root
-                .as_deref()
-                .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
             let cur_seq = sources
                 .main_cpu_timer
                 .as_deref()
                 .map_or(0, MainCpuFrameTimer::current_seq);
             diag.suppress_export_frame_seq = Some(cur_seq);
-            flush_trace_to_disk(&mut diag, &saves_root, now);
+            if let Some(paths) = sources.data_paths.as_deref() {
+                flush_trace_to_disk(&mut diag, &paths.diagnostics_dir(), now);
+            } else {
+                skip_trace_flush_without_data_paths(&mut diag, now);
+            }
         } else {
             diag.start_trace(now);
         }
@@ -1700,16 +1697,27 @@ fn handle_debug_hotkeys(
     }
 
     if sources.keys.just_pressed(KeyCode::F10) {
-        let saves_root = sources
-            .saves_root
+        let now = sources
+            .real_time
             .as_deref()
-            .map_or_else(|| PathBuf::from("saves"), |r| r.0.clone());
+            .map_or(Duration::ZERO, Time::elapsed);
+        let Some(diag_dir) = sources
+            .data_paths
+            .as_deref()
+            .map(LocalDataPaths::diagnostics_dir)
+        else {
+            eprintln!("[Verdantor] Diagnostic save skipped: LocalDataPaths is not configured");
+            diag.set_toast(
+                "Diagnostic save skipped: data directory not configured".to_owned(),
+                now,
+            );
+            return;
+        };
         let cur_seq = sources
             .main_cpu_timer
             .as_deref()
             .map_or(0, MainCpuFrameTimer::current_seq);
         diag.suppress_export_frame_seq = Some(cur_seq);
-        let diag_dir = diagnostics_dir(&saves_root);
         let stamp = allocate_unique_export_stamp(&diag_dir, "diag", ".toml");
         let stamp_tag = stamp.tag();
         let toml_name = format!("diag-{stamp_tag}.toml");
@@ -1760,13 +1768,13 @@ fn handle_debug_hotkeys(
             .real_time
             .as_deref()
             .map_or(Duration::ZERO, Time::elapsed);
-        match write_diagnostic_snapshot(&saves_root, &toml_name, &snapshot) {
+        match write_diagnostic_snapshot(&diag_dir, &toml_name, &snapshot) {
             Ok(toml_path) => {
                 eprintln!(
                     "[Verdantor] Diagnostic snapshot saved: {}",
                     toml_path.display()
                 );
-                let ring_status = match write_ring_trace_csv(&saves_root, &ring_name, &diag) {
+                let ring_status = match write_ring_trace_csv(&diag_dir, &ring_name, &diag) {
                     Ok(ring_path) => {
                         eprintln!(
                             "[Verdantor] Ring buffer trace saved ({} frames): {}",
@@ -2001,14 +2009,24 @@ fn build_diagnostic_snapshot(
     }
 }
 
-fn flush_trace_to_disk(diag: &mut FrameDiagnostics, saves_root: &Path, now: Duration) {
+fn skip_trace_flush_without_data_paths(diag: &mut FrameDiagnostics, now: Duration) {
+    diag.trace_recording = false;
+    diag.trace_rows.clear();
+    eprintln!("[Verdantor] Frame trace save skipped: LocalDataPaths is not configured");
+    diag.set_toast(
+        "Trace save skipped: data directory not configured".to_owned(),
+        now,
+    );
+}
+
+fn flush_trace_to_disk(diag: &mut FrameDiagnostics, diag_dir: &Path, now: Duration) {
     diag.trace_recording = false;
     let count = diag.trace_rows.len();
     if count == 0 {
         diag.set_toast("Trace stopped (0 frames)".to_owned(), now);
         return;
     }
-    match write_frame_trace_csv(saves_root, &diag.trace_rows) {
+    match write_frame_trace_csv(diag_dir, &diag.trace_rows) {
         Ok(path) => {
             eprintln!(
                 "[Verdantor] Frame trace saved ({count} frames): {}",
@@ -2031,11 +2049,10 @@ fn flush_trace_to_disk(diag: &mut FrameDiagnostics, saves_root: &Path, now: Dura
     diag.trace_rows.clear();
 }
 
-fn write_frame_trace_csv(saves_root: &Path, rows: &[TraceRow]) -> Result<PathBuf, String> {
-    let diag_dir = diagnostics_dir(saves_root);
-    let stamp = allocate_unique_export_stamp(&diag_dir, "trace", ".csv");
+fn write_frame_trace_csv(diag_dir: &Path, rows: &[TraceRow]) -> Result<PathBuf, String> {
+    let stamp = allocate_unique_export_stamp(diag_dir, "trace", ".csv");
     write_csv_rows(
-        saves_root,
+        diag_dir,
         &format!("trace-{}.csv", stamp.tag()),
         rows.len(),
         rows.iter().map(|r| (r, "trace")),
@@ -2043,12 +2060,12 @@ fn write_frame_trace_csv(saves_root: &Path, rows: &[TraceRow]) -> Result<PathBuf
 }
 
 fn write_ring_trace_csv(
-    saves_root: &Path,
+    diag_dir: &Path,
     file_name: &str,
     diag: &FrameDiagnostics,
 ) -> Result<PathBuf, String> {
     write_csv_rows(
-        saves_root,
+        diag_dir,
         file_name,
         diag.ring_len,
         diag.iter_ring_chronological().map(|r| (r, "ring")),
@@ -2112,29 +2129,27 @@ fn format_csv_rows<'a>(
 }
 
 fn write_csv_rows<'a>(
-    saves_root: &Path,
+    diag_dir: &Path,
     file_name: &str,
     row_count_hint: usize,
     rows: impl Iterator<Item = (&'a TraceRow, &'static str)>,
 ) -> Result<PathBuf, String> {
-    let dir = diagnostics_dir(saves_root);
-    fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
-    let path = dir.join(file_name);
+    fs::create_dir_all(diag_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let path = diag_dir.join(file_name);
     let csv = format_csv_rows(row_count_hint, rows);
     fs::write(&path, csv).map_err(|e| format!("write trace failed: {e}"))?;
     Ok(path)
 }
 
 fn write_diagnostic_snapshot(
-    saves_root: &Path,
+    diag_dir: &Path,
     file_name: &str,
     snapshot: &DiagnosticSnapshot,
 ) -> Result<PathBuf, String> {
-    let dir = diagnostics_dir(saves_root);
-    fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    fs::create_dir_all(diag_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
     let body =
         toml::to_string_pretty(snapshot).map_err(|e| format!("toml serialize failed: {e}"))?;
-    let path = dir.join(file_name);
+    let path = diag_dir.join(file_name);
     fs::write(&path, body).map_err(|e| format!("write failed: {e}"))?;
     Ok(path)
 }

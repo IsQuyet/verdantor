@@ -19,6 +19,7 @@ use world::{
 };
 
 use crate::camera::{CameraState, FlyCamera, ViewConfig};
+use crate::data_paths::LocalDataPaths;
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
 use crate::light_volume::LightVolumeState;
@@ -53,16 +54,6 @@ pub struct BaseContentRegistry(pub Arc<ContentRegistry>);
 impl Default for BaseContentRegistry {
     fn default() -> Self {
         Self(Arc::new(ContentRegistry::builtin_core().clone()))
-    }
-}
-
-/// 多世界存档根目录（默认 `./saves`，支持 `--saves-dir <dir>` 覆盖）。
-#[derive(Resource, Clone)]
-pub struct SavesRoot(pub PathBuf);
-
-impl Default for SavesRoot {
-    fn default() -> Self {
-        Self(PathBuf::from("saves"))
     }
 }
 
@@ -238,10 +229,15 @@ impl Plugin for TitlePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TitleAvailable>()
             .init_resource::<PauseSaveError>()
-            .init_resource::<BaseContentRegistry>()
-            .init_resource::<SavesRoot>();
-        let saves_root = app.world().resource::<SavesRoot>().0.clone();
-        app.insert_resource(TitleState::new(&saves_root))
+            .init_resource::<BaseContentRegistry>();
+        let saves_dir = app
+            .world()
+            .get_resource::<LocalDataPaths>()
+            .expect(
+                "TitlePlugin requires LocalDataPaths resource to be inserted before plugin build",
+            )
+            .saves_dir();
+        app.insert_resource(TitleState::new(&saves_dir))
             .add_systems(Startup, spawn_title_ui)
             .add_systems(Update, drive_title_screen.in_set(MenuStep::HandleTitle));
     }
@@ -741,7 +737,7 @@ struct WorldLifecycleParams<'w, 's> {
     commands: Commands<'w, 's>,
     base_registry: Res<'w, BaseContentRegistry>,
     atlas_slots: Option<Res<'w, BasePbrAtlasSlots>>,
-    saves_root: Res<'w, SavesRoot>,
+    data_paths: Res<'w, LocalDataPaths>,
     view_config: Res<'w, ViewConfig>,
     cam_state: ResMut<'w, CameraState>,
     player: ResMut<'w, PlayerState>,
@@ -1042,7 +1038,7 @@ fn apply_title_action(
                             {
                                 title.error = Some(err.message);
                                 title.record_open_failure(&summary.path, err.confirmed_db_fault);
-                                title.refresh_worlds(&lifecycle.saves_root.0);
+                                title.refresh_worlds(&lifecycle.data_paths.saves_dir());
                             } else {
                                 title.confirmed_db_faults.remove(&summary.path);
                             }
@@ -1054,7 +1050,7 @@ fn apply_title_action(
                                 sanitize_ascii_display(&summary.dir_name),
                                 sanitize_ascii_display(&reason),
                             ));
-                            title.refresh_worlds(&lifecycle.saves_root.0);
+                            title.refresh_worlds(&lifecycle.data_paths.saves_dir());
                         }
                         Some(WorldHealth::Faulted { reason }) => {
                             title.error = Some(format!(
@@ -1062,7 +1058,7 @@ fn apply_title_action(
                                 sanitize_ascii_display(&summary.dir_name),
                                 sanitize_ascii_display(&reason),
                             ));
-                            title.refresh_worlds(&lifecycle.saves_root.0);
+                            title.refresh_worlds(&lifecycle.data_paths.saves_dir());
                         }
                         None => {
                             title.confirmed_db_faults.remove(&summary.path);
@@ -1070,7 +1066,7 @@ fn apply_title_action(
                                 "World '{}' is no longer available",
                                 sanitize_ascii_display(&summary.dir_name),
                             ));
-                            title.refresh_worlds(&lifecycle.saves_root.0);
+                            title.refresh_worlds(&lifecycle.data_paths.saves_dir());
                         }
                     },
                     WorldHealth::Recoverable { reason } => {
@@ -1099,7 +1095,7 @@ fn apply_title_action(
                         if let Err(err) = load_world(&summary.path, menu, lifecycle, left_held) {
                             title.error = Some(err.message);
                             title.record_open_failure(&summary.path, err.confirmed_db_fault);
-                            title.refresh_worlds(&lifecycle.saves_root.0);
+                            title.refresh_worlds(&lifecycle.data_paths.saves_dir());
                         } else {
                             title.confirmed_db_faults.remove(&summary.path);
                         }
@@ -1131,10 +1127,10 @@ fn apply_title_action(
         }
         TitleAction::ConfirmDelete => {
             if let Some(dir_name) = title.pending_delete.take() {
-                match delete_world_dir(&lifecycle.saves_root.0, &dir_name) {
+                match delete_world_dir(&lifecycle.data_paths.saves_dir(), &dir_name) {
                     Ok(()) => {
                         title.error = None;
-                        title.refresh_worlds(&lifecycle.saves_root.0);
+                        title.refresh_worlds(&lifecycle.data_paths.saves_dir());
                     }
                     Err(err) => {
                         title.error = Some(err);
@@ -1146,7 +1142,7 @@ fn apply_title_action(
             title.pending_delete = None;
         }
         TitleAction::OpenNewWorld => {
-            title.prepare_new_world(&lifecycle.saves_root.0);
+            title.prepare_new_world(&lifecycle.data_paths.saves_dir());
             menu.goto_page(UiPage::TitleNewWorld, left_held);
         }
         TitleAction::OpenSettings => {
@@ -1186,7 +1182,7 @@ fn submit_new_world(
     };
     let seed = parse_seed_input(&title.seed_input);
     let world_dir = match create_world_dir(
-        &lifecycle.saves_root.0,
+        &lifecycle.data_paths.saves_dir(),
         &valid_name,
         seed,
         &lifecycle.base_registry.0,
@@ -1200,7 +1196,7 @@ fn submit_new_world(
     if let Err(err) = load_world(&world_dir, menu, lifecycle, left_held) {
         title.error = Some(err.message);
         title.record_open_failure(&world_dir, err.confirmed_db_fault);
-        title.refresh_worlds(&lifecycle.saves_root.0);
+        title.refresh_worlds(&lifecycle.data_paths.saves_dir());
         return;
     }
     title.confirmed_db_faults.remove(&world_dir);
@@ -1347,7 +1343,7 @@ fn finish_teardown_to_title(
 
     title.pending_delete = None;
     title.error = title_error;
-    title.refresh_worlds(&lifecycle.saves_root.0);
+    title.refresh_worlds(&lifecycle.data_paths.saves_dir());
 }
 
 fn release_active_world(lifecycle: &mut WorldLifecycleParams) {
@@ -1485,7 +1481,7 @@ fn sync_title_ui(
             match *slot {
                 TitleTextSlot::Subtitle => {
                     let target = if active_page == Some(UiPage::TitleNewWorld) {
-                        "Create a new world in ./saves/"
+                        "Create a new world in your local saves directory"
                     } else {
                         "Select a world or create a new sandbox"
                     };
@@ -1777,7 +1773,7 @@ mod tests {
             })
             .insert_resource(CameraState::new(true))
             .insert_resource(PauseMenuState::for_mode(GameMode::Title))
-            .insert_resource(SavesRoot(saves_root))
+            .insert_resource(LocalDataPaths::from_root(saves_root))
             .insert_resource(BaseContentRegistry::default());
 
         let window = app
@@ -2963,7 +2959,7 @@ mod tests {
         // 2. 损坏 world.meta，刷新标题页：必须显示为 Recoverable，显示 Recover 按钮、隐藏 Play 按钮。
         fs::write(world_dir.join("world.meta"), b"CORRUPT_SUMMARY_BYTES").unwrap();
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3075,7 +3071,7 @@ mod tests {
         // 3. 删除 world.meta 后刷新标题页 -> 再次判为 Recoverable，点击 RecoverRow(0) 无损恢复并重建 world.meta。
         fs::remove_file(world_dir.join("world.meta")).unwrap();
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3118,7 +3114,7 @@ mod tests {
         bad_db[16] ^= 0xFF;
         fs::write(world_dir.join("world.redb"), &bad_db).unwrap();
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3135,7 +3131,7 @@ mod tests {
         assert!(app.world().resource::<TitleState>().error.is_some());
         assert!(app.world().resource::<TitleState>().worlds[0].is_faulted());
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3250,7 +3246,7 @@ mod tests {
 
         // 4. 再次刷新列表时（指纹未变），合法 world.meta 不得把已确认坏库重新掩盖回 Healthy。
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3279,7 +3275,7 @@ mod tests {
                 .unwrap()
         };
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3320,7 +3316,7 @@ mod tests {
             .set_modified(bumped_mtime)
             .unwrap();
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3471,7 +3467,7 @@ mod tests {
         repair_bytes[9] |= 0x02;
         fs::write(&redb_path, &repair_bytes).unwrap();
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3557,7 +3553,7 @@ mod tests {
         );
         assert!(redb_path.is_file());
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3657,7 +3653,7 @@ mod tests {
         }
         // 再次刷新列表仍保持 Faulted，绝不被合法 world.meta 掩盖回 Healthy。
         {
-            let saves = app.world().resource::<SavesRoot>().0.clone();
+            let saves = app.world().resource::<LocalDataPaths>().saves_dir();
             app.world_mut()
                 .resource_mut::<TitleState>()
                 .refresh_worlds(&saves);
@@ -3723,7 +3719,7 @@ mod tests {
             }
         }
         {
-            let saves = recover_app.world().resource::<SavesRoot>().0.clone();
+            let saves = recover_app.world().resource::<LocalDataPaths>().saves_dir();
             recover_app
                 .world_mut()
                 .resource_mut::<TitleState>()

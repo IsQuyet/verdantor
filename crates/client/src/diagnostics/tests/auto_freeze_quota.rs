@@ -109,12 +109,12 @@ fn auto_freeze_burst_coalescing_queue_disk_caps_and_write_failure_isolation() {
         );
     }
 
-    // 3. 写盘失败隔离：在 saves_root/diagnostics 放置同名普通文件阻断创建目录，
-    //    客户端不得 panic 且同 saves_root 下世界存档 WorldStorage 读写完全不受影响！
+    // 3. 写盘失败隔离：在 <data_root>/diagnostics 放置同名普通文件阻断创建目录，
+    //    客户端不得 panic 且同 <data_root>/saves 下世界存档 WorldStorage 读写完全不受影响！
     {
         let dir_fail = TempDiagDir::new("auto_freeze_fail_iso");
         fs::create_dir_all(dir_fail.path()).unwrap();
-        fs::write(dir_fail.path().join("diagnostics"), b"not-a-directory").unwrap();
+        fs::write(dir_fail.diag_dir(), b"not-a-directory").unwrap();
 
         let mut app_fail = make_auto_freeze_app(
             dir_fail.path(),
@@ -139,8 +139,10 @@ fn auto_freeze_burst_coalescing_queue_disk_caps_and_write_failure_isolation() {
         assert_eq!(fail_stats.failed_writes, 1);
         assert_eq!(fail_stats.completed_writes, 0);
 
-        // 同目录下真实 WorldStorage 存档保存与刷新必须 100% 正常。
-        let world_dir = dir_fail.path().join("world-save-check");
+        // 平级 saves/ 目录下真实 WorldStorage 存档保存与刷新必须 100% 正常。
+        let world_dir = LocalDataPaths::from_root(dir_fail.path().to_path_buf())
+            .saves_dir()
+            .join("world-save-check");
         let storage = world::WorldStorage::create_new(&world_dir, world::WorldMeta::with_seed(42))
             .expect("create world storage");
         let meta = storage.meta();

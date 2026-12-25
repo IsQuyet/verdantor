@@ -9,7 +9,7 @@ use super::report_model::{
     BenchReport, PhaseMetrics, RawFrameSample, StreamingDeliveryProbeReport,
 };
 
-/// 场景基准产物的默认输出根目录（与 `./saves` 玩家存档目录完全解耦）。
+/// 场景基准产物的默认输出根目录（与玩家本地数据目录完全解耦）。
 pub(crate) fn default_bench_output_dir() -> PathBuf {
     match std::env::current_dir() {
         Ok(cwd) => default_bench_output_dir_from(&cwd),

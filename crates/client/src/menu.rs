@@ -2791,7 +2791,9 @@ mod tests {
             },
             persisted: None,
             cli_overrides: crate::settings::CliOverrideFlags::default(),
-            saves_root: saves_dir.path().to_path_buf(),
+            data_paths: crate::data_paths::LocalDataPaths::from_root(
+                saves_dir.path().to_path_buf(),
+            ),
         });
 
         let mon_entity = app
@@ -3143,7 +3145,9 @@ mod tests {
             initial: effective,
             persisted: Some(disk),
             cli_overrides,
-            saves_root: saves_dir.path().to_path_buf(),
+            data_paths: crate::data_paths::LocalDataPaths::from_root(
+                saves_dir.path().to_path_buf(),
+            ),
         });
         app.update();
 
@@ -3211,7 +3215,9 @@ mod tests {
                 max_fps: true,
                 ..CliOverrideFlags::default()
             },
-            saves_root: saves_dir.path().to_path_buf(),
+            data_paths: crate::data_paths::LocalDataPaths::from_root(
+                saves_dir.path().to_path_buf(),
+            ),
         });
         app.update();
 
