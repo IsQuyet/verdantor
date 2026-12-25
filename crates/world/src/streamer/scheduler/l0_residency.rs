@@ -328,9 +328,7 @@ impl WorldStreamer {
             return false;
         }
         self.insert_chunk(coord, data);
-        if self.light.upsert_summary(coord, summary) {
-            self.pending_light_dirty.push(coord);
-        }
+        self.lighting.upsert_summary_and_mark_dirty(coord, summary);
         if let Some(target) = target_if_desired {
             let lod = LodCoord::l0(coord);
             match target {
@@ -660,7 +658,7 @@ impl WorldStreamer {
     }
 
     pub(in crate::streamer) fn insert_chunk(&mut self, coord: ChunkCoord, chunk: Arc<ChunkData>) {
-        self.pending_light_unloads.remove(&coord);
+        self.lighting.cancel_pending_unload(coord);
         self.l0_supply_chunks.remove(&coord);
         self.vdb.insert_chunk32(coord, (*chunk).clone());
         self.vdb_present.insert(coord);
@@ -708,9 +706,10 @@ impl WorldStreamer {
         } else {
             // 仍属于已持久化脏块且即将从 VDB 淘汰前，预存 32 字节天光列遮挡摘要，避免同步编辑热路径回盘 load_chunk。
             if !self.is_chunk_faulted(coord) && self.active_dirty_l0.contains(&coord) {
-                self.dirty_sky_col_blocked
-                    .entry(coord)
-                    .or_insert_with(|| ChunkLightSummary::extract_col_blocked(&prev));
+                self.lighting
+                    .cache_sky_col_blocked_or_compute(coord, || {
+                        ChunkLightSummary::extract_col_blocked(&prev)
+                    });
             }
             self.vdb_cold_retained.remove(&coord);
             if self.vdb_present.remove(&coord) {
@@ -718,9 +717,7 @@ impl WorldStreamer {
                     .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
             }
         }
-        let light_dirty = self.light.remove_chunk(coord);
-        self.pending_light_dirty.extend(light_dirty);
-        self.pending_light_unloads.insert(coord);
+        self.lighting.remove_chunk(coord);
         Some(prev)
     }
 
@@ -746,29 +743,30 @@ impl WorldStreamer {
         for coord in to_evict {
             self.vdb_cold_retained.remove(&coord);
             if self.vdb_present.remove(&coord) {
-                if self.active_dirty_l0.contains(&coord)
-                    && !self.dirty_sky_col_blocked.contains_key(&coord)
-                    && let Some(origin) = coord.origin_voxel()
-                {
-                    let mask = match self
-                        .vdb
-                        .query_region_summary(origin, voxel::CHUNK_EDGE.into())
-                        .state
-                    {
-                        voxel::RegionState::Empty => [0; 4],
-                        voxel::RegionState::Solid(sample) => {
-                            if sample.block.0 != 0 || sample.natural.is_inside() {
-                                [u64::MAX; 4]
-                            } else {
-                                [0; 4]
+                if self.active_dirty_l0.contains(&coord) {
+                    let vdb = &self.vdb;
+                    self.lighting.cache_sky_col_blocked_or_compute(coord, || {
+                        let Some(origin) = coord.origin_voxel() else {
+                            return [0; 4];
+                        };
+                        match vdb
+                            .query_region_summary(origin, voxel::CHUNK_EDGE.into())
+                            .state
+                        {
+                            voxel::RegionState::Empty => [0; 4],
+                            voxel::RegionState::Solid(sample) => {
+                                if sample.block.0 != 0 || sample.natural.is_inside() {
+                                    [u64::MAX; 4]
+                                } else {
+                                    [0; 4]
+                                }
+                            }
+                            voxel::RegionState::Mixed => {
+                                let data = vdb.get_chunk32(coord);
+                                ChunkLightSummary::extract_col_blocked(&data)
                             }
                         }
-                        voxel::RegionState::Mixed => {
-                            let data = self.vdb.get_chunk32(coord);
-                            ChunkLightSummary::extract_col_blocked(&data)
-                        }
-                    };
-                    self.dirty_sky_col_blocked.insert(coord, mask);
+                    });
                 }
                 self.vdb
                     .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));

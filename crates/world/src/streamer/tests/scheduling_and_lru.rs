@@ -163,21 +163,21 @@ fn interactive_poll_respects_time_budget_and_emits_initial_light_tiles() {
         let air = Arc::new(ChunkData::uniform(voxel::VoxelSample::AIR));
         let summary = ChunkLightSummary::extract(&air, &content);
         streamer.insert_chunk(coord, air);
-        if streamer.light.upsert_summary(coord, summary) {
-            streamer.pending_light_dirty.push(coord);
+        if streamer.lighting.upsert_summary(coord, summary) {
+            streamer.lighting.push_pending_dirty(coord);
         }
     }
-    assert_eq!(streamer.pending_light_dirty.len(), 20);
-    assert_eq!(streamer.light.unpushed_tile_count(), 20);
+    assert_eq!(streamer.lighting.pending_dirty_len(), 20);
+    assert_eq!(streamer.lighting.light().unpushed_tile_count(), 20);
 
     // 传入 0ns 墙钟预算：严格保证至少推进 1 微批（2 颗种子），且停止后剩余种子留待下帧。
     let mut ev = Vec::new();
     streamer.poll_with_budget(&mut ev, Some(Duration::ZERO));
     assert_eq!(
-        streamer.pending_light_dirty.len(),
+        streamer.lighting.pending_dirty_len(),
         20 - LIGHT_MICRO_BATCH_SEEDS
     );
-    assert!(streamer.light.unpushed_tile_count() <= 20 - LIGHT_MICRO_BATCH_SEEDS);
+    assert!(streamer.lighting.light().unpushed_tile_count() <= 20 - LIGHT_MICRO_BATCH_SEEDS);
     assert!(
         ev.iter()
             .filter(|e| matches!(e, WorldEvent::LightUpdated(_)))
@@ -188,8 +188,8 @@ fn interactive_poll_respects_time_budget_and_emits_initial_light_tiles() {
 
     // wait_until_idle 必须全量排空并清零待推送光照切片计数。
     streamer.wait_until_idle(&mut ev);
-    assert!(streamer.pending_light_dirty.is_empty());
-    assert!(!streamer.light.has_unpushed_tiles());
+    assert!(streamer.lighting.pending_dirty_is_empty());
+    assert!(!streamer.lighting.light().has_unpushed_tiles());
     assert!(streamer.is_idle());
 }
 
@@ -208,8 +208,8 @@ fn decoupled_mesh_runs_without_waiting_for_light_and_uniform_empty_short_circuit
     let air = Arc::new(ChunkData::uniform(voxel::VoxelSample::AIR));
     let summary = ChunkLightSummary::extract(&air, &content);
     streamer.insert_chunk(origin, air);
-    assert!(streamer.light.upsert_summary(origin, summary));
-    streamer.pending_light_dirty.push(origin);
+    assert!(streamer.lighting.upsert_summary(origin, summary));
+    streamer.lighting.push_pending_dirty(origin);
     streamer.schedule_l0_mesh(origin, false);
 
     // 光照与几何已解耦：未算光时即可直接进入 ready_mesh，且全均匀空气块主线程 O(1) 短路不进 Rayon。
@@ -248,8 +248,8 @@ fn dirty_neighbor_during_in_flight_mesh_requeues_instead_of_dropping() {
                 if nb == origin {
                     let summary = ChunkLightSummary::extract(&chunk, &content);
                     streamer.insert_chunk(nb, chunk);
-                    let _ = streamer.light.upsert_summary(nb, summary);
-                    let _ = streamer.light.relight_dirty(&[nb]);
+                    let _ = streamer.lighting.upsert_summary(nb, summary);
+                    let _ = streamer.lighting.light_mut().relight_dirty(&[nb]);
                 } else {
                     streamer.l0_supply_chunks.insert(nb, chunk);
                 }
@@ -1660,7 +1660,7 @@ fn light_tiles_push_consistently_across_cache_restore_and_hysteresis_foldback() 
         streamer.light_sample_at(lit_chunk, [8, 13, 8]).unwrap()[0] > 0,
         "缓存恢复后灯笼石 RGB 光照值必须保持一致"
     );
-    assert!(!streamer.light.has_unpushed_tiles());
+    assert!(!streamer.lighting.light().has_unpushed_tiles());
     assert!(streamer.is_idle());
 
     // 3. 真正 unload_hysteresis > 0 滞回区编辑折返光照切片推送回归：
@@ -1735,7 +1735,7 @@ fn light_tiles_push_consistently_across_cache_restore_and_hysteresis_foldback() 
         hyst.light_sample_at(lit_chunk, [8, 13, 8]).unwrap()[0] > 0,
         "滞回区编辑折返后灯笼石 RGB 光照必须保持生效"
     );
-    assert!(!hyst.light.has_unpushed_tiles());
+    assert!(!hyst.lighting.light().has_unpushed_tiles());
     assert!(hyst.is_idle());
 }
 
@@ -1793,7 +1793,7 @@ fn cold_start_boundary_emissive_and_deep_rock_edits_push_complete_light_tiles() 
         }
         other => panic!("+X 邻块应为 Dense 点光切片: {other:?}"),
     }
-    assert!(!streamer.light.has_unpushed_tiles());
+    assert!(!streamer.lighting.light().has_unpushed_tiles());
 
     // 2. 深岩块 (0, -3, 0)（原 AlwaysSolid 未加载）首次替换石头块：必须立即推送全暗瓦片。
     let deep = ChunkCoord::new(0, -3, 0);
@@ -1846,7 +1846,7 @@ fn cold_start_boundary_emissive_and_deep_rock_edits_push_complete_light_tiles() 
         }
         other => panic!("深岩挖空 1m 单元应产出 Dense 暗洞切片: {other:?}"),
     }
-    assert!(!streamer.light.has_unpushed_tiles());
+    assert!(!streamer.lighting.light().has_unpushed_tiles());
 }
 
 #[test]
@@ -1974,7 +1974,7 @@ fn cold_start_boundary_emissive_under_dy2_roof_pushes_point_light_without_sky_le
         }
         other => panic!("+X 邻块 (1,0,0) 应为 Dense 点光切片: {other:?}"),
     }
-    assert!(!streamer.light.has_unpushed_tiles());
+    assert!(!streamer.lighting.light().has_unpushed_tiles());
     streamer.shutdown().unwrap();
 }
 
@@ -2133,7 +2133,7 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
         );
     }
     assert_eq!(
-        streamer.light.sample_cell(deep_cc, [8, 12, 8]).unwrap()[3],
+        streamer.lighting.light().sample_cell(deep_cc, [8, 12, 8]).unwrap()[3],
         0,
         "深地下 y=-80m 无自身岩顶洞室在首编时天光必须严格为 0（完全由未驻留程序化岩层遮挡）"
     );
@@ -2146,7 +2146,7 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
     events.clear();
     streamer.wait_until_idle(&mut events);
     assert_eq!(
-        streamer.light.sample_cell(deep_cc, [8, 12, 8]).unwrap()[3],
+        streamer.lighting.light().sample_cell(deep_cc, [8, 12, 8]).unwrap()[3],
         0,
         "poll()/wait_until_idle 收敛后深地下无自身岩顶洞室仍必须严格为 0 天光"
     );
@@ -2185,7 +2185,7 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
     }
     let _ = streamer.commit_vdb_edits(&room_edits).unwrap();
     assert_eq!(
-        streamer.light.sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
+        streamer.lighting.light().sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
         0,
         "未开天窗时跨块受未驻留 upper_cc 岩层遮挡，底部洞室天光应为 0"
     );
@@ -2209,7 +2209,7 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
         "跨块冷开窗不应强行将 upper_cc 拉入视觉 L0"
     );
     assert_eq!(
-        streamer.light.sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
+        streamer.lighting.light().sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
         15,
         "跨块高空凿穿山顶天窗后，底部 lower_cc 洞室正下方天光必须贯通升至 15"
     );
@@ -2243,18 +2243,18 @@ fn skylight_decoupled_from_visual_l0_blocks_deep_cave_and_updates_on_open_and_ro
         "冷高空封顶编辑不应强行加载视觉 L0 块"
     );
     assert_eq!(
-        streamer.light.sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
+        streamer.lighting.light().sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
         0,
         "头顶高空冷封顶盖板后，VDB 摘要必须立即使底部洞室天光归 0"
     );
     let _ = streamer.relight_dirty_chunks(&[lower_cc]);
-    let tiles = streamer.light.drain_unpushed_tile_updates();
+    let tiles = streamer.lighting.light_mut().drain_unpushed_tile_updates();
     assert!(
         tiles.iter().all(|t| t.coord != lower_cc || !t.has_skylight),
         "无视觉 L0 高空封顶块时，VDB 摘要仍必须保持底部洞室 0 漏光"
     );
     assert_eq!(
-        streamer.light.sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
+        streamer.lighting.light().sample_cell(lower_cc, [8, 10, 8]).unwrap()[3],
         0,
         "重算后底部洞室天光仍必须严格为 0"
     );
@@ -2489,7 +2489,7 @@ fn faulted_cold_dirty_roof_conservatively_blocks_skylight_without_leak() {
     streamer.update_focus(open_cc, 0);
     streamer.wait_until_idle(&mut events);
     assert_eq!(
-        streamer.light.sample_cell(open_cc, [8, 8, 8]).unwrap()[3],
+        streamer.lighting.light().sample_cell(open_cc, [8, 8, 8]).unwrap()[3],
         15
     );
 
@@ -2508,7 +2508,7 @@ fn faulted_cold_dirty_roof_conservatively_blocks_skylight_without_leak() {
             brick,
         )])
         .unwrap();
-    streamer.dirty_sky_col_blocked.remove(&faulted_roof);
+    streamer.lighting.invalidate_sky_col_blocked(faulted_roof);
     streamer.vdb_present.remove(&faulted_roof);
     streamer.vdb_cold_retained.remove(&faulted_roof);
     streamer.faulted_chunks.insert(
@@ -2518,7 +2518,7 @@ fn faulted_cold_dirty_roof_conservatively_blocks_skylight_without_leak() {
 
     let _ = streamer.relight_dirty_chunks(&[open_cc]);
     assert_eq!(
-        streamer.light.sample_cell(open_cc, [8, 8, 8]).unwrap()[3],
+        streamer.lighting.light().sample_cell(open_cc, [8, 8, 8]).unwrap()[3],
         0,
         "故障冷脏屋顶块必须保守按全不透明遮挡，杜绝坏档屋顶漏天光"
     );
@@ -3127,8 +3127,8 @@ fn wait_until_idle_drains_more_than_two_empty_short_circuit_batches_without_in_f
         streamer.poll_with_budget(&mut events, None);
         if streamer.pending_gen.is_empty()
             && streamer.in_flight_gen.is_empty()
-            && streamer.pending_light_dirty.is_empty()
-            && !streamer.light.has_unpushed_tiles()
+            && streamer.lighting.pending_dirty_is_empty()
+            && !streamer.lighting.light().has_unpushed_tiles()
             && streamer.ready_mesh.len() > 2 * super::super::MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH
         {
             break;
@@ -3140,8 +3140,8 @@ fn wait_until_idle_drains_more_than_two_empty_short_circuit_batches_without_in_f
             streamer.ready_mesh.len(),
             streamer.pending_gen.len(),
             streamer.in_flight_gen.len(),
-            streamer.pending_light_dirty.len(),
-            streamer.light.has_unpushed_tiles(),
+            streamer.lighting.pending_dirty_len(),
+            streamer.lighting.light().has_unpushed_tiles(),
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }

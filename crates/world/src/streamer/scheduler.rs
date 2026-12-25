@@ -6,16 +6,16 @@ mod view;
 
 use std::{
     collections::{HashMap, HashSet},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use voxel::ChunkCoord;
 
 use super::{
-    DEFAULT_INTERACTIVE_LIGHT_BUDGET, INTERACTIVE_GEN_LIMIT_THRESHOLD, LIGHT_MICRO_BATCH_SEEDS,
-    WorldEvent, WorldStreamer, distance_sq, transition::TransitionAction, world_distance_sq,
+    DEFAULT_INTERACTIVE_LIGHT_BUDGET, INTERACTIVE_GEN_LIMIT_THRESHOLD, WorldEvent, WorldStreamer,
+    lighting_state::SkyOcclusionContext, transition::TransitionAction, world_distance_sq,
 };
-use crate::{lighting::LightChunkUpdate, lod::LodCoord};
+use crate::lod::LodCoord;
 
 /// 粗节点 `TransitionSpec` 依赖半径（同层曼哈顿距离 `<= 2`）的全部 25 个偏移量。
 const MANHATTAN_2_OFFSETS: [[i64; 3]; 25] = [
@@ -232,12 +232,31 @@ impl WorldStreamer {
             self.handle_done(done);
         }
         self.flush_ready_transitions(events);
-        self.flush_pending_light(light_budget, events);
+        let newly_faulted = self.lighting.flush_pending(
+            light_budget,
+            self.focus_chunk,
+            SkyOcclusionContext {
+                generator: self.generator,
+                vdb: &self.vdb,
+                vdb_present: &self.vdb_present,
+                chunks: &self.chunks,
+                supply: &self.l0_supply_chunks,
+                faulted_chunks: &self.faulted_chunks,
+                storage: self.storage.as_deref(),
+                overlay: &self.lod_overlay,
+            },
+            events,
+        );
+        for (fc, reason) in newly_faulted {
+            self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
+        }
         self.dispatch_pending();
         if self.transitions.has_pending_work() {
             self.flush_ready_transitions(events);
         }
-        self.flush_pending_light_unloads(events);
+        let chunks = &self.chunks;
+        self.lighting
+            .flush_pending_unloads(events, |c| chunks.contains_key(&c));
         if let Some(storage) = self.storage.as_deref() {
             let flushed_seq = storage.flushed_seq();
             if flushed_seq != self.last_evict_flushed_seq {
@@ -272,16 +291,18 @@ impl WorldStreamer {
         bool,
         bool,
     ) {
+        let (light_dirty_len, light_unloads_len, light_unpushed) =
+            self.lighting.idle_progress_counts();
         (
             events_len,
             self.pending_gen.len(),
             self.needs_mesh.len(),
             self.ready_mesh.len(),
             self.pending_lod.len(),
-            self.pending_light_dirty.len(),
-            self.pending_light_unloads.len(),
+            light_dirty_len,
+            light_unloads_len,
             self.staged_meshes.len(),
-            self.light.has_unpushed_tiles(),
+            light_unpushed,
             self.transitions.has_pending_work(),
             self.has_unsynced_storage_faults(),
         )
@@ -315,106 +336,6 @@ impl WorldStreamer {
             }
             self.poll_with_budget(events, None);
         }
-    }
-
-    fn flush_pending_light(&mut self, budget: Option<Duration>, events: &mut Vec<WorldEvent>) {
-        if self.pending_light_dirty.is_empty() {
-            if self.light.has_unpushed_tiles() {
-                let tiles = self.light.drain_unpushed_tile_updates();
-                for tile in tiles {
-                    self.pending_light_unloads.remove(&tile.coord);
-                    events.push(WorldEvent::LightUpdated(tile));
-                }
-            }
-            return;
-        }
-        if budget.is_none() {
-            let mut seeds = std::mem::take(&mut self.pending_light_dirty);
-            seeds.retain(|c| self.chunks.contains_key(c) || self.light.has_column_below(*c));
-            if !seeds.is_empty() {
-                let changed = self.relight_dirty_chunks(&seeds);
-                for tile in self.collect_light_tile_updates(&seeds, &changed) {
-                    events.push(WorldEvent::LightUpdated(tile));
-                }
-            }
-            if self.light.has_unpushed_tiles() {
-                let tiles = self.light.drain_unpushed_tile_updates();
-                for tile in tiles {
-                    self.pending_light_unloads.remove(&tile.coord);
-                    events.push(WorldEvent::LightUpdated(tile));
-                }
-            }
-            return;
-        }
-
-        // 交互期按距焦点从近到远消费，并以墙钟微批时间预算限流（每帧至少消化 1 批保证前向推进）。
-        let center = self.focus_chunk;
-        let mut seen = HashSet::with_capacity(self.pending_light_dirty.len());
-        self.pending_light_dirty.retain(|c| {
-            (self.chunks.contains_key(c) || self.light.has_column_below(*c)) && seen.insert(*c)
-        });
-        if self.pending_light_dirty.is_empty() {
-            return;
-        }
-        self.pending_light_dirty
-            .sort_unstable_by_key(|&c| std::cmp::Reverse(distance_sq(center, c)));
-
-        let max_dur = budget.unwrap_or(DEFAULT_INTERACTIVE_LIGHT_BUDGET);
-        let start = Instant::now();
-        let mut batch = Vec::with_capacity(LIGHT_MICRO_BATCH_SEEDS);
-        loop {
-            batch.clear();
-            while batch.len() < LIGHT_MICRO_BATCH_SEEDS {
-                let Some(coord) = self.pending_light_dirty.pop() else {
-                    break;
-                };
-                if self.chunks.contains_key(&coord) || self.light.has_column_below(coord) {
-                    batch.push(coord);
-                }
-            }
-            if batch.is_empty() {
-                break;
-            }
-            let changed = self.relight_dirty_chunks(&batch);
-            for tile in self.collect_light_tile_updates(&batch, &changed) {
-                events.push(WorldEvent::LightUpdated(tile));
-            }
-            if self.pending_light_dirty.is_empty() || start.elapsed() >= max_dur {
-                break;
-            }
-        }
-    }
-
-    fn flush_pending_light_unloads(&mut self, events: &mut Vec<WorldEvent>) {
-        if self.pending_light_unloads.is_empty() {
-            return;
-        }
-        let mut unloads: Vec<ChunkCoord> = self
-            .pending_light_unloads
-            .drain()
-            .filter(|c| !self.chunks.contains_key(c))
-            .collect();
-        unloads.sort_unstable_by_key(|c| (c.z, c.y, c.x));
-        for coord in unloads {
-            events.push(WorldEvent::LightUnloaded(coord));
-        }
-    }
-
-    /// 收集本次光照求解后需要推送给 GPU 3D 光照体的切片（统一由 `LightWorld` 版本号与已推送版本号差异驱动）；
-    /// 光照已与几何完全解耦，此处绝不触发任何几何重构网或缓存失效。
-    pub(super) fn collect_light_tile_updates(
-        &mut self,
-        seeds: &[ChunkCoord],
-        changed: &[ChunkCoord],
-    ) -> Vec<LightChunkUpdate> {
-        let mut tiles = Vec::with_capacity(changed.len() + seeds.len());
-        for &coord in changed.iter().chain(seeds.iter()) {
-            if let Some(tile) = self.light.take_tile_update_if_unpushed(coord) {
-                self.pending_light_unloads.remove(&tile.coord);
-                tiles.push(tile);
-            }
-        }
-        tiles
     }
 
     /// 沿真实换挡依赖图（`push_action_dependencies`）从所有待交付粗化根节点前向传播粗化优先级，

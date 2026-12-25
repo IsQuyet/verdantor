@@ -839,12 +839,10 @@ impl WorldStreamer {
         // 先完成视图切面协调（含冷块首次变脏拆入 L0），再物化落入视觉 L0 的变更块及其必需发光邻域。
         let mut visual_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         for (coord, chunk) in &modified_chunks {
-            self.dirty_sky_col_blocked.remove(coord);
+            self.lighting.invalidate_sky_col_blocked(*coord);
             if self.lod_tree.contains_l0(*coord) && self.is_l0_deep_interior_pruned(*coord) {
                 self.reconcile_single_l0_field_mode(*coord);
-                if self.light.has_column_below(*coord) {
-                    self.pending_light_dirty.push(*coord);
-                }
+                self.lighting.mark_dirty_if_column_below(*coord);
                 continue;
             }
             if self.chunks.contains_key(coord) {
@@ -853,9 +851,9 @@ impl WorldStreamer {
                 self.insert_chunk(*coord, Arc::clone(chunk));
                 self.wake_waiting_l0_meshes_for_data(*coord);
                 visual_modified.push((*coord, Arc::clone(chunk)));
-            } else if self.light.has_column_below(*coord) {
+            } else {
                 // 非视觉 L0 远端编辑（如挖穿山顶或高空封顶）仍须刷新下方已驻留光照列的天光基线。
-                self.pending_light_dirty.push(*coord);
+                self.lighting.mark_dirty_if_column_below(*coord);
             }
         }
 
@@ -879,10 +877,8 @@ impl WorldStreamer {
             let mut emissive_centers: Vec<ChunkCoord> = Vec::new();
             for (coord, summary) in summaries {
                 let needs_rgb_neighbors =
-                    summary.has_emitters() || self.light.chunk_has_rgb_or_emitters(coord);
-                if self.light.upsert_summary(coord, summary) {
-                    self.pending_light_dirty.push(coord);
-                }
+                    summary.has_emitters() || self.lighting.chunk_has_rgb_or_emitters(coord);
+                self.lighting.upsert_summary_and_mark_dirty(coord, summary);
                 if needs_rgb_neighbors {
                     emissive_centers.push(coord);
                 }
@@ -911,9 +907,9 @@ impl WorldStreamer {
             self.finish_dirty_l0_geometry_refresh(&dirty_set, dispatch_after_refresh);
 
         // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，通过宏壳 + VDB 权威列顶遮挡保证 0 漏光。
-        let light_seeds = std::mem::take(&mut self.pending_light_dirty);
+        let light_seeds = self.lighting.take_pending_dirty();
         let light_changed = self.relight_dirty_chunks(&light_seeds);
-        let updated_lights = self.collect_light_tile_updates(&light_seeds, &light_changed);
+        let updated_lights = self.lighting.collect_tile_updates(&light_seeds, &light_changed);
 
         EditOutcome {
             modified_voxels,
@@ -1441,7 +1437,7 @@ impl WorldStreamer {
             && self.chunk_matches_uniform_baseline(coord, chunk)
         {
             self.active_dirty_l0.remove(&coord);
-            self.dirty_sky_col_blocked.remove(&coord);
+            self.lighting.invalidate_sky_col_blocked(coord);
             let affected_lods = self
                 .lod_overlay
                 .remove_dirty_coord(coord, self.config.max_lod);

@@ -1,5 +1,6 @@
 mod delivery_key;
 mod edits;
+mod lighting_state;
 mod physics;
 mod scheduler;
 mod transition;
@@ -21,13 +22,14 @@ use voxel::{
 
 use self::{
     delivery_key::{DeliveredNode, DeliveryKey, StagedNode},
+    lighting_state::{LightingScheduler, SkyOcclusionContext},
     scheduler::PendingLodQueue,
     transition::TransitionDirtyState,
 };
 use crate::{
     collision::{CHUNK_SIZE_METERS, RaycastHit, WorldCollider},
     content::ContentRegistry,
-    lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
+    lighting::{ChunkLightSummary, LightChunkUpdate},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::LodOverlay,
     lod_tree::{FastHashMap, LodQuality, LodTree, LodViewParams, RegionClass, RootGridBounds},
@@ -629,8 +631,7 @@ pub struct WorldStreamer {
     faulted_chunks: HashMap<ChunkCoord, String>,
     last_synced_storage_fault_seq: u64,
     last_evict_flushed_seq: u64,
-    light: LightWorld,
-    pending_light_dirty: Vec<ChunkCoord>,
+    lighting: LightingScheduler,
     uniform_chunks: usize,
     mixed_chunks: usize,
     total_chunk_bytes: usize,
@@ -664,8 +665,6 @@ pub struct WorldStreamer {
     in_flight_lod: HashMap<LodCoord, InFlightLodMesh>,
     /// 按 LOD 层级分桶的唯一权威已交付节点表（统一封装 `DeliveryKey` 与 `non_empty` 标记）。
     delivered: [HashMap<ChunkCoord, DeliveredNode>; LOD_LEVEL_COUNT],
-    /// 稀疏脏块 16×16 天光列遮挡缓存（供 `#76` 天光列顶解耦在未驻留脏块列上 O(1) 复用，编辑/撤销/折叠时失效）。
-    dirty_sky_col_blocked: HashMap<ChunkCoord, [u64; 4]>,
     hysteresis_l0: HashSet<ChunkCoord>,
     /// 等待原子换挡栅栏的唯一权威暂存网格表（网格与完整 `DeliveryKey` 不可分割）。
     staged_meshes: HashMap<LodCoord, StagedNode>,
@@ -688,8 +687,6 @@ pub struct WorldStreamer {
     next_lod_prefer_coarsen: bool,
     /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
     transitions: TransitionDirtyState,
-    /// 等待在下次 `poll()` 统一发射的已卸载光照区块集合（若同一区块在 `poll()` 前重载则自动取消）。
-    pending_light_unloads: HashSet<ChunkCoord>,
     collider: WorldCollider,
     empty_geometry: Arc<SurfaceGeometry>,
     mesh_cache: MeshLruCache,
@@ -730,8 +727,7 @@ impl WorldStreamer {
             faulted_chunks: HashMap::new(),
             last_synced_storage_fault_seq: 0,
             last_evict_flushed_seq: 0,
-            light: LightWorld::new(),
-            pending_light_dirty: Vec::new(),
+            lighting: LightingScheduler::new(),
             uniform_chunks: 0,
             mixed_chunks: 0,
             total_chunk_bytes: 0,
@@ -758,7 +754,6 @@ impl WorldStreamer {
             pending_lod: PendingLodQueue::default(),
             in_flight_lod: HashMap::new(),
             delivered: std::array::from_fn(|_| HashMap::new()),
-            dirty_sky_col_blocked: HashMap::new(),
             hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
             stale_delivered: HashSet::new(),
@@ -773,7 +768,6 @@ impl WorldStreamer {
             last_cut_diff: crate::lod_tree::LodCutDiff::default(),
             next_lod_prefer_coarsen: true,
             transitions: TransitionDirtyState::default(),
-            pending_light_unloads: HashSet::new(),
             collider: WorldCollider::new(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
             mesh_cache: MeshLruCache::new(DEFAULT_MESH_LRU_MAX_ENTRIES, DEFAULT_MESH_LRU_MAX_BYTES),
@@ -830,12 +824,12 @@ impl WorldStreamer {
     pub fn with_content(mut self, content: Arc<ContentRegistry>) -> Self {
         self.content = content;
         self.vdb.rebuild_summaries(self.content.emissive_rules());
-        self.dirty_sky_col_blocked.clear();
+        self.lighting.clear_sky_col_cache();
         if !self.chunks.is_empty() {
             let mut dirty = Vec::with_capacity(self.chunks.len());
             for (&coord, data) in &self.chunks {
                 let summary = ChunkLightSummary::extract(data, &self.content);
-                if self.light.upsert_summary(coord, summary) {
+                if self.lighting.upsert_summary(coord, summary) {
                     dirty.push(coord);
                 }
             }
@@ -844,142 +838,23 @@ impl WorldStreamer {
         self
     }
 
-    /// 统一天光求解入口：通过真 3D 宏壳与 `VdbVolume` 摘要共同计算未驻留上方列的天光遮挡基线，
-    /// 彻底解耦 `LightWorld` 列顶入射与视觉 `L0` 驻留。
+    /// 统一天光求解入口：委托 [`LightingScheduler`] 通过真 3D 宏壳与 `VdbVolume` 摘要计算未驻留列天光遮挡，
+    /// 并将新发现的冷盘读取故障补记入驻留故障表。
     pub(super) fn relight_dirty_chunks(&mut self, dirty_coords: &[ChunkCoord]) -> Vec<ChunkCoord> {
-        if dirty_coords.is_empty() {
-            return Vec::new();
-        }
-        let generator = self.generator;
-        let vdb = &self.vdb;
-        let vdb_present = &self.vdb_present;
-        let chunks = &self.chunks;
-        let supply = &self.l0_supply_chunks;
-        let faulted_chunks = &self.faulted_chunks;
-        let storage = self.storage.as_deref();
-        let overlay = &self.lod_overlay;
-        let dirty_cache = &mut self.dirty_sky_col_blocked;
-        let mut newly_faulted: Vec<(ChunkCoord, String)> = Vec::new();
-
-        let relit = self.light.relight_dirty_with_sky_occlusion(
+        let (relit, newly_faulted) = self.lighting.relight_dirty_chunks(
             dirty_coords,
-            |cx, cz, y_lo, y_hi_incl, beam| {
-                let mut blocked = [0_u64; 4];
-                let dirty_ys = overlay.dirty_ys_in_col(cx, cz);
-                let mut unbacked_dirty_ys: Vec<i64> = Vec::new();
-
-                // 1. 先叠加未驻留区间内的 VdbVolume / 热缓存 / 持久化脏块遮挡：
-                //    优先 O(1) 复用缓存与 VdbVolume 区域单态摘要；故障块一律保守按全不透明遮挡并保留故障语义。
-                for &cy in dirty_ys {
-                    if cy < y_lo || y_hi_incl.is_some_and(|hi| cy > hi) {
-                        continue;
-                    }
-                    let c = ChunkCoord::new(cx, cy, cz);
-                    let mask = if faulted_chunks.contains_key(&c)
-                        || storage.is_some_and(|s| s.is_chunk_faulted(c))
-                    {
-                        [u64::MAX; 4]
-                    } else if let Some(&cached) = dirty_cache.get(&c) {
-                        cached
-                    } else if vdb_present.contains(&c) {
-                        let computed = if let Some(origin) = c.origin_voxel() {
-                            match vdb
-                                .query_region_summary(origin, voxel::CHUNK_EDGE.into())
-                                .state
-                            {
-                                voxel::RegionState::Empty => [0; 4],
-                                voxel::RegionState::Solid(sample) => {
-                                    if sample.block.0 != 0 || sample.natural.is_inside() {
-                                        [u64::MAX; 4]
-                                    } else {
-                                        [0; 4]
-                                    }
-                                }
-                                voxel::RegionState::Mixed => {
-                                    let data = vdb.get_chunk32(c);
-                                    ChunkLightSummary::extract_col_blocked(&data)
-                                }
-                            }
-                        } else {
-                            [0; 4]
-                        };
-                        dirty_cache.insert(c, computed);
-                        computed
-                    } else if let Some(data) = chunks.get(&c).or_else(|| supply.get(&c)) {
-                        let computed = ChunkLightSummary::extract_col_blocked(data);
-                        dirty_cache.insert(c, computed);
-                        computed
-                    } else if let Some(data) = overlay.get_cached_chunk(c) {
-                        let computed = ChunkLightSummary::extract_col_blocked(&data);
-                        dirty_cache.insert(c, computed);
-                        computed
-                    } else if let Some(store) = storage {
-                        match store.load_chunk(c) {
-                            Ok(Some(data)) => {
-                                let computed = ChunkLightSummary::extract_col_blocked(&data);
-                                dirty_cache.insert(c, computed);
-                                computed
-                            }
-                            Ok(None) => {
-                                // 盘上无该脏块覆写：交由下方程序化地形遮挡判定，绝不静默跳过该层。
-                                unbacked_dirty_ys.push(cy);
-                                [0; 4]
-                            }
-                            Err(err) => {
-                                newly_faulted.push((c, err.to_string()));
-                                [u64::MAX; 4]
-                            }
-                        }
-                    } else {
-                        unbacked_dirty_ys.push(cy);
-                        [0; 4]
-                    };
-                    for (dst, &m) in blocked.iter_mut().zip(mask.iter()) {
-                        *dst |= m;
-                    }
-                    if (beam[0] & !blocked[0]) == 0
-                        && (beam[1] & !blocked[1]) == 0
-                        && (beam[2] & !blocked[2]) == 0
-                        && (beam[3] & !blocked[3]) == 0
-                    {
-                        return blocked;
-                    }
-                }
-
-                // 2. 对剩余仍透光的 1.0m 列，由消费方无关的真 3D 宏壳与程序化地形场计算未脏区间遮挡。
-                let remaining = [
-                    beam[0] & !blocked[0],
-                    beam[1] & !blocked[1],
-                    beam[2] & !blocked[2],
-                    beam[3] & !blocked[3],
-                ];
-                let effective_dirty_storage: Vec<i64>;
-                let effective_dirty_ys: &[i64] = if unbacked_dirty_ys.is_empty() {
-                    dirty_ys
-                } else {
-                    effective_dirty_storage = dirty_ys
-                        .iter()
-                        .copied()
-                        .filter(|y| !unbacked_dirty_ys.contains(y))
-                        .collect();
-                    &effective_dirty_storage
-                };
-                let proc_blocked = generator.column_procedural_sky_blocked_mask(
-                    cx,
-                    cz,
-                    y_lo,
-                    y_hi_incl,
-                    effective_dirty_ys,
-                    remaining,
-                );
-                for (dst, &m) in blocked.iter_mut().zip(proc_blocked.iter()) {
-                    *dst |= m;
-                }
-                blocked
+            SkyOcclusionContext {
+                generator: self.generator,
+                vdb: &self.vdb,
+                vdb_present: &self.vdb_present,
+                chunks: &self.chunks,
+                supply: &self.l0_supply_chunks,
+                faulted_chunks: &self.faulted_chunks,
+                storage: self.storage.as_deref(),
+                overlay: &self.lod_overlay,
             },
         );
         for (fc, reason) in newly_faulted {
-            self.dirty_sky_col_blocked.remove(&fc);
             self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
         }
         relit
@@ -1154,18 +1029,18 @@ impl WorldStreamer {
 
     #[must_use]
     pub fn light_sample_at(&self, coord: ChunkCoord, cell: [usize; 3]) -> Option<[u8; 4]> {
-        self.light.sample_cell(coord, cell)
+        self.lighting.sample_cell(coord, cell)
     }
 
     /// 提取已加载 L0 区块的 GPU 3D 光照体切片（供环形窗口滚动时按需补齐已驻留区块）。
     #[must_use]
     pub fn build_light_tile(&self, coord: ChunkCoord) -> Option<LightChunkUpdate> {
-        self.light.build_tile_update(coord)
+        self.lighting.build_tile_update(coord)
     }
 
     #[must_use]
     pub fn light_heap_bytes(&self) -> usize {
-        self.light.heap_bytes()
+        self.lighting.heap_bytes()
     }
 
     #[must_use]
@@ -1291,8 +1166,7 @@ impl WorldStreamer {
         }
         self.next_lod_prefer_coarsen = true;
         self.transitions.clear();
-        self.pending_light_dirty.clear();
-        self.pending_light_unloads.clear();
+        self.lighting.clear_pending_and_sky_cache();
         self.l0_geometries.clear();
         self.collider.clear();
         self.mesh_cache.clear();
@@ -1406,9 +1280,7 @@ impl WorldStreamer {
             && self.in_flight_mesh.is_empty()
             && self.pending_lod.is_empty()
             && self.in_flight_lod.is_empty()
-            && self.pending_light_dirty.is_empty()
-            && self.pending_light_unloads.is_empty()
-            && !self.light.has_unpushed_tiles()
+            && self.lighting.is_idle()
             && !self.transitions.has_pending_work()
             && !self.has_unsynced_storage_faults()
     }

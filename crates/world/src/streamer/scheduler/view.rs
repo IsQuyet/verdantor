@@ -401,9 +401,7 @@ impl WorldStreamer {
                     }
                     let summary = ChunkLightSummary::extract(&supply, &self.content);
                     self.insert_chunk(coord, supply);
-                    if self.light.upsert_summary(coord, summary) {
-                        self.pending_light_dirty.push(coord);
-                    }
+                    self.lighting.upsert_summary_and_mark_dirty(coord, summary);
                 }
 
                 match target {
