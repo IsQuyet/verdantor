@@ -1726,9 +1726,29 @@ mod tests {
         );
         assert!(app.world().resource::<EditState>().last_mined.is_some());
 
-        // (h3) 健康态持 terrain_shaper 对准自然岩石凸起右键 Smooth 塑形：验证真实改动体素。
+        // (h3) 健康态持 terrain_shaper 对准自然岩石凸起右键 Smooth 塑形：
+        // 同步更新 Walk 角色眼位与相机，并清零 last_edit_voxels 与留存塑形前块快照以证实真实改动体素。
+        let sculpt_cc = ChunkCoord::from_world_voxel(
+            sculpt_picked.place_coord[0],
+            sculpt_picked.place_coord[1],
+            sculpt_picked.place_coord[2],
+        );
+        let sculpt_chunk_before = app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .sample_chunk(sculpt_cc)
+            .unwrap();
         {
             let world = app.world_mut();
+            let mut p = world.resource_mut::<PlayerState>();
+            p.character = CharacterState::new([
+                sculpt_aim_x,
+                sculpt_hit.point_m[1] + 4.0 - world::CHARACTER_EYE_HEIGHT,
+                8.25,
+            ]);
             let mut q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
             let mut tf = q.single_mut(world).unwrap();
             tf.translation = Vec3::new(sculpt_aim_x, sculpt_hit.point_m[1] + 4.0, 8.25);
@@ -1737,6 +1757,7 @@ mod tests {
                 Vec3::NEG_Z,
             );
         }
+        app.world_mut().resource_mut::<EditState>().last_edit_voxels = 0;
         app.world_mut()
             .resource_mut::<PlayerInventory>()
             .profile
@@ -1752,10 +1773,29 @@ mod tests {
             mb.clear();
         }
         assert!(app.world().resource::<EditState>().last_edit_voxels > 0);
+        let sculpt_chunk_after = app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .sample_chunk(sculpt_cc)
+            .unwrap();
+        assert!(
+            voxel::ChunkIndex::all()
+                .any(|idx| sculpt_chunk_after.get(idx) != sculpt_chunk_before.get(idx)),
+            "healthy Smooth sculpt must mutate actual voxel densities on the rock mound"
+        );
 
         // 切回 [8.25, y, 8.25] 并放回一块砖块（10 -> 9），为毒锁后破坏与放置提供真实目标。
         {
             let world = app.world_mut();
+            let mut p = world.resource_mut::<PlayerState>();
+            p.character = CharacterState::new([
+                8.25,
+                ground_hit.point_m[1] + 4.0 - world::CHARACTER_EYE_HEIGHT,
+                8.25,
+            ]);
             let mut q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
             let mut tf = q.single_mut(world).unwrap();
             tf.translation = Vec3::new(8.25, ground_hit.point_m[1] + 4.0, 8.25);
@@ -1906,9 +1946,15 @@ mod tests {
             9
         );
 
-        // (c) 毒锁后移回自然凸起并持合法 Ready 的 terrain_shaper 右键塑形：零地形修改。
+        // (c) 毒锁后同步角色眼位并移回自然凸起，持合法 Ready 的 terrain_shaper 右键塑形：零地形修改。
         {
             let world = app.world_mut();
+            let mut p = world.resource_mut::<PlayerState>();
+            p.character = CharacterState::new([
+                sculpt_aim_x,
+                sculpt_hit.point_m[1] + 4.0 - world::CHARACTER_EYE_HEIGHT,
+                8.25,
+            ]);
             let mut q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
             let mut tf = q.single_mut(world).unwrap();
             tf.translation = Vec3::new(sculpt_aim_x, sculpt_hit.point_m[1] + 4.0, 8.25);
@@ -1969,13 +2015,37 @@ mod tests {
 
         // 2. 验证本笔提交 `tx.commit` 编码失败触发毒锁时当笔内存/库存/磁盘配对一致，且后续点击立刻冻结。
         let dir2 = TempPackDir::new("poison_on_commit");
-        let (mut app2, storage2, _, _, picked2) = make_persisted_app(&dir2.0);
+        let (mut app2, storage2, reg2, _, picked2) = make_persisted_app(&dir2.0);
         let cc2 = ChunkCoord::from_world_voxel(
             picked2.place_coord[0],
             picked2.place_coord[1],
             picked2.place_coord[2],
         );
+        // 先在磁盘落下初始 V0/P0 快照（0 脏块，背包 10 砖），便于重开后核对未发生半落盘扣料。
+        {
+            let host = app2.world().non_send::<StreamerHost>();
+            let streamer = host.streamer.as_ref().unwrap();
+            let cam_state = app2.world().resource::<CameraState>();
+            let player = app2.world().resource::<PlayerState>();
+            let inv = app2.world().resource::<PlayerInventory>();
+            crate::persist::save_active_world(
+                streamer,
+                cam_state,
+                player,
+                None,
+                Some(&inv.profile),
+            )
+            .expect("save initial V0/P0 snapshot");
+        }
         assert_eq!(storage2.saved_chunk_count(), 0);
+        assert_eq!(
+            storage2
+                .load_player_profile(&reg2)
+                .unwrap()
+                .inventory
+                .total_count("core:brick"),
+            10
+        );
         // 非有限 yaw 会使 build_updated_meta 编码失败并在持有脏块批次的 EditTxGuard::commit 内锁存 poison。
         app2.world_mut().resource_mut::<CameraState>().yaw = f32::NAN;
         app2.world_mut()
@@ -2089,6 +2159,14 @@ mod tests {
         let reopened = WorldStorage::open_existing(&dir2.0).expect("reopen clean disk");
         assert_eq!(reopened.saved_chunk_count(), 0);
         assert!(reopened.load_chunk(cc2).unwrap().is_none());
+        assert_eq!(
+            reopened
+                .load_player_profile(&reg2)
+                .expect("load reopened player profile")
+                .inventory
+                .total_count("core:brick"),
+            10
+        );
         reopened.flush_and_shutdown().unwrap();
     }
 }
