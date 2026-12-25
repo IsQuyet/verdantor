@@ -1395,3 +1395,110 @@ fn patrol_max_lod_3_and_4_motion_retraction_and_cold_start_equivalence() {
         }
     }
 }
+
+#[test]
+fn prev_balance_collapses_when_classifier_becomes_clean_uniform() {
+    // 1. max_lod = 3 反例位姿：首帧全 MaybeSurface，次帧将 L2(2,0,0) 及其子树转为 AlwaysAir。
+    let view_l3 = LodViewParams {
+        camera_pos: [87.0, 16.0, 16.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        fov_y_rad: std::f32::consts::FRAC_PI_2,
+        viewport_height_px: 200.0,
+        max_lod: 3,
+        quality: LodQuality::Low,
+        root_radius: 1,
+    };
+    let cleared_l2 = LodCoord::new(2, ChunkCoord::new(2, 0, 0));
+    let mut classify_all = |_, _, _| RegionClass::MaybeSurface;
+    let mut classify_cleared_l2 = |node: LodCoord, _, _| {
+        if node.has_ancestor(cleared_l2) {
+            RegionClass::AlwaysAir
+        } else {
+            RegionClass::MaybeSurface
+        }
+    };
+
+    let mut inc_l3 = LodTree::default();
+    inc_l3.update(view_l3, LodContentBounds::unbounded(), &mut classify_all);
+    assert!(
+        inc_l3.balance_forced.contains(&cleared_l2),
+        "前置条件：首帧 L2(2,0,0) 应因 2:1 平衡被强制拆分"
+    );
+
+    let prev_desired = inc_l3.desired().clone();
+    let diff = inc_l3.update(
+        view_l3,
+        LodContentBounds::unbounded(),
+        &mut classify_cleared_l2,
+    );
+    assert_diff_matches(&prev_desired, &diff, inc_l3.desired());
+    assert_strict_2_to_1_balance_and_tables(&inc_l3, &mut classify_cleared_l2);
+    assert!(
+        inc_l3.is_desired(cleared_l2),
+        "转为 AlwaysAir 后 L2(2,0,0) 必须折回为单一粗叶"
+    );
+    assert!(
+        !inc_l3.balance_forced.contains(&cleared_l2),
+        "转为 AlwaysAir 后 L2(2,0,0) 不得残留在 balance_forced"
+    );
+
+    let mut cold_l3 = LodTree::default();
+    cold_l3.update(
+        view_l3,
+        LodContentBounds::unbounded(),
+        &mut classify_cleared_l2,
+    );
+    assert_eq!(inc_l3.desired(), cold_l3.desired());
+    assert_eq!(inc_l3.desired_l0(), cold_l3.desired_l0());
+    assert_eq!(inc_l3.split_nodes, cold_l3.split_nodes);
+    assert_eq!(inc_l3.balance_forced, cold_l3.balance_forced);
+
+    // 2. max_lod = 4 四级级联位姿：次帧将 L3(2,0,0) 及其子树（含 L2(4,0,0)）转为 AlwaysAir，
+    // 验证 cascade_up 依赖链与关联跨角节点 L3(2,-1,0) 也同步正确回缩，与冷启动完全一致。
+    let view_l4 = LodViewParams {
+        camera_pos: [223.5, 16.0, 16.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        fov_y_rad: std::f32::consts::FRAC_PI_2,
+        viewport_height_px: 60.0,
+        max_lod: 4,
+        quality: LodQuality::Low,
+        root_radius: 1,
+    };
+    let cleared_l3 = LodCoord::new(3, ChunkCoord::new(2, 0, 0));
+    let mut classify_cleared_l3 = |node: LodCoord, _, _| {
+        if node.has_ancestor(cleared_l3) {
+            RegionClass::AlwaysAir
+        } else {
+            RegionClass::MaybeSurface
+        }
+    };
+
+    let mut inc_l4 = LodTree::default();
+    inc_l4.update(view_l4, LodContentBounds::unbounded(), &mut classify_all);
+    assert!(inc_l4.balance_forced.contains(&cleared_l3));
+    assert!(
+        inc_l4
+            .balance_forced
+            .contains(&LodCoord::new(2, ChunkCoord::new(4, 0, 0)))
+    );
+
+    let prev_l4 = inc_l4.desired().clone();
+    let diff_l4 = inc_l4.update(
+        view_l4,
+        LodContentBounds::unbounded(),
+        &mut classify_cleared_l3,
+    );
+    assert_diff_matches(&prev_l4, &diff_l4, inc_l4.desired());
+    assert_strict_2_to_1_balance_and_tables(&inc_l4, &mut classify_cleared_l3);
+
+    let mut cold_l4 = LodTree::default();
+    cold_l4.update(
+        view_l4,
+        LodContentBounds::unbounded(),
+        &mut classify_cleared_l3,
+    );
+    assert_eq!(inc_l4.desired(), cold_l4.desired());
+    assert_eq!(inc_l4.desired_l0(), cold_l4.desired_l0());
+    assert_eq!(inc_l4.split_nodes, cold_l4.split_nodes);
+    assert_eq!(inc_l4.balance_forced, cold_l4.balance_forced);
+}

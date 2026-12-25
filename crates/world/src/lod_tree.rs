@@ -412,6 +412,9 @@ pub struct LodTree {
     /// 按 LOD 层级分桶存储已裂开内部节点，使 2:1 平衡协调零全表扫描、零临时分配。
     split_nodes: [FastHashSet<ChunkCoord>; LOD_LEVEL_COUNT],
     balance_forced: FastHashSet<LodCoord>,
+    cascade_down: Vec<LodCoord>,
+    cascade_up: Vec<LodCoord>,
+    collapse_scratch: Vec<LodCoord>,
     roots: Option<RootGridBounds>,
 }
 
@@ -664,8 +667,10 @@ impl LodTree {
         diff: &mut LodCutDiff,
         emit_diff: bool,
     ) {
-        let mut cascade_down: Vec<LodCoord> = Vec::new();
-        let mut cascade_up: Vec<LodCoord> = Vec::new();
+        let mut cascade_down = std::mem::take(&mut self.cascade_down);
+        let mut cascade_up = std::mem::take(&mut self.cascade_up);
+        cascade_down.clear();
+        cascade_up.clear();
 
         for level in 2..=max_lod {
             let level_idx = level as usize;
@@ -699,7 +704,11 @@ impl LodTree {
                                 cascade_down.push(nb);
                             }
                         }
-                    } else if prev_balance.remove(&nb) {
+                    } else if !prev_balance.is_empty()
+                        && prev_balance.contains(&nb)
+                        && !is_clean_uniform(nb, ctx)
+                    {
+                        prev_balance.remove(&nb);
                         self.balance_forced.insert(nb);
                     }
                 }
@@ -719,7 +728,11 @@ impl LodTree {
                         && !is_clean_uniform(child, ctx)
                     {
                         self.split_node_for_balance(child, prev_balance, diff, emit_diff);
-                        if !prev_balance.is_empty() && prev_balance.remove(&parent) {
+                        if !prev_balance.is_empty()
+                            && prev_balance.contains(&parent)
+                            && !is_clean_uniform(parent, ctx)
+                        {
+                            prev_balance.remove(&parent);
                             self.balance_forced.insert(parent);
                             if parent.level < max_lod {
                                 cascade_up.push(parent);
@@ -751,7 +764,11 @@ impl LodTree {
                                 cascade_down.push(nb);
                             }
                         }
-                    } else if prev_balance.remove(&nb) {
+                    } else if !prev_balance.is_empty()
+                        && prev_balance.contains(&nb)
+                        && !is_clean_uniform(nb, ctx)
+                    {
+                        prev_balance.remove(&nb);
                         self.balance_forced.insert(nb);
                         if next_level < max_lod {
                             cascade_up.push(nb);
@@ -761,11 +778,16 @@ impl LodTree {
             }
         }
 
+        self.cascade_down = cascade_down;
+        self.cascade_up = cascade_up;
+
         if !prev_balance.is_empty() {
-            let mut to_collapse: Vec<LodCoord> = prev_balance.drain().collect();
+            let mut to_collapse = std::mem::take(&mut self.collapse_scratch);
+            to_collapse.clear();
+            to_collapse.extend(prev_balance.drain());
             // 必须由细到粗折叠：先收起不再受约束的子节点，外层父节点才能观察到无子级拆分并同步收起。
             to_collapse.sort_unstable_by_key(|n| n.level);
-            for node in to_collapse {
+            for &node in &to_collapse {
                 if node
                     .children()
                     .iter()
@@ -785,6 +807,8 @@ impl LodTree {
                     }
                 }
             }
+            to_collapse.clear();
+            self.collapse_scratch = to_collapse;
         }
     }
 
@@ -895,6 +919,9 @@ impl LodTree {
         self.desired_l0.clear();
         self.clear_split_nodes();
         self.balance_forced.clear();
+        self.cascade_down.clear();
+        self.cascade_up.clear();
+        self.collapse_scratch.clear();
         self.roots = None;
     }
 
