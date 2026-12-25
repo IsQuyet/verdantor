@@ -1456,44 +1456,37 @@ impl VdbVolume {
         }
     }
 
-    /// 原子批量提交体素编辑（支持未物化冷块只读基准与写前提交门）：
-    /// 仅在 `gate` 返回 `Ok(())` 后才写入卷并递增 `generation`；若 `gate` 返回 `Err`，卷与代次保持零修改。
-    #[expect(
-        clippy::type_complexity,
-        reason = "返回撤销记录与共享脏块列表以免重复克隆或新增仅单处消费的包装类型"
-    )]
-    pub fn try_commit_edits_with_fallback<'a, E>(
+    /// 原子批量提交体素编辑（支持未物化冷块只读基准），返回撤销记录与本次实际变更的共享区块快照。
+    pub fn commit_edits_with_fallback<'a>(
         &mut self,
         edits: &[(WorldVoxel, VoxelSample)],
         mut fallback_page: impl FnMut([i64; 3]) -> Option<&'a ChunkData>,
-        gate: impl FnOnce(&[(ChunkCoord, std::sync::Arc<ChunkData>)], &[UndoEntry]) -> Result<(), E>,
-    ) -> Result<(EditUndo, Vec<(ChunkCoord, std::sync::Arc<ChunkData>)>), E> {
+    ) -> (EditUndo, Vec<(ChunkCoord, std::sync::Arc<ChunkData>)>) {
         let (staged_raw, undo_entries) = self.stage_edits(edits, &mut fallback_page);
         if staged_raw.is_empty() {
-            return Ok((
+            return (
                 EditUndo {
                     volume_id: self.volume_id,
                     entries: undo_entries,
                 },
                 Vec::new(),
-            ));
+            );
         }
         let staged: Vec<(ChunkCoord, std::sync::Arc<ChunkData>)> = staged_raw
             .into_iter()
             .map(|(p, page)| (ChunkCoord::new(p[0], p[1], p[2]), std::sync::Arc::new(page)))
             .collect();
-        gate(&staged, &undo_entries)?;
         for (coord, page) in &staged {
             self.set_page_no_bump([coord.x, coord.y, coord.z], (**page).clone());
         }
         self.bump_generation();
-        Ok((
+        (
             EditUndo {
                 volume_id: self.volume_id,
                 entries: undo_entries,
             },
             staged,
-        ))
+        )
     }
 
     /// 原子校验并应用 [`EditUndo`]：先确认卷身份与全部目标体素仍等于 `after`，冲突时整批拒绝且零修改。
@@ -1526,26 +1519,20 @@ impl VdbVolume {
         Ok(())
     }
 
-    /// 原子校验并应用 [`EditUndo`]（支持未物化冷块只读基准与写前提交门）：
-    /// 冲突返回 `Err(Ok(conflict))`，提交门拒绝返回 `Err(Err(err))`，两种失败均保持卷与代次零修改。
-    #[expect(
-        clippy::type_complexity,
-        reason = "同时区分撤销冲突与泛型提交门错误且复用共享脏块列表，避免新增单处消费枚举"
-    )]
-    pub fn try_apply_undo_with_fallback<'a, E>(
+    /// 原子校验并应用 [`EditUndo`]（支持未物化冷块只读基准）：冲突返回 `Err(conflict)` 且卷与代次保持零修改。
+    pub fn apply_undo_with_fallback<'a>(
         &mut self,
         undo: EditUndo,
         mut fallback_page: impl FnMut([i64; 3]) -> Option<&'a ChunkData>,
-        gate: impl FnOnce(&[(ChunkCoord, std::sync::Arc<ChunkData>)]) -> Result<(), E>,
-    ) -> Result<Vec<(ChunkCoord, std::sync::Arc<ChunkData>)>, Result<UndoConflict, E>> {
+    ) -> Result<Vec<(ChunkCoord, std::sync::Arc<ChunkData>)>, UndoConflict> {
         if undo.entries.is_empty() {
             return Ok(Vec::new());
         }
         if undo.volume_id != self.volume_id {
-            return Err(Ok(UndoConflict::VolumeMismatch {
+            return Err(UndoConflict::VolumeMismatch {
                 expected: undo.volume_id,
                 actual: self.volume_id,
-            }));
+            });
         }
         for entry in &undo.entries {
             let page_coord = [
@@ -1565,11 +1552,11 @@ impl VdbVolume {
                 self.get_voxel(entry.world.x, entry.world.y, entry.world.z)
             };
             if actual != entry.after {
-                return Err(Ok(UndoConflict::VoxelModified {
+                return Err(UndoConflict::VoxelModified {
                     world: entry.world,
                     expected: entry.after,
                     actual,
-                }));
+                });
             }
         }
         let restore: Vec<(WorldVoxel, VoxelSample)> = undo
@@ -1577,9 +1564,8 @@ impl VdbVolume {
             .into_iter()
             .map(|e| (e.world, e.before))
             .collect();
-        self.try_commit_edits_with_fallback(&restore, fallback_page, |staged, _| gate(staged))
-            .map(|(_, staged)| staged)
-            .map_err(Err)
+        let (_, staged) = self.commit_edits_with_fallback(&restore, fallback_page);
+        Ok(staged)
     }
 
     fn get_page_clone(&self, page_coord: [i64; 3]) -> ChunkData {
