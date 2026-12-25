@@ -399,8 +399,10 @@ impl WorldStreamer {
         if newly_faulted.is_empty() {
             return false;
         }
-        for (coord, reason) in newly_faulted {
-            self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
+        for (coord, reason) in &newly_faulted {
+            self.record_faulted_chunk_and_refresh_neighbors(*coord, reason.clone());
+        }
+        for (coord, _) in newly_faulted {
             self.stage_center_faulted_l0(coord);
         }
         true
@@ -455,7 +457,11 @@ impl WorldStreamer {
             self.cleanup_faulted_physics_demand(nb);
             self.in_flight_mesh.remove(&nb);
             self.staged_meshes.remove(&LodCoord::l0(nb));
-            if self.lod_tree.contains_l0(nb) && !self.is_chunk_faulted(nb) {
+            if self.is_chunk_faulted(nb) {
+                // 已被邻居故障推进版本号并清空旧暂存的已故障邻块，必须以最新版本号补回故障降级空网格，
+                // 防止同批多块故障或 poll() 前跨次先后相邻故障丢弃降级交付导致假 idle。
+                self.stage_center_faulted_l0(nb);
+            } else if self.lod_tree.contains_l0(nb) {
                 requeued_gen |= self.schedule_l0_mesh_deferred(nb, false);
             } else {
                 self.cancel_l0_mesh(nb);

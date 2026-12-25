@@ -241,6 +241,7 @@ impl WorldStreamer {
                 let has_faulted = !faulted.is_empty();
                 for (fc, reason) in faulted {
                     self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
+                    self.stage_center_faulted_l0(fc);
                 }
                 if job_content_rev != self.lod_overlay.content_rev(coord) {
                     if self.is_desired(coord) {

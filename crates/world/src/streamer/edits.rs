@@ -550,6 +550,7 @@ impl WorldStreamer {
             Ok(temp) => temp,
             Err((coord, reason)) => {
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason.clone());
+                self.stage_center_faulted_l0(coord);
                 return Err(ChunkFaultError { coord, reason });
             }
         };
@@ -615,6 +616,7 @@ impl WorldStreamer {
             Ok(temp) => temp,
             Err((coord, reason)) => {
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason.clone());
+                self.stage_center_faulted_l0(coord);
                 return Err(VdbUndoError::ChunkFaulted(ChunkFaultError {
                     coord,
                     reason,
@@ -1122,7 +1124,11 @@ impl WorldStreamer {
                 self.l0_geometries.remove(&coord);
                 let _ = self.collider.remove_geometry(coord);
             }
-            if self.is_desired(lod) && !self.is_chunk_faulted(coord) {
+            if self.is_chunk_faulted(coord) {
+                self.stage_center_faulted_l0(coord);
+                continue;
+            }
+            if self.is_desired(lod) {
                 let target = self.desired_delivery_key(lod);
                 if !physics_held && target.is_l0_pruned() {
                     continue;

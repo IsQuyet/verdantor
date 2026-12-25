@@ -1062,3 +1062,126 @@ fn prepare_walk_collision_aabb_reports_faulted_when_dispatch_syncs_storage_fault
     drop(streamer2);
     drop(storage2);
 }
+
+#[test]
+fn adjacent_l0_chunks_faulting_simultaneously_or_sequentially_before_poll_both_deliver_degraded() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        base_height: 8,
+        relief: 0.0,
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let bad_a = ChunkCoord::new(1, 0, 0);
+    let bad_b = ChunkCoord::new(1, 0, 1);
+    let lod_a = LodCoord::l0(bad_a);
+    let lod_b = LodCoord::l0(bad_b);
+
+    let seed_two_corrupt_storage = |dir: &std::path::Path| -> Arc<WorldStorage> {
+        {
+            let storage =
+                WorldStorage::create_new(dir, crate::WorldMeta::with_seed(generator.config().seed))
+                    .expect("create storage");
+            storage.mark_dirty(bad_a, Arc::new(generator.generate_chunk(bad_a)));
+            storage.mark_dirty(bad_b, Arc::new(generator.generate_chunk(bad_b)));
+            storage.flush_and_shutdown().unwrap();
+        }
+        crate::storage::inject_corrupt_chunk_record_for_test(dir, bad_a, b"VDCK_CORRUPT_ADJ_A");
+        crate::storage::inject_corrupt_chunk_record_for_test(dir, bad_b, b"VDCK_CORRUPT_ADJ_B");
+        Arc::new(WorldStorage::open_existing(dir).expect("reopen storage"))
+    };
+
+    for sequential_before_poll in [false, true] {
+        let tag = if sequential_before_poll {
+            "adj_fault_seq"
+        } else {
+            "adj_fault_batch"
+        };
+        let dir = TempWorldDir::new(tag);
+        let storage = seed_two_corrupt_storage(dir.path());
+        let mut streamer =
+            WorldStreamer::with_storage(generator, m1_config(8, 0), Arc::clone(&storage));
+        // 冻结后台派发，构造首次 poll() 前的确定性故障窗口。
+        streamer.set_in_flight_limits(0, 0);
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        assert!(streamer.is_desired(lod_a) && streamer.is_desired(lod_b));
+        assert!(!streamer.is_delivered(lod_a) && !streamer.is_delivered(lod_b));
+
+        if sequential_before_poll {
+            // 跨次先后相邻故障：先触发 bad_a 故障并同步进 staged_meshes，poll() 前再触发 bad_b 故障并同步。
+            assert!(storage.load_chunk(bad_a).is_err());
+            assert!(streamer.sync_storage_faults());
+            assert!(
+                streamer.is_staged_key_current(lod_a),
+                "bad_a 首次故障同步后应暂存当前版本的故障降级空网格"
+            );
+
+            assert!(storage.load_chunk(bad_b).is_err());
+            assert!(streamer.sync_storage_faults());
+        } else {
+            // 同批同时故障：首次 poll() 前两块相邻损坏块均已触发存储层故障，一次 sync_storage_faults 批量同步。
+            assert!(storage.load_chunk(bad_a).is_err());
+            assert!(storage.load_chunk(bad_b).is_err());
+            assert!(streamer.sync_storage_faults());
+        }
+
+        // 两块在 poll() 前均必须以最新版本号留在 staged_meshes 中，且绝不得假 idle。
+        assert!(
+            streamer.is_staged_key_current(lod_a),
+            "相邻故障后 bad_a 必须以最新 surface_input_rev 保留在 staged_meshes 中 (seq={sequential_before_poll})"
+        );
+        assert!(
+            streamer.is_staged_key_current(lod_b),
+            "相邻故障后 bad_b 必须以最新 surface_input_rev 保留在 staged_meshes 中 (seq={sequential_before_poll})"
+        );
+        assert!(
+            !streamer.is_idle(),
+            "poll() 消费故障降级暂存前严禁假 idle (seq={sequential_before_poll})"
+        );
+
+        // 恢复派发并完整收敛：两块均必须完成故障降级空交付、无假 idle、spatial_demand_counts 零欠账。
+        streamer.set_in_flight_limits(16, 16);
+        let mut ev = Vec::new();
+        streamer.wait_until_idle(&mut ev);
+
+        assert!(streamer.is_idle());
+        for (coord, lod) in [(bad_a, lod_a), (bad_b, lod_b)] {
+            assert!(streamer.is_chunk_faulted(coord));
+            assert!(
+                streamer.is_delivered(lod),
+                "相邻故障块 {coord:?} 最终必须完成降级交付 (seq={sequential_before_poll})"
+            );
+            assert!(
+                streamer.is_delivered_key_current(lod),
+                "相邻故障块 {coord:?} 交付键必须匹配最新版本号 (seq={sequential_before_poll})"
+            );
+            assert!(
+                matches!(
+                    streamer.delivered_key(lod),
+                    Some(DeliveryKey::L0FaultDegraded { .. })
+                ),
+                "相邻故障块 {coord:?} 交付键必须为 L0FaultDegraded (seq={sequential_before_poll})"
+            );
+            assert!(!streamer.delivered_non_empty(lod));
+            assert!(
+                ev.iter().any(|e| match e {
+                    WorldEvent::MeshReady { coord: c, geometry } =>
+                        *c == lod && geometry.is_empty(),
+                    WorldEvent::MeshSwap(batch) =>
+                        batch.install.iter().any(|(c, g)| *c == lod && g.is_empty()),
+                    _ => false,
+                }),
+                "poll() 事件流中必须包含故障块 {coord:?} 的降级空网格交付 (seq={sequential_before_poll})"
+            );
+        }
+        let (desired_total, delivered_target) = streamer.spatial_demand_counts();
+        assert!(desired_total > 0);
+        assert_eq!(
+            delivered_target, desired_total,
+            "相邻多块故障收敛后 spatial_demand_counts 必须零欠账 (seq={sequential_before_poll})"
+        );
+        streamer.assert_transition_index_consistent();
+
+        drop(streamer);
+        drop(storage);
+    }
+}
