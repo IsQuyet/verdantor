@@ -1,5 +1,5 @@
 use super::{
-    super::*,
+    super::{scheduling::InFlightL0Mesh, *},
     fixtures::{
         TempWorldDir, brick_id, create_persisted_streamer, lod_config, m1_config,
         seed_corrupt_chunk_storage, view_params, wait_idle,
@@ -95,13 +95,15 @@ fn distant_lod_fault_propagates_to_l0_approach_without_stalling_neighbors() {
     let mut ev = Vec::new();
     streamer.update_focus(ChunkCoord::new(11, 0, 0), 2);
     streamer.wait_until_idle(&mut ev);
-    assert!(!streamer.lod_tree.contains_l0(bad_coord));
+    assert!(!streamer.scheduling.lod_tree().contains_l0(bad_coord));
     assert!(streamer.is_chunk_faulted(bad_coord));
     let affected_l1 = LodCoord::l0(bad_coord).parent();
+    let affected_spec = streamer.scheduling.lod_tree().transition_spec(affected_l1);
     assert!(
         streamer
-            .mesh_cache
-            .get(affected_l1, streamer.lod_tree.transition_spec(affected_l1))
+            .scheduling
+            .mesh_cache_mut()
+            .get(affected_l1, affected_spec)
             .is_none(),
         "含故障块的 LOD 节点不得把程序化假网格写入 mesh_cache"
     );
@@ -113,7 +115,7 @@ fn distant_lod_fault_propagates_to_l0_approach_without_stalling_neighbors() {
     assert!(streamer.chunk(bad_coord).is_none());
     assert!(streamer.chunk(ChunkCoord::new(0, 0, 0)).is_some());
     assert!(streamer.is_delivered(LodCoord::l0(ChunkCoord::new(0, 0, 0))));
-    assert!(streamer.needs_mesh.is_empty());
+    assert!(streamer.scheduling.needs_mesh_is_empty());
 
     let bad_origin = bad_coord.origin_voxel().unwrap();
     assert_eq!(
@@ -141,7 +143,7 @@ fn sync_edit_preempting_in_flight_fault_chunk_wakes_waiting_neighbors_and_conver
     let mut streamer = WorldStreamer::with_storage(generator, m1_config(1, 0), storage);
     streamer.update_focus(good_coord, 1);
     streamer.clear_pending_gen();
-    streamer.in_flight_gen.clear();
+    streamer.scheduling.in_flight_gen_clear_for_test();
     for c in streamer.residency.clone_l0_mesh_closures_for_test() {
         streamer.cancel_l0_mesh(c);
     }
@@ -158,10 +160,10 @@ fn sync_edit_preempting_in_flight_fault_chunk_wakes_waiting_neighbors_and_conver
         }
     }
     // 模拟 bad_coord 正在后台加载、邻块 good_coord 因等待它而停留在 needs_mesh。
-    streamer.in_flight_gen.insert(bad_coord, 999);
+    streamer.scheduling.insert_in_flight_gen(bad_coord, 999);
     streamer.schedule_l0_mesh(good_coord, false);
-    assert!(streamer.needs_mesh.contains(&good_coord));
-    assert!(!streamer.ready_mesh.contains(&good_coord));
+    assert!(streamer.scheduling.needs_mesh_contains(good_coord));
+    assert!(!streamer.scheduling.ready_mesh_contains(good_coord));
 
     // 同步编辑抢占坏块：ensure_l0_chunk 必须通知等待邻块立刻重算就绪并进入 ready_mesh。
     let bad_origin = bad_coord.origin_voxel().unwrap();
@@ -171,12 +173,12 @@ fn sync_edit_preempting_in_flight_fault_chunk_wakes_waiting_neighbors_and_conver
     );
     assert_eq!(outcome.modified_voxels, 0);
     assert!(streamer.is_chunk_faulted(bad_coord));
-    assert!(!streamer.in_flight_gen.contains_key(&bad_coord));
-    assert!(!streamer.needs_mesh.contains(&good_coord));
-    assert!(streamer.ready_mesh.contains(&good_coord));
+    assert!(!streamer.scheduling.has_in_flight_gen(bad_coord));
+    assert!(!streamer.scheduling.needs_mesh_contains(good_coord));
+    assert!(streamer.scheduling.ready_mesh_contains(good_coord));
 
     let _ = wait_idle(&mut streamer);
-    assert!(streamer.needs_mesh.is_empty());
+    assert!(streamer.scheduling.needs_mesh_is_empty());
     assert!(streamer.is_delivered(LodCoord::l0(good_coord)));
     streamer.shutdown().unwrap();
 }
@@ -196,7 +198,7 @@ fn sync_edit_clears_in_flight_mesh_without_permanent_stall() {
 
     let coord = ChunkCoord::new(0, 0, 0);
     let stale_rev = streamer.surface_input_rev(coord);
-    streamer.in_flight_mesh.insert(
+    streamer.scheduling.insert_in_flight_mesh(
         coord,
         InFlightL0Mesh {
             ticket: 77_777,
@@ -212,7 +214,7 @@ fn sync_edit_clears_in_flight_mesh_without_permanent_stall() {
     let out = streamer.edit_block([origin[0] + 8, origin[1] + 8, origin[2] + 8], BlockId(1));
     assert!(out.modified_voxels > 0);
     assert!(
-        !streamer.in_flight_mesh.contains_key(&coord),
+        !streamer.scheduling.has_in_flight_mesh(coord),
         "同步编辑必须取消旧在途构网任务"
     );
     assert!(
@@ -251,7 +253,7 @@ fn aabb_collision_readiness_reports_storage_fault_before_view_and_over_loading()
     assert!(storage.is_chunk_faulted(bad_coord));
 
     let mut streamer = WorldStreamer::with_storage(generator, StreamerConfig::default(), storage);
-    assert!(streamer.view.is_none());
+    assert!(streamer.scheduling.view().is_none());
 
     // 非有限坐标维持 Loading，不越界扫描。
     assert_eq!(
@@ -443,16 +445,14 @@ fn in_flight_gen_never_overwrites_vdb_edit_or_undo() {
     let mut streamer = WorldStreamer::new(generator, m1_config(16, 0));
     streamer.update_focus(target_cc, 0);
     assert!(
-        streamer.in_flight_gen.contains_key(&target_cc)
-            || streamer.pending_gen_set.contains(&target_cc)
+        streamer.scheduling.has_in_flight_gen(target_cc)
+            || streamer.scheduling.pending_gen_set_contains(target_cc)
     );
     // 若尚未派发则模拟在途票据，覆盖“已发出但尚未回传”的精确竞态窗口。
-    if !streamer.in_flight_gen.contains_key(&target_cc) {
-        streamer.pending_gen.retain(|&(_, _, c)| c != target_cc);
-        streamer.pending_gen_set.remove(&target_cc);
-        streamer.next_ticket += 1;
-        let ticket = streamer.next_ticket;
-        streamer.in_flight_gen.insert(target_cc, ticket);
+    if !streamer.scheduling.has_in_flight_gen(target_cc) {
+        streamer.scheduling.remove_pending_gen(target_cc);
+        let ticket = streamer.scheduling.alloc_ticket();
+        streamer.scheduling.insert_in_flight_gen(target_cc, ticket);
         let stale_chunk = Arc::new(ChunkData::uniform(VoxelSample::AIR));
         let stale_summary = ChunkLightSummary::extract(&stale_chunk, &streamer.content);
         let _ = streamer.done_tx.send(WorkerDone::Gen {
@@ -484,9 +484,10 @@ fn in_flight_gen_never_overwrites_vdb_edit_or_undo() {
 
     // 2. 再次模拟带旧编辑载荷的在途票据后执行 apply_vdb_undo：撤销回纯空必须保持生效。
     let _ = streamer.remove_chunk(target_cc);
-    streamer.next_ticket += 1;
-    let stale_ticket = streamer.next_ticket;
-    streamer.in_flight_gen.insert(target_cc, stale_ticket);
+    let stale_ticket = streamer.scheduling.alloc_ticket();
+    streamer
+        .scheduling
+        .insert_in_flight_gen(target_cc, stale_ticket);
     let stale_edited = Arc::new(streamer.residency.vdb_get_chunk32(target_cc));
     let stale_summary = ChunkLightSummary::extract(&stale_edited, &streamer.content);
     let _ = streamer.done_tx.send(WorkerDone::Gen {
@@ -787,7 +788,7 @@ fn neighbor_chunk_fault_isolates_degraded_visual_from_collider_lru_and_exposes_f
         streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
         ev.clear();
         streamer.wait_until_idle(&mut ev);
-        assert!(!streamer.mesh_cache.contains_l0(good));
+        assert!(!streamer.scheduling.mesh_cache().contains_l0(good));
     }
 
     // 2. 持久化冷损坏邻块 bad：物理保活 good 经异步单飞发现冷盘邻块损坏后，
@@ -825,7 +826,7 @@ fn neighbor_chunk_fault_isolates_degraded_visual_from_collider_lru_and_exposes_f
             streamer.retain_l0_collision(good),
             AabbCollisionReadiness::Faulted
         );
-        assert!(!streamer.mesh_cache.contains_l0(good));
+        assert!(!streamer.scheduling.mesh_cache().contains_l0(good));
         streamer.shutdown().unwrap();
     }
 }
@@ -850,7 +851,7 @@ fn readonly_cold_sample_fault_while_pending_gen_converges_closure_and_reports_fa
 
     // max_gen=1 时 center(dist=0) 先占满唯一 Gen 槽，bad(dist=1) 必然仍在 pending_gen 排队。
     assert!(
-        streamer.pending_gen_set.contains(&bad),
+        streamer.scheduling.pending_gen_set_contains(bad),
         "bad 应尚在 pending_gen 中等待加载"
     );
     assert!(
@@ -871,10 +872,10 @@ fn readonly_cold_sample_fault_while_pending_gen_converges_closure_and_reports_fa
         streamer.is_idle(),
         "只读发现坏盘后调度器必须干净收敛至 idle"
     );
-    assert!(streamer.pending_gen.is_empty());
-    assert!(streamer.pending_gen_set.is_empty());
-    assert!(streamer.needs_mesh.is_empty());
-    assert!(streamer.ready_mesh.is_empty());
+    assert!(streamer.scheduling.pending_gen_is_empty());
+    assert!(streamer.scheduling.pending_gen_set_is_empty());
+    assert!(streamer.scheduling.needs_mesh_is_empty());
+    assert!(streamer.scheduling.ready_mesh_is_empty());
     assert!(streamer.residency.l0_mesh_closures_is_empty());
     assert!(streamer.residency.supply_refcounts_is_empty());
     assert!(streamer.residency.supply_is_empty());
@@ -955,10 +956,10 @@ fn sync_vdb_edit_touching_unloaded_retained_corrupt_neighbor_faults_without_pani
     let _ = wait_idle(&mut streamer);
 
     assert!(streamer.is_idle(), "故障后流式调度队列必须完整收敛至 idle");
-    assert!(streamer.pending_gen.is_empty());
-    assert!(streamer.pending_gen_set.is_empty());
-    assert!(streamer.needs_mesh.is_empty());
-    assert!(streamer.ready_mesh.is_empty());
+    assert!(streamer.scheduling.pending_gen_is_empty());
+    assert!(streamer.scheduling.pending_gen_set_is_empty());
+    assert!(streamer.scheduling.needs_mesh_is_empty());
+    assert!(streamer.scheduling.ready_mesh_is_empty());
     assert!(streamer.residency.l0_mesh_closures_is_empty());
     assert!(streamer.residency.supply_refcounts_is_empty());
     assert!(streamer.residency.supply_is_empty());

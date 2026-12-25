@@ -83,7 +83,7 @@ impl WorldStreamer {
                             .staged_key(lod)
                             .is_some_and(DeliveryKey::is_l0_fault_degraded)
                             || (self.residency.has_chunk(lod.coord)
-                                && (self.hysteresis_l0.contains(&lod.coord)
+                                && (self.scheduling.hysteresis_contains(lod.coord)
                                     || self.find_desired_ancestor(lod).is_some())
                                 && self.is_staged_current(lod)))
                     {
@@ -112,7 +112,7 @@ impl WorldStreamer {
                                 need_sort |= self.enqueue_gen(lod.coord, prio);
                             }
                             if target.is_l0_macro_shell() {
-                                self.ready_mesh.insert(lod.coord);
+                                self.scheduling.mark_mesh_ready(lod.coord);
                             } else {
                                 need_sort |= self.schedule_l0_mesh_deferred(lod.coord, prio);
                             }
@@ -123,9 +123,9 @@ impl WorldStreamer {
                     } else if lod.level > 0
                         && !self.is_delivered_key_current(lod)
                         && !self.is_in_flight_key_current(lod)
-                        && !self.pending_lod.contains(lod)
+                        && !self.scheduling.pending_lod_contains(lod)
                     {
-                        self.enqueue_pending_lod(lod, self.focus_chunk, true);
+                        self.enqueue_pending_lod(lod, self.scheduling.focus_chunk(), true);
                     }
                     continue;
                 }
@@ -344,7 +344,7 @@ impl WorldStreamer {
         lod.level > 0
             && self.is_desired(lod)
             && self.is_delivered(lod)
-            && self.delivered_spec(lod) != Some(self.lod_tree.transition_spec(lod))
+            && self.delivered_spec(lod) != Some(self.scheduling.lod_tree().transition_spec(lod))
     }
 
     pub(in crate::streamer) fn for_each_desired_leaf(
@@ -439,8 +439,8 @@ impl WorldStreamer {
             TransitionAction::UpdateSpec(lod) => {
                 let old_spec = self.delivered_spec(lod).unwrap_or(TransitionSpec::NONE);
                 let new_spec = match memo {
-                    Some(m) => m.transition_spec(&self.lod_tree, lod),
-                    None => self.lod_tree.transition_spec(lod),
+                    Some(m) => m.transition_spec(self.scheduling.lod_tree(), lod),
+                    None => self.scheduling.lod_tree().transition_spec(lod),
                 };
                 for (face, dir) in TRANSITION_FACE_DIRS {
                     let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) else {
@@ -489,8 +489,8 @@ impl WorldStreamer {
     ) {
         let leaf_spec = if leaf.level > 0 {
             match memo.as_deref_mut() {
-                Some(m) => m.transition_spec(&self.lod_tree, leaf),
-                None => self.lod_tree.transition_spec(leaf),
+                Some(m) => m.transition_spec(self.scheduling.lod_tree(), leaf),
+                None => self.scheduling.lod_tree().transition_spec(leaf),
             }
         } else {
             TransitionSpec::NONE
@@ -547,8 +547,8 @@ impl WorldStreamer {
                 return;
             };
             let desired_spec = match memo.as_deref_mut() {
-                Some(m) => m.transition_spec(&self.lod_tree, nb),
-                None => self.lod_tree.transition_spec(nb),
+                Some(m) => m.transition_spec(self.scheduling.lod_tree(), nb),
+                None => self.scheduling.lod_tree().transition_spec(nb),
             };
             if delivered_spec == desired_spec {
                 return;
@@ -728,7 +728,7 @@ impl WorldStreamer {
         f(node);
         if node.level > 1 {
             for child in node.children() {
-                if self.lod_tree.is_split(child) || !self.is_desired(child) {
+                if self.scheduling.lod_tree().is_split(child) || !self.is_desired(child) {
                     self.for_each_split_in_subtree(child, f);
                 }
             }
@@ -872,7 +872,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(in crate::streamer) fn overlaps_desired_space(&self, lod: LodCoord) -> bool {
-        self.lod_tree.overlaps_desired_space(lod)
+        self.scheduling.lod_tree().overlaps_desired_space(lod)
     }
 
     /// 白盒测试不变量核对：将全部增量过渡索引（`stale_ancestor_counts`、`empty_stale_refine_candidates`、
@@ -909,22 +909,7 @@ impl WorldStreamer {
                 "staged_meshes 节点 {lod:?} 的 DeliveryKey 变体必须与层级一致"
             );
         }
-        for (&coord, meta) in &self.in_flight_mesh {
-            assert!(
-                !matches!(
-                    meta.key,
-                    DeliveryKey::Coarse { .. } | DeliveryKey::L0Pruned { .. }
-                ),
-                "in_flight_mesh 节点 {coord:?} 交付键非法: {:?}",
-                meta.key
-            );
-        }
-        for (&lod, meta) in &self.in_flight_lod {
-            assert!(
-                lod.level > 0 && matches!(meta.key, DeliveryKey::Coarse { .. }),
-                "in_flight_lod 节点 {lod:?} 必须携带 Coarse 交付键"
-            );
-        }
+        self.scheduling.assert_in_flight_keys_valid();
 
         let mut expected_anc_counts: HashMap<LodCoord, u32> = HashMap::new();
         let mut expected_empty_candidates: HashSet<LodCoord> = HashSet::new();
@@ -960,7 +945,7 @@ impl WorldStreamer {
             self.pending_spec_updates, expected_pending_specs,
             "pending_spec_updates 必须与已交付粗块中 needs_delivered_spec_update 全集逐项一致"
         );
-        self.pending_lod.assert_consistent();
+        self.scheduling.assert_pending_lod_consistent();
 
         // 若当前无待处理增量脏项，全表扫描复核不得存在任何可释放的簇。
         if !self.transitions.has_pending_work() {
@@ -1051,7 +1036,7 @@ impl PriorityDepMemo {
         }
         match streamer.delivered_spec(nb) {
             None => false,
-            Some(old_spec) => old_spec != self.transition_spec(&streamer.lod_tree, nb),
+            Some(old_spec) => old_spec != self.transition_spec(streamer.scheduling.lod_tree(), nb),
         }
     }
 }

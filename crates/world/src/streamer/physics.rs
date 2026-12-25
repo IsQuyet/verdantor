@@ -73,25 +73,22 @@ impl WorldStreamer {
         let expected_full = DeliveryKey::L0Full {
             input_rev: expected.input_rev,
         };
-        if let Some(&in_flight) = self.in_flight_mesh.get(&coord) {
+        if let Some(in_flight) = self.scheduling.in_flight_mesh_get(coord) {
             if in_flight.key == expected_full {
                 return AabbCollisionReadiness::Loading;
             }
-            self.in_flight_mesh.remove(&coord);
+            self.scheduling.remove_in_flight_mesh(coord);
         }
 
         if let Some((geom, _, physics_held)) = self.physics.slot_clone_if_stamp(coord, expected) {
-            if physics_held
-                && !self.needs_mesh.contains(&coord)
-                && !self.ready_mesh.contains(&coord)
-            {
+            if physics_held && !self.scheduling.needs_mesh_contains(coord) && !self.scheduling.ready_mesh_contains(coord) {
                 return AabbCollisionReadiness::Ready;
             }
             self.install_physics_reused_l0(coord, &geom, expected);
             return AabbCollisionReadiness::Ready;
         }
 
-        if let Some(geom) = self.mesh_cache.get_l0(coord, expected) {
+        if let Some(geom) = self.scheduling.cache_get_l0(coord, expected) {
             self.install_physics_reused_l0(coord, &geom, expected);
             return AabbCollisionReadiness::Ready;
         }
@@ -121,11 +118,7 @@ impl WorldStreamer {
         if self.neighborhood_faulted_mask(coord) != 0 {
             self.cleanup_faulted_physics_demand(coord);
             AabbCollisionReadiness::Faulted
-        } else if self.has_valid_physics_l0(coord)
-            && !self.needs_mesh.contains(&coord)
-            && !self.ready_mesh.contains(&coord)
-            && !self.in_flight_mesh.contains_key(&coord)
-        {
+        } else if self.has_valid_physics_l0(coord) && !self.scheduling.has_pending_l0_mesh(coord) {
             AabbCollisionReadiness::Ready
         } else {
             AabbCollisionReadiness::Loading
@@ -136,7 +129,7 @@ impl WorldStreamer {
         if self.physics.release_hold(coord, mask) {
             return;
         }
-        if !self.lod_tree.contains_l0(coord) {
+        if !self.scheduling.lod_tree().contains_l0(coord) {
             // 仅取消尚未派发到后台线程的排队闭包；已在途执行的同输入 in_flight_mesh 票据保留，
             // 使跨消费者接手时可直接复用同一单飞生产者，到包时若仍无需求则在 handle_done 中自然落缓存/丢弃。
             self.cancel_l0_mesh(coord);
@@ -144,11 +137,11 @@ impl WorldStreamer {
         if let Some((geometry, stamp)) = self.physics.release_physics_hold_slot(coord)
             && self.authoritative_complete_stamp(coord) == Some(stamp)
         {
-            self.mesh_cache.insert_l0(coord, stamp, geometry);
+            self.scheduling.cache_insert_l0(coord, stamp, geometry);
         }
         // 释放最后一份远端物理保活后，若该 L0 仍在视觉 Cut 且当前视觉目标已转为深腹剪枝或 MacroShell，
         // 须立刻清掉旧 Full 碰撞槽并切回目标场求值域，防止假收敛与残留 Full 槽。
-        if self.lod_tree.contains_l0(coord)
+        if self.scheduling.lod_tree().contains_l0(coord)
             && (self.is_l0_deep_interior_pruned(coord) || self.use_l0_macro_shell_mesh(coord))
         {
             self.reconcile_single_l0_field_mode(coord);
@@ -492,11 +485,7 @@ impl WorldStreamer {
         if self.neighborhood_faulted_mask(coord) != 0 {
             return AabbCollisionReadiness::Faulted;
         }
-        if self.is_l0_slot_complete_and_valid(coord)
-            && !self.needs_mesh.contains(&coord)
-            && !self.ready_mesh.contains(&coord)
-            && !self.in_flight_mesh.contains_key(&coord)
-        {
+        if self.is_l0_slot_complete_and_valid(coord) && !self.scheduling.has_pending_l0_mesh(coord) {
             return AabbCollisionReadiness::Ready;
         }
         if self.is_l0_known_surface_free(coord) {
@@ -625,8 +614,8 @@ impl WorldStreamer {
         if let Some((geom, _, _)) = self.physics.slot_clone_if_stamp(coord, expected) {
             return Some((geom, expected));
         }
-        self.mesh_cache
-            .get_l0(coord, expected)
+        self.scheduling
+            .cache_get_l0(coord, expected)
             .map(|geom| (geom, expected))
     }
 
@@ -660,7 +649,7 @@ impl WorldStreamer {
             self.is_desired(lod) || self.is_delivered(lod) || self.staged_meshes.contains_key(&lod);
 
         self.cancel_l0_mesh(coord);
-        self.in_flight_mesh.remove(&coord);
+        self.scheduling.remove_in_flight_mesh(coord);
         self.install_complete_l0_slot(coord, geom, stamp, prev_visual_same || needs_visual, true);
 
         if !needs_visual || prev_visual_same {
@@ -699,7 +688,7 @@ impl WorldStreamer {
             }
             VisualReleaseOutcome::Removed(geometry, stamp) => {
                 if self.authoritative_complete_stamp(coord) == Some(stamp) {
-                    self.mesh_cache.insert_l0(coord, stamp, geometry);
+                    self.scheduling.cache_insert_l0(coord, stamp, geometry);
                 }
             }
         }
@@ -707,8 +696,8 @@ impl WorldStreamer {
 
     pub(super) fn cleanup_faulted_physics_demand(&mut self, coord: ChunkCoord) {
         self.physics.clear_faulted_chunk(coord);
-        if !self.lod_tree.contains_l0(coord) {
-            self.in_flight_mesh.remove(&coord);
+        if !self.scheduling.lod_tree().contains_l0(coord) {
+            self.scheduling.remove_in_flight_mesh(coord);
             self.cancel_l0_mesh(coord);
         }
     }

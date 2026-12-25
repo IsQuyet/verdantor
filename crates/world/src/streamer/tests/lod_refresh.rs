@@ -40,7 +40,8 @@ fn far_ln_edit_refreshes_coarse_mesh_without_l0_split_and_revert_folds_cleanly()
 
     // 选取一个已交付且完全在 L0 细化半径之外的远距 L2 粗节点（覆盖地表上方高空与地表）。
     let far_lod = streamer
-        .lod_tree
+        .scheduling
+        .lod_tree()
         .desired()
         .iter()
         .copied()
@@ -188,7 +189,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert!(
-            streamer.lod_tree.desired_l0().is_empty(),
+            streamer.scheduling.lod_tree().desired_l0().is_empty(),
             "+4000m 纯空高空不得强拆多余 L0 块"
         );
         assert!(streamer.delivered[0].is_empty());
@@ -201,7 +202,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
     let sky_aim = streamer.raycast_aim([8.0, 4_000.0, 8.0], [0.0, -1.0, 0.0], 12.0);
     assert_eq!(sky_aim.readiness, AabbCollisionReadiness::Ready);
     assert!(sky_aim.hit.is_none());
-    assert!(streamer.lod_tree.desired_l0().is_empty());
+    assert!(streamer.scheduling.lod_tree().desired_l0().is_empty());
 
     // 2. +4000m 纯空首砖：当帧经 poll() 原子裂开至 L0、空 L4 祖先立即退场、不滞留 staged_meshes，且碰撞/射线立即可用不穿墙。
     let sky_chunk = ChunkCoord::new(0, 250, 0);
@@ -264,7 +265,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
         ev.clear();
         streamer.wait_until_idle(&mut ev);
         assert!(
-            streamer.lod_tree.desired_l0().is_empty(),
+            streamer.scheduling.lod_tree().desired_l0().is_empty(),
             "-1000m 深岩闲置/移动不得强拆多余 L0 块"
         );
         assert!(streamer.delivered[0].is_empty());
@@ -277,7 +278,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
         AabbCollisionReadiness::Ready
     );
     assert!(
-        streamer.lod_tree.desired_l0().is_empty(),
+        streamer.scheduling.lod_tree().desired_l0().is_empty(),
         "深岩步行物理保活绝不得反向触发视觉 L0 细分"
     );
     streamer.clear_walk_collision_demand();
@@ -368,7 +369,7 @@ fn cleared_high_altitude_many_dirty_chunks_first_brick_delivers_in_single_frame(
     let mut ev = wait_idle(&mut streamer);
     assert_eq!(streamer.residency.persisted_dirty_len(), 270);
     assert!(streamer.residency.active_dirty_is_empty());
-    assert!(streamer.lod_tree.desired_l0().is_empty());
+    assert!(streamer.scheduling.lod_tree().desired_l0().is_empty());
     assert!(streamer.delivered[0].is_empty());
 
     let target_c0 = ChunkCoord::new(0, 250, 0);
@@ -617,7 +618,7 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
     let outcome1 = streamer.edit_block([100, 16_016, 16], brick);
     assert_eq!(outcome1.modified_voxels, 1);
     assert!(
-        streamer.in_flight_lod.contains_key(&nb_b),
+        streamer.scheduling.has_in_flight_lod(nb_b),
         "前置条件：第一笔编辑后 B 必须已派发进入 in_flight_lod"
     );
     assert!(
@@ -1213,7 +1214,7 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
     );
 
     // 模拟 UpdateSpec(B) 先于 A 的子块就绪并暂存：核实新网格非空且绝不单边释放。
-    let new_b_spec = streamer.lod_tree.transition_spec(nb_b);
+    let new_b_spec = streamer.scheduling.lod_tree().transition_spec(nb_b);
     assert_ne!(new_b_spec.faces & TransitionFace::NegX.bit(), 0);
     let job_b = streamer.residency.prepare_lod_job(nb_b);
     let mut b_geom = SurfaceGeometry::default();

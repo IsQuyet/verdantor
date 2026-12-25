@@ -5,6 +5,7 @@ mod physics;
 mod physics_retention;
 mod residency;
 mod scheduler;
+mod scheduling;
 mod transition;
 
 use std::{
@@ -25,7 +26,7 @@ use self::{
     lighting_state::LightingScheduler,
     physics_retention::PhysicsRetention,
     residency::VoxelResidency,
-    scheduler::PendingLodQueue,
+    scheduling::ViewScheduler,
     transition::TransitionDirtyState,
 };
 use crate::{
@@ -33,10 +34,9 @@ use crate::{
     content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
-    lod_tree::{FastHashMap, LodQuality, LodTree, LodViewParams, RegionClass, RootGridBounds},
-    mesh_cache::{DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, MeshLruCache},
+    lod_tree::{LodQuality, LodViewParams, RegionClass},
     storage::{StorageStats, WorldStorage},
-    worldgen::{MacroShellClass, TerrainFieldMode, TerrainGenerator, WorldgenScratch},
+    worldgen::{TerrainFieldMode, TerrainGenerator, WorldgenScratch},
 };
 
 /// 交互游玩期主线程光照消费默认毫秒预算（跨硬件按时间限流，不写死机型块数）。
@@ -317,25 +317,6 @@ enum WorkerDone {
     },
 }
 
-/// 正在后台执行的 `L0` 单飞构网任务凭证（纯计算，数据闭包在派发前已由 `Gen` 层完整齐备）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InFlightL0Mesh {
-    ticket: u64,
-    key: DeliveryKey,
-    /// 该在途生产者是否已占用物理/交互保底构网槽位；持续占用至回包到达或因过期/故障显式移除，
-    /// 绝不因消费者提前释放成为孤儿就返还配额，确保持续视觉背压下在途物理生产者严格有界。
-    physics_producer: bool,
-}
-
-/// 正在后台执行的粗尺度（`L1..=L4`）构网任务凭证。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InFlightLodMesh {
-    ticket: u64,
-    key: DeliveryKey,
-    /// 该在途任务是否服务于远景粗化或阻滞粗化的邻块 `TransitionSpec` 更新，用于粗化/细化公平槽位配比。
-    is_coarsening: bool,
-}
-
 type L0NeighborSlots = [Option<Arc<ChunkData>>; 27];
 
 /// 同步构建 `L0` 区块时中心块可读的 `3×3×3` 邻域采集结果（`slots[13]` 必然非空）；
@@ -468,153 +449,17 @@ impl L0MeshTestHook {
     }
 }
 
-/// 单个世代（`hot` 或 `warm`）的条目上限；双世代总上限为 `2 * NODE_SHELL_CACHE_HALF_CAP`。
-///
-/// 正常 `Medium` 质量（`max_lod = 4, root_radius = 8`）的活跃节点远低于 `half_cap`，
-/// `warm` 保持空表零分配；在极端大视距或 `High` 质量下仍严格保证总条目不超过 `65_536`。
-const NODE_SHELL_CACHE_HALF_CAP: usize = 32_768;
-
-/// 双世代有界程序化节点宏壳分类缓存。
-///
-/// - 缓存不可变 `TerrainGenerator` 配置下的非平凡 `MacroShellClass`（供 `Full`/`MacroShell` 共享复用）；
-/// - 全局空天/极深岩在 O(1) 解析早退处直接返回而不占缓存槽位；
-/// - `LodTree` 根网格变化或清空时同步按活跃根范围（外扩 `L0` 余量）回收离窗条目，
-///   确保长距离单向移动与极端视距下总条目严格有界。
-#[derive(Default)]
-struct NodeShellCache {
-    hot: FastHashMap<LodCoord, MacroShellClass>,
-    warm: FastHashMap<LodCoord, MacroShellClass>,
-    last_roots: Option<RootGridBounds>,
-    #[cfg(test)]
-    hits: u64,
-    #[cfg(test)]
-    misses: u64,
-    #[cfg(test)]
-    analytic_shortcuts: u64,
-}
-
-impl NodeShellCache {
-    #[inline]
-    fn classify_lod_node(
-        &mut self,
-        generator: &TerrainGenerator,
-        node: LodCoord,
-        mode: TerrainFieldMode,
-    ) -> RegionClass {
-        let shell = self.classify_macro_shell(generator, node);
-        generator.region_class_for_lod_macro_shell(node, shell, mode)
-    }
-
-    #[inline]
-    fn classify_macro_shell(
-        &mut self,
-        generator: &TerrainGenerator,
-        node: LodCoord,
-    ) -> MacroShellClass {
-        if let Some(&shell) = self.hot.get(&node) {
-            #[cfg(test)]
-            {
-                self.hits += 1;
-            }
-            return shell;
-        }
-        if let Some(shell) = generator.try_classify_macro_shell_lod_node_analytic(node) {
-            #[cfg(test)]
-            {
-                self.analytic_shortcuts += 1;
-            }
-            return shell;
-        }
-        if let Some(shell) = self.warm.remove(&node) {
-            #[cfg(test)]
-            {
-                self.hits += 1;
-            }
-            self.insert(node, shell);
-            return shell;
-        }
-        #[cfg(test)]
-        {
-            self.misses += 1;
-        }
-        let shell = generator.classify_macro_shell_lod_node_local(node);
-        self.insert(node, shell);
-        shell
-    }
-
-    #[inline]
-    fn insert(&mut self, node: LodCoord, shell: MacroShellClass) {
-        if self.hot.len() >= NODE_SHELL_CACHE_HALF_CAP {
-            self.warm = std::mem::take(&mut self.hot);
-        }
-        self.hot.insert(node, shell);
-    }
-
-    fn sync_roots(&mut self, roots: Option<RootGridBounds>) {
-        if self.last_roots == roots {
-            return;
-        }
-        self.last_roots = roots;
-        match roots {
-            None => {
-                self.hot.clear();
-                self.warm.clear();
-            }
-            Some(bounds) => {
-                self.hot
-                    .retain(|&node, _| bounds.overlaps_lod_with_l0_margin(node, 1));
-                self.warm
-                    .retain(|&node, _| bounds.overlaps_lod_with_l0_margin(node, 1));
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.hot.clear();
-        self.warm.clear();
-        self.last_roots = None;
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.hot.len() + self.warm.len()
-    }
-
-    #[cfg(test)]
-    fn reset_counters(&mut self) {
-        self.hits = 0;
-        self.misses = 0;
-        self.analytic_shortcuts = 0;
-    }
-}
-
 /// 单一权威内存驻留与 Rayon 异步流式加载/构网调度器（L0–L4 八叉树 SSE LOD）。
 pub struct WorldStreamer {
     generator: TerrainGenerator,
-    node_shell_cache: RefCell<NodeShellCache>,
     content: Arc<ContentRegistry>,
     config: StreamerConfig,
     residency: VoxelResidency,
     lighting: LightingScheduler,
-    view: Option<LodViewParams>,
-    near_field_anchor: Option<[f32; 3]>,
-    focus_chunk: ChunkCoord,
-    lod_quality: LodQuality,
-    lod_tree: LodTree,
-    next_ticket: u64,
+    scheduling: ViewScheduler,
     physics: PhysicsRetention,
-    pending_gen: Vec<(bool, i128, ChunkCoord)>,
-    pending_gen_set: HashSet<ChunkCoord>,
-    priority_gen: HashSet<ChunkCoord>,
-    in_flight_gen: HashMap<ChunkCoord, u64>,
-    needs_mesh: HashSet<ChunkCoord>,
-    ready_mesh: HashSet<ChunkCoord>,
-    in_flight_mesh: HashMap<ChunkCoord, InFlightL0Mesh>,
-    pending_lod: PendingLodQueue,
-    in_flight_lod: HashMap<LodCoord, InFlightLodMesh>,
     /// 按 LOD 层级分桶的唯一权威已交付节点表（统一封装 `DeliveryKey` 与 `non_empty` 标记）。
     delivered: [HashMap<ChunkCoord, DeliveredNode>; LOD_LEVEL_COUNT],
-    hysteresis_l0: HashSet<ChunkCoord>,
     /// 等待原子换挡栅栏的唯一权威暂存网格表（网格与完整 `DeliveryKey` 不可分割）。
     staged_meshes: HashMap<LodCoord, StagedNode>,
     stale_delivered: HashSet<LodCoord>,
@@ -630,14 +475,9 @@ pub struct WorldStreamer {
     coarsening_priorities_dirty: bool,
     #[cfg(test)]
     coarsening_priority_rebuilds: usize,
-    #[cfg(test)]
-    last_cut_diff: crate::lod_tree::LodCutDiff,
-    /// `coarsen` 与 `regular` 在途数相等时的轮转偏好位，确保单槽/小并发下双队列交替推进不饿死任一侧。
-    next_lod_prefer_coarsen: bool,
     /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
     transitions: TransitionDirtyState,
     empty_geometry: Arc<SurfaceGeometry>,
-    mesh_cache: MeshLruCache,
     done_tx: Sender<WorkerDone>,
     done_rx: Receiver<WorkerDone>,
     #[cfg(test)]
@@ -652,7 +492,6 @@ impl WorldStreamer {
         let residency = VoxelResidency::new(content.emissive_rules());
         Self {
             generator,
-            node_shell_cache: RefCell::new(NodeShellCache::default()),
             content,
             config: StreamerConfig {
                 max_in_flight_gen: config.max_in_flight_gen.max(1),
@@ -662,24 +501,9 @@ impl WorldStreamer {
             },
             residency,
             lighting: LightingScheduler::new(),
-            view: None,
-            near_field_anchor: None,
-            focus_chunk: ChunkCoord::default(),
-            lod_quality: LodQuality::default(),
-            lod_tree: LodTree::default(),
-            next_ticket: 0,
+            scheduling: ViewScheduler::new(),
             physics: PhysicsRetention::new(),
-            pending_gen: Vec::new(),
-            pending_gen_set: HashSet::new(),
-            priority_gen: HashSet::new(),
-            in_flight_gen: HashMap::new(),
-            needs_mesh: HashSet::new(),
-            ready_mesh: HashSet::new(),
-            in_flight_mesh: HashMap::new(),
-            pending_lod: PendingLodQueue::default(),
-            in_flight_lod: HashMap::new(),
             delivered: std::array::from_fn(|_| HashMap::new()),
-            hysteresis_l0: HashSet::new(),
             staged_meshes: HashMap::new(),
             stale_delivered: HashSet::new(),
             stale_ancestor_counts: HashMap::new(),
@@ -689,12 +513,8 @@ impl WorldStreamer {
             coarsening_priorities_dirty: false,
             #[cfg(test)]
             coarsening_priority_rebuilds: 0,
-            #[cfg(test)]
-            last_cut_diff: crate::lod_tree::LodCutDiff::default(),
-            next_lod_prefer_coarsen: true,
             transitions: TransitionDirtyState::default(),
             empty_geometry: Arc::new(SurfaceGeometry::default()),
-            mesh_cache: MeshLruCache::new(DEFAULT_MESH_LRU_MAX_ENTRIES, DEFAULT_MESH_LRU_MAX_BYTES),
             done_tx,
             done_rx,
             #[cfg(test)]
@@ -775,24 +595,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(super) fn update_near_field_anchor(&mut self, camera_pos: [f32; 3]) -> bool {
-        match self.near_field_anchor {
-            Some(anchor) => {
-                let dx = camera_pos[0] - anchor[0];
-                let dy = camera_pos[1] - anchor[1];
-                let dz = camera_pos[2] - anchor[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 > NEAR_FIELD_ANCHOR_HYSTERESIS_M * NEAR_FIELD_ANCHOR_HYSTERESIS_M {
-                    self.near_field_anchor = Some(camera_pos);
-                    true
-                } else {
-                    false
-                }
-            }
-            None => {
-                self.near_field_anchor = Some(camera_pos);
-                true
-            }
-        }
+        self.scheduling.update_near_field_anchor(camera_pos)
     }
 
     #[inline]
@@ -825,7 +628,7 @@ impl WorldStreamer {
 
     #[inline]
     pub(super) fn is_lod_in_near_field(&self, lod: LodCoord) -> bool {
-        let Some(anchor) = self.near_field_anchor else {
+        let Some(anchor) = self.scheduling.near_field_anchor() else {
             return true;
         };
         let (min_m, max_m) = Self::lod_bounds_m(lod);
@@ -837,7 +640,10 @@ impl WorldStreamer {
     /// - 其余远景宏壳域全层 `L0..L4` 统一使用 `MacroShell`（深腹封洞）。
     #[inline]
     pub(super) fn desired_lod_field_mode(&self, lod: LodCoord) -> TerrainFieldMode {
-        let max_lod = self.view.map_or(self.config.max_lod, |v| v.max_lod);
+        let max_lod = self
+            .scheduling
+            .view()
+            .map_or(self.config.max_lod, |v| v.max_lod);
         if max_lod == 0 || !self.generator.config().caves {
             return TerrainFieldMode::Full;
         }
@@ -862,9 +668,7 @@ impl WorldStreamer {
         node: LodCoord,
         mode: TerrainFieldMode,
     ) -> RegionClass {
-        self.node_shell_cache
-            .borrow_mut()
-            .classify_lod_node(&self.generator, node, mode)
+        self.scheduling.classify_lod_node(&self.generator, node, mode)
     }
 
     #[inline]
@@ -1014,20 +818,8 @@ impl WorldStreamer {
     }
 
     fn teardown_channels_and_take_storage(&mut self) -> Option<Arc<WorldStorage>> {
-        self.view = None;
-        self.lod_tree.clear();
-        self.node_shell_cache.borrow_mut().clear();
-        self.hysteresis_l0.clear();
+        self.scheduling.clear();
         self.physics.clear();
-        self.pending_gen.clear();
-        self.pending_gen_set.clear();
-        self.priority_gen.clear();
-        self.in_flight_gen.clear();
-        self.needs_mesh.clear();
-        self.ready_mesh.clear();
-        self.in_flight_mesh.clear();
-        self.pending_lod.clear();
-        self.in_flight_lod.clear();
         for bucket in &mut self.delivered {
             bucket.clear();
         }
@@ -1041,12 +833,9 @@ impl WorldStreamer {
         #[cfg(test)]
         {
             self.coarsening_priority_rebuilds = 0;
-            self.last_cut_diff = crate::lod_tree::LodCutDiff::default();
         }
-        self.next_lod_prefer_coarsen = true;
         self.transitions.clear();
         self.lighting.clear_pending_and_sky_cache();
-        self.mesh_cache.clear();
 
         let (dummy_tx, dummy_rx) = mpsc::channel();
         let done_tx = std::mem::replace(&mut self.done_tx, dummy_tx);
@@ -1086,7 +875,7 @@ impl WorldStreamer {
 
     #[must_use]
     pub fn is_desired_l0(&self, coord: ChunkCoord) -> bool {
-        self.lod_tree.contains_l0(coord)
+        self.scheduling.lod_tree().contains_l0(coord)
     }
 
     pub fn chunk(&self, coord: ChunkCoord) -> Option<&Arc<ChunkData>> {
@@ -1114,16 +903,16 @@ impl WorldStreamer {
     /// 返回当前生效的 LOD 屏幕空间细分质量档位。
     #[must_use]
     pub const fn lod_quality(&self) -> LodQuality {
-        self.lod_quality
+        self.scheduling.lod_quality()
     }
 
     /// 运行时切换 LOD 质量档位，立即重新计算八叉树 SSE Cut。
     pub fn set_lod_quality(&mut self, quality: LodQuality) {
-        if self.lod_quality == quality {
+        if self.scheduling.lod_quality() == quality {
             return;
         }
-        self.lod_quality = quality;
-        if let Some(mut view) = self.view {
+        self.scheduling.set_lod_quality(quality);
+        if let Some(mut view) = self.scheduling.view() {
             view.quality = quality;
             self.reconcile_view(view, true);
         }
@@ -1139,7 +928,7 @@ impl WorldStreamer {
             self.residency.expand_overlay_max_lod(clamped);
         }
         self.config.max_lod = clamped;
-        if let Some(mut view) = self.view {
+        if let Some(mut view) = self.scheduling.view() {
             view.max_lod = clamped;
             self.reconcile_view(view, true);
         }
@@ -1147,13 +936,7 @@ impl WorldStreamer {
 
     #[must_use]
     pub fn is_idle(&self) -> bool {
-        self.pending_gen.is_empty()
-            && self.in_flight_gen.is_empty()
-            && self.needs_mesh.is_empty()
-            && self.ready_mesh.is_empty()
-            && self.in_flight_mesh.is_empty()
-            && self.pending_lod.is_empty()
-            && self.in_flight_lod.is_empty()
+        self.scheduling.is_idle()
             && self.lighting.is_idle()
             && !self.transitions.has_pending_work()
             && !self.has_unsynced_storage_faults()
@@ -1163,17 +946,19 @@ impl WorldStreamer {
     pub fn stats(&self) -> WorldStats {
         let (loaded_chunks, uniform_chunks, mixed_chunks, total_chunk_bytes, bytes_per_voxel) =
             self.residency.resident_stats();
+        let (pending_gen, in_flight_gen, pending_mesh, in_flight_mesh, mesh_cache_bytes) =
+            self.scheduling.queue_stats();
         WorldStats {
             loaded_chunks,
             uniform_chunks,
             mixed_chunks,
-            pending_gen: self.pending_gen.len(),
-            in_flight_gen: self.in_flight_gen.len(),
-            pending_mesh: self.needs_mesh.len() + self.ready_mesh.len() + self.pending_lod.len(),
-            in_flight_mesh: self.in_flight_mesh.len() + self.in_flight_lod.len(),
+            pending_gen,
+            in_flight_gen,
+            pending_mesh,
+            in_flight_mesh,
             total_chunk_bytes,
             bytes_per_voxel,
-            mesh_cache_bytes: self.mesh_cache.total_bytes(),
+            mesh_cache_bytes,
             lod_chunks: std::array::from_fn(|i| self.delivered[i].len()),
         }
     }
@@ -1184,12 +969,9 @@ impl WorldStreamer {
             return false;
         }
         if lod.level == 0 {
-            let c = lod.coord;
-            !self.needs_mesh.contains(&c)
-                && !self.ready_mesh.contains(&c)
-                && !self.in_flight_mesh.contains_key(&c)
+            !self.scheduling.has_pending_l0_mesh(lod.coord)
         } else {
-            !self.in_flight_lod.contains_key(&lod)
+            !self.scheduling.has_in_flight_lod(lod)
         }
     }
 
@@ -1202,7 +984,7 @@ impl WorldStreamer {
     /// 只读返回当前规范 Render Cut 的唯一空间需求总数及权威流式器已完成目标交付的块数（仅基准阶段边界调用）。
     #[must_use]
     pub fn spatial_demand_counts(&self) -> (usize, usize) {
-        let desired = self.lod_tree.desired();
+        let desired = self.scheduling.lod_tree().desired();
         let delivered_target = desired
             .iter()
             .filter(|&&lod| self.is_target_delivered(lod))
@@ -1292,9 +1074,7 @@ impl WorldStreamer {
 
     #[cfg(test)]
     fn clear_pending_gen(&mut self) {
-        self.pending_gen.clear();
-        self.pending_gen_set.clear();
-        self.priority_gen.clear();
+        self.scheduling.clear_pending_gen();
     }
 
     #[cfg(test)]

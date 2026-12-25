@@ -1,5 +1,5 @@
 use super::{
-    super::*,
+    super::{scheduling::InFlightL0Mesh, *},
     fixtures::{TempWorldDir, lod_config, m1_config, view_params, wait_idle},
 };
 use crate::{
@@ -34,13 +34,14 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
     for i in 10..260_i64 {
         let far = ChunkCoord::new(i, 0, i);
         streamer
-            .pending_gen
-            .push((false, 1_000_000 + i128::from(i), far));
-        streamer.pending_gen_set.insert(far);
-        streamer.in_flight_gen.insert(far, 10_000 + i as u64);
+            .scheduling
+            .push_pending_gen_for_test(false, 1_000_000 + i128::from(i), far);
         streamer
-            .pending_lod
-            .push_regular(1_000_000, LodCoord::new(2, ChunkCoord::new(i, 0, 0)));
+            .scheduling
+            .insert_in_flight_gen(far, 10_000 + i as u64);
+        streamer
+            .scheduling
+            .push_pending_lod_regular(1_000_000, LodCoord::new(2, ChunkCoord::new(i, 0, 0)));
     }
     assert!(!streamer.is_idle());
     assert!(
@@ -51,7 +52,7 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
     // 2. 局部块进入构网/重算中时必须暂缓，完成后立即恢复就绪。
     let local_coord = ChunkCoord::new(0, 0, 0);
     let local_rev = streamer.surface_input_rev(local_coord);
-    streamer.in_flight_mesh.insert(
+    streamer.scheduling.insert_in_flight_mesh(
         local_coord,
         InFlightL0Mesh {
             ticket: 99_999,
@@ -65,7 +66,7 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
         !streamer.is_aabb_collision_ready(local_min, local_max),
         "局部块在途重构网期间必须暂缓"
     );
-    streamer.in_flight_mesh.remove(&local_coord);
+    streamer.scheduling.remove_in_flight_mesh(local_coord);
     assert!(streamer.is_aabb_collision_ready(local_min, local_max));
 
     // 3. 局部块发生故障时，绝不能当作安全空空气通行。
@@ -117,7 +118,8 @@ fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swa
     // 若祖先仍在等待远处子孙未释放，局部 L0 应停留在 staged_meshes 而非 delivered[0]，
     // 但碰撞器与局部碰撞就绪判定必须已经生效。
     assert!(
-        !streamer.pending_gen.is_empty() || !streamer.in_flight_gen.is_empty(),
+        !streamer.scheduling.pending_gen_is_empty()
+            || !streamer.scheduling.is_in_flight_gen_empty(),
         "测试场景需保持远处子孙未全部就绪以观察暂存态"
     );
     assert!(streamer.staged_meshes.contains_key(&local_l0));
@@ -231,7 +233,7 @@ fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_p
 
     // 仅左块处于构网中：报告 Loading。
     let left_rev = streamer.surface_input_rev(left);
-    streamer.in_flight_mesh.insert(
+    streamer.scheduling.insert_in_flight_mesh(
         left,
         InFlightL0Mesh {
             ticket: 11,
@@ -259,9 +261,9 @@ fn aabb_collision_readiness_distinguishes_ready_loading_and_faulted_with_fault_p
 
     // 反转顺序（左块 Faulted、右块 Loading）：同样返回 Faulted。
     streamer.residency.remove_fault_for_test(right);
-    streamer.in_flight_mesh.remove(&left);
+    streamer.scheduling.remove_in_flight_mesh(left);
     let right_rev = streamer.surface_input_rev(right);
-    streamer.in_flight_mesh.insert(
+    streamer.scheduling.insert_in_flight_mesh(
         right,
         InFlightL0Mesh {
             ticket: 12,
@@ -347,7 +349,7 @@ fn pure_liquid_edit_skips_l0_remesh_and_no_view_aabb_matches_chunk_readiness() {
     {
         let mut streamer =
             WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
-        assert!(streamer.view.is_none());
+        assert!(streamer.scheduling.view().is_none());
         let target = ChunkCoord::new(0, 0, 0);
         let inner_min = [7.0, 7.0, 7.0];
         let inner_max = [8.0, 8.0, 8.0];
@@ -510,7 +512,7 @@ fn walk_on_demand_collision_under_coarse_visual_loads_shared_l0_without_lod_spli
         "测试前置：目标地表块必须由粗视觉节点覆盖而非视觉 L0"
     );
     assert!(!streamer.collider().contains(target));
-    let desired_before: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+    let desired_before: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
 
     // 1. 步行扫掠覆盖目标地表：用 L0MeshPauseGate 确定性冻结构建期，验证返回 Loading 防止穿透。
     let sweep_min = [7.4, 3.6, 7.4];
@@ -544,7 +546,7 @@ fn walk_on_demand_collision_under_coarse_visual_loads_shared_l0_without_lod_spli
         visual_mesh_events, 0,
         "按需物理 L0 供给严禁触发任何视觉网格交付/换挡/卸载事件"
     );
-    let desired_after: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+    let desired_after: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
     assert_eq!(
         desired_after, desired_before,
         "按需物理 L0 供给严禁修改视觉 LodTree 或触发 2:1 平衡扩散"

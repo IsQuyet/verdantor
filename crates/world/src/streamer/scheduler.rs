@@ -234,7 +234,7 @@ impl WorldStreamer {
         self.flush_ready_transitions(events);
         let newly_faulted = self.lighting.flush_pending(
             light_budget,
-            self.focus_chunk,
+            self.scheduling.focus_chunk(),
             self.residency.sky_occlusion_context(self.generator),
             events,
         );
@@ -257,9 +257,7 @@ impl WorldStreamer {
 
     #[inline]
     fn has_in_flight_work(&self) -> bool {
-        !self.in_flight_gen.is_empty()
-            || !self.in_flight_mesh.is_empty()
-            || !self.in_flight_lod.is_empty()
+        self.scheduling.has_in_flight_work()
     }
 
     #[inline]
@@ -279,14 +277,16 @@ impl WorldStreamer {
         bool,
         bool,
     ) {
+        let (pending_gen_len, needs_mesh_len, ready_mesh_len, pending_lod_len) =
+            self.scheduling.idle_progress_counts();
         let (light_dirty_len, light_unloads_len, light_unpushed) =
             self.lighting.idle_progress_counts();
         (
             events_len,
-            self.pending_gen.len(),
-            self.needs_mesh.len(),
-            self.ready_mesh.len(),
-            self.pending_lod.len(),
+            pending_gen_len,
+            needs_mesh_len,
+            ready_mesh_len,
+            pending_lod_len,
             light_dirty_len,
             light_unloads_len,
             self.staged_meshes.len(),
@@ -422,7 +422,7 @@ impl WorldStreamer {
         focus_chunk: ChunkCoord,
         sort_immediately: bool,
     ) {
-        if self.pending_lod.contains(lod) {
+        if self.scheduling.pending_lod_contains(lod) {
             return;
         }
         let dist2 = world_distance_sq(focus_chunk, lod);
@@ -430,38 +430,42 @@ impl WorldStreamer {
             // 批量入队路径仅做去重入队，绝不在循环内抢先清脏并重建整张粗化依赖图；
             // 统一由批末 `reclassify_and_sort_pending_lod` 或 `dispatch_pending` 按脏标单次传播分类。
             if let Some(lvl) = self.coarsening_priority_level(lod) {
-                self.pending_lod.push_coarsen(lvl, dist2, lod);
+                self.scheduling.push_pending_lod_coarsen(lvl, dist2, lod);
             } else {
-                self.pending_lod.push_regular(dist2, lod);
+                self.scheduling.push_pending_lod_regular(dist2, lod);
             }
             return;
         }
         if self.coarsening_priorities_dirty {
-            self.pending_lod.push_regular(dist2, lod);
+            self.scheduling.push_pending_lod_regular(dist2, lod);
             self.reclassify_and_sort_pending_lod(focus_chunk);
             return;
         }
         if let Some(lvl) = self.coarsening_priority_level(lod) {
-            if self.pending_lod.push_coarsen(lvl, dist2, lod) {
-                self.pending_lod.sort_coarsen();
+            if self.scheduling.push_pending_lod_coarsen(lvl, dist2, lod) {
+                self.scheduling.sort_pending_lod_coarsen();
             }
-        } else if self.pending_lod.push_regular(dist2, lod) {
-            self.pending_lod.sort_regular();
+        } else if self.scheduling.push_pending_lod_regular(dist2, lod) {
+            self.scheduling.sort_pending_lod_regular();
         }
     }
 
     pub(super) fn reclassify_and_sort_pending_lod(&mut self, focus_chunk: ChunkCoord) {
         self.refresh_coarsening_priorities_if_dirty();
-        if self.pending_lod.is_empty() {
+        if self.scheduling.pending_lod_is_empty() {
             return;
         }
-        let mut pending = std::mem::take(&mut self.pending_lod);
-        pending.reclassify_and_sort(|lod| {
-            (
-                self.coarsening_priority_level(lod),
-                world_distance_sq(focus_chunk, lod),
-            )
+        let stale_ancestor_counts = &self.stale_ancestor_counts;
+        let coarsening_priorities = &self.coarsening_priorities;
+        self.scheduling.reclassify_and_sort_pending_lod(|lod| {
+            let prio = if lod.level == 0 {
+                None
+            } else if stale_ancestor_counts.get(&lod).copied().unwrap_or(0) > 0 {
+                Some(lod.level)
+            } else {
+                coarsening_priorities.get(&lod).copied()
+            };
+            (prio, world_distance_sq(focus_chunk, lod))
         });
-        self.pending_lod = pending;
     }
 }

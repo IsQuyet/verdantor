@@ -11,10 +11,12 @@ use crate::{
     lod_overlay::LodOverlayJob,
     mesh_cache::L0GeometryStamp,
     streamer::{
-        GEN_SCRATCH, InFlightL0Mesh, InFlightLodMesh, MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH,
-        MESH_SCRATCH, WorkerDone, WorldEvent, WorldStreamer, build_l0_mesh,
+        GEN_SCRATCH, MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH, MESH_SCRATCH, WorkerDone, WorldEvent,
+        WorldStreamer, build_l0_mesh,
         delivery_key::{DeliveredNode, DeliveryKey},
-        distance_sq, is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
+        is_guaranteed_empty_l0, load_or_generate_chunk,
+        scheduling::{InFlightL0Mesh, InFlightLodMesh},
+        streamer_pool,
     },
     worldgen::{TerrainFieldMode, WorldgenScratch},
 };
@@ -28,14 +30,12 @@ impl WorldStreamer {
                 data,
                 summary,
             } => {
-                if self.in_flight_gen.get(&coord) != Some(&ticket) {
+                if !self.scheduling.take_in_flight_gen_if_ticket(coord, ticket) {
                     return;
                 }
-                self.in_flight_gen.remove(&coord);
-                self.priority_gen.remove(&coord);
 
-                let had_visual = (self.lod_tree.contains_l0(coord)
-                    || self.hysteresis_l0.contains(&coord))
+                let had_visual = (self.scheduling.lod_tree().contains_l0(coord)
+                    || self.scheduling.hysteresis_contains(coord))
                     && !self.is_l0_deep_interior_pruned(coord);
                 let had_supply = self.residency.has_supply_ref(coord);
                 if !had_visual && !had_supply {
@@ -51,8 +51,8 @@ impl WorldStreamer {
 
                 // 先执行基线均匀脏块折叠，再基于折叠后的最新真实状态判定视觉驻留与供给留存。
                 self.maybe_fold_loaded_uniform_dirty(coord, &auth_data);
-                let keep_visual = (self.lod_tree.contains_l0(coord)
-                    || self.hysteresis_l0.contains(&coord))
+                let keep_visual = (self.scheduling.lod_tree().contains_l0(coord)
+                    || self.scheduling.hysteresis_contains(coord))
                     && !self.is_l0_deep_interior_pruned(coord);
                 let keep_supply = self.residency.has_supply_ref(coord);
 
@@ -79,11 +79,9 @@ impl WorldStreamer {
                 ticket,
                 reason,
             } => {
-                if self.in_flight_gen.get(&coord) != Some(&ticket) {
+                if !self.scheduling.take_in_flight_gen_if_ticket(coord, ticket) {
                     return;
                 }
-                self.in_flight_gen.remove(&coord);
-                self.priority_gen.remove(&coord);
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
                 self.stage_center_faulted_l0(coord);
             }
@@ -93,13 +91,12 @@ impl WorldStreamer {
                 key,
                 geometry,
             } => {
-                let Some(&in_flight) = self.in_flight_mesh.get(&coord) else {
-                    return;
-                };
-                if in_flight.ticket != ticket || in_flight.key != key {
+                if !self
+                    .scheduling
+                    .take_in_flight_mesh_if_matches(coord, ticket, key)
+                {
                     return;
                 }
-                self.in_flight_mesh.remove(&coord);
 
                 let lod = LodCoord::l0(coord);
                 if let DeliveryKey::L0MacroShell { field_mode } = key {
@@ -111,10 +108,10 @@ impl WorldStreamer {
                             .lod_overlay()
                             .has_dirty_in_l0_neighborhood(coord)
                     {
-                        self.mesh_cache
-                            .insert_l0_shell(coord, field_mode, Arc::clone(&geom));
+                        self.scheduling
+                            .cache_insert_l0_shell(coord, field_mode, Arc::clone(&geom));
                     }
-                    let need_visual = self.lod_tree.contains_l0(coord);
+                    let need_visual = self.scheduling.lod_tree().contains_l0(coord);
                     if !need_visual {
                         return;
                     }
@@ -141,7 +138,7 @@ impl WorldStreamer {
                         "WorkerDone::Mesh 非 MacroShell 变体必为 L0Full 或 L0FaultDegraded"
                     ),
                 };
-                let need_visual = self.lod_tree.contains_l0(coord);
+                let need_visual = self.scheduling.lod_tree().contains_l0(coord);
                 let need_physics = self.physics.has_demand(coord);
                 if !need_visual && !need_physics {
                     // 消费者均已释放：不安装槽位或碰撞体，仅当该在途结果仍严格匹配当前权威完整印记时顺带入 LRU 缓存。
@@ -151,8 +148,8 @@ impl WorldStreamer {
                         && input_rev == self.surface_input_rev(coord)
                     {
                         let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                        self.mesh_cache
-                            .insert_l0(coord, L0GeometryStamp::new(input_rev), geom);
+                        self.scheduling
+                            .cache_insert_l0(coord, L0GeometryStamp::new(input_rev), geom);
                     }
                     return;
                 }
@@ -204,7 +201,7 @@ impl WorldStreamer {
                     && (self.is_l0_deep_interior_pruned(coord)
                         || self.use_l0_macro_shell_mesh(coord))
                 {
-                    self.mesh_cache.insert_l0(coord, stamp, geom);
+                    self.scheduling.cache_insert_l0(coord, stamp, geom);
                     self.reconcile_single_l0_field_mode(coord);
                     return;
                 }
@@ -227,10 +224,10 @@ impl WorldStreamer {
                 geometry,
                 faulted,
             } => {
-                let Some(&in_flight) = self.in_flight_lod.get(&coord) else {
-                    return;
-                };
-                if in_flight.ticket != ticket || in_flight.key != key {
+                if !self
+                    .scheduling
+                    .take_in_flight_lod_if_matches(coord, ticket, key)
+                {
                     return;
                 }
                 let DeliveryKey::Coarse {
@@ -241,7 +238,6 @@ impl WorldStreamer {
                 else {
                     unreachable!("WorkerDone::LodMesh 必携带 DeliveryKey::Coarse");
                 };
-                self.in_flight_lod.remove(&coord);
                 let has_faulted = !faulted.is_empty();
                 for (fc, reason) in faulted {
                     self.record_faulted_chunk_and_refresh_neighbors(fc, reason);
@@ -249,14 +245,14 @@ impl WorldStreamer {
                 }
                 if job_content_rev != self.residency.lod_overlay().content_rev(coord) {
                     if self.is_desired(coord) {
-                        self.enqueue_pending_lod(coord, self.focus_chunk, true);
+                        self.enqueue_pending_lod(coord, self.scheduling.focus_chunk(), true);
                     }
                     return;
                 }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                 if !has_faulted {
-                    self.mesh_cache
-                        .insert_in_mode(coord, spec, field_mode, Arc::clone(&geom));
+                    self.scheduling
+                        .cache_insert_in_mode(coord, spec, field_mode, Arc::clone(&geom));
                 }
                 if !self.is_desired(coord) {
                     if !self.is_delivered(coord) {
@@ -267,7 +263,7 @@ impl WorldStreamer {
                 let target = self.desired_delivery_key(coord);
                 if !key.satisfies(target) {
                     if !self.is_staged_key_current(coord) && !self.is_delivered_key_current(coord) {
-                        self.enqueue_pending_lod(coord, self.focus_chunk, true);
+                        self.enqueue_pending_lod(coord, self.scheduling.focus_chunk(), true);
                     }
                     return;
                 }
@@ -300,10 +296,10 @@ impl WorldStreamer {
             unreachable!("enqueue_or_stage_cached_lod 仅用于粗节点");
         };
         if !self.residency.lod_overlay().has_refresh(lod)
-            && let Some(geom) = self.mesh_cache.get_in_mode(lod, spec, field_mode)
+            && let Some(geom) = self.scheduling.cache_get_in_mode(lod, spec, field_mode)
         {
             self.stage_node(lod, target, geom);
-        } else if !self.in_flight_lod.contains_key(&lod) {
+        } else if !self.scheduling.has_in_flight_lod(lod) {
             self.enqueue_pending_lod(lod, focus_chunk, false);
         }
     }
@@ -352,10 +348,10 @@ impl WorldStreamer {
     /// 派发后台生成/构网任务，并将 O(1) 缓存命中、纯均匀空块短路与深腹剪枝写入 `staged_meshes`；
     /// 本函数绝不修改 `delivered` 或直接发射流式视觉事件。
     pub(in crate::streamer) fn dispatch_pending(&mut self) {
-        let center = self.focus_chunk;
+        let center = self.scheduling.focus_chunk();
         let _ = self.sync_storage_faults();
 
-        while self.in_flight_gen.len() < self.config.max_in_flight_gen {
+        while self.scheduling.in_flight_gen_len() < self.config.max_in_flight_gen {
             let Some(coord) = self.pop_pending_gen() else {
                 break;
             };
@@ -363,27 +359,28 @@ impl WorldStreamer {
                 if !self.residency.is_local_chunk_faulted(coord) {
                     let _ = self.sync_storage_faults();
                 }
-                self.priority_gen.remove(&coord);
+                self.scheduling.clear_priority_gen(coord);
                 continue;
             }
-            let need_visual = self.view.is_some()
-                && (self.lod_tree.contains_l0(coord) || self.hysteresis_l0.contains(&coord))
+            let need_visual = self.scheduling.view().is_some()
+                && (self.scheduling.lod_tree().contains_l0(coord)
+                    || self.scheduling.hysteresis_contains(coord))
                 && !self.is_l0_deep_interior_pruned(coord);
             let need_supply = self.residency.has_supply_ref(coord);
             if (!need_visual && !need_supply)
                 || self.residency.has_chunk(coord)
-                || self.in_flight_gen.contains_key(&coord)
+                || self.scheduling.has_in_flight_gen(coord)
             {
-                self.priority_gen.remove(&coord);
+                self.scheduling.clear_priority_gen(coord);
                 continue;
             }
             if !need_visual && self.has_l0_chunk_data(coord) {
-                self.priority_gen.remove(&coord);
+                self.scheduling.clear_priority_gen(coord);
                 self.wake_waiting_l0_meshes_for_data(coord);
                 continue;
             }
             if self.residency.vdb_contains(coord) {
-                self.priority_gen.remove(&coord);
+                self.scheduling.clear_priority_gen(coord);
                 if need_visual {
                     let data = Arc::new(self.residency.vdb_get_chunk32(coord));
                     let summary = ChunkLightSummary::extract(&data, &self.content);
@@ -393,9 +390,8 @@ impl WorldStreamer {
                 }
                 continue;
             }
-            self.next_ticket += 1;
-            let ticket = self.next_ticket;
-            self.in_flight_gen.insert(coord, ticket);
+            let ticket = self.scheduling.alloc_ticket();
+            self.scheduling.insert_in_flight_gen(coord, ticket);
             let generator = self.generator;
             let storage = self.residency.storage_clone();
             let content = need_visual.then(|| Arc::clone(&self.content));
@@ -424,7 +420,7 @@ impl WorldStreamer {
             });
         }
 
-        let total_mesh_in_flight = self.in_flight_mesh.len() + self.in_flight_lod.len();
+        let total_mesh_in_flight = self.scheduling.total_mesh_in_flight();
         let visual_mesh_slots = self
             .config
             .max_in_flight_mesh
@@ -432,70 +428,59 @@ impl WorldStreamer {
         // 视觉 GPU 打包/安装背压（max_in_flight_mesh == 0）仅暂停纯视觉构网；
         // 活跃物理/交互需求（Walk / Raycast / 手动保活）保底独立构网并发槽位，使物理正确性完全独立于 GPU 交付生命周期。
         const MIN_PHYSICS_MESH_IN_FLIGHT: usize = 2;
+        let physics = &self.physics;
         let physics_in_flight = self
-            .in_flight_mesh
-            .iter()
-            .filter(|(coord, meta)| {
-                meta.physics_producer || self.physics.has_demand(**coord)
-            })
-            .count();
+            .scheduling
+            .physics_in_flight_count(|coord| physics.has_demand(coord));
         let physics_mesh_budget = self
             .config
             .max_in_flight_mesh
             .max(MIN_PHYSICS_MESH_IN_FLIGHT)
             .saturating_sub(physics_in_flight);
         let has_ready_physics = self
-            .ready_mesh
-            .iter()
-            .any(|&coord| self.physics.has_demand(coord));
+            .scheduling
+            .ready_mesh_has_any(|coord| physics.has_demand(coord));
         if (visual_mesh_slots == 0 && (!has_ready_physics || physics_mesh_budget == 0))
-            || (self.ready_mesh.is_empty() && self.pending_lod.is_empty())
+            || (self.scheduling.ready_mesh_is_empty() && self.scheduling.pending_lod_is_empty())
         {
             return;
         }
 
         // L0 优先占槽；按总并发配额与当前 `in_flight_lod` 差额为待构网 LOD 保底并发槽位，
         // 避免交互稳态每帧仅释放 1–3 槽时粗尺度/远景粗化队列被 L0 持续饿死。
-        let target_lod_in_flight = if self.view.is_some() && !self.pending_lod.is_empty() {
-            if self.config.max_in_flight_mesh >= 4 {
-                (self.config.max_in_flight_mesh / 3).max(2)
-            } else if self.config.max_in_flight_mesh >= 2 {
-                1
+        let target_lod_in_flight =
+            if self.scheduling.view().is_some() && !self.scheduling.pending_lod_is_empty() {
+                if self.config.max_in_flight_mesh >= 4 {
+                    (self.config.max_in_flight_mesh / 3).max(2)
+                } else if self.config.max_in_flight_mesh >= 2 {
+                    1
+                } else {
+                    0
+                }
             } else {
                 0
-            }
-        } else {
-            0
-        };
+            };
         let lod_reserve = target_lod_in_flight
-            .saturating_sub(self.in_flight_lod.len())
+            .saturating_sub(self.scheduling.in_flight_lod_len())
             .min(visual_mesh_slots);
         let visual_l0_budget = visual_mesh_slots.saturating_sub(lod_reserve);
         let mut spawned_visual_l0 = 0_usize;
         let mut spawned_physics_l0 = 0_usize;
-        if !self.ready_mesh.is_empty()
+        if !self.scheduling.ready_mesh_is_empty()
             && (visual_l0_budget > 0 || (has_ready_physics && physics_mesh_budget > 0))
         {
-            let mut ready: Vec<(bool, i128, ChunkCoord)> = self
-                .ready_mesh
-                .iter()
-                .copied()
-                .map(|coord| {
-                    (
-                        self.physics.has_demand(coord)
-                            || self.physics.is_priority_mesh(coord),
-                        distance_sq(center, coord),
-                        coord,
-                    )
-                })
-                .collect();
-            ready.sort_unstable_by_key(|&(prio, dist2, _)| (std::cmp::Reverse(prio), dist2));
+            let physics_ref = &self.physics;
+            let ready = self
+                .scheduling
+                .collect_sorted_ready_mesh(center, |coord| {
+                    physics_ref.has_demand(coord) || physics_ref.is_priority_mesh(coord)
+                });
 
             let mut short_circuited = 0_usize;
             let mut requeued_gen_for_mesh = false;
-            for (_, _, coord) in ready {
+            for coord in ready {
                 let lod = LodCoord::l0(coord);
-                let need_visual = self.lod_tree.contains_l0(coord);
+                let need_visual = self.scheduling.lod_tree().contains_l0(coord);
                 let need_physics = self.physics.has_demand(coord);
                 if (!need_visual && !need_physics) || self.is_chunk_faulted(coord) {
                     self.cancel_l0_mesh(coord);
@@ -529,7 +514,7 @@ impl WorldStreamer {
                     let shell_key = DeliveryKey::L0MacroShell {
                         field_mode: shell_mode,
                     };
-                    if let Some(geom) = self.mesh_cache.get_l0_shell(coord, shell_mode) {
+                    if let Some(geom) = self.scheduling.cache_get_l0_shell(coord, shell_mode) {
                         self.cancel_l0_mesh(coord);
                         self.release_visual_full_l0_slot(coord);
                         self.stage_node(lod, shell_key, geom);
@@ -539,9 +524,8 @@ impl WorldStreamer {
                         break;
                     }
                     self.cancel_l0_mesh(coord);
-                    self.next_ticket += 1;
-                    let ticket = self.next_ticket;
-                    self.in_flight_mesh.insert(
+                    let ticket = self.scheduling.alloc_ticket();
+                    self.scheduling.insert_in_flight_mesh(
                         coord,
                         InFlightL0Mesh {
                             ticket,
@@ -624,8 +608,7 @@ impl WorldStreamer {
                 }
 
                 if !self.is_ready_to_mesh(coord) {
-                    self.ready_mesh.remove(&coord);
-                    self.needs_mesh.insert(coord);
+                    self.scheduling.mark_mesh_needs(coord);
                     requeued_gen_for_mesh |= self.ensure_closure_gen_queued(coord, need_physics);
                     continue;
                 }
@@ -662,9 +645,8 @@ impl WorldStreamer {
                     continue;
                 }
                 self.cancel_l0_mesh(coord);
-                self.next_ticket += 1;
-                let ticket = self.next_ticket;
-                self.in_flight_mesh.insert(
+                let ticket = self.scheduling.alloc_ticket();
+                self.scheduling.insert_in_flight_mesh(
                     coord,
                     InFlightL0Mesh {
                         ticket,
@@ -720,31 +702,31 @@ impl WorldStreamer {
             }
         }
 
-        if self.view.is_none() {
+        if self.scheduling.view().is_none() {
             return;
         }
 
         let lod_slots = visual_mesh_slots.saturating_sub(spawned_visual_l0);
-        if lod_slots > 0 && self.coarsening_priorities_dirty && !self.pending_lod.is_empty() {
+        if lod_slots > 0
+            && self.coarsening_priorities_dirty
+            && !self.scheduling.pending_lod_is_empty()
+        {
             self.reclassify_and_sort_pending_lod(center);
         }
-        let mut in_flight_coarsen = self
-            .in_flight_lod
-            .values()
-            .filter(|meta| meta.is_coarsening)
-            .count();
-        let mut in_flight_regular = self.in_flight_lod.len().saturating_sub(in_flight_coarsen);
+        let mut in_flight_coarsen = self.scheduling.count_in_flight_coarsen();
+        let mut in_flight_regular = self
+            .scheduling
+            .in_flight_lod_len()
+            .saturating_sub(in_flight_coarsen);
         let mut dispatched_lod = 0_usize;
         while dispatched_lod < lod_slots {
-            let prefer_coarsen = if in_flight_coarsen != in_flight_regular {
-                in_flight_coarsen < in_flight_regular
-            } else {
-                self.next_lod_prefer_coarsen
-            };
-            let Some(coord) = self.pending_lod.pop_fair(prefer_coarsen) else {
+            let Some(coord) = self
+                .scheduling
+                .pop_pending_lod_fair(in_flight_coarsen, in_flight_regular)
+            else {
                 break;
             };
-            if !self.is_desired(coord) || self.in_flight_lod.contains_key(&coord) {
+            if !self.is_desired(coord) || self.scheduling.has_in_flight_lod(coord) {
                 continue;
             }
             if self.is_staged_key_current(coord) {
@@ -771,10 +753,9 @@ impl WorldStreamer {
                 self.stage_node(coord, target, Arc::clone(&self.empty_geometry));
                 continue;
             }
-            self.next_ticket += 1;
-            let ticket = self.next_ticket;
+            let ticket = self.scheduling.alloc_ticket();
             let is_coarsening = self.coarsening_priority_level(coord).is_some();
-            self.in_flight_lod.insert(
+            self.scheduling.insert_in_flight_lod(
                 coord,
                 InFlightLodMesh {
                     ticket,
@@ -787,7 +768,7 @@ impl WorldStreamer {
             } else {
                 in_flight_regular += 1;
             }
-            self.next_lod_prefer_coarsen = !is_coarsening;
+            self.scheduling.note_dispatched_lod(is_coarsening);
             dispatched_lod += 1;
             let generator = self.generator;
             let overlay_job = self.residency.prepare_lod_job(coord);

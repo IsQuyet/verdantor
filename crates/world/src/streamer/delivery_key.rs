@@ -167,7 +167,7 @@ impl WorldStreamer {
         } else {
             DeliveryKey::coarse(
                 self.desired_lod_field_mode(lod),
-                self.lod_tree.transition_spec(lod),
+                self.scheduling.lod_tree().transition_spec(lod),
                 self.residency.lod_overlay().content_rev(lod),
             )
         }
@@ -209,9 +209,9 @@ impl WorldStreamer {
     #[inline]
     pub(in crate::streamer) fn in_flight_key(&self, lod: LodCoord) -> Option<DeliveryKey> {
         if lod.level == 0 {
-            self.in_flight_mesh.get(&lod.coord).map(|m| m.key)
+            self.scheduling.in_flight_mesh_key(lod.coord)
         } else {
-            self.in_flight_lod.get(&lod).map(|m| m.key)
+            self.scheduling.in_flight_lod_key(lod)
         }
     }
 
@@ -253,10 +253,7 @@ impl WorldStreamer {
             return false;
         }
         if lod.level == 0 && !staged_key.is_l0_pruned() {
-            let coord = lod.coord;
-            !self.needs_mesh.contains(&coord)
-                && !self.ready_mesh.contains(&coord)
-                && !self.in_flight_mesh.contains_key(&coord)
+            !self.scheduling.has_pending_l0_mesh(lod.coord)
         } else {
             true
         }

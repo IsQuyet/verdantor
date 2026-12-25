@@ -640,8 +640,9 @@ impl WorldStreamer {
 
     #[inline]
     pub(super) fn is_visual_l0_target(&self, coord: ChunkCoord) -> bool {
-        self.view.is_some()
-            && (self.lod_tree.contains_l0(coord) || self.hysteresis_l0.contains(&coord))
+        self.scheduling.view().is_some()
+            && (self.scheduling.lod_tree().contains_l0(coord)
+                || self.scheduling.hysteresis_contains(coord))
     }
 
     /// 经由唯一权威体素目录读取或按需生成任意有效 3D 区块用于编辑（与当前 `LodTree` 视觉 L0 切分解耦）。
@@ -663,7 +664,7 @@ impl WorldStreamer {
         match load_or_generate_chunk(self.residency.storage_ref(), &self.generator, coord) {
             Ok(loaded) => Some(loaded),
             Err(reason) => {
-                self.in_flight_gen.remove(&coord);
+                self.scheduling.remove_in_flight_gen(coord);
                 self.record_faulted_chunk_and_refresh_neighbors(coord, reason);
                 self.stage_center_faulted_l0(coord);
                 None
@@ -686,7 +687,7 @@ impl WorldStreamer {
         } else {
             load_or_generate_chunk(self.residency.storage_ref(), &self.generator, coord)
         };
-        self.in_flight_gen.remove(&coord);
+        self.scheduling.remove_in_flight_gen(coord);
         match loaded {
             Ok(data) => {
                 let summary = ChunkLightSummary::extract(&data, &self.content);
@@ -747,7 +748,7 @@ impl WorldStreamer {
         edited_voxels: EditedVoxels<'_>,
     ) -> EditOutcome {
         for (coord, chunk) in &modified_chunks {
-            self.in_flight_gen.remove(coord);
+            self.scheduling.remove_in_flight_gen(*coord);
             self.residency.remove_supply_chunk(*coord);
             if write_to_vdb {
                 self.residency.vdb_write_chunk32(*coord, (**chunk).clone());
@@ -764,7 +765,9 @@ impl WorldStreamer {
         let mut visual_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         for (coord, chunk) in &modified_chunks {
             self.lighting.invalidate_sky_col_blocked(*coord);
-            if self.lod_tree.contains_l0(*coord) && self.is_l0_deep_interior_pruned(*coord) {
+            if self.scheduling.lod_tree().contains_l0(*coord)
+                && self.is_l0_deep_interior_pruned(*coord)
+            {
                 self.reconcile_single_l0_field_mode(*coord);
                 self.lighting.mark_dirty_if_column_below(*coord);
                 continue;
@@ -1083,7 +1086,7 @@ impl WorldStreamer {
                 continue;
             }
             let lod = LodCoord::l0(coord);
-            self.in_flight_mesh.remove(&coord);
+            self.scheduling.remove_in_flight_mesh(coord);
             self.cancel_l0_mesh(coord);
             self.staged_meshes.remove(&lod);
             let physics_held = self.physics.has_demand(coord);
@@ -1102,7 +1105,7 @@ impl WorldStreamer {
                 requeued_gen |= self.enqueue_gen(coord, false);
                 if !physics_held {
                     if target.is_l0_macro_shell() {
-                        self.ready_mesh.insert(coord);
+                        self.scheduling.mark_mesh_ready(coord);
                     } else {
                         requeued_gen |= self.schedule_l0_mesh_deferred(coord, false);
                     }
@@ -1136,7 +1139,9 @@ impl WorldStreamer {
                 && self.is_desired(lod)
                 && let DeliveryKey::L0MacroShell { field_mode } = target_key
             {
-                let geom = if let Some(cached) = self.mesh_cache.get_l0_shell(coord, field_mode) {
+                let geom = if let Some(cached) =
+                    self.scheduling.cache_get_l0_shell(coord, field_mode)
+                {
                     cached
                 } else {
                     let generator = self.generator;
@@ -1168,29 +1173,31 @@ impl WorldStreamer {
                     } else {
                         Arc::new(built)
                     };
-                    self.mesh_cache
-                        .insert_l0_shell(coord, field_mode, Arc::clone(&geom));
+                    self.scheduling
+                        .cache_insert_l0_shell(coord, field_mode, Arc::clone(&geom));
                     geom
                 };
                 self.cancel_l0_mesh(coord);
-                self.in_flight_mesh.remove(&coord);
+                self.scheduling.remove_in_flight_mesh(coord);
                 self.staged_meshes.remove(&lod);
                 self.release_visual_full_l0_slot(coord);
                 self.stage_node(lod, target_key, geom);
                 continue;
             }
             let visual_resident_active = self.residency.has_chunk(coord)
-                && (self.view.is_none() || self.is_desired(lod) || self.is_delivered(lod));
+                && (self.scheduling.view().is_none()
+                    || self.is_desired(lod)
+                    || self.is_delivered(lod));
             if !visual_resident_active && !physics_active {
                 if self.residency.has_chunk(coord) {
-                    self.in_flight_mesh.remove(&coord);
+                    self.scheduling.remove_in_flight_mesh(coord);
                     self.cancel_l0_mesh(coord);
                     self.staged_meshes.remove(&lod);
                     let _ = self.physics.remove_slot(coord);
                 }
                 continue;
             }
-            self.in_flight_mesh.remove(&coord);
+            self.scheduling.remove_in_flight_mesh(coord);
             self.cancel_l0_mesh(coord);
             self.staged_meshes.remove(&lod);
             targets.push(coord);
@@ -1263,7 +1270,9 @@ impl WorldStreamer {
                 let lod = LodCoord::l0(coord);
                 let now_faulted = fault_degraded || self.neighborhood_faulted_mask(coord) != 0;
                 let visual_resident_active = self.residency.has_chunk(coord)
-                    && (self.view.is_none() || self.is_desired(lod) || self.is_delivered(lod));
+                    && (self.scheduling.view().is_none()
+                    || self.is_desired(lod)
+                    || self.is_delivered(lod));
                 let visual_desired = self.is_desired(lod);
                 let visual_delivered = self.is_delivered(lod);
                 let visual_active = visual_resident_active || visual_desired || visual_delivered;
@@ -1292,7 +1301,7 @@ impl WorldStreamer {
                 if visual_desired
                     || (visual_resident_active
                         && visual_delivered
-                        && (self.hysteresis_l0.contains(&lod.coord)
+                        && (self.scheduling.hysteresis_contains(lod.coord)
                             || self.find_desired_ancestor(lod).is_some()))
                 {
                     self.stage_node(lod, full_key, geom);
@@ -1362,7 +1371,7 @@ impl WorldStreamer {
         };
         self.lighting.invalidate_sky_col_blocked(coord);
         crate::lod_overlay::for_each_affected_lod(coord, MAX_LOD_LEVEL, |lod| {
-            self.mesh_cache.invalidate(lod);
+            self.scheduling.cache_invalidate(lod);
         });
         self.reconcile_folded_dirty_targets(coord, &affected_lods);
         true
@@ -1394,7 +1403,7 @@ impl WorldStreamer {
             // 无论当前 max_lod 是否临时降档，一律失效 1..=MAX_LOD_LEVEL 全部受影响粗节点缓存，
             // 防止降档期间编辑/折叠后再次升档复用过期高层网格缓存。
             crate::lod_overlay::for_each_affected_lod(coord, MAX_LOD_LEVEL, |lod| {
-                self.mesh_cache.invalidate(lod);
+                self.scheduling.cache_invalidate(lod);
             });
             coverage_changed |= self.residency.sync_dirty_chunk_after_edit(
                 coord,
@@ -1408,7 +1417,7 @@ impl WorldStreamer {
         }
         self.residency
             .upsert_dirty_overlay_batch(&active_upsert, affected_max_lod, &mut affected);
-        let Some(view) = self.view else {
+        let Some(view) = self.scheduling.view() else {
             return false;
         };
         // 先按本次实际修改的精确体素坐标，为 `36³` 共享 L0 Halo 真正受影响的粗节点登记内容刷新义务，
@@ -1419,7 +1428,7 @@ impl WorldStreamer {
                 continue;
             }
             impacted_lods.push(lod);
-            self.in_flight_lod.remove(&lod);
+            self.scheduling.remove_in_flight_lod(lod);
             self.staged_meshes.remove(&lod);
             let _ = self.residency.mark_lod_refresh(lod);
             self.wake_lod(lod);
@@ -1431,7 +1440,7 @@ impl WorldStreamer {
             // 先更新切面与队列，暂缓后台异步派发，避免与随后的同步编辑构建并发重算同一新版本。
             self.reconcile_view_inner(view, true, false);
         }
-        let center = self.focus_chunk;
+        let center = self.scheduling.focus_chunk();
         let mut queued = 0_usize;
         for lod in impacted_lods {
             if !self.is_desired(lod) {
@@ -1442,7 +1451,9 @@ impl WorldStreamer {
                 }
                 continue;
             }
-            if !self.in_flight_lod.contains_key(&lod) && !self.pending_lod.contains(lod) {
+            if !self.scheduling.has_in_flight_lod(lod)
+                && !self.scheduling.pending_lod_contains(lod)
+            {
                 self.enqueue_pending_lod(lod, center, false);
                 queued += 1;
             }
@@ -1451,7 +1462,7 @@ impl WorldStreamer {
             if self.coarsening_priorities_dirty {
                 self.reclassify_and_sort_pending_lod(center);
             } else {
-                self.pending_lod.sort_all();
+                self.scheduling.sort_pending_lod_all();
             }
         }
         coverage_changed || queued > 0

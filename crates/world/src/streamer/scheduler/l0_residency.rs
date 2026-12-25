@@ -11,14 +11,14 @@ use crate::{
     streamer::{
         L0NeighborSlots, ReadySyncL0Neighborhood, WorldStreamer,
         delivery_key::{DeliveredNode, DeliveryKey},
-        distance_sq, load_or_generate_chunk,
+        load_or_generate_chunk,
     },
 };
 
 impl WorldStreamer {
     #[inline]
     pub(in crate::streamer) fn is_desired(&self, lod: LodCoord) -> bool {
-        self.lod_tree.is_desired(lod)
+        self.scheduling.lod_tree().is_desired(lod)
     }
 
     #[inline]
@@ -38,7 +38,8 @@ impl WorldStreamer {
     }
 
     pub(in crate::streamer) fn find_desired_ancestor(&self, lod: LodCoord) -> Option<LodCoord> {
-        self.lod_tree
+        self.scheduling
+            .lod_tree()
             .find_desired_ancestor(lod, self.config.max_lod)
     }
 
@@ -92,42 +93,19 @@ impl WorldStreamer {
     ) -> bool {
         if self.is_chunk_faulted(coord)
             || self.residency.has_chunk(coord)
-            || self.in_flight_gen.contains_key(&coord)
+            || self.scheduling.has_in_flight_gen(coord)
         {
             return false;
         }
-        if high_priority {
-            self.priority_gen.insert(coord);
-        }
-        if self.pending_gen_set.insert(coord) {
-            let prio = self.priority_gen.contains(&coord);
-            self.pending_gen
-                .push((prio, distance_sq(self.focus_chunk, coord), coord));
-            return true;
-        }
-        if high_priority {
-            for (prio, _, c) in &mut self.pending_gen {
-                if *c == coord {
-                    if !*prio {
-                        *prio = true;
-                        return true;
-                    }
-                    break;
-                }
-            }
-        }
-        false
+        self.scheduling.enqueue_gen(coord, high_priority)
     }
 
     pub(in crate::streamer) fn sort_pending_gen(&mut self) {
-        self.pending_gen
-            .sort_unstable_by_key(|&(prio, dist2, _)| (prio, std::cmp::Reverse(dist2)));
+        self.scheduling.sort_pending_gen();
     }
 
     pub(super) fn pop_pending_gen(&mut self) -> Option<ChunkCoord> {
-        let (_, _, coord) = self.pending_gen.pop()?;
-        self.pending_gen_set.remove(&coord);
-        Some(coord)
+        self.scheduling.pop_pending_gen()
     }
 
     #[inline]
@@ -137,10 +115,10 @@ impl WorldStreamer {
     }
 
     pub(super) fn is_ready_to_mesh(&self, coord: ChunkCoord) -> bool {
-        if self.in_flight_mesh.contains_key(&coord) || self.is_chunk_faulted(coord) {
+        if self.scheduling.has_in_flight_mesh(coord) || self.is_chunk_faulted(coord) {
             return false;
         }
-        if !self.lod_tree.contains_l0(coord) && !self.physics.has_demand(coord) {
+        if !self.scheduling.lod_tree().contains_l0(coord) && !self.physics.has_demand(coord) {
             return false;
         }
         for dz in -1_i64..=1 {
@@ -187,9 +165,11 @@ impl WorldStreamer {
     pub(super) fn unregister_l0_closure(&mut self, coord: ChunkCoord) {
         let released = self.residency.unregister_l0_closure(coord);
         for nb in released {
-            if !self.lod_tree.contains_l0(nb) && !self.hysteresis_l0.contains(&nb) {
-                self.in_flight_gen.remove(&nb);
-                self.priority_gen.remove(&nb);
+            if !self.scheduling.lod_tree().contains_l0(nb)
+                && !self.scheduling.hysteresis_contains(nb)
+            {
+                self.scheduling.remove_in_flight_gen(nb);
+                self.scheduling.clear_priority_gen(nb);
             }
         }
     }
@@ -199,7 +179,7 @@ impl WorldStreamer {
         coord: ChunkCoord,
         high_priority: bool,
     ) -> bool {
-        if self.is_chunk_faulted(coord) || self.in_flight_mesh.contains_key(&coord) {
+        if self.is_chunk_faulted(coord) || self.scheduling.has_in_flight_mesh(coord) {
             return false;
         }
         if high_priority {
@@ -207,11 +187,9 @@ impl WorldStreamer {
         }
         let need_sort = self.register_l0_closure(coord, high_priority);
         if self.is_ready_to_mesh(coord) {
-            self.needs_mesh.remove(&coord);
-            self.ready_mesh.insert(coord);
+            self.scheduling.mark_mesh_ready(coord);
         } else {
-            self.ready_mesh.remove(&coord);
-            self.needs_mesh.insert(coord);
+            self.scheduling.mark_mesh_needs(coord);
         }
         need_sort
     }
@@ -223,8 +201,7 @@ impl WorldStreamer {
     }
 
     pub(in crate::streamer) fn cancel_l0_mesh(&mut self, coord: ChunkCoord) {
-        self.needs_mesh.remove(&coord);
-        self.ready_mesh.remove(&coord);
+        self.scheduling.remove_pending_mesh(coord);
         self.physics.clear_priority_mesh(coord);
         self.unregister_l0_closure(coord);
     }
@@ -236,9 +213,8 @@ impl WorldStreamer {
                     let Some(nb) = coord.offset(dx, dy, dz) else {
                         continue;
                     };
-                    if self.needs_mesh.contains(&nb) && self.is_ready_to_mesh(nb) {
-                        self.needs_mesh.remove(&nb);
-                        self.ready_mesh.insert(nb);
+                    if self.scheduling.needs_mesh_contains(nb) && self.is_ready_to_mesh(nb) {
+                        self.scheduling.mark_mesh_ready(nb);
                     }
                 }
             }
@@ -272,7 +248,8 @@ impl WorldStreamer {
         summary: ChunkLightSummary,
     ) -> bool {
         let target_if_desired = self
-            .lod_tree
+            .scheduling
+            .lod_tree()
             .contains_l0(coord)
             .then(|| self.desired_delivery_key(LodCoord::l0(coord)));
         if matches!(target_if_desired, Some(DeliveryKey::L0Pruned { .. })) {
@@ -289,15 +266,14 @@ impl WorldStreamer {
                 DeliveryKey::L0Pruned { .. } => unreachable!("已前置处理 L0Pruned"),
                 DeliveryKey::L0MacroShell { field_mode } => {
                     if !self.is_delivered_or_staged_matching(lod, target) {
-                        if let Some(geom) = self.mesh_cache.get_l0_shell(coord, field_mode) {
+                        if let Some(geom) = self.scheduling.cache_get_l0_shell(coord, field_mode) {
                             self.cancel_l0_mesh(coord);
-                            self.in_flight_mesh.remove(&coord);
+                            self.scheduling.remove_in_flight_mesh(coord);
                             self.release_visual_full_l0_slot(coord);
                             self.stage_node(lod, target, geom);
                         } else if !self.is_in_flight_key_current(lod) {
-                            self.in_flight_mesh.remove(&coord);
-                            self.needs_mesh.remove(&coord);
-                            self.ready_mesh.insert(coord);
+                            self.scheduling.remove_in_flight_mesh(coord);
+                            self.scheduling.mark_mesh_ready(coord);
                         }
                     }
                     self.wake_waiting_l0_meshes_for_data(coord);
@@ -313,14 +289,14 @@ impl WorldStreamer {
                         Some((true, _)) if self.is_delivered_or_staged_matching(lod, target) => {}
                         Some((_, geom)) => {
                             self.cancel_l0_mesh(coord);
-                            self.in_flight_mesh.remove(&coord);
+                            self.scheduling.remove_in_flight_mesh(coord);
                             let phys_held = self.physics.has_demand(coord);
                             self.install_complete_l0_slot(coord, &geom, expected, true, phys_held);
                             self.stage_node(lod, target, geom);
                         }
                         None => {
                             if !self.is_in_flight_key_current(lod) {
-                                self.in_flight_mesh.remove(&coord);
+                                self.scheduling.remove_in_flight_mesh(coord);
                                 self.schedule_l0_mesh(coord, self.physics.has_demand(coord));
                             }
                         }
@@ -330,7 +306,7 @@ impl WorldStreamer {
                     if !self.is_delivered_or_staged_matching(lod, target)
                         && !self.is_in_flight_key_current(lod)
                     {
-                        self.in_flight_mesh.remove(&coord);
+                        self.scheduling.remove_in_flight_mesh(coord);
                         self.schedule_l0_mesh(coord, false);
                     }
                 }
@@ -368,11 +344,9 @@ impl WorldStreamer {
         reason: String,
     ) {
         self.residency.mark_chunk_faulted_and_drop_cache(coord, reason);
-        self.in_flight_gen.remove(&coord);
-        self.priority_gen.remove(&coord);
-        if self.pending_gen_set.remove(&coord) {
-            self.pending_gen.retain(|&(_, _, c)| c != coord);
-        }
+        self.scheduling.remove_in_flight_gen(coord);
+        self.scheduling.clear_priority_gen(coord);
+        self.scheduling.remove_pending_gen(coord);
 
         let mut affected = Vec::with_capacity(27);
         for dz in -1_i64..=1 {
@@ -388,9 +362,9 @@ impl WorldStreamer {
         self.bump_surface_input_revs(affected.iter().copied());
         self.cleanup_faulted_physics_demand(coord);
         self.cancel_l0_mesh(coord);
-        self.in_flight_mesh.remove(&coord);
+        self.scheduling.remove_in_flight_mesh(coord);
         self.staged_meshes.remove(&LodCoord::l0(coord));
-        if self.hysteresis_l0.remove(&coord) && self.is_delivered(LodCoord::l0(coord)) {
+        if self.scheduling.remove_hysteresis(coord) && self.is_delivered(LodCoord::l0(coord)) {
             self.insert_stale_delivered(LodCoord::l0(coord));
         }
         self.residency.drop_vdb_page_for_fault(coord);
@@ -404,13 +378,13 @@ impl WorldStreamer {
             }
             // 邻块因缺少故障邻居而不再拥有完整有效碰撞输入，立即清除共享槽、物理保活与碰撞体。
             self.cleanup_faulted_physics_demand(nb);
-            self.in_flight_mesh.remove(&nb);
+            self.scheduling.remove_in_flight_mesh(nb);
             self.staged_meshes.remove(&LodCoord::l0(nb));
             if self.is_chunk_faulted(nb) {
                 // 已被邻居故障推进版本号并清空旧暂存的已故障邻块，必须以最新版本号补回故障降级空网格，
                 // 防止同批多块故障或 poll() 前跨次先后相邻故障丢弃降级交付导致假 idle。
                 self.stage_center_faulted_l0(nb);
-            } else if self.lod_tree.contains_l0(nb) {
+            } else if self.scheduling.lod_tree().contains_l0(nb) {
                 requeued_gen |= self.schedule_l0_mesh_deferred(nb, false);
             } else {
                 self.cancel_l0_mesh(nb);
@@ -434,7 +408,7 @@ impl WorldStreamer {
     ) {
         for coord in coords {
             self.residency.bump_surface_input_rev(coord);
-            self.mesh_cache.invalidate(LodCoord::l0(coord));
+            self.scheduling.cache_invalidate(LodCoord::l0(coord));
             self.mark_staged_l0_invalidated(coord);
         }
     }
@@ -484,7 +458,7 @@ impl WorldStreamer {
     pub(in crate::streamer) fn stage_center_faulted_l0(&mut self, coord: ChunkCoord) {
         self.cleanup_faulted_physics_demand(coord);
         self.cancel_l0_mesh(coord);
-        self.in_flight_mesh.remove(&coord);
+        self.scheduling.remove_in_flight_mesh(coord);
         let lod = LodCoord::l0(coord);
         let visual_active =
             self.residency.has_chunk(coord) || self.is_desired(lod) || self.is_delivered(lod);

@@ -1,5 +1,5 @@
 use super::{
-    super::*,
+    super::{scheduling::InFlightL0Mesh, *},
     fixtures::{lod_config, m1_config, view_params, view_params_vh, wait_idle},
 };
 use crate::{
@@ -48,7 +48,7 @@ fn cross_consumer_physics_retention_shares_arc_across_visual_unload_and_invalida
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
     ev.clear();
     streamer.wait_until_idle(&mut ev);
-    streamer.mesh_cache.clear();
+    streamer.scheduling.mesh_cache_mut().clear();
 
     assert!(!streamer.delivered[0].contains_key(&target));
     assert!(streamer.is_l0_collision_retained(target));
@@ -129,12 +129,12 @@ fn cross_consumer_physics_retention_shares_arc_across_visual_unload_and_invalida
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
     ev.clear();
     streamer.wait_until_idle(&mut ev);
-    assert!(!streamer.mesh_cache.contains_l0(target));
+    assert!(!streamer.scheduling.mesh_cache().contains_l0(target));
     streamer.release_l0_collision(target);
     assert!(!streamer.is_l0_collision_retained(target));
     assert!(!streamer.collider().contains(target));
     assert!(
-        streamer.mesh_cache.contains_l0(target),
+        streamer.scheduling.mesh_cache().contains_l0(target),
         "最后一位消费者释放后，完整且有效的 L0 网格应回填至 MeshLruCache"
     );
 }
@@ -191,14 +191,14 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
         streamer.set_in_flight_limits(16, 0);
         streamer.update_focus(target, 0);
         let mut ev = Vec::new();
-        drive_until(&mut streamer, &mut ev, &|s| s.ready_mesh.contains(&target));
+        drive_until(&mut streamer, &mut ev, &|s| s.scheduling.ready_mesh_contains(target));
         assert_eq!(hook.build_count(target), 0);
 
         // 占满视觉背压下物理保底槽，验证 target 仍停留在 ready_mesh 合并等待且提升优先级。
         let blockers = [ChunkCoord::new(100, 0, 0), ChunkCoord::new(101, 0, 0)];
         for (idx, &b) in blockers.iter().enumerate() {
             streamer.physics.insert_demand_for_test(b, PHYSICS_HOLD_MANUAL);
-            streamer.in_flight_mesh.insert(
+            streamer.scheduling.insert_in_flight_mesh(
                 b,
                 InFlightL0Mesh {
                     ticket: 90_000 + idx as u64,
@@ -218,7 +218,7 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
 
         for b in blockers {
             streamer.physics.remove_demand_for_test(b);
-            streamer.in_flight_mesh.remove(&b);
+            streamer.scheduling.remove_in_flight_mesh(b);
         }
         streamer.set_in_flight_limits(16, 16);
         ev.clear();
@@ -251,7 +251,7 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
         streamer.update_focus(target, 0);
         let mut ev = Vec::new();
         drive_until(&mut streamer, &mut ev, &|s| {
-            s.in_flight_mesh.contains_key(&target)
+            s.scheduling.has_in_flight_mesh(target)
         });
         gate.wait_entered();
         assert_eq!(hook.build_count(target), 0);
@@ -291,7 +291,7 @@ fn single_flight_l0_mesh_deduplicates_queued_running_and_pending_poll_with_exact
         streamer.update_focus(target, 0);
         let mut ev = Vec::new();
         drive_until(&mut streamer, &mut ev, &|s| {
-            s.in_flight_mesh.contains_key(&target)
+            s.scheduling.has_in_flight_mesh(target)
         });
         gate.wait_entered();
         gate.release();
@@ -334,7 +334,7 @@ fn visual_unload_during_in_flight_l0_mesh_keeps_producer_alive_for_retained_phys
     streamer.update_focus(target, 0);
     let mut ev = Vec::new();
     streamer.poll(&mut ev);
-    while !streamer.in_flight_mesh.contains_key(&target) {
+    while !streamer.scheduling.has_in_flight_mesh(target) {
         let done = streamer.done_rx.recv().unwrap();
         streamer.handle_done(done);
         while let Ok(more) = streamer.done_rx.try_recv() {
@@ -358,7 +358,7 @@ fn visual_unload_during_in_flight_l0_mesh_keeps_producer_alive_for_retained_phys
     streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
     assert!(!streamer.is_desired_l0(target));
     assert!(
-        streamer.in_flight_mesh.contains_key(&target),
+        streamer.scheduling.has_in_flight_mesh(target),
         "视觉卸载但物理仍持有时，在途单飞构网任务必须继续存活"
     );
 
@@ -506,7 +506,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         streamer.update_focus(ChunkCoord::new(100, 0, 0), 0);
         ev.clear();
         streamer.wait_until_idle(&mut ev);
-        assert!(streamer.mesh_cache.contains_l0(target));
+        assert!(streamer.scheduling.mesh_cache().contains_l0(target));
 
         // 折返命中 LRU（旧几何已暂存入 staged_meshes，但尚未 poll 且 chunks 无 target）。
         streamer.update_focus(target, 1);
@@ -569,7 +569,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
         s2.update_focus(ChunkCoord::new(100, 0, 0), 0);
         ev.clear();
         s2.wait_until_idle(&mut ev);
-        assert!(s2.mesh_cache.contains_l0(target));
+        assert!(s2.scheduling.mesh_cache().contains_l0(target));
 
         s2.update_focus(target, 1);
         assert!(!s2.residency.has_chunk(target));
@@ -707,16 +707,18 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     let target_lod = LodCoord::l0(target);
     streamer.update_view(view);
     let mut ev = Vec::new();
-    while !streamer.pending_gen.is_empty() || !streamer.in_flight_gen.is_empty() {
+    while !streamer.scheduling.pending_gen_is_empty()
+        || !streamer.scheduling.is_in_flight_gen_empty()
+    {
         ev.clear();
         streamer.poll(&mut ev);
-        if !streamer.in_flight_gen.is_empty() {
+        if !streamer.scheduling.is_in_flight_gen_empty() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
     assert!(streamer.residency.has_chunk(target));
     assert!(
-        streamer.ready_mesh.contains(&target),
+        streamer.scheduling.ready_mesh_contains(target),
         "max_mesh=0 且全部 27 邻块生成完毕后，target 必须滞留在 ready_mesh 待派发"
     );
     assert!(
@@ -728,7 +730,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     let phys_blockers = [ChunkCoord::new(100, 0, 0), ChunkCoord::new(101, 0, 0)];
     for (idx, &b) in phys_blockers.iter().enumerate() {
         streamer.physics.insert_demand_for_test(b, PHYSICS_HOLD_MANUAL);
-        streamer.in_flight_mesh.insert(
+        streamer.scheduling.insert_in_flight_mesh(
             b,
             InFlightL0Mesh {
                 ticket: 91_000 + idx as u64,
@@ -742,9 +744,9 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
         AabbCollisionReadiness::Loading,
         "物理保底槽已满时物理保活 target 应保持 Loading 并维持 ready_mesh 就绪状态"
     );
-    assert!(streamer.ready_mesh.contains(&target));
+    assert!(streamer.scheduling.ready_mesh_contains(target));
     assert!(streamer.is_l0_collision_retained(target));
-    assert!(!streamer.in_flight_mesh.contains_key(&target));
+    assert!(!streamer.scheduling.has_in_flight_mesh(target));
 
     // 安装构网钩子与门控，随后释放占位并放开构网并发但不调用 poll：
     // 若 edit_block 期间 reconcile_view 抢先向后台派发同版本异步任务，
@@ -754,7 +756,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     streamer.set_mesh_test_hook(Arc::clone(&hook));
     for b in phys_blockers {
         streamer.physics.remove_demand_for_test(b);
-        streamer.in_flight_mesh.remove(&b);
+        streamer.scheduling.remove_in_flight_mesh(b);
     }
     streamer.set_in_flight_limits(16, 16);
 
@@ -767,7 +769,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
         "首次编辑后应写入 active_dirty_l0 并触发 coverage_changed"
     );
     assert!(
-        !streamer.in_flight_mesh.contains_key(&target),
+        !streamer.scheduling.has_in_flight_mesh(target),
         "同步编辑已完成新版本构建，严禁并发在后台启动同版本异步构网"
     );
     let shared_after_place = Arc::clone(streamer.shared_l0_geometry(target).unwrap());
@@ -809,7 +811,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     // 新版本同样必须严格只构建 1 次。
     let outcome_clear = streamer.edit_block([16, 28, 16], VoxelSample::AIR.block);
     assert_eq!(outcome_clear.modified_voxels, 1);
-    assert!(!streamer.in_flight_mesh.contains_key(&target));
+    assert!(!streamer.scheduling.has_in_flight_mesh(target));
     gate.wait_all_sent();
     ev.clear();
     streamer.wait_until_idle(&mut ev);
@@ -946,7 +948,7 @@ fn visual_mesh_backpressure_allows_walk_and_raycast_on_demand_l0_without_visual_
         LodQuality::Medium,
         4,
     ));
-    let desired_under_bp: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+    let desired_under_bp: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
     assert!(!streamer.is_desired_l0(walk_target));
     assert!(!streamer.is_desired_l0(ray_target));
 
@@ -990,7 +992,7 @@ fn visual_mesh_backpressure_allows_walk_and_raycast_on_demand_l0_without_visual_
     assert!(streamer.collider().contains(ray_target));
 
     // 3. 验证全程未修改视觉 LodTree，且纯视觉构网确实仍处于背压暂停态（未突破 GPU 视觉背压）。
-    let desired_after: Vec<LodCoord> = streamer.lod_tree.desired().iter().copied().collect();
+    let desired_after: Vec<LodCoord> = streamer.scheduling.lod_tree().desired().iter().copied().collect();
     assert_eq!(desired_after, desired_under_bp);
     assert!(
         ev.iter().all(|e| !matches!(
@@ -1001,12 +1003,13 @@ fn visual_mesh_backpressure_allows_walk_and_raycast_on_demand_l0_without_visual_
         "冷地表物理按需构网不得向视觉层发出网格事件"
     );
     assert_eq!(
-        streamer.in_flight_lod.len(),
+        streamer.scheduling.in_flight_lod_len(),
         0,
         "视觉背压 max_mesh=0 下不得派发粗视觉 LOD 构网"
     );
     assert!(
-        !streamer.pending_lod.is_empty() || !streamer.ready_mesh.is_empty(),
+        !streamer.scheduling.pending_lod_is_empty()
+            || !streamer.scheduling.ready_mesh_is_empty(),
         "视觉背压期间纯视觉待构网队列应保持受限而非被物理槽突破"
     );
 }
@@ -1044,16 +1047,16 @@ fn releasing_in_flight_physics_demand_preserves_single_flight_for_next_consumer(
     // 1. 射线消费者触发 target 后台构网并停在 L0MeshPauseGate 内。
     let first_ray = streamer.raycast_aim([8.0, 8.0, 8.0], [0.0, -1.0, 0.0], 12.0);
     assert_eq!(first_ray.readiness, AabbCollisionReadiness::Loading);
-    drive_until(&mut streamer, &|s| s.in_flight_mesh.contains_key(&target));
+    drive_until(&mut streamer, &|s| s.scheduling.has_in_flight_mesh(target));
     target_gate.wait_entered();
-    let orig_ticket = streamer.in_flight_mesh[&target].ticket;
+    let orig_ticket = streamer.scheduling.in_flight_mesh_ticket(target);
     assert_eq!(hook.build_count(target), 0);
 
     // 2. 射线移开释放需求：消费者持有归零，但在途单飞票据保留不被撤销。
     streamer.clear_raycast_collision_demand();
     assert!(!streamer.is_l0_collision_retained(target));
     assert!(
-        streamer.in_flight_mesh.contains_key(&target),
+        streamer.scheduling.has_in_flight_mesh(target),
         "释放消费者需求时不得删除已在后台运行的同输入 in_flight_mesh 票据"
     );
 
@@ -1064,7 +1067,7 @@ fn releasing_in_flight_physics_demand_preserves_single_flight_for_next_consumer(
     );
     assert!(streamer.is_l0_collision_retained(target));
     assert_eq!(
-        streamer.in_flight_mesh[&target].ticket, orig_ticket,
+        streamer.scheduling.in_flight_mesh_ticket(target), orig_ticket,
         "接手同输入任务必须复用原在途票据"
     );
 
@@ -1091,10 +1094,10 @@ fn releasing_in_flight_physics_demand_preserves_single_flight_for_next_consumer(
         streamer.retain_l0_collision(orphan),
         AabbCollisionReadiness::Loading
     );
-    drive_until(&mut streamer, &|s| s.in_flight_mesh.contains_key(&orphan));
+    drive_until(&mut streamer, &|s| s.scheduling.has_in_flight_mesh(orphan));
     orphan_gate.wait_entered();
     streamer.release_l0_collision(orphan);
-    assert!(streamer.in_flight_mesh.contains_key(&orphan));
+    assert!(streamer.scheduling.has_in_flight_mesh(orphan));
     orphan_gate.release();
     ev.clear();
     streamer.wait_until_idle(&mut ev);
@@ -1162,10 +1165,10 @@ fn orphan_physics_producers_remain_bounded_under_visual_backpressure_and_reattac
         AabbCollisionReadiness::Loading
     );
     gates[0].wait_entered();
-    let t0_ticket = streamer.in_flight_mesh[&targets[0]].ticket;
+    let t0_ticket = streamer.scheduling.in_flight_mesh_ticket(targets[0]);
     streamer.clear_raycast_collision_demand();
     assert!(!streamer.is_l0_collision_retained(targets[0]));
-    assert!(streamer.in_flight_mesh.contains_key(&targets[0]));
+    assert!(streamer.scheduling.has_in_flight_mesh(targets[0]));
 
     assert_eq!(
         aim_at(&mut streamer, targets[1]).readiness,
@@ -1174,10 +1177,10 @@ fn orphan_physics_producers_remain_bounded_under_visual_backpressure_and_reattac
     // 兼容 RAYON_NUM_THREADS=1：t0 已占住唯一工作线程时，仅断言 t1 已同步派发并登记在途票据，
     // 不等待第二个工作线程实际进入门控（多线程下 gates[1] 仍会拦住 t1 直到统一放行）。
     assert_eq!(gates[1].spawned_count(), 1);
-    assert!(streamer.in_flight_mesh.contains_key(&targets[1]));
+    assert!(streamer.scheduling.has_in_flight_mesh(targets[1]));
     streamer.clear_raycast_collision_demand();
     assert!(!streamer.is_l0_collision_retained(targets[1]));
-    assert_eq!(streamer.in_flight_mesh.len(), 2);
+    assert_eq!(streamer.scheduling.in_flight_mesh_len(), 2);
 
     // 2. 持续切换瞄准 t2、t3：由于孤儿 t0/t1 仍在后台运行，不得越界继续派发。
     assert_eq!(
@@ -1190,15 +1193,15 @@ fn orphan_physics_producers_remain_bounded_under_visual_backpressure_and_reattac
         AabbCollisionReadiness::Loading
     );
     assert_eq!(
-        streamer.in_flight_mesh.len(),
+        streamer.scheduling.in_flight_mesh_len(),
         2,
         "孤儿在途物理任务未回包前绝不得返还保底配额导致无界派发"
     );
     assert_eq!(gates[2].spawned_count(), 0);
     assert_eq!(gates[3].spawned_count(), 0);
-    assert!(!streamer.in_flight_mesh.contains_key(&targets[2]));
-    assert!(!streamer.in_flight_mesh.contains_key(&targets[3]));
-    assert!(streamer.ready_mesh.contains(&targets[3]));
+    assert!(!streamer.scheduling.has_in_flight_mesh(targets[2]));
+    assert!(!streamer.scheduling.has_in_flight_mesh(targets[3]));
+    assert!(streamer.scheduling.ready_mesh_contains(targets[3]));
 
     // 3. 步行重挂同目标 t0：复用原在途票据且仍不增派。
     let t0_min = [7.4, 55.5, 7.4];
@@ -1207,8 +1210,8 @@ fn orphan_physics_producers_remain_bounded_under_visual_backpressure_and_reattac
         streamer.prepare_walk_collision_aabb(t0_min, t0_max),
         AabbCollisionReadiness::Loading
     );
-    assert_eq!(streamer.in_flight_mesh[&targets[0]].ticket, t0_ticket);
-    assert_eq!(streamer.in_flight_mesh.len(), 2);
+    assert_eq!(streamer.scheduling.in_flight_mesh_ticket(targets[0]), t0_ticket);
+    assert_eq!(streamer.scheduling.in_flight_mesh_len(), 2);
 
     // 4. 放行全部暂停门并在持续 max_mesh == 0 下收敛：t0 仅构建一次、t1 孤儿干净收敛、t3 随后获槽就绪。
     for g in &gates {
