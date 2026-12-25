@@ -1732,23 +1732,35 @@ mod tests {
         fn new(tag: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let data_root = std::env::temp_dir().join(format!(
                 "verdantor_client_title_{tag}_{}_{id}",
                 std::process::id()
             ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            let saves = data_root.join("saves");
+            let _ = fs::remove_dir_all(&data_root);
+            fs::create_dir_all(&saves).unwrap();
+            Self(saves)
         }
     }
 
     impl Drop for TempSavesGuard {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Some(root) = self.0.parent() {
+                let _ = fs::remove_dir_all(root);
+            }
         }
     }
 
     fn setup_title_test_app(saves_root: PathBuf) -> (App, Entity) {
+        assert_eq!(
+            saves_root.file_name(),
+            Some(std::ffi::OsStr::new("saves")),
+            "title test fixture must use <data_root>/saves layout"
+        );
+        let data_root = saves_root
+            .parent()
+            .expect("saves dir must have temp data root parent")
+            .to_path_buf();
         let mut app = App::new();
         let mut gizmo_store = GizmoConfigStore::default();
         gizmo_store.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
@@ -1773,7 +1785,7 @@ mod tests {
             })
             .insert_resource(CameraState::new(true))
             .insert_resource(PauseMenuState::for_mode(GameMode::Title))
-            .insert_resource(LocalDataPaths::from_root(saves_root))
+            .insert_resource(LocalDataPaths::from_root(data_root))
             .insert_resource(BaseContentRegistry::default());
 
         let window = app
