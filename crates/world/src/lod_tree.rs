@@ -467,6 +467,7 @@ impl LodTree {
                                 if !bounds.contains_coord(c) {
                                     self.remove_existing_subtree(
                                         LodCoord::new(max_lod, c),
+                                        &mut prev_balance,
                                         &mut diff.removed,
                                     );
                                 }
@@ -480,7 +481,12 @@ impl LodTree {
                             let c = ChunkCoord::new(rx, ry, rz);
                             let root = LodCoord::new(max_lod, c);
                             if prev.contains_coord(c) {
-                                self.update_existing_node(root, &mut ctx, &prev_balance, &mut diff);
+                                self.update_existing_node(
+                                    root,
+                                    &mut ctx,
+                                    &mut prev_balance,
+                                    &mut diff,
+                                );
                             } else {
                                 self.insert_fresh_node(root, &mut ctx, Some(&mut diff.added));
                             }
@@ -606,7 +612,7 @@ impl LodTree {
         &mut self,
         node: LodCoord,
         ctx: &mut EvalContext<F>,
-        prev_balance: &FastHashSet<LodCoord>,
+        prev_balance: &mut FastHashSet<LodCoord>,
         diff: &mut LodCutDiff,
     ) {
         if node.level == 0 {
@@ -618,6 +624,7 @@ impl LodTree {
         match (was_split, should_split) {
             (false, false) => {}
             (true, true) => {
+                prev_balance.remove(&node);
                 for child in node.children() {
                     self.update_existing_node(child, ctx, prev_balance, diff);
                 }
@@ -639,7 +646,7 @@ impl LodTree {
                 } else {
                     self.split_nodes[level_idx].remove(&node.coord);
                     for child in node.children() {
-                        self.remove_existing_subtree(child, &mut diff.removed);
+                        self.remove_existing_subtree(child, prev_balance, &mut diff.removed);
                     }
                     if self.desired.insert(node) {
                         diff.added.push(node);
@@ -657,6 +664,9 @@ impl LodTree {
         diff: &mut LodCutDiff,
         emit_diff: bool,
     ) {
+        let mut cascade_down: Vec<LodCoord> = Vec::new();
+        let mut cascade_up: Vec<LodCoord> = Vec::new();
+
         for level in 2..=max_lod {
             let level_idx = level as usize;
             let (lo, hi) = self.split_nodes.split_at_mut(level_idx);
@@ -664,16 +674,11 @@ impl LodTree {
             let cur_level_splits = &mut hi[0];
             for &m_coord in split_children {
                 let m = LodCoord::new(level - 1, m_coord);
-                let p = m.parent();
-                let dx = if (m.coord.x & 1) == 0 { -1 } else { 1 };
-                let dy = if (m.coord.y & 1) == 0 { -1 } else { 1 };
-                let dz = if (m.coord.z & 1) == 0 { -1 } else { 1 };
-                let neighbors = [
-                    p.coord.offset(dx, 0, 0),
-                    p.coord.offset(0, dy, 0),
-                    p.coord.offset(0, 0, dz),
-                ];
-                for nb_c in neighbors.into_iter().flatten() {
+                // 尚未确认仍受平衡约束的上一帧节点不主动触发邻居，避免失衡消退时互相保活。
+                if !prev_balance.is_empty() && prev_balance.contains(&m) {
+                    continue;
+                }
+                for nb_c in external_face_neighbors(m).into_iter().flatten() {
                     let nb = LodCoord::new(level, nb_c);
                     if self.desired.contains(&nb) {
                         if !is_clean_uniform(nb, ctx) {
@@ -690,6 +695,9 @@ impl LodTree {
                                     diff_record_added(diff, child);
                                 }
                             }
+                            if level >= 3 {
+                                cascade_down.push(nb);
+                            }
                         }
                     } else if prev_balance.remove(&nb) {
                         self.balance_forced.insert(nb);
@@ -698,9 +706,65 @@ impl LodTree {
             }
         }
 
+        // 粗节点拆分出的新子节点可能贴邻已拆分的更细节点（如 L4->L3->L2->L1），
+        // 且子级新拆分又可能跨角触发相邻粗节点，沿前沿双向收敛至严格 2:1 平衡不动点。
+        while !cascade_down.is_empty() || !cascade_up.is_empty() {
+            while let Some(parent) = cascade_down.pop() {
+                debug_assert!(parent.level >= 3);
+                for child in parent.children() {
+                    if !self.desired.contains(&child) {
+                        continue;
+                    }
+                    if self.child_needs_balance_split(child, prev_balance)
+                        && !is_clean_uniform(child, ctx)
+                    {
+                        self.split_node_for_balance(child, prev_balance, diff, emit_diff);
+                        if !prev_balance.is_empty() && prev_balance.remove(&parent) {
+                            self.balance_forced.insert(parent);
+                            if parent.level < max_lod {
+                                cascade_up.push(parent);
+                            }
+                        }
+                        if child.level < max_lod {
+                            cascade_up.push(child);
+                        }
+                        if child.level >= 3 {
+                            cascade_down.push(child);
+                        }
+                    }
+                }
+            }
+            while let Some(m) = cascade_up.pop() {
+                if m.level >= max_lod {
+                    continue;
+                }
+                let next_level = m.level + 1;
+                for nb_c in external_face_neighbors(m).into_iter().flatten() {
+                    let nb = LodCoord::new(next_level, nb_c);
+                    if self.desired.contains(&nb) {
+                        if !is_clean_uniform(nb, ctx) {
+                            self.split_node_for_balance(nb, prev_balance, diff, emit_diff);
+                            if next_level < max_lod {
+                                cascade_up.push(nb);
+                            }
+                            if next_level >= 3 {
+                                cascade_down.push(nb);
+                            }
+                        }
+                    } else if prev_balance.remove(&nb) {
+                        self.balance_forced.insert(nb);
+                        if next_level < max_lod {
+                            cascade_up.push(nb);
+                        }
+                    }
+                }
+            }
+        }
+
         if !prev_balance.is_empty() {
             let mut to_collapse: Vec<LodCoord> = prev_balance.drain().collect();
-            to_collapse.sort_unstable_by_key(|n| std::cmp::Reverse(n.level));
+            // 必须由细到粗折叠：先收起不再受约束的子节点，外层父节点才能观察到无子级拆分并同步收起。
+            to_collapse.sort_unstable_by_key(|n| n.level);
             for node in to_collapse {
                 if node
                     .children()
@@ -722,6 +786,61 @@ impl LodTree {
                 }
             }
         }
+    }
+
+    fn split_node_for_balance(
+        &mut self,
+        node: LodCoord,
+        prev_balance: &mut FastHashSet<LodCoord>,
+        diff: &mut LodCutDiff,
+        emit_diff: bool,
+    ) {
+        self.desired.remove(&node);
+        self.split_nodes[node.level as usize].insert(node.coord);
+        self.balance_forced.insert(node);
+        prev_balance.remove(&node);
+        if emit_diff {
+            diff_record_removed(diff, node);
+        }
+        for child in node.children() {
+            self.desired.insert(child);
+            if emit_diff {
+                diff_record_added(diff, child);
+            }
+        }
+    }
+
+    fn child_needs_balance_split(
+        &self,
+        node: LodCoord,
+        prev_balance: &FastHashSet<LodCoord>,
+    ) -> bool {
+        debug_assert!(node.level >= 2);
+        let level_idx = node.level as usize;
+        let same_level_splits = &self.split_nodes[level_idx];
+        let child_level_splits = &self.split_nodes[level_idx - 1];
+        for &(_, dir) in &TRANSITION_FACE_DIRS {
+            let Some(nb_c) = node.coord.offset(dir[0], dir[1], dir[2]) else {
+                continue;
+            };
+            if !same_level_splits.contains(&nb_c) {
+                continue;
+            }
+            let nb = LodCoord::new(node.level, nb_c);
+            for grandchild in nb.children() {
+                let touches_node = (dir[0] == 0
+                    || (grandchild.coord.x & 1) == i64::from(dir[0] < 0))
+                    && (dir[1] == 0 || (grandchild.coord.y & 1) == i64::from(dir[1] < 0))
+                    && (dir[2] == 0 || (grandchild.coord.z & 1) == i64::from(dir[2] < 0));
+                if touches_node
+                    && child_level_splits.contains(&grandchild.coord)
+                    && (prev_balance.is_empty() || !prev_balance.contains(&grandchild))
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn insert_fresh_node<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
@@ -751,11 +870,17 @@ impl LodTree {
         }
     }
 
-    fn remove_existing_subtree(&mut self, node: LodCoord, removed: &mut Vec<LodCoord>) {
+    fn remove_existing_subtree(
+        &mut self,
+        node: LodCoord,
+        prev_balance: &mut FastHashSet<LodCoord>,
+        removed: &mut Vec<LodCoord>,
+    ) {
         self.balance_forced.remove(&node);
+        prev_balance.remove(&node);
         if node.level > 0 && self.split_nodes[node.level as usize].remove(&node.coord) {
             for child in node.children() {
-                self.remove_existing_subtree(child, removed);
+                self.remove_existing_subtree(child, prev_balance, removed);
             }
         } else if self.desired.remove(&node) {
             if node.level == 0 {
@@ -910,6 +1035,19 @@ pub(crate) const TRANSITION_FACE_DIRS: [(TransitionFace, [i64; 3]); 6] = [
     (TransitionFace::NegZ, [0, 0, -1]),
     (TransitionFace::PosZ, [0, 0, 1]),
 ];
+
+#[inline]
+fn external_face_neighbors(node: LodCoord) -> [Option<ChunkCoord>; 3] {
+    let p = node.parent();
+    let dx = if (node.coord.x & 1) == 0 { -1 } else { 1 };
+    let dy = if (node.coord.y & 1) == 0 { -1 } else { 1 };
+    let dz = if (node.coord.z & 1) == 0 { -1 } else { 1 };
+    [
+        p.coord.offset(dx, 0, 0),
+        p.coord.offset(0, dy, 0),
+        p.coord.offset(0, 0, dz),
+    ]
+}
 
 #[inline]
 fn diff_record_added(diff: &mut LodCutDiff, node: LodCoord) {

@@ -1070,3 +1070,328 @@ fn interval_algebra_enforces_half_open_monotonicity_non_finite_unbounded_and_ext
         assert_eq!(mono_tree.root_axis_span(0), Some((0, 0)));
     }
 }
+
+fn assert_diff_matches(
+    prev_desired: &HashSet<LodCoord>,
+    diff: &LodCutDiff,
+    cur_desired: &HashSet<LodCoord>,
+) {
+    let added_set: HashSet<LodCoord> = diff.added.iter().copied().collect();
+    let removed_set: HashSet<LodCoord> = diff.removed.iter().copied().collect();
+    assert_eq!(added_set.len(), diff.added.len(), "diff.added 不得重复");
+    assert_eq!(
+        removed_set.len(),
+        diff.removed.len(),
+        "diff.removed 不得重复"
+    );
+    assert!(
+        added_set.is_disjoint(&removed_set),
+        "diff.added 与 diff.removed 必须互斥"
+    );
+
+    let mut reconstructed = prev_desired.clone();
+    for &lod in &diff.removed {
+        assert!(
+            reconstructed.remove(&lod),
+            "diff.removed 包含原本不存在的叶子 {lod:?}"
+        );
+    }
+    for &lod in &diff.added {
+        assert!(
+            reconstructed.insert(lod),
+            "diff.added 包含原本已存在的叶子 {lod:?}"
+        );
+    }
+    assert_eq!(
+        reconstructed, *cur_desired,
+        "应用 LodCutDiff 后的集合必须与 desired 100% 一致"
+    );
+}
+
+fn assert_strict_2_to_1_balance_and_tables(
+    tree: &LodTree,
+    classify: &mut impl FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
+) {
+    assert_strict_partition(tree);
+    let roots = tree.roots.expect("roots must exist");
+
+    // 1. desired_l0 与 desired 的 L0 集合严格一致。
+    let expected_l0: HashSet<ChunkCoord> = tree
+        .desired()
+        .iter()
+        .filter(|l| l.level == 0)
+        .map(|l| l.coord)
+        .collect();
+    assert_eq!(expected_l0, *tree.desired_l0());
+
+    // 2. split_nodes 与 desired、roots 的树结构一致。
+    assert!(tree.split_nodes[0].is_empty(), "split_nodes[0] 必须恒为空");
+    for (lvl, bucket) in tree.split_nodes.iter().enumerate() {
+        for &coord in bucket {
+            let node = LodCoord::new(lvl as u8, coord);
+            assert!(
+                !tree.is_desired(node),
+                "内部节点 {node:?} 不得同时出现在 desired"
+            );
+            for child in node.children() {
+                assert!(
+                    tree.is_desired(child) || tree.is_split(child),
+                    "内部节点 {node:?} 缺失子节点 {child:?}"
+                );
+            }
+        }
+    }
+    for rz in roots.min[2]..=roots.max[2] {
+        for ry in roots.min[1]..=roots.max[1] {
+            for rx in roots.min[0]..=roots.max[0] {
+                let root = LodCoord::new(roots.level, ChunkCoord::new(rx, ry, rz));
+                assert!(
+                    tree.is_desired(root) || tree.is_split(root),
+                    "根节点 {root:?} 既不在 desired 也不在 split_nodes"
+                );
+            }
+        }
+    }
+
+    // 3. balance_forced 必须是 split_nodes[2..] 的子集。
+    for &forced in &tree.balance_forced {
+        assert!(
+            forced.level >= 2,
+            "balance_forced 不应包含 L0/L1 节点: {forced:?}"
+        );
+        assert!(
+            tree.is_split(forced),
+            "balance_forced 节点 {forced:?} 必须仍在 split_nodes 中"
+        );
+    }
+
+    // 4. 全切面严格 2:1 平衡与 transition_spec 一致性。
+    for &leaf in tree.desired() {
+        if leaf.level < 2 {
+            continue;
+        }
+        let (min_m, max_m) = node_bounds_m(leaf);
+        if !classify(leaf, min_m, max_m).may_have_surface() {
+            continue;
+        }
+        let spec = tree.transition_spec(leaf);
+        for (face, dir) in TRANSITION_FACE_DIRS {
+            let Some(nb_c) = leaf.coord.offset(dir[0], dir[1], dir[2]) else {
+                continue;
+            };
+            let nb_same = LodCoord::new(leaf.level, nb_c);
+            let has_finer = (spec.faces & face.bit()) != 0;
+            assert_eq!(
+                has_finer,
+                tree.is_split(nb_same),
+                "leaf {leaf:?} face {face:?} transition bit mismatch"
+            );
+            if has_finer {
+                for child in nb_same.children() {
+                    let touches_leaf = (dir[0] == 0
+                        || (child.coord.x & 1) == i64::from(dir[0] < 0))
+                        && (dir[1] == 0 || (child.coord.y & 1) == i64::from(dir[1] < 0))
+                        && (dir[2] == 0 || (child.coord.z & 1) == i64::from(dir[2] < 0));
+                    if touches_leaf {
+                        assert!(
+                            !tree.is_split(child),
+                            "2:1 平衡破坏: {leaf:?} 邻接已拆分次级节点 {child:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cascade_2_to_1_balance_fixes_l3_to_l1_boundary_counterexample() {
+    let mut classify = |_, _, _| RegionClass::MaybeSurface;
+    let target_view = LodViewParams {
+        camera_pos: [87.0, 16.0, 16.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        fov_y_rad: std::f32::consts::FRAC_PI_2,
+        viewport_height_px: 200.0,
+        max_lod: 3,
+        quality: LodQuality::Low,
+        root_radius: 1,
+    };
+
+    // 冷启动直接命中反例位姿。
+    let mut cold = LodTree::default();
+    let cold_diff = cold.update(target_view, LodContentBounds::unbounded(), &mut classify);
+    assert_diff_matches(&HashSet::new(), &cold_diff, cold.desired());
+    assert_strict_2_to_1_balance_and_tables(&cold, &mut classify);
+
+    // 验证 x = 128m 边界处 L1(3,0,0) 已拆分为 L0，且其 +X 邻接 L2(2,0,0) 被级联拆分而非残留为 L2 叶。
+    let l1_inner = LodCoord::new(1, ChunkCoord::new(3, 0, 0));
+    let l2_across = LodCoord::new(2, ChunkCoord::new(2, 0, 0));
+    assert!(cold.is_split(l1_inner), "L1(3,0,0) 应满足 SSE 拆分");
+    assert!(
+        cold.is_split(l2_across),
+        "L3(1,0,0) 拆分出的 L2(2,0,0) 必须级联拆分为 L1，不得邻接 L0"
+    );
+    assert!(
+        !cold.is_desired(l2_across),
+        "L2(2,0,0) 不得残留在 desired 中直接邻接 L0"
+    );
+
+    // 增量路径移入该反例位姿后返回，验证增量 diff 与冷启动完全一致。
+    let mut inc = LodTree::default();
+    let far_view = LodViewParams {
+        camera_pos: [-160.0, 16.0, 16.0],
+        ..target_view
+    };
+    inc.update(far_view, LodContentBounds::unbounded(), &mut classify);
+    let prev = inc.desired().clone();
+    let inc_diff = inc.update(target_view, LodContentBounds::unbounded(), &mut classify);
+    assert_diff_matches(&prev, &inc_diff, inc.desired());
+    assert_strict_2_to_1_balance_and_tables(&inc, &mut classify);
+    assert_eq!(inc.desired(), cold.desired());
+    assert_eq!(inc.balance_forced, cold.balance_forced);
+}
+
+#[test]
+fn cascade_2_to_1_balance_converges_across_l4_to_l1_and_corner_wraps() {
+    // 构造从 L4 -> L3 -> L2 -> L1 的四级级联：
+    // Low + 90° + 60px 下 L1/L2/L3/L4 细分半径分别为 3m/6m/12m/24m；
+    // 相机置于 [223.5, 16.0, 16.0]，使 L1(7,0,0) (x∈[224,256)) 满足 SSE 拆分，
+    // 而 x=256m 外侧 L4(1,0,0) 距相机 32.5m >= 24m 不满足 SSE 拆分，只能通过三级级联平衡收口。
+    let mut classify = |_, _, _| RegionClass::MaybeSurface;
+    let view = LodViewParams {
+        camera_pos: [223.5, 16.0, 16.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        fov_y_rad: std::f32::consts::FRAC_PI_2,
+        viewport_height_px: 60.0,
+        max_lod: 4,
+        quality: LodQuality::Low,
+        root_radius: 1,
+    };
+
+    let mut tree = LodTree::default();
+    let diff = tree.update(view, LodContentBounds::unbounded(), &mut classify);
+    assert_diff_matches(&HashSet::new(), &diff, tree.desired());
+    assert_strict_2_to_1_balance_and_tables(&tree, &mut classify);
+
+    // 验证 L4(1,0,0)、L3(2,0,0)、L2(4,0,0) 在 x=256m 边界依次触发三级级联强制拆分。
+    assert!(tree.is_split(LodCoord::new(1, ChunkCoord::new(7, 0, 0))));
+    assert!(
+        tree.balance_forced
+            .contains(&LodCoord::new(4, ChunkCoord::new(1, 0, 0)))
+    );
+    assert!(
+        tree.balance_forced
+            .contains(&LodCoord::new(3, ChunkCoord::new(2, 0, 0)))
+    );
+    assert!(
+        tree.balance_forced
+            .contains(&LodCoord::new(2, ChunkCoord::new(4, 0, 0)))
+    );
+    // 同时验证由 L2(4,0,0) 跨角向上回推触发的 L3(2,-1,0) 也已拆分为 L2。
+    assert!(tree.is_split(LodCoord::new(3, ChunkCoord::new(2, -1, 0))));
+}
+
+#[test]
+fn patrol_max_lod_3_and_4_motion_retraction_and_cold_start_equivalence() {
+    let generator =
+        crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
+    let bounded_content = generator.content_bounds();
+
+    // 生成包含连续平移、跨多级边界、快速折返、远距离场再回归、近身逼近的位姿轨迹。
+    let mut poses = Vec::new();
+    for step in 0..24 {
+        let x = 20.0 + step as f32 * 14.5;
+        poses.push([x, 16.0, 16.0]);
+    }
+    // 折返使 prev_balance 触发连续回缩（含多级平衡互相依赖节点的整体折叠）。
+    for step in (0..24).rev() {
+        let x = 20.0 + step as f32 * 14.5;
+        poses.push([x, 16.0, 16.0]);
+    }
+    // 远距跃迁将部分 balance_forced 根节点滑出 root_bounds，再跳回并贴近此前平衡边界转为 SSE 拆分。
+    poses.extend_from_slice(&[
+        [950.0, 16.0, 950.0],
+        [223.5, 16.0, 16.0],
+        [250.0, 16.0, 16.0],
+        [223.5, 16.0, 16.0],
+        [190.0, 16.0, 16.0],
+        [247.0, 16.0, 16.0],
+        [262.0, 16.0, 16.0],
+        [87.0, 16.0, 16.0],
+        [135.0, 16.0, 16.0],
+        [87.0, 16.0, 16.0],
+    ]);
+
+    // 确定性 LCG 随机位姿扰动（覆盖三轴对角线与负象限）。
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..24 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let px = (((seed >> 16) & 0x3ff) as f32 - 512.0) * 0.75;
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let py = (((seed >> 16) & 0xff) as f32 - 128.0) * 0.5;
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let pz = (((seed >> 16) & 0x3ff) as f32 - 512.0) * 0.75;
+        poses.push([px, py, pz]);
+    }
+
+    for max_lod in [3_u8, 4_u8] {
+        for viewport_height_px in [60.0_f32, 200.0_f32] {
+            for use_terrain_bounds in [false, true] {
+                let mut inc_tree = LodTree::default();
+                let content = if use_terrain_bounds {
+                    bounded_content
+                } else {
+                    LodContentBounds::unbounded()
+                };
+                let mut classify =
+                    |_node: LodCoord, min_m: [f32; 3], max_m: [f32; 3]| -> RegionClass {
+                        if use_terrain_bounds {
+                            generator.classify_region(min_m, max_m)
+                        } else {
+                            RegionClass::MaybeSurface
+                        }
+                    };
+
+                for (idx, &pos) in poses.iter().enumerate() {
+                    let view = LodViewParams {
+                        camera_pos: pos,
+                        camera_forward: [1.0, 0.0, 0.0],
+                        fov_y_rad: std::f32::consts::FRAC_PI_2,
+                        viewport_height_px,
+                        max_lod,
+                        quality: LodQuality::Low,
+                        root_radius: 2,
+                    };
+                    let prev_desired = inc_tree.desired().clone();
+                    let diff = inc_tree.update(view, content, &mut classify);
+
+                    assert_diff_matches(&prev_desired, &diff, inc_tree.desired());
+                    assert_strict_2_to_1_balance_and_tables(&inc_tree, &mut classify);
+
+                    let mut cold_tree = LodTree::default();
+                    cold_tree.update(view, content, &mut classify);
+                    assert_strict_2_to_1_balance_and_tables(&cold_tree, &mut classify);
+
+                    assert_eq!(
+                        inc_tree.desired(),
+                        cold_tree.desired(),
+                        "max_lod={max_lod} vh={viewport_height_px} bounds={use_terrain_bounds} step={idx} pos={pos:?} desired 与冷启动不一致"
+                    );
+                    assert_eq!(
+                        inc_tree.desired_l0(),
+                        cold_tree.desired_l0(),
+                        "max_lod={max_lod} vh={viewport_height_px} bounds={use_terrain_bounds} step={idx} desired_l0 与冷启动不一致"
+                    );
+                    assert_eq!(
+                        inc_tree.split_nodes, cold_tree.split_nodes,
+                        "max_lod={max_lod} vh={viewport_height_px} bounds={use_terrain_bounds} step={idx} split_nodes 与冷启动不一致"
+                    );
+                    assert_eq!(
+                        inc_tree.balance_forced, cold_tree.balance_forced,
+                        "max_lod={max_lod} vh={viewport_height_px} bounds={use_terrain_bounds} step={idx} balance_forced 与冷启动不一致"
+                    );
+                }
+            }
+        }
+    }
+}
