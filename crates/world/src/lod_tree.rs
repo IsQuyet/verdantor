@@ -642,11 +642,15 @@ impl LodTree {
                 }
             }
             (true, false) => {
-                if prev_balance.contains(&node) {
+                if !prev_balance.is_empty()
+                    && prev_balance.contains(&node)
+                    && !is_clean_uniform(node, ctx)
+                {
                     for child in node.children() {
                         self.update_existing_node(child, ctx, prev_balance, diff);
                     }
                 } else {
+                    prev_balance.remove(&node);
                     self.split_nodes[level_idx].remove(&node.coord);
                     for child in node.children() {
                         self.remove_existing_subtree(child, prev_balance, &mut diff.removed);

@@ -1502,3 +1502,61 @@ fn prev_balance_collapses_when_classifier_becomes_clean_uniform() {
     assert_eq!(inc_l4.split_nodes, cold_l4.split_nodes);
     assert_eq!(inc_l4.balance_forced, cold_l4.balance_forced);
 }
+
+#[test]
+fn non_monotonic_clean_parent_collapses_prev_balance_subtree_matching_cold_start() {
+    // 非单调分类器回归：仅父盒 L3(2,0,0) 返回 AlwaysAir，其余含其子节点 L2(4,0,0) 仍返回 MaybeSurface。
+    // update_existing_node 在 (true, false) 中检测到父节点已均匀后必须直接折叠整棵子树，与冷启动完全一致。
+    let view = LodViewParams {
+        camera_pos: [223.5, 16.0, 16.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        fov_y_rad: std::f32::consts::FRAC_PI_2,
+        viewport_height_px: 60.0,
+        max_lod: 4,
+        quality: LodQuality::Low,
+        root_radius: 1,
+    };
+    let parent_l3 = LodCoord::new(3, ChunkCoord::new(2, 0, 0));
+    let child_l2 = LodCoord::new(2, ChunkCoord::new(4, 0, 0));
+    let mut classify_all = |_, _, _| RegionClass::MaybeSurface;
+    let mut classify_parent_only_air = |node: LodCoord, _, _| {
+        if node == parent_l3 {
+            RegionClass::AlwaysAir
+        } else {
+            RegionClass::MaybeSurface
+        }
+    };
+
+    let mut inc = LodTree::default();
+    inc.update(view, LodContentBounds::unbounded(), &mut classify_all);
+    assert!(inc.balance_forced.contains(&parent_l3));
+    assert!(inc.balance_forced.contains(&child_l2));
+
+    let prev = inc.desired().clone();
+    let diff = inc.update(
+        view,
+        LodContentBounds::unbounded(),
+        &mut classify_parent_only_air,
+    );
+    assert_diff_matches(&prev, &diff, inc.desired());
+    assert_strict_2_to_1_balance_and_tables(&inc, &mut classify_parent_only_air);
+    assert!(
+        inc.is_desired(parent_l3),
+        "父节点 L3(2,0,0) 变为 AlwaysAir 后必须折叠为单一粗叶"
+    );
+    assert!(!inc.is_split(parent_l3));
+    assert!(!inc.is_split(child_l2));
+    assert!(!inc.balance_forced.contains(&parent_l3));
+    assert!(!inc.balance_forced.contains(&child_l2));
+
+    let mut cold = LodTree::default();
+    cold.update(
+        view,
+        LodContentBounds::unbounded(),
+        &mut classify_parent_only_air,
+    );
+    assert_eq!(inc.desired(), cold.desired());
+    assert_eq!(inc.desired_l0(), cold.desired_l0());
+    assert_eq!(inc.split_nodes, cold.split_nodes);
+    assert_eq!(inc.balance_forced, cold.balance_forced);
+}
