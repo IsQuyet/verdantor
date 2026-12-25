@@ -1628,6 +1628,14 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
             .commit_vdb_edits(&[(target_v, wood_sample)])
             .expect("seed undo edit");
         streamer.flush_storage().expect("flush seed undo edit");
+        if tag == "gate_undo_cold" {
+            streamer.evict_persisted_cold_vdb();
+            assert!(!streamer.chunks.contains_key(&cc));
+            assert!(
+                !streamer.vdb_present.contains(&cc),
+                "冷撤销测试前必须真实从内存 VDB 淘汰，确保走未物化冷页 fallback 路径"
+            );
+        }
         assert_eq!(
             streamer
                 .sample_voxel([target_v.x, target_v.y, target_v.z])
@@ -1635,6 +1643,8 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
                 .block,
             wood
         );
+        let was_vdb_present = streamer.vdb_present.contains(&cc);
+        let was_vdb_cold = streamer.vdb_cold_retained.contains(&cc);
         let vdb_gen_before = streamer.vdb().generation();
         let chunk_before = streamer.sample_chunk(cc).unwrap();
         let hot_before = streamer.chunks.get(&cc).map(|c| c.as_ref().clone());
@@ -1650,6 +1660,8 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
         assert!(storage.is_poisoned());
         assert_eq!(storage.pending_dirty_count(), 0);
         assert_eq!(streamer.vdb().generation(), vdb_gen_before);
+        assert_eq!(streamer.vdb_present.contains(&cc), was_vdb_present);
+        assert_eq!(streamer.vdb_cold_retained.contains(&cc), was_vdb_cold);
         assert_eq!(
             streamer
                 .sample_voxel([target_v.x, target_v.y, target_v.z])
@@ -1801,6 +1813,188 @@ fn concurrent_poison_at_enqueue_gate_keeps_vdb_chunks_collider_and_inventory_unm
             &streamer.sample_chunk(cc).unwrap(),
             &chunk_before
         ));
+        streamer.shutdown_discard();
+    }
+}
+
+#[test]
+fn concurrent_fault_at_enqueue_gate_rejects_whole_batch_without_ok_or_revert() {
+    let reg = ContentRegistry::builtin_core();
+    let brick = reg.block_id_by_name("core:brick").unwrap();
+    let wood = reg.block_id_by_name("core:wood").unwrap();
+    let wood_sample = VoxelSample {
+        block: wood,
+        ..VoxelSample::AIR
+    };
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let x_cc = ChunkCoord::new(0, 0, 0);
+    let y_cc = ChunkCoord::new(1, 0, 0);
+    let vox_x = WorldVoxel::new(4, 24, 4);
+    let vox_y = WorldVoxel::new(36, 24, 4);
+    let same_chunk =
+        |a: &ChunkData, b: &ChunkData| voxel::ChunkIndex::all().all(|idx| a.get(idx) == b.get(idx));
+
+    // 1. commit_vdb_edits：无事务/无暂存状态下两块 (X, Y) 预检通过后，入队门瞬间并发 load_chunk(X) 标坏块。
+    {
+        let dir = TempWorldDir::new("gate_fault_vdb_commit");
+        let (x_chunk, y_chunk) = {
+            let s1 = Arc::new(
+                WorldStorage::create_new(
+                    dir.path(),
+                    crate::WorldMeta::with_seed(generator.config().seed),
+                )
+                .expect("create storage"),
+            );
+            let mut st1 = WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&s1));
+            st1.update_focus(x_cc, 1);
+            let _ = wait_idle(&mut st1);
+            assert_eq!(
+                st1.edit_block([vox_x.x, vox_x.y, vox_x.z], brick)
+                    .modified_voxels,
+                1
+            );
+            assert_eq!(
+                st1.edit_block([vox_y.x, vox_y.y, vox_y.z], brick)
+                    .modified_voxels,
+                1
+            );
+            st1.flush_storage().expect("flush version A");
+            let xc = st1.sample_chunk(x_cc).unwrap();
+            let yc = st1.sample_chunk(y_cc).unwrap();
+            st1.shutdown().expect("shutdown s1");
+            (xc, yc)
+        };
+        crate::storage::inject_corrupt_chunk_record_for_test(
+            dir.path(),
+            x_cc,
+            b"VDCK_CORRUPT_ENQUEUE_GATE_X",
+        );
+
+        let storage = Arc::new(WorldStorage::open_existing(dir.path()).expect("reopen"));
+        let mut streamer =
+            WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage));
+        // 预先将健康快照 X/Y 置入热驻留与 VDB，避免预检期触盘，让故障精准在入队门瞬间并发暴露。
+        streamer.insert_chunk(x_cc, Arc::new(x_chunk.clone()));
+        streamer.insert_chunk(y_cc, Arc::new(y_chunk.clone()));
+        assert!(!streamer.is_chunk_faulted(x_cc));
+        assert!(!streamer.is_chunk_faulted(y_cc));
+        assert_eq!(storage.pending_dirty_count(), 0);
+
+        let vdb_gen_before = streamer.vdb().generation();
+        storage.set_test_before_enqueue_hook(move |s| {
+            let load_err = s
+                .load_chunk(x_cc)
+                .expect_err("corrupt X record must fault on concurrent read");
+            assert_eq!(load_err.kind(), std::io::ErrorKind::InvalidData);
+        });
+        let err = streamer
+            .commit_vdb_edits(&[(vox_x, wood_sample), (vox_y, wood_sample)])
+            .expect_err("unpaired faulted X at enqueue gate must reject entire batch");
+        assert_eq!(err.coord, x_cc);
+        assert!(
+            !err.reason.contains("storage poisoned"),
+            "unpaired chunk fault must not masquerade as poison: {err}"
+        );
+        assert!(!storage.is_poisoned());
+        assert_eq!(storage.pending_dirty_count(), 0);
+        assert!(streamer.is_chunk_faulted(x_cc));
+        assert!(!streamer.is_chunk_faulted(y_cc));
+        assert!(!streamer.vdb_present.contains(&x_cc));
+        assert!(!streamer.chunks.contains_key(&x_cc));
+        assert!(streamer.sample_voxel([vox_x.x, vox_x.y, vox_x.z]).is_none());
+        assert_eq!(streamer.vdb().generation(), vdb_gen_before + 1);
+        assert!(same_chunk(&streamer.sample_chunk(y_cc).unwrap(), &y_chunk));
+        assert!(same_chunk(streamer.chunks.get(&y_cc).unwrap(), &y_chunk));
+        assert_eq!(
+            streamer.vdb.get_voxel(vox_y.x, vox_y.y, vox_y.z).block,
+            brick
+        );
+        assert_eq!(
+            storage
+                .load_chunk(y_cc)
+                .unwrap()
+                .unwrap()
+                .get(LocalPos::from_world_voxel(vox_y.x, vox_y.y, vox_y.z).index())
+                .block,
+            brick
+        );
+        streamer.shutdown_discard();
+    }
+
+    // 2. apply_vdb_undo：无事务/无暂存状态下两块 (X, Y) 预检通过后，入队门瞬间 X 被并发标故障。
+    {
+        let dir = TempWorldDir::new("gate_fault_vdb_undo");
+        let storage = Arc::new(
+            WorldStorage::create_new(
+                dir.path(),
+                crate::WorldMeta::with_seed(generator.config().seed),
+            )
+            .expect("create storage"),
+        );
+        let mut streamer =
+            WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage));
+        streamer.update_focus(x_cc, 1);
+        let _ = wait_idle(&mut streamer);
+        assert_eq!(
+            streamer
+                .edit_block([vox_x.x, vox_x.y, vox_x.z], brick)
+                .modified_voxels,
+            1
+        );
+        assert_eq!(
+            streamer
+                .edit_block([vox_y.x, vox_y.y, vox_y.z], brick)
+                .modified_voxels,
+            1
+        );
+        streamer.flush_storage().expect("flush version A");
+        let (_, undo_xy) = streamer
+            .commit_vdb_edits(&[(vox_x, wood_sample), (vox_y, wood_sample)])
+            .expect("commit version B spanning X and Y");
+        streamer.flush_storage().expect("flush version B");
+        let y_before = streamer.sample_chunk(y_cc).unwrap();
+        let vdb_gen_before = streamer.vdb().generation();
+
+        storage.set_test_before_enqueue_hook(move |s| {
+            s.mark_chunk_faulted_for_test(x_cc, "concurrent corrupt record on X");
+        });
+        let err = streamer
+            .apply_vdb_undo(undo_xy)
+            .expect_err("unpaired faulted X at enqueue gate must reject entire undo batch");
+        assert!(
+            matches!(
+                err,
+                VdbUndoError::ChunkFaulted(ChunkFaultError { coord, .. }) if coord == x_cc
+            ),
+            "expected VdbUndoError::ChunkFaulted(X), got: {err:?}"
+        );
+        assert!(!storage.is_poisoned());
+        assert_eq!(storage.pending_dirty_count(), 0);
+        assert!(streamer.is_chunk_faulted(x_cc));
+        assert!(!streamer.is_chunk_faulted(y_cc));
+        assert!(!streamer.vdb_present.contains(&x_cc));
+        assert!(!streamer.chunks.contains_key(&x_cc));
+        assert!(streamer.sample_voxel([vox_x.x, vox_x.y, vox_x.z]).is_none());
+        assert_eq!(streamer.vdb().generation(), vdb_gen_before + 1);
+        assert!(same_chunk(&streamer.sample_chunk(y_cc).unwrap(), &y_before));
+        assert!(same_chunk(streamer.chunks.get(&y_cc).unwrap(), &y_before));
+        assert_eq!(
+            streamer.vdb.get_voxel(vox_y.x, vox_y.y, vox_y.z).block,
+            wood
+        );
+        // 移远并冷淘汰 Y 后折返，确认 Y 与磁盘一致保留版本 B (wood)，绝不发生半批分裂或回退。
+        streamer.update_focus(ChunkCoord::new(40, 0, 40), 1);
+        let _ = wait_idle(&mut streamer);
+        streamer.evict_persisted_cold_vdb();
+        streamer.update_focus(y_cc, 0);
+        let _ = wait_idle(&mut streamer);
+        assert_eq!(
+            streamer
+                .sample_voxel([vox_y.x, vox_y.y, vox_y.z])
+                .unwrap()
+                .block,
+            wood
+        );
         streamer.shutdown_discard();
     }
 }

@@ -263,6 +263,15 @@ impl Drop for EditTxGuard<'_> {
 #[cfg(test)]
 type BeforeEnqueueHook = Box<dyn FnOnce(&WorldStorage) + Send>;
 
+/// 脏区块批次入队门的结构化拒绝原因（严格区分会话毒锁与单批并发坏块隔离）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DirtyBatchEnqueueError {
+    /// 会话已进入毒锁只读冻结态（或本批在配对事务下因故障块升级为毒锁）。
+    Poisoned(String),
+    /// 无配对事务/暂存状态时批次命中并发故障块，整批拒绝入队。
+    ChunkFaulted { coord: ChunkCoord, reason: String },
+}
+
 /// 零阻塞后台单写者脏区块持久化存储（基于纯 Rust 单文件 ACID `redb`，仅保存净差异 L0 Chunk）。
 pub struct WorldStorage {
     dir: PathBuf,
@@ -893,32 +902,44 @@ impl WorldStorage {
         let _ = self.try_mark_dirty_batch(chunks);
     }
 
-    /// 原子校验毒锁与故障块后将脏块批次入队；若会话已毒锁（或本批在配对事务下触发毒锁）则返回 `Err(reason)` 且保持零入队。
+    /// 原子校验毒锁与故障块后将脏块批次入队；若会话已毒锁或命中并发故障块则返回对应结构化错误且保持零入队。
     pub(crate) fn try_mark_dirty_batch(
         &self,
         chunks: &[(ChunkCoord, Arc<ChunkData>)],
-    ) -> Result<(), String> {
+    ) -> Result<(), DirtyBatchEnqueueError> {
         if chunks.is_empty() {
             return match self.poison_reason() {
-                Some(reason) => Err(reason),
+                Some(reason) => Err(DirtyBatchEnqueueError::Poisoned(reason)),
                 None => Ok(()),
             };
         }
-        let faulted_reason = match self.disk.read() {
-            Ok(disk) => chunks
-                .iter()
-                .find_map(|(coord, _)| disk.faulted_chunks.get(coord).cloned()),
-            Err(_) => return Err("storage disk lock poisoned".to_owned()),
-        };
+        #[cfg(test)]
+        if let Some(hook) = self
+            .test_before_enqueue_hook
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            hook(self);
+        }
         let tid = thread::current().id();
-        if let Some(reason) = faulted_reason {
-            let mut state = self
-                .shared
-                .lock()
-                .map_err(|_| "storage state lock poisoned".to_owned())?;
-            if let Some((kind, msg)) = state.poisoned_error.as_ref() {
-                return Err(format_poison_reason(*kind, msg));
-            }
+        let mut state = self.shared.lock().map_err(|_| {
+            DirtyBatchEnqueueError::Poisoned("storage state lock poisoned".to_owned())
+        })?;
+        if let Some((kind, msg)) = state.poisoned_error.as_ref() {
+            return Err(DirtyBatchEnqueueError::Poisoned(format_poison_reason(
+                *kind, msg,
+            )));
+        }
+        let faulted_hit = {
+            let disk = self.disk.read().map_err(|_| {
+                DirtyBatchEnqueueError::Poisoned("storage disk lock poisoned".to_owned())
+            })?;
+            chunks
+                .iter()
+                .find_map(|(coord, _)| disk.faulted_chunks.get(coord).map(|r| (*coord, r.clone())))
+        };
+        if let Some((coord, reason)) = faulted_hit {
             let has_paired = state.active_edit_txs.iter().any(|tx| tx.thread == tid)
                 || state.staged_meta.is_some()
                 || state.staged_player.is_some();
@@ -930,29 +951,13 @@ impl WorldStorage {
                     &self.poisoned_atomic,
                 );
                 self.cvar.notify_all();
-                return Err(reason);
+                return Err(DirtyBatchEnqueueError::Poisoned(reason));
             }
             record_error(
                 &mut state.last_error,
-                PendingError::Unreconciled((io::ErrorKind::InvalidData, reason)),
+                PendingError::Unreconciled((io::ErrorKind::InvalidData, reason.clone())),
             );
-            return Ok(());
-        }
-        #[cfg(test)]
-        if let Some(hook) = self
-            .test_before_enqueue_hook
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-        {
-            hook(self);
-        }
-        let mut state = self
-            .shared
-            .lock()
-            .map_err(|_| "storage state lock poisoned".to_owned())?;
-        if let Some((kind, msg)) = state.poisoned_error.as_ref() {
-            return Err(format_poison_reason(*kind, msg));
+            return Err(DirtyBatchEnqueueError::ChunkFaulted { coord, reason });
         }
         let owner_tx = state
             .active_edit_txs
@@ -988,6 +993,14 @@ impl WorldStorage {
     ) {
         if let Ok(mut guard) = self.test_before_enqueue_hook.lock() {
             *guard = Some(Box::new(hook));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_chunk_faulted_for_test(&self, coord: ChunkCoord, reason: &str) {
+        if let Ok(mut disk) = self.disk.write() {
+            disk.faulted_chunks.insert(coord, reason.to_owned());
+            self.faulted_seq_atomic.fetch_add(1, Ordering::Release);
         }
     }
 

@@ -24,6 +24,7 @@ use crate::{
     lighting::ChunkLightSummary,
     lod::{LodCoord, MAX_LOD_LEVEL},
     mesh_cache::L0GeometryStamp,
+    storage::DirtyBatchEnqueueError,
     worldgen::WorldgenScratch,
 };
 
@@ -582,11 +583,16 @@ impl WorldStreamer {
             },
         ) {
             Ok(res) => res,
-            Err(reason) => {
+            Err(DirtyBatchEnqueueError::Poisoned(reason)) => {
                 return Err(ChunkFaultError {
                     coord: target_chunks[0],
                     reason: format!("storage poisoned: {reason}"),
                 });
+            }
+            Err(DirtyBatchEnqueueError::ChunkFaulted { coord, reason }) => {
+                self.record_faulted_chunk_and_refresh_neighbors(coord, reason.clone());
+                self.stage_center_faulted_l0(coord);
+                return Err(ChunkFaultError { coord, reason });
             }
         };
         if undo.is_empty() {
@@ -665,7 +671,17 @@ impl WorldStreamer {
         ) {
             Ok(chunks) => chunks,
             Err(Ok(conflict)) => return Err(VdbUndoError::Conflict(conflict)),
-            Err(Err(reason)) => return Err(VdbUndoError::StoragePoisoned(reason)),
+            Err(Err(DirtyBatchEnqueueError::Poisoned(reason))) => {
+                return Err(VdbUndoError::StoragePoisoned(reason));
+            }
+            Err(Err(DirtyBatchEnqueueError::ChunkFaulted { coord, reason })) => {
+                self.record_faulted_chunk_and_refresh_neighbors(coord, reason.clone());
+                self.stage_center_faulted_l0(coord);
+                return Err(VdbUndoError::ChunkFaulted(ChunkFaultError {
+                    coord,
+                    reason,
+                }));
+            }
         };
         if modified_chunks.is_empty() {
             return Ok(EditOutcome::default());
@@ -768,9 +784,9 @@ impl WorldStreamer {
         modified_voxels: usize,
         write_to_vdb: bool,
         edited_voxels: EditedVoxels<'_>,
-    ) -> Result<EditOutcome, String> {
+    ) -> Result<EditOutcome, DirtyBatchEnqueueError> {
         if let Some(reason) = self.storage_poison_reason() {
-            return Err(reason);
+            return Err(DirtyBatchEnqueueError::Poisoned(reason));
         }
         if modified_voxels == 0
             || modified_chunks.is_empty()
@@ -780,8 +796,14 @@ impl WorldStreamer {
         {
             return Ok(EditOutcome::default());
         }
-        if let Some(storage) = &self.storage {
-            storage.try_mark_dirty_batch(&modified_chunks)?;
+        if let Some(storage) = &self.storage
+            && let Err(err) = storage.try_mark_dirty_batch(&modified_chunks)
+        {
+            if let DirtyBatchEnqueueError::ChunkFaulted { coord, ref reason } = err {
+                self.record_faulted_chunk_and_refresh_neighbors(coord, reason.clone());
+                self.stage_center_faulted_l0(coord);
+            }
+            return Err(err);
         }
         Ok(self.finalize_committed_chunk_edits(
             modified_chunks,
@@ -1103,7 +1125,7 @@ impl WorldStreamer {
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
         edited_voxels: EditedVoxels<'_>,
-    ) -> Result<EditOutcome, String> {
+    ) -> Result<EditOutcome, DirtyBatchEnqueueError> {
         self.finalize_authoritative_chunk_edits(
             modified_chunks,
             dirty_set,

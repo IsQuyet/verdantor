@@ -1150,7 +1150,12 @@ pub fn execute_placement_transaction(
         crate::streamer::EditedVoxels::Points(&preview.effective_voxels),
     ) {
         Ok(outcome) => outcome,
-        Err(_) => return PlacementOutcome::StoragePoisoned,
+        Err(crate::storage::DirtyBatchEnqueueError::Poisoned(_)) => {
+            return PlacementOutcome::StoragePoisoned;
+        }
+        Err(crate::storage::DirtyBatchEnqueueError::ChunkFaulted { .. }) => {
+            return PlacementOutcome::NothingToPlace;
+        }
     };
     let placed = edit_outcome.modified_voxels as u32;
     if placed == 0 {
