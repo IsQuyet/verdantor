@@ -951,7 +951,7 @@ type CameraMetaQuery<'w, 's> = Single<
 #[derive(SystemParam)]
 struct BenchWorldEnv<'w, 's> {
     commands: Commands<'w, 's>,
-    meshes: ResMut<'w, Assets<Mesh>>,
+    arena: Res<'w, renderer::arena::SharedTerrainArena>,
     sync: ResMut<'w, WorldSyncState>,
     streamer_host: Option<NonSendMut<'w, StreamerHost>>,
     cam_state: ResMut<'w, CameraState>,

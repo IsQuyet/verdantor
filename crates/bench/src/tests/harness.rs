@@ -11,7 +11,7 @@ use world::{
 };
 
 use super::super::*;
-use renderer::material::SharedTerrainMaterial;
+use renderer::arena::SharedTerrainArena;
 use renderer::world_sync::RenderTelemetry;
 
 pub(super) const DT_60: u64 = 16_666_667;
@@ -232,6 +232,7 @@ pub(super) fn build_headless_bench_app(
         )
         .init_resource::<ButtonInput<KeyCode>>()
         .insert_resource(sync)
+        .insert_resource(SharedTerrainArena::default())
         .insert_resource(SharedRenderTelemetry(telemetry))
         .insert_resource(opts.config.view_config)
         .insert_resource(CameraState::from_pose(
@@ -484,7 +485,7 @@ pub(super) fn seed_mock_probe_coverage(
 )]
 fn drive_real_streamer_sync_test(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
+    arena: Res<SharedTerrainArena>,
     cam_state: Res<CameraState>,
     view_config: Res<ViewConfig>,
     camera: Single<&Transform, With<FlyCamera>>,
@@ -522,13 +523,11 @@ fn drive_real_streamer_sync_test(
                 _ => {}
             }
         }
-        let mat = SharedTerrainMaterial(Handle::default());
         if !ready.is_empty() {
             sync.install_meshes_immediately_for_test(
                 &ready,
                 &mut commands,
-                &mut meshes,
-                &mat,
+                &arena,
                 cam_state.anchor,
             );
         }

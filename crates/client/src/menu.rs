@@ -2041,6 +2041,7 @@ mod tests {
             .insert_resource(gizmo_store)
             .init_resource::<GizmoStorage<DefaultGizmoConfigGroup, ()>>()
             .insert_resource(SharedTerrainMaterial(Handle::default()))
+            .insert_resource(renderer::arena::SharedTerrainArena::default())
             .add_message::<WindowFocused>()
             .add_message::<MouseWheel>()
             .add_message::<AppExit>()

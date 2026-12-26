@@ -9,8 +9,9 @@ use mesher::SurfaceVertex;
 use voxel::NaturalId;
 use world::LightChunkUpdate;
 
-use crate::material::SharedTerrainMaterial;
-use crate::mesh_pack::{MeshPackScratch, PackedTerrainMesh, mesh_gpu_bytes, pack_terrain_mesh};
+use crate::arena::SharedTerrainArena;
+use crate::arena_render::TerrainChunkDraw;
+use crate::mesh_pack::{MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
 
 use super::super::gpu_cache::lod_overlaps;
 use super::super::pack_install::pack_with_tls;
@@ -129,7 +130,6 @@ pub(super) fn sky_4000m_view() -> LodViewParams {
 
 pub(super) struct SyncHarness {
     pub(super) world: World,
-    pub(super) mat: SharedTerrainMaterial,
     pub(super) sync: WorldSyncState,
     next_ticket: u64,
 }
@@ -137,26 +137,27 @@ pub(super) struct SyncHarness {
 impl SyncHarness {
     pub(super) fn new(burst_load_budget: bool) -> Self {
         let mut world = World::new();
-        world.insert_resource(Assets::<Mesh>::default());
+        world.insert_resource(SharedTerrainArena::default());
         Self {
             world,
-            mat: SharedTerrainMaterial(Handle::default()),
             sync: WorldSyncState::new(burst_load_budget),
             next_ticket: 1,
         }
     }
 
+    pub(super) fn arena(&self) -> SharedTerrainArena {
+        self.world.resource::<SharedTerrainArena>().clone()
+    }
+
     pub(super) fn step_ecs(&mut self) {
-        let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+        let mut state: SystemState<(Commands, Res<SharedTerrainArena>)> =
             SystemState::new(&mut self.world);
-        let (mut commands, mut meshes) = state.get_mut(&mut self.world).unwrap();
+        let (mut commands, arena) = state.get_mut(&mut self.world).unwrap();
         let now = Instant::now() + Duration::from_secs(60);
-        self.sync
-            .flush_pending_despawns(&mut commands, &mut meshes, now);
+        self.sync.flush_pending_despawns(&mut commands, &arena, now);
         self.sync.install_ready_meshes(
             &mut commands,
-            &mut meshes,
-            &self.mat,
+            &arena,
             ChunkCoord::default(),
             ChunkCoord::default(),
             now,
@@ -245,16 +246,15 @@ impl SyncHarness {
         dirty_chunks: &[ChunkCoord],
         light_volume: Option<&mut crate::light_volume::LightVolumeState>,
     ) {
-        let mut state: SystemState<(Commands, ResMut<Assets<Mesh>>)> =
+        let mut state: SystemState<(Commands, Res<SharedTerrainArena>)> =
             SystemState::new(&mut self.world);
-        let (mut commands, mut meshes) = state.get_mut(&mut self.world).unwrap();
+        let (mut commands, arena) = state.get_mut(&mut self.world).unwrap();
         self.sync.apply_edit_immediately(
             streamer,
             updated_lights,
             dirty_chunks,
             &mut commands,
-            &mut meshes,
-            &self.mat,
+            &arena,
             light_volume,
             ChunkCoord::default(),
         );
@@ -262,32 +262,43 @@ impl SyncHarness {
     }
 
     pub(super) fn apply_light_tile(&mut self, tile: &LightChunkUpdate) {
-        let mut state: SystemState<Commands> = SystemState::new(&mut self.world);
-        let mut commands = state.get_mut(&mut self.world).unwrap();
-        self.sync.apply_light_tile_state(tile, &mut commands, None);
+        let mut state: SystemState<(Commands, Res<SharedTerrainArena>)> =
+            SystemState::new(&mut self.world);
+        let (mut commands, arena) = state.get_mut(&mut self.world).unwrap();
+        self.sync
+            .apply_light_tile_state(tile, &mut commands, Some(&arena), None);
         state.apply(&mut self.world);
     }
 
     pub(super) fn clear_all(&mut self) {
         type ClearParams<'w, 's> = (
             Commands<'w, 's>,
-            ResMut<'w, Assets<Mesh>>,
+            Res<'w, SharedTerrainArena>,
             Query<'w, 's, Entity, With<TerrainChunk>>,
         );
         let mut state: SystemState<ClearParams> = SystemState::new(&mut self.world);
-        let (mut commands, mut meshes, terrain_q) = state.get_mut(&mut self.world).unwrap();
-        self.sync.clear_all(&mut commands, &mut meshes, &terrain_q);
+        let (mut commands, arena, terrain_q) = state.get_mut(&mut self.world).unwrap();
+        self.sync.clear_all(&mut commands, &arena, &terrain_q);
         state.apply(&mut self.world);
     }
 
     pub(super) fn live_ecs_bytes(&mut self) -> usize {
-        let mut q = self.world.query_filtered::<&Mesh3d, With<TerrainChunk>>();
-        let mesh_ids: Vec<_> = q.iter(&self.world).map(|m| m.0.id()).collect();
-        let meshes = self.world.resource::<Assets<Mesh>>();
-        mesh_ids
-            .into_iter()
-            .map(|id| mesh_gpu_bytes(meshes.get(id).expect("live mesh asset")))
-            .sum()
+        let mut total = 0_usize;
+        for chunk in self.sync.installed.values() {
+            total += chunk.gpu_bytes;
+        }
+        for entry in self.sync.gpu_lru.entries.values() {
+            total += entry.chunk.gpu_bytes;
+        }
+        for old in &self.sync.pending_despawn {
+            total += old.gpu_bytes;
+        }
+        for item in self.sync.pending_install.values() {
+            if let PendingInstallItem::Restored(chunk) = item {
+                total += chunk.gpu_bytes;
+            }
+        }
+        total
     }
 
     pub(super) fn assert_installed_no_overlap_and_bytes_conserved(&mut self) {
@@ -319,18 +330,21 @@ impl SyncHarness {
 
         let mut q = self
             .world
-            .query_filtered::<(Entity, Option<&Visibility>, &Mesh3d), With<TerrainChunk>>();
+            .query_filtered::<(Entity, Option<&Visibility>, &TerrainChunkDraw), With<TerrainChunk>>(
+            );
         let mut visible_coords = Vec::new();
-        let mut live_mesh_ids = Vec::new();
-        for (entity, vis, mesh3d) in q.iter(&self.world) {
-            live_mesh_ids.push(mesh3d.0.id());
+        let mut live_draw_count = 0_usize;
+        for (entity, vis, draw) in q.iter(&self.world) {
+            live_draw_count += 1;
             if !matches!(vis, Some(Visibility::Hidden)) {
+                assert!(draw.visible, "可见实体 TerrainChunkDraw.visible 必为 true");
                 let coord = *entity_coords
                     .get(&entity)
                     .expect("可见 TerrainChunk 必须可追溯到 WorldSyncState 协调节点");
                 visible_coords.push(coord);
             }
         }
+        assert!(live_draw_count >= visible_coords.len());
         for (i, &a) in visible_coords.iter().enumerate() {
             for &b in &visible_coords[i + 1..] {
                 assert!(
@@ -340,11 +354,6 @@ impl SyncHarness {
             }
         }
 
-        let meshes = self.world.resource::<Assets<Mesh>>();
-        let live_bytes: usize = live_mesh_ids
-            .into_iter()
-            .map(|id| mesh_gpu_bytes(meshes.get(id).expect("live mesh asset")))
-            .sum();
-        assert_eq!(self.sync.resident_gpu_bytes(), live_bytes);
+        assert_eq!(self.sync.resident_gpu_bytes(), self.live_ecs_bytes());
     }
 }

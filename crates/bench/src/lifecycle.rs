@@ -698,7 +698,7 @@ fn reset_world_for_stage(
 
     world_env.sync.clear_all(
         &mut world_env.commands,
-        &mut world_env.meshes,
+        &world_env.arena,
         &world_env.terrain_entities,
     );
     if let Some(lv) = world_env.light_volume.as_deref_mut() {

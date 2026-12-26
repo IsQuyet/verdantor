@@ -336,6 +336,11 @@ pub struct VertexPackStats {
 /// 准备上传 GPU 的紧凑地形网格及精确包围盒。
 pub struct PackedTerrainMesh {
     pub mesh: Mesh,
+    pub vertex_bytes: Vec<u8>,
+    pub index_bytes: Vec<u8>,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub index_is_u32: bool,
     pub aabb: Aabb,
     pub stats: VertexPackStats,
     /// 粗 LOD 地下封闭洞穴免太阳阴影标记（直接透传自 `SurfaceGeometry::enclosed_underground`，零顶点开销）。
@@ -439,10 +444,30 @@ pub fn pack_terrain_mesh(
 
     let triangle_count = scratch.indices.len() / 3;
     let output_vertices = vertices.len();
-    let mesh_indices = if output_vertices <= usize::from(u16::MAX) {
-        Indices::U16(scratch.indices.iter().map(|&i| i as u16).collect())
+    let index_count = u32::try_from(scratch.indices.len()).expect("单 Chunk 索引数不超过 u32 上限");
+    let vertex_count = u32::try_from(output_vertices).expect("单 Chunk 顶点数不超过 u32 上限");
+    let index_is_u32 = output_vertices > usize::from(u16::MAX);
+
+    let mut vertex_bytes = Vec::with_capacity(output_vertices * TERRAIN_VERTEX_STRIDE_BYTES);
+    for v in &vertices {
+        for word in v {
+            vertex_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    let (mesh_indices, index_bytes) = if !index_is_u32 {
+        let idx_u16: Vec<u16> = scratch.indices.iter().map(|&i| i as u16).collect();
+        let mut bytes = Vec::with_capacity(idx_u16.len() * 2);
+        for &i in &idx_u16 {
+            bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        (Indices::U16(idx_u16), bytes)
     } else {
-        Indices::U32(scratch.indices.clone())
+        let mut bytes = Vec::with_capacity(scratch.indices.len() * 4);
+        for &i in &scratch.indices {
+            bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        (Indices::U32(scratch.indices.clone()), bytes)
     };
 
     let mut mesh = Mesh::new(
@@ -459,7 +484,7 @@ pub fn pack_terrain_mesh(
         input_vertices: input_count,
         output_vertices,
         triangle_count,
-        gpu_bytes: mesh_gpu_bytes(&mesh),
+        gpu_bytes: vertex_bytes.len() + index_bytes.len(),
     };
 
     // 包围盒预留 0.5 mm 量化余量，确保 GPU 解包顶点严格落在剔除边界内。
@@ -470,6 +495,11 @@ pub fn pack_terrain_mesh(
     );
     Some(PackedTerrainMesh {
         mesh,
+        vertex_bytes,
+        index_bytes,
+        vertex_count,
+        index_count,
+        index_is_u32,
         aabb,
         stats,
         enclosed_underground: geometry.enclosed_underground,

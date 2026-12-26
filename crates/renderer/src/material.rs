@@ -465,6 +465,17 @@ fn terrain_prepass_shader() -> ShaderRef {
     )
 }
 
+pub(crate) fn terrain_shader_handle(asset_server: &AssetServer) -> Handle<Shader> {
+    asset_server
+        .load(AssetPath::from_path_buf(embedded_path!("terrain.wesl")).with_source("embedded"))
+}
+
+pub(crate) fn terrain_prepass_shader_handle(asset_server: &AssetServer) -> Handle<Shader> {
+    asset_server.load(
+        AssetPath::from_path_buf(embedded_path!("terrain_prepass.wesl")).with_source("embedded"),
+    )
+}
+
 /// 注册单一全局地形 PBR 材质插件、内嵌着色器与启动期 `Texture2DArray` 资产打包。
 pub struct TerrainPlugin {
     pub content: Arc<ContentRegistry>,
@@ -863,6 +874,13 @@ emissive_light = [3, 9, 14]
             "terrain.wesl 必须通过 Bevy WESL 语法前端解析并提取 bevy_pbr 导入"
         );
         assert!(terrain_src.contains("@location(0) packed: vec4<u32>"));
+        assert!(terrain_src.contains("TERRAIN_ARENA_PULLING"));
+        assert!(terrain_src.contains("@group(2) @binding(0) var<storage, read> terrain_slots"));
+        assert!(terrain_src.contains("@group(2) @binding(1) var<storage, read> terrain_vertices"));
+        assert!(
+            !terrain_src.contains("pbr_bindings::"),
+            "TERRAIN_ARENA_PULLING 不得引用 pbr_bindings，避免与 BINDLESS 布局冲突"
+        );
 
         let prepass_src = include_str!("terrain_prepass.wesl");
         let prepass = bevy::shader::Shader::from_wesl(
@@ -874,6 +892,9 @@ emissive_light = [3, 9, 14]
             "terrain_prepass.wesl 必须通过 Bevy WESL 语法前端解析并提取 bevy_pbr 导入"
         );
         assert!(prepass_src.contains("@location(0) packed: vec4<u32>"));
+        assert!(prepass_src.contains("TERRAIN_ARENA_PULLING"));
+        assert!(prepass_src.contains("@group(2) @binding(0) var<storage, read> terrain_slots"));
+        assert!(prepass_src.contains("@group(2) @binding(1) var<storage, read> terrain_vertices"));
     }
 
     #[test]

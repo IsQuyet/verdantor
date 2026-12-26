@@ -58,7 +58,7 @@ fn refinement_holds_parent_until_all_children_pack_then_swaps_atomically() {
     assert!(h.world.get_entity(anc_entity).is_err());
     assert_eq!(h.sync.superseded_count(), 0);
     assert_eq!(h.sync.lod_mesh_counts(), [0, 3, 0, 0, 0]);
-    assert_eq!(h.world.resource::<Assets<Mesh>>().len(), 3);
+    assert_eq!(h.arena().stats_snapshot().active_slots, 3);
 }
 
 #[test]
@@ -95,7 +95,7 @@ fn coarsening_and_out_of_range_unloads_never_leak_entities_or_holes() {
     assert_eq!(h.sync.superseded_count(), 0);
     assert_eq!(h.sync.pending_despawn_count(), 0);
     assert_eq!(h.sync.lod_mesh_counts(), [0, 1, 0, 0, 0]);
-    assert_eq!(h.world.resource::<Assets<Mesh>>().len(), 1);
+    assert_eq!(h.arena().stats_snapshot().active_slots, 1);
 }
 
 #[test]

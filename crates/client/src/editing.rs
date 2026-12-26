@@ -432,8 +432,8 @@ struct EditUi<'w, 's> {
 fn handle_editing(
     mut commands: Commands,
     mut input: EditInput,
-    shared_mat: Res<SharedTerrainMaterial>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    _shared_mat: Res<SharedTerrainMaterial>,
+    arena: Res<renderer::arena::SharedTerrainArena>,
     mut streamer_host: NonSendMut<StreamerHost>,
     mut sync: ResMut<WorldSyncState>,
     mut light_volume: Option<ResMut<LightVolumeState>>,
@@ -657,8 +657,7 @@ fn handle_editing(
                 &outcome.updated_lights,
                 &outcome.dirty_chunks,
                 &mut commands,
-                &mut meshes,
-                &shared_mat,
+                &arena,
                 light_volume.as_deref_mut(),
                 input.cam_state.anchor,
             );
@@ -686,8 +685,7 @@ fn handle_editing(
                 &outcome.edit_outcome.updated_lights,
                 &outcome.edit_outcome.dirty_chunks,
                 &mut commands,
-                &mut meshes,
-                &shared_mat,
+                &arena,
                 light_volume.as_deref_mut(),
                 input.cam_state.anchor,
             );
@@ -726,8 +724,7 @@ fn handle_editing(
                     &edit_outcome.updated_lights,
                     &edit_outcome.dirty_chunks,
                     &mut commands,
-                    &mut meshes,
-                    &shared_mat,
+                    &arena,
                     light_volume.as_deref_mut(),
                     input.cam_state.anchor,
                 );
@@ -1043,6 +1040,7 @@ mod tests {
             .insert_resource(gizmo_store)
             .init_resource::<GizmoStorage<DefaultGizmoConfigGroup, ()>>()
             .insert_resource(SharedTerrainMaterial(Handle::default()))
+            .insert_resource(renderer::arena::SharedTerrainArena::default())
             .add_message::<MouseWheel>()
             .insert_resource(ViewConfig {
                 radius_chunks: 1,

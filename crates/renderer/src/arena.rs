@@ -1,0 +1,1350 @@
+//! 按需物理大池（Mega-Pool）GPU 几何 Arena、自由块合并分配器与槽位表。
+//!
+//! # 设计要点
+//! - 顶点缓冲与索引缓冲分别由多个定容物理大池（`MegaPool`）组成：
+//!   - 池容量按硬件能力（`max_storage_buffer_binding_size` / `max_buffer_size`）与跨硬件安全上限
+//!     `DEFAULT_MAX_POOL_BYTES`（128 MiB）钳制，并按 `TERRAIN_VERTEX_STRIDE_BYTES`（16 B）或
+//!     `4 B`（`u32` / 成对 `u16` 索引）整除对齐；
+//!   - 池内采用按偏移排序的双向邻接自由链表 + Best-Fit 策略做子分配与释放合并，严禁整池翻倍搬迁拷贝；
+//!   - 当某物理池内已分配字节归零时立即回收，避免长距离游走后残留空显存池；
+//! - 主世界通过 [`TerrainArenaHandle`] 同步持有 `Arc<Mutex<TerrainArenaBridge>>`，
+//!   由 `WorldSyncState` 在安装、热替换与释放时直接申请/回收槽位与字节区间，
+//!   并将新增/变更/释放增量排入待上传队列；
+//! - 渲染世界每帧在 `PrepareResources` 仅执行 `queue.write_buffer` 局部子区间上传与空池释放，
+//!   完全绕开 Bevy `Assets<Mesh>` 与 `MeshAllocator` Slab 扩容搬迁路径。
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use bevy::math::{Mat4, Vec3};
+use bevy::prelude::*;
+use bevy::render::render_resource::{Buffer, BufferDescriptor, BufferUsages, ShaderType};
+use bevy::render::renderer::{RenderDevice, RenderQueue};
+
+use crate::mesh_pack::TERRAIN_VERTEX_STRIDE_BYTES;
+
+/// 跨硬件安全默认单池上限（128 MiB，匹配 WebGPU / Vulkan / DX12 / Metal 主流 `max_storage_buffer_binding_size`）。
+pub const DEFAULT_MAX_POOL_BYTES: u64 = 128 * 1024 * 1024;
+/// 单池最小分配粒度上限（64 MiB 默认物理池大小，低于硬件上限时按硬件上限收缩）。
+pub const DEFAULT_POOL_BYTES: u64 = 64 * 1024 * 1024;
+/// 顶点缓冲池对齐（严格等于 16 B 顶点步长）。
+pub const VERTEX_POOL_ALIGN_BYTES: u64 = TERRAIN_VERTEX_STRIDE_BYTES as u64;
+/// 索引缓冲池对齐（4 B：兼容 `u16` 偶数边界与 `u32` 索引）。
+pub const INDEX_POOL_ALIGN_BYTES: u64 = 4;
+/// 单个索引池允许绑定的最大 `u32` 索引元素数（避免索引位移越界）。
+pub const MAX_POOL_INDEX_ELEMENTS: u64 = DEFAULT_MAX_POOL_BYTES / INDEX_POOL_ALIGN_BYTES;
+/// 地形区块逻辑槽位表初始容量。
+pub const INITIAL_SLOT_CAPACITY: usize = 1024;
+
+/// 物理池释放延迟帧数（确保在途 GPU 帧读完旧数据后才把区间还给自由链表供新块覆写）。
+pub const FREE_RECLAIM_DELAY_FRAMES: u64 = 3;
+
+/// 单次上传索引字节的偶数对齐与 `u16` / `u32` 格式判定。
+///
+/// 顶点缓冲池按 `16 B` 对齐，索引缓冲池按 `4 B` 对齐；同一物理索引池可混存 `u16` 与 `u32`
+/// 子区间，因为 `first_index` 以各自元素步长（2 B / 4 B）除以 4 B 对齐偏移整除得到精确整数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerrainIndexFormat {
+    U16,
+    U32,
+}
+
+impl TerrainIndexFormat {
+    #[inline]
+    #[must_use]
+    pub const fn is_u32(self) -> bool {
+        matches!(self, Self::U32)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn element_bytes(self) -> usize {
+        match self {
+            Self::U16 => 2,
+            Self::U32 => 4,
+        }
+    }
+}
+
+/// GPU 端单个地形区块的槽位描述符（严格 48 B / 16 B 对齐，供 StorageBuffer Vertex Pulling 与视锥剔除共用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
+#[repr(C)]
+pub struct TerrainSlotGpu {
+    /// 局部到世界的平移 `xyz`（相对当前浮动原点）与等比缩放 `w`（`1 << lod_level`）。
+    pub translation_scale: Vec4,
+    /// 顶点池 ID（低 16 位）| 索引池 ID（高 16 位）。
+    pub pool_ids: u32,
+    /// 顶点起始元素索引（单位：16 B `vec4<u32>` 顶点，非字节）。
+    pub first_vertex: u32,
+    /// 索引起始元素索引（单位：2 B `u16` 或 4 B `u32`，取决于 `flags` bit 1）。
+    pub first_index: u32,
+    /// 索引数量（三角形数 × 3）。
+    pub index_count: u32,
+    /// 标志位：
+    /// - bit 0: `active`（1 = 有效可见）
+    /// - bit 1: `index_is_u32`（1 = `u32` 索引，0 = `u16` 索引）
+    /// - bit 2: `casts_shadow`（1 = 参与 4 级 CSM 定向阴影）
+    pub flags: u32,
+    /// `LOD` 层级（`0..=4`）。
+    pub lod_level: u32,
+    /// 保留对齐。
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+impl TerrainSlotGpu {
+    pub const FLAG_ACTIVE: u32 = 1 << 0;
+    pub const FLAG_INDEX_U32: u32 = 1 << 1;
+    pub const FLAG_CASTS_SHADOW: u32 = 1 << 2;
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "构造 GPU 槽位描述符需一次写入变换、池 ID、顶点/索引范围及阴影标记"
+    )]
+    #[inline]
+    #[must_use]
+    pub const fn new_active(
+        translation: Vec3,
+        scale: f32,
+        lod_level: u8,
+        vertex_pool: u16,
+        index_pool: u16,
+        first_vertex: u32,
+        first_index: u32,
+        index_count: u32,
+        index_is_u32: bool,
+        casts_shadow: bool,
+    ) -> Self {
+        let mut flags = Self::FLAG_ACTIVE;
+        if index_is_u32 {
+            flags |= Self::FLAG_INDEX_U32;
+        }
+        if casts_shadow {
+            flags |= Self::FLAG_CASTS_SHADOW;
+        }
+        Self {
+            translation_scale: Vec4::new(translation.x, translation.y, translation.z, scale),
+            pool_ids: (vertex_pool as u32) | ((index_pool as u32) << 16),
+            first_vertex,
+            first_index,
+            index_count,
+            flags,
+            lod_level: lod_level as u32,
+            pad0: 0,
+            pad1: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn world_from_local(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(
+            Vec3::splat(self.translation_scale.w),
+            Quat::IDENTITY,
+            self.translation_scale.truncate(),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        (self.flags & Self::FLAG_ACTIVE) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn casts_shadow(&self) -> bool {
+        (self.flags & Self::FLAG_CASTS_SHADOW) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn vertex_pool(&self) -> u16 {
+        (self.pool_ids & 0xFFFF) as u16
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn index_pool(&self) -> u16 {
+        (self.pool_ids >> 16) as u16
+    }
+}
+
+/// 单个物理池内的一段字节子分配。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolSlice {
+    pub pool_id: u16,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// 单块几何在顶点池与索引池中的完整分配凭据。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GeometryAllocation {
+    pub vertex: PoolSlice,
+    pub index: PoolSlice,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub index_is_u32: bool,
+}
+
+impl GeometryAllocation {
+    #[inline]
+    #[must_use]
+    pub const fn gpu_bytes(&self) -> usize {
+        (self.vertex.size + self.index.size) as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn first_vertex(&self) -> u32 {
+        (self.vertex.offset / VERTEX_POOL_ALIGN_BYTES) as u32
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn first_index(&self) -> u32 {
+        let elem = if self.index_is_u32 { 4 } else { 2 };
+        (self.index.offset / elem) as u32
+    }
+}
+
+/// 单个定容物理池的纯 CPU 自由空间元数据（按偏移合并，零整池拷贝）。
+#[derive(Debug, Clone)]
+pub struct PoolMeta {
+    pub pool_id: u16,
+    pub capacity: u64,
+    pub used_bytes: u64,
+    pub alloc_count: u32,
+    /// 按起始偏移升序索引的空闲区间：`offset -> len`。
+    free_by_offset: BTreeMap<u64, u64>,
+}
+
+impl PoolMeta {
+    #[must_use]
+    pub fn new(pool_id: u16, capacity: u64) -> Self {
+        let mut free_by_offset = BTreeMap::new();
+        if capacity > 0 {
+            free_by_offset.insert(0, capacity);
+        }
+        Self {
+            pool_id,
+            capacity,
+            used_bytes: 0,
+            alloc_count: 0,
+            free_by_offset,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.alloc_count == 0 && self.used_bytes == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn largest_free_block(&self) -> u64 {
+        self.free_by_offset.values().copied().max().unwrap_or(0)
+    }
+
+    /// Best-Fit 分配对齐后的 `[offset, offset + aligned_size)`。
+    pub fn allocate(&mut self, aligned_size: u64) -> Option<PoolSlice> {
+        if aligned_size == 0 || aligned_size > self.capacity - self.used_bytes {
+            return None;
+        }
+        let best = self
+            .free_by_offset
+            .iter()
+            .filter(|(_, len)| **len >= aligned_size)
+            .min_by_key(|(_, len)| **len)
+            .map(|(&off, &len)| (off, len))?;
+        let (off, len) = best;
+        self.free_by_offset.remove(&off);
+        if len > aligned_size {
+            self.free_by_offset
+                .insert(off + aligned_size, len - aligned_size);
+        }
+        self.used_bytes += aligned_size;
+        self.alloc_count += 1;
+        Some(PoolSlice {
+            pool_id: self.pool_id,
+            offset: off,
+            size: aligned_size,
+        })
+    }
+
+    /// 释放并立刻与左右相邻空闲区间合并（防外部碎片）。
+    pub fn free(&mut self, slice: PoolSlice) {
+        debug_assert_eq!(slice.pool_id, self.pool_id);
+        debug_assert!(slice.size > 0);
+        debug_assert!(slice.offset + slice.size <= self.capacity);
+        debug_assert!(self.used_bytes >= slice.size);
+        debug_assert!(self.alloc_count > 0);
+
+        self.used_bytes -= slice.size;
+        self.alloc_count -= 1;
+
+        let mut start = slice.offset;
+        let mut end = slice.offset + slice.size;
+
+        // 向前合并紧邻的空闲段
+        if let Some((&prev_off, &prev_len)) = self.free_by_offset.range(..start).next_back()
+            && prev_off + prev_len == start
+        {
+            self.free_by_offset.remove(&prev_off);
+            start = prev_off;
+        }
+
+        // 向后合并紧邻的空闲段
+        if let Some(&next_len) = self.free_by_offset.get(&end) {
+            self.free_by_offset.remove(&end);
+            end += next_len;
+        }
+
+        self.free_by_offset.insert(start, end - start);
+    }
+}
+
+/// 单类型（顶点或索引）按需增减的物理大池管理器（支持多池扩容、空池回收与碎片统计）。
+#[derive(Debug)]
+pub struct MegaPoolAllocator {
+    align: u64,
+    default_pool_bytes: u64,
+    max_pool_bytes: u64,
+    pools: Vec<Option<PoolMeta>>,
+    /// 延迟回收的释放区间 `(reclaim_after_frame, slice)`。
+    pending_frees: VecDeque<(u64, PoolSlice)>,
+    /// 最近一次被标记为完全清空、待 GPU 端销毁的池 ID。
+    retired_pools: Vec<u16>,
+    /// 最近一次新创建的物理池 `(pool_id, capacity)`。
+    created_pools: Vec<(u16, u64)>,
+    pub total_allocated_bytes: u64,
+    pub total_capacity_bytes: u64,
+    pub peak_capacity_bytes: u64,
+    pub alloc_ops: u64,
+    pub free_ops: u64,
+    pub pools_created_total: u64,
+    pub pools_reclaimed_total: u64,
+}
+
+impl MegaPoolAllocator {
+    #[must_use]
+    pub fn new(align: u64, default_pool_bytes: u64, max_pool_bytes: u64) -> Self {
+        let align = align.max(1);
+        let safe_max = (max_pool_bytes / align).max(1) * align;
+        let safe_default = ((default_pool_bytes.min(safe_max)) / align).max(1) * align;
+        Self {
+            align,
+            default_pool_bytes: safe_default,
+            max_pool_bytes: safe_max,
+            pools: Vec::new(),
+            pending_frees: VecDeque::new(),
+            retired_pools: Vec::new(),
+            created_pools: Vec::new(),
+            total_allocated_bytes: 0,
+            total_capacity_bytes: 0,
+            peak_capacity_bytes: 0,
+            alloc_ops: 0,
+            free_ops: 0,
+            pools_created_total: 0,
+            pools_reclaimed_total: 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn align_up(&self, bytes: u64) -> u64 {
+        if bytes == 0 {
+            return self.align;
+        }
+        bytes.div_ceil(self.align) * self.align
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn max_pool_bytes(&self) -> u64 {
+        self.max_pool_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn active_pool_count(&self) -> usize {
+        self.pools.iter().filter(|p| p.is_some()).count()
+    }
+
+    /// 跨硬件更新单池安全上限（仅影响后续新建的物理池）。
+    pub fn clamp_max_pool_bytes(&mut self, hardware_max: u64) {
+        let safe = (hardware_max / self.align).max(1) * self.align;
+        self.max_pool_bytes = self.max_pool_bytes.min(safe);
+        self.default_pool_bytes = self.default_pool_bytes.min(self.max_pool_bytes);
+    }
+
+    /// 分配一段至少 `bytes` 字节的子区间，所有池满时按需创建新大池，**绝不整池搬迁拷贝已有数据**。
+    pub fn allocate(&mut self, bytes: u64) -> PoolSlice {
+        let aligned = self.align_up(bytes);
+        assert!(
+            aligned <= self.max_pool_bytes,
+            "单次地形几何分配 {aligned} B 超过硬件安全单池上限 {} B",
+            self.max_pool_bytes
+        );
+        self.alloc_ops += 1;
+
+        // 优先复用已有池中的 Best-Fit 空闲区间（优先填满较旧/较满的池以促进空池自然腾空）。
+        let mut best_choice: Option<(u64, u16)> = None;
+        for slot in self.pools.iter().flatten() {
+            if slot.capacity - slot.used_bytes < aligned {
+                continue;
+            }
+            if let Some(len) = slot
+                .free_by_offset
+                .values()
+                .copied()
+                .filter(|&l| l >= aligned)
+                .min()
+                && best_choice.is_none_or(|(best_len, _)| len < best_len)
+            {
+                best_choice = Some((len, slot.pool_id));
+            }
+        }
+        if let Some((_, pool_id)) = best_choice {
+            let pool = self.pools[pool_id as usize]
+                .as_mut()
+                .expect("selected pool must exist");
+            let slice = pool
+                .allocate(aligned)
+                .expect("prechecked best-fit pool must allocate");
+            self.total_allocated_bytes += slice.size;
+            return slice;
+        }
+
+        // 所有现有池均无法容纳：按需新建物理池（若单块大于默认池尺寸则按对齐后尺寸上限开池）。
+        let new_cap = self
+            .align_up(aligned.max(self.default_pool_bytes))
+            .min(self.max_pool_bytes);
+        let pool_id = self.spawn_pool(new_cap);
+        let pool = self.pools[pool_id as usize]
+            .as_mut()
+            .expect("newly spawned pool must exist");
+        let slice = pool
+            .allocate(aligned)
+            .expect("newly spawned pool must fit request");
+        self.total_allocated_bytes += slice.size;
+        slice
+    }
+
+    fn spawn_pool(&mut self, capacity: u64) -> u16 {
+        let reuse_idx = self.pools.iter().position(Option::is_none);
+        let pool_id = match reuse_idx {
+            Some(idx) => u16::try_from(idx).expect("物理池数量不超过 u16::MAX"),
+            None => {
+                let idx = self.pools.len();
+                self.pools.push(None);
+                u16::try_from(idx).expect("物理池数量不超过 u16::MAX")
+            }
+        };
+        self.pools[pool_id as usize] = Some(PoolMeta::new(pool_id, capacity));
+        self.total_capacity_bytes += capacity;
+        self.peak_capacity_bytes = self.peak_capacity_bytes.max(self.total_capacity_bytes);
+        self.pools_created_total += 1;
+        self.created_pools.push((pool_id, capacity));
+        pool_id
+    }
+
+    /// 立即释放区间并合并相邻空闲块；若所在物理池变空且已无其他在途引用则立即回收。
+    pub fn free_immediate(&mut self, slice: PoolSlice) {
+        self.free_ops += 1;
+        let Some(pool) = self
+            .pools
+            .get_mut(slice.pool_id as usize)
+            .and_then(Option::as_mut)
+        else {
+            debug_assert!(false, "重复或非法释放物理池 {} 区间", slice.pool_id);
+            return;
+        };
+        pool.free(slice);
+        self.total_allocated_bytes -= slice.size;
+        let now_empty = pool.is_empty();
+        if now_empty && !self.has_pending_free_in_pool(slice.pool_id) {
+            let cap = self.pools[slice.pool_id as usize]
+                .take()
+                .expect("pool was just checked Some")
+                .capacity;
+            self.total_capacity_bytes -= cap;
+            self.pools_reclaimed_total += 1;
+            self.retired_pools.push(slice.pool_id);
+        }
+    }
+
+    /// 将释放区间排入延迟回收队列，确保在途 GPU 渲染帧完成后再复用或释放空池。
+    pub fn free_deferred(&mut self, slice: PoolSlice, current_frame: u64, delay_frames: u64) {
+        self.pending_frees
+            .push_back((current_frame.saturating_add(delay_frames), slice));
+    }
+
+    /// 回收所有已过延迟帧阈值的释放区间，并释放因此彻底清空的物理池。
+    pub fn reclaim_deferred(&mut self, current_frame: u64) -> usize {
+        let mut reclaimed = 0_usize;
+        while let Some(&(ready_frame, _)) = self.pending_frees.front() {
+            if ready_frame > current_frame {
+                break;
+            }
+            let (_, slice) = self.pending_frees.pop_front().expect("checked front");
+            self.free_immediate(slice);
+            reclaimed += 1;
+        }
+        reclaimed
+    }
+
+    /// 清空全部物理池与延迟释放队列（切世界 / 退出清理）。
+    pub fn clear_all(&mut self) {
+        self.pending_frees.clear();
+        for (idx, slot) in self.pools.iter_mut().enumerate() {
+            if slot.take().is_some() {
+                self.retired_pools.push(idx as u16);
+                self.pools_reclaimed_total += 1;
+            }
+        }
+        self.created_pools.clear();
+        self.total_allocated_bytes = 0;
+        self.total_capacity_bytes = 0;
+    }
+
+    /// 检查给定池是否仍有未消费的延迟释放引用。
+    fn has_pending_free_in_pool(&self, pool_id: u16) -> bool {
+        self.pending_frees.iter().any(|(_, s)| s.pool_id == pool_id)
+    }
+
+    pub fn take_lifecycle_events(&mut self) -> (Vec<(u16, u64)>, Vec<u16>) {
+        (
+            std::mem::take(&mut self.created_pools),
+            std::mem::take(&mut self.retired_pools),
+        )
+    }
+
+    #[must_use]
+    pub fn pool_stats(&self) -> PoolAllocatorStats {
+        let mut active_pools = 0_u32;
+        let mut free_fragments = 0_u32;
+        let mut largest_free_bytes = 0_u64;
+        for pool in self.pools.iter().flatten() {
+            active_pools += 1;
+            free_fragments += pool.free_by_offset.len() as u32;
+            largest_free_bytes = largest_free_bytes.max(pool.largest_free_block());
+        }
+        PoolAllocatorStats {
+            active_pools,
+            allocated_bytes: self.total_allocated_bytes,
+            capacity_bytes: self.total_capacity_bytes,
+            peak_capacity_bytes: self.peak_capacity_bytes,
+            free_fragments,
+            largest_free_bytes,
+            pending_free_count: self.pending_frees.len() as u32,
+            pools_created_total: self.pools_created_total,
+            pools_reclaimed_total: self.pools_reclaimed_total,
+        }
+    }
+}
+
+/// 单类型（顶点/索引）物理池实时状态快照。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolAllocatorStats {
+    pub active_pools: u32,
+    pub allocated_bytes: u64,
+    pub capacity_bytes: u64,
+    pub peak_capacity_bytes: u64,
+    pub free_fragments: u32,
+    pub largest_free_bytes: u64,
+    pub pending_free_count: u32,
+    pub pools_created_total: u64,
+    pub pools_reclaimed_total: u64,
+}
+
+/// 整体地形 GPU Arena 快照（顶点池 + 索引池 + 槽位表）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaStatsSnapshot {
+    pub vertex: PoolAllocatorStats,
+    pub index: PoolAllocatorStats,
+    pub active_slots: u32,
+    pub slot_capacity: u32,
+    pub slot_table_bytes: u64,
+}
+
+impl ArenaStatsSnapshot {
+    #[inline]
+    #[must_use]
+    pub const fn total_pool_count(&self) -> u32 {
+        self.vertex.active_pools + self.index.active_pools
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn total_capacity_bytes(&self) -> u64 {
+        self.vertex.capacity_bytes + self.index.capacity_bytes + self.slot_table_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn total_allocated_bytes(&self) -> u64 {
+        self.vertex.allocated_bytes + self.index.allocated_bytes
+    }
+}
+
+/// 槽位分配器（稳定 `u32` 槽位索引，O(1) 复用，与 GPU `TerrainSlotGpu` 缓冲一一对应）。
+#[derive(Debug)]
+pub struct SlotAllocator {
+    free_list: Vec<u32>,
+    high_water: u32,
+    active_count: u32,
+    dirty_slots: Vec<(u32, TerrainSlotGpu)>,
+}
+
+impl Default for SlotAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlotAllocator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            free_list: Vec::new(),
+            high_water: 0,
+            active_count: 0,
+            dirty_slots: Vec::new(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn active_count(&self) -> u32 {
+        self.active_count
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn high_water(&self) -> u32 {
+        self.high_water
+    }
+
+    pub fn alloc(&mut self, value: TerrainSlotGpu) -> u32 {
+        let slot = match self.free_list.pop() {
+            Some(id) => id,
+            None => {
+                let id = self.high_water;
+                self.high_water = self.high_water.checked_add(1).expect("槽位数量超出 u32");
+                id
+            }
+        };
+        self.active_count += 1;
+        self.dirty_slots.push((slot, value));
+        slot
+    }
+
+    pub fn update(&mut self, slot: u32, value: TerrainSlotGpu) {
+        debug_assert!(slot < self.high_water);
+        self.dirty_slots.push((slot, value));
+    }
+
+    pub fn free(&mut self, slot: u32) {
+        debug_assert!(slot < self.high_water);
+        debug_assert!(self.active_count > 0);
+        self.active_count -= 1;
+        self.free_list.push(slot);
+        self.dirty_slots.push((slot, TerrainSlotGpu::default()));
+    }
+
+    pub fn clear(&mut self) {
+        self.free_list.clear();
+        self.high_water = 0;
+        self.active_count = 0;
+        self.dirty_slots.clear();
+    }
+
+    pub fn take_dirty(&mut self) -> Vec<(u32, TerrainSlotGpu)> {
+        std::mem::take(&mut self.dirty_slots)
+    }
+}
+
+/// 待上传至 GPU 物理大池的一条局部字节写入指令。
+#[derive(Clone, Debug)]
+pub struct PendingBufferWrite {
+    pub pool_id: u16,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+/// 主世界与渲染世界共享的 Arena 分配与增量上传桥接状态。
+///
+/// 全部几何字节在主世界安装阶段写入 `vertex_writes` / `index_writes`，
+/// 在渲染世界 `PrepareResources` 一次性消费，零 `Assets<Mesh>` 拷贝、零 `MeshAllocator` Slab 搬迁。
+#[derive(Debug)]
+pub struct TerrainArenaBridge {
+    pub vertex_alloc: MegaPoolAllocator,
+    pub index_alloc: MegaPoolAllocator,
+    pub slots: SlotAllocator,
+    pub current_frame: u64,
+    pub vertex_writes: Vec<PendingBufferWrite>,
+    pub index_writes: Vec<PendingBufferWrite>,
+    pub clear_requested: bool,
+    pub last_stats: ArenaStatsSnapshot,
+}
+
+impl Default for TerrainArenaBridge {
+    fn default() -> Self {
+        Self::new(DEFAULT_POOL_BYTES, DEFAULT_MAX_POOL_BYTES)
+    }
+}
+
+impl TerrainArenaBridge {
+    #[must_use]
+    pub fn new(default_pool_bytes: u64, max_pool_bytes: u64) -> Self {
+        Self {
+            vertex_alloc: MegaPoolAllocator::new(
+                VERTEX_POOL_ALIGN_BYTES,
+                default_pool_bytes,
+                max_pool_bytes,
+            ),
+            index_alloc: MegaPoolAllocator::new(
+                INDEX_POOL_ALIGN_BYTES,
+                default_pool_bytes / 2,
+                max_pool_bytes,
+            ),
+            slots: SlotAllocator::new(),
+            current_frame: 0,
+            vertex_writes: Vec::new(),
+            index_writes: Vec::new(),
+            clear_requested: false,
+            last_stats: ArenaStatsSnapshot::default(),
+        }
+    }
+
+    /// 按 GPU 实际能力收缩物理池上限（无头单元测试可跳过）。
+    pub fn apply_hardware_limits(&mut self, max_storage_binding_size: u64, max_buffer_size: u64) {
+        let safe = max_storage_binding_size
+            .min(max_buffer_size)
+            .min(DEFAULT_MAX_POOL_BYTES);
+        self.vertex_alloc.clamp_max_pool_bytes(safe);
+        self.index_alloc.clamp_max_pool_bytes(safe);
+    }
+
+    /// 上传一段 packed 顶点（16 B × N）与索引（`u16` 或 `u32`）并分配槽位。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "地形区块入池需要顶点字节、索引字节、索引格式、空间变换与阴影标志"
+    )]
+    pub fn upload_chunk(
+        &mut self,
+        vertex_bytes: Vec<u8>,
+        index_bytes: Vec<u8>,
+        vertex_count: u32,
+        index_count: u32,
+        index_is_u32: bool,
+        translation: Vec3,
+        scale: f32,
+        lod_level: u8,
+        casts_shadow: bool,
+    ) -> (u32, GeometryAllocation, TerrainSlotGpu) {
+        let vertex_slice = self.vertex_alloc.allocate(vertex_bytes.len() as u64);
+        let index_slice = self.index_alloc.allocate(index_bytes.len() as u64);
+        let alloc = GeometryAllocation {
+            vertex: vertex_slice,
+            index: index_slice,
+            vertex_count,
+            index_count,
+            index_is_u32,
+        };
+        let slot_data = TerrainSlotGpu::new_active(
+            translation,
+            scale,
+            lod_level,
+            vertex_slice.pool_id,
+            index_slice.pool_id,
+            alloc.first_vertex(),
+            alloc.first_index(),
+            index_count,
+            index_is_u32,
+            casts_shadow,
+        );
+        let slot_id = self.slots.alloc(slot_data);
+        self.vertex_writes.push(PendingBufferWrite {
+            pool_id: vertex_slice.pool_id,
+            offset: vertex_slice.offset,
+            data: vertex_bytes,
+        });
+        self.index_writes.push(PendingBufferWrite {
+            pool_id: index_slice.pool_id,
+            offset: index_slice.offset,
+            data: index_bytes,
+        });
+        self.refresh_stats();
+        (slot_id, alloc, slot_data)
+    }
+
+    /// 原位更新槽位元数据（如隐藏/恢复可见、浮动原点平移、切换阴影投射）。
+    pub fn update_slot(&mut self, slot_id: u32, slot_data: TerrainSlotGpu) {
+        self.slots.update(slot_id, slot_data);
+    }
+
+    /// 释放一个槽位及其几何空间（延迟回收避免在途 GPU 帧读脏数据）。
+    pub fn free_chunk(&mut self, slot_id: u32, alloc: GeometryAllocation) {
+        self.slots.free(slot_id);
+        self.vertex_alloc.free_deferred(
+            alloc.vertex,
+            self.current_frame,
+            FREE_RECLAIM_DELAY_FRAMES,
+        );
+        self.index_alloc
+            .free_deferred(alloc.index, self.current_frame, FREE_RECLAIM_DELAY_FRAMES);
+        self.refresh_stats();
+    }
+
+    /// 切世界/退出时一次性清空所有槽位与物理池。
+    pub fn clear_all(&mut self) {
+        self.slots.clear();
+        self.vertex_writes.clear();
+        self.index_writes.clear();
+        self.vertex_alloc.clear_all();
+        self.index_alloc.clear_all();
+        self.clear_requested = true;
+        self.refresh_stats();
+    }
+
+    /// 推进渲染帧序号并回收过期的延迟释放块。
+    pub fn advance_frame_and_reclaim(&mut self) {
+        self.current_frame = self.current_frame.wrapping_add(1);
+        self.vertex_alloc.reclaim_deferred(self.current_frame);
+        self.index_alloc.reclaim_deferred(self.current_frame);
+        self.refresh_stats();
+    }
+
+    pub fn refresh_stats(&mut self) {
+        let slot_stride = TerrainSlotGpu::min_size().get();
+        let slot_cap = (self.slots.high_water() as usize).max(INITIAL_SLOT_CAPACITY) as u32;
+        self.last_stats = ArenaStatsSnapshot {
+            vertex: self.vertex_alloc.pool_stats(),
+            index: self.index_alloc.pool_stats(),
+            active_slots: self.slots.active_count(),
+            slot_capacity: slot_cap,
+            slot_table_bytes: slot_cap as u64 * slot_stride,
+        };
+    }
+
+    /// 仅计算当前活跃及延迟回收中几何占用的精确已分配字节数。
+    #[inline]
+    #[must_use]
+    pub const fn allocated_geom_bytes(&self) -> usize {
+        (self.vertex_alloc.total_allocated_bytes + self.index_alloc.total_allocated_bytes) as usize
+    }
+}
+
+/// 主世界与渲染世界共享的 Arena 桥接句柄。
+#[derive(Resource, Clone)]
+pub struct SharedTerrainArena(pub Arc<Mutex<TerrainArenaBridge>>);
+
+impl Default for SharedTerrainArena {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(TerrainArenaBridge::default())))
+    }
+}
+
+impl SharedTerrainArena {
+    #[inline]
+    pub fn with_bridge<R>(&self, f: impl FnOnce(&mut TerrainArenaBridge) -> R) -> R {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn stats_snapshot(&self) -> ArenaStatsSnapshot {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_stats
+    }
+}
+
+/// 渲染世界持有的 GPU 物理大池缓冲集合。
+#[derive(Resource, Default)]
+pub struct TerrainGpuPools {
+    pub vertex_buffers: Vec<Option<Buffer>>,
+    pub index_buffers: Vec<Option<Buffer>>,
+    pub slot_buffer: Option<Buffer>,
+    pub slot_capacity: usize,
+    /// CPU 侧槽位表镜像：槽位表扩容新建 GPU 缓冲时一次性重传全部存活槽位，避免旧区块坐标归零丢失。
+    pub slots_shadow: Vec<TerrainSlotGpu>,
+    pub limits_applied: bool,
+    pub bind_group_generation: u64,
+    pub last_upload_bytes: u64,
+    pub last_upload_ns: u64,
+}
+
+/// 将本帧脏槽位合入 CPU 镜像，并返回是否需要扩容或新建 GPU 槽位缓冲。
+fn apply_dirty_slots_to_shadow(
+    shadow: &mut Vec<TerrainSlotGpu>,
+    dirty_slots: &[(u32, TerrainSlotGpu)],
+    needed_slots: usize,
+) -> usize {
+    let mut required = needed_slots;
+    for &(slot_id, _) in dirty_slots {
+        required = required.max(slot_id as usize + 1);
+    }
+    if shadow.len() < required {
+        shadow.resize(required, TerrainSlotGpu::default());
+    }
+    for &(slot_id, data) in dirty_slots {
+        shadow[slot_id as usize] = data;
+    }
+    required
+}
+
+impl TerrainGpuPools {
+    fn ensure_slot_buffer(&mut self, device: &RenderDevice, needed_slots: usize) -> bool {
+        let target = needed_slots.max(INITIAL_SLOT_CAPACITY).next_power_of_two();
+        if self.slot_buffer.is_some() && target <= self.slot_capacity {
+            return false;
+        }
+        let stride = TerrainSlotGpu::min_size().get();
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("verdantor_terrain_slot_table"),
+            size: target as u64 * stride,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.slot_buffer = Some(buffer);
+        self.slot_capacity = target;
+        self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
+        true
+    }
+
+    /// 消费桥接队列中新建/销毁的物理池与局部增量写入。
+    pub fn sync_from_bridge(
+        &mut self,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        bridge: &mut TerrainArenaBridge,
+    ) {
+        let start = std::time::Instant::now();
+        if !self.limits_applied {
+            let limits = device.limits();
+            bridge.apply_hardware_limits(
+                limits.max_storage_buffer_binding_size,
+                limits.max_buffer_size,
+            );
+            self.limits_applied = true;
+        }
+
+        if bridge.clear_requested {
+            bridge.clear_requested = false;
+            self.vertex_buffers.clear();
+            self.index_buffers.clear();
+            self.slot_buffer = None;
+            self.slot_capacity = 0;
+            self.slots_shadow.clear();
+            self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
+        }
+
+        let (v_created, v_retired) = bridge.vertex_alloc.take_lifecycle_events();
+        let (i_created, i_retired) = bridge.index_alloc.take_lifecycle_events();
+
+        for pool_id in v_retired {
+            if let Some(slot) = self.vertex_buffers.get_mut(pool_id as usize)
+                && slot.take().is_some()
+            {
+                self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
+            }
+        }
+        for pool_id in i_retired {
+            if let Some(slot) = self.index_buffers.get_mut(pool_id as usize)
+                && slot.take().is_some()
+            {
+                self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
+            }
+        }
+
+        for (pool_id, capacity) in v_created {
+            let idx = pool_id as usize;
+            if self.vertex_buffers.len() <= idx {
+                self.vertex_buffers.resize_with(idx + 1, || None);
+            }
+            self.vertex_buffers[idx] = Some(device.create_buffer(&BufferDescriptor {
+                label: Some(&format!("verdantor_terrain_vertex_pool_{pool_id}")),
+                size: capacity,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
+        }
+        for (pool_id, capacity) in i_created {
+            let idx = pool_id as usize;
+            if self.index_buffers.len() <= idx {
+                self.index_buffers.resize_with(idx + 1, || None);
+            }
+            self.index_buffers[idx] = Some(device.create_buffer(&BufferDescriptor {
+                label: Some(&format!("verdantor_terrain_index_pool_{pool_id}")),
+                size: capacity,
+                usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
+        }
+
+        // 当 `free_chunk` 入队但尚未超过延迟帧数时，对应池仍留在 `pools` 中等待回收；
+        // 此处按当前存活的物理缓冲句柄执行增量写入。
+        let mut uploaded = 0_u64;
+        for w in bridge.vertex_writes.drain(..) {
+            if let Some(buf) = self
+                .vertex_buffers
+                .get(w.pool_id as usize)
+                .and_then(Option::as_ref)
+            {
+                queue.write_buffer(buf, w.offset, &w.data);
+                uploaded += w.data.len() as u64;
+            }
+        }
+        for w in bridge.index_writes.drain(..) {
+            if let Some(buf) = self
+                .index_buffers
+                .get(w.pool_id as usize)
+                .and_then(Option::as_ref)
+            {
+                queue.write_buffer(buf, w.offset, &w.data);
+                uploaded += w.data.len() as u64;
+            }
+        }
+
+        let dirty_slots = bridge.slots.take_dirty();
+        let needed_slots = bridge.slots.high_water() as usize;
+        if !dirty_slots.is_empty() || self.slot_buffer.is_none() {
+            let live_len =
+                apply_dirty_slots_to_shadow(&mut self.slots_shadow, &dirty_slots, needed_slots);
+            let recreated = self.ensure_slot_buffer(device, live_len);
+            let stride = TerrainSlotGpu::min_size().get();
+            if let Some(slot_buf) = self.slot_buffer.as_ref() {
+                if recreated {
+                    // 新建或扩容后的槽位表必须一次性写入全部已有槽位镜像，保留旧区块数据。
+                    if live_len > 0 {
+                        let mut enc = bevy::render::render_resource::encase::StorageBuffer::new(
+                            Vec::with_capacity(live_len * stride as usize),
+                        );
+                        for slot in &self.slots_shadow[..live_len] {
+                            let _ = enc.write(slot);
+                        }
+                        let bytes = enc.into_inner();
+                        queue.write_buffer(slot_buf, 0, &bytes);
+                        uploaded += bytes.len() as u64;
+                    }
+                } else {
+                    let mut enc = bevy::render::render_resource::encase::StorageBuffer::new(
+                        Vec::with_capacity(stride as usize),
+                    );
+                    for (slot_id, data) in dirty_slots {
+                        enc.as_mut().clear();
+                        let _ = enc.write(&data);
+                        let bytes = enc.as_ref();
+                        queue.write_buffer(slot_buf, slot_id as u64 * stride, bytes);
+                        uploaded += bytes.len() as u64;
+                    }
+                }
+            }
+        }
+
+        bridge.advance_frame_and_reclaim();
+        self.last_upload_bytes = uploaded;
+        self.last_upload_ns = start.elapsed().as_nanos() as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_slot_gpu_layout_is_48_bytes_and_16_aligned() {
+        use bevy::render::render_resource::ShaderSize;
+
+        assert_eq!(std::mem::size_of::<TerrainSlotGpu>(), 48);
+        assert_eq!(TerrainSlotGpu::SHADER_SIZE.get(), 48);
+        assert_eq!(TerrainSlotGpu::METADATA.alignment().get(), 16);
+
+        let slot = TerrainSlotGpu::new_active(
+            Vec3::new(16.0, 0.0, -32.0),
+            2.0,
+            1,
+            3,
+            5,
+            128,
+            512,
+            300,
+            true,
+            false,
+        );
+        assert!(slot.is_active());
+        assert!(!slot.casts_shadow());
+        assert_eq!(slot.vertex_pool(), 3);
+        assert_eq!(slot.index_pool(), 5);
+        assert_eq!(slot.first_vertex, 128);
+        assert_eq!(slot.first_index, 512);
+        assert_eq!(slot.index_count, 300);
+        assert_eq!(slot.lod_level, 1);
+        assert_eq!(
+            slot.flags & TerrainSlotGpu::FLAG_INDEX_U32,
+            TerrainSlotGpu::FLAG_INDEX_U32
+        );
+    }
+
+    #[test]
+    fn pool_allocator_best_fit_coalesces_adjacent_frees_and_reclaims_empty_pools() {
+        let mut alloc = MegaPoolAllocator::new(16, 128, 256);
+
+        let a = alloc.allocate(32);
+        let b = alloc.allocate(32);
+        let c = alloc.allocate(64);
+        assert_eq!(a.pool_id, 0);
+        assert_eq!(b.pool_id, 0);
+        assert_eq!(c.pool_id, 0);
+        assert_eq!(alloc.active_pool_count(), 1);
+        assert_eq!(alloc.total_allocated_bytes, 128);
+
+        // 释放中间与左端块必须立刻合并为 64 B 连续空闲段。
+        alloc.free_immediate(a);
+        alloc.free_immediate(b);
+        let stats = alloc.pool_stats();
+        assert_eq!(stats.free_fragments, 1);
+        assert_eq!(stats.largest_free_bytes, 64);
+
+        // Best-Fit 应原地复用合并后的 64 B，不新建第二池。
+        let reused = alloc.allocate(64);
+        assert_eq!(reused.pool_id, 0);
+        assert_eq!(reused.offset, 0);
+        assert_eq!(alloc.active_pool_count(), 1);
+
+        // 池满时按需开新池，不搬迁已有池 0 数据。
+        let overflow = alloc.allocate(48);
+        assert_eq!(overflow.pool_id, 1);
+        assert_eq!(alloc.active_pool_count(), 2);
+        assert_eq!(reused.offset, 0);
+        assert_eq!(c.offset, 64);
+
+        // 释放池 1 的唯一块必须立刻回收空池 1，而池 0 仍保留。
+        alloc.free_immediate(overflow);
+        assert_eq!(alloc.active_pool_count(), 1);
+        assert_eq!(alloc.pools_reclaimed_total, 1);
+        assert_eq!(alloc.total_capacity_bytes, 128);
+
+        // 清空池 0 后全部回收。
+        alloc.free_immediate(reused);
+        alloc.free_immediate(c);
+        assert_eq!(alloc.active_pool_count(), 0);
+        assert_eq!(alloc.total_allocated_bytes, 0);
+        assert_eq!(alloc.total_capacity_bytes, 0);
+        assert_eq!(alloc.pools_reclaimed_total, 2);
+    }
+
+    #[test]
+    fn deferred_free_waits_delay_frames_before_reclaiming_empty_pool() {
+        let mut alloc = MegaPoolAllocator::new(16, 128, 256);
+        let s = alloc.allocate(64);
+        alloc.free_deferred(s, 0, FREE_RECLAIM_DELAY_FRAMES);
+        assert_eq!(alloc.active_pool_count(), 1);
+        assert_eq!(alloc.total_allocated_bytes, 64);
+
+        assert_eq!(alloc.reclaim_deferred(1), 0);
+        assert_eq!(alloc.reclaim_deferred(2), 0);
+        assert_eq!(alloc.active_pool_count(), 1);
+
+        assert_eq!(alloc.reclaim_deferred(3), 1);
+        assert_eq!(alloc.active_pool_count(), 0);
+        assert_eq!(alloc.total_allocated_bytes, 0);
+        assert_eq!(alloc.total_capacity_bytes, 0);
+    }
+
+    #[test]
+    fn hardware_limit_clamps_pool_cap_and_slots_reuse_freed_ids() {
+        let mut bridge = TerrainArenaBridge::new(1024, 4096);
+        bridge.apply_hardware_limits(512, 1024);
+        assert_eq!(bridge.vertex_alloc.max_pool_bytes(), 512);
+        assert_eq!(bridge.index_alloc.max_pool_bytes(), 512);
+
+        let (s0, a0, _) = bridge.upload_chunk(
+            vec![0_u8; 64],
+            vec![0_u8; 12],
+            4,
+            6,
+            false,
+            Vec3::ZERO,
+            1.0,
+            0,
+            true,
+        );
+        let (s1, a1, _) = bridge.upload_chunk(
+            vec![0_u8; 64],
+            vec![0_u8; 12],
+            4,
+            6,
+            false,
+            Vec3::X * 16.0,
+            1.0,
+            0,
+            false,
+        );
+        assert_eq!((s0, s1), (0, 1));
+        assert_eq!(bridge.last_stats.active_slots, 2);
+        assert_eq!(bridge.allocated_geom_bytes(), 128 + 24);
+
+        bridge.free_chunk(s0, a0);
+        assert_eq!(bridge.last_stats.active_slots, 1);
+        let (s2, a2, _) = bridge.upload_chunk(
+            vec![0_u8; 32],
+            vec![0_u8; 6],
+            2,
+            3,
+            false,
+            Vec3::Z * 16.0,
+            1.0,
+            0,
+            true,
+        );
+        assert_eq!(s2, s0, "释放后的槽位 ID 必须 O(1) 复用");
+        bridge.free_chunk(s1, a1);
+        bridge.free_chunk(s2, a2);
+        for _ in 0..=FREE_RECLAIM_DELAY_FRAMES {
+            bridge.advance_frame_and_reclaim();
+        }
+        assert_eq!(bridge.allocated_geom_bytes(), 0);
+        assert_eq!(bridge.last_stats.total_pool_count(), 0);
+    }
+
+    #[test]
+    fn mixed_u16_and_u32_index_allocations_preserve_element_alignment() {
+        let mut bridge = TerrainArenaBridge::new(1024, 4096);
+        let (_, a_u16, slot_u16) = bridge.upload_chunk(
+            vec![0_u8; 48],
+            vec![0_u8; 6], // 3 个 u16 = 6 B，应向上对齐至 8 B
+            3,
+            3,
+            false,
+            Vec3::ZERO,
+            1.0,
+            0,
+            true,
+        );
+        assert_eq!(a_u16.index.size, 8);
+        assert_eq!(slot_u16.first_index, 0);
+
+        let (_, a_u32, slot_u32) = bridge.upload_chunk(
+            vec![0_u8; 64],
+            vec![0_u8; 12], // 3 个 u32 = 12 B
+            4,
+            3,
+            true,
+            Vec3::ZERO,
+            1.0,
+            0,
+            true,
+        );
+        assert_eq!(a_u32.index.offset, 8);
+        assert_eq!(a_u32.index.offset % 4, 0);
+        assert_eq!(slot_u32.first_index, 2);
+        assert_eq!(a_u32.first_vertex(), 3);
+    }
+
+    #[test]
+    fn slot_shadow_preserves_existing_slots_across_growth_past_initial_capacity() {
+        let mut shadow = Vec::new();
+        let mut initial_dirty = Vec::with_capacity(INITIAL_SLOT_CAPACITY);
+        for i in 0..INITIAL_SLOT_CAPACITY {
+            let s = TerrainSlotGpu::new_active(
+                Vec3::new(i as f32, 0.0, 0.0),
+                1.0,
+                0,
+                0,
+                0,
+                i as u32 * 4,
+                i as u32 * 6,
+                6,
+                false,
+                true,
+            );
+            initial_dirty.push((i as u32, s));
+        }
+        let live_1 =
+            apply_dirty_slots_to_shadow(&mut shadow, &initial_dirty, INITIAL_SLOT_CAPACITY);
+        assert_eq!(live_1, INITIAL_SLOT_CAPACITY);
+
+        // 第 1025 个槽位触发扩容：旧槽位 0..1024 必须全部完整保留。
+        let extra = TerrainSlotGpu::new_active(
+            Vec3::new(9999.0, 1.0, -2.0),
+            2.0,
+            1,
+            1,
+            1,
+            100,
+            200,
+            30,
+            true,
+            false,
+        );
+        let live_2 = apply_dirty_slots_to_shadow(
+            &mut shadow,
+            &[(INITIAL_SLOT_CAPACITY as u32, extra)],
+            INITIAL_SLOT_CAPACITY + 1,
+        );
+        assert_eq!(live_2, INITIAL_SLOT_CAPACITY + 1);
+        assert_eq!(shadow[0], initial_dirty[0].1);
+        assert_eq!(shadow[511], initial_dirty[511].1);
+        assert_eq!(
+            shadow[INITIAL_SLOT_CAPACITY - 1],
+            initial_dirty[INITIAL_SLOT_CAPACITY - 1].1
+        );
+        assert_eq!(shadow[INITIAL_SLOT_CAPACITY], extra);
+    }
+
+    #[test]
+    fn bridge_clear_all_retires_pools_and_resets_for_fresh_reuse() {
+        let mut bridge = TerrainArenaBridge::new(128, 256);
+        let (s0, a0, _) = bridge.upload_chunk(
+            vec![1_u8; 64],
+            vec![2_u8; 16],
+            4,
+            8,
+            false,
+            Vec3::ZERO,
+            1.0,
+            0,
+            true,
+        );
+        bridge.free_chunk(s0, a0);
+        bridge.clear_all();
+        assert!(bridge.clear_requested);
+        assert_eq!(bridge.allocated_geom_bytes(), 0);
+        assert_eq!(bridge.last_stats.active_slots, 0);
+        assert_eq!(bridge.last_stats.total_pool_count(), 0);
+        assert!(bridge.vertex_writes.is_empty());
+        assert!(bridge.index_writes.is_empty());
+
+        let (v_created, v_retired) = bridge.vertex_alloc.take_lifecycle_events();
+        assert!(v_created.is_empty());
+        assert_eq!(v_retired, vec![0]);
+
+        let (s_next, a_next, _) = bridge.upload_chunk(
+            vec![3_u8; 32],
+            vec![4_u8; 8],
+            2,
+            4,
+            false,
+            Vec3::Y,
+            1.0,
+            0,
+            true,
+        );
+        assert_eq!(s_next, 0);
+        assert_eq!(a_next.vertex.pool_id, 0);
+        assert_eq!(a_next.vertex.offset, 0);
+    }
+}

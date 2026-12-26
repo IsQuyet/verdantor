@@ -1,6 +1,4 @@
 use bevy::render::MainWorld;
-use bevy::render::mesh::RenderMesh;
-use bevy::render::render_asset::RenderAssets;
 
 use super::super::*;
 use super::harness::{SyncHarness, sample_geometry, sample_packed};
@@ -61,7 +59,7 @@ fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
         "新 Arc 到达后旧缓存实体必须销毁"
     );
 
-    // 再次安装并泊入后执行 clear_all -> 零 TerrainChunk 实体与 Mesh 资产残留。
+    // 再次安装并泊入后执行 clear_all -> 零 TerrainChunk 实体与 Arena 槽位残留。
     h.finish_pack_arc(coord, &edited_arc);
     h.step_ecs();
     h.sync.apply_world_event(WorldEvent::MeshUnloaded(coord));
@@ -70,7 +68,7 @@ fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
 
     h.clear_all();
     assert!(h.sync.gpu_lru.entries.is_empty());
-    assert_eq!(h.world.resource::<Assets<Mesh>>().len(), 0);
+    assert_eq!(h.arena().stats_snapshot().active_slots, 0);
     let mut q = h.world.query_filtered::<Entity, With<TerrainChunk>>();
     assert_eq!(q.iter(&h.world).count(), 0);
 }
@@ -152,7 +150,6 @@ fn mesh_inventory_skips_traversal_when_no_consumer_and_collects_on_demand() {
     render_world.insert_resource(mw);
     render_world.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)));
     render_world.init_resource::<ExtractedTerrainMeshes>();
-    render_world.insert_resource(RenderAssets::<RenderMesh>::default());
 
     let mut extract_sched = Schedule::new(ExtractSchedule);
     extract_sched.add_systems(extract_terrain_meshes);
@@ -165,7 +162,7 @@ fn mesh_inventory_skips_traversal_when_no_consumer_and_collects_on_demand() {
         render_sched.run(&mut render_world);
         let extracted = render_world.resource::<ExtractedTerrainMeshes>();
         assert!(!extracted.collect_inventory);
-        assert!(extracted.meshes.is_empty());
+        assert_eq!(extracted.draw_count, 0);
         assert!(!telemetry.gpu_geom_bytes_is_fresh());
     }
     assert_eq!(telemetry.mesh_inventory_passes(), 0);
@@ -177,7 +174,7 @@ fn mesh_inventory_skips_traversal_when_no_consumer_and_collects_on_demand() {
     {
         let extracted = render_world.resource::<ExtractedTerrainMeshes>();
         assert!(extracted.collect_inventory);
-        assert_eq!(extracted.meshes.len(), 3);
+        assert_eq!(extracted.draw_count, 3);
     }
     assert_eq!(telemetry.mesh_inventory_passes(), 1);
     assert!(telemetry.gpu_geom_bytes_is_fresh());
@@ -197,11 +194,9 @@ fn mesh_inventory_skips_traversal_when_no_consumer_and_collects_on_demand() {
     render_sched.run(&mut render_world);
     assert_eq!(telemetry.mesh_inventory_passes(), 2);
     assert!(!telemetry.gpu_geom_bytes_is_fresh());
-    assert!(
-        render_world
-            .resource::<ExtractedTerrainMeshes>()
-            .meshes
-            .is_empty()
+    assert_eq!(
+        render_world.resource::<ExtractedTerrainMeshes>().draw_count,
+        0
     );
 }
 
@@ -279,6 +274,7 @@ fn resident_gpu_bytes_conserves_across_restored_and_pending_despawn_backlog() {
 #[test]
 fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes() {
     let mut h = SyncHarness::new(false);
+    h.world.insert_resource(Assets::<Mesh>::default());
 
     // 非地形 Mesh 资产与非地形实体（模拟 Gizmo / 预览网格）。
     let non_terrain_handle = h
@@ -290,19 +286,19 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
         .spawn((Transform::default(), Mesh3d(non_terrain_handle.clone())))
         .id();
 
-    let mut terrain_handles = Vec::new();
+    let mut terrain_slots = Vec::new();
 
     // 1. installed
     let c_inst = LodCoord::l0(ChunkCoord::new(0, 0, 0));
     h.install_fresh(c_inst, sample_packed());
     h.step_ecs();
-    terrain_handles.push(h.sync.installed[&c_inst].mesh.clone());
+    terrain_slots.push(h.sync.installed[&c_inst].slot_id);
 
     // 2. 待替换批次暂留
     let c_sup = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
     h.install_fresh(c_sup, sample_packed());
     h.step_ecs();
-    terrain_handles.push(h.sync.installed[&c_sup].mesh.clone());
+    terrain_slots.push(h.sync.installed[&c_sup].slot_id);
     h.sync
         .apply_world_event(WorldEvent::MeshSwap(MeshSwapBatch {
             install: vec![(LodCoord::l0(ChunkCoord::new(2, 0, 0)), sample_geometry())],
@@ -315,7 +311,7 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
     let arc_lru = sample_geometry();
     h.finish_pack_arc(c_lru, &arc_lru);
     h.step_ecs();
-    terrain_handles.push(h.sync.installed[&c_lru].mesh.clone());
+    terrain_slots.push(h.sync.installed[&c_lru].slot_id);
     h.sync.apply_world_event(WorldEvent::MeshUnloaded(c_lru));
     h.step_ecs();
     assert_eq!(h.sync.gpu_lru.entries.len(), 1);
@@ -325,7 +321,7 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
     let arc_restored = sample_geometry();
     h.finish_pack_arc(c_restored, &arc_restored);
     h.step_ecs();
-    terrain_handles.push(h.sync.installed[&c_restored].mesh.clone());
+    terrain_slots.push(h.sync.installed[&c_restored].slot_id);
     h.sync
         .apply_world_event(WorldEvent::MeshUnloaded(c_restored));
     h.step_ecs();
@@ -342,18 +338,16 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
     let c_despawn = LodCoord::l0(ChunkCoord::new(0, 0, 2));
     h.install_fresh(c_despawn, sample_packed());
     h.step_ecs();
-    terrain_handles.push(h.sync.installed[&c_despawn].mesh.clone());
+    terrain_slots.push(h.sync.installed[&c_despawn].slot_id);
     h.sync
         .apply_world_event(WorldEvent::MeshUnloaded(c_despawn));
     assert_eq!(h.sync.pending_despawn.len(), 1);
     assert!(h.sync.resident_gpu_bytes() > 0);
+    assert_eq!(terrain_slots.len(), 5);
 
     h.clear_all();
 
     let meshes = h.world.resource::<Assets<Mesh>>();
-    for handle in &terrain_handles {
-        assert!(meshes.get(handle).is_none(), "地形网格资产必须全部释放");
-    }
     assert!(
         meshes.get(&non_terrain_handle).is_some(),
         "非地形网格资产在 clear_all 后必须完整保留"
@@ -367,6 +361,8 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
             .count(),
         0
     );
+    assert_eq!(h.arena().stats_snapshot().active_slots, 0);
+    assert_eq!(h.arena().stats_snapshot().total_pool_count(), 0);
     assert_eq!(h.sync.resident_gpu_bytes(), 0);
     assert!(h.sync.installed.is_empty());
     assert!(h.sync.pending_swaps.is_empty());
@@ -413,4 +409,160 @@ fn empty_geom_evict_gpu_lru_counts_only_when_detailed_profiling_enabled() {
     });
     assert_eq!(h.sync.gpu_lru.entries.len(), 0);
     assert_eq!(h.sync.frame_profile_accum.gpu_lru_evicted, 1);
+}
+
+#[test]
+fn render_telemetry_reads_arena_stats_and_counts_non_mesh_batches() {
+    use bevy::core_pipeline::core_3d::{Opaque3d, Opaque3dBatchSetKey, Opaque3dBinKey};
+    use bevy::pbr::{Shadow, ShadowBatchSetKey, ShadowBinKey};
+    use bevy::render::batching::gpu_preprocessing::GpuPreprocessingMode;
+    use bevy::render::mesh::allocator::MeshSlabId;
+    use bevy::render::render_phase::{
+        BinnedRenderPhaseType, DrawFunctionId, InputUniformIndex, ViewBinnedRenderPhases,
+    };
+    use bevy::render::render_resource::CachedRenderPipelineId;
+    use bevy::render::sync_world::MainEntity;
+    use bevy::render::view::RetainedViewEntity;
+
+    let arena = SharedTerrainArena::default();
+    let expected_bytes = arena.with_bridge(|b| {
+        let (_, a0, _) = b.upload_chunk(
+            vec![0_u8; 64],
+            vec![0_u8; 12],
+            4,
+            6,
+            false,
+            Vec3::ZERO,
+            1.0,
+            0,
+            true,
+        );
+        let (_, a1, _) = b.upload_chunk(
+            vec![0_u8; 48],
+            vec![0_u8; 8],
+            3,
+            4,
+            false,
+            Vec3::X * 16.0,
+            1.0,
+            0,
+            false,
+        );
+        a0.gpu_bytes() + a1.gpu_bytes()
+    });
+
+    let telemetry = Arc::new(RenderTelemetry::default());
+    telemetry.set_bench_inventory_active(true);
+
+    let mut render_world = World::new();
+    render_world.insert_resource(arena.clone());
+    render_world.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)));
+    let mut extracted_meshes = ExtractedTerrainMeshes::default();
+    extracted_meshes.collect_inventory = true;
+    extracted_meshes.frame_seq = 7;
+    extracted_meshes.world_epoch = 3;
+    render_world.insert_resource(extracted_meshes);
+    render_world.init_resource::<RenderCpuFrameTimer>();
+
+    // 向主不透明与阴影相位插入 NonMesh 代理项，验证批次数口径包含 NonMesh。
+    let rve = RetainedViewEntity::new(Entity::from_raw_u32(1).unwrap().into(), None, 0);
+    let mut opaque_phases = ViewBinnedRenderPhases::<Opaque3d>::default();
+    opaque_phases.prepare_for_new_frame(rve, GpuPreprocessingMode::None);
+    opaque_phases.get_mut(&rve).unwrap().add(
+        Opaque3dBatchSetKey {
+            pipeline: CachedRenderPipelineId::INVALID,
+            draw_function: DrawFunctionId(0),
+            material_bind_group_index: Some(0),
+            slabs: bevy::render::mesh::allocator::MeshSlabs {
+                vertex_slab_id: MeshSlabId::default(),
+                index_slab_id: Some(MeshSlabId::default()),
+                ..default()
+            },
+            lightmap_slab: None,
+        },
+        Opaque3dBinKey {
+            asset_id: bevy::asset::UntypedAssetId::Uuid {
+                type_id: std::any::TypeId::of::<crate::material::TerrainMaterial>(),
+                uuid: bevy::asset::uuid::Uuid::from_u128(1),
+            },
+        },
+        (
+            Entity::from_raw_u32(0x4000_0000).unwrap(),
+            MainEntity::from(Entity::from_raw_u32(0x4000_0000).unwrap()),
+        ),
+        InputUniformIndex(0),
+        BinnedRenderPhaseType::NonMesh,
+    );
+    render_world.insert_resource(opaque_phases);
+
+    let mut shadow_phases = ViewBinnedRenderPhases::<Shadow>::default();
+    for cascade in 0..4_u32 {
+        let sv_rve = RetainedViewEntity::new(
+            Entity::from_raw_u32(10 + cascade).unwrap().into(),
+            None,
+            cascade,
+        );
+        shadow_phases.prepare_for_new_frame(sv_rve, GpuPreprocessingMode::None);
+        shadow_phases.get_mut(&sv_rve).unwrap().add(
+            ShadowBatchSetKey {
+                pipeline: CachedRenderPipelineId::INVALID,
+                draw_function: DrawFunctionId(0),
+                material_bind_group_index: None,
+                slabs: bevy::render::mesh::allocator::MeshSlabs {
+                    vertex_slab_id: MeshSlabId::default(),
+                    index_slab_id: Some(MeshSlabId::default()),
+                    ..default()
+                },
+            },
+            ShadowBinKey {
+                asset_id: bevy::asset::UntypedAssetId::Uuid {
+                    type_id: std::any::TypeId::of::<crate::material::TerrainMaterial>(),
+                    uuid: bevy::asset::uuid::Uuid::from_u128(1),
+                },
+            },
+            (
+                Entity::from_raw_u32(0x4000_0000).unwrap(),
+                MainEntity::from(Entity::from_raw_u32(0x4000_0000).unwrap()),
+            ),
+            InputUniformIndex(0),
+            BinnedRenderPhaseType::NonMesh,
+        );
+    }
+    render_world.insert_resource(shadow_phases);
+
+    let mut sched = Render::base_schedule();
+    sched.add_systems(
+        (
+            mark_mesh_alloc_end,
+            collect_render_metrics,
+            record_render_cpu_end,
+        )
+            .chain(),
+    );
+    // 启动计时帧以确保 record_render_cpu_end 输出样本。
+    mark_render_cpu_start_for_test(&mut render_world);
+    sched.run(&mut render_world);
+
+    let snap = telemetry.snapshot();
+    assert_eq!(snap.gpu_ready_meshes, 2);
+    assert_eq!(snap.gpu_geom_bytes, expected_bytes);
+    assert_eq!(snap.main_opaque_batches, 1);
+    assert_eq!(snap.shadow_views, 4);
+    assert_eq!(snap.shadow_batches, 4);
+    assert_eq!(snap.metrics_frame_seq, 7);
+    assert_eq!(snap.metrics_world_epoch, 3);
+
+    let mut samples = [RenderCpuSample::default(); RENDER_CPU_RING_CAP];
+    let n = telemetry.drain_render_timing_samples(&mut samples);
+    assert_eq!(n, 1);
+    assert_eq!(samples[0].displaced_keys, 0);
+    assert_eq!(samples[0].slab_count, 2);
+    assert_eq!(samples[0].extracted_mesh_adds, 2);
+    assert_eq!(samples[0].gpu_geom_bytes, Some(expected_bytes as u64));
+}
+
+fn mark_render_cpu_start_for_test(world: &mut World) {
+    let mut s = Schedule::default();
+    s.add_systems(mark_render_cpu_start);
+    s.run(world);
 }

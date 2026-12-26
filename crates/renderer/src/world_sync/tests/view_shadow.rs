@@ -472,6 +472,7 @@ fn window_resize_and_render_scale_drive_real_viewport_height_and_aspect_ratio() 
         .init_resource::<Assets<Image>>()
         .init_resource::<RenderScalePresenter>()
         .insert_resource(SharedTerrainMaterial(Handle::default()))
+        .insert_resource(crate::arena::SharedTerrainArena::default())
         .insert_resource(CameraState::new(false))
         .insert_resource(ViewConfig {
             radius_chunks: 2,

@@ -11,16 +11,15 @@ use bevy::render::Extract;
 use bevy::render::batching::gpu_preprocessing::{
     GpuPreprocessingMode, GpuPreprocessingSupport, IndirectParametersBuffers,
 };
-use bevy::render::mesh::allocator::MeshAllocator;
-use bevy::render::mesh::{RenderMesh, RenderMeshBufferInfo};
-use bevy::render::render_asset::{ExtractedAssets, RenderAssets};
 use bevy::render::render_phase::ViewBinnedRenderPhases;
-use bevy::render::render_resource::{IndexFormat, WgpuFeatures};
+use bevy::render::render_resource::WgpuFeatures;
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 
+use crate::arena::{SharedTerrainArena, TerrainGpuPools};
+use crate::arena_render::TerrainChunkDraw;
 use crate::telemetry::MainCpuFrameTimer;
 
-use super::{TerrainChunk, WorldSyncState};
+use super::WorldSyncState;
 
 pub const RENDER_CPU_RING_CAP: usize = 16;
 
@@ -312,7 +311,8 @@ pub struct SharedRenderTelemetry(pub Arc<RenderTelemetry>);
 
 #[derive(Resource, Default)]
 pub struct ExtractedTerrainMeshes {
-    pub(super) meshes: Vec<AssetId<Mesh>>,
+    pub(super) draw_bytes: usize,
+    pub(super) draw_count: usize,
     pub(super) collect_inventory: bool,
     edit_seq: u64,
     pub frame_seq: u64,
@@ -363,20 +363,23 @@ pub(crate) fn mark_mesh_alloc_start(mut timer: ResMut<RenderCpuFrameTimer>) {
 
 pub(crate) fn mark_mesh_alloc_end(
     mut timer: ResMut<RenderCpuFrameTimer>,
-    mesh_allocator: Option<Res<MeshAllocator>>,
-    extracted_meshes: Option<Res<ExtractedAssets<RenderMesh>>>,
+    arena: Option<Res<SharedTerrainArena>>,
+    gpu_pools: Option<Res<TerrainGpuPools>>,
 ) {
     if let Some(start) = timer.mesh_alloc_start.take() {
-        timer.mesh_alloc_ns = start.elapsed().as_nanos() as u64;
+        timer.mesh_alloc_ns = gpu_pools
+            .as_deref()
+            .map_or_else(|| start.elapsed().as_nanos() as u64, |p| p.last_upload_ns);
     }
-    if let Some(alloc) = mesh_allocator {
-        timer.slab_count = alloc.slab_count() as u32;
-        timer.slabs_bytes = alloc.slabs_size();
-        timer.displaced_keys = alloc.keys_displaced_by_slab_growth().len() as u32;
-    }
-    if let Some(ext) = extracted_meshes {
-        timer.extracted_mesh_adds = ext.extracted.len() as u32;
-        timer.extracted_mesh_removes = ext.removed.len() as u32;
+    if let Some(arena) = arena {
+        let stats = arena.stats_snapshot();
+        timer.slab_count = stats.total_pool_count();
+        timer.slabs_bytes = stats.total_capacity_bytes();
+        // 自定义按需物理大池永不触发整池搬迁拷贝，displaced_keys 恒为 0。
+        timer.displaced_keys = 0;
+        timer.extracted_mesh_adds = stats.active_slots;
+        timer.extracted_mesh_removes =
+            stats.vertex.pending_free_count + stats.index.pending_free_count;
     }
 }
 
@@ -470,7 +473,7 @@ pub fn record_render_cpu_end(
 }
 
 pub(super) fn extract_terrain_meshes(
-    query: Extract<Query<&Mesh3d, With<TerrainChunk>>>,
+    query: Extract<Query<&TerrainChunkDraw>>,
     main_timer: Extract<Option<Res<MainCpuFrameTimer>>>,
     sync: Extract<Option<Res<WorldSyncState>>>,
     telemetry: Res<SharedRenderTelemetry>,
@@ -483,9 +486,13 @@ pub(super) fn extract_terrain_meshes(
     };
     let collect_inventory = telemetry.0.needs_mesh_inventory();
     extracted.collect_inventory = collect_inventory;
-    extracted.meshes.clear();
+    extracted.draw_count = 0;
+    extracted.draw_bytes = 0;
     if collect_inventory {
-        extracted.meshes.extend(query.iter().map(|m| m.0.id()));
+        extracted.draw_count = query.iter().count();
+        extracted.draw_bytes = sync
+            .as_deref()
+            .map_or(0, WorldSyncState::resident_gpu_bytes);
     } else {
         telemetry
             .0
@@ -530,7 +537,7 @@ pub(super) struct RenderPhaseMetrics<'w> {
 pub(super) fn collect_render_metrics(
     telemetry: Res<SharedRenderTelemetry>,
     extracted: Res<ExtractedTerrainMeshes>,
-    render_meshes: Res<RenderAssets<RenderMesh>>,
+    arena: Option<Res<SharedTerrainArena>>,
     mut timer: Option<ResMut<RenderCpuFrameTimer>>,
     phases: RenderPhaseMetrics,
 ) {
@@ -564,29 +571,15 @@ pub(super) fn collect_render_metrics(
     }
 
     let inventory_sample = if extracted.collect_inventory {
-        let mut ready = 0_usize;
-        let mut geom_bytes = 0_usize;
-        for id in &extracted.meshes {
-            if let Some(mesh) = render_meshes.get(*id) {
-                ready += 1;
-                let vertex_bytes =
-                    mesh.vertex_count as usize * mesh.layout.0.layout().array_stride as usize;
-                let index_bytes = match mesh.buffer_info {
-                    RenderMeshBufferInfo::Indexed {
-                        count,
-                        index_format,
-                    } => {
-                        count as usize
-                            * match index_format {
-                                IndexFormat::Uint16 => 2,
-                                IndexFormat::Uint32 => 4,
-                            }
-                    }
-                    RenderMeshBufferInfo::NonIndexed => 0,
-                };
-                geom_bytes += vertex_bytes + index_bytes;
-            }
-        }
+        let (ready, geom_bytes) = if let Some(arena_res) = arena.as_deref() {
+            let stats = arena_res.stats_snapshot();
+            (
+                stats.active_slots as usize,
+                stats.total_allocated_bytes() as usize,
+            )
+        } else {
+            (extracted.draw_count, extracted.draw_bytes)
+        };
         telemetry
             .0
             .mesh_inventory_passes
@@ -600,6 +593,7 @@ pub(super) fn collect_render_metrics(
         None
     };
 
+    // 真实绘制批次数：必须同时统计 multidrawable、batchable、unbatchable 与 NonMesh 代理绘制项。
     let main_opaque_batches = phases.opaque_phases.map(|opaque_phases| {
         let mut batches = 0_usize;
         for phase in opaque_phases.values() {
@@ -609,6 +603,11 @@ pub(super) fn collect_render_metrics(
                     .unbatchable_meshes
                     .values()
                     .map(|u| u.entities.len())
+                    .sum::<usize>()
+                + phase
+                    .non_mesh_items
+                    .values()
+                    .map(|n| n.entities.len())
                     .sum::<usize>();
         }
         batches
@@ -629,6 +628,11 @@ pub(super) fn collect_render_metrics(
                     .unbatchable_meshes
                     .values()
                     .map(|u| u.entities.len())
+                    .sum::<usize>()
+                + phase
+                    .non_mesh_items
+                    .values()
+                    .map(|n| n.entities.len())
                     .sum::<usize>();
         }
         (shadow_phases.len(), batches)

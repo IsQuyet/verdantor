@@ -791,7 +791,7 @@ struct WorldLifecycleParams<'w, 's> {
     shared_mat: Res<'w, SharedTerrainMaterial>,
     materials: ResMut<'w, Assets<TerrainMaterial>>,
     terrain_globals: Option<ResMut<'w, TerrainGlobals>>,
-    meshes: ResMut<'w, Assets<Mesh>>,
+    arena: Res<'w, renderer::arena::SharedTerrainArena>,
     streamer_host: NonSendMut<'w, StreamerHost>,
     fly_cam: Query<'w, 's, &'static mut Transform, With<FlyCamera>>,
     terrain_entities: Query<'w, 's, Entity, With<TerrainChunk>>,
@@ -1422,7 +1422,7 @@ fn teardown_session_state(lifecycle: &mut WorldLifecycleParams) {
 
     lifecycle.sync.clear_all(
         &mut lifecycle.commands,
-        &mut lifecycle.meshes,
+        &lifecycle.arena,
         &lifecycle.terrain_entities,
     );
     if let Some(lv) = lifecycle.light_volume.as_deref_mut() {

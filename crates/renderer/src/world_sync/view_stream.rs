@@ -13,10 +13,12 @@ use world::{
     world_worker_threads,
 };
 
+use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
+use crate::arena_render::TerrainChunkDraw;
 use crate::camera::{CameraState, FlyCamera, RenderScalePresenter, ViewConfig, should_rebase};
 use crate::config::scaled_3d_size;
 use crate::light_volume::LightVolumeState;
-use crate::material::{SharedTerrainMaterial, TerrainGlobals};
+use crate::material::TerrainGlobals;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 
 use super::gpu_cache::{PendingInstallItem, chunk_casts_shadow, lod_dist_sq};
@@ -107,13 +109,19 @@ fn orthonormal_camera_basis(
     Some((r, u, f))
 }
 
+#[derive(SystemParam)]
+pub(super) struct RebaseGlobals<'w> {
+    terrain_globals: Option<ResMut<'w, TerrainGlobals>>,
+    light_volume: Option<Res<'w, LightVolumeState>>,
+    arena: Res<'w, SharedTerrainArena>,
+}
+
 pub(super) fn rebase_world_origin(
     streamer_host: NonSend<StreamerHost>,
     mut state: ResMut<CameraState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
     mut chunks: Query<&mut Transform, (With<TerrainChunk>, Without<FlyCamera>)>,
-    mut terrain_globals: Option<ResMut<TerrainGlobals>>,
-    light_volume: Option<Res<LightVolumeState>>,
+    mut globals: RebaseGlobals,
     mut sync: ResMut<WorldSyncState>,
 ) {
     if streamer_host.streamer.is_none() {
@@ -135,11 +143,26 @@ pub(super) fn rebase_world_origin(
     for mut transform in &mut chunks {
         transform.translation -= shift;
     }
-    if let Some(globals) = terrain_globals.as_deref_mut() {
-        globals.set_world_offset(next_anchor);
-        if let Some(lv) = light_volume.as_deref() {
+    // 同步平移所有已安装及 GPU LRU 缓存槽位的局部坐标（保证浮动原点安全）。
+    globals.arena.with_bridge(|b| {
+        for chunk in sync.installed.values_mut() {
+            chunk.slot_gpu.translation_scale.x -= shift.x;
+            chunk.slot_gpu.translation_scale.y -= shift.y;
+            chunk.slot_gpu.translation_scale.z -= shift.z;
+            b.update_slot(chunk.slot_id, chunk.slot_gpu);
+        }
+        for entry in sync.gpu_lru.entries.values_mut() {
+            entry.chunk.slot_gpu.translation_scale.x -= shift.x;
+            entry.chunk.slot_gpu.translation_scale.y -= shift.y;
+            entry.chunk.slot_gpu.translation_scale.z -= shift.z;
+            b.update_slot(entry.chunk.slot_id, entry.chunk.slot_gpu);
+        }
+    });
+    if let Some(tg) = globals.terrain_globals.as_deref_mut() {
+        tg.set_world_offset(next_anchor);
+        if let Some(lv) = globals.light_volume.as_deref() {
             let params = lv.uniform_params(next_anchor);
-            globals.set_light_volume(params);
+            tg.set_light_volume(params);
             sync.last_light_vol_params = Some(params);
         }
     }
@@ -152,7 +175,6 @@ pub(super) struct StreamingEnv<'w, 's> {
     camera: Single<'w, 's, (&'static Transform, &'static Projection), With<FlyCamera>>,
     primary_window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     render_scale: Option<Res<'w, RenderScalePresenter>>,
-    shared_mat: Res<'w, SharedTerrainMaterial>,
     terrain_globals: Option<ResMut<'w, TerrainGlobals>>,
     light_volume: Option<ResMut<'w, LightVolumeState>>,
 }
@@ -160,7 +182,7 @@ pub(super) struct StreamingEnv<'w, 's> {
 pub(super) fn drive_world_streaming(
     mut commands: Commands,
     mut env: StreamingEnv,
-    mut meshes: ResMut<Assets<Mesh>>,
+    arena: Res<SharedTerrainArena>,
     mut streamer_host: NonSendMut<StreamerHost>,
     mut sync: ResMut<WorldSyncState>,
 ) {
@@ -263,7 +285,12 @@ pub(super) fn drive_world_streaming(
     }
     for ev in events.drain(..) {
         let light_t0 = profiling.then(Instant::now);
-        let is_light = sync.apply_stream_event(ev, &mut commands, env.light_volume.as_deref_mut());
+        let is_light = sync.apply_stream_event(
+            ev,
+            &mut commands,
+            Some(&arena),
+            env.light_volume.as_deref_mut(),
+        );
         if is_light && let Some(t0) = light_t0 {
             poll_light_ns = poll_light_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         }
@@ -346,13 +373,12 @@ pub(super) fn drive_world_streaming(
     }
     let after_pack_dispatch = profiling.then(Instant::now);
 
-    sync.flush_pending_despawns(&mut commands, &mut meshes, frame_start);
+    sync.flush_pending_despawns(&mut commands, &arena, frame_start);
     let after_flush_despawns = profiling.then(Instant::now);
 
     sync.install_ready_meshes(
         &mut commands,
-        &mut meshes,
-        &env.shared_mat,
+        &arena,
         env.camera_state.anchor,
         focus,
         frame_start,
@@ -678,11 +704,12 @@ impl WorldSyncState {
         &mut self,
         ev: WorldEvent,
         commands: &mut Commands,
+        arena: Option<&SharedTerrainArena>,
         light_volume: Option<&mut LightVolumeState>,
     ) -> bool {
         match ev {
             WorldEvent::LightUpdated(tile) => {
-                self.apply_light_tile_state(&tile, commands, light_volume);
+                self.apply_light_tile_state(&tile, commands, arena, light_volume);
                 true
             }
             WorldEvent::LightUnloaded(coord) => {
@@ -699,11 +726,12 @@ impl WorldSyncState {
         }
     }
 
-    /// 接收单块光照更新：同步至 GPU 3D 环形光照体，并按物理天光有无原位切换已安装 L0 实体的 `NotShadowCaster`。
+    /// 接收单块光照更新：同步至 GPU 3D 环形光照体，并按物理天光有无原位切换已安装 L0 槽位阴影标记与 `NotShadowCaster`。
     pub(crate) fn apply_light_tile_state(
         &mut self,
         tile: &LightChunkUpdate,
         commands: &mut Commands,
+        arena: Option<&SharedTerrainArena>,
         light_volume: Option<&mut LightVolumeState>,
     ) {
         self.l0_skylight.insert(tile.coord, tile.has_skylight);
@@ -715,7 +743,21 @@ impl WorldSyncState {
         if let Some(chunk) = self.installed.get_mut(&lod)
             && chunk.casts_shadow != casts_shadow
         {
+            if casts_shadow {
+                chunk.slot_gpu.flags |= TerrainSlotGpu::FLAG_CASTS_SHADOW;
+            } else {
+                chunk.slot_gpu.flags &= !TerrainSlotGpu::FLAG_CASTS_SHADOW;
+            }
+            if let Some(arena) = arena {
+                arena.with_bridge(|b| b.update_slot(chunk.slot_id, chunk.slot_gpu));
+            }
             let mut ent = commands.entity(chunk.entity);
+            ent.insert(TerrainChunkDraw::from_alloc(
+                chunk.slot_id,
+                chunk.alloc,
+                casts_shadow,
+                true,
+            ));
             if casts_shadow {
                 ent.remove::<NotShadowCaster>();
             } else {
