@@ -72,7 +72,7 @@ mod_module_files = "warn"
 
 ## 7. 基准门禁与分层验证
 
-涉及渲染、流式、光照、构网或编辑热路径的改动，先构建独立基准二进制 `verdantor-bench`（`cargo build --release -p bench`；需要 GPU Pass 时间戳时加 `--features bench/gpu-timing`），再按统一单进程多阶段运行器（`scripts/bench_runner.ps1`）执行硬件基准；**常规门禁一律使用显式默认画质配置（`100%` 渲染比例、`SMAA`、`2048m L0–L4 Medium`、`vsync off`、`max-fps off`），严禁通过降档画质替代常规门禁**：
+涉及渲染、流式、光照、构网或编辑热路径的改动，先构建独立基准二进制 `verdantor-bench`（`cargo build --release -p bench`；需要 GPU Pass 时间戳时加 `--features bench/gpu-timing`），再按统一单进程多阶段运行器（`scripts/bench_runner.ps1`，默认自动补传 `--pack <repo>/packs/core`，显式 `--pack` 优先）执行硬件基准；**常规门禁一律使用显式默认画质配置（`100%` 渲染比例、`SMAA`、`2048m L0–L4 Medium`、`vsync off`、`max-fps off`），严禁通过降档画质替代常规门禁**：
 
 1. **常规必跑门禁**：通过 `scripts/bench_runner.ps1` 执行目标套件（如 `-Suite render` / `-Suite full`），显式传入 `-ExpectedRes`、`-LodMax` 与画质参数（无边框全屏校验真实开箱体验，必要时对照 `1920x1080` 通用标尺）；编辑热路径需覆盖 `edit` 阶段以校验端到端 `< 16 ms`。
 2. **里程碑封版补跑**：执行全 8 阶段 `-Suite full`（含 `warmup` / `steady` / `straight` / `turnaround` / `root_jitter` / `explore` / `edit` / `persist`），按 `AGENTS.md` 铁律 5 核对有效性与完整账本，严禁以正确性通过代替整轮验收通过。

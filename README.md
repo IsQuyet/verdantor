@@ -82,6 +82,7 @@ cargo test --locked --workspace
 # 前台真机多阶段基准（构建独立 verdantor-bench，2K Borderless 全显式参数，PowerShell）
 cargo build --release -p bench
 # 如需采集 GPU Pass 时间戳：cargo build --release -p bench --features bench/gpu-timing
+# scripts/bench_runner.ps1 默认自动补传 --pack <repo>/packs/core（显式 --pack 优先）
 ./scripts/bench_runner.ps1 -Suite full -WarmupSecs 3.0 -SteadySecs 10.0 -ExpectedRes "2560x1440" -LodMax 4 -ExtraArgs @("--lod-quality","med","--render-scale","100","--aa","smaa","--vsync","off","--max-fps","off")
 ```
 
