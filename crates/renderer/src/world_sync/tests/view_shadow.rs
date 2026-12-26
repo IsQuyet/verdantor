@@ -286,6 +286,45 @@ fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
         Some([0.0, 0.0, 0.0]),
         "非有限 camera_forward 必须安全退化为全向零向量"
     );
+
+    // 5. 近天顶仰角（pitch = 1.54）水平旋转 yaw 90°：forward 仅偏 ~2.5°，但 camera_up 旋转近 90°，必须立即刷新视锥。
+    let pitch = 1.54_f32;
+    let (sp, cp) = pitch.sin_cos();
+    let fwd_yaw0 = [0.0, sp, -cp];
+    let up_yaw0 = [0.0, cp, sp];
+    let t_zenith = t1 + Duration::from_millis(200);
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        fwd_yaw0,
+        up_yaw0,
+        fov,
+        aspect,
+        720.0,
+        t_zenith,
+    );
+    let fwd_yaw90 = [cp, sp, 0.0];
+    let up_yaw90 = [-sp, cp, 0.0];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        fwd_yaw90,
+        up_yaw90,
+        fov,
+        aspect,
+        720.0,
+        t_zenith + Duration::from_millis(1),
+    );
+    let after_zenith = sync.last_view.expect("天顶转头后视图必须更新");
+    assert!(
+        (after_zenith.camera_up[0] - up_yaw90[0]).abs() < 1e-4,
+        "近天顶水平转头 90° 时必须由 camera_up 触发立即刷新: {:?}",
+        after_zenith.camera_up
+    );
 }
 
 #[test]
@@ -369,6 +408,7 @@ fn window_resize_and_render_scale_drive_real_viewport_height_and_aspect_ratio() 
     for (w, h, mode, scale) in [
         (2560, 1334, WindowMode::Windowed, RenderScale::Scale85),
         (3840, 2160, WindowMode::Windowed, RenderScale::Scale50),
+        (800, 300, WindowMode::Windowed, RenderScale::Scale50),
         (
             2560,
             1440,
@@ -424,7 +464,12 @@ fn window_resize_and_render_scale_drive_real_viewport_height_and_aspect_ratio() 
             .last_view
             .expect("view params present");
         assert_eq!(current_view.viewport_height_px, expected_size.1 as f32);
-        assert!((current_view.aspect_ratio - (w as f32 / h as f32)).abs() < 1e-4);
+        let expected_aspect = expected_size.0 as f32 / expected_size.1.max(1) as f32;
+        assert!(
+            (current_view.aspect_ratio - expected_aspect).abs() < 1e-4,
+            "aspect_ratio 应等于实际 3D 渲染宽高比 {expected_aspect}，实得 {}",
+            current_view.aspect_ratio
+        );
 
         let _ = tree.update(
             current_view,

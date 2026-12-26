@@ -420,7 +420,7 @@ pub(crate) type FastHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<
 #[derive(Debug, Clone, Copy)]
 struct LodFrustum {
     origin: [f32; 3],
-    planes: [[f32; 3]; 4],
+    planes: [[f32; 3]; 5],
     plane_count: u8,
     always_inside: bool,
 }
@@ -430,7 +430,7 @@ impl LodFrustum {
         if !view.camera_pos.iter().all(|v| v.is_finite()) {
             return Self {
                 origin: [0.0; 3],
-                planes: [[0.0; 3]; 4],
+                planes: [[0.0; 3]; 5],
                 plane_count: 0,
                 always_inside: true,
             };
@@ -438,7 +438,7 @@ impl LodFrustum {
         let Some(f) = normalize_finite3(view.camera_forward) else {
             return Self {
                 origin: view.camera_pos,
-                planes: [[0.0; 3]; 4],
+                planes: [[0.0; 3]; 5],
                 plane_count: 0,
                 always_inside: true,
             };
@@ -471,8 +471,11 @@ impl LodFrustum {
         let half_y = fov_y * 0.5;
         let half_x = (half_y.tan() * aspect).atan();
 
-        let mut planes = [[0.0; 3]; 4];
-        let mut plane_count = 0_u8;
+        let mut planes = [[0.0; 3]; 5];
+        // 第 5 个平面：相机前方半空间平面，严格剔除完全位于相机背后的 AABB，
+        // 即使双轴含护边后半角均 >= 85° 也绝不退化为全向。
+        planes[0] = f;
+        let mut plane_count = 1_u8;
 
         let guard_half_x = half_x + FRUSTUM_GUARD_ANGLE_RAD;
         if guard_half_x.is_finite() && guard_half_x < MAX_FRUSTUM_HALF_ANGLE_RAD {
@@ -512,7 +515,7 @@ impl LodFrustum {
             origin: view.camera_pos,
             planes,
             plane_count,
-            always_inside: plane_count == 0,
+            always_inside: false,
         }
     }
 
@@ -675,7 +678,7 @@ impl LodTree {
                                     self.remove_existing_subtree(
                                         LodCoord::new(max_lod, c),
                                         &mut prev_balance,
-                                        &mut diff.removed,
+                                        &mut diff,
                                     );
                                 }
                             }
@@ -695,7 +698,7 @@ impl LodTree {
                                     &mut diff,
                                 );
                             } else {
-                                self.insert_fresh_node(root, &mut ctx, Some(&mut diff.added));
+                                self.insert_fresh_node(root, &mut ctx, Some(&mut diff));
                             }
                         }
                     }
@@ -838,29 +841,32 @@ impl LodTree {
             }
             (false, true) => {
                 if self.desired.remove(&node) {
-                    diff.removed.push(node);
+                    diff_record_removed(diff, node);
                 }
                 self.split_nodes[level_idx].insert(node.coord);
                 for child in node.children() {
-                    self.insert_fresh_node(child, ctx, Some(&mut diff.added));
+                    self.insert_fresh_node(child, ctx, Some(diff));
                 }
             }
             (true, false) => {
-                if !prev_balance.is_empty()
+                let single_level_balance = !prev_balance.is_empty()
                     && prev_balance.contains(&node)
                     && !is_clean_uniform(node, ctx)
-                {
-                    for child in node.children() {
-                        self.update_existing_node(child, ctx, prev_balance, diff);
-                    }
+                    && !node
+                        .children()
+                        .iter()
+                        .any(|c| self.split_nodes[c.level as usize].contains(&c.coord));
+                if single_level_balance {
+                    // 单层 2:1 强拆节点留待 reconcile_2_to_1_balance 裁定；
+                    // 严禁对未主动细分的子节点运行自顶向下 SSE 细分，守住冷启动等价与 2:1 水密。
                 } else {
                     prev_balance.remove(&node);
                     self.split_nodes[level_idx].remove(&node.coord);
                     for child in node.children() {
-                        self.remove_existing_subtree(child, prev_balance, &mut diff.removed);
+                        self.remove_existing_subtree(child, prev_balance, diff);
                     }
                     if self.desired.insert(node) {
-                        diff.added.push(node);
+                        diff_record_added(diff, node);
                     }
                 }
             }
@@ -910,6 +916,20 @@ impl LodTree {
                             }
                             if level >= 3 {
                                 cascade_down.push(nb);
+                            }
+                            if level < max_lod {
+                                let mut anc = nb.parent();
+                                loop {
+                                    if !prev_balance.is_empty() && prev_balance.remove(&anc) {
+                                        self.balance_forced.insert(anc);
+                                        if anc.level < max_lod {
+                                            cascade_up.push(anc);
+                                            anc = anc.parent();
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
                             }
                         }
                     } else if !prev_balance.is_empty()
@@ -970,6 +990,20 @@ impl LodTree {
                             }
                             if next_level >= 3 {
                                 cascade_down.push(nb);
+                            }
+                            if next_level < max_lod {
+                                let mut anc = nb.parent();
+                                loop {
+                                    if !prev_balance.is_empty() && prev_balance.remove(&anc) {
+                                        self.balance_forced.insert(anc);
+                                        if anc.level < max_lod {
+                                            cascade_up.push(anc);
+                                            anc = anc.parent();
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
                             }
                         }
                     } else if !prev_balance.is_empty()
@@ -1079,25 +1113,25 @@ impl LodTree {
         &mut self,
         node: LodCoord,
         ctx: &mut EvalContext<F>,
-        mut added: Option<&mut Vec<LodCoord>>,
+        mut diff: Option<&mut LodCutDiff>,
     ) {
         if node.level == 0 {
             self.desired.insert(node);
             self.desired_l0.insert(node.coord);
-            if let Some(out) = added.as_deref_mut() {
-                out.push(node);
+            if let Some(out) = diff.as_deref_mut() {
+                diff_record_added(out, node);
             }
             return;
         }
         if node_should_split(node, ctx) {
             self.split_nodes[node.level as usize].insert(node.coord);
             for child in node.children() {
-                self.insert_fresh_node(child, ctx, added.as_deref_mut());
+                self.insert_fresh_node(child, ctx, diff.as_deref_mut());
             }
         } else {
             self.desired.insert(node);
-            if let Some(out) = added {
-                out.push(node);
+            if let Some(out) = diff {
+                diff_record_added(out, node);
             }
         }
     }
@@ -1106,19 +1140,19 @@ impl LodTree {
         &mut self,
         node: LodCoord,
         prev_balance: &mut FastHashSet<LodCoord>,
-        removed: &mut Vec<LodCoord>,
+        diff: &mut LodCutDiff,
     ) {
         self.balance_forced.remove(&node);
         prev_balance.remove(&node);
         if node.level > 0 && self.split_nodes[node.level as usize].remove(&node.coord) {
             for child in node.children() {
-                self.remove_existing_subtree(child, prev_balance, removed);
+                self.remove_existing_subtree(child, prev_balance, diff);
             }
         } else if self.desired.remove(&node) {
             if node.level == 0 {
                 self.desired_l0.remove(&node.coord);
             }
-            removed.push(node);
+            diff_record_removed(diff, node);
         }
     }
 

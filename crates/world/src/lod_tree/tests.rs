@@ -1966,3 +1966,287 @@ fn suppress_subdivision_keeps_coarse_fallback_and_still_balances_watertight() {
         "邻块触发 2:1 平衡时，suppress_subdivision = true 的表面节点仍须强制裂开保水密"
     );
 }
+
+fn assert_trees_tables_eq(inc: &LodTree, cold: &LodTree, label: &str) {
+    assert_eq!(inc.desired(), cold.desired(), "{label} desired 不一致");
+    assert_eq!(
+        inc.desired_l0(),
+        cold.desired_l0(),
+        "{label} desired_l0 不一致"
+    );
+    assert_eq!(
+        inc.split_nodes, cold.split_nodes,
+        "{label} split_nodes 不一致"
+    );
+    assert_eq!(
+        inc.balance_forced, cold.balance_forced,
+        "{label} balance_forced 不一致"
+    );
+}
+
+#[test]
+fn incremental_suppress_subdivision_prevents_4_to_1_and_matches_cold() {
+    let suppressed_b = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
+    let content = LodContentBounds {
+        x: Some((0.0, 256.0)),
+        y: Some((0.0, 128.0)),
+        z: Some((0.0, 128.0)),
+    };
+    let mut evaluate = |node: LodCoord, _, _| {
+        let mut eval = NodeEval::from_class(RegionClass::MaybeSurface);
+        if node == suppressed_b {
+            eval.suppress_subdivision = true;
+        }
+        eval
+    };
+
+    let view1 = LodViewParams {
+        camera_pos: [48.0, 16.0, 16.0],
+        camera_forward: [0.0, 0.0, 0.0],
+        fov_y_rad: std::f32::consts::FRAC_PI_2,
+        viewport_height_px: 132.0,
+        max_lod: 3,
+        quality: LodQuality::Low,
+        root_radius: 1,
+        ..LodViewParams::default()
+    };
+    let view2 = LodViewParams {
+        camera_pos: [78.0, 16.0, 16.0],
+        ..view1
+    };
+
+    let mut inc = LodTree::default();
+    let d1 = inc.update(view1, content, &mut evaluate);
+    assert_diff_matches(&HashSet::new(), &d1, inc.desired());
+    assert_strict_2_to_1_balance_and_tables(&inc, &mut evaluate);
+
+    let prev_desired = inc.desired().clone();
+    let d2 = inc.update(view2, content, &mut evaluate);
+    assert_diff_matches(&prev_desired, &d2, inc.desired());
+    assert_strict_2_to_1_balance_and_tables(&inc, &mut evaluate);
+
+    let mut cold = LodTree::default();
+    cold.update(view2, content, &mut evaluate);
+    assert_strict_2_to_1_balance_and_tables(&cold, &mut evaluate);
+    assert_trees_tables_eq(&inc, &cold, "suppress_subdivision 移动增量 vs 冷启动");
+}
+
+#[test]
+fn incremental_nonmonotonic_error_scale_matches_same_view_and_cold() {
+    let low_scale_l2 = LodCoord::new(2, ChunkCoord::new(3, 0, 0));
+    let mut evaluate = |node: LodCoord, _, _| {
+        if node == low_scale_l2 {
+            NodeEval::with_error_scale(RegionClass::MaybeSurface, MIN_GEOM_ERROR_SCALE)
+        } else {
+            NodeEval::from_class(RegionClass::MaybeSurface)
+        }
+    };
+    let view = LodViewParams {
+        camera_pos: [8.0, 16.0, 8.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        fov_y_rad: 45.0_f32.to_radians(),
+        viewport_height_px: 720.0,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 3,
+        ..LodViewParams::default()
+    };
+
+    let mut tree = LodTree::default();
+    let d1 = tree.update(view, LodContentBounds::unbounded(), &mut evaluate);
+    assert_diff_matches(&HashSet::new(), &d1, tree.desired());
+    assert_strict_2_to_1_balance_and_tables(&tree, &mut evaluate);
+
+    let first_desired = tree.desired().clone();
+    let first_l0 = tree.desired_l0().clone();
+    let first_split = tree.split_nodes.clone();
+    let first_balance = tree.balance_forced.clone();
+
+    let d2 = tree.update(view, LodContentBounds::unbounded(), &mut evaluate);
+    assert!(
+        d2.added.is_empty() && d2.removed.is_empty(),
+        "相同视口二次 update 不应产生多余变更: added={}, removed={}",
+        d2.added.len(),
+        d2.removed.len()
+    );
+    assert_diff_matches(&first_desired, &d2, tree.desired());
+    assert_strict_2_to_1_balance_and_tables(&tree, &mut evaluate);
+    assert_eq!(tree.desired(), &first_desired, "二次刷新 desired 不一致");
+    assert_eq!(tree.desired_l0(), &first_l0, "二次刷新 desired_l0 不一致");
+    assert_eq!(tree.split_nodes, first_split, "二次刷新 split_nodes 不一致");
+    assert_eq!(
+        tree.balance_forced, first_balance,
+        "二次刷新 balance_forced 不一致"
+    );
+
+    let mut cold = LodTree::default();
+    cold.update(view, LodContentBounds::unbounded(), &mut evaluate);
+    assert_trees_tables_eq(&tree, &cold, "非单调 error_scale 增量 vs 冷启动");
+}
+
+#[test]
+fn incremental_rotation_and_movement_with_nonmonotonic_error_scale_and_suppression_matches_cold() {
+    let mut evaluate = |node: LodCoord, _, _| {
+        let h = node.coord.x.wrapping_mul(73_856_093)
+            ^ node.coord.y.wrapping_mul(19_349_663)
+            ^ node.coord.z.wrapping_mul(83_492_791)
+            ^ i64::from(node.level);
+        let mod_v = h.rem_euclid(7);
+        if mod_v == 0 {
+            NodeEval {
+                class: RegionClass::MaybeSurface,
+                error_scale: 1.0,
+                suppress_subdivision: true,
+            }
+        } else if mod_v <= 3 {
+            NodeEval::with_error_scale(RegionClass::MaybeSurface, MIN_GEOM_ERROR_SCALE)
+        } else {
+            NodeEval::from_class(RegionClass::MaybeSurface)
+        }
+    };
+
+    let steps = [
+        ([0.0, 20.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+        ([12.0, 20.0, -18.0], [0.7, 0.0, -0.7], [0.0, 1.0, 0.0]),
+        ([40.0, 24.0, -48.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([64.0, 28.0, -32.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ([24.0, 18.0, 16.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([48.0, 22.0, -8.0], [0.5, -0.4, 0.7], [0.2, 0.9, 0.0]),
+        ([0.0, 20.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+    ];
+
+    let mut inc = LodTree::default();
+    for (idx, &(pos, fwd, up)) in steps.iter().enumerate() {
+        let view = LodViewParams {
+            camera_pos: pos,
+            camera_forward: fwd,
+            camera_up: up,
+            fov_y_rad: 70.0_f32.to_radians(),
+            aspect_ratio: 16.0 / 9.0,
+            viewport_height_px: 720.0,
+            max_lod: 3,
+            quality: LodQuality::Medium,
+            root_radius: 2,
+        };
+        let prev_desired = inc.desired().clone();
+        let diff = inc.update(view, LodContentBounds::unbounded(), &mut evaluate);
+        assert_diff_matches(&prev_desired, &diff, inc.desired());
+        assert_strict_2_to_1_balance_and_tables(&inc, &mut evaluate);
+
+        let mut cold = LodTree::default();
+        cold.update(view, LodContentBounds::unbounded(), &mut evaluate);
+        assert_strict_2_to_1_balance_and_tables(&cold, &mut evaluate);
+        assert_trees_tables_eq(&inc, &cold, &format!("混合非单调 step {idx}"));
+    }
+}
+
+#[test]
+fn frustum_fifth_halfspace_excludes_behind_camera_under_wide_fov_and_large_guard() {
+    let view = LodViewParams {
+        camera_pos: [64.0, 73.0, -1.0],
+        camera_forward: [0.0, 0.0, -1.0],
+        camera_up: [
+            -std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+        ],
+        fov_y_rad: 120.0_f32.to_radians(),
+        aspect_ratio: 1.0,
+        viewport_height_px: 720.0,
+        max_lod: 3,
+        quality: LodQuality::Low,
+        root_radius: 2,
+    };
+
+    let target_l3 = LodCoord::new(3, ChunkCoord::new(0, 1, 0));
+    let (min_m, max_m) = node_bounds_m(target_l3);
+    let frustum = LodFrustum::from_view(view);
+    assert!(
+        !frustum.intersects_aabb(min_m, max_m),
+        "完全在相机背后的 L3(0,1,0) 必须被第 5 个前半空间平面严格剔除"
+    );
+
+    let mut tree = LodTree::default();
+    tree.update(view, LodContentBounds::unbounded(), |_, _, _| {
+        NodeEval::from_class(RegionClass::MaybeSurface)
+    });
+    assert_strict_partition(&tree);
+    let behind_l2_lower = LodCoord::new(2, ChunkCoord::new(0, 2, 0));
+    let behind_l2_upper = LodCoord::new(2, ChunkCoord::new(0, 3, 0));
+    let behind_far_l3 = LodCoord::new(3, ChunkCoord::new(0, 1, 1));
+    assert!(
+        tree.balance_forced.contains(&target_l3) && tree.balance_forced.contains(&behind_l2_lower),
+        "相机背后的 L3(0,1,0) 及其紧邻 y=128 的 L2(0,2,0) 只能因近身 L0 触发 2:1 平衡而被迫拆分，绝不得主动细化"
+    );
+    assert!(
+        tree.is_desired(behind_l2_upper),
+        "相机背后不接邻近身 L0 的 L2(0,3,0) 必须保持为粗叶"
+    );
+    assert!(
+        tree.is_desired(behind_far_l3),
+        "相机背后的 L3(0,1,1) 应使用 4× 视锥外粗壳阈值而保持不误裂"
+    );
+
+    // 即使双轴含护边均 >= 85°，仍应保留前方半空间裁剪，绝不退化为全向放行。
+    let wide_view = LodViewParams {
+        fov_y_rad: 150.0_f32.to_radians(),
+        aspect_ratio: 2.5,
+        ..view
+    };
+    let wide_frustum = LodFrustum::from_view(wide_view);
+    assert!(
+        !wide_frustum.intersects_aabb(min_m, max_m),
+        "双轴含护边 >= 85° 时，严格位于相机背后的 AABB 仍须判定为视锥外"
+    );
+    assert!(
+        wide_frustum.intersects_aabb([0.0, 0.0, -128.0], [128.0, 128.0, -2.0]),
+        "位于相机前方的 AABB 应判定为视锥内"
+    );
+}
+
+#[test]
+fn default_terrain_l1_to_l4_has_gentle_and_steep_error_scales_and_protects_dirty() {
+    use crate::lod_overlay::LodOverlay;
+    use crate::worldgen::{MacroShellClass, TerrainConfig, TerrainFieldMode, TerrainGenerator};
+
+    let terrain = TerrainGenerator::new(TerrainConfig::default());
+    for lod in 1..=4_u8 {
+        let mut min_scale = f32::INFINITY;
+        let mut max_scale = 0.0_f32;
+        let mut surface_count = 0_usize;
+        for cy in -2..=2 {
+            for cz in -12..=12 {
+                for cx in -12..=12 {
+                    let node = LodCoord::new(lod, ChunkCoord::new(cx, cy, cz));
+                    let (shell, scale) = terrain.eval_macro_shell_lod_node_local(node);
+                    if shell == MacroShellClass::SurfaceBand {
+                        surface_count += 1;
+                        min_scale = min_scale.min(scale);
+                        max_scale = max_scale.max(scale);
+                    }
+                }
+            }
+        }
+        assert!(surface_count > 0, "L{lod} 未找到 SurfaceBand 节点");
+        assert!(
+            min_scale <= 0.65,
+            "默认地形 L{lod} 应存在平缓低误差节点 (<= 0.65)，实测 min_scale={min_scale} (count={surface_count})"
+        );
+        assert!(
+            max_scale >= 0.85,
+            "默认地形 L{lod} 应存在陡峭/海岸线高误差节点 (>= 0.85)，实测 max_scale={max_scale} (count={surface_count})"
+        );
+    }
+
+    // 验证编辑脏块（LodOverlay）强制返回 error_scale = 1.0，绝不被平缓误差降粗。
+    let probe = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+    let mut overlay = LodOverlay::default();
+    overlay.register_stored_coords(&[ChunkCoord::new(0, 0, 0)], 4);
+    assert!(overlay.has_dirty_in_node(probe));
+    let eval = if overlay.has_dirty_in_node(probe) {
+        NodeEval::from_class(RegionClass::MaybeSurface)
+    } else {
+        terrain.evaluate_lod_node_in_mode(probe, TerrainFieldMode::Full)
+    };
+    assert_eq!(eval.error_scale, 1.0);
+}

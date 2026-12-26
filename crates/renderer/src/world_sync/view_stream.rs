@@ -164,11 +164,10 @@ pub(super) fn drive_world_streaming(
         Ok(win) if win.physical_width() > 0 && win.physical_height() > 0 => {
             let phys_w = win.physical_width();
             let phys_h = win.physical_height();
-            let aspect = phys_w as f32 / phys_h as f32;
-            let height_px = env.render_scale.as_deref().map_or(phys_h as f32, |p| {
-                scaled_3d_size((phys_w, phys_h), p.scale).1 as f32
+            let (w3d, h3d) = env.render_scale.as_deref().map_or((phys_w, phys_h), |p| {
+                scaled_3d_size((phys_w, phys_h), p.scale)
             });
-            (aspect, height_px)
+            (w3d as f32 / h3d.max(1) as f32, h3d as f32)
         }
         _ => (DEFAULT_ASPECT_RATIO, DEFAULT_SSE_VIEWPORT_HEIGHT_PX),
     };
@@ -463,18 +462,24 @@ impl WorldSyncState {
             || self.last_focus.is_none();
 
         // 真实视口 SSE + 视锥外粗壳视图刷新门控：
-        // - 配置 / 投影 / 宽高比（> 0.02）/ 视口高度（> 4px）/ 瞬移（>= 16m）/ 猛转（>= 45°）立即生效；
+        // - 配置 / 投影 / 宽高比（> 1e-3）/ 视口高度（> 4px）/ 瞬移（>= 16m）/ 猛转（>= 45°）立即生效；
         // - 微小瞄准晃动（< 8°）且位移（< 1.5m）零开销跳过；
         // - 常规连续移动（>= 1.5m）或常规转头（>= 8°）按最小间隔 >= 33ms（~30Hz）合并节流。
         let should_update = if let Some(prev) = self.last_view {
             let move_dist_sq = pos_dist_sq(prev.camera_pos, camera_pos);
             let prev_fwd_norm = normalize_finite_vec3(prev.camera_forward);
+            let prev_up_norm = normalize_finite_vec3(prev.camera_up).unwrap_or([0.0, 1.0, 0.0]);
             let (big_turn, regular_turn) = match (prev_fwd_norm, cur_fwd_norm) {
                 (Some(p), Some(c)) => {
-                    let rot_dot = (p[0] * c[0] + p[1] * c[1] + p[2] * c[2]).clamp(-1.0, 1.0);
+                    let fwd_dot = (p[0] * c[0] + p[1] * c[1] + p[2] * c[2]).clamp(-1.0, 1.0);
+                    let up_dot = (prev_up_norm[0] * sanitized_up[0]
+                        + prev_up_norm[1] * sanitized_up[1]
+                        + prev_up_norm[2] * sanitized_up[2])
+                        .clamp(-1.0, 1.0);
+                    let rot_dot = fwd_dot.min(up_dot);
                     (
-                        rot_dot < std::f32::consts::FRAC_1_SQRT_2,
-                        rot_dot < 8.0_f32.to_radians().cos(),
+                        rot_dot <= std::f32::consts::FRAC_1_SQRT_2,
+                        rot_dot <= 8.0_f32.to_radians().cos(),
                     )
                 }
                 (None, None) => (false, false),
@@ -484,7 +489,7 @@ impl WorldSyncState {
                 || (lod_max == 0 && self.last_focus != Some(focus))
                 || prev.root_radius != radius_chunks
                 || (prev.fov_y_rad - fov_y_rad).abs() > 1e-3
-                || (prev.aspect_ratio - aspect_ratio).abs() > 0.02
+                || (prev.aspect_ratio - aspect_ratio).abs() > 1e-3
                 || (prev.viewport_height_px - viewport_height_px).abs() > 4.0
                 || move_dist_sq >= VIEW_SYNC_TELEPORT_DIST_SQ
                 || big_turn;
