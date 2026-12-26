@@ -58,7 +58,7 @@ public static class StubBench {
             } else if (a == "--bench-max-throughput") {
                 // valid boolean flag
             } else {
-                // Reject any combined --flag=value or unknown flag (mirrors main.rs space-separated CLI parser).
+                // Reject any combined --flag=value or unknown flag (mirrors verdantor-bench space-separated CLI parser).
                 Console.Error.WriteLine("stub rejected malformed or unexpected arg: " + a);
                 return 12;
             }
@@ -95,7 +95,7 @@ public static class StubBench {
 }
 "@
 
-$stubExe = Join-Path $tempRoot "stub_verdantor.exe"
+$stubExe = Join-Path $tempRoot "stub_verdantor_bench.exe"
 $passed = 0
 $failed = 0
 
@@ -523,6 +523,12 @@ index = 0
     # --- Group E: Outer wall-clock hang killer ---
     $r = Invoke-Runner @("-Suite", "render", "-TimeoutSecs", "1", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_MODE = "hang" }
     Assert-Case "kills hung child process at outer timeout (exit 124)" ($r.ExitCode -eq 124 -and $r.StdErr -match "hung past outer wall-clock timeout") "exit=$($r.ExitCode) err=$($r.StdErr)"
+
+    # --- Group F: Default binary resolves to release/verdantor-bench.exe ---
+    $emptyTarget = Join-Path $tempRoot "empty_target"
+    New-Item -ItemType Directory -Path $emptyTarget -Force | Out-Null
+    $r = Invoke-Runner @("-Suite", "render", "-OutDir", $outDir) @{ CARGO_TARGET_DIR = $emptyTarget }
+    Assert-Case "default binary lookup targets release/verdantor-bench.exe" ($r.ExitCode -eq 2 -and $r.StdErr -match "verdantor-bench\.exe") "exit=$($r.ExitCode) err=$($r.StdErr)"
 
     Write-Host "Summary: $passed passed, $failed failed"
     if ($failed -gt 0) {

@@ -32,7 +32,8 @@ mod_module_files = "warn"
 
 - **默认不拆 Crate**：留在现有 crate 内部用模块划分。只有在出现**第二个真实消费者**、**独立可执行边界**或**明确的编译与隔离收益**时才拆新 crate，不以机械数字上限替代真实边界判断。
 - **模块布局**：采用 Rust 2018+ 现代布局——单文件模块直接 `foo.rs`，演进为多文件模块时保持入口 `foo.rs` 并新建同名目录 `foo/*.rs`（由 workspace lint `mod_module_files = "warn"` 统一强制，不使用 `foo/mod.rs`）。`lib.rs` / 入口 `foo.rs` 保持简洁清晰，允许放置少量 `const`、`type`、`macro_rules!` 或短小入口函数——绝不为了迎合行数上限或入口洁癖机械拆分碎文件。
-- **二进制 Crate 形态**：包含核心应用逻辑的二进制 crate（如 `client`）采用标准 `src/lib.rs` + 薄 `src/main.rs` 结构，使全部 crate 共享一致的库边界与集成测试入口。
+- **当前 Workspace 成员（6 个 Crate）**：`voxel`、`mesher`、`world`（纯 Rust 核心）、`renderer`（独立渲染与流式网格同步库）、`client`（玩家端 `verdantor`）、`bench`（独立基准端 `verdantor-bench`，零依赖 `client`）。
+- **二进制 Crate 形态**：包含核心应用逻辑的二进制 crate（如 `client`、`bench`）采用标准 `src/lib.rs` + 薄 `src/main.rs` 结构，使全部 crate 共享一致的库边界与集成测试入口。
 - **可见性收敛**：对外只公开当前真实需要的最小接口，跨模块协作默认 `pub(crate)`。
 - **无强制样板文件**：不要求每个 crate 标配 `error.rs`、`limits.rs`、`identity.rs`。
 
@@ -71,9 +72,9 @@ mod_module_files = "warn"
 
 ## 7. 基准门禁与分层验证
 
-涉及渲染、流式、光照、构网或编辑热路径的改动，按统一单进程多阶段运行器（`scripts/bench_runner.ps1`）执行硬件基准；**常规门禁一律使用显式默认画质配置（`100%` 渲染比例、`SMAA`、`2048m L0–L4 Medium`、`vsync off`、`max-fps off`），严禁通过降档画质替代常规门禁**：
+涉及渲染、流式、光照、构网或编辑热路径的改动，先构建独立基准二进制 `verdantor-bench`（`cargo build --release -p bench`；需要 GPU Pass 时间戳时加 `--features bench/gpu-timing`），再按统一单进程多阶段运行器（`scripts/bench_runner.ps1`）执行硬件基准；**常规门禁一律使用显式默认画质配置（`100%` 渲染比例、`SMAA`、`2048m L0–L4 Medium`、`vsync off`、`max-fps off`），严禁通过降档画质替代常规门禁**：
 
 1. **常规必跑门禁**：通过 `scripts/bench_runner.ps1` 执行目标套件（如 `-Suite render` / `-Suite full`），显式传入 `-ExpectedRes`、`-LodMax` 与画质参数（无边框全屏校验真实开箱体验，必要时对照 `1920x1080` 通用标尺）；编辑热路径需覆盖 `edit` 阶段以校验端到端 `< 16 ms`。
 2. **里程碑封版补跑**：执行全 8 阶段 `-Suite full`（含 `warmup` / `steady` / `straight` / `turnaround` / `root_jitter` / `explore` / `edit` / `persist`），按 `AGENTS.md` 铁律 5 核对有效性与完整账本，严禁以正确性通过代替整轮验收通过。
-3. **按需专项排查（非门禁）**：`--features gpu-timing`、`--aa`、`--render-scale` 或 `cargo run --release -p world --example bench_world`，仅在触及对应模块或定向归因瓶颈时作为控制变量使用。
+3. **按需专项排查（非门禁）**：`--features bench/gpu-timing`、`--aa`、`--render-scale` 或 `cargo run --release -p world --example bench_world`，仅在触及对应模块或定向归因瓶颈时作为控制变量使用。
 4. **防抖动纪律**：`--release` 编译完成后先冷却 `5s` 再启动基准，且前台基准期间冻结全部后台编译/并发任务；若命中分辨率失配、窗口失焦或严重掉帧失效标记，直接判 `valid = false`（仅可作观测归因，不可作验收通过）。

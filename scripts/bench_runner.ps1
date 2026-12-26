@@ -253,7 +253,7 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
         if ($parsedVal -gt $explicitInnerTimeoutSecs) {
             $explicitInnerTimeoutSecs = $parsedVal
         }
-        # Normalize both --bench-timeout-secs=<val> and --bench-timeout-secs <val> into two tokens matching main.rs parser.
+        # Normalize both --bench-timeout-secs=<val> and --bench-timeout-secs <val> into two tokens matching verdantor-bench CLI parser.
         $normalizedExtraArgs.Add("--bench-timeout-secs")
         $normalizedExtraArgs.Add($rawVal)
     } elseif ([string]::Equals($trimmed, "--pack", [System.StringComparison]::Ordinal) -or
@@ -355,7 +355,7 @@ if (-not $hasTimeoutParam) {
 
 if ([string]::IsNullOrWhiteSpace($Binary)) {
     $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
-    $Binary = Join-Path $targetDir "release/verdantor.exe"
+    $Binary = Join-Path $targetDir "release/verdantor-bench.exe"
 }
 
 if (-not (Test-Path $Binary)) {

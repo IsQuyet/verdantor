@@ -1833,7 +1833,7 @@ if ($isReplayMode) {
     # Live execution mode via scripts/bench_runner.ps1 (ISQ-69 multi-stage single-process runner)
     if ([string]::IsNullOrWhiteSpace($BinaryA)) {
         $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
-        $BinaryA = Join-Path $targetDir "release/verdantor.exe"
+        $BinaryA = Join-Path $targetDir "release/verdantor-bench.exe"
     }
     if (-not (Test-Path $BinaryA)) {
         Write-ErrLine "BinaryA not found: $BinaryA"
