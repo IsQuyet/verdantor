@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use bevy::app::{TaskPoolOptions, TaskPoolThreadAssignmentPolicy};
 use bevy::render::view::Msaa;
 use world::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use world::{ThreadBudget, parse_seed_input, toml};
+use world::{LodQuality, ThreadBudget, parse_seed_input, toml};
 
 pub const MIN_WINDOW_WIDTH: u32 = 320;
 pub const MAX_WINDOW_WIDTH: u32 = 7680;
@@ -143,18 +143,12 @@ impl<'de> Deserialize<'de> for RenderScale {
             }
 
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                if !v.is_finite() {
+                if !v.is_finite() || v.fract() != 0.0 || !(0.0..=255.0).contains(&v) {
                     return Err(E::custom(format!(
                         "render_scale 值 '{v}' 无效（仅支持 50、75、85 或 100）"
                     )));
                 }
-                let rounded = v.round();
-                if (v - rounded).abs() > 1e-4 || !(0.0..=255.0).contains(&rounded) {
-                    return Err(E::custom(format!(
-                        "render_scale 值 '{v}' 无效（仅支持 50、75、85 或 100）"
-                    )));
-                }
-                RenderScale::from_percent_exact(rounded as u8).ok_or_else(|| {
+                RenderScale::from_percent_exact(v as u8).ok_or_else(|| {
                     E::custom(format!(
                         "render_scale 值 '{v}' 无效（仅支持 50、75、85 或 100）"
                     ))
@@ -192,7 +186,7 @@ pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
 }
 
 /// 3D 抗锯齿模式（`Off` / `SMAA High` / `TAA + RCAS (0.6)` / `MSAA 2x` / `MSAA 4x`，默认 `SMAA High`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(crate = "world::serde")]
 pub enum AntiAliasing {
     #[serde(rename = "off")]
@@ -202,10 +196,17 @@ pub enum AntiAliasing {
     Smaa,
     #[serde(rename = "taa")]
     Taa,
-    #[serde(rename = "msaa_2x", alias = "msaa2x", alias = "2x")]
+    #[serde(rename = "msaa_2x")]
     Msaa2x,
-    #[serde(rename = "msaa_4x", alias = "msaa4x", alias = "4x")]
+    #[serde(rename = "msaa_4x")]
     Msaa4x,
+}
+
+impl<'de> Deserialize<'de> for AntiAliasing {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        parse_anti_aliasing_str(&raw).map_err(de::Error::custom)
+    }
 }
 
 impl AntiAliasing {
@@ -256,8 +257,8 @@ impl AntiAliasing {
     }
 }
 
-/// 解析 CLI `--aa <off|smaa|taa|2x|4x>` 参数（大小写不敏感，兼容 `msaa2x`/`msaa_2x`/`msaa4x`/`msaa_4x`）。
-pub fn parse_anti_aliasing_arg(raw: &str) -> Result<AntiAliasing, String> {
+/// 唯一权威的 `anti_aliasing` 字符串解析与校验函数（大小写不敏感，CLI `--aa` 与 `settings.toml` 共用）。
+pub fn parse_anti_aliasing_str(raw: &str) -> Result<AntiAliasing, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" => Ok(AntiAliasing::Off),
         "smaa" => Ok(AntiAliasing::Smaa),
@@ -265,9 +266,31 @@ pub fn parse_anti_aliasing_arg(raw: &str) -> Result<AntiAliasing, String> {
         "2x" | "msaa2x" | "msaa_2x" => Ok(AntiAliasing::Msaa2x),
         "4x" | "msaa4x" | "msaa_4x" => Ok(AntiAliasing::Msaa4x),
         _ => Err(format!(
-            "--aa 参数 '{raw}' 无效（仅支持 off、smaa、taa、2x 或 4x）"
+            "anti_aliasing 参数 '{raw}' 无效（仅支持 off、smaa、taa、2x 或 4x）"
         )),
     }
+}
+
+/// 解析 CLI `--aa <off|smaa|taa|2x|4x>` 参数（与 `settings.toml` 复用同一校验口径）。
+pub fn parse_anti_aliasing_arg(raw: &str) -> Result<AntiAliasing, String> {
+    parse_anti_aliasing_str(raw).map_err(|err| format!("--aa: {err}"))
+}
+
+/// 唯一权威的 `lod_quality` 字符串解析与校验函数（大小写不敏感，CLI `--lod-quality` 与 `settings.toml` 共用）。
+pub fn parse_lod_quality_str(raw: &str) -> Result<LodQuality, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Ok(LodQuality::Low),
+        "med" | "medium" => Ok(LodQuality::Medium),
+        "high" => Ok(LodQuality::High),
+        _ => Err(format!(
+            "lod_quality 参数 '{raw}' 无效（应为 low / med / medium / high）"
+        )),
+    }
+}
+
+/// 解析 CLI `--lod-quality <low|med|high>` 参数（与 `settings.toml` 复用同一校验口径）。
+pub fn parse_lod_quality_arg(raw: &str) -> Result<LodQuality, String> {
+    parse_lod_quality_str(raw).map_err(|err| format!("--lod-quality: {err}"))
 }
 
 /// 计算实际 3D 内部渲染像素尺寸（缩放挡位 `< 100%` 时对齐偶数像素并保底 `>= 320x240`）。
@@ -458,6 +481,26 @@ pub fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
     parse_max_fps_str(raw).map_err(|err| format!("--max-fps: {err}"))
 }
 
+/// 唯一权威的窗口宽度范围校验函数（CLI `--resolution` 与 `settings.toml` 共用）。
+pub fn validate_window_width(width: u32) -> Result<u32, String> {
+    if !(MIN_WINDOW_WIDTH..=MAX_WINDOW_WIDTH).contains(&width) {
+        return Err(format!(
+            "window_width 值 '{width}' 超出范围（要求 {MIN_WINDOW_WIDTH}..={MAX_WINDOW_WIDTH}）"
+        ));
+    }
+    Ok(width)
+}
+
+/// 唯一权威的窗口高度范围校验函数（CLI `--resolution` 与 `settings.toml` 共用）。
+pub fn validate_window_height(height: u32) -> Result<u32, String> {
+    if !(MIN_WINDOW_HEIGHT..=MAX_WINDOW_HEIGHT).contains(&height) {
+        return Err(format!(
+            "window_height 值 '{height}' 超出范围（要求 {MIN_WINDOW_HEIGHT}..={MAX_WINDOW_HEIGHT}）"
+        ));
+    }
+    Ok(height)
+}
+
 /// 解析 CLI `--resolution <WxH>` 参数（支持大小写 `x`/`X` 并校验物理像素范围）。
 pub fn parse_resolution_arg(raw: &str) -> Result<(u32, u32), String> {
     let trimmed = raw.trim();
@@ -481,13 +524,8 @@ pub fn parse_resolution_arg(raw: &str) -> Result<(u32, u32), String> {
     let height: u32 = h_str
         .parse()
         .map_err(|e| format!("--resolution 高度 '{h_str}' 无效: {e}"))?;
-    if !(MIN_WINDOW_WIDTH..=MAX_WINDOW_WIDTH).contains(&width)
-        || !(MIN_WINDOW_HEIGHT..=MAX_WINDOW_HEIGHT).contains(&height)
-    {
-        return Err(format!(
-            "--resolution '{raw}' 超出范围（要求宽度 {MIN_WINDOW_WIDTH}..={MAX_WINDOW_WIDTH}，高度 {MIN_WINDOW_HEIGHT}..={MAX_WINDOW_HEIGHT}）"
-        ));
-    }
+    validate_window_width(width).map_err(|err| format!("--resolution '{raw}': {err}"))?;
+    validate_window_height(height).map_err(|err| format!("--resolution '{raw}': {err}"))?;
     Ok((width, height))
 }
 

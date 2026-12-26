@@ -27,7 +27,8 @@ use renderer::camera::{CameraPostStartupSync, ClientStep, RenderScalePresenter, 
 pub use renderer::config::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH,
     MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MaxFps, RenderScale, TimeMode, parse_anti_aliasing_arg,
-    parse_max_fps_arg, parse_render_scale_arg, parse_resolution_arg, scaled_3d_size,
+    parse_lod_quality_str, parse_max_fps_arg, parse_render_scale_arg, parse_resolution_arg,
+    scaled_3d_size, validate_window_height, validate_window_width,
 };
 
 const SETTINGS_TMP_FILE_NAME: &str = "settings.toml.tmp";
@@ -83,6 +84,29 @@ pub struct LoadedUserSettings {
     pub had_invalid_content: bool,
 }
 
+fn parse_toml_field_with<T>(
+    table: &toml::Table,
+    key: &str,
+    default_val: T,
+    warnings: &mut Vec<String>,
+    had_invalid_content: &mut bool,
+    parse: impl FnOnce(&toml::Value) -> Result<T, String>,
+) -> T {
+    let Some(raw) = table.get(key) else {
+        return default_val;
+    };
+    match parse(raw) {
+        Ok(val) => val,
+        Err(reason) => {
+            *had_invalid_content = true;
+            warnings.push(format!(
+                "{SETTINGS_FILE_NAME} 中的 {key} 配置无效（{reason}），已回退默认值"
+            ));
+            default_val
+        }
+    }
+}
+
 fn parse_toml_field<T>(
     table: &toml::Table,
     key: &str,
@@ -93,19 +117,14 @@ fn parse_toml_field<T>(
 where
     T: for<'de> Deserialize<'de>,
 {
-    let Some(raw) = table.get(key) else {
-        return default_val;
-    };
-    match raw.clone().try_into::<T>() {
-        Ok(val) => val,
-        Err(err) => {
-            *had_invalid_content = true;
-            warnings.push(format!(
-                "{SETTINGS_FILE_NAME} 中的 {key} 配置无效（{err}），已回退默认值"
-            ));
-            default_val
-        }
-    }
+    parse_toml_field_with(
+        table,
+        key,
+        default_val,
+        warnings,
+        had_invalid_content,
+        |raw| raw.clone().try_into::<T>().map_err(|e| e.to_string()),
+    )
 }
 
 /// 跨世界全局用户设置（持久化至 `<data_root>/settings.toml`，加载时自动限幅）。
@@ -195,19 +214,41 @@ impl UserSettings {
             &mut warnings,
             &mut had_invalid_content,
         );
-        let window_width = parse_toml_field(
+        let window_width = parse_toml_field_with(
             &table,
             "window_width",
             defaults.window_width,
             &mut warnings,
             &mut had_invalid_content,
+            |raw| {
+                let toml::Value::Integer(v) = raw else {
+                    return Err(format!(
+                        "类型无效 '{raw}'，要求 {MIN_WINDOW_WIDTH}..={MAX_WINDOW_WIDTH} 整数"
+                    ));
+                };
+                let w = u32::try_from(*v).map_err(|_| {
+                    format!("值 '{v}' 超出范围（要求 {MIN_WINDOW_WIDTH}..={MAX_WINDOW_WIDTH}）")
+                })?;
+                validate_window_width(w)
+            },
         );
-        let window_height = parse_toml_field(
+        let window_height = parse_toml_field_with(
             &table,
             "window_height",
             defaults.window_height,
             &mut warnings,
             &mut had_invalid_content,
+            |raw| {
+                let toml::Value::Integer(v) = raw else {
+                    return Err(format!(
+                        "类型无效 '{raw}'，要求 {MIN_WINDOW_HEIGHT}..={MAX_WINDOW_HEIGHT} 整数"
+                    ));
+                };
+                let h = u32::try_from(*v).map_err(|_| {
+                    format!("值 '{v}' 超出范围（要求 {MIN_WINDOW_HEIGHT}..={MAX_WINDOW_HEIGHT}）")
+                })?;
+                validate_window_height(h)
+            },
         );
         let render_scale = parse_toml_field(
             &table,
@@ -237,35 +278,68 @@ impl UserSettings {
             &mut warnings,
             &mut had_invalid_content,
         );
-        let raw_sens = parse_toml_field(
+        let sensitivity_scale = parse_toml_field_with(
             &table,
             "sensitivity_scale",
             defaults.sensitivity_scale,
             &mut warnings,
             &mut had_invalid_content,
+            |raw| {
+                let val = match raw {
+                    toml::Value::Float(v) => *v as f32,
+                    toml::Value::Integer(v) => *v as f32,
+                    other => {
+                        return Err(format!(
+                            "类型无效 '{other}'，要求 {}..={} 有限数值",
+                            PauseMenuState::MIN_SENSITIVITY_SCALE,
+                            PauseMenuState::MAX_SENSITIVITY_SCALE
+                        ));
+                    }
+                };
+                if !val.is_finite()
+                    || !(PauseMenuState::MIN_SENSITIVITY_SCALE
+                        ..=PauseMenuState::MAX_SENSITIVITY_SCALE)
+                        .contains(&val)
+                {
+                    return Err(format!(
+                        "值 '{raw}' 无效或超出范围（要求 {}..={}）",
+                        PauseMenuState::MIN_SENSITIVITY_SCALE,
+                        PauseMenuState::MAX_SENSITIVITY_SCALE
+                    ));
+                }
+                Ok(val)
+            },
         );
-        let sensitivity_scale = if raw_sens.is_finite() {
-            raw_sens
-        } else {
-            had_invalid_content = true;
-            warnings.push(format!(
-                "{SETTINGS_FILE_NAME} 中的 sensitivity_scale 配置无效（必须为有限数字），已回退默认值"
-            ));
-            defaults.sensitivity_scale
-        };
-        let lod_max = parse_toml_field(
+        let lod_max = parse_toml_field_with(
             &table,
             "lod_max",
             defaults.lod_max,
             &mut warnings,
             &mut had_invalid_content,
+            |raw| {
+                let toml::Value::Integer(v) = raw else {
+                    return Err(format!("类型无效 '{raw}'，要求 1..={MAX_LOD_LEVEL} 整数"));
+                };
+                let lod = u8::try_from(*v)
+                    .map_err(|_| format!("值 '{v}' 超出范围（要求 1..={MAX_LOD_LEVEL}）"))?;
+                if !(1..=MAX_LOD_LEVEL).contains(&lod) {
+                    return Err(format!("值 '{lod}' 超出范围（要求 1..={MAX_LOD_LEVEL}）"));
+                }
+                Ok(lod)
+            },
         );
-        let lod_quality = parse_toml_field(
+        let lod_quality = parse_toml_field_with(
             &table,
             "lod_quality",
             defaults.lod_quality,
             &mut warnings,
             &mut had_invalid_content,
+            |raw| {
+                let toml::Value::String(s) = raw else {
+                    return Err(format!("类型无效 '{raw}'，应为 low / med / medium / high"));
+                };
+                parse_lod_quality_str(s)
+            },
         );
         let time_mode = if table.contains_key("time_mode") {
             parse_toml_field(
@@ -1155,6 +1229,36 @@ fn save_pending_settings_on_exit(
     }
 }
 
+fn is_regular_non_reparse_file(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || meta.is_dir() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_regular_non_reparse_or_missing(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !is_regular_non_reparse_file(&meta) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write non-regular or symlink path '{}'",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn backup_settings_file(path: &Path) -> Result<(), String> {
     let dir = path
         .parent()
@@ -1174,30 +1278,19 @@ fn backup_settings_file(path: &Path) -> Result<(), String> {
             path.display()
         )
     })?;
-    if src_meta.file_type().is_symlink() || src_meta.is_dir() {
+    if !is_regular_non_reparse_file(&src_meta) {
         return Err(format!(
             "Refusing to back up non-regular settings path '{}'",
             path.display()
         ));
     }
 
-    match fs::symlink_metadata(&bak_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || meta.is_dir() {
-                return Err(format!(
-                    "Refusing to overwrite non-regular backup target '{}'",
-                    bak_path.display()
-                ));
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(format!(
-                "Failed to inspect backup target '{}': {err}",
-                bak_path.display()
-            ));
-        }
-    }
+    ensure_regular_non_reparse_or_missing(&bak_path).map_err(|e| {
+        format!(
+            "Refusing to overwrite non-regular backup target '{}': {e}",
+            bak_path.display()
+        )
+    })?;
 
     let raw_bytes = fs::read(path).map_err(|e| {
         format!(
@@ -1216,6 +1309,8 @@ fn backup_settings_file(path: &Path) -> Result<(), String> {
 fn write_atomic_file(dir: &Path, tmp_name: &str, dst_name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp_path = dir.join(tmp_name);
     let dst_path = dir.join(dst_name);
+    ensure_regular_non_reparse_or_missing(&tmp_path)?;
+    ensure_regular_non_reparse_or_missing(&dst_path)?;
     {
         let mut tmp = OpenOptions::new()
             .create(true)
@@ -1225,6 +1320,7 @@ fn write_atomic_file(dir: &Path, tmp_name: &str, dst_name: &str, bytes: &[u8]) -
         tmp.write_all(bytes)?;
         tmp.sync_all()?;
     }
+    ensure_regular_non_reparse_or_missing(&dst_path)?;
     replace_file(&tmp_path, &dst_path)
 }
 
@@ -1321,21 +1417,45 @@ mod tests {
         assert!(raw_toml.contains("time_mode = \"night\""));
         assert_eq!(UserSettings::load_or_default(&missing_dir), custom);
 
-        // 向后兼容旧版无 render_scale / anti_aliasing / max_fps / time_mode 字段的 settings.toml，同时支持局部字段回填、旧键名与夹紧。
-        let legacy_partial = UserSettings::from_toml_str_or_default(
+        // 向后兼容省略部分字段的合法部分配置：缺失键静默沿用唯一默认值、不产生告警且不标记损坏。
+        let partial_loaded = UserSettings::from_toml_str_with_warnings(
+            "display_mode = \"windowed\"\nvsync = false\n",
+        );
+        assert!(!partial_loaded.had_invalid_content);
+        assert!(partial_loaded.warnings.is_empty());
+        assert_eq!(partial_loaded.settings.display_mode, DisplayMode::Windowed);
+        assert_eq!(partial_loaded.settings.render_scale, RenderScale::Scale100);
+        assert_eq!(partial_loaded.settings.anti_aliasing, AntiAliasing::Smaa);
+        assert!(!partial_loaded.settings.vsync);
+        assert_eq!(partial_loaded.settings.max_fps, MaxFps::UNLIMITED);
+        assert_eq!(partial_loaded.settings.sensitivity_scale, 1.0);
+        assert_eq!(partial_loaded.settings.lod_max, MAX_LOD_LEVEL);
+        assert_eq!(partial_loaded.settings.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(partial_loaded.settings.window_height, DEFAULT_WINDOW_HEIGHT);
+        assert_eq!(partial_loaded.settings.lod_quality, LodQuality::Medium);
+        assert_eq!(partial_loaded.settings.time_mode, TimeMode::Auto);
+
+        // 越界字段不得静默夹紧掩盖：每个越界单键独立隔离回退唯一默认值、记录 WARN 并标记 had_invalid_content，同时保留健康字段。
+        let out_of_range_partial = UserSettings::from_toml_str_with_warnings(
             "display_mode = \"windowed\"\nvsync = false\nsensitivity_scale = 9.5\nlod_max = 0\nwindow_width = 100\nwindow_height = 99999\n",
         );
-        assert_eq!(legacy_partial.display_mode, DisplayMode::Windowed);
-        assert_eq!(legacy_partial.render_scale, RenderScale::Scale100);
-        assert_eq!(legacy_partial.anti_aliasing, AntiAliasing::Smaa);
-        assert!(!legacy_partial.vsync);
-        assert_eq!(legacy_partial.max_fps, MaxFps::UNLIMITED);
-        assert_eq!(legacy_partial.sensitivity_scale, 3.0);
-        assert_eq!(legacy_partial.lod_max, 1);
-        assert_eq!(legacy_partial.window_width, MIN_WINDOW_WIDTH);
-        assert_eq!(legacy_partial.window_height, MAX_WINDOW_HEIGHT);
-        assert_eq!(legacy_partial.lod_quality, LodQuality::Medium);
-        assert_eq!(legacy_partial.time_mode, TimeMode::Auto);
+        assert!(out_of_range_partial.had_invalid_content);
+        assert_eq!(out_of_range_partial.warnings.len(), 4);
+        assert_eq!(
+            out_of_range_partial.settings.display_mode,
+            DisplayMode::Windowed
+        );
+        assert!(!out_of_range_partial.settings.vsync);
+        assert_eq!(out_of_range_partial.settings.sensitivity_scale, 1.0);
+        assert_eq!(out_of_range_partial.settings.lod_max, MAX_LOD_LEVEL);
+        assert_eq!(
+            out_of_range_partial.settings.window_width,
+            DEFAULT_WINDOW_WIDTH
+        );
+        assert_eq!(
+            out_of_range_partial.settings.window_height,
+            DEFAULT_WINDOW_HEIGHT
+        );
 
         // 旧版 settings.toml 残留 menu_bg_mode 键时必须静默忽略且不产生告警，保留其余字段。
         for legacy_bg in ["eco_off", "live_30_fps"] {
@@ -2244,19 +2364,31 @@ time_mode = \"sunset\"
         assert!(!baseline.had_invalid_content);
         assert!(baseline.warnings.is_empty());
 
-        // 单键坏值绝不连坐重置其余健康字段，且准确回退唯一默认值并标记告警。
+        // 单键坏值（含类型错误与越界数值）绝不连坐重置其余健康字段，准确回退唯一默认值并标记告警。
         type FieldCheck = (&'static str, &'static str, fn(&UserSettings));
-        let bad_cases: [FieldCheck; 11] = [
+        let bad_cases: [FieldCheck; 17] = [
             ("display_mode", "display_mode = \"fullscreen\"", |s| {
                 assert_eq!(s.display_mode, UserSettings::default().display_mode)
             }),
             ("window_width", "window_width = \"wide\"", |s| {
                 assert_eq!(s.window_width, UserSettings::default().window_width)
             }),
+            ("window_width", "window_width = 100", |s| {
+                assert_eq!(s.window_width, UserSettings::default().window_width)
+            }),
+            ("window_width", "window_width = 7681", |s| {
+                assert_eq!(s.window_width, UserSettings::default().window_width)
+            }),
             ("window_height", "window_height = -1", |s| {
                 assert_eq!(s.window_height, UserSettings::default().window_height)
             }),
+            ("window_height", "window_height = 239", |s| {
+                assert_eq!(s.window_height, UserSettings::default().window_height)
+            }),
             ("render_scale", "render_scale = 99", |s| {
+                assert_eq!(s.render_scale, UserSettings::default().render_scale)
+            }),
+            ("render_scale", "render_scale = 75.00001", |s| {
                 assert_eq!(s.render_scale, UserSettings::default().render_scale)
             }),
             ("anti_aliasing", "anti_aliasing = \"8x\"", |s| {
@@ -2274,7 +2406,16 @@ time_mode = \"sunset\"
                     UserSettings::default().sensitivity_scale
                 )
             }),
+            ("sensitivity_scale", "sensitivity_scale = 99.0", |s| {
+                assert_eq!(
+                    s.sensitivity_scale,
+                    UserSettings::default().sensitivity_scale
+                )
+            }),
             ("lod_max", "lod_max = \"far\"", |s| {
+                assert_eq!(s.lod_max, UserSettings::default().lod_max)
+            }),
+            ("lod_max", "lod_max = 5", |s| {
                 assert_eq!(s.lod_max, UserSettings::default().lod_max)
             }),
             ("lod_quality", "lod_quality = \"ultra\"", |s| {
@@ -2406,6 +2547,16 @@ time_mode = \"sunset\"
         assert!(!extra.settings.vsync);
         assert!(!extra.had_invalid_content);
         assert!(extra.warnings.is_empty());
+
+        // 与 CLI 同源别名（anti_aliasing 大小写与 msaa2x、lod_quality = "med"、精确浮点 render_scale = 75.0）。
+        let aliases = UserSettings::from_toml_str_with_warnings(
+            "anti_aliasing = \"TAA\"\nlod_quality = \"med\"\nrender_scale = 75.0\n",
+        );
+        assert!(!aliases.had_invalid_content);
+        assert!(aliases.warnings.is_empty());
+        assert_eq!(aliases.settings.anti_aliasing, AntiAliasing::Taa);
+        assert_eq!(aliases.settings.lod_quality, LodQuality::Medium);
+        assert_eq!(aliases.settings.render_scale, RenderScale::Scale75);
     }
 
     #[test]
@@ -2414,7 +2565,7 @@ time_mode = \"sunset\"
         let settings_path = dir.0.join(SETTINGS_FILE_NAME);
         let bak_path = dir.0.join("settings.toml.bak");
 
-        // 1. 整文件 TOML 语法损坏：保留用户手写注释与原字节，不被窗口 resize / 退出自动覆写。
+        // 1. 整文件 TOML 语法损坏：保留用户手写注释与原字节，推进 > 400ms resize 防抖时钟与退出均不得覆写。
         let raw_syntax_damaged =
             b"# User custom header comment\r\n# Second comment\r\ndisplay_mode = [broken\r\n";
         fs::write(&settings_path, raw_syntax_damaged).unwrap();
@@ -2425,6 +2576,7 @@ time_mode = \"sunset\"
 
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<Time<Real>>();
         app.add_plugins(SettingsPlugin {
             initial: loaded.settings.clone(),
             persisted: Some(loaded.settings),
@@ -2445,13 +2597,33 @@ time_mode = \"sunset\"
             .id();
         app.update();
 
-        // 模拟窗口尺寸变更并触发 AppExit 自动回写：原文件必须一字节不变且尚未生成 .bak。
+        // 模拟窗口尺寸变更并推进超过 RESIZE_SAVE_DEBOUNCE (400ms)：防抖计时器到期触发后原文件仍一字节不变且无 .bak。
         {
             let mut win = app.world_mut().entity_mut(win_entity);
             let mut win = win.get_mut::<Window>().unwrap();
             win.resolution.set_physical_resolution(1280, 720);
         }
         app.update();
+        assert!(
+            app.world()
+                .resource::<SettingsState>()
+                .pending_resize_save_deadline
+                .is_some()
+        );
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(500));
+        app.update();
+        assert!(
+            app.world()
+                .resource::<SettingsState>()
+                .pending_resize_save_deadline
+                .is_none(),
+            "resize debounce deadline must have fired"
+        );
+        assert_eq!(fs::read(&settings_path).unwrap(), raw_syntax_damaged);
+        assert!(!bak_path.exists());
+
         app.world_mut().write_message(AppExit::Success);
         app.update();
         assert_eq!(fs::read(&settings_path).unwrap(), raw_syntax_damaged);
@@ -2526,6 +2698,25 @@ time_mode = \"sunset\"
         assert!(fail_state.needs_backup_before_save);
 
         fs::remove_dir(&fail_bak_as_dir).unwrap();
+
+        // 6. 若 settings.toml.bak.tmp 或 settings.toml.tmp 为目录（非常规文件），写盘前即拒绝且不覆写原件。
+        let bak_tmp_as_dir = fail_dir.0.join("settings.toml.bak.tmp");
+        fs::create_dir(&bak_tmp_as_dir).unwrap();
+        fail_state.save_explicit_user_change();
+        assert_eq!(fs::read(&fail_settings).unwrap(), raw_bad_key);
+        assert!(!fail_bak_as_dir.exists());
+        assert!(fail_state.needs_backup_before_save);
+        fs::remove_dir(&bak_tmp_as_dir).unwrap();
+
+        let main_tmp_as_dir = fail_dir.0.join(SETTINGS_TMP_FILE_NAME);
+        fs::create_dir(&main_tmp_as_dir).unwrap();
+        fail_state.save_explicit_user_change();
+        assert_eq!(fs::read(&fail_settings).unwrap(), raw_bad_key);
+        assert!(fail_bak_as_dir.exists());
+        assert!(fail_state.needs_backup_before_save);
+        fs::remove_dir(&main_tmp_as_dir).unwrap();
+        fs::remove_file(&fail_bak_as_dir).unwrap();
+
         fs::remove_file(&fail_settings).unwrap();
         fail_state.save_explicit_user_change();
         assert!(!fail_settings.exists());

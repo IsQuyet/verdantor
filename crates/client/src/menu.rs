@@ -1619,19 +1619,20 @@ fn apply_menu_action(
             }
         }
         (Some(UiPage::Settings), MenuAction::SensitivityDown) => {
-            step_sensitivity(menu, cam_state, -1.0);
-            persist_non_display_setting = true;
+            persist_non_display_setting = step_sensitivity(menu, cam_state, -1.0);
         }
         (Some(UiPage::Settings), MenuAction::SensitivityUp) => {
-            step_sensitivity(menu, cam_state, 1.0);
-            persist_non_display_setting = true;
+            persist_non_display_setting = step_sensitivity(menu, cam_state, 1.0);
         }
         (Some(UiPage::Settings), MenuAction::ViewDistance(lod)) => {
-            view_config.lod_max = lod.min(world::MAX_LOD_LEVEL);
-            if let Some(state) = targets.settings.as_deref_mut() {
-                state.clear_lod_max_cli_override();
+            let target_lod = lod.clamp(1, world::MAX_LOD_LEVEL);
+            if view_config.lod_max != target_lod {
+                view_config.lod_max = target_lod;
+                if let Some(state) = targets.settings.as_deref_mut() {
+                    state.clear_lod_max_cli_override();
+                }
+                persist_non_display_setting = true;
             }
-            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::CycleLodQuality) => {
             view_config.lod_quality = view_config.lod_quality.next();
@@ -1663,13 +1664,18 @@ fn apply_menu_action(
     }
 }
 
-fn step_sensitivity(menu: &mut PauseMenuState, cam_state: &mut CameraState, dir: f32) {
-    let next = (menu.sensitivity_scale + dir * PauseMenuState::SENSITIVITY_STEP).clamp(
+fn step_sensitivity(menu: &mut PauseMenuState, cam_state: &mut CameraState, dir: f32) -> bool {
+    let prev = menu.sensitivity_scale;
+    let next = (prev + dir * PauseMenuState::SENSITIVITY_STEP).clamp(
         PauseMenuState::MIN_SENSITIVITY_SCALE,
         PauseMenuState::MAX_SENSITIVITY_SCALE,
     );
+    if (next - prev).abs() <= f32::EPSILON {
+        return false;
+    }
     menu.sensitivity_scale = next;
     cam_state.look_sensitivity = DEFAULT_LOOK_SENSITIVITY * next;
+    true
 }
 
 #[expect(
@@ -3825,5 +3831,58 @@ mod tests {
             3
         );
         reopened_resume.flush_and_shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn noop_settings_buttons_do_not_overwrite_damaged_settings_or_create_bak() {
+        use crate::settings::{CliOverrideFlags, SETTINGS_FILE_NAME, SettingsPlugin, UserSettings};
+
+        let saves_dir = TempWorldDir::prepare().expect("temp saves dir");
+        let settings_path = saves_dir.path().join(SETTINGS_FILE_NAME);
+        let bak_path = saves_dir.path().join("settings.toml.bak");
+        let raw_damaged =
+            b"# user comment\nvsync = \"yes\"\nlod_max = 4\nsensitivity_scale = 0.25\n";
+        std::fs::write(&settings_path, raw_damaged).expect("seed damaged settings");
+
+        let loaded = UserSettings::load_or_default_from_path_with_warnings(&settings_path);
+        assert!(loaded.had_invalid_content);
+
+        let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, None);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .sensitivity_scale = PauseMenuState::MIN_SENSITIVITY_SCALE;
+        app.world_mut().resource_mut::<ViewConfig>().lod_max = 4;
+        app.add_plugins(SettingsPlugin {
+            initial: loaded.settings.clone(),
+            persisted: Some(loaded.settings),
+            cli_overrides: CliOverrideFlags::default(),
+            data_paths: crate::data_paths::LocalDataPaths::from_root(
+                saves_dir.path().to_path_buf(),
+            ),
+            needs_backup_before_save: loaded.had_invalid_content,
+        });
+        app.update();
+
+        click_menu_button(&mut app, MenuAction::OpenSettings);
+        // 在灵敏度下限点 SensitivityDown，以及在当前 lod_max=4 点 ViewDistance(4) 均无实质变更，绝不写盘或生成 .bak。
+        click_menu_button(&mut app, MenuAction::SensitivityDown);
+        click_menu_button(&mut app, MenuAction::ViewDistance(4));
+        assert_eq!(std::fs::read(&settings_path).unwrap(), raw_damaged);
+        assert!(!bak_path.exists());
+
+        // 切至灵敏度上限并点 SensitivityUp 同样无实质变更，绝不写盘。
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .sensitivity_scale = PauseMenuState::MAX_SENSITIVITY_SCALE;
+        click_menu_button(&mut app, MenuAction::SensitivityUp);
+        assert_eq!(std::fs::read(&settings_path).unwrap(), raw_damaged);
+        assert!(!bak_path.exists());
+
+        // 实际改变 ViewDistance(2) 时才触发 .bak 备份并写回干净配置。
+        click_menu_button(&mut app, MenuAction::ViewDistance(2));
+        assert_eq!(std::fs::read(&bak_path).unwrap(), raw_damaged);
+        let reloaded = UserSettings::load_or_default_with_warnings(saves_dir.path());
+        assert!(!reloaded.had_invalid_content);
+        assert_eq!(reloaded.settings.lod_max, 2);
     }
 }

@@ -51,7 +51,7 @@ use crate::title::{BaseContentRegistry, TitlePlugin};
 use renderer::camera::{
     CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
 };
-use renderer::config::{build_task_pool_options, parse_cli_seed_arg};
+use renderer::config::{build_task_pool_options, parse_cli_seed_arg, parse_lod_quality_arg};
 use renderer::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use renderer::material::TerrainPlugin;
 use renderer::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
@@ -265,16 +265,7 @@ where
                     "--lod-quality",
                     "--lod-quality 缺少档位参数（应为 low / med / high）",
                 )?;
-                lod_quality = Some(match val.as_str() {
-                    "low" => LodQuality::Low,
-                    "med" | "medium" => LodQuality::Medium,
-                    "high" => LodQuality::High,
-                    other => {
-                        return Err(format!(
-                            "--lod-quality 参数 '{other}' 无效（应为 low / med / high）"
-                        ));
-                    }
-                });
+                lod_quality = Some(parse_lod_quality_arg(&val)?);
             }
             other => {
                 return Err(format!("未知参数 '{other}'，使用 --help 查看说明"));
@@ -622,6 +613,13 @@ mod tests {
         assert_eq!(interactive_default.lod_max, None);
         assert_eq!(interactive_default.lod_quality, None);
         assert_eq!(interactive_default.resolution, None);
+        assert_eq!(
+            parse_args_from(["--lod-quality", "med"])
+                .unwrap()
+                .unwrap()
+                .lod_quality,
+            Some(LodQuality::Medium)
+        );
         assert!(parse_args_from(["--lod-quality", "ultra"]).is_err());
 
         // --resolution 解析合法与非法用例。
