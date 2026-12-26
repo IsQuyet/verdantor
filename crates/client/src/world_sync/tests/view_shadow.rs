@@ -10,7 +10,7 @@ use crate::camera::{
     CameraState, FlyCamera, RenderScalePresenter, ViewConfig, sync_camera_render_pipeline,
 };
 use crate::material::SharedTerrainMaterial;
-use crate::settings::{RenderScale, scaled_3d_size};
+use crate::render_config::{RenderScale, scaled_3d_size};
 
 use super::super::view_stream::{INTERACTIVE_MAX_PENDING_INSTALL, streaming_in_flight_limits};
 use super::super::*;

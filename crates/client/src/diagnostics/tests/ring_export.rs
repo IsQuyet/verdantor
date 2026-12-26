@@ -399,7 +399,7 @@ fn f10_exports_toml_and_ring_csv_with_three_tier_timings_and_400ms_spike() {
     let seq_post = app
         .world()
         .resource::<MainCpuFrameTimer>()
-        .last_completed_seq
+        .last_completed_seq()
         .expect("post frame completed_seq");
     assert_eq!(seq_post, seq_spike + 1);
 

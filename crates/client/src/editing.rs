@@ -14,6 +14,7 @@ use world::{
 };
 
 use crate::camera::{CameraState, ClientStep, FlyCamera};
+use crate::day_night::HandheldLightTarget;
 use crate::inventory_ui::PlayerInventory;
 use crate::light_volume::LightVolumeState;
 use crate::material::SharedTerrainMaterial;
@@ -268,8 +269,56 @@ impl Plugin for EditingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EditState>()
             .init_resource::<PlayerInventory>()
+            .init_resource::<HandheldLightTarget>()
             .add_systems(Startup, spawn_crosshair)
-            .add_systems(Update, handle_editing.in_set(ClientStep::Edit));
+            .add_systems(
+                Update,
+                (
+                    handle_editing.in_set(ClientStep::Edit),
+                    sync_handheld_light_target
+                        .in_set(ClientStep::Edit)
+                        .after(handle_editing),
+                ),
+            );
+    }
+}
+
+/// 根据快捷栏当前选中物品计算第一人称手持自发光 RGB 强度（`0..=15`）。
+pub(crate) fn active_held_emissive_light(
+    inventory: Option<&PlayerInventory>,
+    edit_state: Option<&EditState>,
+) -> [u8; 3] {
+    let (Some(inv), Some(edit)) = (inventory, edit_state) else {
+        return [0, 0, 0];
+    };
+    let resolved = inv
+        .profile
+        .dock
+        .resolve_active(&inv.profile.inventory, edit.registry());
+    let Some(def) = resolved.item_def else {
+        return [0, 0, 0];
+    };
+    let held_available = resolved.status == DockSlotStatus::Ready
+        || (inv.is_creative() && resolved.status == DockSlotStatus::Depleted);
+    if !held_available {
+        return [0, 0, 0];
+    }
+    let Some(place) = def.place.as_ref() else {
+        return [0, 0, 0];
+    };
+    edit.registry()
+        .material(place.material_index)
+        .map_or([0, 0, 0], |m| m.emissive_light)
+}
+
+pub(crate) fn sync_handheld_light_target(
+    inventory: Option<Res<PlayerInventory>>,
+    edit_state: Option<Res<EditState>>,
+    mut target: ResMut<HandheldLightTarget>,
+) {
+    let next = active_held_emissive_light(inventory.as_deref(), edit_state.as_deref());
+    if target.emissive != next {
+        target.emissive = next;
     }
 }
 
@@ -1351,5 +1400,74 @@ mod tests {
         assert!(!m.step_with_duration(false, true, Some(b), dur, 0.016));
         assert_eq!(m.progress, 0.0);
         assert_eq!(m.target, None);
+    }
+
+    #[test]
+    fn held_lantern_updates_renderer_handheld_light_target_and_point_light() {
+        use crate::camera::ViewConfig;
+        use crate::day_night::{HandheldLight, TimeOfDay, setup_lighting, sync_handheld_light};
+        use crate::render_config::TimeMode;
+
+        let content = Arc::new(ContentRegistry::builtin_core().clone());
+        let mut app = App::new();
+        app.init_resource::<ViewConfig>()
+            .init_resource::<HandheldLightTarget>()
+            .insert_resource(TimeOfDay::new(TimeMode::Day))
+            .insert_resource(PlayerInventory::default())
+            .insert_resource(EditState::from_registry(Arc::clone(&content)))
+            .add_systems(Startup, setup_lighting)
+            .add_systems(
+                Update,
+                (sync_handheld_light_target, sync_handheld_light).chain(),
+            );
+
+        app.world_mut()
+            .spawn((FlyCamera, Transform::from_xyz(10.0, 20.0, 30.0)));
+
+        // 1. 创造模式下 Dock 槽绑定并选中 Lantern Stone -> 光源目标与 PointLight 同步点亮。
+        {
+            let mut inv = app.world_mut().resource_mut::<PlayerInventory>();
+            inv.profile.play_mode = world::PlayMode::Creative;
+            assert!(inv.profile.dock.bind_type(
+                0,
+                "core:lantern_stone",
+                PlacementContext::default_for_item("core:lantern_stone", &content),
+            ));
+            assert!(inv.profile.dock.select(0));
+        }
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<HandheldLightTarget>().emissive,
+            [15, 11, 6]
+        );
+        let (intensity, vis, color) = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(&PointLight, &Visibility), With<HandheldLight>>();
+            let (p, v) = q.single(world).unwrap();
+            (p.intensity, *v, p.color.to_srgba())
+        };
+        assert!(intensity > 100_000.0);
+        assert_eq!(vis, Visibility::Visible);
+        assert!(color.red > color.blue);
+
+        // 2. 切换至生存模式（无存量）-> 清零目标并隐藏点光源。
+        app.world_mut()
+            .resource_mut::<PlayerInventory>()
+            .profile
+            .play_mode = world::PlayMode::Survival;
+        app.update();
+        assert_eq!(
+            app.world().resource::<HandheldLightTarget>().emissive,
+            [0, 0, 0]
+        );
+        let (off_intensity, off_vis) = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(&PointLight, &Visibility), With<HandheldLight>>();
+            let (p, v) = q.single(world).unwrap();
+            (p.intensity, *v)
+        };
+        assert_eq!(off_intensity, 0.0);
+        assert_eq!(off_vis, Visibility::Hidden);
     }
 }

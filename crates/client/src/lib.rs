@@ -15,7 +15,9 @@ mod pbr_atlas;
 mod persist;
 mod player;
 mod radial_ui;
+mod render_config;
 mod settings;
+mod telemetry;
 mod title;
 mod world_sync;
 
@@ -53,7 +55,7 @@ use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
 use crate::inventory_ui::{InventoryUiPlugin, PlayerInventory};
 use crate::material::TerrainPlugin;
-use crate::menu::{GameMode, MenuBgMode, MenuPlugin, PauseMenuState, interactive_winit_settings};
+use crate::menu::{GameMode, MenuPlugin, PauseMenuState, interactive_winit_settings};
 use crate::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
 use crate::persist::PersistExitPlugin;
 use crate::player::PlayerPlugin;
@@ -613,7 +615,7 @@ fn winit_settings_for_start(is_bench: bool) -> WinitSettings {
     if is_bench {
         WinitSettings::continuous()
     } else {
-        interactive_winit_settings(GameMode::Title, MenuBgMode::Live30Fps)
+        interactive_winit_settings(GameMode::Title)
     }
 }
 
@@ -662,7 +664,6 @@ fn resolve_interactive_startup(
         anti_aliasing: opts.anti_aliasing.unwrap_or(disk.anti_aliasing),
         vsync: effective_vsync,
         max_fps: opts.max_fps.unwrap_or(disk.max_fps),
-        menu_bg_mode: disk.menu_bg_mode,
         sensitivity_scale: disk.sensitivity_scale,
         lod_max: opts
             .lod_max
@@ -837,8 +838,7 @@ pub fn run() -> ExitCode {
         } else {
             GameMode::Title
         };
-        let winit_settings =
-            interactive_winit_settings(initial_game_mode, resolved.effective.menu_bg_mode);
+        let winit_settings = interactive_winit_settings(initial_game_mode);
         let lod_quality = resolved.effective.lod_quality;
         let render_scale = resolved.effective.render_scale;
         let anti_aliasing = resolved.effective.anti_aliasing;
@@ -873,7 +873,8 @@ pub fn run() -> ExitCode {
     };
 
     let mut app = App::new();
-    let initial_time = TimeOfDay::new(time_mode);
+    let mut initial_time = TimeOfDay::new(time_mode);
+    initial_time.paused = interactive_settings.is_some();
     let thread_budget = active_thread_budget();
     app.add_plugins(
         DefaultPlugins
@@ -973,7 +974,6 @@ pub fn run() -> ExitCode {
             GameMode::Title
         };
         let mut menu_state = PauseMenuState::for_mode(initial_mode);
-        menu_state.bg_mode = effective_settings.menu_bg_mode;
         menu_state.sensitivity_scale = effective_settings.sensitivity_scale;
         let interactive_data_paths = data_paths.expect("交互模式必已解析 LocalDataPaths");
         app.insert_resource(menu_state).add_plugins((
@@ -1337,7 +1337,6 @@ mod tests {
             anti_aliasing: AntiAliasing::Msaa4x,
             vsync: false,
             max_fps: MaxFps::from_option(Some(90)),
-            menu_bg_mode: MenuBgMode::EcoOff,
             sensitivity_scale: 1.5,
             lod_max: 2,
             lod_quality: LodQuality::Low,

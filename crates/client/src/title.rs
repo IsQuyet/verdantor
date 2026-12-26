@@ -1718,7 +1718,7 @@ mod tests {
     use voxel::{BlockId, ChunkCoord, LocalPos};
 
     use super::*;
-    use crate::camera::{CameraPlugin, PauseBackdropCamera};
+    use crate::camera::{CameraPlugin, RenderScaleCompositeCamera};
     use crate::editing::{CrosshairRoot, EditingPlugin};
     use crate::hud::{HudPanel, HudPlugin};
     use crate::menu::{GameMode, MenuAction, MenuButton, MenuPlugin};
@@ -1955,19 +1955,18 @@ mod tests {
                 0
             );
             assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
-            assert!(
-                !world
-                    .query_filtered::<&Camera, With<FlyCamera>>()
-                    .single(world)
-                    .unwrap()
-                    .is_active
-            );
-            let (backdrop_cam, backdrop_default) = world
-                .query_filtered::<(&Camera, Has<IsDefaultUiCamera>), With<PauseBackdropCamera>>()
+            let (fly_cam, fly_default) = world
+                .query_filtered::<(&Camera, Has<IsDefaultUiCamera>), With<FlyCamera>>()
                 .single(world)
                 .unwrap();
-            assert!(backdrop_cam.is_active);
-            assert!(backdrop_default);
+            assert!(fly_cam.is_active);
+            assert!(fly_default);
+            let (composite_cam, composite_default) = world
+                .query_filtered::<(&Camera, Has<IsDefaultUiCamera>), With<RenderScaleCompositeCamera>>()
+                .single(world)
+                .unwrap();
+            assert!(!composite_cam.is_active);
+            assert!(!composite_default);
             assert_eq!(
                 world
                     .query_filtered::<Entity, (With<Camera>, With<IsDefaultUiCamera>)>()

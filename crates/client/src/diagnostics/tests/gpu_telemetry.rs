@@ -44,7 +44,7 @@ fn collect_fresh_gpu_pass_samples_handles_dual_cameras_excludes_stale_and_decode
     // 同一批次无新数据到达时不得重复回报旧值。
     assert!(collect_fresh_gpu_pass_samples(&store, &mut last_batch_time).is_empty());
 
-    // 模拟 EcoOff 关闭 3D 后仅 2D Pass 产生新批次 t2（且未带 frame_seq 标签）：
+    // 模拟 3D 视图未产出新时间戳、仅 2D Pass 产生新批次 t2（且未带 frame_seq 标签）：
     // 陈旧停留在 t1 的 3D Pass 必须被排除，且无标签批次 frame_seq 必须为 None。
     let t2 = t1 + Duration::from_millis(16);
     add_diag_measurements(&mut store, t2, "render/upscaling/elapsed_gpu", &[0.25]);

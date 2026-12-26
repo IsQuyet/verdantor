@@ -18,7 +18,7 @@ use bevy::render::render_phase::ViewBinnedRenderPhases;
 use bevy::render::render_resource::{IndexFormat, WgpuFeatures};
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 
-use crate::diagnostics::MainCpuFrameTimer;
+use crate::telemetry::MainCpuFrameTimer;
 
 use super::{TerrainChunk, WorldSyncState};
 

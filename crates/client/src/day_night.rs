@@ -4,13 +4,10 @@ use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder};
 use bevy::prelude::*;
 
 use crate::camera::{FlyCamera, ViewConfig};
-use crate::editing::EditState;
-use crate::inventory_ui::PlayerInventory;
 use crate::material::{
     DAY_CAVE_AMBIENT, DAY_SKY_AMBIENT, NIGHT_CAVE_AMBIENT, NIGHT_SKY_AMBIENT, TerrainGlobals,
 };
-use crate::menu::PauseMenuState;
-use crate::settings::TimeMode;
+use crate::render_config::TimeMode;
 
 /// `Auto` 模式冷启动相位（对应明亮晴朗的上午时段，确保玩家首帧即看到清晰日照与立体阴影）。
 pub(crate) const AUTO_INITIAL_PHASE: f32 = 0.34;
@@ -34,7 +31,8 @@ const PHASE_SYNC_EPSILON: f32 = 1e-4;
 /// 消除 `Day <-> Night` 瞬切闪烁并支持可暂停的连续日夜推进。
 ///
 /// # Requires / Pitfalls
-/// - 依赖 `PauseMenuState` 判断是否处于 `Playing`；在 `Paused` / `Title` 界面自动冻结昼夜流逝。
+/// - 由上层应用按游玩/暂停状态单向同步 [`TimeOfDay::paused`]；暂停时自动冻结昼夜流逝。
+/// - 由上层应用按手持物品单向同步 [`HandheldLightTarget`]；本模块零背包、零编辑状态、零菜单依赖。
 /// - 基准测试与命令行固定模式依赖 `TimeOfDay::new(TimeMode::Day)` 将相位锁定在正午 `0.50`。
 /// - 更新 `TerrainMaterial` 统一材质前必须通过相位与 epsilon 阈值去重，避免静止帧触发材质资产脏标与贴图提取开销。
 ///
@@ -42,13 +40,14 @@ const PHASE_SYNC_EPSILON: f32 = 1e-4;
 /// - 纯标量与关键帧线性插值每帧耗时不足微秒级；固定预设或暂停态 `sync_time_of_day_lighting` 零 `Assets<TerrainMaterial>::get_mut` 写入。
 ///
 /// # High-level Mechanism
-/// `advance_time_of_day` 在 `Playing + Auto` 下以 `dt / 720s` 推进 `phase`，随后 `.chain()` 触发
+/// `advance_time_of_day` 在 `!paused && Auto` 下以 `dt / 720s` 推进 `phase`，随后 `.chain()` 触发
 /// `sync_time_of_day_lighting` 同步主平行光、晴空背景色、大气雾与地形 Uniform；太阳在地平线以下零照度死区无感切换至月光方向，彻底避免阴影跳变。
 pub struct DayNightPlugin;
 
 impl Plugin for DayNightPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TimeOfDay>()
+            .init_resource::<HandheldLightTarget>()
             .add_systems(Startup, setup_lighting)
             .add_systems(
                 Update,
@@ -67,11 +66,11 @@ impl Plugin for DayNightPlugin {
     }
 }
 
-/// 客户端实时昼夜状态（模式 + 归一化循环相位）。
+/// 渲染侧实时昼夜状态（模式 + 归一化循环相位 + 单向暂停标志）。
 ///
 /// # Why / Purpose
-/// 同时承载玩家设置挡位（`Auto / Dawn / Day / Sunset / Night`）与连续相位 `phase ∈ [0.0, 1.0)`：
-/// `0.00 = Midnight`、`0.25 = Dawn`、`0.50 = Noon`、`0.75 = Sunset`。
+/// 同时承载玩家设置挡位（`Auto / Dawn / Day / Sunset / Night`）、连续相位 `phase ∈ [0.0, 1.0)`
+/// 与上层应用单向写入的 `paused` 开关：`0.00 = Midnight`、`0.25 = Dawn`、`0.50 = Noon`、`0.75 = Sunset`。
 ///
 /// # Requires / Pitfalls
 /// - 切换固定挡位应调用 [`TimeOfDay::set_mode`] 以同步跳转目标规范相位；`Auto` 模式会从当前相位无缝继续推进。
@@ -79,6 +78,7 @@ impl Plugin for DayNightPlugin {
 pub struct TimeOfDay {
     pub mode: TimeMode,
     pub phase: f32,
+    pub paused: bool,
 }
 
 impl TimeOfDay {
@@ -100,6 +100,7 @@ impl TimeOfDay {
         Self {
             mode,
             phase: Self::canonical_phase(mode),
+            paused: false,
         }
     }
 
@@ -122,20 +123,26 @@ impl Default for TimeOfDay {
 
 /// 主平行日光/月光标记组件（挂接全场景级联阴影投射源）。
 #[derive(Component)]
-pub(crate) struct SunLight;
+pub struct SunLight;
 
-/// 玩家第一人称手持自发光点光源标记组件（仅在手持槽位为有效发光物质时点亮）。
+/// 玩家第一人称手持自发光点光源标记组件（仅在 [`HandheldLightTarget::emissive`] 非零时点亮）。
 #[derive(Component)]
-pub(crate) struct HandheldLight;
+pub struct HandheldLight;
+
+/// 上层应用单向写入的第一人称手持发光 RGB 强度目标（0..=15，零背包/编辑状态依赖）。
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandheldLightTarget {
+    pub emissive: [u8; 3],
+}
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LightingSample {
-    pub(crate) illuminance: f32,
-    pub(crate) sun_color: Color,
-    pub(crate) sun_rotation: Quat,
-    pub(crate) sky_color: Color,
-    pub(crate) sky_ambient: Vec4,
-    pub(crate) cave_ambient: Vec4,
+pub struct LightingSample {
+    pub illuminance: f32,
+    pub sun_color: Color,
+    pub sun_rotation: Quat,
+    pub sky_color: Color,
+    pub sky_ambient: Vec4,
+    pub cave_ambient: Vec4,
 }
 
 #[derive(Clone, Copy)]
@@ -262,7 +269,7 @@ fn lerp_linear_color(a: Color, b: Color, t: f32) -> Color {
 /// 在地平线以下零照度死区 (`sun_sin = -0.14`) 完成太阳向月亮的阴影方向交接，
 /// 确保全周期切换零阴影闪烁；同时提高晴空 `Noon` 照度至 HDR Bloom 阈值之下避免白昼泛光。
 #[must_use]
-pub(crate) fn sample_lighting(phase: f32) -> LightingSample {
+pub fn sample_lighting(phase: f32) -> LightingSample {
     let p = normalize_phase(phase);
 
     let seg_idx = KEYFRAMES
@@ -377,16 +384,8 @@ fn sync_shadow_distance_on_view_config(
     }
 }
 
-pub(crate) fn advance_time_of_day(
-    time: Res<Time>,
-    menu: Option<Res<PauseMenuState>>,
-    mut time_of_day: ResMut<TimeOfDay>,
-) {
-    if time_of_day.mode != TimeMode::Auto {
-        return;
-    }
-    let playing = menu.as_deref().is_some_and(PauseMenuState::is_playing);
-    if !playing {
+pub fn advance_time_of_day(time: Res<Time>, mut time_of_day: ResMut<TimeOfDay>) {
+    if time_of_day.mode != TimeMode::Auto || time_of_day.paused {
         return;
     }
     let dt = time.delta_secs();
@@ -445,36 +444,8 @@ pub(crate) fn sync_time_of_day_lighting(
     }
 }
 
-pub(crate) fn active_held_emissive_light(
-    inventory: Option<&PlayerInventory>,
-    edit_state: Option<&EditState>,
-) -> [u8; 3] {
-    let (Some(inv), Some(edit)) = (inventory, edit_state) else {
-        return [0, 0, 0];
-    };
-    let resolved = inv
-        .profile
-        .dock
-        .resolve_active(&inv.profile.inventory, edit.registry());
-    let Some(def) = resolved.item_def else {
-        return [0, 0, 0];
-    };
-    let held_available = resolved.status == world::DockSlotStatus::Ready
-        || (inv.is_creative() && resolved.status == world::DockSlotStatus::Depleted);
-    if !held_available {
-        return [0, 0, 0];
-    }
-    let Some(place) = def.place.as_ref() else {
-        return [0, 0, 0];
-    };
-    edit.registry()
-        .material(place.material_index)
-        .map_or([0, 0, 0], |m| m.emissive_light)
-}
-
-pub(crate) fn sync_handheld_light(
-    inventory: Option<Res<PlayerInventory>>,
-    edit_state: Option<Res<EditState>>,
+pub fn sync_handheld_light(
+    target: Option<Res<HandheldLightTarget>>,
     camera: Query<&Transform, (With<FlyCamera>, Without<HandheldLight>)>,
     mut handheld: Query<(&mut PointLight, &mut Visibility, &mut Transform), With<HandheldLight>>,
 ) {
@@ -482,7 +453,7 @@ pub(crate) fn sync_handheld_light(
         return;
     };
 
-    let emissive = active_held_emissive_light(inventory.as_deref(), edit_state.as_deref());
+    let emissive = target.as_deref().map_or([0, 0, 0], |t| t.emissive);
     let max_c = emissive[0].max(emissive[1]).max(emissive[2]);
     if max_c == 0 {
         if light.intensity != 0.0 {
@@ -511,12 +482,9 @@ pub(crate) fn sync_handheld_light(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
-
-    use world::ContentRegistry;
+    use std::time::Duration;
 
     use super::*;
-    use crate::menu::GameMode;
 
     fn assert_color_near(actual: Color, expected: Color) {
         let a = actual.to_linear();
@@ -588,34 +556,27 @@ mod tests {
     }
 
     #[test]
-    fn auto_advances_only_while_playing_and_freezes_in_paused_and_title() {
+    fn auto_advances_only_when_unpaused_and_freezes_when_paused_or_fixed() {
         let mut app = App::new();
         app.insert_resource(Time::<()>::default())
             .init_resource::<TimeOfDay>()
-            .init_resource::<PauseMenuState>()
             .add_systems(Update, advance_time_of_day);
 
         let initial_phase = app.world().resource::<TimeOfDay>().phase;
         assert_eq!(app.world().resource::<TimeOfDay>().mode, TimeMode::Auto);
+        assert!(!app.world().resource::<TimeOfDay>().paused);
         assert!((initial_phase - AUTO_INITIAL_PHASE).abs() < 1e-6);
 
-        // Title 与 Paused 态均不得推进时间。
-        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Title;
+        // paused = true 时不得推进时间。
+        app.world_mut().resource_mut::<TimeOfDay>().paused = true;
         app.world_mut()
             .resource_mut::<Time<()>>()
             .advance_by(Duration::from_secs(30));
         app.update();
         assert!((app.world().resource::<TimeOfDay>().phase - initial_phase).abs() < 1e-6);
 
-        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Paused;
-        app.world_mut()
-            .resource_mut::<Time<()>>()
-            .advance_by(Duration::from_secs(30));
-        app.update();
-        assert!((app.world().resource::<TimeOfDay>().phase - initial_phase).abs() < 1e-6);
-
-        // 切入 Playing：每帧 30s -> 推进 30 / 720。
-        app.world_mut().resource_mut::<PauseMenuState>().mode = GameMode::Playing;
+        // paused = false：每帧 30s -> 推进 30 / 720。
+        app.world_mut().resource_mut::<TimeOfDay>().paused = false;
         app.world_mut()
             .resource_mut::<Time<()>>()
             .advance_by(Duration::from_secs(30));
@@ -635,14 +596,12 @@ mod tests {
     }
 
     #[test]
-    fn handheld_light_activates_only_on_emissive_held_material() {
-        let content = Arc::new(ContentRegistry::builtin_core().clone());
+    fn handheld_light_activates_only_on_nonzero_emissive_target() {
         let mut app = App::new();
         app.init_resource::<ViewConfig>()
+            .init_resource::<HandheldLightTarget>()
             .insert_resource(TimeOfDay::new(TimeMode::Day))
             .insert_resource(ClearColor(DAY_SKY_COLOR))
-            .insert_resource(PlayerInventory::default())
-            .insert_resource(EditState::from_registry(Arc::clone(&content)))
             .add_systems(Startup, setup_lighting)
             .add_systems(Update, (sync_time_of_day_lighting, sync_handheld_light));
 
@@ -652,17 +611,10 @@ mod tests {
             Transform::from_xyz(10.0, 20.0, 30.0),
         ));
 
-        // 1. 创造模式下 Dock 槽绑定并选中 Lantern Stone -> PointLight 点亮且为暖色调。
-        {
-            let mut inv = app.world_mut().resource_mut::<PlayerInventory>();
-            inv.profile.play_mode = world::PlayMode::Creative;
-            assert!(inv.profile.dock.bind_type(
-                0,
-                "core:lantern_stone",
-                world::PlacementContext::default_for_item("core:lantern_stone", &content),
-            ));
-            assert!(inv.profile.dock.select(0));
-        }
+        // 1. 暖色发光目标 -> PointLight 点亮且为暖色调。
+        app.world_mut()
+            .resource_mut::<HandheldLightTarget>()
+            .emissive = [15, 11, 6];
         app.update();
 
         let (intensity, vis, color) = {
@@ -675,20 +627,19 @@ mod tests {
         assert_eq!(vis, Visibility::Visible);
         assert!(color.red > color.blue);
 
-        // 2. 切换至生存模式（背包无 Lantern Stone 存量）-> 手持光源关闭并隐藏。
+        // 2. 清零发光目标 -> 手持光源关闭并隐藏。
         app.world_mut()
-            .resource_mut::<PlayerInventory>()
-            .profile
-            .play_mode = world::PlayMode::Survival;
+            .resource_mut::<HandheldLightTarget>()
+            .emissive = [0, 0, 0];
         app.update();
-        let (survival_intensity, survival_vis) = {
+        let (off_intensity, off_vis) = {
             let world = app.world_mut();
             let mut q = world.query_filtered::<(&PointLight, &Visibility), With<HandheldLight>>();
             let (p, v) = q.single(world).unwrap();
             (p.intensity, *v)
         };
-        assert_eq!(survival_intensity, 0.0);
-        assert_eq!(survival_vis, Visibility::Hidden);
+        assert_eq!(off_intensity, 0.0);
+        assert_eq!(off_vis, Visibility::Hidden);
 
         // 3. 切换昼夜模式至 Night -> 月光、雾色与背景色联动切换。
         app.world_mut()
@@ -724,6 +675,7 @@ mod tests {
             .insert_resource(TimeOfDay {
                 mode: TimeMode::Auto,
                 phase: 0.690,
+                paused: false,
             })
             .add_systems(Update, sync_time_of_day_lighting)
             .add_systems(PostUpdate, flush_terrain_globals_system);

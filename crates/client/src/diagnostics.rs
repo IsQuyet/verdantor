@@ -2,6 +2,20 @@ mod auto_freeze;
 mod hud;
 mod telemetry;
 
+#[cfg(feature = "gpu-timing")]
+pub(crate) use crate::telemetry::{
+    BENCH_GPU_PHASE_TAG_NAME, ExtractedDiagGpuFrameSeq, extract_diag_gpu_frame_seq,
+    record_diag_gpu_frame_seq,
+};
+#[cfg(any(feature = "gpu-timing", test))]
+pub(crate) use crate::telemetry::{
+    BENCH_GPU_PHASE_TAG_PATH, GpuPassBatch, GpuPassSample, collect_fresh_gpu_pass_batch,
+    collect_fresh_gpu_pass_samples, latest_gpu_batch_time,
+};
+#[cfg(test)]
+pub(crate) use crate::telemetry::{DIAG_GPU_FRAME_SEQ_HI_PATH, DIAG_GPU_FRAME_SEQ_LO_PATH};
+pub(crate) use crate::telemetry::{MainCpuFrameTimer, mark_main_update_end};
+use crate::telemetry::{mark_main_cpu_start, record_main_cpu_end};
 use auto_freeze::{
     ActiveFreezeCapture, AsyncFreezeWriter, finalize_auto_freeze_on_exit, step_auto_freeze_capture,
 };
@@ -13,21 +27,7 @@ use auto_freeze::{
     ensure_safe_auto_freeze_dir, validate_existing_auto_freeze_dir,
 };
 use hud::{draw_chunk_bounds_gizmos, sync_debug_view_shader};
-#[cfg(feature = "gpu-timing")]
-pub(crate) use telemetry::BENCH_GPU_PHASE_TAG_NAME;
-#[cfg(test)]
-pub(crate) use telemetry::BENCH_GPU_PHASE_TAG_PATH;
-#[cfg(any(feature = "gpu-timing", test))]
-pub(crate) use telemetry::GpuPassSample;
-#[cfg(any(feature = "gpu-timing", test))]
-use telemetry::collect_fresh_gpu_pass_samples;
 use telemetry::sample_frame_diagnostics;
-#[cfg(test)]
-use telemetry::{DIAG_GPU_FRAME_SEQ_HI_PATH, DIAG_GPU_FRAME_SEQ_LO_PATH};
-#[cfg(feature = "gpu-timing")]
-use telemetry::{ExtractedDiagGpuFrameSeq, extract_diag_gpu_frame_seq, record_diag_gpu_frame_seq};
-#[cfg(any(feature = "gpu-timing", test))]
-pub(crate) use telemetry::{GpuPassBatch, collect_fresh_gpu_pass_batch, latest_gpu_batch_time};
 
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -37,7 +37,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(any(feature = "gpu-timing", test))]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bevy::app::{AppExit, OnAppExitSystems};
 #[cfg(any(feature = "gpu-timing", test))]
@@ -210,168 +212,6 @@ impl Plugin for DiagnosticsPlugin {
                     .after(ClientStep::Edit)
                     .before(ClientStep::Hud),
             );
-    }
-}
-
-#[derive(Resource)]
-pub(crate) struct MainCpuFrameTimer {
-    clock_epoch: Instant,
-    frame_start: Option<Instant>,
-    update_end: Option<Instant>,
-    prev_first_ns: Option<u64>,
-    last_interval_ms: Option<f32>,
-    last_completed_mono_ms: f64,
-    current_seq: u64,
-    last_completed_seq: Option<u64>,
-    last_completed_ms: f32,
-    last_completed_update_ms: Option<f32>,
-    last_completed_post_update_ms: Option<f32>,
-    last_main_end_telemetry_ns: u64,
-    last_first_next_telemetry_ns: u64,
-    #[cfg(test)]
-    test_clock_offset_ns: u64,
-}
-
-impl Default for MainCpuFrameTimer {
-    fn default() -> Self {
-        Self {
-            clock_epoch: Instant::now(),
-            frame_start: None,
-            update_end: None,
-            prev_first_ns: None,
-            last_interval_ms: None,
-            last_completed_mono_ms: 0.0,
-            current_seq: 0,
-            last_completed_seq: None,
-            last_completed_ms: 0.0,
-            last_completed_update_ms: None,
-            last_completed_post_update_ms: None,
-            last_main_end_telemetry_ns: 0,
-            last_first_next_telemetry_ns: 0,
-            #[cfg(test)]
-            test_clock_offset_ns: 0,
-        }
-    }
-}
-
-impl MainCpuFrameTimer {
-    #[inline]
-    fn monotonic_ns_from(&self, now: Instant) -> u64 {
-        let base = now.duration_since(self.clock_epoch).as_nanos() as u64;
-        #[cfg(test)]
-        {
-            base.saturating_add(self.test_clock_offset_ns)
-        }
-        #[cfg(not(test))]
-        {
-            base
-        }
-    }
-
-    #[inline]
-    pub(crate) fn current_seq(&self) -> u64 {
-        self.current_seq
-    }
-
-    #[inline]
-    pub(crate) const fn last_interval_ms(&self) -> Option<f32> {
-        self.last_interval_ms
-    }
-
-    #[inline]
-    pub(crate) const fn last_completed_seq(&self) -> Option<u64> {
-        self.last_completed_seq
-    }
-
-    #[inline]
-    pub(crate) const fn last_completed_ms(&self) -> f32 {
-        self.last_completed_ms
-    }
-
-    #[inline]
-    pub(crate) const fn last_completed_update_ms(&self) -> Option<f32> {
-        self.last_completed_update_ms
-    }
-
-    #[inline]
-    pub(crate) const fn last_completed_post_update_ms(&self) -> Option<f32> {
-        self.last_completed_post_update_ms
-    }
-
-    #[inline]
-    pub(crate) const fn last_main_end_telemetry_ns(&self) -> u64 {
-        self.last_main_end_telemetry_ns
-    }
-
-    #[inline]
-    pub(crate) const fn last_first_next_telemetry_ns(&self) -> u64 {
-        self.last_first_next_telemetry_ns
-    }
-
-    #[inline]
-    pub(crate) const fn last_completed_mono_ms(&self) -> f64 {
-        self.last_completed_mono_ms
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rewind_prev_first(&mut self, delta: Duration) {
-        if self.prev_first_ns.is_some() {
-            self.test_clock_offset_ns = self
-                .test_clock_offset_ns
-                .saturating_add(delta.as_nanos() as u64);
-        }
-    }
-}
-
-fn mark_main_cpu_start(
-    mut timer: ResMut<MainCpuFrameTimer>,
-    telemetry: Option<Res<SharedRenderTelemetry>>,
-) {
-    let now = Instant::now();
-    let now_ns = timer.monotonic_ns_from(now);
-    timer.last_interval_ms = timer
-        .prev_first_ns
-        .map(|prev| (now_ns.saturating_sub(prev) as f64 / 1_000_000.0) as f32);
-    timer.prev_first_ns = Some(now_ns);
-    timer.last_completed_mono_ms = now_ns as f64 / 1_000_000.0;
-    timer.last_first_next_telemetry_ns = telemetry
-        .as_deref()
-        .filter(|t| t.0.detailed_profiling_active())
-        .map_or(0, |t| t.0.elapsed_ns());
-    timer.frame_start = Some(now);
-    timer.update_end = None;
-    timer.current_seq = timer.current_seq.wrapping_add(1).max(1);
-}
-
-/// 仅在基准/精细剖析启用时挂载（由 `BenchPlugin` 注册），用于在 `Update` 尾部记录分段时间戳。
-pub(crate) fn mark_main_update_end(timer: Option<ResMut<MainCpuFrameTimer>>) {
-    if let Some(mut timer) = timer {
-        timer.update_end = Some(Instant::now());
-    }
-}
-
-fn record_main_cpu_end(
-    mut timer: ResMut<MainCpuFrameTimer>,
-    telemetry: Option<Res<SharedRenderTelemetry>>,
-) {
-    if let Some(start) = timer.frame_start.take() {
-        let end = Instant::now();
-        let total_ms = (end.saturating_duration_since(start).as_secs_f64() * 1000.0) as f32;
-        let (update_ms, post_update_ms) = match timer.update_end.take() {
-            Some(upd) => (
-                Some((upd.saturating_duration_since(start).as_secs_f64() * 1000.0) as f32),
-                Some((end.saturating_duration_since(upd).as_secs_f64() * 1000.0) as f32),
-            ),
-            None => (None, None),
-        };
-        timer.last_completed_ms = total_ms;
-        timer.last_completed_update_ms = update_ms;
-        timer.last_completed_post_update_ms = post_update_ms;
-        timer.last_main_end_telemetry_ns = telemetry
-            .as_deref()
-            .filter(|t| t.0.detailed_profiling_active())
-            .map_or(0, |t| t.0.elapsed_ns());
-        timer.last_completed_seq = Some(timer.current_seq);
     }
 }
 

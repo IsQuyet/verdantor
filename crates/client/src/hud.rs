@@ -1051,16 +1051,11 @@ fn update_hud(
     hud.force_refresh = false;
 
     // 3. 采集本帧遥测快照并更新全部结构化槽位。
-    let (three_d_disabled, paused_3d_ema_ms, scale_pct, aa_label) = sources
+    let (scale_pct, aa_label) = sources
         .render_scale
         .as_deref()
-        .map_or((false, None, 100, "SMAA High"), |p| {
-            (
-                p.three_d_disabled,
-                p.paused_3d_ema_ms,
-                p.scale.percent(),
-                p.anti_aliasing.label(),
-            )
+        .map_or((100, "SMAA High"), |p| {
+            (p.scale.percent(), p.anti_aliasing.label())
         });
     let perf = sources
         .diagnostics
@@ -1102,8 +1097,7 @@ fn update_hud(
         .diagnostics
         .as_deref()
         .map_or(8.0, FrameDiagnostics::ema_ms);
-    let (fps_num, fps_meta, fps_color) =
-        format_fps_hero(ema_ms, perf.p99_ms, three_d_disabled, paused_3d_ema_ms);
+    let (fps_num, fps_meta, fps_color) = format_fps_hero(ema_ms, perf.p99_ms);
     let cpu_stream_total = queues.stream_view_ms + queues.stream_poll_ms + queues.pack_install_ms;
     let cpu_stream_color = if cpu_stream_total >= 4.0 {
         COLOR_BAD
@@ -1336,38 +1330,14 @@ fn fps_health_color(fps: f64) -> Color {
     }
 }
 
-/// 格式化主 FPS 大字与次级帧耗摘要（清晰区分 Playing、Paused 30 FPS 解耦与 Eco Off）。
+/// 格式化主 FPS 大字与次级帧耗摘要。
 #[must_use]
-fn format_fps_hero(
-    ui_ema_ms: f64,
-    p99_ms: f32,
-    three_d_disabled: bool,
-    paused_3d_ema_ms: Option<f64>,
-) -> (String, String, Color) {
+fn format_fps_hero(ui_ema_ms: f64, p99_ms: f32) -> (String, String, Color) {
     let ui_fps = if ui_ema_ms > 0.0 {
         1000.0 / ui_ema_ms
     } else {
         0.0
     };
-    if three_d_disabled {
-        return (
-            "OFF".to_owned(),
-            format!("3D OFF / 2D {ui_fps:.0} | {ui_ema_ms:.1} ms"),
-            COLOR_TEXT_MUTED,
-        );
-    }
-    if let Some(three_d_ms) = paused_3d_ema_ms {
-        let three_d_fps = if three_d_ms > 0.0 {
-            1000.0 / three_d_ms
-        } else {
-            0.0
-        };
-        return (
-            format!("{three_d_fps:.0}"),
-            format!("3D {three_d_fps:.0} / 2D {ui_fps:.0} | {ui_ema_ms:.1} ms"),
-            COLOR_TEXT_SECONDARY,
-        );
-    }
     (
         format!("{ui_fps:.0}"),
         format!("{ui_ema_ms:.2} ms | P99 {p99_ms:.1}"),
@@ -1442,22 +1412,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hud_formats_3d_and_2d_fps_across_playing_paused_and_eco_states() {
-        let (n_play, m_play, c_play) = format_fps_hero(6.06, 8.2, false, None);
-        assert_eq!(n_play, "165");
-        assert!(m_play.contains("6.06 ms | P99 8.2"));
-        assert_eq!(c_play, COLOR_OK);
+    fn hud_formats_fps_hero_across_health_ranges() {
+        let (n_fast, m_fast, c_fast) = format_fps_hero(6.06, 8.2);
+        assert_eq!(n_fast, "165");
+        assert!(m_fast.contains("6.06 ms | P99 8.2"));
+        assert_eq!(c_fast, COLOR_OK);
 
-        let (n_live, m_live, _) = format_fps_hero(6.06, 8.2, false, Some(33.33));
-        assert_eq!(n_live, "30");
-        assert!(m_live.contains("3D 30 / 2D 165"));
+        let (n_mid, m_mid, c_mid) = format_fps_hero(16.67, 22.4);
+        assert_eq!(n_mid, "60");
+        assert!(m_mid.contains("16.67 ms | P99 22.4"));
+        assert_eq!(c_mid, COLOR_WARN);
 
-        let (n_eco, m_eco, _) = format_fps_hero(100.0, 100.0, true, None);
-        assert_eq!(n_eco, "OFF");
-        assert!(m_eco.contains("3D OFF / 2D 10"));
+        let (n_slow, m_slow, c_slow) = format_fps_hero(33.33, 50.0);
+        assert_eq!(n_slow, "30");
+        assert_eq!(c_slow, COLOR_BAD);
 
         // 所有 UI 文本保持纯 ASCII。
-        for text in [&n_play, &m_play, &n_live, &m_live, &n_eco, &m_eco] {
+        for text in [&n_fast, &m_fast, &n_mid, &m_mid, &n_slow, &m_slow] {
             assert!(text.is_ascii());
         }
     }
