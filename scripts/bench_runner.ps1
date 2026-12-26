@@ -219,6 +219,7 @@ $forbiddenExtra = @(
     "--lod-max"
 )
 $explicitInnerTimeoutSecs = 0.0
+$hasExplicitPack = $false
 $normalizedExtraArgs = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
     $rawArg = "$($ExtraArgs[$i])"
@@ -255,6 +256,26 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
         # Normalize both --bench-timeout-secs=<val> and --bench-timeout-secs <val> into two tokens matching main.rs parser.
         $normalizedExtraArgs.Add("--bench-timeout-secs")
         $normalizedExtraArgs.Add($rawVal)
+    } elseif ([string]::Equals($trimmed, "--pack", [System.StringComparison]::Ordinal) -or
+        $trimmed.StartsWith("--pack=", [System.StringComparison]::Ordinal)) {
+        $packVal = ""
+        if ($trimmed.StartsWith("--pack=", [System.StringComparison]::Ordinal)) {
+            $packVal = $trimmed.Substring("--pack=".Length)
+        } else {
+            if ($i + 1 -ge $ExtraArgs.Count) {
+                Write-ErrLine "--pack in -ExtraArgs requires a directory path."
+                exit 2
+            }
+            $i++
+            $packVal = "$($ExtraArgs[$i])"
+        }
+        if ([string]::IsNullOrWhiteSpace($packVal)) {
+            Write-ErrLine "--pack in -ExtraArgs cannot be empty or whitespace."
+            exit 2
+        }
+        $hasExplicitPack = $true
+        $normalizedExtraArgs.Add("--pack")
+        $normalizedExtraArgs.Add($packVal)
     } else {
         $normalizedExtraArgs.Add($rawArg)
     }
@@ -386,6 +407,12 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedRes)) {
 }
 if ($LodMax -ge 0) {
     $argList += @("--lod-max", "$LodMax")
+}
+if (-not $hasExplicitPack) {
+    $defaultPackDir = [System.IO.Path]::GetFullPath((Join-Path $repoRoot "packs\core"))
+    if (Test-Path -Path $defaultPackDir -PathType Container) {
+        $argList += @("--pack", $defaultPackDir)
+    }
 }
 if ($normalizedExtraArgs.Count -gt 0) {
     $argList += $normalizedExtraArgs.ToArray()

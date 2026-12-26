@@ -46,7 +46,7 @@ public static class StubBench {
                        a == "--bench-artifact-id" || a == "--bench-runner-id" ||
                        a == "--bench-warmup-secs" || a == "--bench-steady-secs" ||
                        a == "--bench-timeout-secs" || a == "--resolution" ||
-                       a == "--bench-expected-res" || a == "--lod-max") {
+                       a == "--bench-expected-res" || a == "--lod-max" || a == "--pack") {
                 if (i + 1 >= args.Length) {
                     Console.Error.WriteLine("stub missing value for " + a);
                     return 12;
@@ -244,6 +244,54 @@ try {
     $renderToml = New-StubToml -Suite "render" -Requested @("warmup", "steady") -Completed @("warmup", "steady") -StageTables @("warmup", "steady") -MultiLineArrays $true
     $r = Invoke-Runner @("-Suite", "render", "-WarmupSecs", "20", "-SteadySecs", "30", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $renderToml }
     Assert-Case "scales outer timeout for combined -WarmupSecs=20 -SteadySecs=30 (157s) and parses multi-line TOML arrays" ($r.ExitCode -eq 0 -and $r.StdOut -match "timeout_s=157\b") "exit=$($r.ExitCode) out=$($r.StdOut) err=$($r.StdErr)"
+
+    # --- Group B2: default --pack forwarding and explicit --pack preservation ---
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    $expectedDefaultPack = [System.IO.Path]::GetFullPath((Join-Path $repoRoot "packs\core"))
+    $r = Invoke-Runner @("-Stages", "steady", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $steadyToml; STUB_ARGS_LOG = $argsLogPath }
+    $fwdArgs = @(Get-Content -Path $argsLogPath)
+    $packCount = @($fwdArgs | Where-Object { $_ -ceq "--pack" }).Count
+    $packIdx = [Array]::IndexOf($fwdArgs, "--pack")
+    $defaultPackOk = ($packCount -eq 1) -and ($packIdx -ge 0) -and ($packIdx + 1 -lt $fwdArgs.Length) -and ($fwdArgs[$packIdx + 1] -ceq $expectedDefaultPack)
+    Assert-Case "forwards default --pack <repoRoot>/packs/core once when omitted" ($r.ExitCode -eq 0 -and $defaultPackOk) "exit=$($r.ExitCode) packCount=$packCount expected=$expectedDefaultPack args=$($fwdArgs -join '|') err=$($r.StdErr)"
+
+    $customPackDir = Join-Path $tempRoot "custom pack"
+    $r = Invoke-Runner @("-Stages", "steady", "-ExtraArgs", "--pack=$customPackDir", "-Binary", $stubExe, "-OutDir", $outDir) @{ STUB_TOML = $steadyToml; STUB_ARGS_LOG = $argsLogPath }
+    $fwdArgs = @(Get-Content -Path $argsLogPath)
+    $packCount = @($fwdArgs | Where-Object { $_ -ceq "--pack" }).Count
+    $packIdx = [Array]::IndexOf($fwdArgs, "--pack")
+    $customPackEqOk = ($packCount -eq 1) -and ($packIdx -ge 0) -and ($packIdx + 1 -lt $fwdArgs.Length) -and ($fwdArgs[$packIdx + 1] -ceq $customPackDir) -and (-not ($fwdArgs -contains "--pack=$customPackDir"))
+    Assert-Case "normalizes explicit --pack=<dir> without appending default pack" ($r.ExitCode -eq 0 -and $customPackEqOk) "exit=$($r.ExitCode) packCount=$packCount expected=$customPackDir args=$($fwdArgs -join '|') err=$($r.StdErr)"
+
+    $psExe = Join-Path $PSHOME "powershell.exe"
+    $cmdScript = "& '$($runnerPath -replace "'", "''")' -Stages 'steady' -Binary '$($stubExe -replace "'", "''")' -OutDir '$($outDir -replace "'", "''")' -ExtraArgs @('--pack', '$($customPackDir -replace "'", "''")')"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psExe
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables["STUB_TOML"] = $steadyToml
+    $psi.EnvironmentVariables["STUB_ARGS_LOG"] = $argsLogPath
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command `"$($cmdScript -replace '"', '\"')`""
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        [void]$p.Start()
+        $cmdOut = $p.StandardOutput.ReadToEnd()
+        $cmdErr = $p.StandardError.ReadToEnd()
+        $p.WaitForExit()
+        $cmdExit = $p.ExitCode
+    } finally {
+        $p.Dispose()
+    }
+    $fwdArgs = @(Get-Content -Path $argsLogPath)
+    $packCount = @($fwdArgs | Where-Object { $_ -ceq "--pack" }).Count
+    $packIdx = [Array]::IndexOf($fwdArgs, "--pack")
+    $customPackPairOk = ($packCount -eq 1) -and ($packIdx -ge 0) -and ($packIdx + 1 -lt $fwdArgs.Length) -and ($fwdArgs[$packIdx + 1] -ceq $customPackDir)
+    Assert-Case "preserves explicit two-token --pack <dir> without duplicating default pack" ($cmdExit -eq 0 -and $customPackPairOk) "exit=$cmdExit packCount=$packCount expected=$customPackDir args=$($fwdArgs -join '|') out=$cmdOut err=$cmdErr"
+
+    $r = Invoke-Runner @("-Stages", "steady", "-ExtraArgs", "--pack=", "-Binary", $stubExe, "-OutDir", $outDir)
+    Assert-Case "rejects empty --pack= in -ExtraArgs" ($r.ExitCode -eq 2 -and $r.StdErr -match "--pack") "exit=$($r.ExitCode) err=$($r.StdErr)"
 
     # --- Group C: acceptance_eligible fail-closed vs -AllowNonAcceptance ---
     $nonAcceptToml = New-StubToml -Suite "render" -Requested @("warmup", "steady") -Completed @("warmup", "steady") -StageTables @("warmup", "steady") -AcceptanceEligible $false
