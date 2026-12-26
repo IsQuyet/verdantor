@@ -3,44 +3,45 @@ use bevy::camera::primitives::Aabb;
 use bevy::math::Vec3;
 use bevy::mesh::{Indices, Mesh, MeshVertexAttribute, PrimitiveTopology, VertexAttributeValues};
 use bevy::render::render_resource::VertexFormat;
-use mesher::{SurfaceGeometry, SurfaceVertex};
+use mesher::{SurfaceGeometry, SurfaceVertex, decode_block_material};
+use voxel::NaturalId;
+
+/// 地形 GPU 紧凑顶点步长（严格 16 B / 128 bit，与未来全局页式 GPU Arena Vertex Pulling 位布局一致）。
+pub const TERRAIN_VERTEX_STRIDE_BYTES: usize = 16;
 
 /// 每个体素边长对应 0.5 米，保证 32³ Chunk 恰好为 16 米立方。
 pub const VOXEL_METERS: f32 = 0.5;
 pub const CHUNK_SIZE_METERS: f32 = voxel::CHUNK_EDGE as f32 * VOXEL_METERS;
 
-/// 打包局部坐标最小边界（米）：覆盖 32³ 块体 `[0, 16]` m、SN 边界格元外延及 LOD 裙边。
+/// 打包局部坐标最小边界（米）：覆盖 32³ 块体 `[0, 16]` m、边界外延及 LOD 过渡带。
 pub const PACKED_POS_MIN: f32 = -1.5;
-/// 打包局部坐标跨度（米）：`16.0 / 20.0 * 65535 = 52428` 为精确整数，保证跨块接缝零裂隙。
+/// 打包局部坐标跨度（米）：`16.0 / 20.0 * 65535 = 52428` 为精确整数，保证 L0–L4 跨块接缝零裂隙。
 pub const PACKED_POS_SPAN: f32 = 20.0;
 
-/// 紧凑 16-bit 归一化局部坐标属性（`Unorm16x4`，8 B/顶点；xyz 映射 `[-1.5, 18.5]` m，w 保留为 0）。
-pub const ATTRIBUTE_PACKED_POS: MeshVertexAttribute = MeshVertexAttribute::new(
-    "TerrainPackedPos",
-    0x5645_5244_0000_0006,
-    VertexFormat::Unorm16x4,
+/// 八面体法线单轴量化位数（`[-2047, 2047]` 偏置至 `[0..=4094]`，全向最大误差 `< 0.06°`，六主轴零误差）。
+pub const OCT_NORMAL_BITS: u32 = 12;
+pub const OCT_NORMAL_BIAS: i32 = (1 << (OCT_NORMAL_BITS - 1)) - 1;
+pub const OCT_NORMAL_MAX: f32 = OCT_NORMAL_BIAS as f32;
+
+/// 自然材质单通道权重位数（7-bit `[0..=127]`，四路权重之和恒等于 `127`，第 4 路由 `127 - w0 - w1 - w2` 精确还原）。
+pub const MAT_WEIGHT_BITS: u32 = 7;
+pub const MAT_WEIGHT_MAX: u8 = (1 << MAT_WEIGHT_BITS) - 1;
+
+/// `word1` 第 30 位标记：`0` = 自然 4 路混合模式，`1` = 硬方块单材质模式。
+pub const WORD1_IS_BLOCK_BIT: u32 = 1 << 30;
+
+/// 16 B（`Uint32x4`）紧凑地形顶点属性：
+/// - `w0` (`[0..16)=px`, `[16..32)=py`): `Unorm16` 局部 X/Y（`[-1.5, 18.5]` m）
+/// - `w1` (`[0..16)=pz`, `[16..23)=w0`, `[23..30)=w1`, `[30]=is_block`, `[31]=0`): 局部 Z + 前两路权重 + 模式位
+/// - `w2` (`[0..32)`): 自然模式打包 `id0..id3`（`4×u8`）；方块模式直接存 32 位 `BlockId`（无损兼容 `BlockId > 255`）
+/// - `w3` (`[0..12)=nx`, `[12..24)=ny`, `[24..31)=w2`, `[31]=0`): 12-bit 八面体法线 + 第 3 路权重
+pub const ATTRIBUTE_PACKED_VERTEX: MeshVertexAttribute = MeshVertexAttribute::new(
+    "TerrainPackedVertex",
+    0x5645_5244_0000_000A,
+    VertexFormat::Uint32x4,
 );
 
-/// 八面体编码单位法线属性（`Snorm16x2`，4 B/顶点，着色器无分支解码）。
-pub const ATTRIBUTE_PACKED_NORMAL: MeshVertexAttribute = MeshVertexAttribute::new(
-    "TerrainPackedNormal",
-    0x5645_5244_0000_0007,
-    VertexFormat::Snorm16x2,
-);
-
-/// 紧凑 4 槽位材质编号属性（`Uint16x4`，8 B/顶点，完整保留 16-bit ID 与 `BLOCK_MATERIAL_FLAG`）。
-pub const ATTRIBUTE_MAT_IDS: MeshVertexAttribute = MeshVertexAttribute::new(
-    "TerrainMatIds",
-    0x5645_5244_0000_0008,
-    VertexFormat::Uint16x4,
-);
-
-/// 与 `ATTRIBUTE_MAT_IDS` 对齐的 4 路线性插值权重（`Unorm8x4`，4 B/顶点）。
-pub const ATTRIBUTE_MAT_WEIGHTS: MeshVertexAttribute = MeshVertexAttribute::new(
-    "TerrainMatWeights",
-    0x5645_5244_0000_0009,
-    VertexFormat::Unorm8x4,
-);
+const _: () = assert!(VertexFormat::Uint32x4.size() as usize == TERRAIN_VERTEX_STRIDE_BYTES);
 
 /// 直接从 Bevy `Mesh` 的顶点属性与索引缓冲计算真实 GPU 几何字节数（顶点缓冲 + 索引缓冲）。
 #[must_use]
@@ -56,24 +57,30 @@ pub struct MeshPackScratch {
     indices: Vec<u32>,
 }
 
-/// 将局部米制坐标线性量化到 `[0..=65535]`（L0 量化误差 <= 0.16 mm，`w` 通道保留为 0）。
+/// 16 B 顶点内部携带的材质载荷（自然 4 路混合或硬方块单材质）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedMaterial {
+    Natural { ids: [u8; 4], weights: [u8; 4] },
+    Block { id: u32 },
+}
+
+/// 将局部米制坐标线性量化到 `[0..=65535]`（L0 量化误差 `<= 0.16 mm`，L4 `<= 2.5 mm`，接缝精确整除）。
 #[inline]
 #[must_use]
-pub fn encode_packed_pos(pos_m: [f32; 3]) -> [u16; 4] {
+pub fn encode_packed_pos(pos_m: [f32; 3]) -> [u16; 3] {
     const SCALE: f32 = 65535.0 / PACKED_POS_SPAN;
     [
         ((pos_m[0] - PACKED_POS_MIN) * SCALE + 0.5).clamp(0.0, 65535.0) as u16,
         ((pos_m[1] - PACKED_POS_MIN) * SCALE + 0.5).clamp(0.0, 65535.0) as u16,
         ((pos_m[2] - PACKED_POS_MIN) * SCALE + 0.5).clamp(0.0, 65535.0) as u16,
-        0,
     ]
 }
 
-/// 将 `Unorm16x4` 打包位置解码回局部米制坐标（与 GPU 解包公式一致）。
+/// 将 16-bit 量化位置解码回局部米制坐标（与 GPU 解包公式一致）。
 #[cfg(test)]
 #[inline]
 #[must_use]
-pub fn decode_packed_pos(packed: [u16; 4]) -> [f32; 3] {
+pub fn decode_packed_pos(packed: [u16; 3]) -> [f32; 3] {
     [
         PACKED_POS_MIN + (f32::from(packed[0]) / 65535.0) * PACKED_POS_SPAN,
         PACKED_POS_MIN + (f32::from(packed[1]) / 65535.0) * PACKED_POS_SPAN,
@@ -81,7 +88,7 @@ pub fn decode_packed_pos(packed: [u16; 4]) -> [f32; 3] {
     ]
 }
 
-/// 将单位法线执行八面体投影并量化至 `Snorm16x2`（精度 < 0.01°）。
+/// 将单位法线执行八面体投影并量化至对称 12-bit 整数 `[-2047, 2047]`（全向最大误差 `< 0.06°`）。
 #[inline]
 #[must_use]
 pub fn encode_octahedral_normal(normal: [f32; 3]) -> [i16; 2] {
@@ -101,8 +108,8 @@ pub fn encode_octahedral_normal(normal: [f32; 3]) -> [i16; 2] {
         ox = wx;
         oy = wy;
     }
-    let qx = (ox * 32767.0).clamp(-32767.0, 32767.0);
-    let qy = (oy * 32767.0).clamp(-32767.0, 32767.0);
+    let qx = (ox * OCT_NORMAL_MAX).clamp(-OCT_NORMAL_MAX, OCT_NORMAL_MAX);
+    let qy = (oy * OCT_NORMAL_MAX).clamp(-OCT_NORMAL_MAX, OCT_NORMAL_MAX);
     [
         (qx + 0.5_f32.copysign(qx)) as i16,
         (qy + 0.5_f32.copysign(qy)) as i16,
@@ -113,13 +120,152 @@ pub fn encode_octahedral_normal(normal: [f32; 3]) -> [i16; 2] {
 #[inline]
 #[must_use]
 pub fn decode_octahedral_normal(packed: [i16; 2]) -> [f32; 3] {
-    let ex = (f32::from(packed[0]) / 32767.0).clamp(-1.0, 1.0);
-    let ey = (f32::from(packed[1]) / 32767.0).clamp(-1.0, 1.0);
+    let ex = (f32::from(packed[0]) / OCT_NORMAL_MAX).clamp(-1.0, 1.0);
+    let ey = (f32::from(packed[1]) / OCT_NORMAL_MAX).clamp(-1.0, 1.0);
     let nz = 1.0 - ex.abs() - ey.abs();
     let t = (-nz).max(0.0);
     let wx = if ex >= 0.0 { -t } else { t };
     let wy = if ey >= 0.0 { -t } else { t };
     Vec3::new(ex + wx, ey + wy, nz).normalize().to_array()
+}
+
+/// 将 4 路材质权重按最大余数法量化至整数 `[0..=127]`，严格保证四通道之和恒等于 `127`。
+#[must_use]
+pub fn quantize_mat_weights(weights: [f32; 4]) -> [u8; 4] {
+    let clean = weights.map(|w| if w.is_finite() && w > 0.0 { w } else { 0.0 });
+    let sum: f32 = clean.iter().sum();
+    if sum <= 0.0 {
+        return [MAT_WEIGHT_MAX, 0, 0, 0];
+    }
+
+    let scale = f32::from(MAT_WEIGHT_MAX) / sum;
+    let mut out = [0_u8; 4];
+    let mut rem = [0.0_f32; 4];
+    let mut total = 0_u32;
+
+    for i in 0..4 {
+        let exact = clean[i] * scale;
+        let base = (exact.floor() as u32).min(u32::from(MAT_WEIGHT_MAX));
+        out[i] = base as u8;
+        rem[i] = exact - base as f32;
+        total += base;
+    }
+
+    let target = u32::from(MAT_WEIGHT_MAX);
+    while total < target {
+        let mut best_idx = None;
+        let mut best_rem = -1.0_f32;
+        for i in 0..4 {
+            if clean[i] > 0.0 && out[i] < MAT_WEIGHT_MAX && rem[i] > best_rem {
+                best_rem = rem[i];
+                best_idx = Some(i);
+            }
+        }
+        let Some(idx) = best_idx else {
+            break;
+        };
+        out[idx] += 1;
+        rem[idx] = -1.0;
+        total += 1;
+    }
+
+    while total > target {
+        let mut drop_idx = None;
+        let mut smallest_rem = f32::INFINITY;
+        for i in 0..4 {
+            if out[i] > 0 && rem[i] < smallest_rem {
+                smallest_rem = rem[i];
+                drop_idx = Some(i);
+            }
+        }
+        let Some(idx) = drop_idx else {
+            break;
+        };
+        out[idx] -= 1;
+        rem[idx] = f32::INFINITY;
+        total -= 1;
+    }
+
+    out
+}
+
+/// 将局部坐标、法线与材质载荷打包为 16 B（`[u32; 4]`）紧凑 GPU 顶点。
+#[inline]
+#[must_use]
+pub fn pack_terrain_vertex(
+    pos_m: [f32; 3],
+    normal: [f32; 3],
+    material: PackedMaterial,
+) -> [u32; 4] {
+    let [px, py, pz] = encode_packed_pos(pos_m);
+    let [nx, ny] = encode_octahedral_normal(normal);
+    let qx = (i32::from(nx) + OCT_NORMAL_BIAS) as u32;
+    let qy = (i32::from(ny) + OCT_NORMAL_BIAS) as u32;
+
+    let w0 = u32::from(px) | (u32::from(py) << 16);
+    match material {
+        PackedMaterial::Natural { ids, weights } => {
+            debug_assert_eq!(
+                weights.iter().map(|&w| u32::from(w)).sum::<u32>(),
+                u32::from(MAT_WEIGHT_MAX),
+                "自然材质四路权重之和必须守恒等于 MAT_WEIGHT_MAX"
+            );
+            let w1 = u32::from(pz)
+                | (u32::from(weights[0] & MAT_WEIGHT_MAX) << 16)
+                | (u32::from(weights[1] & MAT_WEIGHT_MAX) << 23);
+            let w2 = u32::from_le_bytes(ids);
+            let w3 = qx | (qy << 12) | (u32::from(weights[2] & MAT_WEIGHT_MAX) << 24);
+            [w0, w1, w2, w3]
+        }
+        PackedMaterial::Block { id } => {
+            let w1 = u32::from(pz) | WORD1_IS_BLOCK_BIT;
+            let w2 = id;
+            let w3 = qx | (qy << 12);
+            [w0, w1, w2, w3]
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct UnpackedTerrainVertex {
+    pub pos_m: [f32; 3],
+    pub normal: [f32; 3],
+    pub material: PackedMaterial,
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn unpack_terrain_vertex(packed: [u32; 4]) -> UnpackedTerrainVertex {
+    let px = (packed[0] & 0xFFFF) as u16;
+    let py = (packed[0] >> 16) as u16;
+    let pz = (packed[1] & 0xFFFF) as u16;
+    let pos_m = decode_packed_pos([px, py, pz]);
+
+    let nx = ((packed[3] & 0xFFF) as i32 - OCT_NORMAL_BIAS) as i16;
+    let ny = (((packed[3] >> 12) & 0xFFF) as i32 - OCT_NORMAL_BIAS) as i16;
+    let normal = decode_octahedral_normal([nx, ny]);
+
+    let is_block = (packed[1] & WORD1_IS_BLOCK_BIT) != 0;
+    let material = if is_block {
+        PackedMaterial::Block { id: packed[2] }
+    } else {
+        let ids = packed[2].to_le_bytes();
+        let w0 = ((packed[1] >> 16) & u32::from(MAT_WEIGHT_MAX)) as u8;
+        let w1 = ((packed[1] >> 23) & u32::from(MAT_WEIGHT_MAX)) as u8;
+        let w2 = ((packed[3] >> 24) & u32::from(MAT_WEIGHT_MAX)) as u8;
+        let w3 = MAT_WEIGHT_MAX.saturating_sub(w0.saturating_add(w1).saturating_add(w2));
+        PackedMaterial::Natural {
+            ids,
+            weights: [w0, w1, w2, w3],
+        }
+    };
+
+    UnpackedTerrainVertex {
+        pos_m,
+        normal,
+        material,
+    }
 }
 
 /// 单 Chunk 打包时的顶点重映射与膨胀率统计。
@@ -142,15 +288,14 @@ pub struct PackedTerrainMesh {
 
 #[derive(Clone, Copy)]
 struct RemapEntry {
-    mat_ids: [u16; 4],
-    mat_weights: [u8; 4],
+    material: PackedMaterial,
     out_idx: u32,
     next: u32,
 }
 
-/// 将 `SurfaceGeometry` 转为对齐 4 材质槽位的 GPU 网格。
+/// 将 `SurfaceGeometry` 转为对齐 4 材质槽位的 16 B 紧凑 GPU 网格。
 ///
-/// 同一三角形的三个角点必须使用相同的有序材质槽位 `[m0, m1, m2, m3]`，
+/// 同一三角形的三个角点必须使用相同的有序材质槽位 `[m0, m1, m2, m3]`（或同为方块单材质），
 /// 否则片元线性插值权重会错位；绝大多数 1–2 材质区域可零拆点复用顶点。
 pub fn pack_terrain_mesh(
     geometry: &SurfaceGeometry,
@@ -168,10 +313,7 @@ pub fn pack_terrain_mesh(
     scratch.indices.reserve(geometry.indices.len());
 
     let cap = input_count + input_count / 16;
-    let mut positions: Vec<[u16; 4]> = Vec::with_capacity(cap);
-    let mut normals: Vec<[i16; 2]> = Vec::with_capacity(cap);
-    let mut mat_ids: Vec<[u16; 4]> = Vec::with_capacity(cap);
-    let mut mat_weights: Vec<[u8; 4]> = Vec::with_capacity(cap);
+    let mut vertices: Vec<[u32; 4]> = Vec::with_capacity(cap);
 
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
@@ -183,11 +325,26 @@ pub fn pack_terrain_mesh(
             &geometry.vertices[corners[1]],
             &geometry.vertices[corners[2]],
         ]);
+        let block_id = decode_block_material(NaturalId(slot_ids[0]));
 
         for orig_idx in corners {
             let vertex = &geometry.vertices[orig_idx];
-            let weights = encode_mat_weights(remap_weights(vertex, slot_ids, fallback_weights));
-            if let Some(reused) = find_remapped(scratch, orig_idx, slot_ids, weights) {
+            let material = if let Some(bid) = block_id {
+                PackedMaterial::Block {
+                    id: u32::from(bid.0),
+                }
+            } else {
+                let nat_ids = slot_ids.map(|id| u8::try_from(id).unwrap_or(0));
+                let safe_slots = nat_ids.map(u16::from);
+                let weights =
+                    quantize_mat_weights(remap_weights(vertex, safe_slots, fallback_weights));
+                PackedMaterial::Natural {
+                    ids: nat_ids,
+                    weights,
+                }
+            };
+
+            if let Some(reused) = find_remapped(scratch, orig_idx, material) {
                 scratch.indices.push(reused);
                 continue;
             }
@@ -202,18 +359,14 @@ pub fn pack_terrain_mesh(
                 max[axis] = max[axis].max(pos_m[axis]);
             }
 
-            let out_idx = u32::try_from(positions.len()).expect("单 Chunk 顶点数不超过 u32 上限");
-            positions.push(encode_packed_pos(pos_m));
-            normals.push(encode_octahedral_normal(vertex.normal));
-            mat_ids.push(slot_ids);
-            mat_weights.push(weights);
+            let out_idx = u32::try_from(vertices.len()).expect("单 Chunk 顶点数不超过 u32 上限");
+            vertices.push(pack_terrain_vertex(pos_m, vertex.normal, material));
             scratch.indices.push(out_idx);
 
             let prev = scratch.head[orig_idx];
             let entry_idx = u32::try_from(scratch.entries.len()).expect("重映射表项数不超过 u32");
             scratch.entries.push(RemapEntry {
-                mat_ids: slot_ids,
-                mat_weights: weights,
+                material,
                 out_idx,
                 next: prev,
             });
@@ -226,7 +379,7 @@ pub fn pack_terrain_mesh(
     }
 
     let triangle_count = scratch.indices.len() / 3;
-    let output_vertices = positions.len();
+    let output_vertices = vertices.len();
     let mesh_indices = if output_vertices <= usize::from(u16::MAX) {
         Indices::U16(scratch.indices.iter().map(|&i| i as u16).collect())
     } else {
@@ -238,17 +391,8 @@ pub fn pack_terrain_mesh(
         RenderAssetUsages::RENDER_WORLD,
     );
     mesh.insert_attribute(
-        ATTRIBUTE_PACKED_POS,
-        VertexAttributeValues::Unorm16x4(positions),
-    );
-    mesh.insert_attribute(
-        ATTRIBUTE_PACKED_NORMAL,
-        VertexAttributeValues::Snorm16x2(normals),
-    );
-    mesh.insert_attribute(ATTRIBUTE_MAT_IDS, VertexAttributeValues::Uint16x4(mat_ids));
-    mesh.insert_attribute(
-        ATTRIBUTE_MAT_WEIGHTS,
-        VertexAttributeValues::Unorm8x4(mat_weights),
+        ATTRIBUTE_PACKED_VERTEX,
+        VertexAttributeValues::Uint32x4(vertices),
     );
     mesh.insert_indices(mesh_indices);
 
@@ -277,23 +421,17 @@ pub fn pack_terrain_mesh(
 fn find_remapped(
     scratch: &MeshPackScratch,
     orig_idx: usize,
-    slot_ids: [u16; 4],
-    mat_weights: [u8; 4],
+    material: PackedMaterial,
 ) -> Option<u32> {
     let mut cursor = scratch.head[orig_idx];
     while cursor != u32::MAX {
         let entry = scratch.entries[cursor as usize];
-        if entry.mat_ids == slot_ids && entry.mat_weights == mat_weights {
+        if entry.material == material {
             return Some(entry.out_idx);
         }
         cursor = entry.next;
     }
     None
-}
-
-#[inline]
-fn encode_mat_weights(weights: [f32; 4]) -> [u8; 4] {
-    weights.map(|w| (w * 255.0 + 0.5).clamp(0.0, 255.0) as u8)
 }
 
 fn align_triangle_materials(corners: [&SurfaceVertex; 3]) -> ([u16; 4], [f32; 4]) {
@@ -379,7 +517,8 @@ fn remap_weights(
 
 #[cfg(test)]
 mod tests {
-    use voxel::{ChunkCoord, NaturalId};
+    use mesher::encode_block_material;
+    use voxel::{BlockId, ChunkCoord, NaturalId};
     use world::{StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStreamer};
 
     use super::*;
@@ -399,6 +538,14 @@ mod tests {
         }
     }
 
+    fn unpack_mesh_vertices(mesh: &Mesh) -> Vec<UnpackedTerrainVertex> {
+        let Some(VertexAttributeValues::Uint32x4(raw)) = mesh.attribute(ATTRIBUTE_PACKED_VERTEX)
+        else {
+            panic!("缺少 16 B ATTRIBUTE_PACKED_VERTEX 属性");
+        };
+        raw.iter().copied().map(unpack_terrain_vertex).collect()
+    }
+
     #[test]
     fn reversed_dual_material_vertices_share_without_splitting() {
         let geometry = SurfaceGeometry {
@@ -416,22 +563,29 @@ mod tests {
         let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("非空网格必须成功打包");
         assert_eq!(packed.stats.input_vertices, 4);
         assert_eq!(packed.stats.output_vertices, 4);
+        assert_eq!(
+            packed.mesh.get_vertex_size(),
+            TERRAIN_VERTEX_STRIDE_BYTES as u64
+        );
 
-        let Some(VertexAttributeValues::Uint16x4(ids)) = packed.mesh.attribute(ATTRIBUTE_MAT_IDS)
-        else {
-            panic!("缺少对齐后的材质编号属性");
+        let verts = unpack_mesh_vertices(&packed.mesh);
+        for v in &verts {
+            let PackedMaterial::Natural { ids, weights } = v.material else {
+                panic!("期望自然模式顶点");
+            };
+            assert_eq!(ids, [1, 2, 0, 0]);
+            assert_eq!(weights.iter().map(|&w| u16::from(w)).sum::<u16>(), 127);
+        }
+        let PackedMaterial::Natural { weights: w0, .. } = verts[0].material else {
+            unreachable!();
         };
-        let Some(VertexAttributeValues::Unorm8x4(weights)) =
-            packed.mesh.attribute(ATTRIBUTE_MAT_WEIGHTS)
-        else {
-            panic!("缺少对齐后的材质权重属性");
+        let PackedMaterial::Natural { weights: w1, .. } = verts[1].material else {
+            unreachable!();
         };
-
-        assert!(ids.iter().all(|&v| v == [1, 2, 0, 0]));
-        assert!((f32::from(weights[0][0]) / 255.0 - 0.8).abs() < 0.005);
-        assert!((f32::from(weights[0][1]) / 255.0 - 0.2).abs() < 0.005);
-        assert!((f32::from(weights[1][0]) / 255.0 - 0.3).abs() < 0.005);
-        assert!((f32::from(weights[1][1]) / 255.0 - 0.7).abs() < 0.005);
+        assert!((f32::from(w0[0]) / 127.0 - 0.8).abs() < 0.008);
+        assert!((f32::from(w0[1]) / 127.0 - 0.2).abs() < 0.008);
+        assert!((f32::from(w1[0]) / 127.0 - 0.3).abs() < 0.008);
+        assert!((f32::from(w1[1]) / 127.0 - 0.7).abs() < 0.008);
     }
 
     #[test]
@@ -453,26 +607,24 @@ mod tests {
         // 顶点 1 和 2 在两个三角形中的材质并集不同（[1,2] vs [1,2,3,4]），因此局部拆点。
         assert_eq!(packed.stats.output_vertices, 6);
 
-        let Some(VertexAttributeValues::Uint16x4(ids)) = packed.mesh.attribute(ATTRIBUTE_MAT_IDS)
-        else {
-            panic!("缺少材质编号属性");
-        };
-        let Some(VertexAttributeValues::Unorm8x4(weights)) =
-            packed.mesh.attribute(ATTRIBUTE_MAT_WEIGHTS)
-        else {
-            panic!("缺少材质权重属性");
-        };
+        let verts = unpack_mesh_vertices(&packed.mesh);
         let Some(Indices::U16(indices)) = packed.mesh.indices() else {
             panic!("缺少 U16 索引");
         };
 
         for tri in indices.chunks_exact(3) {
-            assert_eq!(ids[tri[0] as usize], ids[tri[1] as usize]);
-            assert_eq!(ids[tri[1] as usize], ids[tri[2] as usize]);
+            let ids_of = |idx: u16| match verts[idx as usize].material {
+                PackedMaterial::Natural { ids, .. } => ids,
+                PackedMaterial::Block { .. } => panic!("期望自然模式"),
+            };
+            assert_eq!(ids_of(tri[0]), ids_of(tri[1]));
+            assert_eq!(ids_of(tri[1]), ids_of(tri[2]));
         }
-        for w in weights {
-            let sum: f32 = w.iter().map(|&b| f32::from(b) / 255.0).sum();
-            assert!((sum - 1.0).abs() < 0.01, "权重和应归一化为 1.0，实际 {sum}");
+        for v in verts {
+            let PackedMaterial::Natural { weights, .. } = v.material else {
+                panic!("期望自然模式");
+            };
+            assert_eq!(weights.iter().map(|&w| u16::from(w)).sum::<u16>(), 127);
         }
     }
 
@@ -496,25 +648,30 @@ mod tests {
                 total_in += packed.stats.input_vertices;
                 total_out += packed.stats.output_vertices;
                 total_tris += packed.stats.triangle_count;
-                assert_eq!(packed.mesh.get_vertex_size(), 24);
+                assert_eq!(
+                    packed.mesh.get_vertex_size(),
+                    TERRAIN_VERTEX_STRIDE_BYTES as u64
+                );
                 assert_eq!(packed.stats.gpu_bytes, mesh_gpu_bytes(&packed.mesh));
 
-                let Some(VertexAttributeValues::Uint16x4(ids)) =
-                    packed.mesh.attribute(ATTRIBUTE_MAT_IDS)
-                else {
-                    panic!("缺少材质编号属性");
-                };
+                let verts = unpack_mesh_vertices(&packed.mesh);
                 let Some(Indices::U16(indices)) = packed.mesh.indices() else {
                     panic!("缺少 U16 索引");
                 };
                 assert_eq!(
                     packed.stats.gpu_bytes,
-                    packed.stats.output_vertices * 24 + indices.len() * 2
+                    packed.stats.output_vertices * TERRAIN_VERTEX_STRIDE_BYTES + indices.len() * 2
                 );
                 for tri in indices.chunks_exact(3) {
-                    let a = ids[tri[0] as usize];
-                    assert_eq!(a, ids[tri[1] as usize]);
-                    assert_eq!(a, ids[tri[2] as usize]);
+                    let ids_of = |idx: u16| match verts[idx as usize].material {
+                        PackedMaterial::Natural { ids, .. } => ids,
+                        PackedMaterial::Block { id } => {
+                            [(id & 0xFF) as u8, ((id >> 8) & 0xFF) as u8, 0, 0]
+                        }
+                    };
+                    let a = ids_of(tri[0]);
+                    assert_eq!(a, ids_of(tri[1]));
+                    assert_eq!(a, ids_of(tri[2]));
                 }
             }
         }
@@ -528,32 +685,61 @@ mod tests {
     }
 
     #[test]
-    fn packed_position_unorm16_roundtrip_stays_submillimeter_and_preserves_seams() {
-        let mut max_err = 0.0_f32;
+    fn l0_to_l4_seam_position_precision_preserves_zero_crack_and_step_bounds() {
+        let mut max_l0_err = 0.0_f32;
         for &vx in &[-1.25_f32, -0.5, 0.0, 0.375, 16.0, 31.875, 32.0, 32.5, 33.25] {
             let pos = [vx * VOXEL_METERS, 8.1234, (32.0 - vx) * VOXEL_METERS];
-            let packed = encode_packed_pos(pos);
-            assert!(packed[0] > 0 && packed[0] < u16::MAX);
-            assert!(packed[2] > 0 && packed[2] < u16::MAX);
-            let decoded = decode_packed_pos(packed);
+            let packed = pack_terrain_vertex(
+                pos,
+                [0.0, 1.0, 0.0],
+                PackedMaterial::Natural {
+                    ids: [1, 0, 0, 0],
+                    weights: [MAT_WEIGHT_MAX, 0, 0, 0],
+                },
+            );
+            let decoded = unpack_terrain_vertex(packed).pos_m;
             for axis in 0..3 {
-                max_err = max_err.max((decoded[axis] - pos[axis]).abs());
+                max_l0_err = max_l0_err.max((decoded[axis] - pos[axis]).abs());
             }
         }
-        assert!(max_err < 1e-3, "L0 位置量化误差超限: {max_err}");
+        assert!(max_l0_err < 2e-4, "L0 位置量化误差超限: {max_l0_err}");
 
-        // 接缝校验：x=0 与相邻块 x=16.0 量化差值为精确整数 52428，解码跨度严格等于 CHUNK_SIZE_METERS。
-        let seam_a = encode_packed_pos([0.123, 5.678, 9.012]);
-        let seam_b = encode_packed_pos([CHUNK_SIZE_METERS + 0.123, 5.678, 9.012]);
-        assert_eq!(seam_b[0] - seam_a[0], 52_428);
+        // L0–L4 同级跨块接缝：x 与 x + 16.0 的量化差值为精确整数 52428，解码跨度严格等于 CHUNK_SIZE_METERS。
+        // 在 L4（scale = 16）下，相邻 256m 粗块接缝处的量化偏移完全一致，接缝缝隙为 0.0 m；
+        // 且 L4 局部网格最细 1/16 体素步长（0.03125 格 = 0.015625 m，世界 0.25 m）与单步量化误差 <= 2.5 mm。
+        for &sample_x in &[
+            0.0_f32, 0.015_625, 0.031_25, 0.062_5, 0.123, 0.25, 0.5, 1.25,
+        ] {
+            let seam_a = encode_packed_pos([sample_x, 5.678, 9.012]);
+            let seam_b = encode_packed_pos([CHUNK_SIZE_METERS + sample_x, 5.678, 9.012]);
+            assert_eq!(seam_b[0] - seam_a[0], 52_428);
+            let l4_world_gap = ((decode_packed_pos(seam_b)[0] - decode_packed_pos(seam_a)[0])
+                - CHUNK_SIZE_METERS)
+                .abs()
+                * 16.0;
+            assert!(
+                l4_world_gap < 2e-4,
+                "L4 同级接缝世界偏差过大: {l4_world_gap}"
+            );
+        }
+
+        // L4 单轴世界坐标最大量化误差：16 × (20.0 / 65535 / 2) ≈ 2.44 mm < 2.5 mm（与 24 B 顶点零退化）。
+        let mut max_l4_world_err = 0.0_f32;
+        for step in 0..=400_u32 {
+            let local_x = (step as f32 / 400.0) * 16.25;
+            let q = encode_packed_pos([local_x, 0.0, 0.0]);
+            let decoded_x = decode_packed_pos(q)[0];
+            max_l4_world_err = max_l4_world_err.max((decoded_x - local_x).abs() * 16.0);
+        }
         assert!(
-            ((decode_packed_pos(seam_b)[0] - decode_packed_pos(seam_a)[0]) - 16.0).abs() < 1e-5
+            max_l4_world_err < 0.0025,
+            "L4 粗块世界位置最大量化误差超限: {max_l4_world_err:.6} m"
         );
     }
 
     #[test]
-    fn packed_normal_octahedral_snorm16_roundtrip_all_octants() {
-        let mut dirs = vec![
+    fn packed_normal_octahedral_12bit_roundtrip_all_octants() {
+        let cardinals = [
             [1.0, 0.0, 0.0],
             [-1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
@@ -561,9 +747,28 @@ mod tests {
             [0.0, 0.0, 1.0],
             [0.0, 0.0, -1.0],
         ];
-        for sx in [-1.0_f32, 0.0, 1.0] {
-            for sy in [-1.0_f32, -0.37, 0.37, 1.0] {
-                for sz in [-1.0_f32, -0.15, 0.15, 1.0] {
+        for dir in cardinals {
+            let packed = pack_terrain_vertex(
+                [8.0, 8.0, 8.0],
+                dir,
+                PackedMaterial::Natural {
+                    ids: [1, 0, 0, 0],
+                    weights: [MAT_WEIGHT_MAX, 0, 0, 0],
+                },
+            );
+            let decoded = Vec3::from_array(unpack_terrain_vertex(packed).normal);
+            let deg = Vec3::from_array(dir)
+                .dot(decoded)
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees();
+            assert!(deg < 1e-4, "六主轴法线必须零误差还原: {dir:?} -> {deg}°");
+        }
+
+        let mut dirs = Vec::new();
+        for sx in [-1.0_f32, -0.45, 0.0, 0.45, 1.0] {
+            for sy in [-1.0_f32, -0.37, 0.13, 0.37, 1.0] {
+                for sz in [-1.0_f32, -0.15, 0.15, 0.72, 1.0] {
                     if sx != 0.0 || sy != 0.0 || sz != 0.0 {
                         dirs.push(Vec3::new(sx, sy, sz).normalize().to_array());
                     }
@@ -572,7 +777,9 @@ mod tests {
         }
         let mut max_deg = 0.0_f32;
         for dir in dirs {
-            let decoded = Vec3::from_array(decode_octahedral_normal(encode_octahedral_normal(dir)));
+            let packed =
+                pack_terrain_vertex([4.0, 8.0, 12.0], dir, PackedMaterial::Block { id: 1 });
+            let decoded = Vec3::from_array(unpack_terrain_vertex(packed).normal);
             assert!(decoded.is_finite());
             let deg = Vec3::from_array(dir)
                 .dot(decoded)
@@ -581,10 +788,154 @@ mod tests {
                 .to_degrees();
             max_deg = max_deg.max(deg);
         }
-        assert!(max_deg < 0.05, "八面体法线最大误差超限: {max_deg:.4}°");
+        assert!(
+            max_deg < 0.065,
+            "12-bit 八面体法线最大误差超限: {max_deg:.4}°"
+        );
 
         let fallback = decode_octahedral_normal(encode_octahedral_normal([0.0, 0.0, 0.0]));
         assert_eq!(fallback, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn natural_four_way_weights_conserve_across_boundaries_and_rounding() {
+        let cases: [[f32; 4]; 11] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+            [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0],
+            [0.25, 0.25, 0.25, 0.25],
+            [0.4, 0.3, 0.2, 0.1],
+            [0.999, 0.001, 0.0, 0.0],
+            [0.0001, 0.0001, 0.0001, 0.9997],
+            [0.004, 0.004, 0.004, 0.988],
+            [0.0, 0.0, 0.0, 0.0],
+            [-0.5, f32::NAN, 0.6, 0.4],
+            [f32::INFINITY, 0.3, 0.7, -1.0],
+        ];
+
+        for weights in cases {
+            let q = quantize_mat_weights(weights);
+            let sum: u16 = q.iter().map(|&b| u16::from(b)).sum();
+            assert_eq!(
+                sum,
+                u16::from(MAT_WEIGHT_MAX),
+                "权重 {weights:?} 量化结果 {q:?} 之和必须恒等于 127"
+            );
+            assert!(
+                u16::from(q[0]) + u16::from(q[1]) + u16::from(q[2]) <= u16::from(MAT_WEIGHT_MAX),
+                "前三路权重之和不可超过 127，避免第 4 路还原下溢"
+            );
+
+            // 验证零输入槽位（含 NaN/负值清洗后为零）不会平白分配到非零权重（全零回退除外）。
+            let clean_positive = weights.map(|w| w.is_finite() && w > 0.0);
+            if clean_positive.iter().any(|&p| p) {
+                for i in 0..4 {
+                    if !clean_positive[i] {
+                        assert_eq!(q[i], 0, "零输入通道 {i} 不应获得权重: {weights:?} -> {q:?}");
+                    }
+                }
+            }
+
+            let packed = pack_terrain_vertex(
+                [1.25, 2.5, 3.75],
+                [0.0, 1.0, 0.0],
+                PackedMaterial::Natural {
+                    ids: [11, 22, 33, 44],
+                    weights: q,
+                },
+            );
+            let unpacked = unpack_terrain_vertex(packed);
+            assert_eq!(
+                unpacked.material,
+                PackedMaterial::Natural {
+                    ids: [11, 22, 33, 44],
+                    weights: q,
+                },
+                "16 B 位域打包与解包必须无损还原四路权重与材质 ID"
+            );
+        }
+    }
+
+    #[test]
+    fn block_and_natural_mode_switching_preserves_large_block_ids() {
+        // 1. 顶点级编解码验证：自然模式 [0..=255] 与方块模式 BlockId > 255 / > 32767 无损隔离。
+        for &bid in &[1_u32, 255, 256, 1024, 32_767, 65_535, 131_071] {
+            let packed = pack_terrain_vertex(
+                [8.0, 8.0, 8.0],
+                [0.0, 0.0, -1.0],
+                PackedMaterial::Block { id: bid },
+            );
+            let unpacked = unpack_terrain_vertex(packed);
+            assert_eq!(unpacked.material, PackedMaterial::Block { id: bid });
+        }
+
+        let nat_packed = pack_terrain_vertex(
+            [8.0, 8.0, 8.0],
+            [0.0, 1.0, 0.0],
+            PackedMaterial::Natural {
+                ids: [1, 128, 255, 0],
+                weights: [40, 40, 47, 0],
+            },
+        );
+        assert_eq!(
+            unpack_terrain_vertex(nat_packed).material,
+            PackedMaterial::Natural {
+                ids: [1, 128, 255, 0],
+                weights: [40, 40, 47, 0],
+            }
+        );
+
+        // 2. 混合网格级验证：同一 Chunk 内同时包含自然三角形与 BlockId(300) 硬方块三角形，打包互不串扰。
+        let block_id_300 = BlockId(300);
+        let encoded_blk = encode_block_material(block_id_300);
+        let geometry = SurfaceGeometry {
+            vertices: vec![
+                make_vertex([0.0, 0.0, 0.0], &[(2, 0.6), (255, 0.4)]),
+                make_vertex([1.0, 0.0, 0.0], &[(2, 0.3), (255, 0.7)]),
+                make_vertex([0.0, 0.0, 1.0], &[(2, 0.5), (255, 0.5)]),
+                SurfaceVertex {
+                    position: [2.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    materials: [encoded_blk, NaturalId(0), NaturalId(0), NaturalId(0)],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+                SurfaceVertex {
+                    position: [3.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    materials: [encoded_blk, NaturalId(0), NaturalId(0), NaturalId(0)],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+                SurfaceVertex {
+                    position: [2.0, 0.0, 1.0],
+                    normal: [0.0, 1.0, 0.0],
+                    materials: [encoded_blk, NaturalId(0), NaturalId(0), NaturalId(0)],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+            ],
+            indices: vec![0, 1, 2, 3, 4, 5],
+            enclosed_underground: false,
+        };
+
+        let mut scratch = MeshPackScratch::default();
+        let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("混合网格应成功打包");
+        assert_eq!(
+            packed.mesh.get_vertex_size(),
+            TERRAIN_VERTEX_STRIDE_BYTES as u64
+        );
+        let verts = unpack_mesh_vertices(&packed.mesh);
+        assert_eq!(verts.len(), 6);
+        for v in &verts[0..3] {
+            assert!(matches!(
+                v.material,
+                PackedMaterial::Natural {
+                    ids: [2, 255, 0, 0],
+                    ..
+                }
+            ));
+        }
+        for v in &verts[3..6] {
+            assert_eq!(v.material, PackedMaterial::Block { id: 300 });
+        }
     }
 
     #[test]
@@ -605,13 +956,16 @@ mod tests {
 
         let mut scratch = MeshPackScratch::default();
         let u16_packed = pack_terrain_mesh(&make_n_verts(65_535), &mut scratch).unwrap();
-        assert_eq!(u16_packed.mesh.get_vertex_size(), 24);
+        assert_eq!(
+            u16_packed.mesh.get_vertex_size(),
+            TERRAIN_VERTEX_STRIDE_BYTES as u64
+        );
         assert!(matches!(u16_packed.mesh.indices(), Some(Indices::U16(_))));
         assert!(!u16_packed.mesh.contains_attribute(Mesh::ATTRIBUTE_POSITION));
         assert!(!u16_packed.mesh.contains_attribute(Mesh::ATTRIBUTE_NORMAL));
-        assert_eq!(u16_packed.stats.gpu_bytes, 3 * 24 + 3 * 2);
+        assert_eq!(u16_packed.stats.gpu_bytes, 3 * 16 + 3 * 2);
 
-        // 所有 65_535 个顶点均被引用的满载网格，依然走 U16 且字节数精确等于 65_535 * 24 + indices * 2。
+        // 所有 65_535 个顶点均被引用的满载网格，依然走 U16 且字节数精确等于 65_535 * 16 + indices * 2。
         let mut full_u16 = make_n_verts(65_535);
         full_u16.indices = (0..65_535_u32).collect();
         let full_u16_packed = pack_terrain_mesh(&full_u16, &mut scratch).unwrap();
@@ -619,7 +973,7 @@ mod tests {
             full_u16_packed.mesh.indices(),
             Some(Indices::U16(_))
         ));
-        assert_eq!(full_u16_packed.stats.gpu_bytes, 65_535 * 24 + 65_535 * 2);
+        assert_eq!(full_u16_packed.stats.gpu_bytes, 65_535 * 16 + 65_535 * 2);
         assert_eq!(
             full_u16_packed.stats.gpu_bytes,
             mesh_gpu_bytes(&full_u16_packed.mesh)
@@ -631,7 +985,7 @@ mod tests {
         let u32_packed = pack_terrain_mesh(&u32_geom, &mut scratch).unwrap();
         assert_eq!(u32_packed.stats.output_vertices, 65_536);
         assert!(matches!(u32_packed.mesh.indices(), Some(Indices::U32(_))));
-        assert_eq!(u32_packed.stats.gpu_bytes, 65_536 * 24 + 65_538 * 4);
+        assert_eq!(u32_packed.stats.gpu_bytes, 65_536 * 16 + 65_538 * 4);
         assert_eq!(u32_packed.stats.gpu_bytes, mesh_gpu_bytes(&u32_packed.mesh));
     }
 
@@ -668,27 +1022,24 @@ mod tests {
                 enclosed_underground: false,
             };
             let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("应成功打包");
-            let Some(VertexAttributeValues::Uint16x4(ids)) =
-                packed.mesh.attribute(ATTRIBUTE_MAT_IDS)
+            let verts = unpack_mesh_vertices(&packed.mesh);
+            let PackedMaterial::Natural {
+                ids: corner_ids,
+                weights: corner_w,
+            } = verts[2].material
             else {
-                panic!("缺少 ATTRIBUTE_MAT_IDS");
-            };
-            let Some(VertexAttributeValues::Unorm8x4(weights)) =
-                packed.mesh.attribute(ATTRIBUTE_MAT_WEIGHTS)
-            else {
-                panic!("缺少 ATTRIBUTE_MAT_WEIGHTS");
+                panic!("期望自然模式");
             };
 
-            let corner_ids = ids[2];
-            let corner_w = weights[2];
             for (logical_idx, &logical_id) in [a, b, c, d].iter().enumerate() {
+                let target_id = u8::try_from(logical_id).unwrap();
                 let slot = corner_ids
                     .iter()
-                    .position(|&id| id == logical_id)
+                    .position(|&id| id == target_id)
                     .expect("幸存材质必须出现在槽位中");
-                let actual_w = f32::from(corner_w[slot]) / 255.0;
+                let actual_w = f32::from(corner_w[slot]) / f32::from(MAT_WEIGHT_MAX);
                 assert!(
-                    (actual_w - expected_logical[logical_idx]).abs() < 0.01,
+                    (actual_w - expected_logical[logical_idx]).abs() < 0.015,
                     "ID 排列 {perm:?} 下逻辑材质 {logical_idx} (id={logical_id}) 权重漂移: 期望 {}, 实际 {actual_w}",
                     expected_logical[logical_idx]
                 );

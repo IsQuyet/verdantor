@@ -50,10 +50,7 @@ struct MaterialSlotMap {
 
 struct TerrainVertex {
     @builtin(instance_index) instance_index: u32,
-    @location(0) packed_pos: vec4<f32>,
-    @location(1) packed_normal: vec2<f32>,
-    @location(8) mat_ids: vec4<u32>,
-    @location(9) mat_weights: vec4<f32>,
+    @location(0) packed: vec4<u32>,
 }
 
 struct TerrainVertexOutput {
@@ -65,12 +62,28 @@ struct TerrainVertexOutput {
     @location(7) @interpolate(flat) visibility_range_dither: i32,
     @location(8) @interpolate(flat) mat_ids: vec4<u32>,
     @location(9) mat_weights: vec4<f32>,
+    @location(10) @interpolate(flat) is_block: u32,
 }
 
 const PACKED_POS_MIN: f32 = -1.5;
 const PACKED_POS_SPAN: f32 = 20.0;
+const OCT_NORMAL_MAX: f32 = 2047.0;
+const MAT_WEIGHT_MAX_U32: u32 = 127u;
+const MAT_WEIGHT_MAX_F32: f32 = 127.0;
 
-fn decode_octahedral_normal(e: vec2<f32>) -> vec3<f32> {
+fn unpack_local_pos(packed: vec4<u32>) -> vec3<f32> {
+    let q = vec3<f32>(
+        f32(packed.x & 0xFFFFu),
+        f32(packed.x >> 16u),
+        f32(packed.y & 0xFFFFu),
+    );
+    return vec3<f32>(PACKED_POS_MIN) + (q / 65535.0) * PACKED_POS_SPAN;
+}
+
+fn decode_octahedral_normal(packed: vec4<u32>) -> vec3<f32> {
+    let qx = f32(i32(packed.w & 0xFFFu) - 2047);
+    let qy = f32(i32((packed.w >> 12u) & 0xFFFu) - 2047);
+    let e = clamp(vec2<f32>(qx, qy) / OCT_NORMAL_MAX, vec2<f32>(-1.0), vec2<f32>(1.0));
     var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
     let t = max(-n.z, 0.0);
     let w = select(vec2<f32>(t), vec2<f32>(-t), n.xy >= vec2<f32>(0.0));
@@ -80,8 +93,8 @@ fn decode_octahedral_normal(e: vec2<f32>) -> vec3<f32> {
 @vertex
 fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
     var out: TerrainVertexOutput;
-    let local_pos = vec3<f32>(PACKED_POS_MIN) + in.packed_pos.xyz * PACKED_POS_SPAN;
-    let local_normal = decode_octahedral_normal(in.packed_normal);
+    let local_pos = unpack_local_pos(in.packed);
+    let local_normal = decode_octahedral_normal(in.packed);
     let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
     out.world_position = mesh_functions::mesh_position_local_to_world(
         world_from_local,
@@ -95,8 +108,25 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
         in.instance_index,
         world_from_local[3],
     );
-    out.mat_ids = in.mat_ids;
-    out.mat_weights = in.mat_weights;
+    let is_block = (in.packed.y >> 30u) & 1u;
+    out.is_block = is_block;
+    if is_block != 0u {
+        out.mat_ids = vec4<u32>(in.packed.z, 0u, 0u, 0u);
+        out.mat_weights = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    } else {
+        let raw_ids = in.packed.z;
+        out.mat_ids = vec4<u32>(
+            raw_ids & 0xFFu,
+            (raw_ids >> 8u) & 0xFFu,
+            (raw_ids >> 16u) & 0xFFu,
+            (raw_ids >> 24u) & 0xFFu,
+        );
+        let w0 = (in.packed.y >> 16u) & MAT_WEIGHT_MAX_U32;
+        let w1 = (in.packed.y >> 23u) & MAT_WEIGHT_MAX_U32;
+        let w2 = (in.packed.w >> 24u) & MAT_WEIGHT_MAX_U32;
+        let w3 = MAT_WEIGHT_MAX_U32 - min(w0 + w1 + w2, MAT_WEIGHT_MAX_U32);
+        out.mat_weights = vec4<f32>(f32(w0), f32(w1), f32(w2), f32(w3)) / MAT_WEIGHT_MAX_F32;
+    }
     return out;
 }
 
@@ -118,7 +148,6 @@ fn sample_voxel_light(local_pos: vec3<f32>, geom_n: vec3<f32>) -> vec4<f32> {
     return mix(sampled, vec4<f32>(0.0, 0.0, 0.0, 1.0), fade);
 }
 
-const BLOCK_MATERIAL_FLAG: u32 = 0x8000u;
 const MAT_FLAG_HAS_ALBEDO: u32 = 1u << 0u;
 const MAT_FLAG_HAS_NORMAL: u32 = 1u << 1u;
 const MAT_FLAG_HAS_ROUGHNESS_MAP: u32 = 1u << 2u;
@@ -434,8 +463,8 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     let normal_strength = 1.0 - smoothstep(128.0, 192.0, cam_dist);
 
     var eval: PbrEval;
-    if (in.mat_ids.x & BLOCK_MATERIAL_FLAG) != 0u {
-        let slot = lookup_block_slot(in.mat_ids.x & 0x7FFFu);
+    if in.is_block != 0u {
+        let slot = lookup_block_slot(in.mat_ids.x);
         eval = eval_material_box(slot, world_pos, dpdx_w, dpdy_w, geom_n, an, sample_normal);
     } else {
         let ids = in.mat_ids;

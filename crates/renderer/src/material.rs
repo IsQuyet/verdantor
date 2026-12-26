@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bevy::asset::{AssetPath, RenderAssetUsages, embedded_path};
 use bevy::material::OpaqueRendererMethod;
-use bevy::mesh::{MeshVertexBufferLayoutRef, VertexAttributeDescriptor};
+use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{
     ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
     MaterialPlugin,
@@ -23,9 +23,7 @@ use world::ContentRegistry;
 use crate::light_volume::{
     LightVolumeUniformParams, build_light_volume_images, init_light_volume_resources,
 };
-use crate::mesh_pack::{
-    ATTRIBUTE_MAT_IDS, ATTRIBUTE_MAT_WEIGHTS, ATTRIBUTE_PACKED_NORMAL, ATTRIBUTE_PACKED_POS,
-};
+use crate::mesh_pack::ATTRIBUTE_PACKED_VERTEX;
 use crate::pbr_atlas::{DEFAULT_MAX_TEXTURE_SIZE, PbrLayerAssignment, build_pbr_atlas};
 
 /// GPU 材质参数查找表槽位上限（槽位 `0` 保留为空气/兜底回退）。
@@ -430,24 +428,18 @@ impl MaterialExtension for TerrainExtension {
         };
         if has_def("MESH_PIPELINE") {
             descriptor.label = Some(Cow::Borrowed("verdantor_terrain_mesh_pipeline"));
-            descriptor.vertex.buffers = vec![layout.0.get_layout(&[
-                ATTRIBUTE_PACKED_POS.at_shader_location(0),
-                ATTRIBUTE_PACKED_NORMAL.at_shader_location(1),
-                ATTRIBUTE_MAT_IDS.at_shader_location(8),
-                ATTRIBUTE_MAT_WEIGHTS.at_shader_location(9),
-            ])?];
+            descriptor.vertex.buffers = vec![
+                layout
+                    .0
+                    .get_layout(&[ATTRIBUTE_PACKED_VERTEX.at_shader_location(0)])?,
+            ];
         } else if has_def("PREPASS_PIPELINE") {
             descriptor.label = Some(Cow::Borrowed("verdantor_terrain_prepass_pipeline"));
-            let attrs: &[VertexAttributeDescriptor] =
-                if has_def("NORMAL_PREPASS_OR_DEFERRED_PREPASS") {
-                    &[
-                        ATTRIBUTE_PACKED_POS.at_shader_location(0),
-                        ATTRIBUTE_PACKED_NORMAL.at_shader_location(1),
-                    ]
-                } else {
-                    &[ATTRIBUTE_PACKED_POS.at_shader_location(0)]
-                };
-            descriptor.vertex.buffers = vec![layout.0.get_layout(attrs)?];
+            descriptor.vertex.buffers = vec![
+                layout
+                    .0
+                    .get_layout(&[ATTRIBUTE_PACKED_VERTEX.at_shader_location(0)])?,
+            ];
         }
         Ok(())
     }
@@ -686,13 +678,13 @@ mod tests {
     #[test]
     fn reordered_and_added_pack_materials_flow_through_registry_gpu_slots_and_mesh_pack() {
         use bevy::mesh::VertexAttributeValues;
-        use mesher::{
-            ChunkNeighborhood, SurfaceScratch, decode_block_material, extract_surface,
-            is_block_material,
-        };
+        use mesher::{ChunkNeighborhood, SurfaceScratch, extract_surface};
         use voxel::{ChunkData, LocalPos, NaturalSample, VoxelSample};
 
-        use crate::mesh_pack::{MeshPackScratch, pack_terrain_mesh};
+        use crate::mesh_pack::{
+            MeshPackScratch, PackedMaterial, TERRAIN_VERTEX_STRIDE_BYTES, pack_terrain_mesh,
+            unpack_terrain_vertex,
+        };
 
         let pack_toml = include_str!("../../../packs/core/pack.toml");
         let core_materials_toml = include_str!("../../../packs/core/materials.toml");
@@ -787,15 +779,14 @@ emissive_light = [3, 9, 14]
         let mut pack_scratch = MeshPackScratch::default();
         let packed = pack_terrain_mesh(&geom, &mut pack_scratch).expect("应成功打包网格");
 
-        let Some(VertexAttributeValues::Uint16x4(mat_ids)) =
-            packed.mesh.attribute(ATTRIBUTE_MAT_IDS)
+        assert_eq!(
+            packed.mesh.get_vertex_size(),
+            TERRAIN_VERTEX_STRIDE_BYTES as u64
+        );
+        let Some(VertexAttributeValues::Uint32x4(packed_vertices)) =
+            packed.mesh.attribute(ATTRIBUTE_PACKED_VERTEX)
         else {
-            panic!("缺少 ATTRIBUTE_MAT_IDS");
-        };
-        let Some(VertexAttributeValues::Unorm8x4(mat_weights)) =
-            packed.mesh.attribute(ATTRIBUTE_MAT_WEIGHTS)
-        else {
-            panic!("缺少 ATTRIBUTE_MAT_WEIGHTS");
+            panic!("缺少 16 B ATTRIBUTE_PACKED_VERTEX");
         };
 
         let mut saw_grass_gpu = false;
@@ -803,14 +794,10 @@ emissive_light = [3, 9, 14]
         let mut saw_crystal_blk_gpu = false;
         let mut saw_brick_gpu = false;
 
-        for (ids, weights) in mat_ids.iter().zip(mat_weights.iter()) {
-            for (&raw_id, &w) in ids.iter().zip(weights.iter()) {
-                if raw_id == 0 || w == 0 {
-                    continue;
-                }
-                let nid = NaturalId(raw_id);
-                if is_block_material(nid) {
-                    let blk = decode_block_material(nid).unwrap();
+        for &raw in packed_vertices {
+            match unpack_terrain_vertex(raw).material {
+                PackedMaterial::Block { id } => {
+                    let blk = BlockId(u16::try_from(id).expect("BlockId 应在 u16 范围内"));
                     let slot = ext.slot_map.block_slot(blk) as usize;
                     assert_ne!(slot, 0);
                     let params = ext.materials.entries[slot];
@@ -824,16 +811,23 @@ emissive_light = [3, 9, 14]
                         assert_eq!(params, core_brick_gpu);
                         saw_brick_gpu = true;
                     }
-                } else {
-                    let slot = ext.slot_map.natural_slot(nid) as usize;
-                    assert_ne!(slot, 0);
-                    let params = ext.materials.entries[slot];
-                    if nid == reordered_grass_nat {
-                        assert_eq!(params, core_grass_gpu);
-                        saw_grass_gpu = true;
-                    } else if nid == crystal_nat {
-                        assert_eq!(params, crystal_gpu);
-                        saw_crystal_nat_gpu = true;
+                }
+                PackedMaterial::Natural { ids, weights } => {
+                    for (&raw_id, &w) in ids.iter().zip(weights.iter()) {
+                        if raw_id == 0 || w == 0 {
+                            continue;
+                        }
+                        let nid = NaturalId(u16::from(raw_id));
+                        let slot = ext.slot_map.natural_slot(nid) as usize;
+                        assert_ne!(slot, 0);
+                        let params = ext.materials.entries[slot];
+                        if nid == reordered_grass_nat {
+                            assert_eq!(params, core_grass_gpu);
+                            saw_grass_gpu = true;
+                        } else if nid == crystal_nat {
+                            assert_eq!(params, crystal_gpu);
+                            saw_crystal_nat_gpu = true;
+                        }
                     }
                 }
             }
@@ -853,22 +847,74 @@ emissive_light = [3, 9, 14]
 
     #[test]
     fn terrain_wesl_shaders_parse_with_bevy_wesl_frontend() {
-        let terrain = bevy::shader::Shader::from_wesl(
-            include_str!("terrain.wesl"),
-            "embedded://renderer/terrain.wesl",
-        );
+        let terrain_src = include_str!("terrain.wesl");
+        let terrain =
+            bevy::shader::Shader::from_wesl(terrain_src, "embedded://renderer/terrain.wesl");
         assert!(
             !terrain.imports.is_empty(),
             "terrain.wesl 必须通过 Bevy WESL 语法前端解析并提取 bevy_pbr 导入"
         );
+        assert!(terrain_src.contains("@location(0) packed: vec4<u32>"));
 
+        let prepass_src = include_str!("terrain_prepass.wesl");
         let prepass = bevy::shader::Shader::from_wesl(
-            include_str!("terrain_prepass.wesl"),
+            prepass_src,
             "embedded://renderer/terrain_prepass.wesl",
         );
         assert!(
             !prepass.imports.is_empty(),
             "terrain_prepass.wesl 必须通过 Bevy WESL 语法前端解析并提取 bevy_pbr 导入"
         );
+        assert!(prepass_src.contains("@location(0) packed: vec4<u32>"));
+    }
+
+    #[test]
+    fn packed_mesh_vertex_buffer_layout_matches_16b_pipeline_specialization() {
+        use bevy::mesh::MeshVertexBufferLayouts;
+        use bevy::render::render_resource::VertexFormat;
+        use mesher::{SurfaceGeometry, SurfaceVertex};
+        use voxel::NaturalId;
+
+        use crate::mesh_pack::{MeshPackScratch, TERRAIN_VERTEX_STRIDE_BYTES, pack_terrain_mesh};
+
+        let geom = SurfaceGeometry {
+            vertices: vec![
+                SurfaceVertex {
+                    position: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+                SurfaceVertex {
+                    position: [1.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+                SurfaceVertex {
+                    position: [0.0, 0.0, 1.0],
+                    normal: [0.0, 1.0, 0.0],
+                    materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+            enclosed_underground: false,
+        };
+
+        let mut scratch = MeshPackScratch::default();
+        let packed = pack_terrain_mesh(&geom, &mut scratch).expect("非空网格必须成功打包");
+        let mut layouts = MeshVertexBufferLayouts::default();
+        let layout_ref = packed.mesh.get_mesh_vertex_buffer_layout(&mut layouts);
+        let specialized = layout_ref
+            .0
+            .get_layout(&[ATTRIBUTE_PACKED_VERTEX.at_shader_location(0)])
+            .expect("主通道与 Prepass 共享的 16 B 顶点属性必须特化成功");
+
+        assert_eq!(specialized.array_stride, TERRAIN_VERTEX_STRIDE_BYTES as u64);
+        assert_eq!(specialized.attributes.len(), 1);
+        assert_eq!(specialized.attributes[0].shader_location, 0);
+        assert_eq!(specialized.attributes[0].offset, 0);
+        assert_eq!(specialized.attributes[0].format, VertexFormat::Uint32x4);
     }
 }
