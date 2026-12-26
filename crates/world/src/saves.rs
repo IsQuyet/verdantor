@@ -382,12 +382,26 @@ struct DateCrockfordAllocation<'a> {
     max_slots: usize,
 }
 
+const fn encode_crockford_4(code: u32) -> [u8; 4] {
+    [
+        CROCKFORD_BASE32[((code >> 15) & 0x1F) as usize],
+        CROCKFORD_BASE32[((code >> 10) & 0x1F) as usize],
+        CROCKFORD_BASE32[((code >> 5) & 0x1F) as usize],
+        CROCKFORD_BASE32[(code & 0x1F) as usize],
+    ]
+}
+
+const fn probe_crockford_slot_code(start_code: u32, step: u32, attempt: usize) -> u32 {
+    let step = (step | 1) & DATE_CROCKFORD_SLOT_MASK;
+    start_code.wrapping_add((attempt as u32).wrapping_mul(step)) & DATE_CROCKFORD_SLOT_MASK
+}
+
 fn format_crockford_world_dir_name(date_prefix: &str, code: u32) -> String {
-    let c0 = CROCKFORD_BASE32[((code >> 15) & 0x1F) as usize] as char;
-    let c1 = CROCKFORD_BASE32[((code >> 10) & 0x1F) as usize] as char;
-    let c2 = CROCKFORD_BASE32[((code >> 5) & 0x1F) as usize] as char;
-    let c3 = CROCKFORD_BASE32[(code & 0x1F) as usize] as char;
-    format!("{date_prefix}_{c0}{c1}{c2}{c3}")
+    let [c0, c1, c2, c3] = encode_crockford_4(code);
+    format!(
+        "{date_prefix}_{}{}{}{}",
+        c0 as char, c1 as char, c2 as char, c3 as char
+    )
 }
 
 fn find_available_world_dir_name_in(
@@ -413,13 +427,9 @@ fn find_available_world_dir_name_in(
         }
     }
 
-    let step = (alloc.step | 1) & DATE_CROCKFORD_SLOT_MASK;
     let limit = alloc.max_slots.min(MAX_DATE_CROCKFORD_SLOTS);
     for attempt in 0..limit {
-        let code = alloc
-            .start_code
-            .wrapping_add((attempt as u32).wrapping_mul(step))
-            & DATE_CROCKFORD_SLOT_MASK;
+        let code = probe_crockford_slot_code(alloc.start_code, alloc.step, attempt);
         let candidate = format_crockford_world_dir_name(alloc.date_prefix, code);
         if is_staging_entry(&candidate) || existing_lower.contains(&candidate.to_ascii_lowercase())
         {
@@ -469,10 +479,15 @@ const fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 fn utc_date_prefix(now: SystemTime) -> String {
     let days = match now.duration_since(UNIX_EPOCH) {
-        Ok(d) => (d.as_secs() / 86_400) as i64,
+        Ok(d) => (d.as_secs() / 86_400).min(3_000_000) as i64,
         Err(_) => 0,
     };
     let (year, month, day) = civil_from_days(days);
+    let (year, month, day) = if year > 9_999 {
+        (9_999, 12, 31)
+    } else {
+        (year, month, day)
+    };
     format!("{year:04}-{month:02}-{day:02}")
 }
 
@@ -982,6 +997,8 @@ mod tests {
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(20_813), (2026, 12, 26));
         assert_eq!(civil_from_days(47_541), (2100, 3, 1));
+        assert_eq!(civil_from_days(2_932_896), (9_999, 12, 31));
+        assert_eq!(civil_from_days(2_932_897), (10_000, 1, 1));
 
         assert_eq!(utc_date_prefix(UNIX_EPOCH), "1970-01-01");
         assert_eq!(
@@ -992,6 +1009,11 @@ mod tests {
             utc_date_prefix(UNIX_EPOCH + Duration::from_secs(20_813 * 86_400 + 43_200)),
             "2026-12-26"
         );
+        let clamped_10000 = utc_date_prefix(UNIX_EPOCH + Duration::from_secs(2_932_897 * 86_400));
+        assert_eq!(clamped_10000, "9999-12-31");
+        assert!(is_date_crockford_world_dir_name(
+            &format_crockford_world_dir_name(&clamped_10000, 0x7_ABCD)
+        ));
     }
 
     #[test]
@@ -1974,33 +1996,44 @@ mod tests {
         let root = TempSavesDir::new("crockford_collision");
         let reg = ContentRegistry::builtin_core();
 
-        // 验证任意奇数步长对 2^20 槽位全空间形成双射（抽样验证并全覆盖 1<<20 步）。
-        let mut visited = vec![false; MAX_DATE_CROCKFORD_SLOTS];
-        let step = 0x5_4321_u32 | 1;
+        // 通过生产探测 + 生产编码直接验证 2^20 槽位全空间生成 1,048,576 个互异且合法的 XXXX 编码。
+        let step = 0x5_4321_u32;
         let start = 0xA_BCDE_u32;
+        let mut encoded_suffixes = Vec::with_capacity(MAX_DATE_CROCKFORD_SLOTS);
         for attempt in 0..MAX_DATE_CROCKFORD_SLOTS {
-            let code =
-                start.wrapping_add((attempt as u32).wrapping_mul(step)) & DATE_CROCKFORD_SLOT_MASK;
+            let code = probe_crockford_slot_code(start, step, attempt);
+            let suffix = encode_crockford_4(code);
             assert!(
-                !visited[code as usize],
-                "duplicate slot at attempt={attempt}"
+                suffix.iter().all(|b| CROCKFORD_BASE32.contains(b)),
+                "invalid Crockford byte in {suffix:?}"
             );
-            visited[code as usize] = true;
+            encoded_suffixes.push(u32::from_be_bytes(suffix));
         }
-        assert!(visited.into_iter().all(|v| v));
+        encoded_suffixes.sort_unstable();
+        encoded_suffixes.dedup();
+        assert_eq!(encoded_suffixes.len(), MAX_DATE_CROCKFORD_SLOTS);
 
-        // 预设首个候选槽位与大小写变体已被占用，最大槽位集为 3：
+        // 预设首个候选槽位与含字母槽位的小写变体已被占用，最大槽位集为 3：
         // 第 1 次创建命中第 3 个槽位（无 -2 后缀），第 2 次创建直接报错且零暂存目录残留。
-        let slot_0 = format_crockford_world_dir_name("2026-12-26", 0x1_0000);
-        let slot_1 = format_crockford_world_dir_name("2026-12-26", 0x1_0003);
-        let slot_2 = format_crockford_world_dir_name("2026-12-26", 0x1_0006);
-        assert_eq!(slot_0, "2026-12-26_2000");
+        let start_code = 0x0_540A_u32;
+        let slot_0 = format_crockford_world_dir_name("2026-12-26", start_code);
+        let slot_1 = format_crockford_world_dir_name(
+            "2026-12-26",
+            probe_crockford_slot_code(start_code, 3, 1),
+        );
+        let slot_2 = format_crockford_world_dir_name(
+            "2026-12-26",
+            probe_crockford_slot_code(start_code, 3, 2),
+        );
+        assert_eq!(slot_0, "2026-12-26_0N0A");
+        assert_eq!(slot_1, "2026-12-26_0N0D");
+        assert_ne!(slot_1, slot_1.to_ascii_lowercase());
         fs::create_dir(root.0.join(&slot_0)).unwrap();
         fs::create_dir(root.0.join(slot_1.to_ascii_lowercase())).unwrap();
 
         let alloc = DateCrockfordAllocation {
             date_prefix: "2026-12-26",
-            start_code: 0x1_0000,
+            start_code,
             step: 3,
             max_slots: 3,
         };

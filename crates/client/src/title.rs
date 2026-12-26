@@ -4568,6 +4568,8 @@ mod tests {
         assert!(!app.world().get::<Window>(window).unwrap().ime_enabled);
 
         // 诊断上下文持有无损 YYYY-MM-DD_XXXX 磁盘目录名，绝不传入有损 "????"。
+        let listed = world::list_worlds(&guard.0);
+        assert_eq!(listed.len(), 1);
         let active_dir = app
             .world()
             .resource::<WorldSyncState>()
@@ -4575,6 +4577,7 @@ mod tests {
             .expect("active world dir name")
             .to_owned();
         assert!(world::is_date_crockford_world_dir_name(&active_dir));
+        assert_eq!(active_dir, listed[0].dir_name);
         let storage = app
             .world()
             .non_send::<StreamerHost>()
