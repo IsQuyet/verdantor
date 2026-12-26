@@ -2000,7 +2000,9 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
         );
         let mut t1 = crate::lod_tree::LodTree::default();
         let _ = t1.update(view1, content, |node, _, _| {
-            generator.evaluate_lod_node_in_mode(node, crate::TerrainFieldMode::Full)
+            crate::lod_tree::NodeEval::from_class(
+                generator.classify_lod_node_in_mode(node, crate::TerrainFieldMode::Full),
+            )
         });
         for &p in t1.desired() {
             if p.level != 1 || p.coord.y != 0 {
@@ -2060,7 +2062,10 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
                         };
                         let mut t2 = crate::lod_tree::LodTree::default();
                         let _ = t2.update(view2, content, |node, _, _| {
-                            generator.evaluate_lod_node_in_mode(node, crate::TerrainFieldMode::Full)
+                            crate::lod_tree::NodeEval::from_class(
+                                generator
+                                    .classify_lod_node_in_mode(node, crate::TerrainFieldMode::Full),
+                            )
                         });
                         if t2.is_desired(p) || !p.children().into_iter().all(|ch| t2.is_desired(ch))
                         {
@@ -2106,9 +2111,11 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
         .scheduling
         .lod_tree_mut_for_test()
         .update(view1, content, |node, _, _| {
-            streamer
-                .generator
-                .evaluate_lod_node_in_mode(node, crate::TerrainFieldMode::Full)
+            crate::lod_tree::NodeEval::from_class(
+                streamer
+                    .generator
+                    .classify_lod_node_in_mode(node, crate::TerrainFieldMode::Full),
+            )
         });
     streamer.scheduling.set_view(view1);
     streamer

@@ -2849,7 +2849,7 @@ fn coarse_mode_and_spec_bounce_without_poll_never_drops_producer() {
         max_lod: 1,
         quality: LodQuality::Medium,
         root_radius: 3,
-        viewport_height_px: 583.0,
+        viewport_height_px: 175.0,
         fov_y_rad: 90.0_f32.to_radians(),
         ..LodViewParams::default()
     };
@@ -3122,7 +3122,7 @@ fn cold_load_matching_in_flight_coarse_ticket_is_preserved_across_anchor_move() 
         max_lod: 1,
         quality: LodQuality::Medium,
         root_radius: 3,
-        viewport_height_px: 583.0,
+        viewport_height_px: 175.0,
         fov_y_rad: 90.0_f32.to_radians(),
         ..LodViewParams::default()
     };
@@ -3319,9 +3319,13 @@ fn node_shell_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
         if !use_macro_shell
             || init_anchor.is_none_or(|a| WorldStreamer::is_box_in_near_field(a, min_m, max_m))
         {
-            generator.evaluate_lod_node_in_mode(node, TerrainFieldMode::Full)
+            crate::lod_tree::NodeEval::from_class(
+                generator.classify_lod_node_in_mode(node, TerrainFieldMode::Full),
+            )
         } else {
-            generator.evaluate_lod_node_in_mode(node, shell_mode)
+            crate::lod_tree::NodeEval::from_class(
+                generator.classify_lod_node_in_mode(node, shell_mode),
+            )
         }
     });
     assert_eq!(
@@ -3356,9 +3360,13 @@ fn node_shell_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
             if !use_shell
                 || anchor.is_none_or(|a| WorldStreamer::is_box_in_near_field(a, min_m, max_m))
             {
-                generator.evaluate_lod_node_in_mode(node, TerrainFieldMode::Full)
+                crate::lod_tree::NodeEval::from_class(
+                    generator.classify_lod_node_in_mode(node, TerrainFieldMode::Full),
+                )
             } else {
-                generator.evaluate_lod_node_in_mode(node, shell_mode)
+                crate::lod_tree::NodeEval::from_class(
+                    generator.classify_lod_node_in_mode(node, shell_mode),
+                )
             }
         });
         assert_eq!(

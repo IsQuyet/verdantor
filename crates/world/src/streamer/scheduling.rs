@@ -58,8 +58,8 @@ const NODE_SHELL_CACHE_HALF_CAP: usize = 32_768;
 ///   确保长距离单向移动与极端视距下总条目严格有界。
 #[derive(Default)]
 struct NodeShellCache {
-    hot: crate::lod_tree::FastHashMap<LodCoord, (MacroShellClass, f32)>,
-    warm: crate::lod_tree::FastHashMap<LodCoord, (MacroShellClass, f32)>,
+    hot: crate::lod_tree::FastHashMap<LodCoord, MacroShellClass>,
+    warm: crate::lod_tree::FastHashMap<LodCoord, MacroShellClass>,
     last_roots: Option<RootGridBounds>,
     #[cfg(test)]
     hits: u64,
@@ -77,7 +77,8 @@ impl NodeShellCache {
         node: LodCoord,
         mode: TerrainFieldMode,
     ) -> RegionClass {
-        self.evaluate_lod_node(generator, node, mode).class
+        let shell = self.classify_macro_shell(generator, node);
+        generator.region_class_for_lod_macro_shell(node, shell, mode)
     }
 
     #[inline]
@@ -87,8 +88,7 @@ impl NodeShellCache {
         node: LodCoord,
         mode: TerrainFieldMode,
     ) -> NodeEval {
-        let (shell, error_scale) = self.classify_macro_shell(generator, node);
-        generator.node_eval_for_lod_macro_shell(node, shell, error_scale, mode)
+        NodeEval::from_class(self.classify_lod_node(generator, node, mode))
     }
 
     #[inline]
@@ -96,44 +96,44 @@ impl NodeShellCache {
         &mut self,
         generator: &TerrainGenerator,
         node: LodCoord,
-    ) -> (MacroShellClass, f32) {
-        if let Some(&entry) = self.hot.get(&node) {
+    ) -> MacroShellClass {
+        if let Some(&shell) = self.hot.get(&node) {
             #[cfg(test)]
             {
                 self.hits += 1;
             }
-            return entry;
+            return shell;
         }
         if let Some(shell) = generator.try_classify_macro_shell_lod_node_analytic(node) {
             #[cfg(test)]
             {
                 self.analytic_shortcuts += 1;
             }
-            return (shell, 1.0);
+            return shell;
         }
-        if let Some(entry) = self.warm.remove(&node) {
+        if let Some(shell) = self.warm.remove(&node) {
             #[cfg(test)]
             {
                 self.hits += 1;
             }
-            self.insert(node, entry);
-            return entry;
+            self.insert(node, shell);
+            return shell;
         }
         #[cfg(test)]
         {
             self.misses += 1;
         }
-        let entry = generator.eval_macro_shell_lod_node_local(node);
-        self.insert(node, entry);
-        entry
+        let shell = generator.classify_macro_shell_lod_node_local(node);
+        self.insert(node, shell);
+        shell
     }
 
     #[inline]
-    fn insert(&mut self, node: LodCoord, entry: (MacroShellClass, f32)) {
+    fn insert(&mut self, node: LodCoord, shell: MacroShellClass) {
         if self.hot.len() >= NODE_SHELL_CACHE_HALF_CAP {
             self.warm = std::mem::take(&mut self.hot);
         }
-        self.hot.insert(node, entry);
+        self.hot.insert(node, shell);
     }
 
     fn sync_roots(&mut self, roots: Option<RootGridBounds>) {
@@ -1068,7 +1068,7 @@ impl ViewScheduler {
         for i in 0..(node_cap + 256) as i64 {
             cache.insert(
                 LodCoord::l0(ChunkCoord::new(i, 0, 0)),
-                (MacroShellClass::SurfaceBand, 1.0),
+                MacroShellClass::SurfaceBand,
             );
         }
         assert!(cache.len() <= node_cap);

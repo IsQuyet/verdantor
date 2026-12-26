@@ -325,6 +325,143 @@ fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
         "近天顶水平转头 90° 时必须由 camera_up 触发立即刷新: {:?}",
         after_zenith.camera_up
     );
+
+    // 6. 恰好 45° 边界（从 -Z 到 [FRAC_1_SQRT_2, 0, -FRAC_1_SQRT_2]）必须在 1ms 内立即触发 big_turn。
+    let t_before_45 = t_zenith + Duration::from_millis(2);
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        [0.0, 0.0, -1.0],
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t_before_45,
+    );
+    let exact_45deg = [
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        -std::f32::consts::FRAC_1_SQRT_2,
+    ];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        exact_45deg,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t_before_45 + Duration::from_millis(1),
+    );
+    let after_45 = sync
+        .last_view
+        .map(|v| v.camera_forward)
+        .expect("恰好 45° 旋转后视图必须存在");
+    assert!(
+        (after_45[0] - exact_45deg[0]).abs() < 1e-5 && (after_45[2] - exact_45deg[2]).abs() < 1e-5,
+        "恰好 45° 旋转必须触发 big_turn 立即刷新: actual={after_45:?}"
+    );
+
+    // 7. pitch = 45° 下 yaw 旋转 10°（forward 与 up 两轴单独夹角各约 7.07°，但完整 3D 姿态角为 10° >= 8°），
+    //    在满 33ms 节流间隔后必须触发 regular_turn。
+    let (sp45, cp45) = (
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    );
+    let p45_fwd0 = [0.0, sp45, -cp45];
+    let p45_up0 = [0.0, cp45, sp45];
+    let t_p45 = t_before_45 + Duration::from_millis(60);
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        p45_fwd0,
+        p45_up0,
+        fov,
+        aspect,
+        720.0,
+        t_p45,
+    );
+    let (sy10, cy10) = 10.0_f32.to_radians().sin_cos();
+    let p45_fwd_y10 = [sy10 * cp45, sp45, -cy10 * cp45];
+    let p45_up_y10 = [-sy10 * sp45, cp45, cy10 * sp45];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        p45_fwd_y10,
+        p45_up_y10,
+        fov,
+        aspect,
+        720.0,
+        t_p45 + Duration::from_millis(33),
+    );
+    let after_p45_y10 = sync
+        .last_view
+        .map(|v| v.camera_forward)
+        .expect("pitch=45° 下 yaw 10° 后视图必须存在");
+    assert!(
+        (after_p45_y10[0] - p45_fwd_y10[0]).abs() < 1e-5,
+        "pitch=45° 下 yaw 10°（单轴夹角 ~7.07°）必须按完整 3D 姿态角触发 regular_turn: actual={after_p45_y10:?}"
+    );
+
+    // 8. 先回到 -Z 基线，验证微小晃动 7° 仍零开销跳过，而恰好 8° 在满 33ms 后触发 regular_turn。
+    let t_base_8 = t_p45 + Duration::from_millis(100);
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        [0.0, 0.0, -1.0],
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t_base_8,
+    );
+    let before_7 = sync.last_view;
+    let jitter_7deg = [7.0_f32.to_radians().sin(), 0.0, -7.0_f32.to_radians().cos()];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        jitter_7deg,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t_base_8 + Duration::from_millis(50),
+    );
+    assert_eq!(sync.last_view, before_7, "7° 微小晃动必须保持零开销跳过");
+
+    let exact_8deg = [8.0_f32.to_radians().sin(), 0.0, -8.0_f32.to_radians().cos()];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        exact_8deg,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t_base_8 + Duration::from_millis(50),
+    );
+    let after_8 = sync
+        .last_view
+        .map(|v| v.camera_forward)
+        .expect("恰好 8° 旋转后视图必须存在");
+    assert!(
+        (after_8[0] - exact_8deg[0]).abs() < 1e-5 && (after_8[2] - exact_8deg[2]).abs() < 1e-5,
+        "恰好 8° 旋转在满 33ms 后必须触发 regular_turn: actual={after_8:?}"
+    );
 }
 
 #[test]

@@ -73,6 +73,40 @@ fn normalize_finite_vec3(v: [f32; 3]) -> Option<[f32; 3]> {
     Some([v[0] * inv, v[1] * inv, v[2] * inv])
 }
 
+#[inline]
+fn dot_vec3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross_vec3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// 构造与 `LodFrustum` 严格一致的右手正交相机基底 `(right, up, forward)`。
+#[inline]
+fn orthonormal_camera_basis(
+    forward: [f32; 3],
+    up: [f32; 3],
+) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    let f = normalize_finite_vec3(forward)?;
+    let up_cand = normalize_finite_vec3(up).unwrap_or([0.0, 1.0, 0.0]);
+    let r = normalize_finite_vec3(cross_vec3(f, up_cand)).unwrap_or_else(|| {
+        let fallback = if f[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        normalize_finite_vec3(cross_vec3(f, fallback)).unwrap_or([1.0, 0.0, 0.0])
+    });
+    let u = normalize_finite_vec3(cross_vec3(r, f)).unwrap_or([0.0, 1.0, 0.0]);
+    Some((r, u, f))
+}
+
 pub(super) fn rebase_world_origin(
     streamer_host: NonSend<StreamerHost>,
     mut state: ResMut<CameraState>,
@@ -461,25 +495,23 @@ impl WorldSyncState {
             || self.last_lod_quality != Some(quality)
             || self.last_focus.is_none();
 
-        // 真实视口 SSE + 视锥外粗壳视图刷新门控：
-        // - 配置 / 投影 / 宽高比（> 1e-3）/ 视口高度（> 4px）/ 瞬移（>= 16m）/ 猛转（>= 45°）立即生效；
-        // - 微小瞄准晃动（< 8°）且位移（< 1.5m）零开销跳过；
-        // - 常规连续移动（>= 1.5m）或常规转头（>= 8°）按最小间隔 >= 33ms（~30Hz）合并节流。
+        // 真实视口 SSE + 视锥外粗壳视图刷新门控（按完整 3D 姿态角判定转向）：
+        // - 配置 / 投影 / 宽高比（> 1e-3）/ 视口高度（> 4px）/ 瞬移（>= 16m）/ 完整 3D 姿态猛转（>= 45°）立即生效；
+        // - 微小瞄准晃动（完整 3D 姿态角 < 8°）且位移（< 1.5m）零开销跳过；
+        // - 常规连续移动（>= 1.5m）或常规转头（完整 3D 姿态角 >= 8°）按最小间隔 >= 33ms（~30Hz）合并节流。
         let should_update = if let Some(prev) = self.last_view {
             let move_dist_sq = pos_dist_sq(prev.camera_pos, camera_pos);
-            let prev_fwd_norm = normalize_finite_vec3(prev.camera_forward);
-            let prev_up_norm = normalize_finite_vec3(prev.camera_up).unwrap_or([0.0, 1.0, 0.0]);
-            let (big_turn, regular_turn) = match (prev_fwd_norm, cur_fwd_norm) {
-                (Some(p), Some(c)) => {
-                    let fwd_dot = (p[0] * c[0] + p[1] * c[1] + p[2] * c[2]).clamp(-1.0, 1.0);
-                    let up_dot = (prev_up_norm[0] * sanitized_up[0]
-                        + prev_up_norm[1] * sanitized_up[1]
-                        + prev_up_norm[2] * sanitized_up[2])
-                        .clamp(-1.0, 1.0);
-                    let rot_dot = fwd_dot.min(up_dot);
+            let prev_basis = orthonormal_camera_basis(prev.camera_forward, prev.camera_up);
+            let cur_basis = orthonormal_camera_basis(sanitized_forward, sanitized_up);
+            let (big_turn, regular_turn) = match (prev_basis, cur_basis) {
+                (Some((r1, u1, f1)), Some((r2, u2, f2))) => {
+                    // 完整 3D 姿态角（由 SO(3) 旋转矩阵迹推导）：cos(theta) = (tr(R) - 1) / 2。
+                    let trace = dot_vec3(r1, r2) + dot_vec3(u1, u2) + dot_vec3(f1, f2);
+                    let cos_theta = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0);
+                    const TURN_COS_EPS: f32 = 1e-5;
                     (
-                        rot_dot <= std::f32::consts::FRAC_1_SQRT_2,
-                        rot_dot <= 8.0_f32.to_radians().cos(),
+                        cos_theta <= std::f32::consts::FRAC_1_SQRT_2 + TURN_COS_EPS,
+                        cos_theta <= 8.0_f32.to_radians().cos() + TURN_COS_EPS,
                     )
                 }
                 (None, None) => (false, false),

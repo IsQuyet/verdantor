@@ -1819,55 +1819,12 @@ fn multi_step_move_and_large_rotations_match_cold_start_and_2_to_1_balance() {
 }
 
 #[test]
-fn content_geometric_error_scales_flat_vs_steep_and_protects_dirty_chunks() {
-    use crate::worldgen::{TerrainConfig, TerrainFieldMode, TerrainGenerator};
-
-    let flat_gen = TerrainGenerator::new(TerrainConfig {
-        seed: 7,
-        base_height: 6,
-        sea_level: 0,
-        relief: 0.0,
-        caves: false,
-    });
-    let steep_gen = TerrainGenerator::new(TerrainConfig {
-        seed: 7,
-        base_height: 6,
-        sea_level: -64,
-        relief: 40.0,
-        caves: false,
-    });
-
-    // 1. 验证平坦地形评估返回 MIN_GEOM_ERROR_SCALE (~0.30)，陡峭地形返回更高 error_scale。
-    let probe_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -4)); // z ∈ [-128, -96), d_min = 104m
-    let flat_eval = flat_gen.evaluate_lod_node_in_mode(probe_l1, TerrainFieldMode::Full);
-    assert!(flat_eval.class.may_have_surface());
-    assert!(
-        (flat_eval.error_scale - MIN_GEOM_ERROR_SCALE).abs() < 1e-4,
-        "平坦地形 error_scale 应落到 MIN_GEOM_ERROR_SCALE (0.30)，实得 {}",
-        flat_eval.error_scale
-    );
-
-    let mut max_steep_scale = 0.0_f32;
-    for cz in -6..-2 {
-        for cx in -3..=3 {
-            let e = steep_gen.evaluate_lod_node_in_mode(
-                LodCoord::new(1, ChunkCoord::new(cx, 0, cz)),
-                TerrainFieldMode::Full,
-            );
-            if e.class.may_have_surface() {
-                max_steep_scale = max_steep_scale.max(e.error_scale);
-            }
-        }
-    }
-    assert!(
-        max_steep_scale > 0.85,
-        "陡峭起伏地形必须产生高几何误差缩放（> 0.85），实得 {max_steep_scale}"
-    );
-
-    // 2. 相同距离 104m (720p, Medium: base_sse ≈ 8.36 > 3.5)：
-    //    - 平坦地形 (scale = 0.30): 8.36 * 0.30 = 2.51 <= 3.5 -> 保持 L1；
-    //    - 同处若为玩家编辑脏块 (error_scale = 1.0): 8.36 * 1.0 = 8.36 > 3.5 -> 细分为 L0；
-    //    - 陡峭地形在同距视锥前方产生显著更多 L0 细节块。
+fn error_scale_reduces_subdivision_and_clamps_to_min_geom_error_scale() {
+    // 104m 处 (720p, Medium, fov=45°): base_sse ≈ 8.36 > 3.5。
+    // - error_scale = 0.30 (MIN_GEOM_ERROR_SCALE): 8.36 * 0.30 = 2.51 <= 3.5 -> 保持 L1；
+    // - error_scale = 0.01 (低于下限夹紧到 0.30): 同样保持 L1；
+    // - error_scale = 1.0 或 NaN (非有限按 1.0 处理): 8.36 > 3.5 -> 细分为 L0。
+    let probe_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -4));
     let view = LodViewParams {
         camera_pos: [8.0, 16.0, 8.0],
         camera_forward: [0.0, 0.0, -1.0],
@@ -1878,41 +1835,37 @@ fn content_geometric_error_scales_flat_vs_steep_and_protects_dirty_chunks() {
         ..LodViewParams::default()
     };
 
-    let mut flat_tree = LodTree::default();
-    flat_tree.update(view, flat_gen.content_bounds(), |node, _, _| {
-        flat_gen.evaluate_lod_node_in_mode(node, TerrainFieldMode::Full)
-    });
-    assert_strict_partition(&flat_tree);
-    assert!(
-        flat_tree.is_desired(probe_l1),
-        "104m 处纯平坦 L1 应因低几何误差停留在 L1"
-    );
+    for scale in [MIN_GEOM_ERROR_SCALE, 0.01] {
+        let mut tree = LodTree::default();
+        tree.update(view, LodContentBounds::unbounded(), |node, _, _| {
+            if node == probe_l1 {
+                NodeEval::with_error_scale(RegionClass::MaybeSurface, scale)
+            } else {
+                NodeEval::from_class(RegionClass::MaybeSurface)
+            }
+        });
+        assert_strict_partition(&tree);
+        assert!(
+            tree.is_desired(probe_l1),
+            "error_scale={scale} 夹紧至 MIN_GEOM_ERROR_SCALE 后应使 {probe_l1:?} 保持 L1"
+        );
+    }
 
-    let mut dirty_tree = LodTree::default();
-    dirty_tree.update(view, flat_gen.content_bounds(), |node, _, _| {
-        if node == probe_l1 || probe_l1.has_ancestor(node) {
-            NodeEval::from_class(RegionClass::MaybeSurface)
-        } else {
-            flat_gen.evaluate_lod_node_in_mode(node, TerrainFieldMode::Full)
-        }
-    });
-    assert_strict_partition(&dirty_tree);
-    assert!(
-        !dirty_tree.is_desired(probe_l1),
-        "104m 处玩家编辑脏块必须保持 error_scale = 1.0 并细分为 L0"
-    );
-
-    let mut steep_tree = LodTree::default();
-    steep_tree.update(view, steep_gen.content_bounds(), |node, _, _| {
-        steep_gen.evaluate_lod_node_in_mode(node, TerrainFieldMode::Full)
-    });
-    assert_strict_partition(&steep_tree);
-    assert!(
-        steep_tree.desired_l0().len() > flat_tree.desired_l0().len(),
-        "陡峭地形应比平坦地形保留更多 L0 细节 (steep={}, flat={})",
-        steep_tree.desired_l0().len(),
-        flat_tree.desired_l0().len()
-    );
+    for scale in [1.0, f32::NAN, f32::INFINITY] {
+        let mut tree = LodTree::default();
+        tree.update(view, LodContentBounds::unbounded(), |node, _, _| {
+            if node == probe_l1 {
+                NodeEval::with_error_scale(RegionClass::MaybeSurface, scale)
+            } else {
+                NodeEval::from_class(RegionClass::MaybeSurface)
+            }
+        });
+        assert_strict_partition(&tree);
+        assert!(
+            !tree.is_desired(probe_l1),
+            "error_scale={scale} 应保持默认 1.0 口径并细分 {probe_l1:?}"
+        );
+    }
 }
 
 #[test]
@@ -2205,48 +2158,75 @@ fn frustum_fifth_halfspace_excludes_behind_camera_under_wide_fov_and_large_guard
 }
 
 #[test]
-fn default_terrain_l1_to_l4_has_gentle_and_steep_error_scales_and_protects_dirty() {
-    use crate::lod_overlay::LodOverlay;
-    use crate::worldgen::{MacroShellClass, TerrainConfig, TerrainFieldMode, TerrainGenerator};
-
-    let terrain = TerrainGenerator::new(TerrainConfig::default());
-    for lod in 1..=4_u8 {
-        let mut min_scale = f32::INFINITY;
-        let mut max_scale = 0.0_f32;
-        let mut surface_count = 0_usize;
-        for cy in -2..=2 {
-            for cz in -12..=12 {
-                for cx in -12..=12 {
-                    let node = LodCoord::new(lod, ChunkCoord::new(cx, cy, cz));
-                    let (shell, scale) = terrain.eval_macro_shell_lod_node_local(node);
-                    if shell == MacroShellClass::SurfaceBand {
-                        surface_count += 1;
-                        min_scale = min_scale.min(scale);
-                        max_scale = max_scale.max(scale);
-                    }
-                }
-            }
+fn large_disjoint_root_jump_diff_has_no_duplicates_or_cancellation_residues() {
+    let mut tree = LodTree::default();
+    let mut evaluate = |node: LodCoord, _, _| {
+        if (node.coord.x ^ node.coord.z).rem_euclid(5) == 0 {
+            NodeEval::with_error_scale(RegionClass::MaybeSurface, MIN_GEOM_ERROR_SCALE)
+        } else {
+            NodeEval::from_class(RegionClass::MaybeSurface)
         }
-        assert!(surface_count > 0, "L{lod} 未找到 SurfaceBand 节点");
-        assert!(
-            min_scale <= 0.65,
-            "默认地形 L{lod} 应存在平缓低误差节点 (<= 0.65)，实测 min_scale={min_scale} (count={surface_count})"
-        );
-        assert!(
-            max_scale >= 0.85,
-            "默认地形 L{lod} 应存在陡峭/海岸线高误差节点 (>= 0.85)，实测 max_scale={max_scale} (count={surface_count})"
-        );
-    }
-
-    // 验证编辑脏块（LodOverlay）强制返回 error_scale = 1.0，绝不被平缓误差降粗。
-    let probe = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
-    let mut overlay = LodOverlay::default();
-    overlay.register_stored_coords(&[ChunkCoord::new(0, 0, 0)], 4);
-    assert!(overlay.has_dirty_in_node(probe));
-    let eval = if overlay.has_dirty_in_node(probe) {
-        NodeEval::from_class(RegionClass::MaybeSurface)
-    } else {
-        terrain.evaluate_lod_node_in_mode(probe, TerrainFieldMode::Full)
     };
-    assert_eq!(eval.error_scale, 1.0);
+
+    let base_view = LodViewParams {
+        camera_pos: [8.0, 16.0, 8.0],
+        camera_forward: [0.0, 0.0, -1.0],
+        viewport_height_px: 720.0,
+        max_lod: 3,
+        quality: LodQuality::High,
+        root_radius: 5, // 11^3 = 1331 个根块，含近身与视锥内拆分后逾两千叶节点
+        ..LodViewParams::default()
+    };
+
+    let d0 = tree.update(base_view, LodContentBounds::unbounded(), &mut evaluate);
+    assert!(d0.added.len() > 1300);
+
+    // 1. 先大跨度跳变至完全不相交的根网格（先删旧根全树，再加新根全树）。
+    let disjoint_view = LodViewParams {
+        camera_pos: [4096.0, 16.0, 4096.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        ..base_view
+    };
+    let prev_desired = tree.desired().clone();
+    let d1 = tree.update(disjoint_view, LodContentBounds::unbounded(), &mut evaluate);
+    assert!(
+        d1.removed.len() > 1300 && d1.added.len() > 1300,
+        "不相交大跳变应覆盖千级先删后加: removed={}, added={}",
+        d1.removed.len(),
+        d1.added.len()
+    );
+    let added_set: HashSet<_> = d1.added.iter().copied().collect();
+    let removed_set: HashSet<_> = d1.removed.iter().copied().collect();
+    assert_eq!(added_set.len(), d1.added.len(), "diff.added 不得含重复项");
+    assert_eq!(
+        removed_set.len(),
+        d1.removed.len(),
+        "diff.removed 不得含重复项"
+    );
+    assert!(
+        added_set.is_disjoint(&removed_set),
+        "diff.added 与 diff.removed 不得出现未抵消交集"
+    );
+    assert_diff_matches(&prev_desired, &d1, tree.desired());
+    assert_strict_2_to_1_balance_and_tables(&tree, &mut evaluate);
+
+    // 2. 再在保留部分旧根的同时触发折叠/平衡重拆与大范围平移，验证增量对消与复用 scratch 容量无残留。
+    let partial_jump_view = LodViewParams {
+        camera_pos: [4352.0, 16.0, 4096.0],
+        camera_forward: [0.0, 0.0, 1.0],
+        ..base_view
+    };
+    let prev2 = tree.desired().clone();
+    let d2 = tree.update(
+        partial_jump_view,
+        LodContentBounds::unbounded(),
+        &mut evaluate,
+    );
+    let added_set2: HashSet<_> = d2.added.iter().copied().collect();
+    let removed_set2: HashSet<_> = d2.removed.iter().copied().collect();
+    assert_eq!(added_set2.len(), d2.added.len());
+    assert_eq!(removed_set2.len(), d2.removed.len());
+    assert!(added_set2.is_disjoint(&removed_set2));
+    assert_diff_matches(&prev2, &d2, tree.desired());
+    assert_strict_2_to_1_balance_and_tables(&tree, &mut evaluate);
 }

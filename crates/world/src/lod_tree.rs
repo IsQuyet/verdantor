@@ -601,6 +601,42 @@ impl LodCutDiff {
 /// 采用无滞回规范切分（同一视角永远对应唯一最小网格集合，消除逛图 `+40%` 膨胀），
 /// 边界踱步防抖交由下游固定预算 LRU 驻留缓存（CPU `MeshLruCache` + 客户端 GPU 缓存）承接。
 #[derive(Default)]
+struct DiffAccumulator {
+    added: FastHashSet<LodCoord>,
+    removed: FastHashSet<LodCoord>,
+}
+
+impl DiffAccumulator {
+    #[inline]
+    fn record_added(&mut self, node: LodCoord) {
+        if !self.removed.remove(&node) {
+            self.added.insert(node);
+        }
+    }
+
+    #[inline]
+    fn record_removed(&mut self, node: LodCoord) {
+        if !self.added.remove(&node) {
+            self.removed.insert(node);
+        }
+    }
+
+    fn finish_into(
+        &mut self,
+        added_scratch: &mut FastHashSet<LodCoord>,
+        removed_scratch: &mut FastHashSet<LodCoord>,
+    ) -> LodCutDiff {
+        let diff = LodCutDiff {
+            added: self.added.drain().collect(),
+            removed: self.removed.drain().collect(),
+        };
+        *added_scratch = std::mem::take(&mut self.added);
+        *removed_scratch = std::mem::take(&mut self.removed);
+        diff
+    }
+}
+
+#[derive(Default)]
 pub struct LodTree {
     desired: HashSet<LodCoord>,
     desired_l0: HashSet<ChunkCoord>,
@@ -610,11 +646,13 @@ pub struct LodTree {
     cascade_down: Vec<LodCoord>,
     cascade_up: Vec<LodCoord>,
     collapse_scratch: Vec<LodCoord>,
+    diff_added_scratch: FastHashSet<LodCoord>,
+    diff_removed_scratch: FastHashSet<LodCoord>,
     roots: Option<RootGridBounds>,
 }
 
 impl LodTree {
-    /// 基于 3D 每轴可选内容边界与纯 3D 盒子评估器增量更新规范 Render Cut（真实视口 SSE + 视锥外粗壳 + 局部几何误差），
+    /// 基于 3D 每轴可选内容边界与纯 3D 盒子评估器增量更新规范 Render Cut（真实视口 SSE + 视锥外粗壳 + 内容误差缩放/可见性抑制入口），
     /// 支持任意轴有限裁剪与任意方向空气/实体夹层裁剪，并返回精确增量变化集。
     pub fn update(
         &mut self,
@@ -663,12 +701,15 @@ impl LodTree {
             evaluate,
         };
 
-        let mut diff = LodCutDiff::default();
         let mut prev_balance = std::mem::take(&mut self.balance_forced);
-        let emit_diff;
         match prev_roots {
             Some(prev) if prev.level == max_lod => {
-                emit_diff = true;
+                let mut diff_acc = DiffAccumulator {
+                    added: std::mem::take(&mut self.diff_added_scratch),
+                    removed: std::mem::take(&mut self.diff_removed_scratch),
+                };
+                diff_acc.added.clear();
+                diff_acc.removed.clear();
                 if prev != bounds {
                     for rz in prev.min[2]..=prev.max[2] {
                         for ry in prev.min[1]..=prev.max[1] {
@@ -678,7 +719,7 @@ impl LodTree {
                                     self.remove_existing_subtree(
                                         LodCoord::new(max_lod, c),
                                         &mut prev_balance,
-                                        &mut diff,
+                                        &mut diff_acc,
                                     );
                                 }
                             }
@@ -695,10 +736,10 @@ impl LodTree {
                                     root,
                                     &mut ctx,
                                     &mut prev_balance,
-                                    &mut diff,
+                                    &mut diff_acc,
                                 );
                             } else {
-                                self.insert_fresh_node(root, &mut ctx, Some(&mut diff));
+                                self.insert_fresh_node(root, &mut ctx, Some(&mut diff_acc));
                             }
                         }
                     }
@@ -707,12 +748,11 @@ impl LodTree {
                     max_lod,
                     &mut ctx,
                     &mut prev_balance,
-                    &mut diff,
-                    true,
+                    Some(&mut diff_acc),
                 );
+                diff_acc.finish_into(&mut self.diff_added_scratch, &mut self.diff_removed_scratch)
             }
             _ => {
-                emit_diff = false;
                 prev_balance.clear();
                 let mut prev_desired = std::mem::take(&mut self.desired);
                 self.desired_l0.clear();
@@ -728,23 +768,17 @@ impl LodTree {
                         }
                     }
                 }
-                self.reconcile_2_to_1_balance(
-                    max_lod,
-                    &mut ctx,
-                    &mut prev_balance,
-                    &mut diff,
-                    false,
-                );
+                self.reconcile_2_to_1_balance(max_lod, &mut ctx, &mut prev_balance, None);
+                let mut diff = LodCutDiff::default();
                 for &lod in &self.desired {
                     if !prev_desired.remove(&lod) {
                         diff.added.push(lod);
                     }
                 }
                 diff.removed.extend(prev_desired.drain());
+                diff
             }
         }
-        let _ = emit_diff;
-        diff
     }
 
     #[inline]
@@ -823,7 +857,7 @@ impl LodTree {
         node: LodCoord,
         ctx: &mut EvalContext<F>,
         prev_balance: &mut FastHashSet<LodCoord>,
-        diff: &mut LodCutDiff,
+        diff: &mut DiffAccumulator,
     ) {
         if node.level == 0 {
             return;
@@ -841,7 +875,7 @@ impl LodTree {
             }
             (false, true) => {
                 if self.desired.remove(&node) {
-                    diff_record_removed(diff, node);
+                    diff.record_removed(node);
                 }
                 self.split_nodes[level_idx].insert(node.coord);
                 for child in node.children() {
@@ -866,7 +900,7 @@ impl LodTree {
                         self.remove_existing_subtree(child, prev_balance, diff);
                     }
                     if self.desired.insert(node) {
-                        diff_record_added(diff, node);
+                        diff.record_added(node);
                     }
                 }
             }
@@ -878,8 +912,7 @@ impl LodTree {
         max_lod: u8,
         ctx: &mut EvalContext<F>,
         prev_balance: &mut FastHashSet<LodCoord>,
-        diff: &mut LodCutDiff,
-        emit_diff: bool,
+        mut diff: Option<&mut DiffAccumulator>,
     ) {
         let mut cascade_down = std::mem::take(&mut self.cascade_down);
         let mut cascade_up = std::mem::take(&mut self.cascade_up);
@@ -905,13 +938,13 @@ impl LodTree {
                             cur_level_splits.insert(nb_c);
                             self.balance_forced.insert(nb);
                             prev_balance.remove(&nb);
-                            if emit_diff {
-                                diff_record_removed(diff, nb);
+                            if let Some(d) = diff.as_deref_mut() {
+                                d.record_removed(nb);
                             }
                             for child in nb.children() {
                                 self.desired.insert(child);
-                                if emit_diff {
-                                    diff_record_added(diff, child);
+                                if let Some(d) = diff.as_deref_mut() {
+                                    d.record_added(child);
                                 }
                             }
                             if level >= 3 {
@@ -955,7 +988,7 @@ impl LodTree {
                     if self.child_needs_balance_split(child, prev_balance)
                         && !is_clean_uniform(child, ctx)
                     {
-                        self.split_node_for_balance(child, prev_balance, diff, emit_diff);
+                        self.split_node_for_balance(child, prev_balance, diff.as_deref_mut());
                         if !prev_balance.is_empty()
                             && prev_balance.contains(&parent)
                             && !is_clean_uniform(parent, ctx)
@@ -984,7 +1017,7 @@ impl LodTree {
                     let nb = LodCoord::new(next_level, nb_c);
                     if self.desired.contains(&nb) {
                         if !is_clean_uniform(nb, ctx) {
-                            self.split_node_for_balance(nb, prev_balance, diff, emit_diff);
+                            self.split_node_for_balance(nb, prev_balance, diff.as_deref_mut());
                             if next_level < max_lod {
                                 cascade_up.push(nb);
                             }
@@ -1040,12 +1073,16 @@ impl LodTree {
                 }
                 if self.split_nodes[node.level as usize].remove(&node.coord) {
                     for child in node.children() {
-                        if self.desired.remove(&child) && emit_diff {
-                            diff_record_removed(diff, child);
+                        if self.desired.remove(&child)
+                            && let Some(d) = diff.as_deref_mut()
+                        {
+                            d.record_removed(child);
                         }
                     }
-                    if self.desired.insert(node) && emit_diff {
-                        diff_record_added(diff, node);
+                    if self.desired.insert(node)
+                        && let Some(d) = diff.as_deref_mut()
+                    {
+                        d.record_added(node);
                     }
                 }
             }
@@ -1058,20 +1095,19 @@ impl LodTree {
         &mut self,
         node: LodCoord,
         prev_balance: &mut FastHashSet<LodCoord>,
-        diff: &mut LodCutDiff,
-        emit_diff: bool,
+        mut diff: Option<&mut DiffAccumulator>,
     ) {
         self.desired.remove(&node);
         self.split_nodes[node.level as usize].insert(node.coord);
         self.balance_forced.insert(node);
         prev_balance.remove(&node);
-        if emit_diff {
-            diff_record_removed(diff, node);
+        if let Some(d) = diff.as_deref_mut() {
+            d.record_removed(node);
         }
         for child in node.children() {
             self.desired.insert(child);
-            if emit_diff {
-                diff_record_added(diff, child);
+            if let Some(d) = diff.as_deref_mut() {
+                d.record_added(child);
             }
         }
     }
@@ -1113,13 +1149,13 @@ impl LodTree {
         &mut self,
         node: LodCoord,
         ctx: &mut EvalContext<F>,
-        mut diff: Option<&mut LodCutDiff>,
+        mut diff: Option<&mut DiffAccumulator>,
     ) {
         if node.level == 0 {
             self.desired.insert(node);
             self.desired_l0.insert(node.coord);
             if let Some(out) = diff.as_deref_mut() {
-                diff_record_added(out, node);
+                out.record_added(node);
             }
             return;
         }
@@ -1131,7 +1167,7 @@ impl LodTree {
         } else {
             self.desired.insert(node);
             if let Some(out) = diff {
-                diff_record_added(out, node);
+                out.record_added(node);
             }
         }
     }
@@ -1140,7 +1176,7 @@ impl LodTree {
         &mut self,
         node: LodCoord,
         prev_balance: &mut FastHashSet<LodCoord>,
-        diff: &mut LodCutDiff,
+        diff: &mut DiffAccumulator,
     ) {
         self.balance_forced.remove(&node);
         prev_balance.remove(&node);
@@ -1152,7 +1188,7 @@ impl LodTree {
             if node.level == 0 {
                 self.desired_l0.remove(&node.coord);
             }
-            diff_record_removed(diff, node);
+            diff.record_removed(node);
         }
     }
 
@@ -1164,6 +1200,8 @@ impl LodTree {
         self.cascade_down.clear();
         self.cascade_up.clear();
         self.collapse_scratch.clear();
+        self.diff_added_scratch.clear();
+        self.diff_removed_scratch.clear();
         self.roots = None;
     }
 
@@ -1316,24 +1354,6 @@ fn external_face_neighbors(node: LodCoord) -> [Option<ChunkCoord>; 3] {
         p.coord.offset(0, dy, 0),
         p.coord.offset(0, 0, dz),
     ]
-}
-
-#[inline]
-fn diff_record_added(diff: &mut LodCutDiff, node: LodCoord) {
-    if let Some(pos) = diff.removed.iter().position(|&n| n == node) {
-        diff.removed.swap_remove(pos);
-    } else {
-        diff.added.push(node);
-    }
-}
-
-#[inline]
-fn diff_record_removed(diff: &mut LodCutDiff, node: LodCoord) {
-    if let Some(pos) = diff.added.iter().position(|&n| n == node) {
-        diff.added.swap_remove(pos);
-    } else {
-        diff.removed.push(node);
-    }
 }
 
 #[inline]
