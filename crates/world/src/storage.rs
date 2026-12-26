@@ -38,11 +38,16 @@ use self::{
 };
 use crate::{content::ContentRegistry, inventory::PlayerProfile};
 
+#[cfg(test)]
+pub(crate) use codec::crc32 as crc32_for_test;
 pub use inspect::{ChunkRecordAnomaly, WorldStorageInspection, inspect_world_storage};
 #[cfg(test)]
 use meta::META_TMP_FILE;
 pub use meta::WorldMeta;
-pub(crate) use meta::{LEGACY_LOG_FILE, META_FILE, REDB_FILE, WORLD_ARTIFACT_FILES};
+pub(crate) use meta::{
+    LEGACY_LOG_FILE, MAX_WORLD_DISPLAY_NAME_BYTES, META_FILE, META_FORMAT_VERSION, MetaReadOutcome,
+    REDB_FILE, WORLD_ARTIFACT_FILES, read_meta_outcome,
+};
 #[cfg(test)]
 pub(crate) use redb_io::{
     ToggleableFileBackend, inject_corrupt_chunk_record_for_test,

@@ -44,7 +44,7 @@ pub(super) fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
 }
 
 #[inline]
-pub(super) fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     crc32_update(0, bytes)
 }
 

@@ -9,13 +9,16 @@ use voxel::{ChunkCoord, ChunkIndex};
 use super::{
     super::{
         LEGACY_LOG_FILE, META_FILE, META_TMP_FILE, REDB_CACHE_BYTES, REDB_FILE, SaveCheckpoint,
-        WorldMeta, WorldStorage, init_new_db_tables,
+        WorldMeta, WorldStorage,
+        codec::crc32,
+        init_new_db_tables,
         meta::{
-            META_FORMAT_VERSION, META_SIZE, write_initial_meta_exclusive,
-            write_initial_meta_exclusive_with, write_meta_atomic,
+            MAX_WORLD_DISPLAY_NAME_BYTES, META_FORMAT_VERSION, META_SIZE, MetaReadOutcome,
+            read_meta_outcome, write_initial_meta_exclusive, write_initial_meta_exclusive_with,
+            write_meta_atomic,
         },
         redb_err_to_io,
-        redb_io::META_TABLE,
+        redb_io::{META_RECORD_KEY, META_TABLE},
         rollback_created_files,
     },
     fixtures::{TempWorldDir, assert_meta_sidecar_unchanged, brick_id, edit_single_block},
@@ -37,6 +40,7 @@ fn world_meta_round_trip_and_defaults() {
         WorldMeta::default().player_yaw_pitch
     );
     assert!(!initial.walk_mode);
+    assert!(initial.display_name.is_empty());
 
     let updated = WorldMeta {
         format_version: META_FORMAT_VERSION,
@@ -44,6 +48,7 @@ fn world_meta_round_trip_and_defaults() {
         player_pos: [-12.5, 42.25, 19.75],
         player_yaw_pitch: [1.35, -0.45],
         walk_mode: true,
+        display_name: "我的世界 CON 1!".to_owned(),
         natural_palette: vec![(1, "core:grass".to_owned()), (3, "core:rock".to_owned())],
         block_palette: vec![(1, "core:brick".to_owned()), (4, "core:copper".to_owned())],
     };
@@ -111,6 +116,7 @@ fn db_meta_overrides_stale_or_corrupt_sidecar_and_schema_rejects_foreign_db_with
         player_pos: [21.5, 48.0, -9.25],
         player_yaw_pitch: [0.95, -0.15],
         walk_mode: true,
+        display_name: "权威世界".to_owned(),
         natural_palette: vec![(1, "core:grass".to_owned())],
         block_palette: vec![(1, "core:brick".to_owned())],
     };
@@ -418,4 +424,109 @@ fn create_new_rollback_after_touching_redb_leaves_zero_partial_files_and_chains_
     assert!(msg.contains("rollback cleanup failed"), "msg={msg}");
     assert!(msg.contains("db_dir_not_file"), "msg={msg}");
     assert!(msg.contains("meta_dir_not_file"), "msg={msg}");
+}
+
+fn build_v1_meta_bytes(seed: u64) -> Vec<u8> {
+    let mut buf = vec![0_u8; META_SIZE];
+    buf[0..4].copy_from_slice(b"VDMT");
+    buf[4..8].copy_from_slice(&1_u32.to_le_bytes());
+    buf[8..16].copy_from_slice(&seed.to_le_bytes());
+    for (i, val) in [8.0_f32, 15.5, 8.0].iter().enumerate() {
+        buf[16 + i * 4..20 + i * 4].copy_from_slice(&val.to_le_bytes());
+    }
+    for (i, val) in [-0.25_f32, -0.22].iter().enumerate() {
+        buf[28 + i * 4..32 + i * 4].copy_from_slice(&val.to_le_bytes());
+    }
+    buf[36] = 0;
+    let sum = crc32(&buf[0..37]);
+    buf[37..41].copy_from_slice(&sum.to_le_bytes());
+    buf.extend_from_slice(b"VDPL");
+    buf.extend_from_slice(&0_u32.to_le_bytes());
+    buf.extend_from_slice(&0_u32.to_le_bytes());
+    let trailer_crc = crc32(&buf[META_SIZE..]);
+    buf.extend_from_slice(&trailer_crc.to_le_bytes());
+    buf
+}
+
+#[test]
+fn v1_meta_and_redb_are_explicitly_rejected_and_display_name_bounds_enforced() {
+    // 1. 合法 v1 world.meta（正确魔数与 CRC32）必须被 decode 拒绝，并由 read_meta_outcome 标为 UnsupportedVersion(1)。
+    let v1_bytes = build_v1_meta_bytes(0x1122_3344_5566_7788);
+    let err = WorldMeta::decode(&v1_bytes).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("v1"), "err={err}");
+
+    let v1_dir = TempWorldDir::new("v1_meta_redb");
+    {
+        let storage = WorldStorage::create_new(&v1_dir.path, WorldMeta::with_seed(42)).unwrap();
+        storage.flush_and_shutdown().unwrap();
+    }
+    // 写入 v1 world.meta 并把 world.redb 内的 world_meta 记录替换为 v1 字节。
+    fs::write(v1_dir.path.join(META_FILE), &v1_bytes).unwrap();
+    assert!(matches!(
+        read_meta_outcome(&v1_dir.path),
+        MetaReadOutcome::UnsupportedVersion(1)
+    ));
+    {
+        let db = Database::open(v1_dir.path.join(REDB_FILE)).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut t = txn.open_table(META_TABLE).unwrap();
+            t.insert(META_RECORD_KEY, v1_bytes.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let open_err = WorldStorage::open_existing(&v1_dir.path)
+        .err()
+        .expect("open_existing must reject v1 world.redb");
+    assert_eq!(open_err.kind(), io::ErrorKind::InvalidData);
+    assert!(WorldStorage::is_confirmed_db_fault_error(&open_err));
+    assert!(open_err.to_string().contains("v1"), "open_err={open_err}");
+
+    // 2. display_name 控制字符与超长字节上限必须在 encode 与 decode 两端拦截，且尾段 CRC32 覆盖保护 display_name。
+    for bad_name in [
+        "bad\0name".to_owned(),
+        "bad\nname".to_owned(),
+        "bad\rname".to_owned(),
+        "a".repeat(MAX_WORLD_DISPLAY_NAME_BYTES + 1),
+    ] {
+        let bad_meta = WorldMeta {
+            display_name: bad_name,
+            ..WorldMeta::with_seed(7)
+        };
+        assert_eq!(
+            bad_meta.encode().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    let valid_meta = WorldMeta {
+        display_name: "我的世界".to_owned(),
+        ..WorldMeta::with_seed(99)
+    };
+    let mut tampered = valid_meta.encode().unwrap();
+    // 篡改尾段中 display_name 字节（未更新 trailer CRC）。
+    let name_pos = tampered.len() - 4 - "我的世界".len();
+    tampered[name_pos] ^= 0x01;
+    let crc_err = WorldMeta::decode(&tampered).unwrap_err();
+    assert_eq!(crc_err.kind(), io::ErrorKind::InvalidData);
+    assert!(crc_err.to_string().contains("CRC32"), "crc_err={crc_err}");
+
+    // 构造合法 trailer CRC 但包含 '\0' 的恶意 display_name 字节，decode 仍须拒绝。
+    let ascii_meta = WorldMeta {
+        display_name: "abcd".to_owned(),
+        ..WorldMeta::with_seed(99)
+    };
+    let mut forged = ascii_meta.encode().unwrap();
+    let ascii_pos = forged.len() - 4 - "abcd".len();
+    let crc_off = forged.len() - 4;
+    forged[ascii_pos] = b'\0';
+    let new_crc = crc32(&forged[META_SIZE..crc_off]);
+    forged[crc_off..].copy_from_slice(&new_crc.to_le_bytes());
+    let ctrl_err = WorldMeta::decode(&forged).unwrap_err();
+    assert_eq!(ctrl_err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        ctrl_err.to_string().contains("control"),
+        "ctrl_err={ctrl_err}"
+    );
 }

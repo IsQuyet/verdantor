@@ -492,11 +492,11 @@ mod tests {
                 create_world_storage(dir.path(), TerrainConfig::default().seed, base_reg)
                     .expect("create");
             let updated = WorldMeta {
-                format_version: 1,
                 seed: 0xDEAD_BEEF_CAFE_0001,
                 player_pos: [2408.5, 42.25, -1812.75],
                 player_yaw_pitch: [1.12, -0.34],
                 walk_mode: true,
+                display_name: "我的世界 CON 1!".to_owned(),
                 ..initial_meta
             };
             storage.save_meta(updated.clone()).expect("save meta");

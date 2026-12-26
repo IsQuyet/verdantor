@@ -25,10 +25,12 @@ pub(crate) const WORLD_ARTIFACT_FILES: [&str; 7] = [
 
 const META_MAGIC: &[u8; 4] = b"VDMT";
 const PALETTE_MAGIC: &[u8; 4] = b"VDPL";
-pub(super) const META_FORMAT_VERSION: u32 = 1;
+pub(crate) const META_FORMAT_VERSION: u32 = 2;
 pub(super) const META_SIZE: usize = 41;
+pub(crate) const MAX_WORLD_DISPLAY_NAME_BYTES: usize = 256;
+const MIN_TRAILER_SIZE: usize = 18; // VDPL(4) + nat_count(4) + blk_count(4) + display_name_len(2) + crc32(4)
 
-/// 极简世界元数据（种子、玩家位置/朝向、移动模式与世界调色板）。
+/// 极简世界元数据（种子、玩家位置/朝向、移动模式、显示名与世界调色板）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldMeta {
     pub format_version: u32,
@@ -36,6 +38,7 @@ pub struct WorldMeta {
     pub player_pos: [f32; 3],
     pub player_yaw_pitch: [f32; 2],
     pub walk_mode: bool,
+    pub display_name: String,
     pub natural_palette: Vec<(u16, String)>,
     pub block_palette: Vec<(u16, String)>,
 }
@@ -48,10 +51,17 @@ impl Default for WorldMeta {
             player_pos: [8.0, 15.5, 8.0],
             player_yaw_pitch: [-0.25, -0.22],
             walk_mode: false,
+            display_name: String::new(),
             natural_palette: Vec::new(),
             block_palette: Vec::new(),
         }
     }
+}
+
+pub(crate) enum MetaReadOutcome {
+    Valid(WorldMeta),
+    UnsupportedVersion(u32),
+    Invalid(io::Error),
 }
 
 impl WorldMeta {
@@ -78,6 +88,8 @@ impl WorldMeta {
                 "world meta contains non-finite camera/player coordinates",
             ));
         }
+        validate_display_name(&self.display_name, io::ErrorKind::InvalidInput)?;
+
         let mut buf = vec![0_u8; META_SIZE];
         buf[0..4].copy_from_slice(META_MAGIC);
         buf[4..8].copy_from_slice(&self.format_version.to_le_bytes());
@@ -95,38 +107,14 @@ impl WorldMeta {
         buf.extend_from_slice(PALETTE_MAGIC);
         encode_palette_section(&self.natural_palette, &mut buf)?;
         encode_palette_section(&self.block_palette, &mut buf)?;
+        encode_display_name(&self.display_name, &mut buf)?;
         let trailer_crc = crc32(&buf[META_SIZE..]);
         buf.extend_from_slice(&trailer_crc.to_le_bytes());
         Ok(buf)
     }
 
     pub(super) fn decode(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() < META_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid world.meta byte length",
-            ));
-        }
-        if &bytes[0..4] != META_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid world.meta magic",
-            ));
-        }
-        let stored_crc = u32::from_le_bytes([bytes[37], bytes[38], bytes[39], bytes[40]]);
-        if crc32(&bytes[0..37]) != stored_crc {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "world.meta CRC32 mismatch",
-            ));
-        }
-        let format_version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if format_version != META_FORMAT_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported world.meta version",
-            ));
-        }
+        let format_version = validate_header_and_version(bytes)?;
         let seed = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
         let player_pos = [
             f32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes")),
@@ -156,10 +144,12 @@ impl WorldMeta {
             }
         };
 
-        if bytes.len() < META_SIZE + 16 || &bytes[META_SIZE..META_SIZE + 4] != PALETTE_MAGIC {
+        if bytes.len() < META_SIZE + MIN_TRAILER_SIZE
+            || &bytes[META_SIZE..META_SIZE + 4] != PALETTE_MAGIC
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "missing or invalid world.meta VDPL palette section",
+                "missing or invalid world.meta VDPL trailer section",
             ));
         }
         let crc_off = bytes.len() - 4;
@@ -171,16 +161,17 @@ impl WorldMeta {
         if crc32(&bytes[META_SIZE..crc_off]) != stored_trailer_crc {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "world.meta palette CRC32 mismatch",
+                "world.meta trailer CRC32 mismatch",
             ));
         }
         let mut cursor = &bytes[META_SIZE + 4..crc_off];
         let natural_palette = decode_palette_section(&mut cursor)?;
         let block_palette = decode_palette_section(&mut cursor)?;
+        let display_name = decode_display_name(&mut cursor)?;
         if !cursor.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "world.meta palette trailer has trailing bytes",
+                "world.meta trailer has trailing bytes",
             ));
         }
 
@@ -190,10 +181,111 @@ impl WorldMeta {
             player_pos,
             player_yaw_pitch,
             walk_mode,
+            display_name,
             natural_palette,
             block_palette,
         })
     }
+}
+
+fn decode_header_version(bytes: &[u8]) -> io::Result<u32> {
+    if bytes.len() < META_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid world.meta byte length",
+        ));
+    }
+    if &bytes[0..4] != META_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid world.meta magic",
+        ));
+    }
+    let stored_crc = u32::from_le_bytes([bytes[37], bytes[38], bytes[39], bytes[40]]);
+    if crc32(&bytes[0..37]) != stored_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "world.meta CRC32 mismatch",
+        ));
+    }
+    Ok(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))
+}
+
+fn validate_header_and_version(bytes: &[u8]) -> io::Result<u32> {
+    let format_version = decode_header_version(bytes)?;
+    if format_version != META_FORMAT_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported world.meta format version v{format_version} (expected v{META_FORMAT_VERSION})"
+            ),
+        ));
+    }
+    Ok(format_version)
+}
+
+pub(crate) fn read_meta_outcome(dir: &Path) -> MetaReadOutcome {
+    let bytes = match fs::read(dir.join(META_FILE)) {
+        Ok(b) => b,
+        Err(err) => return MetaReadOutcome::Invalid(err),
+    };
+    match WorldMeta::decode(&bytes) {
+        Ok(meta) => MetaReadOutcome::Valid(meta),
+        Err(err) => match decode_header_version(&bytes) {
+            Ok(version) if version != META_FORMAT_VERSION => {
+                MetaReadOutcome::UnsupportedVersion(version)
+            }
+            _ => MetaReadOutcome::Invalid(err),
+        },
+    }
+}
+
+fn validate_display_name(name: &str, err_kind: io::ErrorKind) -> io::Result<()> {
+    if name.len() > MAX_WORLD_DISPLAY_NAME_BYTES {
+        return Err(io::Error::new(
+            err_kind,
+            "world.meta display_name exceeds byte limit",
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            err_kind,
+            "world.meta display_name contains control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_display_name(name: &str, out: &mut Vec<u8>) -> io::Result<()> {
+    validate_display_name(name, io::ErrorKind::InvalidInput)?;
+    let len = u16::try_from(name.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "display_name too long"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    Ok(())
+}
+
+fn decode_display_name(cursor: &mut &[u8]) -> io::Result<String> {
+    if cursor.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated world.meta display_name length",
+        ));
+    }
+    let len = usize::from(u16::from_le_bytes([cursor[0], cursor[1]]));
+    *cursor = &cursor[2..];
+    if len > MAX_WORLD_DISPLAY_NAME_BYTES || cursor.len() < len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid world.meta display_name length",
+        ));
+    }
+    let name = std::str::from_utf8(&cursor[..len])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid display_name UTF-8"))?
+        .to_owned();
+    validate_display_name(&name, io::ErrorKind::InvalidData)?;
+    *cursor = &cursor[len..];
+    Ok(name)
 }
 
 fn encode_palette_section(entries: &[(u16, String)], out: &mut Vec<u8>) -> io::Result<()> {

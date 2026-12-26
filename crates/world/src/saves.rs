@@ -7,14 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::content::ContentRegistry;
 use crate::storage::{
-    LEGACY_LOG_FILE, META_FILE as WORLD_META_FILE, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta,
-    WorldStorage,
+    LEGACY_LOG_FILE, MAX_WORLD_DISPLAY_NAME_BYTES, META_FILE as WORLD_META_FILE,
+    META_FORMAT_VERSION, MetaReadOutcome, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta, WorldStorage,
+    read_meta_outcome,
 };
 
-const MAX_WORLD_NAME_LEN: usize = 64;
-const HASH_SUFFIX_LEN: usize = 8;
-const MAX_SLUG_LEN_WITH_HASH: usize = MAX_WORLD_NAME_LEN - 1 - HASH_SUFFIX_LEN;
-const NON_ASCII_FALLBACK_PREFIX: &str = "world";
+pub const MAX_WORLD_DISPLAY_NAME_CHARS: usize = 64;
+const MAX_WORLD_DIR_BASE_LEN: usize = 48;
+const FALLBACK_WORLD_DIR_BASE: &str = "world";
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 const STAGING_DIR_PREFIX: &str = ".creating-";
@@ -42,6 +42,7 @@ pub enum WorldHealth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldSummary {
     pub dir_name: String,
+    pub display_name: String,
     pub path: PathBuf,
     pub modified_secs: u64,
     pub health: WorldHealth,
@@ -120,16 +121,21 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
             continue;
         }
         let path = entry.path();
-        let Some((modified, health)) = inspect_world_dir(&path) else {
+        let Some((modified, health, meta_display_name)) = inspect_world_entry(&path) else {
             continue;
         };
         let modified_secs = modified
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        let display_name = match (&health, meta_display_name) {
+            (WorldHealth::Healthy { .. }, Some(name)) if !name.trim().is_empty() => name,
+            _ => dir_name.clone(),
+        };
         items.push((
             modified,
             WorldSummary {
                 dir_name,
+                display_name,
                 path,
                 modified_secs,
                 health,
@@ -141,85 +147,62 @@ pub fn list_worlds(saves_root: &Path) -> Vec<WorldSummary> {
     items.into_iter().map(|(_, summary)| summary).collect()
 }
 
-/// 计算世界名称的 32-bit 确定性短哈希（由 64-bit FNV-1a 高低半区异或折叠生成，用于区分非 ASCII 世界目录名）。
-const fn short_world_name_hash(raw: &str) -> u32 {
-    let h = fnv1a_64(raw.as_bytes());
-    ((h >> 32) ^ h) as u32
-}
-
-/// 清洗并校验世界目录名：仅输出安全 ASCII 字母/数字/`-`/`_`，空格转为 `-`，拒绝路径穿越、
-/// 系统保留名与暂存前缀。
-///
-/// 当输入包含非 ASCII 字符（如纯中文或中英混排）时，基于原始去空白名称追加 8 位确定性十六进制
-/// 32-bit FNV-1a 短哈希（`-<8hex>`），将不同非 ASCII 名称分散到 `2^32` 个桶中以消除系统性折叠冲突；
-/// 极端情况下若仍发生哈希碰撞，后续建档会安全返回已存在错误，绝不覆盖或误删既有世界。常规纯 ASCII
-/// 名称保持干净可读且不追加冗余哈希。
-pub fn sanitize_world_name(raw: &str) -> Result<String, String> {
-    if raw.contains('/') || raw.contains('\\') || raw.contains('\0') || raw.contains(':') {
-        return Err("World name cannot contain path separators".to_owned());
-    }
-    if raw.contains("..") {
-        return Err("World name cannot contain '..'".to_owned());
+/// 校验并规范化世界显示名：保留任意非空 UTF-8 字符（含中文、标点、系统保留词），仅裁剪前后空白并拒绝控制字符与超长输入。
+pub fn normalize_world_display_name(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("World name cannot contain control characters".to_owned());
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." {
+    if trimmed.is_empty() {
         return Err("World name cannot be empty".to_owned());
     }
+    if trimmed.chars().count() > MAX_WORLD_DISPLAY_NAME_CHARS {
+        return Err(format!(
+            "World name cannot exceed {MAX_WORLD_DISPLAY_NAME_CHARS} characters"
+        ));
+    }
+    if trimmed.len() > MAX_WORLD_DISPLAY_NAME_BYTES {
+        return Err(format!(
+            "World name cannot exceed {MAX_WORLD_DISPLAY_NAME_BYTES} bytes"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
 
-    let mut slug = String::with_capacity(trimmed.len().min(MAX_WORLD_NAME_LEN));
-    let mut pending_space = false;
-    let mut has_non_ascii = false;
-    let mut has_non_ascii_alnum = false;
+/// 从世界显示名派生跨平台安全的 ASCII 磁盘目录基础名；若为空、命中 Windows 保留名或暂存前缀，则回退为 `"world"`。
+#[must_use]
+pub fn suggest_world_dir_base(display_name: &str) -> String {
+    let mut slug = String::with_capacity(display_name.len().min(MAX_WORLD_DIR_BASE_LEN));
+    let mut pending_sep = false;
 
-    for ch in trimmed.chars() {
-        if !ch.is_ascii() {
-            has_non_ascii = true;
-            if ch.is_alphanumeric() {
-                has_non_ascii_alnum = true;
-            }
-            if ch.is_whitespace() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            if slug.len() < MAX_WORLD_NAME_LEN {
-                if pending_space && !slug.is_empty() && !slug.ends_with('-') {
-                    slug.push('-');
+    for ch in display_name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if pending_sep && !slug.is_empty() {
+                if slug.len() + 1 >= MAX_WORLD_DIR_BASE_LEN {
+                    break;
                 }
-                pending_space = false;
-                slug.push(ch);
+                slug.push('-');
             }
-        } else if ch.is_ascii_whitespace() {
-            pending_space = true;
+            pending_sep = false;
+            if slug.len() >= MAX_WORLD_DIR_BASE_LEN {
+                break;
+            }
+            slug.push(ch);
+        } else if ch.is_ascii() || ch.is_whitespace() {
+            pending_sep = true;
         }
     }
 
-    if slug.is_empty() && !has_non_ascii_alnum {
-        return Err("World name must contain letters or digits".to_owned());
-    }
-
-    let out = if has_non_ascii {
-        let prefix_len = slug.len().min(MAX_SLUG_LEN_WITH_HASH);
-        let prefix = slug[..prefix_len].trim_matches(['-', '_']);
-        let base = if prefix.is_empty() {
-            NON_ASCII_FALLBACK_PREFIX
-        } else {
-            prefix
-        };
-        let hash = short_world_name_hash(trimmed);
-        format!("{base}-{hash:08x}")
+    let trimmed = slug.trim_matches(['-', '_']);
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || is_staging_entry(trimmed)
+        || is_windows_reserved_name(trimmed)
+    {
+        FALLBACK_WORLD_DIR_BASE.to_owned()
     } else {
-        slug
-    };
-
-    if is_windows_reserved_name(&out) {
-        return Err(format!("'{out}' is a reserved system name"));
+        trimmed.to_owned()
     }
-    if is_staging_entry(&out) {
-        return Err("World name cannot use reserved staging prefix".to_owned());
-    }
-    Ok(out)
 }
 
 /// 生成 `saves_root` 下自动避重的默认世界名称（如 `world-1`、`world-2`）。
@@ -282,7 +265,8 @@ fn create_world_dir_with_initializer<F>(
 where
     F: FnOnce(&Path, WorldMeta) -> io::Result<()>,
 {
-    let dir_name = sanitize_world_name(name)?;
+    let display_name = normalize_world_display_name(name)?;
+    let base_dir_name = suggest_world_dir_base(&display_name);
     fs::create_dir_all(saves_root).map_err(|e| {
         format!(
             "Failed to create saves root '{}': {e}",
@@ -290,19 +274,18 @@ where
         )
     })?;
 
-    let target = saves_root.join(&dir_name);
-    ensure_target_absent(saves_root, &dir_name, &target)?;
-
     // 对永不 unlink 的单一 `.creating.lock` 获取阻塞 OS 内核排他锁（退出或崩溃时自动释放）：
-    // 消除 POSIX flock+unlink inode 分裂竞态；不同世界并发创建按序串行且均成功，
-    // 同名及大小写折叠（如 `Foo` 与 `foo`）并发创建串行后次者确定性命中已存在错误。
-    let _creation_lock = CreationLockGuard::acquire(saves_root, &dir_name)?;
-    ensure_target_absent(saves_root, &dir_name, &target)?;
+    // 在持锁临界区内扫描 `saves_root` 并挑选不与既有目录（含大小写折叠）冲突的可用目录名，
+    // 消除 POSIX flock+unlink inode 分裂竞态与并发创建覆盖竞争。
+    let _creation_lock = CreationLockGuard::acquire(saves_root, &base_dir_name)?;
+    let dir_name = find_available_world_dir_name(saves_root, &base_dir_name)?;
+    let target = saves_root.join(&dir_name);
 
     let staging = create_staging_dir(saves_root, &dir_name)
         .map_err(|e| format!("Failed to create staging directory for '{dir_name}': {e}"))?;
 
     let mut meta = WorldMeta::with_seed(seed);
+    meta.display_name = display_name;
     meta.natural_palette = content.natural_palette().to_vec();
     meta.block_palette = content.block_palette().to_vec();
     if let Err(err) = init_staging(&staging, meta) {
@@ -362,6 +345,49 @@ impl Drop for CreationLockGuard {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
+}
+
+fn find_available_world_dir_name(saves_root: &Path, base: &str) -> Result<String, String> {
+    let mut existing_lower = HashSet::new();
+    let entries = fs::read_dir(saves_root).map_err(|err| {
+        format!(
+            "Failed to inspect saves directory '{}' for '{base}': {err}",
+            saves_root.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            format!(
+                "Failed to inspect saves directory '{}' for '{base}': {err}",
+                saves_root.display()
+            )
+        })?;
+        if let Some(name) = entry.file_name().to_str() {
+            existing_lower.insert(name.to_ascii_lowercase());
+        }
+    }
+
+    for idx in 1_u64.. {
+        let candidate = if idx == 1 {
+            base.to_owned()
+        } else {
+            format!("{base}-{idx}")
+        };
+        if is_staging_entry(&candidate) || existing_lower.contains(&candidate.to_ascii_lowercase())
+        {
+            continue;
+        }
+        match fs::symlink_metadata(saves_root.join(&candidate)) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => {
+                return Err(format!(
+                    "Failed to inspect target world directory '{candidate}': {err}"
+                ));
+            }
+        }
+    }
+    unreachable!("u64 suffix search cannot exhaust")
 }
 
 fn ensure_target_absent(saves_root: &Path, dir_name: &str, target: &Path) -> Result<(), String> {
@@ -591,6 +617,10 @@ fn classify_missing_or_corrupt_meta(
 }
 
 fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
+    inspect_world_entry(dir).map(|(mtime, health, _)| (mtime, health))
+}
+
+fn inspect_world_entry(dir: &Path) -> Option<(SystemTime, WorldHealth, Option<String>)> {
     let meta_path = dir.join(WORLD_META_FILE);
     match fs::symlink_metadata(&meta_path) {
         Ok(meta_fs) => {
@@ -603,58 +633,81 @@ fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
                     WorldHealth::Faulted {
                         reason: "world.meta is not a regular file".to_owned(),
                     },
+                    None,
                 ));
             }
-            match WorldStorage::read_meta(dir) {
-                Ok(meta) => match check_redb_presence(dir) {
-                    RedbPresence::PresentNonEmpty(_) => Some((
-                        mtime,
-                        WorldHealth::Healthy {
-                            seed: meta.seed,
-                            format_version: meta.format_version,
-                        },
-                    )),
-                    RedbPresence::MissingLegacyLog => Some((
-                        mtime.max(fallback_dir_mtime(dir)),
-                        WorldHealth::Faulted {
-                            reason: "Unsupported legacy chunks.log format".to_owned(),
-                        },
-                    )),
-                    RedbPresence::Missing => Some((
-                        mtime.max(fallback_dir_mtime(dir)),
-                        WorldHealth::Faulted {
-                            reason: "Missing world.redb".to_owned(),
-                        },
-                    )),
-                    RedbPresence::EmptyOrInvalid => Some((
-                        mtime,
-                        WorldHealth::Faulted {
-                            reason: "Empty or invalid world.redb".to_owned(),
-                        },
-                    )),
-                    RedbPresence::AccessError(err) => Some((
-                        mtime,
-                        WorldHealth::Faulted {
-                            reason: format_meta_error("Cannot access world.redb", &err),
-                        },
-                    )),
-                },
-                Err(err) => Some(classify_missing_or_corrupt_meta(
-                    dir,
+            match read_meta_outcome(dir) {
+                MetaReadOutcome::Valid(meta) => {
+                    let display_name =
+                        (!meta.display_name.trim().is_empty()).then_some(meta.display_name);
+                    match check_redb_presence(dir) {
+                        RedbPresence::PresentNonEmpty(_) => Some((
+                            mtime,
+                            WorldHealth::Healthy {
+                                seed: meta.seed,
+                                format_version: meta.format_version,
+                            },
+                            display_name,
+                        )),
+                        RedbPresence::MissingLegacyLog => Some((
+                            mtime.max(fallback_dir_mtime(dir)),
+                            WorldHealth::Faulted {
+                                reason: "Unsupported legacy chunks.log format".to_owned(),
+                            },
+                            None,
+                        )),
+                        RedbPresence::Missing => Some((
+                            mtime.max(fallback_dir_mtime(dir)),
+                            WorldHealth::Faulted {
+                                reason: "Missing world.redb".to_owned(),
+                            },
+                            None,
+                        )),
+                        RedbPresence::EmptyOrInvalid => Some((
+                            mtime,
+                            WorldHealth::Faulted {
+                                reason: "Empty or invalid world.redb".to_owned(),
+                            },
+                            None,
+                        )),
+                        RedbPresence::AccessError(err) => Some((
+                            mtime,
+                            WorldHealth::Faulted {
+                                reason: format_meta_error("Cannot access world.redb", &err),
+                            },
+                            None,
+                        )),
+                    }
+                }
+                MetaReadOutcome::UnsupportedVersion(version) => Some((
                     mtime,
-                    format_meta_error("Invalid or unreadable world.meta", &err),
-                    true,
+                    WorldHealth::Faulted {
+                        reason: format!(
+                            "Unsupported world format version v{version} (expected v{META_FORMAT_VERSION})"
+                        ),
+                    },
+                    None,
                 )),
+                MetaReadOutcome::Invalid(err) => {
+                    let (res_mtime, health) = classify_missing_or_corrupt_meta(
+                        dir,
+                        mtime,
+                        format_meta_error("Invalid or unreadable world.meta", &err),
+                        true,
+                    );
+                    Some((res_mtime, health, None))
+                }
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if has_world_artifacts(dir) {
-                Some(classify_missing_or_corrupt_meta(
+                let (res_mtime, health) = classify_missing_or_corrupt_meta(
                     dir,
                     fallback_dir_mtime(dir),
                     "Missing world.meta".to_owned(),
                     false,
-                ))
+                );
+                Some((res_mtime, health, None))
             } else {
                 None
             }
@@ -664,6 +717,7 @@ fn inspect_world_dir(dir: &Path) -> Option<(SystemTime, WorldHealth)> {
             WorldHealth::Faulted {
                 reason: format_meta_error("Cannot access world.meta", &err),
             },
+            None,
         )),
     }
 }
@@ -756,26 +810,52 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_and_seed_parsing_reject_traversal_and_reserved_names() {
-        assert_eq!(sanitize_world_name("  My World 1! ").unwrap(), "My-World-1");
-        assert_eq!(sanitize_world_name("alpha_2-beta").unwrap(), "alpha_2-beta");
+    fn display_name_normalization_dir_suggestion_and_seed_parsing() {
+        assert_eq!(
+            normalize_world_display_name("  My World 1! ").unwrap(),
+            "My World 1!"
+        );
+        assert_eq!(
+            normalize_world_display_name("我的世界").unwrap(),
+            "我的世界"
+        );
+        assert_eq!(normalize_world_display_name("CON").unwrap(), "CON");
+        assert_eq!(normalize_world_display_name("a/b:c").unwrap(), "a/b:c");
+
         for bad in [
             "",
             "   ",
-            ".",
-            "..",
-            "../escape",
-            r"..\escape",
-            "a/b",
-            r"a\b",
-            "CON",
-            "nul",
-            "com1",
-            "LPT9",
-            "!!!",
+            "bad\0name",
+            "bad\nname",
+            "bad\rname",
+            &"x".repeat(MAX_WORLD_DISPLAY_NAME_CHARS + 1),
         ] {
-            assert!(sanitize_world_name(bad).is_err(), "must reject '{bad}'");
+            assert!(
+                normalize_world_display_name(bad).is_err(),
+                "must reject '{bad}'"
+            );
         }
+
+        assert_eq!(suggest_world_dir_base("My World 1!"), "My-World-1");
+        assert_eq!(suggest_world_dir_base("alpha_2-beta"), "alpha_2-beta");
+        assert_eq!(suggest_world_dir_base("a/b:c"), "a-b-c");
+        assert_eq!(suggest_world_dir_base("CON.txt"), "CON-txt");
+        assert_eq!(suggest_world_dir_base(".creating-foo"), "creating-foo");
+        for fallback in ["我的世界", "CON", "nul", "com1", "LPT9", "!!!", "..", "   "] {
+            assert_eq!(
+                suggest_world_dir_base(fallback),
+                "world",
+                "input={fallback}"
+            );
+        }
+        assert_eq!(
+            suggest_world_dir_base(&"x".repeat(MAX_WORLD_DIR_BASE_LEN + 10)),
+            "x".repeat(MAX_WORLD_DIR_BASE_LEN)
+        );
+        assert_eq!(
+            suggest_world_dir_base(&format!("{} ab", "x".repeat(MAX_WORLD_DIR_BASE_LEN - 1))),
+            "x".repeat(MAX_WORLD_DIR_BASE_LEN - 1)
+        );
 
         let s1 = parse_seed_input("");
         let s2 = parse_seed_input("   ");
@@ -804,9 +884,13 @@ mod tests {
         assert_eq!(next_default_world_name(&root.0), "world-2");
         let dir2 = create_world_dir(&root.0, "world-2", 202, reg).unwrap();
 
-        // 防重名覆盖（含大小写碰撞）。
-        assert!(create_world_dir(&root.0, "world-1", 999, reg).is_err());
-        assert!(create_world_dir(&root.0, "WORLD-1", 999, reg).is_err());
+        // 同名及大小写碰撞不会覆盖既有目录，而是自动分配顺延目录。
+        let dup1 = create_world_dir(&root.0, "world-1", 303, reg).unwrap();
+        let dup2 = create_world_dir(&root.0, "WORLD-1", 404, reg).unwrap();
+        assert_eq!(dup1.file_name().and_then(|n| n.to_str()), Some("world-1-2"));
+        assert_eq!(dup2.file_name().and_then(|n| n.to_str()), Some("WORLD-1-3"));
+        delete_world_dir(&root.0, "world-1-2").unwrap();
+        delete_world_dir(&root.0, "WORLD-1-3").unwrap();
 
         // 显式区分修改时间：让 world-1 更新于 world-2。
         let t_old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -1044,7 +1128,11 @@ mod tests {
         let root = TempSavesDir::new("diag_ordinary");
         let reg = ContentRegistry::builtin_core();
 
-        assert_eq!(sanitize_world_name("diagnostics").unwrap(), "diagnostics");
+        assert_eq!(
+            normalize_world_display_name("diagnostics").unwrap(),
+            "diagnostics"
+        );
+        assert_eq!(suggest_world_dir_base("diagnostics"), "diagnostics");
         let world_dir = create_world_dir(&root.0, "diagnostics", 42, reg).unwrap();
         assert!(world_dir.is_dir());
         let listed = list_worlds(&root.0);
@@ -1072,12 +1160,13 @@ mod tests {
             health,
             WorldHealth::Healthy {
                 seed: 0xABCD_1234,
-                format_version: 1,
+                format_version: META_FORMAT_VERSION,
             }
         );
 
         let listed = list_worlds(&root.0);
         assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].display_name, "fresh-world");
         assert!(listed[0].is_healthy());
         assert_eq!(listed[0].seed(), Some(0xABCD_1234));
 
@@ -1311,17 +1400,23 @@ mod tests {
         let root = TempSavesDir::new("staging_publish");
         let reg = ContentRegistry::builtin_core();
 
-        // 1. 已存在的空目录与普通文件均禁止覆盖，且不得残留 .creating-* 目录。
+        // 1. 已存在的空目录与普通文件均禁止覆盖，创建会顺延到不冲突目录且不得残留 .creating-* 目录。
         let existing_empty = root.0.join("existing-empty");
         fs::create_dir(&existing_empty).unwrap();
-        let err_empty = create_world_dir(&root.0, "existing-empty", 1, reg).unwrap_err();
-        assert!(err_empty.contains("already exists"), "err={err_empty}");
+        let next_empty = create_world_dir(&root.0, "existing-empty", 1, reg).unwrap();
+        assert_eq!(
+            next_empty.file_name().and_then(|n| n.to_str()),
+            Some("existing-empty-2")
+        );
         assert!(fs::read_dir(&existing_empty).unwrap().next().is_none());
 
         let existing_file = root.0.join("existing-file");
         fs::write(&existing_file, b"KEEP_FILE").unwrap();
-        let err_file = create_world_dir(&root.0, "existing-file", 2, reg).unwrap_err();
-        assert!(err_file.contains("already exists"), "err={err_file}");
+        let next_file = create_world_dir(&root.0, "existing-file", 2, reg).unwrap();
+        assert_eq!(
+            next_file.file_name().and_then(|n| n.to_str()),
+            Some("existing-file-2")
+        );
         assert_eq!(fs::read(&existing_file).unwrap(), b"KEEP_FILE");
 
         // 2. 模拟发布窗口竞争：目标目录在暂存初始化完成后、重命名发布前突然出现 -> 不覆盖并清理暂存目录。
@@ -1345,7 +1440,7 @@ mod tests {
             "raced publish must not overwrite destination directory"
         );
 
-        // 3. 6 线程并发创建同名世界：严格仅 1 路发布成功，其余报 already exists，且无暂存目录残留。
+        // 3. 6 线程并发创建同名世界：串行分配互不冲突目录，6 路全部成功且零暂存目录残留。
         let race_root = TempSavesDir::new("staging_concurrent");
         let workers = 6_usize;
         let barrier = Arc::new(Barrier::new(workers));
@@ -1367,48 +1462,42 @@ mod tests {
             })
             .collect();
 
-        let mut winners = Vec::new();
-        let mut errors = Vec::new();
+        let mut created = Vec::new();
         for h in handles {
-            match h.join().expect("thread must not panic") {
-                Ok(w) => winners.push(w),
-                Err(e) => errors.push(e),
-            }
+            created.push(h.join().expect("thread must not panic").expect("create"));
         }
-        assert_eq!(
-            winners.len(),
-            1,
-            "exactly one concurrent creator must publish"
-        );
-        assert_eq!(errors.len(), workers - 1);
-        for err in &errors {
-            assert!(err.contains("already exists"), "err={err}");
-        }
+        assert_eq!(created.len(), workers);
 
-        // 校验根目录内仅剩最终世界目录与持久 .creating.lock，零 .creating-* 暂存目录残留。
+        // 校验根目录内包含 6 个互不冲突目录与持久 .creating.lock，零 .creating-* 暂存目录残留。
         let mut entries: Vec<String> = fs::read_dir(&race_root.0)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         entries.sort();
-        assert_eq!(
-            entries,
-            vec![CREATION_LOCK_FILE.to_owned(), "same-world".to_owned()]
-        );
+        let mut expected_entries = vec![
+            CREATION_LOCK_FILE.to_owned(),
+            "same-world".to_owned(),
+            "same-world-2".to_owned(),
+            "same-world-3".to_owned(),
+            "same-world-4".to_owned(),
+            "same-world-5".to_owned(),
+            "same-world-6".to_owned(),
+        ];
+        expected_entries.sort();
+        assert_eq!(entries, expected_entries);
 
-        let (winner_path, winner_seed) = &winners[0];
         let listed = list_worlds(&race_root.0);
-        assert_eq!(listed.len(), 1);
-        assert!(listed[0].is_healthy());
-        assert_eq!(listed[0].seed(), Some(*winner_seed));
-
-        let storage = WorldStorage::open_existing(winner_path).expect("open published world");
-        assert_eq!(storage.meta().seed, *winner_seed);
-        storage.flush_and_shutdown().unwrap();
+        assert_eq!(listed.len(), workers);
+        for (path, seed) in &created {
+            let storage = WorldStorage::open_existing(path).expect("open published world");
+            assert_eq!(storage.meta().seed, *seed);
+            assert_eq!(storage.meta().display_name, "same-world");
+            storage.flush_and_shutdown().unwrap();
+        }
 
         // 4. 确定性验证 `.creating.lock` 阻塞串行化：当 "Foo" 正持有锁并初始化时，
         //    独立句柄试锁必须报 WouldBlock，另一线程并发创建 "foo" 阻塞等待直至 "Foo" 发布完成，
-        //    随后确定性观测到 "Foo" 已存在并报 already exists。
+        //    随后确定性观测到 "Foo" 已存在并顺延创建 "foo-2" 互不覆盖。
         let inflight_root = TempSavesDir::new("staging_case_folded_inflight");
         let mut contender: Option<thread::JoinHandle<Result<PathBuf, String>>> = None;
         let published = create_world_dir_with_initializer(
@@ -1449,12 +1538,20 @@ mod tests {
         )
         .expect("holder of creation lock must publish cleanly");
         assert_eq!(published, inflight_root.0.join("Foo"));
-        let conflict = contender
+        let second_path = contender
             .expect("contender spawned")
             .join()
             .expect("contender must not panic")
-            .expect_err("serialized case-folded contender must fail after Foo publishes");
-        assert!(conflict.contains("already exists"), "conflict={conflict}");
+            .expect("serialized case-folded contender must allocate foo-2");
+        assert_eq!(second_path, inflight_root.0.join("foo-2"));
+        let s1 = WorldStorage::open_existing(&published).unwrap();
+        assert_eq!(s1.meta().seed, 7777);
+        assert_eq!(s1.meta().display_name, "Foo");
+        s1.flush_and_shutdown().unwrap();
+        let s2 = WorldStorage::open_existing(&second_path).unwrap();
+        assert_eq!(s2.meta().seed, 8888);
+        assert_eq!(s2.meta().display_name, "foo");
+        s2.flush_and_shutdown().unwrap();
 
         // 4b. 不同世界并发创建在 `.creating.lock` 上平稳串行，全部成功且均可打开。
         let distinct_root = TempSavesDir::new("staging_distinct_concurrent");
@@ -1490,8 +1587,8 @@ mod tests {
         }
         assert_eq!(list_worlds(&distinct_root.0).len(), 3);
 
-        // 5. 6 线程并发创建大小写折叠冲突世界（CaseWorld / caseworld / CASEWORLD 等）：
-        //    跨平台严格仅 1 路发布成功，其余全报 already exists，且无 .creating-* 暂存目录残留。
+        // 5. 6 线程并发创建大小写折叠变体（CaseWorld / caseworld / CASEWORLD 等）：
+        //    全部 6 路分配互不冲突（含大小写折叠）的目录并成功发布，零暂存目录残留。
         let case_root = TempSavesDir::new("staging_case_folded_concurrent");
         let variants = [
             "CaseWorld",
@@ -1517,23 +1614,11 @@ mod tests {
             })
             .collect();
 
-        let mut case_winners = Vec::new();
-        let mut case_errors = Vec::new();
+        let mut case_created = Vec::new();
         for h in case_handles {
-            match h.join().expect("thread must not panic") {
-                Ok(w) => case_winners.push(w),
-                Err(e) => case_errors.push(e),
-            }
+            case_created.push(h.join().expect("thread must not panic").expect("create"));
         }
-        assert_eq!(
-            case_winners.len(),
-            1,
-            "exactly one case-folded concurrent creator must publish"
-        );
-        assert_eq!(case_errors.len(), 5);
-        for err in &case_errors {
-            assert!(err.contains("already exists"), "err={err}");
-        }
+        assert_eq!(case_created.len(), 6);
 
         let case_non_lock_entries: Vec<String> = fs::read_dir(&case_root.0)
             .unwrap()
@@ -1542,16 +1627,21 @@ mod tests {
             .collect();
         assert_eq!(
             case_non_lock_entries.len(),
-            1,
-            "zero staging dirs may remain: {case_non_lock_entries:?}"
+            6,
+            "all 6 variants must get distinct dirs with zero staging dirs: {case_non_lock_entries:?}"
         );
-        assert!(case_non_lock_entries[0].eq_ignore_ascii_case("caseworld"));
+        let lower_set: HashSet<String> = case_non_lock_entries
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        assert_eq!(lower_set.len(), 6);
 
-        let (case_winner_path, case_winner_seed) = &case_winners[0];
-        let case_storage =
-            WorldStorage::open_existing(case_winner_path).expect("open case-folded winner");
-        assert_eq!(case_storage.meta().seed, *case_winner_seed);
-        case_storage.flush_and_shutdown().unwrap();
+        for (case_path, case_seed) in &case_created {
+            let case_storage =
+                WorldStorage::open_existing(case_path).expect("open case-folded world");
+            assert_eq!(case_storage.meta().seed, *case_seed);
+            case_storage.flush_and_shutdown().unwrap();
+        }
 
         // 6. 模拟崩溃/异常退出遗留的 `.creating.lock`：
         //    OS 文件锁在进程退出时自动释放，已存在的未加锁 `.creating.lock` 绝不阻塞后续创建世界，
@@ -1583,159 +1673,77 @@ mod tests {
             inspect_err.contains("Failed to inspect saves directory"),
             "inspect_err={inspect_err}"
         );
+        let avail_err = find_available_world_dir_name(&not_a_dir, "Alpha")
+            .expect_err("find_available_world_dir_name must fail when saves_root cannot be read");
+        assert!(
+            avail_err.contains("Failed to inspect saves directory"),
+            "avail_err={avail_err}"
+        );
     }
 
     #[test]
-    fn non_ascii_world_names_append_deterministic_hash_and_stay_isolated() {
-        // 1. 纯中文名称映射到确定性且互不碰撞的安全 ASCII 目录名（`world-<8hex>`）。
-        let cn_a = sanitize_world_name("世界甲").unwrap();
-        let cn_b = sanitize_world_name("世界乙").unwrap();
-        assert_eq!(cn_a, sanitize_world_name("  世界甲  ").unwrap());
-        assert_ne!(cn_a, cn_b);
-        assert!(cn_a.starts_with("world-"), "cn_a={cn_a}");
-        assert!(cn_b.starts_with("world-"), "cn_b={cn_b}");
-        assert_eq!(cn_a.len(), "world-".len() + HASH_SUFFIX_LEN);
-        assert_eq!(cn_b.len(), "world-".len() + HASH_SUFFIX_LEN);
-        assert!(cn_a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-        assert!(cn_b.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-        assert_eq!(
-            cn_a,
-            format!("world-{:08x}", short_world_name_hash("世界甲"))
-        );
-        assert_eq!(
-            cn_b,
-            format!("world-{:08x}", short_world_name_hash("世界乙"))
-        );
-
-        // 2. 同 ASCII 前缀 + 不同非 ASCII 后缀互不碰撞，并保留可读 ASCII 前缀。
-        let mixed_1 = sanitize_world_name("world-一").unwrap();
-        let mixed_2 = sanitize_world_name("world-二").unwrap();
-        assert_ne!(mixed_1, mixed_2);
-        assert!(mixed_1.starts_with("world-"), "mixed_1={mixed_1}");
-        assert!(mixed_2.starts_with("world-"), "mixed_2={mixed_2}");
-        assert_eq!(
-            mixed_1,
-            format!("world-{:08x}", short_world_name_hash("world-一"))
-        );
-        assert_eq!(
-            mixed_2,
-            format!("world-{:08x}", short_world_name_hash("world-二"))
-        );
-        // 与纯中文名也不碰撞。
-        assert_ne!(mixed_1, cn_a);
-        assert_ne!(mixed_1, cn_b);
-
-        // 3. 纯 ASCII 常规名称保持干净可读且不附加哈希；超长纯 ASCII 严格维持既有截断语义
-        //    （含 63 字节 + 空格词尾边界，不与相邻名称错误折叠），长混排仍满足 MAX_WORLD_NAME_LEN 上限。
-        assert_eq!(sanitize_world_name("My World").unwrap(), "My-World");
-        assert_eq!(sanitize_world_name("test_1").unwrap(), "test_1");
-        let long_ascii = format!("{}a", "x".repeat(MAX_WORLD_NAME_LEN));
-        assert_eq!(
-            sanitize_world_name(&long_ascii).unwrap(),
-            "x".repeat(MAX_WORLD_NAME_LEN)
-        );
-        let boundary_space = format!("{} ab", "x".repeat(MAX_WORLD_NAME_LEN - 1));
-        let boundary_direct = format!("{}b", "x".repeat(MAX_WORLD_NAME_LEN - 1));
-        let sanitized_boundary_space = sanitize_world_name(&boundary_space).unwrap();
-        let sanitized_boundary_direct = sanitize_world_name(&boundary_direct).unwrap();
-        assert_eq!(
-            sanitized_boundary_space,
-            format!("{}-a", "x".repeat(MAX_WORLD_NAME_LEN - 1))
-        );
-        assert_eq!(
-            sanitized_boundary_direct,
-            format!("{}b", "x".repeat(MAX_WORLD_NAME_LEN - 1))
-        );
-        assert_ne!(sanitized_boundary_space, sanitized_boundary_direct);
-        let long_mixed = format!("{}甲", "a".repeat(MAX_WORLD_NAME_LEN));
-        let sanitized_long_mixed = sanitize_world_name(&long_mixed).unwrap();
-        assert_eq!(sanitized_long_mixed.len(), MAX_WORLD_NAME_LEN);
-        assert!(
-            sanitized_long_mixed.ends_with(&format!("-{:08x}", short_world_name_hash(&long_mixed))),
-            "sanitized_long_mixed={sanitized_long_mixed}"
-        );
-
-        // 4. 危险与保留名边界：非 ASCII 纯标点、路径穿越与最终结果命中 Windows 保留名仍正确拦截；
-        //    清洗后输出本身安全（如 'CON.txt' -> 'CONtxt'、'.creating-foo' -> 'creating-foo'）则允许通过。
-        for bad in ["。。。", "！@#￥", "aux. ", "../世界", "世界/子目录"] {
-            assert!(sanitize_world_name(bad).is_err(), "must reject '{bad}'");
-        }
-        assert_eq!(sanitize_world_name("CON.txt").unwrap(), "CONtxt");
-        assert_eq!(
-            sanitize_world_name(".creating-foo").unwrap(),
-            "creating-foo"
-        );
-
-        // 5. 创建、列举与删除这组中文/混排世界样本时各目录互不冲突，且删除不会波及其他世界。
-        let root = TempSavesDir::new("non_ascii_crud");
+    fn decoupled_display_name_creates_clean_dirs_without_hashes_and_preserves_display_name() {
+        let root = TempSavesDir::new("decoupled_names");
         let reg = ContentRegistry::builtin_core();
-        let dir_a = create_world_dir(&root.0, "世界甲", 1001, reg).unwrap();
-        let dir_b = create_world_dir(&root.0, "世界乙", 2002, reg).unwrap();
-        let dir_m1 = create_world_dir(&root.0, "world-一", 3003, reg).unwrap();
-        let dir_m2 = create_world_dir(&root.0, "world-二", 4004, reg).unwrap();
 
+        // 1. 中文、Windows 保留名、标点路径分隔符与重名世界均成功创建，生成干净顺延目录（零 FNV-1a 8 位哈希后缀）。
+        let dir_cn1 = create_world_dir(&root.0, "我的世界", 1001, reg).unwrap();
+        let dir_cn2 = create_world_dir(&root.0, "我的世界", 1002, reg).unwrap();
+        let dir_con = create_world_dir(&root.0, "CON", 1003, reg).unwrap();
+        let dir_mw1 = create_world_dir(&root.0, "My World 1!", 1004, reg).unwrap();
+        let dir_mw2 = create_world_dir(&root.0, "My World 1!", 1005, reg).unwrap();
+        let dir_slash = create_world_dir(&root.0, "a/b:c", 1006, reg).unwrap();
+
+        assert_eq!(dir_cn1.file_name().and_then(|n| n.to_str()), Some("world"));
         assert_eq!(
-            dir_a.file_name().and_then(|n| n.to_str()),
-            Some(cn_a.as_str())
+            dir_cn2.file_name().and_then(|n| n.to_str()),
+            Some("world-2")
         );
         assert_eq!(
-            dir_b.file_name().and_then(|n| n.to_str()),
-            Some(cn_b.as_str())
+            dir_con.file_name().and_then(|n| n.to_str()),
+            Some("world-3")
         );
         assert_eq!(
-            dir_m1.file_name().and_then(|n| n.to_str()),
-            Some(mixed_1.as_str())
+            dir_mw1.file_name().and_then(|n| n.to_str()),
+            Some("My-World-1")
         );
         assert_eq!(
-            dir_m2.file_name().and_then(|n| n.to_str()),
-            Some(mixed_2.as_str())
+            dir_mw2.file_name().and_then(|n| n.to_str()),
+            Some("My-World-1-2")
         );
-        // 相同中文名二次创建必须拒绝防覆盖。
-        assert!(create_world_dir(&root.0, "世界甲", 9999, reg).is_err());
+        assert_eq!(
+            dir_slash.file_name().and_then(|n| n.to_str()),
+            Some("a-b-c")
+        );
 
         let listed = list_worlds(&root.0);
-        assert_eq!(listed.len(), 4);
-        assert_eq!(
-            listed
-                .iter()
-                .find(|w| w.dir_name == cn_a)
-                .and_then(WorldSummary::seed),
-            Some(1001)
-        );
-        assert_eq!(
-            listed
-                .iter()
-                .find(|w| w.dir_name == cn_b)
-                .and_then(WorldSummary::seed),
-            Some(2002)
-        );
-        assert_eq!(
-            listed
-                .iter()
-                .find(|w| w.dir_name == mixed_1)
-                .and_then(WorldSummary::seed),
-            Some(3003)
-        );
-        assert_eq!(
-            listed
-                .iter()
-                .find(|w| w.dir_name == mixed_2)
-                .and_then(WorldSummary::seed),
-            Some(4004)
-        );
+        assert_eq!(listed.len(), 6);
+        for (dir_name, expected_display, expected_seed) in [
+            ("world", "我的世界", 1001),
+            ("world-2", "我的世界", 1002),
+            ("world-3", "CON", 1003),
+            ("My-World-1", "My World 1!", 1004),
+            ("My-World-1-2", "My World 1!", 1005),
+            ("a-b-c", "a/b:c", 1006),
+        ] {
+            let summary = listed.iter().find(|w| w.dir_name == dir_name).unwrap();
+            assert!(summary.is_healthy());
+            assert_eq!(summary.display_name, expected_display);
+            assert_eq!(summary.seed(), Some(expected_seed));
+        }
 
-        // 删除“世界甲”仅移除对应目录，其余世界完好且可正常打开。
-        delete_world_dir(&root.0, &cn_a).unwrap();
-        assert!(!dir_a.exists());
-        assert!(dir_b.exists());
-        assert!(dir_m1.exists());
-        assert!(dir_m2.exists());
-        let after_delete = list_worlds(&root.0);
-        assert_eq!(after_delete.len(), 3);
-        assert!(after_delete.iter().all(|w| w.dir_name != cn_a));
-        let storage_b = WorldStorage::open_existing(&dir_b).expect("world B stays intact");
-        assert_eq!(storage_b.meta().seed, 2002);
-        storage_b.flush_and_shutdown().unwrap();
+        // 删除其中一个重名世界目录，只移除目标目录，其余世界与 display_name 完好无损。
+        delete_world_dir(&root.0, "world").unwrap();
+        assert!(!dir_cn1.exists());
+        assert!(dir_cn2.exists());
+        let storage_cn2 = WorldStorage::open_existing(&dir_cn2).unwrap();
+        assert_eq!(storage_cn2.meta().display_name, "我的世界");
+        assert_eq!(storage_cn2.meta().seed, 1002);
+        storage_cn2.flush_and_shutdown().unwrap();
+
+        let storage_con = WorldStorage::open_existing(&dir_con).unwrap();
+        assert_eq!(storage_con.meta().display_name, "CON");
+        storage_con.flush_and_shutdown().unwrap();
     }
 
     #[test]
@@ -1889,9 +1897,68 @@ mod tests {
             after_repair,
             WorldHealth::Healthy {
                 seed: 0x9999_AAAA,
-                format_version: 1,
+                format_version: META_FORMAT_VERSION,
             }
         );
+    }
+
+    #[test]
+    fn v1_world_meta_and_redb_are_marked_faulted_rejected_and_deletable() {
+        let root = TempSavesDir::new("v1_reject");
+        let reg = ContentRegistry::builtin_core();
+        let v1_dir = create_world_dir(&root.0, "legacy-v1-world", 0x1234_5678, reg).unwrap();
+
+        // 构造合法校验和的 v1 world.meta 字节。
+        let mut v1_meta = vec![0_u8; 41];
+        v1_meta[0..4].copy_from_slice(b"VDMT");
+        v1_meta[4..8].copy_from_slice(&1_u32.to_le_bytes());
+        v1_meta[8..16].copy_from_slice(&0x1234_5678_u64.to_le_bytes());
+        for (i, val) in [8.0_f32, 15.5, 8.0].iter().enumerate() {
+            v1_meta[16 + i * 4..20 + i * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for (i, val) in [-0.25_f32, -0.22].iter().enumerate() {
+            v1_meta[28 + i * 4..32 + i * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        v1_meta[36] = 0;
+        let hdr_crc = crate::storage::crc32_for_test(&v1_meta[0..37]);
+        v1_meta[37..41].copy_from_slice(&hdr_crc.to_le_bytes());
+        v1_meta.extend_from_slice(b"VDPL");
+        v1_meta.extend_from_slice(&0_u32.to_le_bytes());
+        v1_meta.extend_from_slice(&0_u32.to_le_bytes());
+        let trl_crc = crate::storage::crc32_for_test(&v1_meta[41..]);
+        v1_meta.extend_from_slice(&trl_crc.to_le_bytes());
+
+        fs::write(v1_dir.join(WORLD_META_FILE), &v1_meta).unwrap();
+        {
+            const META_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+                redb::TableDefinition::new("world_meta");
+            let db = redb::Database::open(v1_dir.join(REDB_FILE)).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(META_TABLE).unwrap();
+                t.insert("world_meta", v1_meta.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let health = inspect_world_health(&v1_dir).expect("v1 dir inspected");
+        assert!(
+            matches!(health, WorldHealth::Faulted { .. }),
+            "health={health:?}"
+        );
+        if let WorldHealth::Faulted { reason } = &health {
+            assert!(reason.contains("v1"), "reason={reason}");
+        }
+
+        let listed = list_worlds(&root.0);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_faulted());
+        assert_eq!(listed[0].display_name, "legacy-v1-world");
+        assert!(WorldStorage::open_existing(&v1_dir).is_err());
+
+        delete_world_dir(&root.0, "legacy-v1-world").unwrap();
+        assert!(!v1_dir.exists());
+        assert!(list_worlds(&root.0).is_empty());
     }
 
     #[test]

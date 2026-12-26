@@ -51,8 +51,9 @@ pub use placement::{
     generate_shape_voxels, preview_placement, sample_placement_candidates,
 };
 pub use saves::{
-    WorldHealth, WorldSummary, create_world_dir, delete_world_dir, inspect_world_health,
-    list_worlds, next_default_world_name, parse_seed_input, sanitize_world_name,
+    MAX_WORLD_DISPLAY_NAME_CHARS, WorldHealth, WorldSummary, create_world_dir, delete_world_dir,
+    inspect_world_health, list_worlds, next_default_world_name, normalize_world_display_name,
+    parse_seed_input, suggest_world_dir_base,
 };
 pub use sculpt::{
     MAX_SCULPT_RADIUS, MAX_SCULPT_STRENGTH_LEVEL, SCULPT_STRENGTH_VALUES, SculptContext,

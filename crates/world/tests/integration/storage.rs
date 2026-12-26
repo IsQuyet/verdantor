@@ -431,13 +431,14 @@ fn corrupt_or_deleted_world_meta_recovers_from_intact_redb_preserving_terrain_an
     let edited_chunk = Arc::new(edited_chunk.finish());
 
     let expected_meta = WorldMeta {
-        format_version: 1,
         seed,
         player_pos: [18.25, 31.5, -14.75],
         player_yaw_pitch: [1.12, -0.28],
         walk_mode: true,
+        display_name: "Recover World".to_owned(),
         natural_palette: reg.natural_palette().to_vec(),
         block_palette: reg.block_palette().to_vec(),
+        ..WorldMeta::default()
     };
     let mut expected_profile = PlayerProfile {
         play_mode: PlayMode::Creative,

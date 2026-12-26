@@ -13,9 +13,9 @@ use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
 use world::{
-    ContentRegistry, PlayMode, WorldHealth, WorldStorage, WorldSummary, create_world_dir,
-    delete_world_dir, inspect_world_health, list_worlds, next_default_world_name, parse_seed_input,
-    sanitize_world_name,
+    ContentRegistry, MAX_WORLD_DISPLAY_NAME_CHARS, PlayMode, WorldHealth, WorldStorage,
+    WorldSummary, create_world_dir, delete_world_dir, inspect_world_health, list_worlds,
+    next_default_world_name, normalize_world_display_name, parse_seed_input,
 };
 
 use crate::data_paths::LocalDataPaths;
@@ -41,7 +41,7 @@ use renderer::material::{
 use renderer::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState};
 
 const WORLDS_PER_PAGE: usize = 5;
-const MAX_INPUT_CHARS: usize = 48;
+const MAX_SEED_INPUT_CHARS: usize = 48;
 const TEXT_ERROR: Color = Color::srgb(0.96, 0.48, 0.38);
 const RECOVER_BG: Color = Color::srgba(0.42, 0.28, 0.08, 0.96);
 const RECOVER_HOVER_BG: Color = Color::srgba(0.54, 0.36, 0.11, 0.98);
@@ -968,16 +968,16 @@ fn handle_new_world_keys(
         }
 
         if let Some(ref text) = ev.text {
-            push_ascii_text(title.active_input_mut(), text);
+            push_field_text(title.focused_field, title.active_input_mut(), text);
             title.error = None;
         } else {
             match &ev.logical_key {
                 Key::Character(s) => {
-                    push_ascii_text(title.active_input_mut(), s);
+                    push_field_text(title.focused_field, title.active_input_mut(), s);
                     title.error = None;
                 }
                 Key::Space => {
-                    push_ascii_text(title.active_input_mut(), " ");
+                    push_field_text(title.focused_field, title.active_input_mut(), " ");
                     title.error = None;
                 }
                 _ => {}
@@ -994,13 +994,27 @@ fn handle_new_world_keys(
     }
 }
 
-fn push_ascii_text(buf: &mut String, raw: &str) {
-    for ch in raw.chars() {
-        if buf.len() >= MAX_INPUT_CHARS {
-            break;
+fn push_field_text(field: InputField, buf: &mut String, raw: &str) {
+    match field {
+        InputField::Name => {
+            for ch in raw.chars() {
+                if buf.chars().count() >= MAX_WORLD_DISPLAY_NAME_CHARS {
+                    break;
+                }
+                if !ch.is_control() {
+                    buf.push(ch);
+                }
+            }
         }
-        if ch.is_ascii() && !ch.is_ascii_control() {
-            buf.push(ch);
+        InputField::Seed => {
+            for ch in raw.chars() {
+                if buf.len() >= MAX_SEED_INPUT_CHARS {
+                    break;
+                }
+                if ch.is_ascii() && !ch.is_ascii_control() {
+                    buf.push(ch);
+                }
+            }
         }
     }
 }
@@ -1160,7 +1174,7 @@ fn submit_new_world(
     lifecycle: &mut WorldLifecycleParams,
     left_held: bool,
 ) {
-    let valid_name = match sanitize_world_name(&title.name_input) {
+    let valid_name = match normalize_world_display_name(&title.name_input) {
         Ok(name) => name,
         Err(err) => {
             title.error = Some(err);
@@ -1253,10 +1267,14 @@ fn load_world(
 
     lifecycle.sync.last_focus = None;
     lifecycle.sync.last_lod_max = None;
-    let world_name = world_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(ToOwned::to_owned);
+    let world_name = if !meta.display_name.trim().is_empty() {
+        Some(sanitize_ascii_display(&meta.display_name))
+    } else {
+        world_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(sanitize_ascii_display)
+    };
     lifecycle.sync.set_active_world(world_name, meta.seed);
     lifecycle
         .streamer_host
@@ -1436,6 +1454,14 @@ fn sync_title_ui(
     }
 
     if show_title {
+        let mut display_name_counts: HashMap<&str, usize> = HashMap::new();
+        if active_page == Some(UiPage::TitleMain) {
+            for w in &title.worlds {
+                *display_name_counts
+                    .entry(w.display_name.as_str())
+                    .or_insert(0) += 1;
+            }
+        }
         for (slot, mut text, mut color) in &mut ui.texts {
             match *slot {
                 TitleTextSlot::Subtitle => {
@@ -1448,7 +1474,7 @@ fn sync_title_ui(
                 }
                 TitleTextSlot::RowName(idx) => {
                     if let Some(w) = title.row_world(idx) {
-                        let clean_name = sanitize_ascii_display(&w.dir_name);
+                        let clean_name = format_world_display_label(w, &display_name_counts);
                         match &w.health {
                             WorldHealth::Healthy { .. } => {
                                 set_text(&mut text, &clean_name);
@@ -1503,21 +1529,29 @@ fn sync_title_ui(
                     set_text(&mut text, &info);
                 }
                 TitleTextSlot::DeletePrompt => {
-                    if let Some(ref name) = title.pending_delete {
-                        let clean_name = sanitize_ascii_display(name);
+                    if let Some(ref dir_name) = title.pending_delete {
+                        let clean_name = title
+                            .worlds
+                            .iter()
+                            .find(|w| w.dir_name == *dir_name)
+                            .map_or_else(
+                                || sanitize_ascii_display(dir_name),
+                                |w| format_world_display_label(w, &display_name_counts),
+                            );
                         set_text(&mut text, &format!("Delete \"{clean_name}\"?"));
                     }
                 }
                 TitleTextSlot::NameField => {
                     let focused = title.focused_field == InputField::Name;
+                    let safe_input = sanitize_ascii_display(&title.name_input);
                     if focused {
-                        set_text(&mut text, &format!("{}_", title.name_input));
+                        set_text(&mut text, &format!("{safe_input}_"));
                         color.0 = TEXT_PRIMARY;
-                    } else if title.name_input.is_empty() {
+                    } else if safe_input.is_empty() {
                         set_text(&mut text, "Enter world name...");
                         color.0 = TEXT_MUTED;
                     } else {
-                        set_text(&mut text, &title.name_input);
+                        set_text(&mut text, &safe_input);
                         color.0 = TEXT_PRIMARY;
                     }
                 }
@@ -1611,6 +1645,16 @@ fn sync_title_ui(
         };
         apply_button_style(tone, hovered, pressed, &mut bg, &mut border);
     }
+}
+
+fn format_world_display_label(w: &WorldSummary, counts: &HashMap<&str, usize>) -> String {
+    let is_dup = counts.get(w.display_name.as_str()).copied().unwrap_or(0) > 1;
+    let raw = if is_dup {
+        format!("{} [{}]", w.display_name, w.dir_name)
+    } else {
+        w.display_name.clone()
+    };
+    sanitize_ascii_display(&raw)
 }
 
 fn sanitize_ascii_display(raw: &str) -> String {
@@ -4054,5 +4098,206 @@ mod tests {
         }
         recover_app.update();
         assert!(recover_app.world().resource::<TitleState>().worlds[0].is_faulted());
+    }
+
+    #[test]
+    fn title_ui_supports_unicode_reserved_duplicate_display_names_preserves_on_save_and_disambiguates_rows()
+     {
+        let guard = TempSavesGuard::new("display_names_ui");
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        // 1. 通过新建世界 UI 依次创建："我的世界" -> "CON" -> "My World" -> "My World"（重名）
+        for (input_name, seed_text) in [
+            ("我的世界", "101"),
+            ("CON", "102"),
+            ("My World", "103"),
+            ("My World", "104"),
+        ] {
+            click_title(&mut app, TitleAction::OpenNewWorld);
+            {
+                let mut title = app.world_mut().resource_mut::<TitleState>();
+                title.name_input = input_name.to_owned();
+                title.seed_input = seed_text.to_owned();
+            }
+            click_title(&mut app, TitleAction::CreateAndPlay);
+            assert_eq!(
+                app.world().resource::<PauseMenuState>().mode,
+                GameMode::Playing,
+                "failed to create & play '{input_name}'"
+            );
+            // 移动一点相机位姿后保存退出，验证 display_name 不被覆盖为空。
+            app.world_mut().resource_mut::<CameraState>().yaw = 0.75;
+            press_key(&mut app, KeyCode::Escape);
+            click_menu(&mut app, MenuAction::SaveAndTitle);
+            assert_eq!(
+                app.world().resource::<PauseMenuState>().active_page(),
+                Some(UiPage::TitleMain)
+            );
+        }
+
+        // 验证磁盘目录名干净无哈希、且保存后 display_name 完整保留。
+        assert!(guard.0.join("world").is_dir());
+        assert!(guard.0.join("world-2").is_dir());
+        assert!(guard.0.join("My-World").is_dir());
+        assert!(guard.0.join("My-World-2").is_dir());
+
+        {
+            let world = app.world_mut();
+            let world_count = {
+                let worlds = &world.resource::<TitleState>().worlds;
+                assert_eq!(worlds.len(), 4);
+                let by_dir: HashMap<&str, &WorldSummary> =
+                    worlds.iter().map(|w| (w.dir_name.as_str(), w)).collect();
+                assert_eq!(by_dir["world"].display_name, "我的世界");
+                assert_eq!(by_dir["world-2"].display_name, "CON");
+                assert_eq!(by_dir["My-World"].display_name, "My World");
+                assert_eq!(by_dir["My-World-2"].display_name, "My World");
+                worlds.len()
+            };
+
+            // 全部 Title UI 文本保持纯 ASCII，且重名行附带 [<dir_name>] 区分。
+            let mut row_names: Vec<String> = Vec::new();
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                assert!(text.0.is_ascii(), "Non-ASCII UI text: {:?}", text.0);
+                if let TitleTextSlot::RowName(idx) = *slot
+                    && idx < world_count
+                {
+                    row_names.push(text.0.clone());
+                }
+            }
+            assert!(row_names.iter().any(|s| s == "My World [My-World]"));
+            assert!(row_names.iter().any(|s| s == "My World [My-World-2]"));
+            assert!(row_names.iter().any(|s| s == "CON"));
+            assert!(row_names.iter().any(|s| s == "????"));
+        }
+
+        // 重新打开 "我的世界" 核对保存的位姿与 display_name 均保留。
+        let cn_storage = WorldStorage::open_existing(guard.0.join("world")).unwrap();
+        assert_eq!(cn_storage.meta().display_name, "我的世界");
+        assert!((cn_storage.meta().player_yaw_pitch[0] - 0.75).abs() < 1e-4);
+        cn_storage.flush_and_shutdown().unwrap();
+
+        // 删除其中一个重名世界 "My-World"：仅删该目录，剩下一个重名世界不再显示目录后缀。
+        let dup_row = app
+            .world()
+            .resource::<TitleState>()
+            .worlds
+            .iter()
+            .position(|w| w.dir_name == "My-World")
+            .unwrap();
+        click_title(&mut app, TitleAction::DeleteRow(dup_row));
+        click_title(&mut app, TitleAction::ConfirmDelete);
+        assert!(!guard.0.join("My-World").exists());
+        assert!(guard.0.join("My-World-2").exists());
+        app.update();
+        {
+            let world = app.world_mut();
+            let worlds = &world.resource::<TitleState>().worlds;
+            assert_eq!(worlds.len(), 3);
+            let remaining_mw_idx = worlds
+                .iter()
+                .position(|w| w.dir_name == "My-World-2")
+                .unwrap();
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            let mut found = false;
+            for (slot, text) in text_q.iter(world) {
+                if *slot == TitleTextSlot::RowName(remaining_mw_idx) {
+                    assert_eq!(text.0, "My World");
+                    found = true;
+                }
+            }
+            assert!(found);
+        }
+    }
+
+    fn test_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn title_ui_rejects_v1_world_as_faulted_blocks_play_and_allows_safe_delete() {
+        let guard = TempSavesGuard::new("v1_reject_ui");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+        let v1_dir = world::create_world_dir(&guard.0, "old-v1-save", 909, &base_reg).unwrap();
+
+        let mut v1_meta = vec![0_u8; 41];
+        v1_meta[0..4].copy_from_slice(b"VDMT");
+        v1_meta[4..8].copy_from_slice(&1_u32.to_le_bytes());
+        v1_meta[8..16].copy_from_slice(&909_u64.to_le_bytes());
+        for (i, val) in [8.0_f32, 15.5, 8.0].iter().enumerate() {
+            v1_meta[16 + i * 4..20 + i * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for (i, val) in [-0.25_f32, -0.22].iter().enumerate() {
+            v1_meta[28 + i * 4..32 + i * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        v1_meta[36] = 0;
+        let hdr_crc = test_crc32(&v1_meta[0..37]);
+        v1_meta[37..41].copy_from_slice(&hdr_crc.to_le_bytes());
+        v1_meta.extend_from_slice(b"VDPL");
+        v1_meta.extend_from_slice(&0_u32.to_le_bytes());
+        v1_meta.extend_from_slice(&0_u32.to_le_bytes());
+        let trl_crc = test_crc32(&v1_meta[41..]);
+        v1_meta.extend_from_slice(&trl_crc.to_le_bytes());
+
+        fs::write(v1_dir.join("world.meta"), &v1_meta).unwrap();
+        {
+            const META_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+                redb::TableDefinition::new("world_meta");
+            let db = redb::Database::open(v1_dir.join("world.redb")).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(META_TABLE).unwrap();
+                t.insert("world_meta", v1_meta.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+        {
+            let world = app.world_mut();
+            let worlds = &world.resource::<TitleState>().worlds;
+            assert_eq!(worlds.len(), 1);
+            assert!(worlds[0].is_faulted());
+            assert!(worlds[0].fault_reason().is_some_and(|r| r.contains("v1")));
+
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                assert!(text.0.is_ascii(), "Non-ASCII UI text: {:?}", text.0);
+                if *slot == TitleTextSlot::RowName(0) {
+                    assert_eq!(text.0, "[FAULT] old-v1-save");
+                }
+            }
+            let mut btn_q = world.query::<(&TitleButton, &Node, &Visibility)>();
+            for (btn, node, vis) in btn_q.iter(world) {
+                if matches!(btn.0, TitleAction::PlayRow(0) | TitleAction::RecoverRow(0)) {
+                    assert_eq!(node.display, Display::None);
+                    assert_eq!(*vis, Visibility::Hidden);
+                }
+            }
+        }
+
+        click_title(&mut app, TitleAction::PlayRow(0));
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+
+        click_title(&mut app, TitleAction::DeleteRow(0));
+        click_title(&mut app, TitleAction::ConfirmDelete);
+        assert!(!v1_dir.exists());
+        assert!(app.world().resource::<TitleState>().worlds.is_empty());
     }
 }
