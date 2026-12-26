@@ -16,13 +16,6 @@ pub const SETTINGS_FILE_NAME: &str = "settings.toml";
 
 const SAVES_SUBDIR: &str = "saves";
 const DIAGNOSTICS_SUBDIR: &str = "diagnostics";
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "为后续客户端运行日志滚动落盘预留的统一路径契约常量，当前由单测验证"
-    )
-)]
 const LOGS_SUBDIR: &str = "logs";
 const PACKS_SUBDIR: &str = "packs";
 
@@ -34,7 +27,7 @@ static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 /// - `<root>/settings.toml`：跨存档全局用户设置
 /// - `<root>/saves/`：纯粹的世界存档目录
 /// - `<root>/diagnostics/`：手动 `F9`/`F10` 诊断、崩溃 `crash-*.toml` 与 `auto-freeze/` 自动冻结留证
-/// - `<root>/logs/`：客户端运行日志滚动落盘预留位
+/// - `<root>/logs/`：客户端运行日志本地滚动落盘目录
 /// - `<root>/packs/`：未来本地扩展包预留位（当前不做自动扫描或加载）
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
 pub struct LocalDataPaths {
@@ -74,13 +67,6 @@ impl LocalDataPaths {
         self.root.join(DIAGNOSTICS_SUBDIR)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "为后续客户端运行日志滚动落盘确立的统一路径契约访问器（按需懒创建）"
-        )
-    )]
     #[must_use]
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join(LOGS_SUBDIR)

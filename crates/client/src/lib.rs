@@ -2,6 +2,7 @@ mod data_paths;
 mod diagnostics;
 mod dock_ui;
 mod editing;
+mod file_log;
 mod hud;
 mod inventory_ui;
 mod menu;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 
 use bevy::app::TaskPoolPlugin;
 use bevy::light::GlobalAmbientLight;
+use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy_framepace::{FramepacePlugin, FramepaceSettings};
@@ -458,8 +460,14 @@ pub fn run() -> ExitCode {
     let mut initial_time = TimeOfDay::new(time_mode);
     initial_time.paused = true;
     let thread_budget = active_thread_budget();
+    // 提前注入 LocalDataPaths，使 DefaultPlugins 中的 LogPlugin::custom_layer 能解析 logs_dir()。
+    app.insert_resource(data_paths.clone());
     app.add_plugins(
         DefaultPlugins
+            .set(LogPlugin {
+                custom_layer: file_log::build_log_layer,
+                ..default()
+            })
             .set(TaskPoolPlugin {
                 task_pool_options: build_task_pool_options(thread_budget),
             })
@@ -514,7 +522,6 @@ pub fn run() -> ExitCode {
         .insert_resource(initial_player)
         .insert_resource(PlayerInventory::default())
         .insert_resource(EditState::from_registry(Arc::clone(&content)))
-        .insert_resource(data_paths.clone())
         .insert_resource(menu_state)
         .add_plugins((
             TerrainPlugin {
