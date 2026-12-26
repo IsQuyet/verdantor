@@ -231,6 +231,9 @@ impl WorldSyncState {
                                 entry.chunk.alloc,
                                 entry.chunk.casts_shadow,
                                 false,
+                                entry.chunk.slot_gpu.translation_scale.truncate(),
+                                entry.chunk.slot_gpu.translation_scale.w,
+                                entry.chunk.aabb,
                             ),
                         ));
                         if let Some(t0) = hide_t0 {
@@ -314,6 +317,9 @@ impl WorldSyncState {
                         entry.chunk.alloc,
                         entry.chunk.casts_shadow,
                         false,
+                        entry.chunk.slot_gpu.translation_scale.truncate(),
+                        entry.chunk.slot_gpu.translation_scale.w,
+                        entry.chunk.aabb,
                     ),
                 ));
                 if let Some(t0) = hide_t0 {
@@ -542,20 +548,39 @@ impl WorldSyncState {
                     ((coord.coord.z << level) - anchor.z) as f32 * CHUNK_SIZE_METERS,
                 );
                 let scale = (1_u32 << level) as f32;
+                let casts_shadow =
+                    self.resolve_chunk_casts_shadow(coord, chunk.enclosed_underground);
                 chunk.slot_gpu.translation_scale =
                     Vec4::new(translation.x, translation.y, translation.z, scale);
                 chunk.slot_gpu.flags |= TerrainSlotGpu::FLAG_ACTIVE;
+                if casts_shadow {
+                    chunk.slot_gpu.flags |= TerrainSlotGpu::FLAG_CASTS_SHADOW;
+                } else {
+                    chunk.slot_gpu.flags &= !TerrainSlotGpu::FLAG_CASTS_SHADOW;
+                }
                 arena.with_bridge(|b| b.update_slot(chunk.slot_id, chunk.slot_gpu));
-                commands.entity(chunk.entity).insert((
+                let mut ent = commands.entity(chunk.entity);
+                ent.insert((
                     Visibility::Inherited,
                     TerrainChunkDraw::from_alloc(
                         chunk.slot_id,
                         chunk.alloc,
-                        chunk.casts_shadow,
+                        casts_shadow,
                         true,
+                        translation,
+                        scale,
+                        chunk.aabb,
                     ),
                     Transform::from_translation(translation).with_scale(Vec3::splat(scale)),
                 ));
+                if casts_shadow != chunk.casts_shadow {
+                    if casts_shadow {
+                        ent.remove::<NotShadowCaster>();
+                    } else {
+                        ent.insert(NotShadowCaster);
+                    }
+                    chunk.casts_shadow = casts_shadow;
+                }
                 self.add_installed_chunk_stats(level, &chunk);
                 self.chunks_installed_total += 1;
                 self.gpu_lru_restores_total += 1;
@@ -609,7 +634,15 @@ impl WorldSyncState {
         let gpu_bytes = packed.stats.gpu_bytes;
         let mut entity_cmds = commands.spawn((
             TerrainChunk,
-            TerrainChunkDraw::from_alloc(slot_id, alloc, casts_shadow, true),
+            TerrainChunkDraw::from_alloc(
+                slot_id,
+                alloc,
+                casts_shadow,
+                true,
+                translation,
+                scale,
+                packed.aabb,
+            ),
             packed.aabb,
             Transform::from_translation(translation).with_scale(Vec3::splat(scale)),
         ));
@@ -639,6 +672,8 @@ impl WorldSyncState {
                 slot_id,
                 alloc,
                 slot_gpu,
+                aabb: packed.aabb,
+                enclosed_underground: packed.enclosed_underground,
                 source_geom,
                 input_vertices: packed.stats.input_vertices,
                 output_vertices: packed.stats.output_vertices,
@@ -869,7 +904,15 @@ impl WorldSyncState {
             });
             let mut ent = commands.entity(prev.entity);
             ent.insert((
-                TerrainChunkDraw::from_alloc(new_slot_id, new_alloc, casts_shadow, true),
+                TerrainChunkDraw::from_alloc(
+                    new_slot_id,
+                    new_alloc,
+                    casts_shadow,
+                    true,
+                    translation,
+                    scale,
+                    packed.aabb,
+                ),
                 packed.aabb,
             ));
             if casts_shadow != prev.casts_shadow {
@@ -886,6 +929,8 @@ impl WorldSyncState {
             prev.slot_id = new_slot_id;
             prev.alloc = new_alloc;
             prev.slot_gpu = new_slot_gpu;
+            prev.aabb = packed.aabb;
+            prev.enclosed_underground = packed.enclosed_underground;
             prev.source_geom = source_geom;
             prev.input_vertices = packed.stats.input_vertices;
             prev.output_vertices = packed.stats.output_vertices;
@@ -926,6 +971,7 @@ impl WorldSyncState {
             entity: prev.entity,
             slot_id: prev.slot_id,
             alloc: prev.alloc,
+            slot_gpu: prev.slot_gpu,
             gpu_bytes: prev.gpu_bytes,
         });
     }

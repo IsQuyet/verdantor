@@ -16,7 +16,8 @@ use bevy::render::render_resource::WgpuFeatures;
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 
 use crate::arena::{SharedTerrainArena, TerrainGpuPools};
-use crate::arena_render::TerrainChunkDraw;
+use crate::arena_render::{TerrainChunkDraw, TerrainViewDrawTable};
+use crate::material::TerrainMaterial;
 use crate::telemetry::MainCpuFrameTimer;
 
 use super::WorldSyncState;
@@ -371,11 +372,17 @@ pub(crate) fn mark_mesh_alloc_end(
             .as_deref()
             .map_or_else(|| start.elapsed().as_nanos() as u64, |p| p.last_upload_ns);
     }
-    if let Some(arena) = arena {
+    if let Some(pools) = gpu_pools.as_deref() {
+        timer.slab_count = pools.uploaded_pool_count;
+        timer.slabs_bytes = pools.uploaded_capacity_bytes;
+        // 自定义按需物理大池永不触发整池搬迁拷贝，displaced_keys 恒为 0。
+        timer.displaced_keys = 0;
+        timer.extracted_mesh_adds = pools.uploaded_active_slots;
+        timer.extracted_mesh_removes = pools.uploaded_pending_frees;
+    } else if let Some(arena) = arena {
         let stats = arena.stats_snapshot();
         timer.slab_count = stats.total_pool_count();
         timer.slabs_bytes = stats.total_capacity_bytes();
-        // 自定义按需物理大池永不触发整池搬迁拷贝，displaced_keys 恒为 0。
         timer.displaced_keys = 0;
         timer.extracted_mesh_adds = stats.active_slots;
         timer.extracted_mesh_removes =
@@ -537,7 +544,8 @@ pub(super) struct RenderPhaseMetrics<'w> {
 pub(super) fn collect_render_metrics(
     telemetry: Res<SharedRenderTelemetry>,
     extracted: Res<ExtractedTerrainMeshes>,
-    arena: Option<Res<SharedTerrainArena>>,
+    gpu_pools: Option<Res<TerrainGpuPools>>,
+    draw_table: Option<Res<TerrainViewDrawTable>>,
     mut timer: Option<ResMut<RenderCpuFrameTimer>>,
     phases: RenderPhaseMetrics,
 ) {
@@ -571,11 +579,11 @@ pub(super) fn collect_render_metrics(
     }
 
     let inventory_sample = if extracted.collect_inventory {
-        let (ready, geom_bytes) = if let Some(arena_res) = arena.as_deref() {
-            let stats = arena_res.stats_snapshot();
+        // 仅上报已完成 queue.write_buffer 刷入 GPU 的活跃槽位与字节数，绝不提前把主世界待上传项计入就绪。
+        let (ready, geom_bytes) = if let Some(pools) = gpu_pools.as_deref() {
             (
-                stats.active_slots as usize,
-                stats.total_allocated_bytes() as usize,
+                pools.uploaded_active_slots as usize,
+                pools.uploaded_geom_bytes as usize,
             )
         } else {
             (extracted.draw_count, extracted.draw_bytes)
@@ -593,9 +601,13 @@ pub(super) fn collect_render_metrics(
         None
     };
 
-    // 真实绘制批次数：必须同时统计 multidrawable、batchable、unbatchable 与 NonMesh 代理绘制项。
-    let main_opaque_batches = phases.opaque_phases.map(|opaque_phases| {
-        let mut batches = 0_usize;
+    let terrain_type_id = TypeId::of::<TerrainMaterial>();
+    let terrain_main_calls = draw_table.as_deref().map_or(0, |t| t.main_opaque_calls);
+    let terrain_shadow_calls = draw_table.as_deref().map_or(0, |t| t.shadow_calls);
+
+    // 真实绘制批次数：非地形常规批次 + 地形真实 GPU Draw Call（MDI 每桶 1 次 / 无 MDI 时为真实逐块次数）。
+    let main_opaque_batches = if let Some(opaque_phases) = phases.opaque_phases {
+        let mut batches = terrain_main_calls;
         for phase in opaque_phases.values() {
             batches += phase.multidrawable_meshes.len()
                 + phase.batchable_meshes.len()
@@ -606,12 +618,15 @@ pub(super) fn collect_render_metrics(
                     .sum::<usize>()
                 + phase
                     .non_mesh_items
-                    .values()
-                    .map(|n| n.entities.len())
+                    .iter()
+                    .filter(|((_, bin), _)| bin.asset_id.type_id() != terrain_type_id)
+                    .map(|(_, n)| n.entities.len())
                     .sum::<usize>();
         }
-        batches
-    });
+        Some(batches)
+    } else {
+        draw_table.as_deref().map(|t| t.main_opaque_calls)
+    };
 
     let main_opaque_bins = phases.indirect_buffers.and_then(|indirect| {
         indirect
@@ -619,8 +634,8 @@ pub(super) fn collect_render_metrics(
             .map(|opaque| opaque.indexed.batch_count())
     });
 
-    let shadow_sample = phases.shadow_phases.map(|shadow_phases| {
-        let mut batches = 0_usize;
+    let shadow_sample = if let Some(shadow_phases) = phases.shadow_phases {
+        let mut batches = terrain_shadow_calls;
         for phase in shadow_phases.values() {
             batches += phase.multidrawable_meshes.len()
                 + phase.batchable_meshes.len()
@@ -631,12 +646,15 @@ pub(super) fn collect_render_metrics(
                     .sum::<usize>()
                 + phase
                     .non_mesh_items
-                    .values()
-                    .map(|n| n.entities.len())
+                    .iter()
+                    .filter(|((_, bin), _)| bin.asset_id.type_id() != terrain_type_id)
+                    .map(|(_, n)| n.entities.len())
                     .sum::<usize>();
         }
-        (shadow_phases.len(), batches)
-    });
+        Some((shadow_phases.len(), batches))
+    } else {
+        None
+    };
 
     if let Some(t) = timer.as_deref_mut() {
         t.gpu_geom_bytes = inventory_sample.map(|(_, geom_bytes)| geom_bytes as u64);

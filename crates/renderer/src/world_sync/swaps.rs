@@ -350,6 +350,9 @@ impl WorldSyncState {
                             old.alloc,
                             old.casts_shadow,
                             false,
+                            old.slot_gpu.translation_scale.truncate(),
+                            old.slot_gpu.translation_scale.w,
+                            old.aabb,
                         ),
                     ));
                     if let Some(t0) = hide_t0 {

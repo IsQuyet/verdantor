@@ -27,9 +27,9 @@ use crate::arena::{
     GeometryAllocation, PoolSlice, SharedTerrainArena, TerrainGpuPools, TerrainSlotGpu,
 };
 use crate::arena_render::{
-    ExtractedTerrainDraws, TerrainArenaBindGroups, TerrainPipelineCache, extract_terrain_draws,
-    init_terrain_arena_layouts, init_terrain_material_layout_holder, prepare_terrain_arena_pools,
-    queue_terrain_arena_non_mesh,
+    ExtractedTerrainDraws, TerrainArenaBindGroups, TerrainIndirectState, TerrainPipelineCache,
+    TerrainViewDrawTable, extract_terrain_draws, init_terrain_arena_layouts,
+    init_terrain_material_layout_holder, prepare_terrain_arena_pools, queue_terrain_arena_non_mesh,
 };
 use crate::camera::ClientStep;
 use crate::light_volume::LightVolumeUniformParams;
@@ -543,6 +543,8 @@ impl WorldSyncState {
                     index_is_u32: false,
                 },
                 slot_gpu: TerrainSlotGpu::default(),
+                aabb: bevy::camera::primitives::Aabb::default(),
+                enclosed_underground: false,
                 source_geom: Weak::new(),
                 input_vertices: 0,
                 output_vertices: 0,
@@ -582,6 +584,8 @@ impl WorldSyncState {
                 index_is_u32: false,
             },
             slot_gpu: TerrainSlotGpu::default(),
+            aabb: bevy::camera::primitives::Aabb::default(),
+            enclosed_underground: geometry.enclosed_underground,
             source_geom: Arc::downgrade(geometry),
             input_vertices: geometry.vertices.len(),
             output_vertices: geometry.vertices.len(),
@@ -1074,6 +1078,8 @@ impl Plugin for WorldSyncPlugin {
                 .insert_resource(SharedRenderTelemetry(telemetry))
                 .insert_resource(shared_arena)
                 .init_resource::<TerrainGpuPools>()
+                .init_resource::<TerrainIndirectState>()
+                .init_resource::<TerrainViewDrawTable>()
                 .init_resource::<ExtractedTerrainDraws>()
                 .init_resource::<TerrainArenaBindGroups>()
                 .init_resource::<TerrainPipelineCache>()
@@ -1094,7 +1100,8 @@ impl Plugin for WorldSyncPlugin {
                 .add_systems(
                     Render,
                     (
-                        prepare_terrain_arena_pools.in_set(RenderSystems::PrepareResources),
+                        // 必须在 PrepareMeshes（严格早于 CreateViews/QueueMeshes）刷入新池与绑定组，避免新池首帧被跳过。
+                        prepare_terrain_arena_pools.in_set(RenderSystems::PrepareMeshes),
                         queue_terrain_arena_non_mesh.in_set(RenderSystems::QueueMeshes),
                         collect_render_metrics.in_set(RenderSystems::PrepareBindGroups),
                         (record_render_done, record_render_cpu_end)
@@ -1148,10 +1155,10 @@ pub fn register_detailed_render_profiling(render_app: &mut bevy::app::SubApp) {
             Render,
             (
                 mark_mesh_alloc_start
-                    .in_set(RenderSystems::PrepareResources)
+                    .in_set(RenderSystems::PrepareMeshes)
                     .before(prepare_terrain_arena_pools),
                 mark_mesh_alloc_end
-                    .in_set(RenderSystems::PrepareResources)
+                    .in_set(RenderSystems::PrepareMeshes)
                     .after(prepare_terrain_arena_pools),
                 mark_swapchain_acquire_start
                     .in_set(RenderSystems::PrepareViews)

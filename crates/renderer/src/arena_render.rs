@@ -1,25 +1,31 @@
-//! 基于自定义按需物理大池 GPU Arena + StorageBuffer Vertex Pulling 的三通道 `NonMesh` 渲染接入。
+//! 基于按需物理大池 GPU Arena、StorageBuffer Vertex Pulling、逐视图视锥剔除与
+//! `multi_draw_indexed_indirect` 的三通道 `NonMesh` 渲染接入。
 //!
 //! # 架构概览
 //! - **零几何副本**：DepthPrepass（`Opaque3dPrepass`）、主不透明通道（`Opaque3d`）与 4 级 CSM 定向阴影（`Shadow`）
-//!   全部共享同一份 [`TerrainGpuPools`] 物理大池缓冲与 [`TerrainSlotGpu`] 槽位表；
-//! - **彻底绕开 Bevy `MeshAllocator`**：地形实体不再携带 `Mesh3d`（零 Slab 扩容搬迁尖刺），
-//!   而是携带 [`TerrainChunkDraw`]（槽位 ID、池 ID、索引范围与阴影标志）；
-//! - **按物理池组合批（个位数绘制批次）**：
-//!   在 `RenderSystems::QueueMeshes` 阶段，三个相位分别只插入每 `(vertex_pool_id, index_pool_id)` 组合一个
-//!   `NonMesh` 代理绘制项（单池场景恒为 `main=1 / shadow=4`），并在自定义 [`RenderCommand`] 中通过
-//!   `draw_indexed` 按槽位批量绘制，使用 `first_instance = slot_id` 供着色器直读 `terrain_slots[slot_id]`
-//!   与 `terrain_vertices[first_vertex + vertex_id]`。
+//!   全部共享同一份 [`TerrainGpuPools`] 物理大池缓冲、槽位表与 16 B [`TerrainFrameUniform`]；
+//! - **真合批 + 真视锥剔除**：
+//!   - `prepare_terrain_arena_pools` 在 `RenderSystems::PrepareMeshes` 阶段率先完成新池创建、子区间上传、
+//!     槽位表更新与 `Group(2)` 绑定组重建，避免新池首帧在 `Queue` 阶段被跳过；
+//!   - `queue_terrain_arena_non_mesh` 在 `RenderSystems::QueueMeshes` 对每个主相机视锥裁剪一次（`DepthPrepass` 与
+//!     `Opaque3d` 共享同一份可见列表与间接缓冲区间），并对每级 CSM 阴影视图独立裁剪（放开近平面以保留遮挡体并过滤
+//!     `casts_shadow == false`）；
+//!   - 可见块按 `(vertex_pool, index_pool, index_is_u32)` 分桶写入单一 `indirect_buffer`，硬件支持
+//!     `MULTI_DRAW_INDIRECT` 时每桶仅发 **1 次** `multi_draw_indexed_indirect`（单池常规场景恒为 `main=1 / shadow=4`）；
+//!     缺少该特性时按实际裁剪结果回退 `draw_indexed`，并由 [`TerrainViewDrawTable`] 如实记录真实 GPU Draw Call 数。
+//! - **主通道拓扑**：显式为 `MeshPipelineKey` 设置 `PrimitiveTopology::TriangleList`（Bevy 0.20.1 零位为 `PointList`）。
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use bevy::asset::{RenderAssetUsages, UntypedAssetId};
 use bevy::camera::Camera3d;
+use bevy::camera::primitives::Aabb;
 use bevy::core_pipeline::core_3d::{Opaque3d, Opaque3dBatchSetKey, Opaque3dBinKey};
 use bevy::core_pipeline::prepass::{
     Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey,
 };
-use bevy::ecs::system::lifetimeless::SRes;
+use bevy::ecs::system::lifetimeless::{Read, SRes};
 use bevy::ecs::system::{SystemParam, SystemParamItem};
 use bevy::mesh::{MeshVertexBufferLayoutRef, MeshVertexBufferLayouts, PrimitiveTopology};
 use bevy::pbr::{
@@ -34,23 +40,30 @@ use bevy::render::render_phase::{
     RenderCommandResult, SetItemPipeline, TrackedRenderPass, ViewBinnedRenderPhases,
 };
 use bevy::render::render_resource::{
-    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
-    CachedRenderPipelineId, CompareFunction, DepthBiasState, DepthStencilState, FragmentState,
-    IndexFormat, MultisampleState, PipelineCache, PrimitiveState, RenderPipelineDescriptor,
-    ShaderStages, ShaderType, SpecializedMeshPipeline, StencilFaceState, StencilState, VertexState,
-    binding_types::storage_buffer_read_only_sized,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
+    BufferDescriptor, BufferUsages, CachedRenderPipelineId, CompareFunction, DepthBiasState,
+    DepthStencilState, FragmentState, IndexFormat, MultisampleState, PipelineCache, PrimitiveState,
+    RenderPipelineDescriptor, ShaderStages, ShaderType, SpecializedMeshPipeline, StencilFaceState,
+    StencilState, VertexState, WgpuFeatures,
+    binding_types::{storage_buffer_read_only_sized, uniform_buffer},
 };
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::sync_world::MainEntity;
-use bevy::render::view::ExtractedView;
+use bevy::render::view::{ExtractedView, RetainedViewEntity};
 use bevy::shader::ShaderDefVal;
 
-use crate::arena::{GeometryAllocation, SharedTerrainArena, TerrainGpuPools, TerrainSlotGpu};
+use crate::arena::{
+    GeometryAllocation, SharedTerrainArena, TerrainFrameUniform, TerrainGpuPools, TerrainSlotGpu,
+};
 use crate::material::{
     SharedTerrainMaterial, TerrainMaterial, terrain_prepass_shader_handle, terrain_shader_handle,
 };
 
-/// 主世界侧挂在每个活跃地形区块上的渲染组件（完全替代 `Mesh3d`）。
+/// 单个 `wgpu` `DrawIndexedIndirectArgs` 结构体字节大小（20 B）。
+pub const DRAW_INDEXED_INDIRECT_ARGS_BYTES: usize = 20;
+const INITIAL_INDIRECT_BUFFER_BYTES: u64 = 4096;
+
+/// 主世界侧挂在每个活跃地形区块上的渲染组件（完全替代 `Mesh3d`，携带世界 AABB 供逐视图裁剪）。
 #[derive(Component, Clone, Copy, Debug)]
 pub struct TerrainChunkDraw {
     pub slot_id: u32,
@@ -61,6 +74,9 @@ pub struct TerrainChunkDraw {
     pub index_is_u32: bool,
     pub casts_shadow: bool,
     pub visible: bool,
+    pub translation: Vec3,
+    pub scale: f32,
+    pub local_aabb: Aabb,
 }
 
 impl TerrainChunkDraw {
@@ -71,6 +87,9 @@ impl TerrainChunkDraw {
         alloc: GeometryAllocation,
         casts_shadow: bool,
         visible: bool,
+        translation: Vec3,
+        scale: f32,
+        local_aabb: Aabb,
     ) -> Self {
         Self {
             slot_id,
@@ -81,44 +100,265 @@ impl TerrainChunkDraw {
             index_is_u32: alloc.index_is_u32,
             casts_shadow,
             visible,
+            translation,
+            scale,
+            local_aabb,
         }
+    }
+
+    /// 计算相对当前浮动原点的世界空间轴对齐包围盒（`scale > 0` 等比缩放 + 平移）。
+    #[inline]
+    #[must_use]
+    pub fn world_aabb(&self) -> (Vec3, Vec3) {
+        let min_local = Vec3::from(self.local_aabb.min());
+        let max_local = Vec3::from(self.local_aabb.max());
+        (
+            self.translation + min_local * self.scale,
+            self.translation + max_local * self.scale,
+        )
     }
 }
 
-/// 按 `(vertex_pool_id, index_pool_id)` 桶分组的待绘制批次。
-#[derive(Clone, Debug, Default)]
-pub struct TerrainPoolBatch {
+/// 渲染世界每帧提取的单个活跃地形区块描述符。
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainChunkInfo {
+    pub slot_id: u32,
     pub vertex_pool: u16,
     pub index_pool: u16,
-    pub items: Vec<TerrainDrawItem>,
-}
-
-/// 单个绘制项（对应一个可见地形区块的槽位与索引区间）。
-#[derive(Clone, Copy, Debug)]
-pub struct TerrainDrawItem {
-    pub slot_id: u32,
     pub first_index: u32,
     pub index_count: u32,
     pub index_is_u32: bool,
     pub casts_shadow: bool,
+    pub world_min: Vec3,
+    pub world_max: Vec3,
 }
 
-/// 渲染世界每帧提取的地形绘制列表（按物理池组合分组，主通道/预通道/阴影共享同一份池列表）。
+/// 渲染世界每帧提取的活跃地形区块平面列表（供全部视图独立视锥裁剪）。
 #[derive(Resource, Default)]
 pub struct ExtractedTerrainDraws {
-    pub batches: Vec<TerrainPoolBatch>,
-    pub total_active_chunks: usize,
+    pub chunks: Vec<TerrainChunkInfo>,
     pub material_asset_id: Option<AssetId<TerrainMaterial>>,
 }
 
-/// `Group(2)` 地形 Arena 绑定组布局（Vertex Pulling：槽位表 + 当前顶点物理池）及空顶点缓冲布局。
+/// 符合 `wgpu` `DrawIndexedIndirect` 规范的 20 B 间接绘制参数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DrawIndexedIndirectArgs {
+    pub index_count: u32,
+    pub instance_count: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+}
+
+impl DrawIndexedIndirectArgs {
+    #[inline]
+    pub fn encode_into(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.index_count.to_le_bytes());
+        out.extend_from_slice(&self.instance_count.to_le_bytes());
+        out.extend_from_slice(&self.first_index.to_le_bytes());
+        out.extend_from_slice(&self.base_vertex.to_le_bytes());
+        out.extend_from_slice(&self.first_instance.to_le_bytes());
+    }
+}
+
+/// 基于 Reverse-Z NDC（`x,y in [-w,w], z in [0,w]`）的 Gribb-Hartmann 六平面视锥。
+#[derive(Clone, Copy, Debug)]
+pub struct ViewFrustumPlanes {
+    /// 平面 `(nx, ny, nz, d)` 满足视锥内点 `dot(n, p) + d >= 0`。
+    /// 顺序：`[left, right, bottom, top, far, near]`。
+    planes: [Vec4; 6],
+    skip_near: bool,
+}
+
+impl ViewFrustumPlanes {
+    #[must_use]
+    pub fn from_clip_from_world(clip_from_world: Mat4, skip_near: bool) -> Self {
+        let r0 = clip_from_world.row(0);
+        let r1 = clip_from_world.row(1);
+        let r2 = clip_from_world.row(2);
+        let r3 = clip_from_world.row(3);
+        Self {
+            planes: [
+                r3 + r0, // left
+                r3 - r0, // right
+                r3 + r1, // bottom
+                r3 - r1, // top
+                r2,      // far (Reverse-Z: z >= 0)
+                r3 - r2, // near (Reverse-Z: z <= w)
+            ],
+            skip_near,
+        }
+    }
+
+    #[must_use]
+    pub fn from_extracted_view(view: &ExtractedView, skip_near: bool) -> Self {
+        let clip_from_world = view
+            .clip_from_world
+            .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
+        Self::from_clip_from_world(clip_from_world, skip_near)
+    }
+
+    /// 正顶点测试：无归一化除法，对无限远平面（`r2 = (0,0,0,near)`）天然安全且零 NaN。
+    #[inline]
+    #[must_use]
+    pub fn intersects_aabb(&self, min: Vec3, max: Vec3) -> bool {
+        let count = if self.skip_near { 5 } else { 6 };
+        for p in &self.planes[..count] {
+            let pv = Vec3::new(
+                if p.x >= 0.0 { max.x } else { min.x },
+                if p.y >= 0.0 { max.y } else { min.y },
+                if p.z >= 0.0 { max.z } else { min.z },
+            );
+            if p.x * pv.x + p.y * pv.y + p.z * pv.z + p.w < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// 单个视图内按 `(vertex_pool, index_pool, index_is_u32)` 聚合后的间接绘制桶。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainIndirectBatch {
+    pub vertex_pool: u16,
+    pub index_pool: u16,
+    pub index_is_u32: bool,
+    pub indirect_offset: u64,
+    pub draw_count: u32,
+    pub fallback_range: Range<usize>,
+}
+
+/// 对单个视图执行视锥剔除（阴影视图额外过滤 `casts_shadow == true`），按池组与索引格式打包间接参数。
+pub fn cull_chunks_for_view(
+    chunks: &[TerrainChunkInfo],
+    frustum: &ViewFrustumPlanes,
+    shadow_only: bool,
+    out_args: &mut Vec<DrawIndexedIndirectArgs>,
+) -> Vec<TerrainIndirectBatch> {
+    let mut grouped: HashMap<(u16, u16, bool), Vec<DrawIndexedIndirectArgs>> = HashMap::new();
+    for chunk in chunks {
+        if shadow_only && !chunk.casts_shadow {
+            continue;
+        }
+        if !frustum.intersects_aabb(chunk.world_min, chunk.world_max) {
+            continue;
+        }
+        grouped
+            .entry((chunk.vertex_pool, chunk.index_pool, chunk.index_is_u32))
+            .or_default()
+            .push(DrawIndexedIndirectArgs {
+                index_count: chunk.index_count,
+                instance_count: 1,
+                first_index: chunk.first_index,
+                base_vertex: 0,
+                first_instance: chunk.slot_id,
+            });
+    }
+
+    let mut keys: Vec<(u16, u16, bool)> = grouped.keys().copied().collect();
+    keys.sort_unstable();
+
+    let mut batches = Vec::with_capacity(keys.len());
+    for key in keys {
+        let args = grouped.remove(&key).expect("key exists");
+        let start = out_args.len();
+        let draw_count = args.len() as u32;
+        out_args.extend(args);
+        let end = out_args.len();
+        batches.push(TerrainIndirectBatch {
+            vertex_pool: key.0,
+            index_pool: key.1,
+            index_is_u32: key.2,
+            indirect_offset: (start * DRAW_INDEXED_INDIRECT_ARGS_BYTES) as u64,
+            draw_count,
+            fallback_range: start..end,
+        });
+    }
+    batches
+}
+
+/// 全局共享的单帧 `DrawIndexedIndirectArgs` GPU 缓冲。
+#[derive(Resource, Default)]
+pub struct TerrainIndirectState {
+    pub buffer: Option<Buffer>,
+    pub capacity_bytes: u64,
+}
+
+impl TerrainIndirectState {
+    fn upload(
+        &mut self,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        args: &[DrawIndexedIndirectArgs],
+    ) {
+        if args.is_empty() {
+            return;
+        }
+        let byte_len = (args.len() * DRAW_INDEXED_INDIRECT_ARGS_BYTES) as u64;
+        if self.buffer.is_none() || byte_len > self.capacity_bytes {
+            let cap = byte_len
+                .max(INITIAL_INDIRECT_BUFFER_BYTES)
+                .next_power_of_two();
+            self.buffer = Some(device.create_buffer(&BufferDescriptor {
+                label: Some("verdantor_terrain_indirect_args"),
+                size: cap,
+                usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.capacity_bytes = cap;
+        }
+        if let Some(buf) = self.buffer.as_ref() {
+            let mut bytes = Vec::with_capacity(byte_len as usize);
+            for arg in args {
+                arg.encode_into(&mut bytes);
+            }
+            queue.write_buffer(buf, 0, &bytes);
+        }
+    }
+}
+
+/// 本帧全部视图裁剪后的间接绘制表与真实 GPU Draw Call 计数（供 `DrawTerrainArenaPool` 与遥测共用）。
+#[derive(Resource, Default)]
+pub struct TerrainViewDrawTable {
+    pub by_view_batch: HashMap<(RetainedViewEntity, u32), TerrainIndirectBatch>,
+    pub fallback_args: Vec<DrawIndexedIndirectArgs>,
+    pub supports_mdi: bool,
+    pub main_opaque_calls: usize,
+    pub shadow_calls: usize,
+    pub main_culled_chunks: usize,
+    pub shadow_culled_chunks: usize,
+}
+
+impl TerrainViewDrawTable {
+    pub fn clear(&mut self, supports_mdi: bool) {
+        self.by_view_batch.clear();
+        self.fallback_args.clear();
+        self.supports_mdi = supports_mdi;
+        self.main_opaque_calls = 0;
+        self.shadow_calls = 0;
+        self.main_culled_chunks = 0;
+        self.shadow_culled_chunks = 0;
+    }
+
+    #[inline]
+    fn record_calls(&self, batch: &TerrainIndirectBatch) -> usize {
+        if self.supports_mdi {
+            1
+        } else {
+            batch.draw_count as usize
+        }
+    }
+}
+
+/// `Group(2)` 地形 Arena 绑定组布局（槽位表 + 顶点物理池 + 帧重基准 uniform）及空顶点缓冲布局。
 #[derive(Resource, Clone)]
 pub struct TerrainArenaLayouts {
     pub arena_group_layout: BindGroupLayoutDescriptor,
     pub empty_mesh_layout: MeshVertexBufferLayoutRef,
 }
 
-/// 按 `vertex_pool_id` 缓存的 `Group(2)` 绑定组（仅在池创建/销毁或槽位表扩容时重建）。
+/// 按 `vertex_pool_id` 缓存的 `Group(2)` 绑定组（仅在池创建/销毁或槽位表/帧 uniform 重建时刷新）。
 #[derive(Resource, Default)]
 pub struct TerrainArenaBindGroups {
     pub generation: u64,
@@ -142,6 +382,23 @@ fn create_empty_mesh_layout() -> MeshVertexBufferLayoutRef {
     .get_mesh_vertex_buffer_layout(&mut layouts)
 }
 
+fn build_arena_group_layout() -> BindGroupLayoutDescriptor {
+    BindGroupLayoutDescriptor::new(
+        "verdantor_terrain_arena_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::VERTEX_FRAGMENT,
+            (
+                // @binding(0): 地形区块槽位表 TerrainSlotGpu[]
+                storage_buffer_read_only_sized(false, Some(TerrainSlotGpu::min_size())),
+                // @binding(1): 物理大池 packed 16 B 顶点数据 vec4<u32>[]
+                storage_buffer_read_only_sized(false, Some(std::num::NonZeroU64::new(16).unwrap())),
+                // @binding(2): 帧级浮动原点重基准偏移 uniform（16 B）
+                uniform_buffer::<TerrainFrameUniform>(false).visibility(ShaderStages::VERTEX),
+            ),
+        ),
+    )
+}
+
 pub fn init_terrain_arena_layouts(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
@@ -154,61 +411,42 @@ pub fn init_terrain_arena_layouts(
             limits.max_buffer_size,
         );
     });
-    let arena_group_layout = BindGroupLayoutDescriptor::new(
-        "verdantor_terrain_arena_layout",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::VERTEX_FRAGMENT,
-            (
-                // @binding(0): 地形区块槽位表 TerrainSlotGpu[]
-                storage_buffer_read_only_sized(false, Some(TerrainSlotGpu::min_size())),
-                // @binding(1): 物理大池 packed 16 B 顶点数据 vec4<u32>[]
-                storage_buffer_read_only_sized(false, Some(std::num::NonZeroU64::new(16).unwrap())),
-            ),
-        ),
-    );
     commands.insert_resource(TerrainArenaLayouts {
-        arena_group_layout,
+        arena_group_layout: build_arena_group_layout(),
         empty_mesh_layout: create_empty_mesh_layout(),
     });
 }
 
-/// 在 `ExtractSchedule` 提取主世界可见的 `TerrainChunkDraw`（零 `Mesh3d`、零 `MeshAllocator`）。
+/// 在 `ExtractSchedule` 提取主世界可见的 `TerrainChunkDraw` 及世界 AABB（零 `Mesh3d`、零 `MeshAllocator`）。
 pub fn extract_terrain_draws(
     chunks: bevy::render::Extract<Query<&TerrainChunkDraw>>,
     shared_mat: bevy::render::Extract<Option<Res<SharedTerrainMaterial>>>,
     mut extracted: ResMut<ExtractedTerrainDraws>,
 ) {
-    extracted.batches.clear();
-    extracted.total_active_chunks = 0;
+    extracted.chunks.clear();
     extracted.material_asset_id = shared_mat.as_deref().map(|m| m.0.id());
 
-    let mut map: HashMap<(u16, u16), usize> = HashMap::new();
     for draw in &chunks {
         if !draw.visible || draw.index_count == 0 {
             continue;
         }
-        extracted.total_active_chunks += 1;
-        let key = (draw.vertex_pool, draw.index_pool);
-        let idx = *map.entry(key).or_insert_with(|| {
-            let i = extracted.batches.len();
-            extracted.batches.push(TerrainPoolBatch {
-                vertex_pool: key.0,
-                index_pool: key.1,
-                items: Vec::with_capacity(64),
-            });
-            i
-        });
-        extracted.batches[idx].items.push(TerrainDrawItem {
+        let (world_min, world_max) = draw.world_aabb();
+        extracted.chunks.push(TerrainChunkInfo {
             slot_id: draw.slot_id,
+            vertex_pool: draw.vertex_pool,
+            index_pool: draw.index_pool,
             first_index: draw.first_index,
             index_count: draw.index_count,
             index_is_u32: draw.index_is_u32,
             casts_shadow: draw.casts_shadow,
+            world_min,
+            world_max,
         });
     }
 }
 
-/// 在 `RenderSystems::PrepareResources` 将主世界增量上传队列刷入物理大池并重建变更的绑定组。
+/// 在 `RenderSystems::PrepareMeshes`（严格早于 `QueueMeshes`）将增量上传队列刷入物理大池并重建 `Group(2)` 绑定组，
+/// 保证新创建的物理池与槽位在首帧即可参与裁剪与绘制。
 pub fn prepare_terrain_arena_pools(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -228,7 +466,10 @@ pub fn prepare_terrain_arena_pools(
     bind_groups.by_vertex_pool.clear();
     bind_groups.generation = gpu_pools.bind_group_generation;
 
-    let Some(slot_buf) = gpu_pools.slot_buffer.as_ref() else {
+    let (Some(slot_buf), Some(frame_buf)) = (
+        gpu_pools.slot_buffer.as_ref(),
+        gpu_pools.frame_uniform_buffer.as_ref(),
+    ) else {
         return;
     };
     let layout = pipeline_cache.get_bind_group_layout(&layouts.arena_group_layout);
@@ -240,7 +481,11 @@ pub fn prepare_terrain_arena_pools(
         let bg = render_device.create_bind_group(
             Some(label.as_str()),
             &layout,
-            &BindGroupEntries::sequential((slot_buf.as_entire_binding(), vbuf.as_entire_binding())),
+            &BindGroupEntries::sequential((
+                slot_buf.as_entire_binding(),
+                vbuf.as_entire_binding(),
+                frame_buf.as_entire_binding(),
+            )),
         );
         bind_groups.by_vertex_pool.insert(pool_id as u16, bg);
     }
@@ -248,6 +493,8 @@ pub fn prepare_terrain_arena_pools(
 
 #[derive(SystemParam)]
 pub struct TerrainQueueRes<'w> {
+    render_device: Res<'w, RenderDevice>,
+    render_queue: Res<'w, RenderQueue>,
     pipeline_cache: Res<'w, PipelineCache>,
     mesh_pipeline: Res<'w, MeshPipeline>,
     prepass_pipeline: Res<'w, PrepassPipeline>,
@@ -260,6 +507,14 @@ pub struct TerrainQueueRes<'w> {
     opaque_draw_fns: Res<'w, DrawFunctions<Opaque3d>>,
     prepass_draw_fns: Res<'w, DrawFunctions<Opaque3dPrepass>>,
     shadow_draw_fns: Res<'w, DrawFunctions<Shadow>>,
+}
+
+#[derive(SystemParam)]
+pub struct TerrainQueueArenaState<'w> {
+    gpu_pools: Res<'w, TerrainGpuPools>,
+    bind_groups: Res<'w, TerrainArenaBindGroups>,
+    indirect_state: ResMut<'w, TerrainIndirectState>,
+    draw_table: ResMut<'w, TerrainViewDrawTable>,
 }
 
 #[derive(SystemParam)]
@@ -285,22 +540,45 @@ pub struct TerrainQueueViews<'w, 's> {
         Query<'w, 's, (Entity, &'static ExtractedView, &'static LightEntity), With<ShadowView>>,
 }
 
-/// 在 `RenderSystems::QueueMeshes` 将地形物理池批次注册为 `NonMesh` 项，供主通道/Prepass/4 级 CSM 共享绘制。
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy Render 系统同时消费地形提取批次、物理池、管线资源、三相位与代理实体表"
-)]
+fn terrain_bin_uuid(
+    vertex_pool: u16,
+    index_pool: u16,
+    index_is_u32: bool,
+) -> bevy::asset::uuid::Uuid {
+    bevy::asset::uuid::Uuid::from_u128(
+        ((vertex_pool as u128) << 17) | ((index_pool as u128) << 1) | u128::from(index_is_u32),
+    )
+}
+
+fn ensure_proxy_entities(proxies: &mut Vec<Entity>, needed: usize) {
+    while proxies.len() < needed {
+        let idx = proxies.len() as u32;
+        proxies.push(Entity::from_raw_u32(0x4000_0000 | idx).unwrap());
+    }
+}
+
+/// 为主通道 `MeshPipelineKey` 显式写入 `PrimitiveTopology::TriangleList`（Bevy 0.20.1 零位为 `PointList`）。
+#[inline]
+#[must_use]
+pub fn terrain_main_pipeline_key(view_key: MeshPipelineKey) -> MeshPipelineKey {
+    view_key
+        | MeshPipelineKey::from_primitive_topology_and_strip_index(
+            PrimitiveTopology::TriangleList,
+            None,
+        )
+}
+
+/// 在 `RenderSystems::QueueMeshes` 对主相机与 4 级 CSM 分别执行视锥剔除、打包间接绘制缓冲并注册 `NonMesh` 桶。
 pub fn queue_terrain_arena_non_mesh(
     extracted: Res<ExtractedTerrainDraws>,
-    gpu_pools: Res<TerrainGpuPools>,
-    bind_groups: Res<TerrainArenaBindGroups>,
+    mut arena_state: TerrainQueueArenaState,
     res: TerrainQueueRes,
     mut phases: TerrainQueuePhases,
     views: TerrainQueueViews,
     mut pipelines: ResMut<TerrainPipelineCache>,
     mut proxy_entities: Local<Vec<Entity>>,
 ) {
-    // 每帧先清理上一帧注册的旧 NonMesh 代理项，避免池销毁或世界清空后残留过期绘制项。
+    // 每帧先清理上一帧注册的旧 NonMesh 代理项。
     for phase in phases.opaque_phases.values_mut() {
         for &proxy in &proxy_entities {
             phase.remove(MainEntity::from(proxy));
@@ -317,18 +595,18 @@ pub fn queue_terrain_arena_non_mesh(
         }
     }
 
-    if extracted.batches.is_empty() || gpu_pools.slot_buffer.is_none() {
+    let supports_mdi = res
+        .render_device
+        .features()
+        .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT);
+    arena_state.draw_table.clear(supports_mdi);
+
+    if extracted.chunks.is_empty() || arena_state.gpu_pools.slot_buffer.is_none() {
         return;
     }
     let Some(ref mat_layout) = res.material_layout.layout else {
         return;
     };
-
-    // 确保代理 Entity 数量覆盖全部活跃物理池组合（固定复用避免每帧分配）。
-    while proxy_entities.len() < extracted.batches.len() {
-        let idx = proxy_entities.len() as u32;
-        proxy_entities.push(Entity::from_raw_u32(0x4000_0000 | idx).unwrap());
-    }
 
     let main_draw_fn = res.opaque_draw_fns.read().id::<DrawTerrainArenaOpaque>();
     let prepass_draw_fn = res.prepass_draw_fns.read().id::<DrawTerrainArenaPrepass>();
@@ -341,60 +619,77 @@ pub fn queue_terrain_arena_non_mesh(
         .and_then(|id| res.prepared_materials.get(id.untyped()))
         .map(|m| m.binding.group.0);
 
-    // 1. 主不透明通道与 DepthPrepass（含法线 / 运动矢量宏分支）。
-    for (view_entity, extracted_view) in &views.views {
+    let mut all_args = Vec::with_capacity(extracted.chunks.len() * 2);
+
+    // 1. 主不透明通道与 DepthPrepass：每个相机只裁剪一次，共享同一份可见桶与间接缓冲区间。
+    for (_view_entity, extracted_view) in &views.views {
         let rve = extracted_view.retained_view_entity;
+        let frustum = ViewFrustumPlanes::from_extracted_view(extracted_view, false);
+        let batches = cull_chunks_for_view(&extracted.chunks, &frustum, false, &mut all_args);
+        let ready_batches: Vec<TerrainIndirectBatch> = batches
+            .into_iter()
+            .filter(|b| {
+                arena_state
+                    .bind_groups
+                    .by_vertex_pool
+                    .contains_key(&b.vertex_pool)
+                    && arena_state
+                        .gpu_pools
+                        .index_buffers
+                        .get(b.index_pool as usize)
+                        .and_then(Option::as_ref)
+                        .is_some()
+            })
+            .collect();
+        if ready_batches.is_empty() {
+            continue;
+        }
+        ensure_proxy_entities(&mut proxy_entities, ready_batches.len());
+
+        let mut queued_opaque = false;
         if let Some(mat_group_idx) = material_bind_group_index
             && let Some(view_key) = res.view_key_cache.get(&rve)
             && let Some(opaque_phase) = phases.opaque_phases.get_mut(&rve)
         {
-            let pipe_id = match pipelines.main_pipelines.get(view_key).copied() {
+            let main_key = terrain_main_pipeline_key(*view_key);
+            let pipe_id = match pipelines.main_pipelines.get(&main_key).copied() {
                 Some(id) => Some(id),
                 None => build_main_pipeline_descriptor(
                     &res.mesh_pipeline,
                     &res.layouts.empty_mesh_layout,
                     &res.layouts.arena_group_layout,
                     mat_layout,
-                    *view_key,
+                    main_key,
                     shader_main.clone(),
                 )
                 .map(|desc| {
                     let id = res.pipeline_cache.queue_render_pipeline(desc);
-                    pipelines.main_pipelines.insert(*view_key, id);
+                    pipelines.main_pipelines.insert(main_key, id);
                     id
                 }),
             };
-
             if let Some(pipe_id) = pipe_id {
-                for (batch_idx, batch) in extracted.batches.iter().enumerate() {
-                    if !bind_groups.by_vertex_pool.contains_key(&batch.vertex_pool)
-                        || gpu_pools
-                            .index_buffers
-                            .get(batch.index_pool as usize)
-                            .and_then(Option::as_ref)
-                            .is_none()
-                    {
-                        continue;
-                    }
+                queued_opaque = true;
+                for (batch_idx, batch) in ready_batches.iter().enumerate() {
                     let proxy = proxy_entities[batch_idx];
-                    let batch_set_key = Opaque3dBatchSetKey {
-                        pipeline: pipe_id,
-                        draw_function: main_draw_fn,
-                        material_bind_group_index: Some(mat_group_idx),
-                        slabs: terrain_non_mesh_slabs(),
-                        lightmap_slab: None,
-                    };
-                    let bin_key = Opaque3dBinKey {
-                        asset_id: UntypedAssetId::Uuid {
-                            type_id: std::any::TypeId::of::<TerrainMaterial>(),
-                            uuid: bevy::asset::uuid::Uuid::from_u128(
-                                ((batch.vertex_pool as u128) << 16) | (batch.index_pool as u128),
-                            ),
-                        },
-                    };
                     opaque_phase.add(
-                        batch_set_key,
-                        bin_key,
+                        Opaque3dBatchSetKey {
+                            pipeline: pipe_id,
+                            draw_function: main_draw_fn,
+                            material_bind_group_index: Some(mat_group_idx),
+                            slabs: terrain_non_mesh_slabs(),
+                            lightmap_slab: None,
+                        },
+                        Opaque3dBinKey {
+                            asset_id: UntypedAssetId::Uuid {
+                                type_id: std::any::TypeId::of::<TerrainMaterial>(),
+                                uuid: terrain_bin_uuid(
+                                    batch.vertex_pool,
+                                    batch.index_pool,
+                                    batch.index_is_u32,
+                                ),
+                            },
+                        },
                         (proxy, MainEntity::from(proxy)),
                         InputUniformIndex(batch_idx as u32),
                         BinnedRenderPhaseType::NonMesh,
@@ -418,45 +713,46 @@ pub fn queue_terrain_arena_non_mesh(
                     );
                     res.pipeline_cache.queue_render_pipeline(desc)
                 });
-
-            for (batch_idx, batch) in extracted.batches.iter().enumerate() {
-                if !bind_groups.by_vertex_pool.contains_key(&batch.vertex_pool)
-                    || gpu_pools
-                        .index_buffers
-                        .get(batch.index_pool as usize)
-                        .and_then(Option::as_ref)
-                        .is_none()
-                {
-                    continue;
-                }
+            for (batch_idx, batch) in ready_batches.iter().enumerate() {
                 let proxy = proxy_entities[batch_idx];
-                let batch_set_key = OpaqueNoLightmap3dBatchSetKey {
-                    pipeline: pipe_id,
-                    draw_function: prepass_draw_fn,
-                    material_bind_group_index: None,
-                    slabs: terrain_non_mesh_slabs(),
-                };
-                let bin_key = OpaqueNoLightmap3dBinKey {
-                    asset_id: UntypedAssetId::Uuid {
-                        type_id: std::any::TypeId::of::<TerrainMaterial>(),
-                        uuid: bevy::asset::uuid::Uuid::from_u128(
-                            ((batch.vertex_pool as u128) << 16) | (batch.index_pool as u128),
-                        ),
-                    },
-                };
                 prepass_phase.add(
-                    batch_set_key,
-                    bin_key,
+                    OpaqueNoLightmap3dBatchSetKey {
+                        pipeline: pipe_id,
+                        draw_function: prepass_draw_fn,
+                        material_bind_group_index: None,
+                        slabs: terrain_non_mesh_slabs(),
+                    },
+                    OpaqueNoLightmap3dBinKey {
+                        asset_id: UntypedAssetId::Uuid {
+                            type_id: std::any::TypeId::of::<TerrainMaterial>(),
+                            uuid: terrain_bin_uuid(
+                                batch.vertex_pool,
+                                batch.index_pool,
+                                batch.index_is_u32,
+                            ),
+                        },
+                    },
                     (proxy, MainEntity::from(proxy)),
                     InputUniformIndex(batch_idx as u32),
                     BinnedRenderPhaseType::NonMesh,
                 );
             }
         }
-        let _ = view_entity;
+
+        for (batch_idx, batch) in ready_batches.into_iter().enumerate() {
+            if queued_opaque {
+                arena_state.draw_table.main_opaque_calls +=
+                    arena_state.draw_table.record_calls(&batch);
+                arena_state.draw_table.main_culled_chunks += batch.draw_count as usize;
+            }
+            arena_state
+                .draw_table
+                .by_view_batch
+                .insert((rve, batch_idx as u32), batch);
+        }
     }
 
-    // 2. 4 级 CSM 定向阴影视图（共享同一份几何池与槽位表，绘制命令过滤 casts_shadow == true）。
+    // 2. 4 级 CSM 定向阴影视图：各自独立正交视锥裁剪（skip_near = true 保留太阳侧遮挡体）并过滤 casts_shadow。
     for (_sv_entity, extracted_light_view, _light_entity) in &views.shadow_views {
         let rve = extracted_light_view.retained_view_entity;
         let Some(light_key) = res.light_key_cache.get(&rve) else {
@@ -465,6 +761,28 @@ pub fn queue_terrain_arena_non_mesh(
         let Some(shadow_phase) = phases.shadow_phases.get_mut(&rve) else {
             continue;
         };
+        let frustum = ViewFrustumPlanes::from_extracted_view(extracted_light_view, true);
+        let batches = cull_chunks_for_view(&extracted.chunks, &frustum, true, &mut all_args);
+        let ready_batches: Vec<TerrainIndirectBatch> = batches
+            .into_iter()
+            .filter(|b| {
+                arena_state
+                    .bind_groups
+                    .by_vertex_pool
+                    .contains_key(&b.vertex_pool)
+                    && arena_state
+                        .gpu_pools
+                        .index_buffers
+                        .get(b.index_pool as usize)
+                        .and_then(Option::as_ref)
+                        .is_some()
+            })
+            .collect();
+        if ready_batches.is_empty() {
+            continue;
+        }
+        ensure_proxy_entities(&mut proxy_entities, ready_batches.len());
+
         let pipe_id = *pipelines
             .shadow_pipelines
             .entry(*light_key)
@@ -477,42 +795,45 @@ pub fn queue_terrain_arena_non_mesh(
                 );
                 res.pipeline_cache.queue_render_pipeline(desc)
             });
-        for (batch_idx, batch) in extracted.batches.iter().enumerate() {
-            if !batch.items.iter().any(|it| it.casts_shadow) {
-                continue;
-            }
-            if !bind_groups.by_vertex_pool.contains_key(&batch.vertex_pool)
-                || gpu_pools
-                    .index_buffers
-                    .get(batch.index_pool as usize)
-                    .and_then(Option::as_ref)
-                    .is_none()
-            {
-                continue;
-            }
+
+        for (batch_idx, batch) in ready_batches.into_iter().enumerate() {
             let proxy = proxy_entities[batch_idx];
-            let batch_set_key = ShadowBatchSetKey {
-                pipeline: pipe_id,
-                draw_function: shadow_draw_fn,
-                material_bind_group_index: None,
-                slabs: terrain_non_mesh_slabs(),
-            };
-            let bin_key = ShadowBinKey {
-                asset_id: UntypedAssetId::Uuid {
-                    type_id: std::any::TypeId::of::<TerrainMaterial>(),
-                    uuid: bevy::asset::uuid::Uuid::from_u128(
-                        ((batch.vertex_pool as u128) << 16) | (batch.index_pool as u128),
-                    ),
-                },
-            };
             shadow_phase.add(
-                batch_set_key,
-                bin_key,
+                ShadowBatchSetKey {
+                    pipeline: pipe_id,
+                    draw_function: shadow_draw_fn,
+                    material_bind_group_index: None,
+                    slabs: terrain_non_mesh_slabs(),
+                },
+                ShadowBinKey {
+                    asset_id: UntypedAssetId::Uuid {
+                        type_id: std::any::TypeId::of::<TerrainMaterial>(),
+                        uuid: terrain_bin_uuid(
+                            batch.vertex_pool,
+                            batch.index_pool,
+                            batch.index_is_u32,
+                        ),
+                    },
+                },
                 (proxy, MainEntity::from(proxy)),
                 InputUniformIndex(batch_idx as u32),
                 BinnedRenderPhaseType::NonMesh,
             );
+            arena_state.draw_table.shadow_calls += arena_state.draw_table.record_calls(&batch);
+            arena_state.draw_table.shadow_culled_chunks += batch.draw_count as usize;
+            arena_state
+                .draw_table
+                .by_view_batch
+                .insert((rve, batch_idx as u32), batch);
         }
+    }
+
+    if supports_mdi {
+        arena_state
+            .indirect_state
+            .upload(&res.render_device, &res.render_queue, &all_args);
+    } else {
+        arena_state.draw_table.fallback_args = all_args;
     }
 }
 
@@ -532,6 +853,7 @@ fn build_main_pipeline_descriptor(
     key: MeshPipelineKey,
     shader: Handle<Shader>,
 ) -> Option<RenderPipelineDescriptor> {
+    let key = terrain_main_pipeline_key(key);
     // 直接复用 Bevy MeshPipeline::specialize 作为单一权威来源生成全部视图布局与宏定义，
     // 确保 @group(0)/@group(1) 与全部渲染特性（色调映射、雾效、IBL、TAA、SSAO、PCSS 等）严格一致。
     let mut desc = match mesh_pipeline.specialize(key, empty_mesh_layout) {
@@ -544,6 +866,7 @@ fn build_main_pipeline_descriptor(
     desc.label = Some("verdantor_terrain_arena_main_pipeline".into());
     desc.layout[2] = arena_layout.clone();
     desc.layout.push(material_layout.clone());
+    desc.primitive.topology = PrimitiveTopology::TriangleList;
     desc.vertex.shader = shader.clone();
     desc.vertex.buffers.clear();
     desc.vertex.shader_defs.push("TERRAIN_ARENA_PULLING".into());
@@ -670,6 +993,7 @@ fn build_prepass_pipeline_descriptor(
         },
         fragment,
         primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
             cull_mode: Some(bevy::render::render_resource::Face::Back),
             unclipped_depth,
             ..default()
@@ -695,79 +1019,73 @@ fn build_prepass_pipeline_descriptor(
     }
 }
 
-/// 绑定 `Group(2)` 地形 Arena 与对应索引大池并批量发射 `draw_indexed`。
-fn draw_arena_batch<'w, const SHADOW_ONLY: bool>(
-    batch_idx: usize,
-    extracted: &ExtractedTerrainDraws,
-    gpu_pools: &'w TerrainGpuPools,
-    bind_groups: &'w TerrainArenaBindGroups,
-    pass: &mut TrackedRenderPass<'w>,
-) -> RenderCommandResult {
-    let Some(batch) = extracted.batches.get(batch_idx) else {
-        return RenderCommandResult::Skip;
-    };
-    let Some(bg) = bind_groups.by_vertex_pool.get(&batch.vertex_pool) else {
-        return RenderCommandResult::Skip;
-    };
-    let Some(ibuf) = gpu_pools
-        .index_buffers
-        .get(batch.index_pool as usize)
-        .and_then(Option::as_ref)
-    else {
-        return RenderCommandResult::Skip;
-    };
-
-    pass.set_bind_group(2, bg, &[]);
-
-    let mut cur_format: Option<IndexFormat> = None;
-    for item in &batch.items {
-        if SHADOW_ONLY && !item.casts_shadow {
-            continue;
-        }
-        let fmt = if item.index_is_u32 {
-            IndexFormat::Uint32
-        } else {
-            IndexFormat::Uint16
-        };
-        if cur_format != Some(fmt) {
-            pass.set_index_buffer(ibuf.slice(..), fmt);
-            cur_format = Some(fmt);
-        }
-        pass.draw_indexed(
-            item.first_index..(item.first_index + item.index_count),
-            0,
-            item.slot_id..(item.slot_id + 1),
-        );
-    }
-    RenderCommandResult::Success
-}
-
-pub struct DrawTerrainArenaPool<const SHADOW_ONLY: bool>;
-impl<P: PhaseItem, const SHADOW_ONLY: bool> RenderCommand<P> for DrawTerrainArenaPool<SHADOW_ONLY> {
+/// 绑定 `Group(2)` 地形 Arena 与对应索引大池并发射单次 `multi_draw_indexed_indirect`（无 MDI 特性时按真实列表回退）。
+pub struct DrawTerrainArenaPool;
+impl<P: PhaseItem> RenderCommand<P> for DrawTerrainArenaPool {
     type Param = (
-        SRes<ExtractedTerrainDraws>,
         SRes<TerrainGpuPools>,
         SRes<TerrainArenaBindGroups>,
+        SRes<TerrainIndirectState>,
+        SRes<TerrainViewDrawTable>,
     );
-    type ViewQuery = ();
+    type ViewQuery = Read<ExtractedView>;
     type ItemQuery = ();
 
     #[inline]
     fn render<'w>(
         item: &P,
-        _view: (),
+        view: &ExtractedView,
         _entity: Option<()>,
-        (extracted, gpu_pools, bind_groups): SystemParamItem<'w, '_, Self::Param>,
+        (gpu_pools, bind_groups, indirect_state, draw_table): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let batch_idx = (item.main_entity().id().index_u32() & 0x3FFF_FFFF) as usize;
-        draw_arena_batch::<SHADOW_ONLY>(
-            batch_idx,
-            extracted.into_inner(),
-            gpu_pools.into_inner(),
-            bind_groups.into_inner(),
-            pass,
-        )
+        let batch_idx = item.main_entity().id().index_u32() & 0x3FFF_FFFF;
+        let table = draw_table.into_inner();
+        let Some(batch) = table
+            .by_view_batch
+            .get(&(view.retained_view_entity, batch_idx))
+        else {
+            return RenderCommandResult::Skip;
+        };
+        let Some(bg) = bind_groups
+            .into_inner()
+            .by_vertex_pool
+            .get(&batch.vertex_pool)
+        else {
+            return RenderCommandResult::Skip;
+        };
+        let Some(ibuf) = gpu_pools
+            .into_inner()
+            .index_buffers
+            .get(batch.index_pool as usize)
+            .and_then(Option::as_ref)
+        else {
+            return RenderCommandResult::Skip;
+        };
+
+        let fmt = if batch.index_is_u32 {
+            IndexFormat::Uint32
+        } else {
+            IndexFormat::Uint16
+        };
+        pass.set_bind_group(2, bg, &[]);
+        pass.set_index_buffer(ibuf.slice(..), fmt);
+
+        if table.supports_mdi {
+            let Some(indirect_buf) = indirect_state.into_inner().buffer.as_ref() else {
+                return RenderCommandResult::Skip;
+            };
+            pass.multi_draw_indexed_indirect(indirect_buf, batch.indirect_offset, batch.draw_count);
+        } else {
+            for args in &table.fallback_args[batch.fallback_range.clone()] {
+                pass.draw_indexed(
+                    args.first_index..(args.first_index + args.index_count),
+                    args.base_vertex,
+                    args.first_instance..(args.first_instance + args.instance_count),
+                );
+            }
+        }
+        RenderCommandResult::Success
     }
 }
 
@@ -776,21 +1094,21 @@ pub type DrawTerrainArenaOpaque = (
     bevy::pbr::SetMeshViewBindGroup<0>,
     bevy::pbr::SetMeshViewBindingArrayBindGroup<1>,
     SetTerrainMaterialBindGroup<3>,
-    DrawTerrainArenaPool<false>,
+    DrawTerrainArenaPool,
 );
 
 pub type DrawTerrainArenaPrepass = (
     SetItemPipeline,
     bevy::pbr::SetPrepassViewBindGroup<0>,
     bevy::pbr::SetPrepassViewEmptyBindGroup<1>,
-    DrawTerrainArenaPool<false>,
+    DrawTerrainArenaPool,
 );
 
 pub type DrawTerrainArenaShadow = (
     SetItemPipeline,
     bevy::pbr::SetPrepassViewBindGroup<0>,
     bevy::pbr::SetPrepassViewEmptyBindGroup<1>,
-    DrawTerrainArenaPool<true>,
+    DrawTerrainArenaPool,
 );
 
 /// 为主不透明 `NonMesh` 地形绘制绑定全局唯一的 `TerrainMaterial` 绑定组（`@group(3)`）。
@@ -798,7 +1116,7 @@ pub struct SetTerrainMaterialBindGroup<const I: usize>;
 impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetTerrainMaterialBindGroup<I> {
     type Param = (
         SRes<ExtractedTerrainDraws>,
-        SRes<bevy::render::erased_render_asset::ErasedRenderAssets<PreparedMaterial>>,
+        SRes<ErasedRenderAssets<PreparedMaterial>>,
         SRes<bevy::render::material_bind_groups::MaterialBindGroupAllocators>,
     );
     type ViewQuery = ();
@@ -861,34 +1179,157 @@ mod tests {
     }
 
     #[test]
-    fn arena_group_layout_has_slot_table_and_vertex_pool_bindings() {
-        let mut world = World::new();
-        world.insert_resource(TerrainArenaLayouts {
-            arena_group_layout: BindGroupLayoutDescriptor::new(
-                "verdantor_terrain_arena_layout",
-                &BindGroupLayoutEntries::sequential(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    (
-                        storage_buffer_read_only_sized(false, Some(TerrainSlotGpu::min_size())),
-                        storage_buffer_read_only_sized(
-                            false,
-                            Some(std::num::NonZeroU64::new(16).unwrap()),
-                        ),
-                    ),
-                ),
-            ),
-            empty_mesh_layout: create_empty_mesh_layout(),
-        });
-        let layouts = world.resource::<TerrainArenaLayouts>();
-        let entries: &[BindGroupLayoutEntry] = &layouts.arena_group_layout.entries;
-        assert_eq!(entries.len(), 2);
+    fn terrain_main_pipeline_key_enforces_triangle_list_topology() {
+        // Bevy 0.20.1 默认零位是 PointList；主通道键必须显式设为 TriangleList。
+        assert_eq!(
+            MeshPipelineKey::NONE.primitive_topology(),
+            PrimitiveTopology::PointList
+        );
+        let key = terrain_main_pipeline_key(
+            MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE,
+        );
+        assert_eq!(key.primitive_topology(), PrimitiveTopology::TriangleList);
+        assert!(key.contains(MeshPipelineKey::DEPTH_PREPASS));
+        assert!(key.contains(MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE));
+    }
+
+    #[test]
+    fn arena_group_layout_has_slot_vertex_and_frame_uniform_bindings() {
+        let layout = build_arena_group_layout();
+        let entries: &[BindGroupLayoutEntry] = &layout.entries;
+        assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].binding, 0);
         assert_eq!(entries[1].binding, 1);
+        assert_eq!(entries[2].binding, 2);
+        assert_eq!(entries[2].visibility, ShaderStages::VERTEX);
+    }
+
+    #[test]
+    fn frustum_culling_filters_offscreen_and_shadow_non_casters_and_groups_mdi_buckets() {
+        // 构造正交 Reverse-Z 投影（x,y in [-10, 10]，z = -20 -> 0.0 远平面，z = -2 -> 1.0 近平面）。
+        let proj = Mat4::from_cols(
+            Vec4::new(0.1, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 0.1, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 1.0 / 18.0, 0.0),
+            Vec4::new(0.0, 0.0, 20.0 / 18.0, 1.0),
+        );
+        let cam_frustum = ViewFrustumPlanes::from_clip_from_world(proj, false);
+        let shadow_frustum = ViewFrustumPlanes::from_clip_from_world(proj, true);
+
+        let make_chunk =
+            |slot_id: u32, vp: u16, ip: u16, is_u32: bool, shadow: bool, min: Vec3, max: Vec3| {
+                TerrainChunkInfo {
+                    slot_id,
+                    vertex_pool: vp,
+                    index_pool: ip,
+                    first_index: slot_id * 6,
+                    index_count: 6,
+                    index_is_u32: is_u32,
+                    casts_shadow: shadow,
+                    world_min: min,
+                    world_max: max,
+                }
+            };
+
+        let chunks = vec![
+            // 可见、投射阴影、pool(0,0) u16
+            make_chunk(
+                0,
+                0,
+                0,
+                false,
+                true,
+                Vec3::new(-2.0, -2.0, -10.0),
+                Vec3::new(2.0, 2.0, -8.0),
+            ),
+            // 可见、地下无天光不投射阴影、pool(0,0) u16
+            make_chunk(
+                1,
+                0,
+                0,
+                false,
+                false,
+                Vec3::new(1.0, 1.0, -12.0),
+                Vec3::new(3.0, 3.0, -10.0),
+            ),
+            // 可见、pool(0,0) u32
+            make_chunk(
+                2,
+                0,
+                0,
+                true,
+                true,
+                Vec3::new(-1.0, -1.0, -14.0),
+                Vec3::new(1.0, 1.0, -12.0),
+            ),
+            // 相机近平面前方（z = +5）：相机裁剪剔除，阴影级联 skip_near=true 保留！
+            make_chunk(
+                3,
+                0,
+                0,
+                false,
+                true,
+                Vec3::new(-1.0, -1.0, 4.0),
+                Vec3::new(1.0, 1.0, 6.0),
+            ),
+            // 侧面完全出界（x = 50）：相机与阴影均剔除。
+            make_chunk(
+                4,
+                0,
+                0,
+                false,
+                true,
+                Vec3::new(50.0, 0.0, -10.0),
+                Vec3::new(52.0, 2.0, -8.0),
+            ),
+        ];
+
+        let mut args = Vec::new();
+        let cam_batches = cull_chunks_for_view(&chunks, &cam_frustum, false, &mut args);
+        assert_eq!(
+            cam_batches.len(),
+            2,
+            "应按 (vp, ip, is_u32) 分为 u16 与 u32 两桶"
+        );
+        assert_eq!(
+            (cam_batches[0].index_is_u32, cam_batches[0].draw_count),
+            (false, 2)
+        );
+        assert_eq!(cam_batches[0].indirect_offset, 0);
+        assert_eq!(
+            (cam_batches[1].index_is_u32, cam_batches[1].draw_count),
+            (true, 1)
+        );
+        assert_eq!(cam_batches[1].indirect_offset, 40);
+
+        let shadow_batches = cull_chunks_for_view(&chunks, &shadow_frustum, true, &mut args);
+        assert_eq!(shadow_batches.len(), 2);
+        // u16 桶保留 slot 0 与近平面前方遮挡体 slot 3，排除无阴影 slot 1 与出界 slot 4。
+        assert_eq!(shadow_batches[0].draw_count, 2);
+        let shadow_u16_slots: Vec<u32> = args[shadow_batches[0].fallback_range.clone()]
+            .iter()
+            .map(|a| a.first_instance)
+            .collect();
+        assert_eq!(shadow_u16_slots, vec![0, 3]);
+        assert_eq!(shadow_batches[1].draw_count, 1);
+        assert_eq!(
+            args[shadow_batches[1].fallback_range.start].first_instance,
+            2
+        );
+
+        // 验证 20 B 间接参数小端编码。
+        let mut encoded = Vec::new();
+        args[0].encode_into(&mut encoded);
+        assert_eq!(encoded.len(), DRAW_INDEXED_INDIRECT_ARGS_BYTES);
+        assert_eq!(u32::from_le_bytes(encoded[0..4].try_into().unwrap()), 6);
+        assert_eq!(u32::from_le_bytes(encoded[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(encoded[8..12].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(encoded[12..16].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), 0);
     }
 
     #[test]
     fn prepass_shader_defs_cover_depth_shadow_normal_and_motion_vectors() {
-        // 1. 纯深度 / 原生 unclipped shadow 通道无需片段着色器。
         let (defs, unclipped, frag) = prepass_pipeline_shader_defs(
             MeshPipelineKey::DEPTH_PREPASS
                 | MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO
@@ -905,7 +1346,6 @@ mod tests {
         assert!(has_bool_def(&defs, "VIEW_PROJECTION_ORTHOGRAPHIC"));
         assert!(!has_bool_def(&defs, "PREPASS_FRAGMENT"));
 
-        // 2. 不支持深度裁剪控制的 GPU 必须开启 UNCLIPPED_DEPTH_ORTHO_EMULATION + PREPASS_FRAGMENT。
         let (defs, unclipped, frag) = prepass_pipeline_shader_defs(
             MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO,
             false,
@@ -917,7 +1357,6 @@ mod tests {
         assert!(has_bool_def(&defs, "UNCLIPPED_DEPTH_ORTHO_EMULATION"));
         assert!(has_bool_def(&defs, "PREPASS_FRAGMENT"));
 
-        // 3. TAA 运动矢量 + 法线预通道必须同时开启 PREPASS_FRAGMENT 与相应宏分支。
         let (defs, _, frag) = prepass_pipeline_shader_defs(
             MeshPipelineKey::DEPTH_PREPASS
                 | MeshPipelineKey::NORMAL_PREPASS

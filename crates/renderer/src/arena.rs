@@ -590,10 +590,20 @@ impl ArenaStatsSnapshot {
     }
 }
 
-/// 槽位分配器（稳定 `u32` 槽位索引，O(1) 复用，与 GPU `TerrainSlotGpu` 缓冲一一对应）。
+/// 渲染世界单帧共享的轻量地形帧参数（16 B uniform，浮动原点重基准时同步补偿上一帧世界坐标）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
+#[repr(C)]
+pub struct TerrainFrameUniform {
+    /// 当帧浮动原点重基准平移量（米）：`previous_world_position = world_position + rebase_shift`。
+    /// 非重基准帧恒为 `Vec4::ZERO`。
+    pub rebase_shift: Vec4,
+}
+
+/// 槽位分配器（稳定 `u32` 槽位索引，延迟回收防飞行中 GPU 帧覆写，与 GPU `TerrainSlotGpu` 缓冲一一对应）。
 #[derive(Debug)]
 pub struct SlotAllocator {
     free_list: Vec<u32>,
+    pending_frees: VecDeque<(u64, u32)>,
     high_water: u32,
     active_count: u32,
     dirty_slots: Vec<(u32, TerrainSlotGpu)>,
@@ -610,6 +620,7 @@ impl SlotAllocator {
     pub fn new() -> Self {
         Self {
             free_list: Vec::new(),
+            pending_frees: VecDeque::new(),
             high_water: 0,
             active_count: 0,
             dirty_slots: Vec::new(),
@@ -626,6 +637,12 @@ impl SlotAllocator {
     #[must_use]
     pub const fn high_water(&self) -> u32 {
         self.high_water
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn pending_free_count(&self) -> usize {
+        self.pending_frees.len()
     }
 
     pub fn alloc(&mut self, value: TerrainSlotGpu) -> u32 {
@@ -647,16 +664,33 @@ impl SlotAllocator {
         self.dirty_slots.push((slot, value));
     }
 
-    pub fn free(&mut self, slot: u32) {
+    /// 延迟回收槽位 ID：在途 GPU 帧读完之前既不复用 ID，也不清零 GPU 槽位内容。
+    pub fn free_deferred(&mut self, slot: u32, current_frame: u64, delay_frames: u64) {
         debug_assert!(slot < self.high_water);
         debug_assert!(self.active_count > 0);
         self.active_count -= 1;
-        self.free_list.push(slot);
-        self.dirty_slots.push((slot, TerrainSlotGpu::default()));
+        self.pending_frees
+            .push_back((current_frame.saturating_add(delay_frames), slot));
+    }
+
+    /// 回收已过延迟帧阈值的槽位 ID，并排队写入空槽位描述符。
+    pub fn reclaim_deferred(&mut self, current_frame: u64) -> usize {
+        let mut reclaimed = 0_usize;
+        while let Some(&(ready_frame, _)) = self.pending_frees.front() {
+            if ready_frame > current_frame {
+                break;
+            }
+            let (_, slot) = self.pending_frees.pop_front().expect("checked front");
+            self.dirty_slots.push((slot, TerrainSlotGpu::default()));
+            self.free_list.push(slot);
+            reclaimed += 1;
+        }
+        reclaimed
     }
 
     pub fn clear(&mut self) {
         self.free_list.clear();
+        self.pending_frees.clear();
         self.high_water = 0;
         self.active_count = 0;
         self.dirty_slots.clear();
@@ -687,6 +721,8 @@ pub struct TerrainArenaBridge {
     pub current_frame: u64,
     pub vertex_writes: Vec<PendingBufferWrite>,
     pub index_writes: Vec<PendingBufferWrite>,
+    /// 本帧累计的浮动原点重基准偏移（米），供 Prepass 还原上一帧世界坐标消除 TAA 拖影。
+    pub pending_rebase_shift: Vec3,
     pub clear_requested: bool,
     pub last_stats: ArenaStatsSnapshot,
 }
@@ -715,9 +751,16 @@ impl TerrainArenaBridge {
             current_frame: 0,
             vertex_writes: Vec::new(),
             index_writes: Vec::new(),
+            pending_rebase_shift: Vec3::ZERO,
             clear_requested: false,
             last_stats: ArenaStatsSnapshot::default(),
         }
+    }
+
+    /// 累加主世界本帧发生的浮动原点重基准平移量（米）。
+    #[inline]
+    pub fn record_rebase_shift(&mut self, shift: Vec3) {
+        self.pending_rebase_shift += shift;
     }
 
     /// 按 GPU 实际能力收缩物理池上限（无头单元测试可跳过）。
@@ -737,7 +780,7 @@ impl TerrainArenaBridge {
     pub fn upload_chunk(
         &mut self,
         vertex_bytes: Vec<u8>,
-        index_bytes: Vec<u8>,
+        mut index_bytes: Vec<u8>,
         vertex_count: u32,
         index_count: u32,
         index_is_u32: bool,
@@ -746,6 +789,12 @@ impl TerrainArenaBridge {
         lod_level: u8,
         casts_shadow: bool,
     ) -> (u32, GeometryAllocation, TerrainSlotGpu) {
+        debug_assert_eq!(vertex_bytes.len() % 4, 0, "顶点字节长度必须满足 4 B 对齐");
+        // 确保写入 GPU 的索引载荷长度严格满足 wgpu COPY_BUFFER_ALIGNMENT (4 B)。
+        let padded_idx_len = index_bytes.len().next_multiple_of(4);
+        if index_bytes.len() < padded_idx_len {
+            index_bytes.resize(padded_idx_len, 0);
+        }
         let vertex_slice = self.vertex_alloc.allocate(vertex_bytes.len() as u64);
         let index_slice = self.index_alloc.allocate(index_bytes.len() as u64);
         let alloc = GeometryAllocation {
@@ -787,9 +836,10 @@ impl TerrainArenaBridge {
         self.slots.update(slot_id, slot_data);
     }
 
-    /// 释放一个槽位及其几何空间（延迟回收避免在途 GPU 帧读脏数据）。
+    /// 释放一个槽位及其几何空间（槽位 ID 与显存区间均延迟回收，防止飞行中 GPU 帧读脏数据）。
     pub fn free_chunk(&mut self, slot_id: u32, alloc: GeometryAllocation) {
-        self.slots.free(slot_id);
+        self.slots
+            .free_deferred(slot_id, self.current_frame, FREE_RECLAIM_DELAY_FRAMES);
         self.vertex_alloc.free_deferred(
             alloc.vertex,
             self.current_frame,
@@ -805,15 +855,17 @@ impl TerrainArenaBridge {
         self.slots.clear();
         self.vertex_writes.clear();
         self.index_writes.clear();
+        self.pending_rebase_shift = Vec3::ZERO;
         self.vertex_alloc.clear_all();
         self.index_alloc.clear_all();
         self.clear_requested = true;
         self.refresh_stats();
     }
 
-    /// 推进渲染帧序号并回收过期的延迟释放块。
+    /// 推进渲染帧序号并回收过期的延迟释放块与槽位 ID。
     pub fn advance_frame_and_reclaim(&mut self) {
         self.current_frame = self.current_frame.wrapping_add(1);
+        self.slots.reclaim_deferred(self.current_frame);
         self.vertex_alloc.reclaim_deferred(self.current_frame);
         self.index_alloc.reclaim_deferred(self.current_frame);
         self.refresh_stats();
@@ -875,6 +927,7 @@ pub struct TerrainGpuPools {
     pub vertex_buffers: Vec<Option<Buffer>>,
     pub index_buffers: Vec<Option<Buffer>>,
     pub slot_buffer: Option<Buffer>,
+    pub frame_uniform_buffer: Option<Buffer>,
     pub slot_capacity: usize,
     /// CPU 侧槽位表镜像：槽位表扩容新建 GPU 缓冲时一次性重传全部存活槽位，避免旧区块坐标归零丢失。
     pub slots_shadow: Vec<TerrainSlotGpu>,
@@ -882,9 +935,32 @@ pub struct TerrainGpuPools {
     pub bind_group_generation: u64,
     pub last_upload_bytes: u64,
     pub last_upload_ns: u64,
+    /// 最近一次已完成 `queue.write_buffer` 提交的真实 GPU 就绪状态（不含尚未上传的主世界待提交项）。
+    pub uploaded_active_slots: u32,
+    pub uploaded_geom_bytes: u64,
+    pub uploaded_pool_count: u32,
+    pub uploaded_capacity_bytes: u64,
+    pub uploaded_pending_frees: u32,
+    pub(crate) last_frame_shift: Option<Vec3>,
 }
 
-/// 将本帧脏槽位合入 CPU 镜像，并返回是否需要扩容或新建 GPU 槽位缓冲。
+/// 将连续切片中的每个 [`TerrainSlotGpu`] 按严格 48 B 步长顺序编码为单一连续字节流。
+fn encode_slots_contiguous(slots: &[TerrainSlotGpu]) -> Vec<u8> {
+    let stride = TerrainSlotGpu::min_size().get() as usize;
+    let mut out = Vec::with_capacity(slots.len() * stride);
+    let mut enc =
+        bevy::render::render_resource::encase::StorageBuffer::new(Vec::with_capacity(stride));
+    for slot in slots {
+        enc.as_mut().clear();
+        enc.write(slot)
+            .expect("TerrainSlotGpu ShaderType encoding should never fail");
+        out.extend_from_slice(enc.as_ref());
+    }
+    debug_assert_eq!(out.len(), slots.len() * stride);
+    out
+}
+
+/// 将本帧脏槽位合入 CPU 镜像，并返回当前需要保留的最小槽位长度。
 fn apply_dirty_slots_to_shadow(
     shadow: &mut Vec<TerrainSlotGpu>,
     dirty_slots: &[(u32, TerrainSlotGpu)],
@@ -904,6 +980,22 @@ fn apply_dirty_slots_to_shadow(
 }
 
 impl TerrainGpuPools {
+    fn ensure_frame_uniform_buffer(&mut self, device: &RenderDevice) {
+        if self.frame_uniform_buffer.is_some() {
+            return;
+        }
+        let size = TerrainFrameUniform::min_size().get();
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("verdantor_terrain_frame_uniform"),
+            size,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.frame_uniform_buffer = Some(buffer);
+        self.last_frame_shift = None;
+        self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
+    }
+
     fn ensure_slot_buffer(&mut self, device: &RenderDevice, needed_slots: usize) -> bool {
         let target = needed_slots.max(INITIAL_SLOT_CAPACITY).next_power_of_two();
         if self.slot_buffer.is_some() && target <= self.slot_capacity {
@@ -938,6 +1030,8 @@ impl TerrainGpuPools {
             );
             self.limits_applied = true;
         }
+
+        self.ensure_frame_uniform_buffer(device);
 
         if bridge.clear_requested {
             bridge.clear_requested = false;
@@ -1018,6 +1112,22 @@ impl TerrainGpuPools {
             }
         }
 
+        let rebase_shift = std::mem::take(&mut bridge.pending_rebase_shift);
+        if self.last_frame_shift != Some(rebase_shift)
+            && let Some(frame_buf) = self.frame_uniform_buffer.as_ref()
+        {
+            let uniform = TerrainFrameUniform {
+                rebase_shift: rebase_shift.extend(0.0),
+            };
+            let mut enc = bevy::render::render_resource::encase::UniformBuffer::new(
+                Vec::with_capacity(TerrainFrameUniform::min_size().get() as usize),
+            );
+            let _ = enc.write(&uniform);
+            queue.write_buffer(frame_buf, 0, enc.as_ref());
+            uploaded += enc.as_ref().len() as u64;
+            self.last_frame_shift = Some(rebase_shift);
+        }
+
         let dirty_slots = bridge.slots.take_dirty();
         let needed_slots = bridge.slots.high_water() as usize;
         if !dirty_slots.is_empty() || self.slot_buffer.is_none() {
@@ -1027,15 +1137,9 @@ impl TerrainGpuPools {
             let stride = TerrainSlotGpu::min_size().get();
             if let Some(slot_buf) = self.slot_buffer.as_ref() {
                 if recreated {
-                    // 新建或扩容后的槽位表必须一次性写入全部已有槽位镜像，保留旧区块数据。
+                    // 新建或扩容后的槽位表按严格 48 B 步长一次性写入全部存活槽位镜像，保留旧区块数据。
                     if live_len > 0 {
-                        let mut enc = bevy::render::render_resource::encase::StorageBuffer::new(
-                            Vec::with_capacity(live_len * stride as usize),
-                        );
-                        for slot in &self.slots_shadow[..live_len] {
-                            let _ = enc.write(slot);
-                        }
-                        let bytes = enc.into_inner();
+                        let bytes = encode_slots_contiguous(&self.slots_shadow[..live_len]);
                         queue.write_buffer(slot_buf, 0, &bytes);
                         uploaded += bytes.len() as u64;
                     }
@@ -1053,6 +1157,16 @@ impl TerrainGpuPools {
                 }
             }
         }
+
+        // 先记录已完成 GPU 上传的真实水位快照，再推进延迟回收队列。
+        let uploaded_stats = bridge.last_stats;
+        self.uploaded_active_slots = uploaded_stats.active_slots;
+        self.uploaded_geom_bytes = uploaded_stats.total_allocated_bytes();
+        self.uploaded_pool_count = uploaded_stats.total_pool_count();
+        self.uploaded_capacity_bytes = uploaded_stats.total_capacity_bytes();
+        self.uploaded_pending_frees = uploaded_stats.vertex.pending_free_count
+            + uploaded_stats.index.pending_free_count
+            + bridge.slots.pending_free_count() as u32;
 
         bridge.advance_frame_and_reclaim();
         self.last_upload_bytes = uploaded;
@@ -1199,9 +1313,10 @@ mod tests {
 
         bridge.free_chunk(s0, a0);
         assert_eq!(bridge.last_stats.active_slots, 1);
-        let (s2, a2, _) = bridge.upload_chunk(
+        // 延迟帧到期前不得立刻复用 s0，避免覆写飞行中 GPU 帧正在读取的槽位数据。
+        let (s_inflight, a_inflight, _) = bridge.upload_chunk(
             vec![0_u8; 32],
-            vec![0_u8; 6],
+            vec![0_u8; 8],
             2,
             3,
             false,
@@ -1210,10 +1325,30 @@ mod tests {
             0,
             true,
         );
-        assert_eq!(s2, s0, "释放后的槽位 ID 必须 O(1) 复用");
+        assert_ne!(s_inflight, s0, "飞行中帧未结束前不得复用 s0");
+        assert_eq!(s_inflight, 2);
+
+        // 推进 FREE_RECLAIM_DELAY_FRAMES 帧后，s0 必须安全回收并可供后续分配复用。
+        for _ in 0..FREE_RECLAIM_DELAY_FRAMES {
+            bridge.advance_frame_and_reclaim();
+        }
+        let (s_reused, a_reused, _) = bridge.upload_chunk(
+            vec![0_u8; 32],
+            vec![0_u8; 8],
+            2,
+            3,
+            false,
+            Vec3::Y * 16.0,
+            1.0,
+            0,
+            true,
+        );
+        assert_eq!(s_reused, s0, "延迟帧到期后释放槽位 ID 必须 O(1) 复用");
+
         bridge.free_chunk(s1, a1);
-        bridge.free_chunk(s2, a2);
-        for _ in 0..=FREE_RECLAIM_DELAY_FRAMES {
+        bridge.free_chunk(s_inflight, a_inflight);
+        bridge.free_chunk(s_reused, a_reused);
+        for _ in 0..FREE_RECLAIM_DELAY_FRAMES {
             bridge.advance_frame_and_reclaim();
         }
         assert_eq!(bridge.allocated_geom_bytes(), 0);
@@ -1221,11 +1356,35 @@ mod tests {
     }
 
     #[test]
+    fn slot_allocator_defers_zeroing_and_reuse_until_delay_frames_expire() {
+        let mut slots = SlotAllocator::new();
+        let val = TerrainSlotGpu::new_active(Vec3::X, 1.0, 0, 0, 0, 0, 0, 3, false, true);
+        let id = slots.alloc(val);
+        let _ = slots.take_dirty();
+
+        slots.free_deferred(id, 10, FREE_RECLAIM_DELAY_FRAMES);
+        assert_eq!(slots.active_count(), 0);
+        assert_eq!(slots.pending_free_count(), 1);
+        assert!(
+            slots.take_dirty().is_empty(),
+            "延迟期内不得提前清零 GPU 槽位描述符"
+        );
+        assert_eq!(slots.reclaim_deferred(12), 0);
+        assert_eq!(slots.alloc(val), 1, "延迟到期前必须分配新槽位");
+        let _ = slots.take_dirty();
+
+        assert_eq!(slots.reclaim_deferred(13), 1);
+        let dirty = slots.take_dirty();
+        assert_eq!(dirty, vec![(id, TerrainSlotGpu::default())]);
+        assert_eq!(slots.alloc(val), id, "延迟到期后必须复用已回收槽位");
+    }
+
+    #[test]
     fn mixed_u16_and_u32_index_allocations_preserve_element_alignment() {
         let mut bridge = TerrainArenaBridge::new(1024, 4096);
         let (_, a_u16, slot_u16) = bridge.upload_chunk(
             vec![0_u8; 48],
-            vec![0_u8; 6], // 3 个 u16 = 6 B，应向上对齐至 8 B
+            vec![0_u8; 6], // 3 个 u16 = 6 B，应补零对齐至 8 B
             3,
             3,
             false,
@@ -1235,7 +1394,10 @@ mod tests {
             true,
         );
         assert_eq!(a_u16.index.size, 8);
+        assert_eq!(bridge.index_writes[0].data.len(), 8);
+        assert_eq!(&bridge.index_writes[0].data[6..8], &[0, 0]);
         assert_eq!(slot_u16.first_index, 0);
+        assert_eq!(slot_u16.index_count, 3);
 
         let (_, a_u32, slot_u32) = bridge.upload_chunk(
             vec![0_u8; 64],
@@ -1255,12 +1417,13 @@ mod tests {
     }
 
     #[test]
-    fn slot_shadow_preserves_existing_slots_across_growth_past_initial_capacity() {
+    fn encode_slots_contiguous_preserves_every_slot_across_growth_past_1024() {
         let mut shadow = Vec::new();
+        let total = INITIAL_SLOT_CAPACITY + 5;
         let mut initial_dirty = Vec::with_capacity(INITIAL_SLOT_CAPACITY);
         for i in 0..INITIAL_SLOT_CAPACITY {
             let s = TerrainSlotGpu::new_active(
-                Vec3::new(i as f32, 0.0, 0.0),
+                Vec3::new(i as f32, 0.0, -(i as f32)),
                 1.0,
                 0,
                 0,
@@ -1269,7 +1432,7 @@ mod tests {
                 i as u32 * 6,
                 6,
                 false,
-                true,
+                i % 2 == 0,
             );
             initial_dirty.push((i as u32, s));
         }
@@ -1277,32 +1440,61 @@ mod tests {
             apply_dirty_slots_to_shadow(&mut shadow, &initial_dirty, INITIAL_SLOT_CAPACITY);
         assert_eq!(live_1, INITIAL_SLOT_CAPACITY);
 
-        // 第 1025 个槽位触发扩容：旧槽位 0..1024 必须全部完整保留。
-        let extra = TerrainSlotGpu::new_active(
-            Vec3::new(9999.0, 1.0, -2.0),
-            2.0,
-            1,
-            1,
-            1,
-            100,
-            200,
-            30,
-            true,
-            false,
-        );
-        let live_2 = apply_dirty_slots_to_shadow(
-            &mut shadow,
-            &[(INITIAL_SLOT_CAPACITY as u32, extra)],
-            INITIAL_SLOT_CAPACITY + 1,
-        );
-        assert_eq!(live_2, INITIAL_SLOT_CAPACITY + 1);
-        assert_eq!(shadow[0], initial_dirty[0].1);
-        assert_eq!(shadow[511], initial_dirty[511].1);
-        assert_eq!(
-            shadow[INITIAL_SLOT_CAPACITY - 1],
-            initial_dirty[INITIAL_SLOT_CAPACITY - 1].1
-        );
-        assert_eq!(shadow[INITIAL_SLOT_CAPACITY], extra);
+        let extra_dirty: Vec<(u32, TerrainSlotGpu)> = (INITIAL_SLOT_CAPACITY..total)
+            .map(|i| {
+                (
+                    i as u32,
+                    TerrainSlotGpu::new_active(
+                        Vec3::new(9000.0 + i as f32, 1.0, -2.0),
+                        2.0,
+                        1,
+                        1,
+                        1,
+                        100 + i as u32,
+                        200 + i as u32,
+                        30,
+                        true,
+                        false,
+                    ),
+                )
+            })
+            .collect();
+        let live_2 = apply_dirty_slots_to_shadow(&mut shadow, &extra_dirty, total);
+        assert_eq!(live_2, total);
+
+        let encoded = encode_slots_contiguous(&shadow[..live_2]);
+        let stride = TerrainSlotGpu::min_size().get() as usize;
+        assert_eq!(encoded.len(), total * stride);
+
+        for i in 0..total {
+            let off = i * stride;
+            let expected = if i < INITIAL_SLOT_CAPACITY {
+                initial_dirty[i].1
+            } else {
+                extra_dirty[i - INITIAL_SLOT_CAPACITY].1
+            };
+            let tx = f32::from_le_bytes(encoded[off..off + 4].try_into().unwrap());
+            let ty = f32::from_le_bytes(encoded[off + 4..off + 8].try_into().unwrap());
+            let tz = f32::from_le_bytes(encoded[off + 8..off + 12].try_into().unwrap());
+            let scale = f32::from_le_bytes(encoded[off + 12..off + 16].try_into().unwrap());
+            let pool_ids = u32::from_le_bytes(encoded[off + 16..off + 20].try_into().unwrap());
+            let first_v = u32::from_le_bytes(encoded[off + 20..off + 24].try_into().unwrap());
+            let first_i = u32::from_le_bytes(encoded[off + 24..off + 28].try_into().unwrap());
+            let idx_cnt = u32::from_le_bytes(encoded[off + 28..off + 32].try_into().unwrap());
+            let flags = u32::from_le_bytes(encoded[off + 32..off + 36].try_into().unwrap());
+            let lod = u32::from_le_bytes(encoded[off + 36..off + 40].try_into().unwrap());
+            assert_eq!(
+                Vec4::new(tx, ty, tz, scale),
+                expected.translation_scale,
+                "slot {i}"
+            );
+            assert_eq!(pool_ids, expected.pool_ids, "slot {i}");
+            assert_eq!(first_v, expected.first_vertex, "slot {i}");
+            assert_eq!(first_i, expected.first_index, "slot {i}");
+            assert_eq!(idx_cnt, expected.index_count, "slot {i}");
+            assert_eq!(flags, expected.flags, "slot {i}");
+            assert_eq!(lod, expected.lod_level, "slot {i}");
+        }
     }
 
     #[test]

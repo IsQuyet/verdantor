@@ -25,9 +25,16 @@ struct TerrainSlot {
 }
 
 @if(TERRAIN_ARENA_PULLING)
+struct TerrainFrameUniform {
+    rebase_shift: vec4<f32>,
+}
+
+@if(TERRAIN_ARENA_PULLING)
 @group(2) @binding(0) var<storage, read> terrain_slots: array<TerrainSlot>;
 @if(TERRAIN_ARENA_PULLING)
 @group(2) @binding(1) var<storage, read> terrain_vertices: array<vec4<u32>>;
+@if(TERRAIN_ARENA_PULLING)
+@group(2) @binding(2) var<uniform> terrain_frame: TerrainFrameUniform;
 
 struct TerrainPrepassVertex {
     @builtin(instance_index) instance_index: u32,
@@ -75,8 +82,8 @@ fn vertex(in: TerrainPrepassVertex) -> prepass_io::VertexOutput {
     out.world_normal = decode_octahedral_normal(packed);
 }
 @if(MOTION_VECTOR_PREPASS) {
-    // 地形区块在浮动原点之间静态驻留，上一帧位置等于当前世界位置（浮动原点重基准由相机侧统一平移）。
-    out.previous_world_position = out.world_position;
+    // 地形区块在浮动原点之间静态驻留；重基准帧加上 terrain_frame.rebase_shift 还原至上一帧原点坐标，消除 TAA 假运动拖影。
+    out.previous_world_position = vec4<f32>(world_pos + terrain_frame.rebase_shift.xyz, 1.0);
 }
 }
 @if(!TERRAIN_ARENA_PULLING) {

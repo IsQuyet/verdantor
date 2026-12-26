@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
+use bevy::camera::primitives::Aabb;
 use bevy::prelude::Entity;
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
@@ -17,6 +18,8 @@ pub(super) struct InstalledChunk {
     pub(super) slot_id: u32,
     pub(super) alloc: GeometryAllocation,
     pub(super) slot_gpu: TerrainSlotGpu,
+    pub(super) aabb: Aabb,
+    pub(super) enclosed_underground: bool,
     pub(super) source_geom: Weak<SurfaceGeometry>,
     pub(super) input_vertices: usize,
     pub(super) output_vertices: usize,
@@ -192,6 +195,7 @@ pub(super) struct PendingDespawn {
     pub(super) entity: Entity,
     pub(super) slot_id: u32,
     pub(super) alloc: GeometryAllocation,
+    pub(super) slot_gpu: TerrainSlotGpu,
     pub(super) gpu_bytes: usize,
 }
 

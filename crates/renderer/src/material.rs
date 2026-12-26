@@ -696,7 +696,6 @@ mod tests {
 
     #[test]
     fn reordered_and_added_pack_materials_flow_through_registry_gpu_slots_and_mesh_pack() {
-        use bevy::mesh::VertexAttributeValues;
         use mesher::{ChunkNeighborhood, SurfaceScratch, extract_surface};
         use voxel::{ChunkData, LocalPos, NaturalSample, VoxelSample};
 
@@ -799,21 +798,17 @@ emissive_light = [3, 9, 14]
         let packed = pack_terrain_mesh(&geom, &mut pack_scratch).expect("应成功打包网格");
 
         assert_eq!(
-            packed.mesh.get_vertex_size(),
-            TERRAIN_VERTEX_STRIDE_BYTES as u64
+            packed.vertex_bytes.len(),
+            packed.stats.output_vertices * TERRAIN_VERTEX_STRIDE_BYTES
         );
-        let Some(VertexAttributeValues::Uint32x4(packed_vertices)) =
-            packed.mesh.attribute(ATTRIBUTE_PACKED_VERTEX)
-        else {
-            panic!("缺少 16 B ATTRIBUTE_PACKED_VERTEX");
-        };
+        let packed_vertices = packed.vertex_words();
 
         let mut saw_grass_gpu = false;
         let mut saw_crystal_nat_gpu = false;
         let mut saw_crystal_blk_gpu = false;
         let mut saw_brick_gpu = false;
 
-        for &raw in packed_vertices {
+        for raw in packed_vertices {
             match unpack_terrain_vertex(raw).material {
                 PackedMaterial::Block { id } => {
                     let blk = BlockId(u16::try_from(id).expect("BlockId 应在 u16 范围内"));
@@ -935,8 +930,16 @@ emissive_light = [3, 9, 14]
 
         let mut scratch = MeshPackScratch::default();
         let packed = pack_terrain_mesh(&geom, &mut scratch).expect("非空网格必须成功打包");
+        let mut test_mesh = Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        test_mesh.insert_attribute(
+            ATTRIBUTE_PACKED_VERTEX,
+            bevy::mesh::VertexAttributeValues::Uint32x4(packed.vertex_words()),
+        );
         let mut layouts = MeshVertexBufferLayouts::default();
-        let layout_ref = packed.mesh.get_mesh_vertex_buffer_layout(&mut layouts);
+        let layout_ref = test_mesh.get_mesh_vertex_buffer_layout(&mut layouts);
 
         // 直接通过真实 RenderPipelineDescriptor 调用管线特化分支（覆盖主通道、Depth/CSM 阴影、法线/运动矢量 Prepass）。
         let cases: &[(&[&str], &str)] = &[

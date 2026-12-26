@@ -116,11 +116,18 @@ pub(super) struct RebaseGlobals<'w> {
     arena: Res<'w, SharedTerrainArena>,
 }
 
+type RebaseChunkQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Transform, &'static mut TerrainChunkDraw),
+    (With<TerrainChunk>, Without<FlyCamera>),
+>;
+
 pub(super) fn rebase_world_origin(
     streamer_host: NonSend<StreamerHost>,
     mut state: ResMut<CameraState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
-    mut chunks: Query<&mut Transform, (With<TerrainChunk>, Without<FlyCamera>)>,
+    mut chunks: RebaseChunkQuery,
     mut globals: RebaseGlobals,
     mut sync: ResMut<WorldSyncState>,
 ) {
@@ -140,11 +147,13 @@ pub(super) fn rebase_world_origin(
     );
     state.anchor = next_anchor;
     camera.translation -= shift;
-    for mut transform in &mut chunks {
+    for (mut transform, mut draw) in &mut chunks {
         transform.translation -= shift;
+        draw.translation -= shift;
     }
-    // 同步平移所有已安装及 GPU LRU 缓存槽位的局部坐标（保证浮动原点安全）。
+    // 同步平移已安装、GPU LRU 缓存及仍可见的待销毁槽位局部坐标，并记录重基准偏移供 Prepass 还原运动矢量。
     globals.arena.with_bridge(|b| {
+        b.record_rebase_shift(shift);
         for chunk in sync.installed.values_mut() {
             chunk.slot_gpu.translation_scale.x -= shift.x;
             chunk.slot_gpu.translation_scale.y -= shift.y;
@@ -156,6 +165,12 @@ pub(super) fn rebase_world_origin(
             entry.chunk.slot_gpu.translation_scale.y -= shift.y;
             entry.chunk.slot_gpu.translation_scale.z -= shift.z;
             b.update_slot(entry.chunk.slot_id, entry.chunk.slot_gpu);
+        }
+        for old in &mut sync.pending_despawn {
+            old.slot_gpu.translation_scale.x -= shift.x;
+            old.slot_gpu.translation_scale.y -= shift.y;
+            old.slot_gpu.translation_scale.z -= shift.z;
+            b.update_slot(old.slot_id, old.slot_gpu);
         }
     });
     if let Some(tg) = globals.terrain_globals.as_deref_mut() {
@@ -717,6 +732,11 @@ impl WorldSyncState {
                 if let Some(lv) = light_volume {
                     lv.apply_light_unload(coord);
                 }
+                let lod = LodCoord::l0(coord);
+                if let Some(enclosed) = self.installed.get(&lod).map(|c| c.enclosed_underground) {
+                    let casts_shadow = self.resolve_chunk_casts_shadow(lod, enclosed);
+                    self.sync_installed_chunk_shadow(lod, casts_shadow, commands, arena);
+                }
                 true
             }
             other => {
@@ -740,6 +760,16 @@ impl WorldSyncState {
         }
         let lod = LodCoord::l0(tile.coord);
         let casts_shadow = chunk_casts_shadow(tile.has_skylight);
+        self.sync_installed_chunk_shadow(lod, casts_shadow, commands, arena);
+    }
+
+    fn sync_installed_chunk_shadow(
+        &mut self,
+        lod: LodCoord,
+        casts_shadow: bool,
+        commands: &mut Commands,
+        arena: Option<&SharedTerrainArena>,
+    ) {
         if let Some(chunk) = self.installed.get_mut(&lod)
             && chunk.casts_shadow != casts_shadow
         {
@@ -757,6 +787,9 @@ impl WorldSyncState {
                 chunk.alloc,
                 casts_shadow,
                 true,
+                chunk.slot_gpu.translation_scale.truncate(),
+                chunk.slot_gpu.translation_scale.w,
+                chunk.aabb,
             ));
             if casts_shadow {
                 ent.remove::<NotShadowCaster>();

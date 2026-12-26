@@ -412,7 +412,7 @@ fn empty_geom_evict_gpu_lru_counts_only_when_detailed_profiling_enabled() {
 }
 
 #[test]
-fn render_telemetry_reads_arena_stats_and_counts_non_mesh_batches() {
+fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_counting() {
     use bevy::core_pipeline::core_3d::{Opaque3d, Opaque3dBatchSetKey, Opaque3dBinKey};
     use bevy::pbr::{Shadow, ShadowBatchSetKey, ShadowBinKey};
     use bevy::render::batching::gpu_preprocessing::GpuPreprocessingMode;
@@ -451,11 +451,31 @@ fn render_telemetry_reads_arena_stats_and_counts_non_mesh_batches() {
         a0.gpu_bytes() + a1.gpu_bytes()
     });
 
+    // 模拟 TerrainGpuPools 仅已完成 1 块上传（另 1 块仍在 CPU 待上传队列，不得提前报就绪！）。
+    let gpu_pools = crate::arena::TerrainGpuPools {
+        uploaded_active_slots: 1,
+        uploaded_geom_bytes: 76,
+        uploaded_pool_count: 2,
+        uploaded_capacity_bytes: 1024,
+        uploaded_pending_frees: 3,
+        ..default()
+    };
+    assert!(expected_bytes > 76);
+
+    // 模拟真实 Draw Table：无 MDI 回退时主通道执行 5 次真实 draw_indexed，阴影 12 次。
+    let draw_table = crate::arena_render::TerrainViewDrawTable {
+        main_opaque_calls: 5,
+        shadow_calls: 12,
+        ..default()
+    };
+
     let telemetry = Arc::new(RenderTelemetry::default());
     telemetry.set_bench_inventory_active(true);
 
     let mut render_world = World::new();
-    render_world.insert_resource(arena.clone());
+    render_world.insert_resource(arena);
+    render_world.insert_resource(gpu_pools);
+    render_world.insert_resource(draw_table);
     render_world.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)));
     let mut extracted_meshes = ExtractedTerrainMeshes::default();
     extracted_meshes.collect_inventory = true;
@@ -464,11 +484,12 @@ fn render_telemetry_reads_arena_stats_and_counts_non_mesh_batches() {
     render_world.insert_resource(extracted_meshes);
     render_world.init_resource::<RenderCpuFrameTimer>();
 
-    // 向主不透明与阴影相位插入 NonMesh 代理项，验证批次数口径包含 NonMesh。
+    // 相位内同时放入地形 NonMesh 代理项（不得重复计数！）与一个非地形 NonMesh 项（必须计入 +1）。
     let rve = RetainedViewEntity::new(Entity::from_raw_u32(1).unwrap().into(), None, 0);
     let mut opaque_phases = ViewBinnedRenderPhases::<Opaque3d>::default();
     opaque_phases.prepare_for_new_frame(rve, GpuPreprocessingMode::None);
-    opaque_phases.get_mut(&rve).unwrap().add(
+    let opaque_phase = opaque_phases.get_mut(&rve).unwrap();
+    opaque_phase.add(
         Opaque3dBatchSetKey {
             pipeline: CachedRenderPipelineId::INVALID,
             draw_function: DrawFunctionId(0),
@@ -489,6 +510,27 @@ fn render_telemetry_reads_arena_stats_and_counts_non_mesh_batches() {
         (
             Entity::from_raw_u32(0x4000_0000).unwrap(),
             MainEntity::from(Entity::from_raw_u32(0x4000_0000).unwrap()),
+        ),
+        InputUniformIndex(0),
+        BinnedRenderPhaseType::NonMesh,
+    );
+    opaque_phase.add(
+        Opaque3dBatchSetKey {
+            pipeline: CachedRenderPipelineId::INVALID,
+            draw_function: DrawFunctionId(1),
+            material_bind_group_index: None,
+            slabs: bevy::render::mesh::allocator::MeshSlabs::default(),
+            lightmap_slab: None,
+        },
+        Opaque3dBinKey {
+            asset_id: bevy::asset::UntypedAssetId::Uuid {
+                type_id: std::any::TypeId::of::<StandardMaterial>(),
+                uuid: bevy::asset::uuid::Uuid::from_u128(2),
+            },
+        },
+        (
+            Entity::from_raw_u32(99).unwrap(),
+            MainEntity::from(Entity::from_raw_u32(99).unwrap()),
         ),
         InputUniformIndex(0),
         BinnedRenderPhaseType::NonMesh,
@@ -539,16 +581,17 @@ fn render_telemetry_reads_arena_stats_and_counts_non_mesh_batches() {
         )
             .chain(),
     );
-    // 启动计时帧以确保 record_render_cpu_end 输出样本。
     mark_render_cpu_start_for_test(&mut render_world);
     sched.run(&mut render_world);
 
     let snap = telemetry.snapshot();
-    assert_eq!(snap.gpu_ready_meshes, 2);
-    assert_eq!(snap.gpu_geom_bytes, expected_bytes);
-    assert_eq!(snap.main_opaque_batches, 1);
+    // 必须上报已上传 GPU 的真实水位（1 块 / 76 B），而非主世界提前入队的 2 块。
+    assert_eq!(snap.gpu_ready_meshes, 1);
+    assert_eq!(snap.gpu_geom_bytes, 76);
+    // 真实批次数 = 地形 draw_table (5) + 非地形 NonMesh (1) = 6，地形代理项不得重复计入。
+    assert_eq!(snap.main_opaque_batches, 6);
     assert_eq!(snap.shadow_views, 4);
-    assert_eq!(snap.shadow_batches, 4);
+    assert_eq!(snap.shadow_batches, 12);
     assert_eq!(snap.metrics_frame_seq, 7);
     assert_eq!(snap.metrics_world_epoch, 3);
 
@@ -557,8 +600,10 @@ fn render_telemetry_reads_arena_stats_and_counts_non_mesh_batches() {
     assert_eq!(n, 1);
     assert_eq!(samples[0].displaced_keys, 0);
     assert_eq!(samples[0].slab_count, 2);
-    assert_eq!(samples[0].extracted_mesh_adds, 2);
-    assert_eq!(samples[0].gpu_geom_bytes, Some(expected_bytes as u64));
+    assert_eq!(samples[0].slabs_bytes, 1024);
+    assert_eq!(samples[0].extracted_mesh_adds, 1);
+    assert_eq!(samples[0].extracted_mesh_removes, 3);
+    assert_eq!(samples[0].gpu_geom_bytes, Some(76));
 }
 
 fn mark_render_cpu_start_for_test(world: &mut World) {
