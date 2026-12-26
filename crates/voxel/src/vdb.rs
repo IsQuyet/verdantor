@@ -787,8 +787,12 @@ impl MidNode {
                 let page_summary = RegionSummary::from_chunk(&owned, emissive);
                 let stored = if was_child {
                     let rank = bit_rank(self.child_mask, slot);
-                    // 若无外部快照共享则原地覆盖零 Arc 分配；若已有快照持有则自动 COW 隔离。
-                    *Arc::make_mut(&mut self.children[rank]) = owned;
+                    // 若唯一持有则原地覆盖零 Arc 分配；若已有外部快照共享则直接替换新 Arc，不克隆旧值。
+                    if let Some(slot_mut) = Arc::get_mut(&mut self.children[rank]) {
+                        *slot_mut = owned;
+                    } else {
+                        self.children[rank] = Arc::new(owned);
+                    }
                     self.child_summaries[rank] = page_summary;
                     Arc::clone(&self.children[rank])
                 } else {
@@ -883,11 +887,7 @@ impl MidNode {
         self.recompute_summary(emissive);
     }
 
-    fn accumulate_memory(
-        &self,
-        out: &mut MemoryBreakdown,
-        seen_pages: &mut HashSet<*const ChunkData>,
-    ) {
+    fn accumulate_memory(&self, out: &mut MemoryBreakdown, seen_ptrs: &mut HashSet<usize>) {
         out.mid_nodes += 1;
         out.internal_node_bytes += Self::OWNER_BYTES
             + self.uniform_tiles.capacity() * size_of::<VoxelSample>()
@@ -896,8 +896,8 @@ impl MidNode {
         out.uniform_tiles += self.uniform_tiles.len();
         out.mixed_pages += self.children.len();
         for page in &self.children {
-            if seen_pages.insert(Arc::as_ptr(page)) {
-                let pb = page.memory_breakdown();
+            if seen_ptrs.insert(Arc::as_ptr(page) as usize) {
+                let pb = page.memory_breakdown_dedup(seen_ptrs);
                 out.page_header_bytes += Self::LEAF_ARC_OWNER_BYTES + pb.header_bytes;
                 out.brick_payload_bytes += pb.brick_payload_bytes;
                 out.shared_bricks += pb.shared_bricks;
@@ -1044,18 +1044,14 @@ impl SuperNode {
         self.recompute_summary(emissive);
     }
 
-    fn accumulate_memory(
-        &self,
-        out: &mut MemoryBreakdown,
-        seen_pages: &mut HashSet<*const ChunkData>,
-    ) {
+    fn accumulate_memory(&self, out: &mut MemoryBreakdown, seen_ptrs: &mut HashSet<usize>) {
         out.super_nodes += 1;
         out.internal_node_bytes += Self::OWNER_BYTES
             + self.uniform_tiles.capacity() * size_of::<VoxelSample>()
             + self.children.capacity() * size_of::<Arc<MidNode>>();
         out.uniform_tiles += self.uniform_tiles.len();
         for mid in &self.children {
-            mid.accumulate_memory(out, seen_pages);
+            mid.accumulate_memory(out, seen_ptrs);
         }
     }
 }
@@ -1168,12 +1164,12 @@ impl VdbVolume {
             root_map_bytes: hashmap_heap_bytes::<[i64; 3], RootEntry>(self.roots.capacity()),
             ..MemoryBreakdown::default()
         };
-        let mut seen_pages = HashSet::new();
+        let mut seen_ptrs = HashSet::new();
         for entry in self.roots.values() {
             match entry {
                 RootEntry::Uniform(_) => out.uniform_tiles += 1,
                 RootEntry::Branch(super_node) => {
-                    super_node.accumulate_memory(&mut out, &mut seen_pages);
+                    super_node.accumulate_memory(&mut out, &mut seen_ptrs);
                 }
             }
         }
@@ -1829,12 +1825,11 @@ impl VdbVolume {
                 SuperSlot::Uniform(v) => v,
                 SuperSlot::Mid(_) => unreachable!(),
             };
-            let mut mid_arc = Arc::new(MidNode::uniform(bg, emissive));
-            let (mid_folded, stored_arc) =
-                Arc::make_mut(&mut mid_arc).set_slot_write(leaf_slot, page, emissive);
+            let mut mid_node = MidNode::uniform(bg, emissive);
+            let (mid_folded, stored_arc) = mid_node.set_slot_write(leaf_slot, page, emissive);
             let replacement = match mid_folded {
                 Some(uni) => Err(uni),
-                None => Ok(mid_arc),
+                None => Ok(Arc::new(mid_node)),
             };
             let super_folded = super_mut.set_mid_slot(mid_slot, replacement, emissive);
             if let Some(root_uni) = super_folded {
@@ -2966,30 +2961,113 @@ mod tests {
         assert_eq!(snap_before_edit.get(idx0), block_a);
         assert_eq!(snap_before_edit.get(idx1), VoxelSample::AIR);
 
-        let (u_cow, staged) = vol.commit_edits_with_fallback(&[(p1, block_b)], |_| None);
-        assert_eq!(staged.len(), 1);
-        let live_after_edit = vol.get_chunk_arc(cc).unwrap();
-        assert!(Arc::ptr_eq(&staged[0].1, &live_after_edit));
-        assert!(!Arc::ptr_eq(&snap_before_edit, &live_after_edit));
-        assert_eq!(snap_before_edit.get(idx1), VoxelSample::AIR);
-        assert_eq!(live_after_edit.get(idx1), block_b);
-
-        let snap_before_undo = Arc::clone(&live_after_edit);
-        let undo_staged = vol
-            .apply_undo_with_fallback(u_cow, |_| None)
-            .expect("无冲突 COW 撤销必须成功");
-        assert_eq!(undo_staged.len(), 1);
-        let live_after_undo = vol.get_chunk_arc(cc).unwrap();
-        assert!(Arc::ptr_eq(&undo_staged[0].1, &live_after_undo));
-        assert!(!Arc::ptr_eq(&snap_before_undo, &live_after_undo));
-        assert_eq!(snap_before_undo.get(idx1), block_b);
-        assert_eq!(live_after_undo.get(idx1), VoxelSample::AIR);
+        let snap_before_undo = {
+            let (u_cow_res, live) = {
+                let (u_cow, staged) = vol.commit_edits_with_fallback(&[(p1, block_b)], |_| None);
+                assert_eq!(staged.len(), 1);
+                assert_eq!(Arc::strong_count(&snap_before_edit), 1);
+                let live_after_edit = vol.get_chunk_arc(cc).unwrap();
+                assert!(Arc::ptr_eq(&staged[0].1, &live_after_edit));
+                assert!(!Arc::ptr_eq(&snap_before_edit, &live_after_edit));
+                assert_eq!(snap_before_edit.get(idx1), VoxelSample::AIR);
+                assert_eq!(live_after_edit.get(idx1), block_b);
+                (u_cow, live_after_edit)
+            };
+            let undo_staged = vol
+                .apply_undo_with_fallback(u_cow_res, |_| None)
+                .expect("无冲突 COW 撤销必须成功");
+            assert_eq!(undo_staged.len(), 1);
+            assert_eq!(Arc::strong_count(&live), 1);
+            let live_after_undo = vol.get_chunk_arc(cc).unwrap();
+            assert!(Arc::ptr_eq(&undo_staged[0].1, &live_after_undo));
+            assert!(!Arc::ptr_eq(&live, &live_after_undo));
+            assert_eq!(live.get(idx1), block_b);
+            assert_eq!(live_after_undo.get(idx1), VoxelSample::AIR);
+            live_after_undo
+        };
 
         // 3. 折叠回全空后旧快照仍保持不可变完整。
-        let snap_before_fold = Arc::clone(&live_after_undo);
         let _ = vol.commit_edits(&[(p0, VoxelSample::AIR)]);
         assert!(vol.get_chunk_arc(cc).is_none());
         assert_eq!(vol.memory_breakdown().mixed_pages, 0);
-        assert_eq!(snap_before_fold.get(idx0), block_a);
+        assert_eq!(snap_before_undo.get(idx0), block_a);
+    }
+
+    #[test]
+    fn memory_breakdown_dedups_shared_columns_and_bricks_after_liquid_cow_fork() {
+        let base_chunk = Arc::new(ChunkData::from_fn(|idx| {
+            let [x, y, z] = idx.coords();
+            if y < 8 {
+                VoxelSample {
+                    natural: NaturalSample::saturated(NaturalId(3)),
+                    block: BlockId(0),
+                    liquid: LiquidId(0),
+                }
+            } else if y == 8 && (x + z) % 2 == 0 {
+                VoxelSample {
+                    natural: NaturalSample::new(NaturalId(1), 96).unwrap(),
+                    block: BlockId(2),
+                    liquid: LiquidId(0),
+                }
+            } else {
+                VoxelSample::AIR
+            }
+        }));
+        let c0 = ChunkCoord::new(0, 0, 0);
+        let c1 = ChunkCoord::new(1, 0, 0);
+
+        let mut vol = VdbVolume::new(EmissiveRules::NONE);
+        vol.set_chunk_arc(c0, Arc::clone(&base_chunk));
+        vol.set_chunk_arc(c1, Arc::clone(&base_chunk));
+        let mem_before = vol.memory_breakdown();
+        assert_eq!(mem_before.mixed_pages, 2);
+
+        // 仅修改 c1 的单个液体体素，触发列级 COW 分叉（natural 与 block 列及其 Brick 仍与 c0 共享）。
+        let liq_sample = VoxelSample {
+            natural: NaturalSample::AIR,
+            block: BlockId(0),
+            liquid: LiquidId(1),
+        };
+        let liq_voxel = WorldVoxel::new(33, 12, 3);
+        let (undo, staged) = vol.commit_edits_with_fallback(&[(liq_voxel, liq_sample)], |_| None);
+        assert_eq!(staged.len(), 1);
+
+        let c0_arc = vol.get_chunk_arc(c0).unwrap();
+        let c1_arc = vol.get_chunk_arc(c1).unwrap();
+        assert!(!Arc::ptr_eq(&c0_arc, &c1_arc));
+        assert!(c0_arc.shares_column(&c1_arc, crate::ColumnKind::Natural));
+        assert!(c0_arc.shares_column(&c1_arc, crate::ColumnKind::Block));
+        assert!(!c0_arc.shares_column(&c1_arc, crate::ColumnKind::Liquid));
+
+        let liquid_only = ChunkData::from_fn(|idx| {
+            if idx.coords() == [1, 12, 3] {
+                liq_sample
+            } else {
+                VoxelSample::AIR
+            }
+        });
+        let liq_pb = liquid_only.memory_breakdown();
+        assert_eq!(liq_pb.shared_bricks, 1);
+
+        let mem_after = vol.memory_breakdown();
+        assert_eq!(mem_after.mixed_pages, 2);
+        assert_eq!(mem_after.shared_bricks, mem_before.shared_bricks + 1);
+        assert_eq!(
+            mem_after.brick_payload_bytes,
+            mem_before.brick_payload_bytes + liq_pb.brick_payload_bytes
+        );
+        assert_eq!(
+            mem_after.page_header_bytes,
+            mem_before.page_header_bytes + MidNode::LEAF_ARC_OWNER_BYTES + liq_pb.header_bytes
+        );
+
+        // 撤销液体编辑并恢复到 c0 相同页后，不再保留额外液体列开销。
+        let _ = vol.apply_undo_with_fallback(undo, |_| None).unwrap();
+        let mem_reverted = vol.memory_breakdown();
+        assert_eq!(mem_reverted.shared_bricks, mem_before.shared_bricks);
+        assert_eq!(
+            mem_reverted.brick_payload_bytes,
+            mem_before.brick_payload_bytes
+        );
     }
 }

@@ -1,4 +1,4 @@
-use std::{io, mem::size_of, sync::Arc};
+use std::{collections::HashSet, io, mem::size_of, sync::Arc};
 
 use crate::{
     BRICK_EDGE, BRICK_VOLUME, BlockId, BrickIndex, BrickView, BrickVoxel, CHUNK_EDGE_USIZE,
@@ -305,14 +305,27 @@ impl ChunkData {
 
     #[must_use]
     pub fn memory_breakdown(&self) -> PageMemoryBreakdown {
+        let mut seen_ptrs = HashSet::new();
+        self.memory_breakdown_dedup(&mut seen_ptrs)
+    }
+
+    pub(crate) fn memory_breakdown_dedup(
+        &self,
+        seen_ptrs: &mut HashSet<usize>,
+    ) -> PageMemoryBreakdown {
         match &self.payload {
             Payload::Uniform(_) => PageMemoryBreakdown::default(),
             Payload::Mixed(chunk) => {
-                let (nd, nb, ns) = chunk.columns.natural.memory_breakdown();
-                let (bd, bb, bs) = chunk.columns.block.memory_breakdown();
-                let (ld, lb, ls) = chunk.columns.liquid.memory_breakdown();
+                let header_owner = if seen_ptrs.insert(Arc::as_ptr(chunk) as usize) {
+                    Self::MIXED_OWNER_BYTES
+                } else {
+                    0
+                };
+                let (nd, nb, ns) = chunk.columns.natural.memory_breakdown_dedup(seen_ptrs);
+                let (bd, bb, bs) = chunk.columns.block.memory_breakdown_dedup(seen_ptrs);
+                let (ld, lb, ls) = chunk.columns.liquid.memory_breakdown_dedup(seen_ptrs);
                 PageMemoryBreakdown {
-                    header_bytes: Self::MIXED_OWNER_BYTES + nd + bd + ld,
+                    header_bytes: header_owner + nd + bd + ld,
                     brick_payload_bytes: nb + bb + lb,
                     shared_bricks: ns + bs + ls,
                 }

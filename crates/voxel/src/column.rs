@@ -1,4 +1,4 @@
-use std::{io, mem::size_of, sync::Arc};
+use std::{collections::HashSet, io, mem::size_of, sync::Arc};
 
 use crate::{
     BRICK_VOLUME, BRICKS_PER_CHUNK, BrickIndex, BrickVoxel, NaturalBrick, NaturalSample,
@@ -452,24 +452,36 @@ impl<B: Brick> Column<B> {
         (bricks, count)
     }
 
-    pub(crate) fn memory_breakdown(&self) -> (usize, usize, usize) {
+    pub(crate) fn memory_breakdown_dedup(
+        &self,
+        seen_ptrs: &mut HashSet<usize>,
+    ) -> (usize, usize, usize) {
         match &self.slots {
             None => (0, 0, 0),
             Some(slots) => {
+                if !seen_ptrs.insert(Arc::as_ptr(slots) as usize) {
+                    return (0, 0, 0);
+                }
                 let dir_bytes =
                     Self::DIRECTORY_OWNER_BYTES + slots.capacity() * size_of::<Slot<B>>();
                 let mut brick_bytes = 0;
                 let mut shared_bricks = 0;
                 for slot in slots.iter() {
-                    let b = slot.heap_bytes();
-                    if b > 0 {
-                        brick_bytes += b;
+                    if let Slot::Shared(brick) = slot
+                        && seen_ptrs.insert(Arc::as_ptr(brick) as usize)
+                    {
+                        brick_bytes += slot.heap_bytes();
                         shared_bricks += 1;
                     }
                 }
                 (dir_bytes, brick_bytes, shared_bricks)
             }
         }
+    }
+
+    pub(crate) fn memory_breakdown(&self) -> (usize, usize, usize) {
+        let mut seen_ptrs = HashSet::new();
+        self.memory_breakdown_dedup(&mut seen_ptrs)
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
