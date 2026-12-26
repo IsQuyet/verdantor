@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -91,7 +91,7 @@ impl RollingLogWriter {
         Ok(Self {
             inner: Arc::new(Mutex::new(RollingLogState {
                 latest_path,
-                writer: Some(BufWriter::new(file)),
+                writer: Some(BufWriter::new(Box::new(file))),
                 written_bytes: 0,
                 max_bytes,
                 stopped: false,
@@ -154,7 +154,7 @@ impl Write for RollingEventGuard<'_> {
 
 struct RollingLogState {
     latest_path: PathBuf,
-    writer: Option<BufWriter<File>>,
+    writer: Option<BufWriter<Box<dyn Write + Send>>>,
     written_bytes: u64,
     max_bytes: u64,
     stopped: bool,
@@ -191,8 +191,16 @@ impl RollingLogState {
             self.stopped = true;
             return Ok(());
         };
-        let remaining = self.max_bytes.saturating_sub(self.written_bytes);
-        if (buf.len() as u64) <= remaining {
+        let notice_len = LIMIT_REACHED_NOTICE.len() as u64;
+        let has_notice_room = self.max_bytes >= notice_len;
+        let body_cap = if has_notice_room {
+            self.max_bytes - notice_len
+        } else {
+            self.max_bytes
+        };
+
+        let remaining_body = body_cap.saturating_sub(self.written_bytes);
+        if (buf.len() as u64) <= remaining_body {
             writer.write_all(buf)?;
             self.written_bytes += buf.len() as u64;
             if flush_now {
@@ -201,31 +209,29 @@ impl RollingLogState {
             return Ok(());
         }
 
-        let rem = usize::try_from(remaining).unwrap_or(usize::MAX);
-        let write_notice = rem >= LIMIT_REACHED_NOTICE.len();
-        let prefix_budget = if write_notice {
-            rem - LIMIT_REACHED_NOTICE.len()
-        } else {
-            rem
-        };
-        let prefix = truncate_utf8_prefix(buf, prefix_budget);
+        let rem = usize::try_from(remaining_body).unwrap_or(usize::MAX);
+        let prefix = truncate_utf8_prefix(buf, rem);
         if !prefix.is_empty() {
             writer.write_all(prefix)?;
+            self.written_bytes += prefix.len() as u64;
         }
-        if write_notice {
+        if has_notice_room {
             writer.write_all(LIMIT_REACHED_NOTICE)?;
+            self.written_bytes += notice_len;
         }
-        self.written_bytes +=
-            (prefix.len() + usize::from(write_notice) * LIMIT_REACHED_NOTICE.len()) as u64;
 
         writer.flush()?;
-        self.writer = None;
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.into_parts();
+        }
         self.stopped = true;
         Ok(())
     }
 
     fn fail_and_stop(&mut self, err: &io::Error) {
-        self.writer = None;
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.into_parts();
+        }
         self.stopped = true;
         let _ = writeln!(
             io::stderr(),
@@ -279,8 +285,11 @@ fn rotate_on_startup(logs_dir: &Path, latest_path: &Path) -> Result<(), String> 
     if ensure_regular_file_if_exists(latest_path)?.is_none_or(|len| len == 0) {
         return Ok(());
     }
+    for index in 1..=MAX_BACKUP_FILES {
+        ensure_regular_file_if_exists(&backup_file_path(logs_dir, index))?;
+    }
     let oldest = backup_file_path(logs_dir, MAX_BACKUP_FILES);
-    if ensure_regular_file_if_exists(&oldest)?.is_some() {
+    if fs::symlink_metadata(&oldest).is_ok() {
         fs::remove_file(&oldest)
             .map_err(|e| format!("删除最旧备份日志 '{}' 失败: {e}", oldest.display()))?;
     }
@@ -523,17 +532,66 @@ mod tests {
         assert!(writer.inner.lock().unwrap().stopped);
         assert!(writer.inner.lock().unwrap().writer.is_none());
 
-        // 另测运行期 I/O 失败：立即释放句柄并置 stopped=true，后续写入静默降级不重开。
+        // 另测正文预算恰满与仅余 1 字节时，下一条超额仍完整写出截断尾注且总字节 <= max_bytes。
+        for prefill in [10_usize, 9_usize] {
+            let edge_logs = temp.0.join(format!("edge_cap_{prefill}"));
+            let edge_max = LIMIT_REACHED_NOTICE.len() as u64 + 10;
+            let edge_writer = RollingLogWriter::open(&edge_logs, edge_max).unwrap();
+            edge_writer
+                .make_writer()
+                .write_all(&vec![b'a'; prefill])
+                .unwrap();
+            edge_writer.make_writer().write_all(b"overflow\n").unwrap();
+            let text = fs::read_to_string(edge_logs.join(ACTIVE_LOG_FILE_NAME)).unwrap();
+            assert!(text.ends_with(std::str::from_utf8(LIMIT_REACHED_NOTICE).unwrap()));
+            assert_eq!(text.len() as u64, edge_max);
+        }
+
+        // 另测运行期 I/O 失败：立即丢弃缓冲并置 stopped=true，绝不经 Drop 二次写盘或重开。
         let logs_err = temp.0.join("io_err_logs");
         let writer_err = RollingLogWriter::open(&logs_err, MAX_SESSION_LOG_BYTES).unwrap();
         let ro_path = temp.0.join("readonly_sink.log");
         fs::write(&ro_path, b"seed").unwrap();
-        let ro_file = File::open(&ro_path).unwrap();
-        writer_err.inner.lock().unwrap().writer = Some(BufWriter::new(ro_file));
+        let ro_file = fs::File::open(&ro_path).unwrap();
+        writer_err.inner.lock().unwrap().writer = Some(BufWriter::new(Box::new(ro_file)));
         assert!(writer_err.make_writer().write_all(b"fail flush\n").is_err());
         assert!(writer_err.inner.lock().unwrap().stopped);
         assert!(writer_err.inner.lock().unwrap().writer.is_none());
         assert!(writer_err.make_writer().write_all(b"ignored\n").is_ok());
+
+        // 统计底层 write 调用次数：先缓冲一条不刷盘的日志，再在下次刷盘失败时验证 into_parts 阻止 Drop 二次 write。
+        struct CountingFailWriter(Arc<std::sync::atomic::AtomicUsize>);
+        impl Write for CountingFailWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::other("simulated failure"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let write_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_writer =
+            RollingLogWriter::open(&temp.0.join("count_err_logs"), MAX_SESSION_LOG_BYTES).unwrap();
+        count_writer.inner.lock().unwrap().writer = Some(BufWriter::new(Box::new(
+            CountingFailWriter(Arc::clone(&write_calls)),
+        )));
+        {
+            let mut st = count_writer.inner.lock().unwrap();
+            st.write_bytes(b"buffered debug\n", false).unwrap();
+        }
+        assert_eq!(write_calls.load(Ordering::Relaxed), 0);
+        assert!(
+            count_writer
+                .make_writer()
+                .write_all(b"trigger error\n")
+                .is_err()
+        );
+        assert_eq!(
+            write_calls.load(Ordering::Relaxed),
+            1,
+            "BufWriter::into_parts 必须丢弃未刷缓冲，防止 Drop 触发二次 write"
+        );
     }
 
     #[test]
@@ -553,7 +611,7 @@ mod tests {
         fs::create_dir_all(logs2.join(ACTIVE_LOG_FILE_NAME)).unwrap();
         assert!(RollingLogWriter::open(&logs2, MAX_SESSION_LOG_BYTES).is_err());
 
-        // 3. 备份槽位 verdantor.5.log 被目录占位 -> 拒绝删除/覆盖非普通文件。
+        // 3. 备份槽位 verdantor.5.log 或任意中间槽位 (.1) 被目录占位 -> 预检即失败，绝不误删 .5 或顺移 .2..=.4。
         let logs3 = temp.0.join("case3_logs");
         fs::create_dir_all(&logs3).unwrap();
         fs::write(logs3.join(ACTIVE_LOG_FILE_NAME), b"non-empty").unwrap();
@@ -564,6 +622,25 @@ mod tests {
             fs::read(logs3.join(ACTIVE_LOG_FILE_NAME)).unwrap(),
             b"non-empty"
         );
+
+        let logs3b = temp.0.join("case3b_logs");
+        fs::create_dir_all(&logs3b).unwrap();
+        fs::write(logs3b.join(ACTIVE_LOG_FILE_NAME), b"current-session").unwrap();
+        fs::create_dir_all(backup_file_path(&logs3b, 1)).unwrap();
+        for idx in 2..=MAX_BACKUP_FILES {
+            fs::write(backup_file_path(&logs3b, idx), format!("backup-{idx}")).unwrap();
+        }
+        assert!(RollingLogWriter::open(&logs3b, MAX_SESSION_LOG_BYTES).is_err());
+        assert_eq!(
+            fs::read(logs3b.join(ACTIVE_LOG_FILE_NAME)).unwrap(),
+            b"current-session"
+        );
+        for idx in 2..=MAX_BACKUP_FILES {
+            assert_eq!(
+                fs::read_to_string(backup_file_path(&logs3b, idx)).unwrap(),
+                format!("backup-{idx}")
+            );
+        }
 
         // 4. Unix 下 latest.log 为符号链接 -> 拒绝改名/覆写与跟随。
         #[cfg(unix)]
