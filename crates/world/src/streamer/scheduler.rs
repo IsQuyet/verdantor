@@ -5,17 +5,18 @@ mod l0_residency;
 mod view;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
+use rayon::prelude::*;
 use voxel::ChunkCoord;
 
 use super::{
     DEFAULT_INTERACTIVE_LIGHT_BUDGET, INTERACTIVE_GEN_LIMIT_THRESHOLD, LIGHT_MICRO_BATCH_SEEDS,
     WorldEvent, WorldStreamer, transition::TransitionAction, world_distance_sq,
 };
-use crate::lod::LodCoord;
+use crate::{lighting::ChunkLightSummary, lod::LodCoord};
 
 /// 粗节点 `TransitionSpec` 依赖半径（同层曼哈顿距离 `<= 2`）的全部 25 个偏移量。
 const MANHATTAN_2_OFFSETS: [[i64; 3]; 25] = [
@@ -46,135 +47,314 @@ const MANHATTAN_2_OFFSETS: [[i64; 3]; 25] = [
     [0, 1, 1],
 ];
 
-/// 粗尺度（`L1..=L4`）待构网双队列（消除远景粗化饥饿与 O(N) 线性去重）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoarsenEntry {
+    level: u8,
+    dist2: i128,
+    lod: LodCoord,
+}
+
+impl Ord for CoarsenEntry {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.level
+            .cmp(&other.level)
+            .then_with(|| other.dist2.cmp(&self.dist2))
+    }
+}
+
+impl PartialOrd for CoarsenEntry {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegularEntry {
+    dist2: i128,
+    lod: LodCoord,
+}
+
+impl Ord for RegularEntry {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.dist2.cmp(&self.dist2)
+    }
+}
+
+impl PartialOrd for RegularEntry {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[inline]
+fn coarsen_coord(entry: &CoarsenEntry) -> LodCoord {
+    entry.lod
+}
+
+#[inline]
+fn regular_coord(entry: &RegularEntry) -> LodCoord {
+    entry.lod
+}
+
+fn heap_sift_up<T: Ord>(
+    heap: &mut [T],
+    pos: &mut HashMap<LodCoord, (bool, usize)>,
+    is_coarsen: bool,
+    mut idx: usize,
+    coord_of: fn(&T) -> LodCoord,
+) -> bool {
+    let mut moved = false;
+    while idx > 0 {
+        let parent = (idx - 1) >> 1;
+        if heap[idx] > heap[parent] {
+            heap.swap(idx, parent);
+            pos.insert(coord_of(&heap[idx]), (is_coarsen, idx));
+            idx = parent;
+            moved = true;
+        } else {
+            break;
+        }
+    }
+    pos.insert(coord_of(&heap[idx]), (is_coarsen, idx));
+    moved
+}
+
+fn heap_sift_down<T: Ord>(
+    heap: &mut [T],
+    pos: &mut HashMap<LodCoord, (bool, usize)>,
+    is_coarsen: bool,
+    mut idx: usize,
+    coord_of: fn(&T) -> LodCoord,
+) {
+    let len = heap.len();
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let best = if right < len && heap[right] > heap[left] {
+            right
+        } else {
+            left
+        };
+        if heap[best] > heap[idx] {
+            heap.swap(idx, best);
+            pos.insert(coord_of(&heap[idx]), (is_coarsen, idx));
+            idx = best;
+        } else {
+            break;
+        }
+    }
+    pos.insert(coord_of(&heap[idx]), (is_coarsen, idx));
+}
+
+fn heapify<T: Ord>(
+    heap: &mut [T],
+    pos: &mut HashMap<LodCoord, (bool, usize)>,
+    is_coarsen: bool,
+    coord_of: fn(&T) -> LodCoord,
+) {
+    for (i, item) in heap.iter().enumerate() {
+        pos.insert(coord_of(item), (is_coarsen, i));
+    }
+    if heap.len() > 1 {
+        for i in (0..heap.len() / 2).rev() {
+            heap_sift_down(heap, pos, is_coarsen, i, coord_of);
+        }
+    }
+}
+
+fn heap_pop<T: Ord>(
+    heap: &mut Vec<T>,
+    pos: &mut HashMap<LodCoord, (bool, usize)>,
+    is_coarsen: bool,
+    coord_of: fn(&T) -> LodCoord,
+) -> Option<LodCoord> {
+    if heap.is_empty() {
+        return None;
+    }
+    let root = heap.swap_remove(0);
+    let coord = coord_of(&root);
+    pos.remove(&coord);
+    if !heap.is_empty() {
+        heap_sift_down(heap, pos, is_coarsen, 0, coord_of);
+    }
+    Some(coord)
+}
+
+fn heap_remove_at<T: Ord>(
+    heap: &mut Vec<T>,
+    pos: &mut HashMap<LodCoord, (bool, usize)>,
+    is_coarsen: bool,
+    idx: usize,
+    coord_of: fn(&T) -> LodCoord,
+) {
+    let _ = heap.swap_remove(idx);
+    if idx < heap.len() {
+        let moved_up = heap_sift_up(heap, pos, is_coarsen, idx, coord_of);
+        if !moved_up {
+            heap_sift_down(heap, pos, is_coarsen, idx, coord_of);
+        }
+    }
+}
+
+/// 粗尺度（`L1..=L4`）待构网双索引二叉堆（消除远景粗化饥饿与每帧全表重排）。
 ///
 /// - `coarsen`：承载解除 `stale_delivered` 细块滞留的粗化替换及其阻滞 `UpdateSpec` 邻块，
-///   按 `(level ASC, Reverse(dist2))` 排列，使 `pop()` 优先派发高收益远景粗化（L4 → L3 → L2 → L1）；
-/// - `regular`：承载细化、编辑刷新与新进入视窗的远景任务，按 `Reverse(dist2)` 排列保持近景优先；
-/// - `set`：O(1) 成员去重索引。
+///   最大堆按 `(level ASC, Reverse(dist2))` 排序，使堆顶优先派发高收益远景粗化（L4 → L3 → L2 → L1）；
+/// - `regular`：承载细化、编辑刷新与新进入视窗的远景任务，最大堆按 `Reverse(dist2)` 保持近景优先；
+/// - `pos`：O(1) 成员去重与堆内位置索引 `(is_coarsen, index)`，支持 O(log N) 任意节点删除。
 #[derive(Default, Clone)]
 pub(super) struct PendingLodQueue {
-    coarsen: Vec<(u8, i128, LodCoord)>,
-    regular: Vec<(i128, LodCoord)>,
-    set: HashSet<LodCoord>,
+    coarsen: Vec<CoarsenEntry>,
+    regular: Vec<RegularEntry>,
+    pos: HashMap<LodCoord, (bool, usize)>,
 }
 
 impl PendingLodQueue {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.set.is_empty()
+        self.pos.is_empty()
     }
 
     #[inline]
     pub(super) fn len(&self) -> usize {
-        self.set.len()
+        self.pos.len()
     }
 
     #[inline]
     pub(super) fn contains(&self, lod: LodCoord) -> bool {
-        self.set.contains(&lod)
+        self.pos.contains_key(&lod)
     }
 
     pub(super) fn clear(&mut self) {
         self.coarsen.clear();
         self.regular.clear();
-        self.set.clear();
+        self.pos.clear();
     }
 
     pub(super) fn push_coarsen(&mut self, level: u8, dist2: i128, lod: LodCoord) -> bool {
-        if !self.set.insert(lod) {
+        if self.pos.contains_key(&lod) {
             return false;
         }
-        self.coarsen.push((level, dist2, lod));
+        let idx = self.coarsen.len();
+        self.coarsen.push(CoarsenEntry { level, dist2, lod });
+        heap_sift_up(&mut self.coarsen, &mut self.pos, true, idx, coarsen_coord);
         true
     }
 
     pub(super) fn push_regular(&mut self, dist2: i128, lod: LodCoord) -> bool {
-        if !self.set.insert(lod) {
+        if self.pos.contains_key(&lod) {
             return false;
         }
-        self.regular.push((dist2, lod));
+        let idx = self.regular.len();
+        self.regular.push(RegularEntry { dist2, lod });
+        heap_sift_up(&mut self.regular, &mut self.pos, false, idx, regular_coord);
+        true
+    }
+
+    pub(super) fn remove(&mut self, lod: LodCoord) -> bool {
+        let Some((is_coarsen, idx)) = self.pos.remove(&lod) else {
+            return false;
+        };
+        if is_coarsen {
+            heap_remove_at(&mut self.coarsen, &mut self.pos, true, idx, coarsen_coord);
+        } else {
+            heap_remove_at(&mut self.regular, &mut self.pos, false, idx, regular_coord);
+        }
         true
     }
 
     pub(super) fn pop_fair(&mut self, prefer_coarsen: bool) -> Option<LodCoord> {
-        let coord = if prefer_coarsen {
-            self.coarsen
-                .pop()
-                .map(|(_, _, c)| c)
-                .or_else(|| self.regular.pop().map(|(_, c)| c))
+        if prefer_coarsen {
+            heap_pop(&mut self.coarsen, &mut self.pos, true, coarsen_coord)
+                .or_else(|| heap_pop(&mut self.regular, &mut self.pos, false, regular_coord))
         } else {
-            self.regular
-                .pop()
-                .map(|(_, c)| c)
-                .or_else(|| self.coarsen.pop().map(|(_, _, c)| c))
-        }?;
-        self.set.remove(&coord);
-        Some(coord)
-    }
-
-    pub(super) fn sort_coarsen(&mut self) {
-        self.coarsen
-            .sort_unstable_by_key(|&(lvl, dist2, _)| (lvl, std::cmp::Reverse(dist2)));
-    }
-
-    pub(super) fn sort_regular(&mut self) {
-        self.regular
-            .sort_unstable_by_key(|&(dist2, _)| std::cmp::Reverse(dist2));
+            heap_pop(&mut self.regular, &mut self.pos, false, regular_coord)
+                .or_else(|| heap_pop(&mut self.coarsen, &mut self.pos, true, coarsen_coord))
+        }
     }
 
     pub(super) fn sort_all(&mut self) {
-        self.sort_coarsen();
-        self.sort_regular();
+        heapify(&mut self.coarsen, &mut self.pos, true, coarsen_coord);
+        heapify(&mut self.regular, &mut self.pos, false, regular_coord);
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(LodCoord) -> bool) {
-        let set = &mut self.set;
-        self.coarsen.retain(|&(_, _, lod)| {
-            if keep(lod) {
+        let pos = &mut self.pos;
+        let mut coarsen_changed = false;
+        self.coarsen.retain(|entry| {
+            if keep(entry.lod) {
                 true
             } else {
-                set.remove(&lod);
+                pos.remove(&entry.lod);
+                coarsen_changed = true;
                 false
             }
         });
-        self.regular.retain(|&(_, lod)| {
-            if keep(lod) {
+        let mut regular_changed = false;
+        self.regular.retain(|entry| {
+            if keep(entry.lod) {
                 true
             } else {
-                set.remove(&lod);
+                pos.remove(&entry.lod);
+                regular_changed = true;
                 false
             }
         });
+        if coarsen_changed {
+            heapify(&mut self.coarsen, &mut self.pos, true, coarsen_coord);
+        }
+        if regular_changed {
+            heapify(&mut self.regular, &mut self.pos, false, regular_coord);
+        }
     }
 
     pub(super) fn reclassify_and_sort(
         &mut self,
         mut classify: impl FnMut(LodCoord) -> (Option<u8>, i128),
     ) {
-        if self.set.is_empty() {
+        if self.pos.is_empty() {
             return;
         }
         let mut prev_coarsen = std::mem::take(&mut self.coarsen);
         let mut prev_regular = std::mem::take(&mut self.regular);
-        for (_, _, lod) in prev_coarsen.drain(..) {
-            let (coarsen_lvl, dist2) = classify(lod);
-            if let Some(lvl) = coarsen_lvl {
-                self.coarsen.push((lvl, dist2, lod));
+        for entry in prev_coarsen.drain(..) {
+            let (coarsen_lvl, dist2) = classify(entry.lod);
+            if let Some(level) = coarsen_lvl {
+                self.coarsen.push(CoarsenEntry {
+                    level,
+                    dist2,
+                    lod: entry.lod,
+                });
             } else {
-                self.regular.push((dist2, lod));
+                self.regular.push(RegularEntry {
+                    dist2,
+                    lod: entry.lod,
+                });
             }
         }
-        for (_, lod) in prev_regular.drain(..) {
-            let (coarsen_lvl, dist2) = classify(lod);
-            if let Some(lvl) = coarsen_lvl {
-                self.coarsen.push((lvl, dist2, lod));
+        for entry in prev_regular.drain(..) {
+            let (coarsen_lvl, dist2) = classify(entry.lod);
+            if let Some(level) = coarsen_lvl {
+                self.coarsen.push(CoarsenEntry {
+                    level,
+                    dist2,
+                    lod: entry.lod,
+                });
             } else {
-                self.regular.push((dist2, lod));
+                self.regular.push(RegularEntry {
+                    dist2,
+                    lod: entry.lod,
+                });
             }
         }
-        self.sort_coarsen();
-        self.sort_regular();
+        self.sort_all();
     }
 
     #[cfg(test)]
@@ -191,17 +371,38 @@ impl PendingLodQueue {
     pub(super) fn assert_consistent(&self) {
         assert_eq!(
             self.coarsen.len() + self.regular.len(),
-            self.set.len(),
-            "PendingLodQueue 队列长度与去重集合必须一致"
+            self.pos.len(),
+            "PendingLodQueue 队列长度与索引集合必须一致"
         );
-        let mut seen = HashSet::with_capacity(self.set.len());
-        for &(_, _, c) in &self.coarsen {
-            assert!(self.set.contains(&c), "coarsen 成员 {c:?} 缺失于 set");
-            assert!(seen.insert(c), "PendingLodQueue 存在重复成员 {c:?}");
+        for (i, entry) in self.coarsen.iter().enumerate() {
+            assert_eq!(
+                self.pos.get(&entry.lod).copied(),
+                Some((true, i)),
+                "coarsen 成员 {:?} 索引不一致",
+                entry.lod
+            );
+            if i > 0 {
+                let parent = (i - 1) >> 1;
+                assert!(
+                    self.coarsen[parent] >= *entry,
+                    "coarsen 堆序违反 at {parent} -> {i}"
+                );
+            }
         }
-        for &(_, c) in &self.regular {
-            assert!(self.set.contains(&c), "regular 成员 {c:?} 缺失于 set");
-            assert!(seen.insert(c), "PendingLodQueue 存在重复成员 {c:?}");
+        for (i, entry) in self.regular.iter().enumerate() {
+            assert_eq!(
+                self.pos.get(&entry.lod).copied(),
+                Some((false, i)),
+                "regular 成员 {:?} 索引不一致",
+                entry.lod
+            );
+            if i > 0 {
+                let parent = (i - 1) >> 1;
+                assert!(
+                    self.regular[parent] >= *entry,
+                    "regular 堆序违反 at {parent} -> {i}"
+                );
+            }
         }
     }
 }
@@ -242,14 +443,39 @@ impl WorldStreamer {
             .flush_pending_unloads(events, |c| residency.has_chunk(c));
     }
 
-    /// 按显式墙钟微批预算消费待求解光照脏块；每批内先完成故障记账与邻域失效，
+    /// 按显式墙钟微批预算消费待求解光照脏块；每批内先完成延迟摘要提取与邻域失效，
     /// 再发射 `LightUpdated` 并校验预算上限。
     fn flush_pending_light(&mut self, events: &mut Vec<WorldEvent>, budget: Option<Duration>) {
-        if self.lighting.pending_dirty_is_empty() {
+        if self.lighting.pending_dirty_is_empty()
+            && self.lighting.pending_summary_extract_is_empty()
+        {
             self.lighting.drain_unpushed_tile_events(events);
             return;
         }
         if budget.is_none() {
+            if !self.lighting.pending_summary_extract_is_empty() {
+                let residency = &self.residency;
+                let pending = self
+                    .lighting
+                    .take_all_pending_summary_extract(|c| residency.has_chunk(c));
+                if !pending.is_empty() {
+                    let content = &self.content;
+                    let extracted: Vec<(ChunkCoord, ChunkLightSummary)> = if pending.len() > 1 {
+                        pending
+                            .into_par_iter()
+                            .map(|(c, data)| (c, ChunkLightSummary::extract(&data, content)))
+                            .collect()
+                    } else {
+                        pending
+                            .into_iter()
+                            .map(|(c, data)| (c, ChunkLightSummary::extract(&data, content)))
+                            .collect()
+                    };
+                    for (c, summary) in extracted {
+                        self.lighting.upsert_summary_and_mark_dirty(c, summary);
+                    }
+                }
+            }
             let residency = &self.residency;
             let seeds = self
                 .lighting
@@ -264,17 +490,39 @@ impl WorldStreamer {
             return;
         }
 
-        // 交互期按距焦点从近到远消费，并以墙钟微批时间预算限流（每帧至少消化 1 批保证前向推进）。
+        // 交互期按距焦点从近到远消费，并以墙钟微批时间预算限流（每帧至少推进 1 批保证前向推进）。
+        let max_dur = budget.unwrap_or(DEFAULT_INTERACTIVE_LIGHT_BUDGET);
+        let start = Instant::now();
         let focus_chunk = self.scheduling.focus_chunk();
+        let mut extracted_any = false;
+        if !self.lighting.pending_summary_extract_is_empty() {
+            let residency = &self.residency;
+            let mut order = self
+                .lighting
+                .sorted_pending_summary_coords(focus_chunk, |c| residency.has_chunk(c));
+            while let Some(coord) = order.pop() {
+                if let Some(data) = self.lighting.take_pending_summary_entry(coord) {
+                    let summary = ChunkLightSummary::extract(&data, &self.content);
+                    self.lighting.upsert_summary_and_mark_dirty(coord, summary);
+                    extracted_any = true;
+                }
+                if start.elapsed() >= max_dur {
+                    break;
+                }
+            }
+        }
+        if extracted_any && start.elapsed() >= max_dur {
+            return;
+        }
+
         let residency = &self.residency;
         if !self
             .lighting
             .prepare_interactive_dirty(focus_chunk, |c| residency.has_chunk(c))
         {
+            self.lighting.drain_unpushed_tile_events(events);
             return;
         }
-        let max_dur = budget.unwrap_or(DEFAULT_INTERACTIVE_LIGHT_BUDGET);
-        let start = Instant::now();
         let mut batch = Vec::with_capacity(LIGHT_MICRO_BATCH_SEEDS);
         loop {
             batch.clear();
@@ -370,13 +618,14 @@ impl WorldStreamer {
     pub(super) fn refresh_coarsening_priorities(&mut self) {
         if self.delivery.stale_ancestor_counts_is_empty() {
             self.delivery.clear_coarsening_priorities();
+            self.scheduling.mark_pending_lod_reclassify_dirty();
             return;
         }
         let mut best_act: crate::lod_tree::FastHashMap<TransitionAction, u8> =
             crate::lod_tree::FastHashMap::default();
         // 按层级从高到低分桶出队，保证每个动作至多被最高优先级展开一次（消除跨层级重复回访）。
         let mut buckets: [Vec<TransitionAction>; crate::lod::LOD_LEVEL_COUNT] = Default::default();
-        for anc in self.delivery.stale_ancestor_keys() {
+        for anc in self.delivery.stale_ancestor_counts_iter() {
             if anc.level > 0 && self.is_desired(anc) && !self.is_delivered(anc) {
                 let root = TransitionAction::Deliver(anc);
                 let prio = anc.level;
@@ -386,6 +635,7 @@ impl WorldStreamer {
                 }
             }
         }
+        let include_l0_leaves = !self.delivery.pending_spec_updates_is_empty();
         let mut memo = super::transition::PriorityDepMemo::default();
         let mut priorities: HashMap<LodCoord, u8> = HashMap::new();
         for prio in (1..crate::lod::LOD_LEVEL_COUNT).rev() {
@@ -410,25 +660,34 @@ impl WorldStreamer {
                         });
                     }
                     TransitionAction::Refine(anc) => {
-                        self.for_each_desired_leaf(anc, &mut |leaf| {
-                            if leaf.level > 0 && !self.is_delivered(leaf) {
-                                priorities
-                                    .entry(leaf)
-                                    .and_modify(|p| *p = (*p).max(prio_u8))
-                                    .or_insert(prio_u8);
-                            }
-                            self.push_leaf_boundary_deps_memoized(leaf, &mut memo, &mut |dep| {
-                                if prio_u8 > best_act.get(&dep).copied().unwrap_or(0) {
-                                    best_act.insert(dep, prio_u8);
-                                    buckets[prio].push(dep);
+                        self.for_each_desired_leaf_for_priority(
+                            anc,
+                            include_l0_leaves,
+                            &mut |leaf| {
+                                if leaf.level > 0 && !self.is_delivered(leaf) {
+                                    priorities
+                                        .entry(leaf)
+                                        .and_modify(|p| *p = (*p).max(prio_u8))
+                                        .or_insert(prio_u8);
                                 }
-                            });
-                        });
+                                self.push_leaf_boundary_deps_memoized(
+                                    leaf,
+                                    &mut memo,
+                                    &mut |dep| {
+                                        if prio_u8 > best_act.get(&dep).copied().unwrap_or(0) {
+                                            best_act.insert(dep, prio_u8);
+                                            buckets[prio].push(dep);
+                                        }
+                                    },
+                                );
+                            },
+                        );
                     }
                 }
             }
         }
         self.delivery.replace_coarsening_priorities(priorities);
+        self.scheduling.mark_pending_lod_reclassify_dirty();
     }
 
     #[inline]
@@ -470,25 +729,29 @@ impl WorldStreamer {
             return;
         }
         if let Some(lvl) = self.coarsening_priority_level(lod) {
-            if self.scheduling.push_pending_lod_coarsen(lvl, dist2, lod) {
-                self.scheduling.sort_pending_lod_coarsen();
-            }
-        } else if self.scheduling.push_pending_lod_regular(dist2, lod) {
-            self.scheduling.sort_pending_lod_regular();
+            let _ = self.scheduling.push_pending_lod_coarsen(lvl, dist2, lod);
+        } else {
+            let _ = self.scheduling.push_pending_lod_regular(dist2, lod);
         }
+        self.scheduling.ensure_pending_lod_sorted_focus(focus_chunk);
     }
 
     pub(super) fn reclassify_and_sort_pending_lod(&mut self, focus_chunk: ChunkCoord) {
         self.refresh_coarsening_priorities_if_dirty();
         if self.scheduling.pending_lod_is_empty() {
+            self.scheduling.clear_pending_lod_reclassify(focus_chunk);
+            return;
+        }
+        if !self.scheduling.pending_lod_needs_reclassify(focus_chunk) {
             return;
         }
         let delivery = &self.delivery;
-        self.scheduling.reclassify_and_sort_pending_lod(|lod| {
-            (
-                delivery.coarsening_priority_level(lod),
-                world_distance_sq(focus_chunk, lod),
-            )
-        });
+        self.scheduling
+            .reclassify_and_sort_pending_lod(focus_chunk, |lod| {
+                (
+                    delivery.coarsening_priority_level(lod),
+                    world_distance_sq(focus_chunk, lod),
+                )
+            });
     }
 }

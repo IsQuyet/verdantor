@@ -583,7 +583,7 @@ impl WorldStreamer {
         };
         self.scheduling.remove_in_flight_gen(coord);
         let summary = ChunkLightSummary::extract(&data, &self.content);
-        self.install_loaded_l0_chunk(coord, data, summary);
+        self.install_loaded_l0_chunk(coord, data, Some(summary));
     }
 
     fn finalize_authoritative_chunk_edits(
@@ -1213,10 +1213,12 @@ impl WorldStreamer {
             }
         }
         if queued > 0 {
-            if self.delivery.coarsening_priorities_dirty() {
+            if self.delivery.coarsening_priorities_dirty()
+                || self.scheduling.pending_lod_needs_reclassify(center)
+            {
                 self.reclassify_and_sort_pending_lod(center);
             } else {
-                self.scheduling.sort_pending_lod_all();
+                self.scheduling.ensure_pending_lod_sorted_focus(center);
             }
         }
         coverage_changed || queued > 0

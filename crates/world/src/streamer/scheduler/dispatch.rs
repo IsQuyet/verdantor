@@ -51,13 +51,7 @@ impl WorldStreamer {
                 // 先执行基线均匀脏块折叠，再按既定视觉/供给去向安装或缓存（折叠不改变切面与供给引用）。
                 self.maybe_fold_loaded_uniform_dirty(coord, &auth_data);
                 if had_visual {
-                    let auth_summary = if vdb_override {
-                        ChunkLightSummary::extract(&auth_data, &self.content)
-                    } else {
-                        summary.unwrap_or_else(|| {
-                            ChunkLightSummary::extract(&auth_data, &self.content)
-                        })
-                    };
+                    let auth_summary = if vdb_override { None } else { summary };
                     self.install_loaded_l0_chunk_folded(coord, auth_data, auth_summary);
                 } else {
                     let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
@@ -250,8 +244,7 @@ impl WorldStreamer {
                 self.scheduling.clear_priority_gen(coord);
                 if need_visual {
                     let data = self.residency.vdb_get_chunk_arc_or_uniform(coord);
-                    let summary = ChunkLightSummary::extract(&data, &self.content);
-                    self.install_loaded_l0_chunk(coord, data, summary);
+                    self.install_loaded_l0_chunk(coord, data, None);
                 } else {
                     self.wake_waiting_l0_meshes_for_data(coord);
                 }
@@ -467,8 +460,9 @@ impl WorldStreamer {
 
         let lod_slots = visual_mesh_slots.saturating_sub(spawned_visual_l0);
         if lod_slots > 0
-            && self.delivery.coarsening_priorities_dirty()
             && !self.scheduling.pending_lod_is_empty()
+            && (self.delivery.coarsening_priorities_dirty()
+                || self.scheduling.pending_lod_needs_reclassify(center))
         {
             self.reclassify_and_sort_pending_lod(center);
         }

@@ -1,11 +1,15 @@
 //! 光照调度子系统：独占管理 `LightWorld`、待求解光照脏块、待发送卸载与稀疏脏块天光列遮挡缓存。
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use voxel::{ChunkCoord, ChunkData, VdbVolume};
 
 use super::{LIGHT_MICRO_BATCH_SEEDS, WorldEvent, distance_sq};
 use crate::{
+    content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod_overlay::LodOverlay,
     storage::WorldStorage,
@@ -27,6 +31,8 @@ pub(super) struct SkyOcclusionContext<'a> {
 pub(super) struct LightingScheduler {
     light: LightWorld,
     pending_light_dirty: Vec<ChunkCoord>,
+    /// 延迟到 `poll_with_budget` 按预算提取的光照摘要队列（避免主线程 `reconcile_view` / `dispatch_pending` 同步全砖解码）。
+    pending_summary_extract: HashMap<ChunkCoord, Arc<ChunkData>>,
     /// 等待在下次 `poll()` 统一发射的已卸载光照区块集合（若同一区块在 `poll()` 前重载则自动取消）。
     pending_light_unloads: HashSet<ChunkCoord>,
     /// 稀疏脏块 16×16 天光列遮挡缓存（供 `#76` 天光列顶解耦在未驻留脏块列上 O(1) 复用，编辑/撤销/折叠时失效）。
@@ -38,6 +44,7 @@ impl LightingScheduler {
         Self {
             light: LightWorld::new(),
             pending_light_dirty: Vec::new(),
+            pending_summary_extract: HashMap::new(),
             pending_light_unloads: HashSet::new(),
             dirty_sky_col_blocked: HashMap::new(),
         }
@@ -45,6 +52,7 @@ impl LightingScheduler {
 
     pub(super) fn clear_pending_and_sky_cache(&mut self) {
         self.pending_light_dirty.clear();
+        self.pending_summary_extract.clear();
         self.pending_light_unloads.clear();
         self.dirty_sky_col_blocked.clear();
     }
@@ -76,6 +84,7 @@ impl LightingScheduler {
 
     #[inline]
     pub(super) fn upsert_summary(&mut self, coord: ChunkCoord, summary: ChunkLightSummary) -> bool {
+        self.pending_summary_extract.remove(&coord);
         self.light.upsert_summary(coord, summary)
     }
 
@@ -85,9 +94,31 @@ impl LightingScheduler {
         coord: ChunkCoord,
         summary: ChunkLightSummary,
     ) {
+        self.pending_summary_extract.remove(&coord);
         if self.light.upsert_summary(coord, summary) {
             self.pending_light_dirty.push(coord);
         }
+    }
+
+    /// 均匀块 O(1) 原位提取摘要；混合块登记至 `pending_summary_extract` 留待 `poll_with_budget` 按预算消化。
+    #[inline]
+    pub(super) fn enqueue_summary_extract(
+        &mut self,
+        coord: ChunkCoord,
+        data: Arc<ChunkData>,
+        content: &ContentRegistry,
+    ) {
+        if data.uniform_value().is_some() {
+            let summary = ChunkLightSummary::extract(&data, content);
+            self.upsert_summary_and_mark_dirty(coord, summary);
+        } else {
+            self.pending_summary_extract.insert(coord, data);
+        }
+    }
+
+    #[inline]
+    pub(super) fn summary_col_blocked(&self, coord: ChunkCoord) -> Option<[u64; 4]> {
+        self.light.summary_col_blocked(coord)
     }
 
     #[inline]
@@ -103,6 +134,7 @@ impl LightingScheduler {
     }
 
     pub(super) fn remove_chunk(&mut self, coord: ChunkCoord) {
+        self.pending_summary_extract.remove(&coord);
         let light_dirty = self.light.remove_chunk(coord);
         self.pending_light_dirty.extend(light_dirty);
         self.pending_light_unloads.insert(coord);
@@ -131,6 +163,7 @@ impl LightingScheduler {
     #[inline]
     pub(super) fn is_idle(&self) -> bool {
         self.pending_light_dirty.is_empty()
+            && self.pending_summary_extract.is_empty()
             && self.pending_light_unloads.is_empty()
             && !self.light.has_unpushed_tiles()
     }
@@ -138,7 +171,7 @@ impl LightingScheduler {
     #[inline]
     pub(super) fn idle_progress_counts(&self) -> (usize, usize, bool) {
         (
-            self.pending_light_dirty.len(),
+            self.pending_light_dirty.len() + self.pending_summary_extract.len(),
             self.pending_light_unloads.len(),
             self.light.has_unpushed_tiles(),
         )
@@ -305,6 +338,41 @@ impl LightingScheduler {
         self.pending_light_dirty.is_empty()
     }
 
+    #[inline]
+    pub(super) fn pending_summary_extract_is_empty(&self) -> bool {
+        self.pending_summary_extract.is_empty()
+    }
+
+    pub(super) fn take_all_pending_summary_extract(
+        &mut self,
+        is_chunk_resident: impl Fn(ChunkCoord) -> bool,
+    ) -> Vec<(ChunkCoord, Arc<ChunkData>)> {
+        self.pending_summary_extract
+            .drain()
+            .filter(|(c, _)| is_chunk_resident(*c))
+            .collect()
+    }
+
+    pub(super) fn sorted_pending_summary_coords(
+        &mut self,
+        focus_chunk: ChunkCoord,
+        is_chunk_resident: impl Fn(ChunkCoord) -> bool,
+    ) -> Vec<ChunkCoord> {
+        self.pending_summary_extract
+            .retain(|c, _| is_chunk_resident(*c));
+        let mut coords: Vec<ChunkCoord> = self.pending_summary_extract.keys().copied().collect();
+        coords.sort_unstable_by_key(|&c| std::cmp::Reverse(distance_sq(focus_chunk, c)));
+        coords
+    }
+
+    #[inline]
+    pub(super) fn take_pending_summary_entry(
+        &mut self,
+        coord: ChunkCoord,
+    ) -> Option<Arc<ChunkData>> {
+        self.pending_summary_extract.remove(&coord)
+    }
+
     /// 推送尚未同步给 GPU 3D 光照体的已脏光照切片，并取消其待卸载标记。
     pub(super) fn drain_unpushed_tile_events(&mut self, events: &mut Vec<WorldEvent>) {
         if self.light.has_unpushed_tiles() {
@@ -377,6 +445,12 @@ impl LightingScheduler {
     #[inline]
     pub(super) fn pending_dirty_len(&self) -> usize {
         self.pending_light_dirty.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn pending_summary_extract_len(&self) -> usize {
+        self.pending_summary_extract.len()
     }
 
     #[cfg(test)]

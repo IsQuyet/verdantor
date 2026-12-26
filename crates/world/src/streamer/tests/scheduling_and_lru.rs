@@ -2915,3 +2915,232 @@ fn node_class_cache_stays_strictly_bounded_across_long_one_way_travel() {
     drop(storage);
     drop(streamer);
 }
+
+#[test]
+fn high_backlog_incremental_move_and_turnaround_avoid_full_scans_and_preserve_invariants() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 64, 0));
+
+    let make_2k_view = |pos: [f32; 3], fwd: [f32; 3]| {
+        view_params_vh(pos, fwd, 1440.0, MAX_LOD_LEVEL, LodQuality::Medium, 7)
+    };
+
+    // 1. 先加载起点 2K 视角到稳态，确保存在大量在屏 L0..L4 节点。
+    let start_pos = [8.0_f32, 24.0, 8.0];
+    streamer.update_view(make_2k_view(start_pos, [1.0, -0.15, 0.0]));
+    let mut ev = wait_idle(&mut streamer);
+    assert!(streamer.is_idle());
+    assert!(streamer.delivery.delivered_all_coords().len() >= 100);
+
+    // 2. 冻结视觉构网并锁定 gen 槽位上限（1 槽被占位）后远跳制造数千级积压队列。
+    streamer.set_in_flight_limits(1, 0);
+    streamer
+        .scheduling
+        .insert_in_flight_gen(ChunkCoord::new(99_999, 0, 99_999), 999_999);
+    let jump_pos = [512.0_f32, 24.0, 512.0];
+    streamer.update_view(make_2k_view(jump_pos, [1.0, -0.15, 0.0]));
+
+    let pending_gen_n = streamer.scheduling.pending_gen_len();
+    let pending_lod_n = streamer.scheduling.pending_lod().len();
+    let stale_n = streamer.delivery.stale_delivered().len();
+    let total_backlog = pending_gen_n + pending_lod_n + stale_n;
+    assert!(
+        pending_gen_n >= 1000 && pending_lod_n >= 300 && stale_n >= 100 && total_backlog >= 2000,
+        "2K SSE 远跳后应形成数千级积压: pending_gen={pending_gen_n}, pending_lod={pending_lod_n}, stale={stale_n}"
+    );
+    streamer.assert_transition_index_consistent();
+
+    // 3. 在数千级积压下执行连续移动（跨多个区块边界）+ 180° 掉头：
+    //    增量更新期间严禁对积压队列执行任何全表扫描、无界重建或主线程同步混合光照摘要提取。
+    streamer.scheduling.reset_backlog_scan_counters();
+    streamer.delivery.reset_stale_full_scans();
+    streamer.delivery.reset_coarsening_priority_rebuilds();
+
+    let mut pos = jump_pos;
+    for _ in 0..8 {
+        pos[0] += 20.0;
+        streamer.update_view(make_2k_view(pos, [1.0, -0.15, 0.0]));
+    }
+    // 180° 掉头
+    streamer.update_view(make_2k_view(pos, [-1.0, -0.15, 0.0]));
+
+    // 注入一个未加载但存在于 l0_supply_chunks 的混合区块，验证切入其 L0 视野时不会在 reconcile_view 主线程同步 extract。
+    let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
+    editor.set_block(LocalPos::new(1, 1, 1).unwrap().index(), brick_id());
+    let mixed_chunk = editor.finish();
+    assert!(mixed_chunk.uniform_value().is_none());
+    // 找一个当前位于 L1+ 粗节点内（故不在 desired_l0 中）的地表区块，切近它使其进入 diff.added。
+    let supply_target = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .filter(|n| n.level == 1)
+        .map(|n| n.children()[0].coord)
+        .find(|&c| {
+            !streamer.residency.has_chunk(c)
+                && !streamer.scheduling.lod_tree().contains_l0(c)
+                && streamer
+                    .generator
+                    .classify_lod_node(LodCoord::l0(c))
+                    .may_have_surface()
+        })
+        .expect("2K 切面应存在可细化的 L1 边缘节点");
+    streamer
+        .residency
+        .insert_supply_for_test(supply_target, Arc::new(mixed_chunk));
+    let shift_to_supply = [
+        supply_target.x as f32 * 16.0 + 8.0,
+        supply_target.y as f32 * 16.0 + 8.0,
+        supply_target.z as f32 * 16.0 + 8.0,
+    ];
+    streamer.update_view(make_2k_view(shift_to_supply, [-1.0, -0.15, 0.0]));
+    assert!(streamer.scheduling.lod_tree().contains_l0(supply_target));
+    assert!(
+        streamer.lighting.pending_summary_extract_len() >= 1,
+        "混合 supply 块进入 desired 时必须延迟摘要提取，不得在 reconcile_view 主线程同步全砖解码"
+    );
+
+    let (gen_reheapifies, gen_full_retains, lod_reclassifies, lod_full_retains) =
+        streamer.scheduling.backlog_scan_counters();
+    assert_eq!(
+        streamer.delivery.stale_full_scans(),
+        0,
+        "高积压增量移动与 180° 掉头严禁触发 stale_delivered 全表扫描"
+    );
+    assert_eq!(
+        gen_full_retains, 0,
+        "高积压增量移动与 180° 掉头严禁触发 pending_gen 全表 retain"
+    );
+    assert_eq!(
+        lod_full_retains, 0,
+        "高积压增量移动与 180° 掉头严禁触发 pending_lod 全表 retain"
+    );
+    assert_eq!(
+        gen_reheapifies, 0,
+        "in_flight_gen 饱和期间增量移动严禁对积压 pending_gen 反复重排"
+    );
+    assert_eq!(
+        lod_reclassifies, 0,
+        "lod_slots == 0 背压期间增量移动严禁反复重分类重排积压 pending_lod"
+    );
+    assert_eq!(
+        streamer.delivery.coarsening_priority_rebuilds(),
+        0,
+        "lod_slots == 0 背压期间增量移动严禁反复全图传播粗化优先级"
+    );
+    streamer.assert_transition_index_consistent();
+
+    // 4. 恢复真实并发上限并推进交互移动 + 180° 掉头（此时 lod_slots > 0），验证仍保持零全表扫且最终收敛无遗漏。
+    streamer.scheduling.in_flight_gen_clear_for_test();
+    streamer.set_in_flight_limits(64, 64);
+    streamer.scheduling.reset_backlog_scan_counters();
+    streamer.delivery.reset_stale_full_scans();
+
+    pos[0] -= 48.0;
+    streamer.update_view(make_2k_view(pos, [1.0, -0.15, 0.0]));
+    streamer.poll(&mut ev);
+    streamer.update_view(make_2k_view(pos, [-1.0, -0.15, 0.0]));
+
+    let (_, gen_full_retains2, _, lod_full_retains2) = streamer.scheduling.backlog_scan_counters();
+    assert_eq!(streamer.delivery.stale_full_scans(), 0);
+    assert_eq!(gen_full_retains2, 0);
+    assert_eq!(lod_full_retains2, 0);
+
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(streamer.is_idle());
+    assert_eq!(streamer.lighting.pending_summary_extract_len(), 0);
+    assert!(!streamer.lighting.light().has_unpushed_tiles());
+    assert!(streamer.delivery.stale_delivered().is_empty());
+    let (demand_total, delivered_total) = streamer.spatial_demand_counts();
+    assert_eq!(demand_total, delivered_total);
+    streamer.assert_transition_index_consistent();
+}
+
+#[test]
+fn high_backlog_turnaround_with_edits_and_physics_hold_converges_consistently() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = brick_id();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer =
+        WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 64, 0)).with_content(content);
+
+    let view0 = view_params_vh(
+        [8.0, 20.0, 8.0],
+        [1.0, -0.2, 0.0],
+        1080.0,
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        5,
+    );
+    streamer.update_view(view0);
+    let mut ev = wait_idle(&mut streamer);
+
+    // 对脚下与近处进行编辑并保活物理碰撞
+    let phys_coord = ChunkCoord::new(0, 0, 0);
+    assert_eq!(
+        streamer.retain_l0_collision(phys_coord),
+        AabbCollisionReadiness::Ready
+    );
+    let edit_pos = WorldVoxel::new(8, 22, 8);
+    let brick_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    let (out1, undo_tok) = streamer
+        .commit_vdb_edits(&[(edit_pos, brick_sample)])
+        .unwrap();
+    assert!(out1.modified_voxels > 0);
+
+    // 冻结流式槽位，执行大步移动与 180° 掉头制造积压，同时在积压态下撤销编辑并再次移动
+    streamer.set_in_flight_limits(1, 0);
+    streamer
+        .scheduling
+        .insert_in_flight_gen(ChunkCoord::new(88_888, 0, 88_888), 888_888);
+    let far_view = view_params_vh(
+        [280.0, 20.0, 280.0],
+        [1.0, -0.2, 0.0],
+        1080.0,
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        5,
+    );
+    streamer.update_view(far_view);
+    assert!(streamer.scheduling.pending_gen_len() > 200);
+    assert!(streamer.scheduling.pending_lod().len() > 100);
+    streamer.assert_transition_index_consistent();
+
+    // 积压状态下保留物理需求、执行撤销并掉头
+    assert_eq!(
+        streamer.chunk_collision_readiness(phys_coord),
+        AabbCollisionReadiness::Ready
+    );
+    let _ = streamer.apply_vdb_undo(undo_tok).unwrap();
+    assert_eq!(
+        streamer.chunk_collision_readiness(phys_coord),
+        AabbCollisionReadiness::Ready
+    );
+    streamer.update_view(LodViewParams {
+        camera_forward: [-1.0, -0.2, 0.0],
+        ..far_view
+    });
+    streamer.assert_transition_index_consistent();
+
+    // 解冻恢复并收敛到稳态
+    streamer.scheduling.in_flight_gen_clear_for_test();
+    streamer.set_in_flight_limits(64, 64);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    streamer.release_l0_collision(phys_coord);
+
+    assert!(streamer.is_idle());
+    assert!(streamer.delivery.stale_delivered().is_empty());
+    let (demand_total, delivered_total) = streamer.spatial_demand_counts();
+    assert_eq!(demand_total, delivered_total);
+    streamer.assert_transition_index_consistent();
+}

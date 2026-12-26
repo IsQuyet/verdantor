@@ -33,6 +33,8 @@ pub(super) struct VisualDelivery {
     coarsening_priorities_dirty: bool,
     #[cfg(test)]
     coarsening_priority_rebuilds: usize,
+    #[cfg(test)]
+    stale_full_scans: usize,
     /// 增量过渡脏队列与单跳阻塞等待索引（替代 `flush_ready_transitions` 每帧全表重扫）。
     transitions: TransitionDirtyState,
 }
@@ -50,6 +52,8 @@ impl VisualDelivery {
             coarsening_priorities_dirty: false,
             #[cfg(test)]
             coarsening_priority_rebuilds: 0,
+            #[cfg(test)]
+            stale_full_scans: 0,
             transitions: TransitionDirtyState::default(),
         }
     }
@@ -68,6 +72,7 @@ impl VisualDelivery {
         #[cfg(test)]
         {
             self.coarsening_priority_rebuilds = 0;
+            self.stale_full_scans = 0;
         }
         self.transitions.clear();
     }
@@ -217,8 +222,8 @@ impl VisualDelivery {
     }
 
     #[inline]
-    pub(super) fn stale_ancestor_keys(&self) -> Vec<LodCoord> {
-        self.stale_ancestor_counts.keys().copied().collect()
+    pub(super) fn stale_ancestor_counts_iter(&self) -> impl Iterator<Item = LodCoord> + '_ {
+        self.stale_ancestor_counts.keys().copied()
     }
 
     pub(super) fn insert_stale_raw(&mut self, lod: LodCoord) -> bool {
@@ -291,6 +296,11 @@ impl VisualDelivery {
     #[inline]
     pub(super) fn pending_spec_contains(&self, lod: LodCoord) -> bool {
         self.pending_spec_updates.contains(&lod)
+    }
+
+    #[inline]
+    pub(super) fn pending_spec_updates_is_empty(&self) -> bool {
+        self.pending_spec_updates.is_empty()
     }
 
     #[inline]
@@ -664,6 +674,24 @@ impl VisualDelivery {
     #[inline]
     pub(super) fn coarsening_priority_rebuilds(&self) -> usize {
         self.coarsening_priority_rebuilds
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn note_stale_full_scan(&mut self) {
+        self.stale_full_scans += 1;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn stale_full_scans(&self) -> usize {
+        self.stale_full_scans
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn reset_stale_full_scans(&mut self) {
+        self.stale_full_scans = 0;
     }
 
     #[cfg(test)]
