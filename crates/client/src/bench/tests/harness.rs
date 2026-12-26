@@ -11,8 +11,8 @@ use world::{
 };
 
 use super::super::*;
-use crate::material::SharedTerrainMaterial;
-use crate::world_sync::RenderTelemetry;
+use renderer::material::SharedTerrainMaterial;
+use renderer::world_sync::RenderTelemetry;
 
 pub(super) const DT_60: u64 = 16_666_667;
 
@@ -263,7 +263,7 @@ pub(super) fn build_headless_bench_app(
         app.init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<bevy::input::mouse::AccumulatedMouseMotion>()
             .init_resource::<Assets<Image>>()
-            .add_plugins(crate::camera::CameraPlugin);
+            .add_plugins(renderer::camera::CameraPlugin);
     } else {
         let local_pos = app
             .world()
@@ -421,9 +421,9 @@ pub(super) fn setup_real_streamer_surface_probe() -> (
     sync.test_sync_from_streamer(&streamer);
     let (l0_c, geom_arc) = surface_l0.expect("real streamer yields non-empty L0 surface chunk");
     let surface_pt = [
-        (l0_c.x as f32 + 0.5) * crate::mesh_pack::CHUNK_SIZE_METERS,
-        (l0_c.y as f32 + 0.5) * crate::mesh_pack::CHUNK_SIZE_METERS,
-        (l0_c.z as f32 + 0.5) * crate::mesh_pack::CHUNK_SIZE_METERS,
+        (l0_c.x as f32 + 0.5) * renderer::mesh_pack::CHUNK_SIZE_METERS,
+        (l0_c.y as f32 + 0.5) * renderer::mesh_pack::CHUNK_SIZE_METERS,
+        (l0_c.z as f32 + 0.5) * renderer::mesh_pack::CHUNK_SIZE_METERS,
     ];
     (streamer, sync, l0_c, geom_arc, surface_pt)
 }
@@ -469,9 +469,9 @@ pub(super) fn seed_mock_probe_coverage(
     let mut sync = app.world_mut().resource_mut::<WorldSyncState>();
     for pt in build_spatial_probe_points(anchor_pos_m, view_config) {
         let coord = ChunkCoord::new(
-            (pt[0] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
-            (pt[1] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
-            (pt[2] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+            (pt[0] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+            (pt[1] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+            (pt[2] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
         );
         sync.seed_test_installed_bytes(LodCoord::l0(coord), 4096);
     }

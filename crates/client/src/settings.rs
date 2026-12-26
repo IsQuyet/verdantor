@@ -21,11 +21,11 @@ use world::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use world::toml;
 use world::{LodQuality, MAX_LOD_LEVEL};
 
-use crate::camera::{CameraPostStartupSync, ClientStep, RenderScalePresenter, ViewConfig};
 use crate::data_paths::LocalDataPaths;
 pub use crate::data_paths::SETTINGS_FILE_NAME;
 use crate::menu::{MenuStep, PauseMenuState};
-pub use crate::render_config::{
+use renderer::camera::{CameraPostStartupSync, ClientStep, RenderScalePresenter, ViewConfig};
+pub use renderer::config::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH,
     MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RenderScale, TimeMode, parse_anti_aliasing_arg,
     parse_render_scale_arg, scaled_3d_size,

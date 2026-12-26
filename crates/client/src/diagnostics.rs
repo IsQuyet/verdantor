@@ -2,20 +2,6 @@ mod auto_freeze;
 mod hud;
 mod telemetry;
 
-#[cfg(feature = "gpu-timing")]
-pub(crate) use crate::telemetry::{
-    BENCH_GPU_PHASE_TAG_NAME, ExtractedDiagGpuFrameSeq, extract_diag_gpu_frame_seq,
-    record_diag_gpu_frame_seq,
-};
-#[cfg(any(feature = "gpu-timing", test))]
-pub(crate) use crate::telemetry::{
-    BENCH_GPU_PHASE_TAG_PATH, GpuPassBatch, GpuPassSample, collect_fresh_gpu_pass_batch,
-    collect_fresh_gpu_pass_samples, latest_gpu_batch_time,
-};
-#[cfg(test)]
-pub(crate) use crate::telemetry::{DIAG_GPU_FRAME_SEQ_HI_PATH, DIAG_GPU_FRAME_SEQ_LO_PATH};
-pub(crate) use crate::telemetry::{MainCpuFrameTimer, mark_main_update_end};
-use crate::telemetry::{mark_main_cpu_start, record_main_cpu_end};
 use auto_freeze::{
     ActiveFreezeCapture, AsyncFreezeWriter, finalize_auto_freeze_on_exit, step_auto_freeze_capture,
 };
@@ -27,6 +13,22 @@ use auto_freeze::{
     ensure_safe_auto_freeze_dir, validate_existing_auto_freeze_dir,
 };
 use hud::{draw_chunk_bounds_gizmos, sync_debug_view_shader};
+#[cfg(feature = "gpu-timing")]
+pub(crate) use renderer::telemetry::{
+    BENCH_GPU_PHASE_TAG_NAME, ExtractedDiagGpuFrameSeq, extract_diag_gpu_frame_seq,
+    record_diag_gpu_frame_seq,
+};
+#[cfg(test)]
+pub(crate) use renderer::telemetry::{
+    BENCH_GPU_PHASE_TAG_PATH, DIAG_GPU_FRAME_SEQ_HI_PATH, DIAG_GPU_FRAME_SEQ_LO_PATH,
+};
+#[cfg(any(feature = "gpu-timing", test))]
+pub(crate) use renderer::telemetry::{
+    GpuPassBatch, GpuPassSample, collect_fresh_gpu_pass_batch, collect_fresh_gpu_pass_samples,
+    latest_gpu_batch_time,
+};
+pub(crate) use renderer::telemetry::{MainCpuFrameTimer, mark_main_update_end};
+use renderer::telemetry::{mark_main_cpu_start, record_main_cpu_end};
 use telemetry::sample_frame_diagnostics;
 
 #[cfg(test)]
@@ -51,18 +53,18 @@ use world::serde::Serialize;
 use world::toml;
 use world::{LOD_LEVEL_COUNT, TerrainConfig};
 
-use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
 use crate::data_paths::LocalDataPaths;
-use crate::day_night::TimeOfDay;
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
+use renderer::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
+use renderer::day_night::TimeOfDay;
 
 use crate::menu::{GameMode, PauseMenuState};
 
-use crate::pbr_atlas::PbrAtlasStats;
 use crate::player::{MoveMode, PlayerState};
 use crate::settings::SettingsState;
-use crate::world_sync::{
+use renderer::pbr_atlas::PbrAtlasStats;
+use renderer::world_sync::{
     RENDER_CPU_RING_CAP, RenderCpuSample, SharedRenderTelemetry, WorldSyncState,
 };
 

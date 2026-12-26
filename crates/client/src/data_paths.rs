@@ -548,7 +548,7 @@ pub fn load_base_content(
 mod tests {
     use image::{ImageBuffer, Luma, Rgb};
 
-    use crate::pbr_atlas::{DEFAULT_MAX_TEXTURE_SIZE, build_pbr_atlas};
+    use renderer::pbr_atlas::{DEFAULT_MAX_TEXTURE_SIZE, build_pbr_atlas};
 
     use super::*;
 

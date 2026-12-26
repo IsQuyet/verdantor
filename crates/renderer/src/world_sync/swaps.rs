@@ -189,7 +189,7 @@ impl WorldSyncState {
         (false, 0)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn has_overlapping_pending_swap(&self, coord: LodCoord) -> bool {
         self.find_overlapping_pending_swap::<false>(coord).0
     }

@@ -18,15 +18,9 @@ use world::{
     sanitize_world_name,
 };
 
-use crate::camera::{CameraState, FlyCamera, ViewConfig};
 use crate::data_paths::LocalDataPaths;
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
-use crate::light_volume::LightVolumeState;
-use crate::material::{
-    BasePbrAtlasSlots, SharedTerrainMaterial, TerrainGlobals, TerrainMaterial,
-    refresh_terrain_material,
-};
 use crate::menu::{
     ACCENT_BG, ACCENT_BORDER, BTN_BG, BTN_BORDER, BTN_HOVER_BORDER, BTN_PRESS_BG, ButtonTone,
     CARD_BG, CARD_BORDER, MenuStep, OVERLAY_BG, PauseMenuState, PauseSaveError, QUIT_BG,
@@ -38,7 +32,13 @@ use crate::persist::{
     save_active_world, save_and_shutdown_streamer,
 };
 use crate::player::PlayerState;
-use crate::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState};
+use renderer::camera::{CameraState, FlyCamera, ViewConfig};
+use renderer::light_volume::LightVolumeState;
+use renderer::material::{
+    BasePbrAtlasSlots, SharedTerrainMaterial, TerrainGlobals, TerrainMaterial,
+    refresh_terrain_material,
+};
+use renderer::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState};
 
 const WORLDS_PER_PAGE: usize = 5;
 const MAX_INPUT_CHARS: usize = 48;
@@ -1718,13 +1718,13 @@ mod tests {
     use voxel::{BlockId, ChunkCoord, LocalPos};
 
     use super::*;
-    use crate::camera::{CameraPlugin, RenderScaleCompositeCamera};
     use crate::editing::{CrosshairRoot, EditingPlugin};
     use crate::hud::{HudPanel, HudPlugin};
     use crate::menu::{GameMode, MenuAction, MenuButton, MenuPlugin};
     use crate::persist::PersistExitPlugin;
     use crate::player::PlayerPlugin;
-    use crate::world_sync::WorldSyncPlugin;
+    use renderer::camera::{CameraPlugin, RenderScaleCompositeCamera};
+    use renderer::world_sync::WorldSyncPlugin;
 
     struct TempSavesGuard(PathBuf);
 

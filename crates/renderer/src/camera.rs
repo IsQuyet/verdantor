@@ -23,10 +23,10 @@ use voxel::ChunkCoord;
 
 use world::LodQuality;
 
-use crate::mesh_pack::CHUNK_SIZE_METERS;
-use crate::render_config::{
+use crate::config::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RenderScale, scaled_3d_size,
 };
+use crate::mesh_pack::CHUNK_SIZE_METERS;
 
 pub const DEFAULT_LOOK_SENSITIVITY: f32 = 0.0025;
 const REBASE_LIMIT_METERS: f32 = 1024.0;
@@ -712,7 +712,7 @@ pub fn should_rebase(translation: Vec3) -> Option<[i64; 3]> {
     ])
 }
 
-pub(crate) fn apply_cursor_lock(options: &mut CursorOptions, locked: bool) {
+pub fn apply_cursor_lock(options: &mut CursorOptions, locked: bool) {
     let (target_grab, target_visible) = if locked {
         (CursorGrabMode::Locked, false)
     } else {

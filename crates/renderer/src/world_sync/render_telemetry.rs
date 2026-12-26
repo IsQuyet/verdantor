@@ -22,7 +22,7 @@ use crate::telemetry::MainCpuFrameTimer;
 
 use super::{TerrainChunk, WorldSyncState};
 
-pub(crate) const RENDER_CPU_RING_CAP: usize = 16;
+pub const RENDER_CPU_RING_CAP: usize = 16;
 
 /// 渲染线程单帧分段墙钟耗时与 `MeshAllocator` Slab 分配状态快照（零堆分配，按 `frame_seq` + `world_epoch` 回填）。
 ///
@@ -35,24 +35,24 @@ pub(crate) const RENDER_CPU_RING_CAP: usize = 16;
 ///   （含 Bevy 读回解析、二次 `queue.submit` 与交换链呈现等）。
 /// - `gpu_geom_bytes` 仅在同帧执行 `collect_render_metrics` 盘点时为 `Some`，缺测为 `None`。
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct RenderCpuSample {
-    pub(crate) frame_seq: u64,
-    pub(crate) world_epoch: Option<u64>,
-    pub(crate) render_cpu_ns: u64,
-    pub(crate) extract_enter_ns: u64,
-    pub(crate) render_start_ns: u64,
-    pub(crate) render_end_ns: u64,
-    pub(crate) mesh_alloc_ns: u64,
-    pub(crate) swapchain_acquire_ns: u64,
-    pub(crate) graph_encode_ns: u64,
-    pub(crate) graph_submit_ns: u64,
-    pub(crate) post_graph_tail_ns: u64,
-    pub(crate) gpu_geom_bytes: Option<u64>,
-    pub(crate) slab_count: u32,
-    pub(crate) slabs_bytes: u64,
-    pub(crate) displaced_keys: u32,
-    pub(crate) extracted_mesh_adds: u32,
-    pub(crate) extracted_mesh_removes: u32,
+pub struct RenderCpuSample {
+    pub frame_seq: u64,
+    pub world_epoch: Option<u64>,
+    pub render_cpu_ns: u64,
+    pub extract_enter_ns: u64,
+    pub render_start_ns: u64,
+    pub render_end_ns: u64,
+    pub mesh_alloc_ns: u64,
+    pub swapchain_acquire_ns: u64,
+    pub graph_encode_ns: u64,
+    pub graph_submit_ns: u64,
+    pub post_graph_tail_ns: u64,
+    pub gpu_geom_bytes: Option<u64>,
+    pub slab_count: u32,
+    pub slabs_bytes: u64,
+    pub displaced_keys: u32,
+    pub extracted_mesh_adds: u32,
+    pub extracted_mesh_removes: u32,
 }
 
 /// 预分配定容的渲染线程帧耗环形槽位，按 `frame_seq` 跨线程回填主世界 `TraceRow` 与基准样本。
@@ -225,14 +225,14 @@ impl RenderTelemetry {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     pub fn mesh_inventory_passes(&self) -> usize {
         self.mesh_inventory_passes.load(Ordering::Relaxed)
     }
 
     #[inline]
-    pub(crate) fn push_render_timing_sample(&self, sample: RenderCpuSample) {
+    pub fn push_render_timing_sample(&self, sample: RenderCpuSample) {
         if sample.frame_seq == 0 {
             return;
         }
@@ -241,9 +241,9 @@ impl RenderTelemetry {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
-    pub(crate) fn push_render_cpu_sample(&self, frame_seq: u64, render_cpu_ns: u64) {
+    pub fn push_render_cpu_sample(&self, frame_seq: u64, render_cpu_ns: u64) {
         self.push_render_timing_sample(RenderCpuSample {
             frame_seq,
             render_cpu_ns,
@@ -252,7 +252,7 @@ impl RenderTelemetry {
     }
 
     #[inline]
-    pub(crate) fn drain_render_timing_samples(
+    pub fn drain_render_timing_samples(
         &self,
         out: &mut [RenderCpuSample; RENDER_CPU_RING_CAP],
     ) -> usize {
@@ -261,12 +261,9 @@ impl RenderTelemetry {
             .map_or(0, |mut ring| ring.drain_into(out))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
-    pub(crate) fn drain_render_cpu_samples(
-        &self,
-        out: &mut [(u64, u64); RENDER_CPU_RING_CAP],
-    ) -> usize {
+    pub fn drain_render_cpu_samples(&self, out: &mut [(u64, u64); RENDER_CPU_RING_CAP]) -> usize {
         let mut samples = [RenderCpuSample::default(); RENDER_CPU_RING_CAP];
         let count = self.drain_render_timing_samples(&mut samples);
         for i in 0..count {
@@ -314,17 +311,17 @@ pub struct RenderSnapshot {
 pub struct SharedRenderTelemetry(pub Arc<RenderTelemetry>);
 
 #[derive(Resource, Default)]
-pub(crate) struct ExtractedTerrainMeshes {
+pub struct ExtractedTerrainMeshes {
     pub(super) meshes: Vec<AssetId<Mesh>>,
     pub(super) collect_inventory: bool,
     edit_seq: u64,
-    pub(crate) frame_seq: u64,
-    pub(crate) world_epoch: u64,
-    pub(crate) extract_enter_ns: u64,
+    pub frame_seq: u64,
+    pub world_epoch: u64,
+    pub extract_enter_ns: u64,
 }
 
 #[derive(Resource, Default)]
-pub(crate) struct RenderCpuFrameTimer {
+pub struct RenderCpuFrameTimer {
     frame_start: Option<Instant>,
     render_start_ns: u64,
     mesh_alloc_start: Option<Instant>,
@@ -345,7 +342,7 @@ pub(crate) struct RenderCpuFrameTimer {
     extracted_mesh_removes: u32,
 }
 
-pub(crate) fn mark_render_cpu_start(
+pub fn mark_render_cpu_start(
     mut timer: ResMut<RenderCpuFrameTimer>,
     telemetry: Option<Res<SharedRenderTelemetry>>,
 ) {
@@ -419,7 +416,7 @@ pub(crate) fn mark_render_system_end(mut timer: ResMut<RenderCpuFrameTimer>) {
 
 /// 量度 `RenderApp` 从 `First` 到 `RenderSystems::PostCleanup` 的调度墙钟耗时（启用精细剖析时附带分段检查点与实测几何字节），
 /// 并按提取帧序号 `frame_seq` + `world_epoch` 写入定容环形槽位等待主世界精确回填。
-pub(crate) fn record_render_cpu_end(
+pub fn record_render_cpu_end(
     mut timer: ResMut<RenderCpuFrameTimer>,
     extracted: Res<ExtractedTerrainMeshes>,
     telemetry: Res<SharedRenderTelemetry>,

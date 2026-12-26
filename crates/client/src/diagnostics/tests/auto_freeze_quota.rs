@@ -12,7 +12,7 @@ fn auto_freeze_burst_coalescing_queue_disk_caps_and_write_failure_isolation() {
         let dir_burst = TempDiagDir::new("auto_freeze_burst");
         let mut app = make_auto_freeze_app(
             dir_burst.path(),
-            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            Arc::new(renderer::world_sync::RenderTelemetry::default()),
             true,
         );
         step_synthetic_frames(&mut app, 70, 5_000);
@@ -47,7 +47,7 @@ fn auto_freeze_burst_coalescing_queue_disk_caps_and_write_failure_isolation() {
         let dir_cap = TempDiagDir::new("auto_freeze_caps");
         let mut app_cap = make_auto_freeze_app(
             dir_cap.path(),
-            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            Arc::new(renderer::world_sync::RenderTelemetry::default()),
             true,
         );
         let tight_limits = AutoFreezeLimits {
@@ -118,7 +118,7 @@ fn auto_freeze_burst_coalescing_queue_disk_caps_and_write_failure_isolation() {
 
         let mut app_fail = make_auto_freeze_app(
             dir_fail.path(),
-            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            Arc::new(renderer::world_sync::RenderTelemetry::default()),
             true,
         );
         app_fail
@@ -156,7 +156,7 @@ fn auto_freeze_isolates_subdir_and_quota_never_touches_parent_manual_or_legacy_f
     let dir = TempDiagDir::new("auto_freeze_subdir_iso");
     let mut app = make_auto_freeze_app(
         dir.path(),
-        Arc::new(crate::world_sync::RenderTelemetry::default()),
+        Arc::new(renderer::world_sync::RenderTelemetry::default()),
         true,
     );
     app.world_mut()
@@ -302,7 +302,7 @@ fn auto_freeze_quota_accounting_preserves_usage_on_delete_failure_without_infini
         let dir_os = TempDiagDir::new("auto_freeze_os_lock");
         let mut app = make_auto_freeze_app(
             dir_os.path(),
-            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            Arc::new(renderer::world_sync::RenderTelemetry::default()),
             true,
         );
         app.world_mut()
@@ -420,7 +420,7 @@ fn auto_freeze_rejects_symlink_or_junction_subdir_without_touching_parent_diagno
     {
         let mut app = make_auto_freeze_app(
             dir.path(),
-            Arc::new(crate::world_sync::RenderTelemetry::default()),
+            Arc::new(renderer::world_sync::RenderTelemetry::default()),
             true,
         );
         app.world_mut()

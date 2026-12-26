@@ -6,10 +6,10 @@ use world::{
     character_sweep_aabb, step_character,
 };
 
-use crate::camera::{CameraState, ClientStep, FlyCamera};
 use crate::inventory_ui::PlayerInventory;
 use crate::menu::PauseMenuState;
-use crate::world_sync::StreamerHost;
+use renderer::camera::{CameraState, ClientStep, FlyCamera};
+use renderer::world_sync::StreamerHost;
 
 const FLY_BASE_SPEED_MPS: f32 = 24.0;
 const FLY_BOOST_SPEED_MPS: f32 = 96.0;
@@ -61,7 +61,7 @@ impl PlayerState {
 
 impl Default for PlayerState {
     fn default() -> Self {
-        Self::from_meta(crate::camera::CameraState::DEFAULT_SPAWN_POS, false)
+        Self::from_meta(renderer::camera::CameraState::DEFAULT_SPAWN_POS, false)
     }
 }
 

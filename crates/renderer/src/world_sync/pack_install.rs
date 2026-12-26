@@ -638,7 +638,7 @@ impl WorldSyncState {
         clippy::too_many_arguments,
         reason = "编辑热路径需要同时传入光照、脏块集合与 ECS/资产/光照体上下文"
     )]
-    pub(crate) fn apply_edit_immediately(
+    pub fn apply_edit_immediately(
         &mut self,
         streamer: &mut WorldStreamer,
         updated_lights: &[LightChunkUpdate],
@@ -948,8 +948,8 @@ impl WorldSyncState {
         self.pending_install.remove(&coord)
     }
 
-    #[cfg(test)]
-    pub(crate) fn install_meshes_immediately_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_meshes_immediately_for_test(
         &mut self,
         ready: &[(LodCoord, Arc<SurfaceGeometry>)],
         commands: &mut Commands,

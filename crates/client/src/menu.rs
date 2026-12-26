@@ -11,11 +11,6 @@ use bevy::window::{
 use bevy::winit::{UpdateMode, WinitSettings};
 use world::{LodQuality, PlayMode};
 
-use crate::camera::{
-    CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, RenderScalePresenter, ViewConfig,
-    apply_cursor_lock,
-};
-use crate::day_night::TimeOfDay;
 use crate::inventory_ui::{PlayerInventory, set_play_mode};
 use crate::player::PlayerState;
 use crate::settings::{
@@ -23,7 +18,12 @@ use crate::settings::{
     MaxFps, RenderScale, SettingsState, TimeMode, apply_display_mode_toggle,
     current_monitor_physical_size, display_mode_from_window, format_render_scale_label,
 };
-use crate::world_sync::StreamerHost;
+use renderer::camera::{
+    CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, RenderScalePresenter, ViewConfig,
+    apply_cursor_lock,
+};
+use renderer::day_night::TimeOfDay;
+use renderer::world_sync::StreamerHost;
 
 pub(crate) const OVERLAY_BG: Color = Color::srgba(0.03, 0.05, 0.09, 0.64);
 pub(crate) const CARD_BG: Color = Color::srgba(0.08, 0.11, 0.16, 0.94);
@@ -1817,15 +1817,17 @@ mod tests {
     use world::{ContentRegistry, TerrainConfig, TerrainGenerator, WorldStorage, WorldStreamer};
 
     use super::*;
-    use crate::camera::{CameraPlugin, FlyCamera, RenderScaleCompositeCamera};
     use crate::editing::{CrosshairRoot, EditState, EditingPlugin};
     use crate::hud::HudPlugin;
-    use crate::material::{SharedTerrainMaterial, TerrainMaterial};
     use crate::persist::{
         PersistExitPlugin, TempWorldDir, create_world_storage, open_world_storage,
     };
     use crate::player::{MoveMode, PlayerPlugin, PlayerState};
-    use crate::world_sync::{RenderTelemetry, SharedRenderTelemetry, StreamerHost, WorldSyncState};
+    use renderer::camera::{CameraPlugin, FlyCamera, RenderScaleCompositeCamera};
+    use renderer::material::{SharedTerrainMaterial, TerrainMaterial};
+    use renderer::world_sync::{
+        RenderTelemetry, SharedRenderTelemetry, StreamerHost, WorldSyncState,
+    };
 
     fn setup_interactive_test_app(
         vsync: PresentMode,
@@ -2524,7 +2526,7 @@ mod tests {
 
     #[test]
     fn menu_syncs_time_of_day_pause_across_title_paused_and_playing() {
-        use crate::day_night::advance_time_of_day;
+        use renderer::day_night::advance_time_of_day;
 
         let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, None);
         app.init_resource::<Time<()>>()
@@ -2568,7 +2570,7 @@ mod tests {
         use bevy::camera::RenderTarget;
         use bevy::window::WindowRef;
 
-        use crate::camera::RenderScaleViewportNode;
+        use renderer::camera::RenderScaleViewportNode;
 
         let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, None);
         app.insert_resource(SharedRenderTelemetry(Arc::new(RenderTelemetry::default())));

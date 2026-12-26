@@ -94,7 +94,7 @@ pub(super) fn dummy_spike(frame_index: u64, frame_ms: f32) -> SpikeEvent {
 pub(super) fn build_minimal_diag_app(
     data_root: &Path,
     sync: WorldSyncState,
-    telemetry: Arc<crate::world_sync::RenderTelemetry>,
+    telemetry: Arc<renderer::world_sync::RenderTelemetry>,
 ) -> App {
     let mut app = App::new();
     app.insert_resource(Time::<Real>::default())
@@ -118,7 +118,7 @@ pub(super) fn build_minimal_diag_app(
 /// 搭建完整 `DiagnosticsPlugin` 测试 `App`（可选择是否挂载 `LocalDataPaths` 与 `PauseMenuState`）。
 pub(super) fn build_plugin_diag_app(
     data_root: Option<&Path>,
-    telemetry: Arc<crate::world_sync::RenderTelemetry>,
+    telemetry: Arc<renderer::world_sync::RenderTelemetry>,
     with_menu: bool,
     world_label: Option<(&str, u64)>,
 ) -> App {
@@ -147,7 +147,7 @@ pub(super) fn build_plugin_diag_app(
 
 pub(super) fn make_auto_freeze_app(
     dir: &Path,
-    telemetry: Arc<crate::world_sync::RenderTelemetry>,
+    telemetry: Arc<renderer::world_sync::RenderTelemetry>,
     with_menu: bool,
 ) -> App {
     build_plugin_diag_app(Some(dir), telemetry, with_menu, Some(("world-a", 0x1234)))

@@ -598,7 +598,7 @@ fn delayed_render_telemetry_leaves_mismatched_steady_csv_batches_empty_instead_o
 
 #[test]
 fn render_stage_timings_backfill_current_and_prev_frame_into_csv_and_severe_frames() {
-    use crate::world_sync::RenderCpuSample;
+    use renderer::world_sync::RenderCpuSample;
 
     let dir = TempBenchDir::new("render_stage_backfill");
     let report_path = dir.join("stage_backfill.toml");
@@ -807,7 +807,7 @@ fn default_world_sync_leaves_detailed_profiling_disabled_until_bench_enables_it(
 
     let mut app = App::new();
     app.insert_sub_app(RenderApp, SubApp::new());
-    app.add_plugins(crate::world_sync::WorldSyncPlugin {
+    app.add_plugins(renderer::world_sync::WorldSyncPlugin {
         burst_load_budget: false,
         lod_max: 0,
         load_initial_world: false,

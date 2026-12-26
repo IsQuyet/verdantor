@@ -4,9 +4,11 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use world::WorldStreamer;
 
-use crate::camera::{CameraState, FlyCamera, ViewConfig};
 use crate::diagnostics::MainCpuFrameTimer;
-use crate::world_sync::{SharedRenderTelemetry, SpatialProbeStatus, StreamerHost, WorldSyncState};
+use renderer::camera::{CameraState, FlyCamera, ViewConfig};
+use renderer::world_sync::{
+    SharedRenderTelemetry, SpatialProbeStatus, StreamerHost, WorldSyncState,
+};
 
 use super::config::{
     BenchStage, EXPLORE_SEGMENT_DISTANCE_M, EXPLORE_TARGET_DISTANCE_M, MOVING_TARGET_DISTANCE_L0_M,
@@ -188,8 +190,8 @@ pub(super) fn step_benchmark_move(
                     runner.phase = BenchPhase::OutboundMeasure;
                 }
                 BenchStage::RootJitter => {
-                    let root_size_m =
-                        crate::mesh_pack::CHUNK_SIZE_METERS * (1_u32 << view_config.lod_max) as f32;
+                    let root_size_m = renderer::mesh_pack::CHUNK_SIZE_METERS
+                        * (1_u32 << view_config.lod_max) as f32;
                     let start_world = cam_state.world_meters_f32(camera.translation);
                     let boundary_z = (start_world[2] / root_size_m).round() * root_size_m;
                     let z_start = boundary_z + ROOT_JITTER_HALF_SPAN_M;

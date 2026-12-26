@@ -11,7 +11,6 @@ use world::{
     rotated_dims,
 };
 
-use crate::camera::{CameraState, FlyCamera};
 use crate::editing::EditState;
 use crate::menu::{
     ACCENT_BORDER, BTN_BG, BTN_BORDER, ButtonTone, CARD_BG, CARD_BORDER, MenuStep, OVERLAY_BG,
@@ -19,6 +18,7 @@ use crate::menu::{
     set_text,
 };
 use crate::player::{ColliderHoldState, MoveMode, PlayerState};
+use renderer::camera::{CameraState, FlyCamera};
 
 const GRID_COLS: u8 = DEFAULT_INVENTORY_WIDTH;
 const GRID_ROWS: u8 = DEFAULT_INVENTORY_HEIGHT;
@@ -1102,16 +1102,16 @@ mod tests {
     use world::WorldStorage;
 
     use super::*;
-    use crate::camera::{CameraPlugin, ViewConfig};
     use crate::data_paths::LocalDataPaths;
     use crate::editing::EditingPlugin;
     use crate::hud::HudPlugin;
-    use crate::material::{SharedTerrainMaterial, TerrainMaterial};
     use crate::menu::{GameMode, MenuAction, MenuButton, MenuPlugin};
     use crate::persist::PersistExitPlugin;
     use crate::player::PlayerPlugin;
     use crate::title::{BaseContentRegistry, TitleAction, TitlePlugin};
-    use crate::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
+    use renderer::camera::{CameraPlugin, ViewConfig};
+    use renderer::material::{SharedTerrainMaterial, TerrainMaterial};
+    use renderer::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
 
     struct TempSaves(PathBuf);
 

@@ -87,7 +87,7 @@ fn sample_frame_diagnostics_uses_unclamped_real_time_aligns_prev_frame_and_write
     let mut app = build_minimal_diag_app(
         dir.path(),
         WorldSyncState::new(false),
-        Arc::new(crate::world_sync::RenderTelemetry::default()),
+        Arc::new(renderer::world_sync::RenderTelemetry::default()),
     );
 
     // 模拟 61 帧正常 5ms 预热。
@@ -152,7 +152,7 @@ fn sample_frame_diagnostics_uses_unclamped_real_time_aligns_prev_frame_and_write
 fn debug_view_cycles_and_syncs_terrain_uniform_w_channel() {
     use bevy::render::storage::ShaderBuffer;
 
-    use crate::material::{
+    use renderer::material::{
         SharedTerrainUniformBuffer, TerrainGlobals, TerrainUniform, flush_terrain_globals_system,
         new_terrain_uniform_buffer,
     };
@@ -347,7 +347,7 @@ fn diagnostic_snapshot_serializes_clean_toml_and_writes_to_disk() {
 #[test]
 fn f10_exports_toml_and_ring_csv_with_three_tier_timings_and_400ms_spike() {
     let dir = TempDiagDir::new("ring_f10_test");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let busy_work = Arc::new(AtomicBool::new(false));
     let busy_flag = Arc::clone(&busy_work);
 
@@ -526,7 +526,7 @@ fn f10_exports_toml_and_ring_csv_with_three_tier_timings_and_400ms_spike() {
 #[test]
 fn f9_auto_flush_at_capacity_includes_backfilled_render_cpu_ms_on_final_row() {
     let dir = TempDiagDir::new("f9_autoflush_test");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let mut app = build_plugin_diag_app(Some(dir.path()), Arc::clone(&telemetry), false, None);
 
     // 先走过 Frame 1 建立基线，再按 F9 启动录制。
@@ -610,7 +610,7 @@ fn ring_buffer_wraps_cleanly_at_capacity_and_retains_latest_frames() {
 #[test]
 fn no_hud_ring_buffer_and_f10_track_live_resident_bytes_and_ignore_f9_same_frame_freshness() {
     let dir = TempDiagDir::new("nohud_diag");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     // 预设过期旧值（未置位 gpu_geom_bytes_fresh），验证不会泄漏进环形缓冲或 F10 快照。
     telemetry.update_published_metrics(|m| m.gpu_geom_bytes = 123_456);
 

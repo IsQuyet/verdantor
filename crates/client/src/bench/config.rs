@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use world::serde::Serialize;
 
-use crate::camera::{CameraState, ViewConfig};
 use crate::settings::{AntiAliasing, MaxFps, RenderScale};
+use renderer::camera::{CameraState, ViewConfig};
 
 use super::export::{default_bench_output_dir, default_bench_report_path_in};
 

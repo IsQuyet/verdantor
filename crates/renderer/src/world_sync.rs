@@ -6,7 +6,7 @@ mod view_stream;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::Weak;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
@@ -15,7 +15,7 @@ use bevy::prelude::*;
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use world::MeshSwapBatch;
 use world::{
     ContentRegistry, LOD_LEVEL_COUNT, LodCoord, LodQuality, LodViewParams, MAX_LOD_LEVEL,
@@ -29,11 +29,11 @@ use crate::mesh_pack::CHUNK_SIZE_METERS;
 
 use gpu_cache::{GpuMeshLru, InstalledChunk, PendingDespawn, PendingInstallItem};
 use pack_install::PackDone;
-pub(crate) use render_telemetry::{
+pub use render_telemetry::{
     ExtractedTerrainMeshes, RENDER_CPU_RING_CAP, RenderCpuFrameTimer, RenderCpuSample,
-    mark_render_cpu_start, record_render_cpu_end,
+    RenderSnapshot, RenderTelemetry, SharedRenderTelemetry, mark_render_cpu_start,
+    record_render_cpu_end,
 };
-pub use render_telemetry::{RenderSnapshot, RenderTelemetry, SharedRenderTelemetry};
 use render_telemetry::{
     collect_render_metrics, extract_terrain_meshes, mark_mesh_alloc_end, mark_mesh_alloc_start,
     mark_render_graph_begin, mark_render_graph_finish, mark_render_graph_submit_end,
@@ -142,7 +142,7 @@ pub(super) struct SyncFrameProfileAccum {
 
 /// 基准阶段边界对固定空间参考点的覆盖分类结果（绝不进入生产热路径）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SpatialProbeStatus {
+pub enum SpatialProbeStatus {
     TargetPrecisionReady,
     ValidParentFallback,
     ValidEmptyAir,
@@ -152,16 +152,16 @@ pub(crate) enum SpatialProbeStatus {
 /// 基准阶段边界的唯一空间需求与目标交付对账快照（绝不进入生产热路径）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, world::serde::Serialize)]
 #[serde(crate = "world::serde")]
-pub(crate) struct SpatialDemandSnapshot {
-    pub(crate) desired_chunks: usize,
-    pub(crate) streamer_delivered_target_chunks: usize,
-    pub(crate) delivered_target_chunks: usize,
-    pub(crate) undelivered_target_chunks: usize,
+pub struct SpatialDemandSnapshot {
+    pub desired_chunks: usize,
+    pub streamer_delivered_target_chunks: usize,
+    pub delivered_target_chunks: usize,
+    pub undelivered_target_chunks: usize,
 }
 
 /// 可选的初始内存世界种子覆写（供 `--seed` / `--repro-pose` 直达复现使用）。
 #[derive(Resource, Debug, Clone, Copy)]
-pub(crate) struct InitialWorldSeed(pub(crate) u64);
+pub struct InitialWorldSeed(pub u64);
 
 #[derive(Resource)]
 pub struct WorldSyncState {
@@ -211,8 +211,8 @@ pub struct WorldSyncState {
     world_epoch: u64,
 }
 
-pub(crate) struct StreamerHost {
-    pub(crate) streamer: Option<WorldStreamer>,
+pub struct StreamerHost {
+    pub streamer: Option<WorldStreamer>,
     pack_tx: Sender<PackDone>,
     pack_rx: Receiver<PackDone>,
 }
@@ -247,8 +247,8 @@ fn build_world_streamer(
 }
 
 impl StreamerHost {
-    #[cfg(test)]
-    pub(crate) fn from_streamer(streamer: WorldStreamer) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_streamer(streamer: WorldStreamer) -> Self {
         let (pack_tx, pack_rx) = mpsc::channel();
         Self {
             streamer: Some(streamer),
@@ -257,7 +257,7 @@ impl StreamerHost {
         }
     }
 
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         let (pack_tx, pack_rx) = mpsc::channel();
         Self {
             streamer: None,
@@ -266,7 +266,7 @@ impl StreamerHost {
         }
     }
 
-    pub(crate) fn install_new(
+    pub fn install_new(
         &mut self,
         lod_max: u8,
         storage: Option<Arc<WorldStorage>>,
@@ -275,7 +275,7 @@ impl StreamerHost {
         self.install_new_with_seed(lod_max, storage, None, content);
     }
 
-    pub(crate) fn install_new_with_seed(
+    pub fn install_new_with_seed(
         &mut self,
         lod_max: u8,
         storage: Option<Arc<WorldStorage>>,
@@ -294,7 +294,7 @@ impl StreamerHost {
         ));
     }
 
-    pub(crate) fn take_and_reset_channel(&mut self) -> Option<WorldStreamer> {
+    pub fn take_and_reset_channel(&mut self) -> Option<WorldStreamer> {
         let (pack_tx, pack_rx) = mpsc::channel();
         let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
         self.pack_tx = pack_tx;
@@ -393,7 +393,7 @@ impl WorldSyncState {
 
     /// 启用或停用流式同步的逐项读钟与扫描计数剖析（仅基准/剖析模式开启，默认生产路径保持关闭）。
     #[inline]
-    pub(crate) fn set_detailed_profiling(&mut self, active: bool) {
+    pub fn set_detailed_profiling(&mut self, active: bool) {
         self.detailed_profiling = active;
         if !active {
             self.frame_profile_accum = SyncFrameProfileAccum::default();
@@ -401,10 +401,10 @@ impl WorldSyncState {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
-    pub(crate) const fn detailed_profiling(&self) -> bool {
+    pub const fn detailed_profiling(&self) -> bool {
         self.detailed_profiling
     }
 
@@ -422,7 +422,7 @@ impl WorldSyncState {
         self.world_epoch
     }
 
-    pub(crate) fn set_active_world(&mut self, world_name: Option<String>, seed: u64) {
+    pub fn set_active_world(&mut self, world_name: Option<String>, seed: u64) {
         self.active_world_name = world_name;
         self.active_seed = seed;
         self.save_error = None;
@@ -451,7 +451,7 @@ impl WorldSyncState {
     }
 
     /// 从权威流式器同步存储只读态与最近保存错误；进入 `fatal_error` 时返回 `true`。
-    pub(crate) fn sync_storage_status(&mut self, streamer: &WorldStreamer) -> bool {
+    pub fn sync_storage_status(&mut self, streamer: &WorldStreamer) -> bool {
         self.save_error = streamer.last_save_error();
         if streamer.is_storage_fatal() {
             if self.storage_fatal_reason.is_none() {
@@ -465,8 +465,8 @@ impl WorldSyncState {
         false
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_test_save_status(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_save_status(
         &mut self,
         save_error: Option<String>,
         fatal_reason: Option<String>,
@@ -504,13 +504,13 @@ impl WorldSyncState {
         self.resident_gpu_bytes
     }
 
-    #[cfg(test)]
-    pub(crate) fn gpu_lru_len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn gpu_lru_len(&self) -> usize {
         self.gpu_lru.entries.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn seed_test_installed_bytes(&mut self, coord: LodCoord, gpu_bytes: usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_test_installed_bytes(&mut self, coord: LodCoord, gpu_bytes: usize) {
         if let Some(prev) = self.installed.remove(&coord) {
             self.subtract_installed_stats(coord, &prev);
             self.resident_gpu_bytes -= prev.gpu_bytes;
@@ -532,14 +532,14 @@ impl WorldSyncState {
         self.installed_by_level[coord.level as usize] += 1;
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_sync_from_streamer(&mut self, streamer: &WorldStreamer) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_sync_from_streamer(&mut self, streamer: &WorldStreamer) {
         self.last_stats = streamer.stats();
         self.streamer_idle = streamer.is_idle();
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_apply_mesh_event(&mut self, ev: WorldEvent, defer_install: bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_apply_mesh_event(&mut self, ev: WorldEvent, defer_install: bool) {
         let make_dummy = |geometry: &Arc<SurfaceGeometry>| InstalledChunk {
             entity: Entity::PLACEHOLDER,
             mesh: Handle::default(),
@@ -664,8 +664,8 @@ impl WorldSyncState {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_drain_pending_installs(&mut self, max_count: usize) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_drain_pending_installs(&mut self, max_count: usize) -> usize {
         let mut drained = 0_usize;
         let mut ready_swaps: Vec<u64> = self
             .pending_swaps
@@ -730,7 +730,7 @@ impl WorldSyncState {
 
     /// 只读汇总当前唯一空间需求数与客户端已完成目标交付的块数（仅基准阶段边界调用）。
     #[must_use]
-    pub(crate) fn spatial_demand_snapshot(
+    pub fn spatial_demand_snapshot(
         &self,
         streamer: Option<&WorldStreamer>,
     ) -> SpatialDemandSnapshot {
@@ -781,7 +781,7 @@ impl WorldSyncState {
 
     /// 只读抽查单个世界坐标参考点的流式交付覆盖状态（仅基准阶段边界调用，零堆分配）。
     #[must_use]
-    pub(crate) fn probe_spatial_point(
+    pub fn probe_spatial_point(
         &self,
         world_pos_m: [f32; 3],
         streamer: Option<&WorldStreamer>,
@@ -933,7 +933,7 @@ impl WorldSyncState {
     }
 
     /// 切世界/退回标题页时彻底清空全部已生成实体、网格句柄与同步状态（保留单调 `next_pack_ticket` 防旧任务串台）。
-    pub(crate) fn clear_all(
+    pub fn clear_all(
         &mut self,
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
@@ -1054,7 +1054,7 @@ impl Plugin for WorldSyncPlugin {
 }
 
 /// 仅在基准/精细剖析启用时向 `RenderApp` 注册分段检查点探针，避免默认游戏路径承担额外调度与读钟开销。
-pub(crate) fn register_detailed_render_profiling(render_app: &mut bevy::app::SubApp) {
+pub fn register_detailed_render_profiling(render_app: &mut bevy::app::SubApp) {
     use bevy::render::mesh::{RenderMesh, allocator::allocate_and_free_meshes};
     use bevy::render::render_asset::prepare_assets;
     use bevy::render::renderer::{RenderGraph, RenderGraphSystems, render_system};

@@ -8,12 +8,14 @@ use bevy::prelude::*;
 use bevy_framepace::FramepaceSettings;
 use world::ContentRegistry;
 
-use crate::camera::{CameraState, RenderScalePresenter};
 use crate::diagnostics::{FrameDiagnostics, MainCpuFrameTimer};
 #[cfg(any(feature = "gpu-timing", test))]
 use crate::diagnostics::{GpuPassSample, collect_fresh_gpu_pass_batch, latest_gpu_batch_time};
 use crate::settings::scaled_3d_size;
-use crate::world_sync::{RenderCpuSample, RenderSnapshot, SharedRenderTelemetry, WorldSyncState};
+use renderer::camera::{CameraState, RenderScalePresenter};
+use renderer::world_sync::{
+    RenderCpuSample, RenderSnapshot, SharedRenderTelemetry, WorldSyncState,
+};
 
 use super::config::{BenchConfig, BenchOutcome, BenchStage};
 use super::edit_persist::{EditExecState, PersistExecState};

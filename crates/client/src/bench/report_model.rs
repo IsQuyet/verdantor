@@ -1,7 +1,7 @@
 use world::LOD_LEVEL_COUNT;
 use world::serde::Serialize;
 
-use crate::world_sync::{
+use renderer::world_sync::{
     RenderCpuSample, SpatialDemandSnapshot, SyncFrameProfile, SyncQueueSnapshot, WorldSyncState,
 };
 

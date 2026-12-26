@@ -13,12 +13,12 @@ use world::{
     WorldMeta, WorldStorage, WorldStreamer,
 };
 
-use crate::camera::{CameraState, FlyCamera};
-use crate::light_volume::LightVolumeState;
-use crate::material::SharedTerrainMaterial;
 use crate::persist::{PersistExpectation, save_and_shutdown_streamer};
 use crate::player::{ColliderHoldState, MoveMode, PlayerState};
-use crate::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
+use renderer::camera::{CameraState, FlyCamera};
+use renderer::light_volume::LightVolumeState;
+use renderer::material::SharedTerrainMaterial;
+use renderer::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
 use super::config::{
     ACK_ENDPOINT_DESCRIPTION, EDIT_BENCH_SCULPT_RADIUS_M, EDIT_BENCH_SETTLE_FRAMES,

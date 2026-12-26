@@ -172,7 +172,7 @@ fn collect_fresh_gpu_pass_batch_separates_passes_and_rejects_ambiguous_multi_vie
 fn render_schedule_first_to_post_cleanup_pushes_indexed_render_cpu_sample() {
     use bevy::render::{Render, RenderSystems};
 
-    use crate::world_sync::{
+    use renderer::world_sync::{
         ExtractedTerrainMeshes, RENDER_CPU_RING_CAP, RenderCpuFrameTimer, RenderTelemetry,
         mark_render_cpu_start, record_render_cpu_end,
     };

@@ -16,7 +16,7 @@ use bevy::render::render_resource::{
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::{ShaderDefVal, ShaderRef, load_shader_library};
 use voxel::ChunkCoord;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use voxel::{BlockId, NaturalId};
 use world::ContentRegistry;
 
@@ -104,7 +104,7 @@ pub fn new_terrain_uniform_buffer(uniform: &TerrainUniform) -> ShaderBuffer {
 }
 
 /// 在 `PostUpdate` 将变更后的 [`TerrainGlobals`] 原地同步至 [`ShaderBuffer`]（定长 96 B，零 BindGroup 重建）。
-pub(crate) fn flush_terrain_globals_system(
+pub fn flush_terrain_globals_system(
     globals: Res<TerrainGlobals>,
     shared_buf: Option<Res<SharedTerrainUniformBuffer>>,
     mut buffers: Option<ResMut<Assets<ShaderBuffer>>>,
@@ -139,7 +139,7 @@ pub(crate) fn world_offset_vec4(anchor: ChunkCoord) -> Vec4 {
 }
 
 /// 按当前世界绑定调色板刷新全局共享 `TerrainMaterial` 查找表，并同步世界锚点偏移。
-pub(crate) fn refresh_terrain_material(
+pub fn refresh_terrain_material(
     shared_mat: &SharedTerrainMaterial,
     materials: &mut Assets<TerrainMaterial>,
     globals: Option<&mut TerrainGlobals>,
@@ -279,7 +279,7 @@ impl MaterialSlotMap {
         table[idx >> 2][idx & 3] = u32::from(slot);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     fn get_entry(table: &[UVec4; GPU_MATERIAL_SLOTS / 4], id: u16) -> u32 {
@@ -290,14 +290,14 @@ impl MaterialSlotMap {
         table[idx >> 2][idx & 3]
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub fn natural_slot(&self, id: NaturalId) -> u32 {
         Self::get_entry(&self.natural_to_slot, id.0)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub fn block_slot(&self, id: BlockId) -> u32 {
@@ -330,7 +330,7 @@ pub struct TerrainExtension {
 
 impl TerrainExtension {
     /// 仅根据 [`ContentRegistry`] 烘焙 GPU 统一材质表（无真实 GPU 纹理句柄，适用于纯数据/单元测试）。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn from_registry(registry: &ContentRegistry) -> Self {
         Self::from_registry_with_atlas(
@@ -855,7 +855,7 @@ emissive_light = [3, 9, 14]
     fn terrain_wesl_shaders_parse_with_bevy_wesl_frontend() {
         let terrain = bevy::shader::Shader::from_wesl(
             include_str!("terrain.wesl"),
-            "embedded://client/terrain.wesl",
+            "embedded://renderer/terrain.wesl",
         );
         assert!(
             !terrain.imports.is_empty(),
@@ -864,7 +864,7 @@ emissive_light = [3, 9, 14]
 
         let prepass = bevy::shader::Shader::from_wesl(
             include_str!("terrain_prepass.wesl"),
-            "embedded://client/terrain_prepass.wesl",
+            "embedded://renderer/terrain_prepass.wesl",
         );
         assert!(
             !prepass.imports.is_empty(),

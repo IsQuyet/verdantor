@@ -13,14 +13,14 @@ use world::{
     preview_placement,
 };
 
-use crate::camera::{CameraState, ClientStep, FlyCamera};
-use crate::day_night::HandheldLightTarget;
 use crate::inventory_ui::PlayerInventory;
-use crate::light_volume::LightVolumeState;
-use crate::material::SharedTerrainMaterial;
 use crate::menu::PauseMenuState;
 use crate::player::{MoveMode, PlayerState};
-use crate::world_sync::{StreamerHost, WorldSyncState};
+use renderer::camera::{CameraState, ClientStep, FlyCamera};
+use renderer::day_night::HandheldLightTarget;
+use renderer::light_volume::LightVolumeState;
+use renderer::material::SharedTerrainMaterial;
+use renderer::world_sync::{StreamerHost, WorldSyncState};
 
 const MAX_REACH_METERS: f32 = 12.0;
 const MINING_COOLDOWN_SECS: f32 = 0.12;
@@ -925,9 +925,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::camera::{CameraPlugin, CameraState, ViewConfig};
-    use crate::material::{TerrainExtension, TerrainMaterial};
     use crate::player::{ColliderHoldState, PlayerPlugin, PlayerState};
+    use renderer::camera::{CameraPlugin, CameraState, ViewConfig};
+    use renderer::material::{TerrainExtension, TerrainMaterial};
 
     struct TempPackDir(PathBuf);
 
@@ -1404,9 +1404,9 @@ mod tests {
 
     #[test]
     fn held_lantern_updates_renderer_handheld_light_target_and_point_light() {
-        use crate::camera::ViewConfig;
-        use crate::day_night::{HandheldLight, TimeOfDay, setup_lighting, sync_handheld_light};
-        use crate::render_config::TimeMode;
+        use renderer::camera::ViewConfig;
+        use renderer::config::TimeMode;
+        use renderer::day_night::{HandheldLight, TimeOfDay, setup_lighting, sync_handheld_light};
 
         let content = Arc::new(ContentRegistry::builtin_core().clone());
         let mut app = App::new();

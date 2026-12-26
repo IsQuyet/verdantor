@@ -26,13 +26,13 @@ use bevy_framepace::FramepaceSettings;
 use voxel::ChunkCoord;
 use world::ContentRegistry;
 
-use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
 use crate::diagnostics::{BenchActivity, DiagnosticStep, FrameDiagnostics, mark_main_update_end};
-use crate::light_volume::LightVolumeState;
-use crate::material::TerrainGlobals;
-use crate::pbr_atlas::PbrAtlasStats;
 use crate::player::PlayerState;
-use crate::world_sync::{
+use renderer::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
+use renderer::light_volume::LightVolumeState;
+use renderer::material::TerrainGlobals;
+use renderer::pbr_atlas::PbrAtlasStats;
+use renderer::world_sync::{
     SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState,
     register_detailed_render_profiling,
 };

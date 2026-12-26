@@ -1,25 +1,16 @@
 mod bench;
-mod camera;
 mod data_paths;
-mod day_night;
 mod diagnostics;
 mod dock_ui;
 mod editing;
 mod hud;
 mod inventory_ui;
-mod light_volume;
-mod material;
 mod menu;
-mod mesh_pack;
-mod pbr_atlas;
 mod persist;
 mod player;
 mod radial_ui;
-mod render_config;
 mod settings;
-mod telemetry;
 mod title;
-mod world_sync;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -41,11 +32,7 @@ use crate::bench::{
     STEADY_DEFAULT_SECS, WARMUP_DEFAULT_SECS, default_timeout_for_stages_with_durations,
     parse_bench_stages_cli,
 };
-use crate::camera::{
-    CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
-};
 use crate::data_paths::{LocalDataPaths, is_blank_os, load_base_content};
-use crate::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use crate::diagnostics::{
     DiagnosticsPlugin, ReproPose, default_world_seed, install_panic_diagnostic_hook,
     parse_repro_pose_arg,
@@ -54,9 +41,7 @@ use crate::dock_ui::DockUiPlugin;
 use crate::editing::{EditState, EditingPlugin};
 use crate::hud::HudPlugin;
 use crate::inventory_ui::{InventoryUiPlugin, PlayerInventory};
-use crate::material::TerrainPlugin;
 use crate::menu::{GameMode, MenuPlugin, PauseMenuState, interactive_winit_settings};
-use crate::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
 use crate::persist::PersistExitPlugin;
 use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
@@ -67,7 +52,15 @@ use crate::settings::{
     parse_resolution_arg,
 };
 use crate::title::{BaseContentRegistry, TitlePlugin};
-use crate::world_sync::{InitialWorldSeed, SharedRenderTelemetry, WorldSyncPlugin, WorldSyncState};
+use renderer::camera::{
+    CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
+};
+use renderer::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
+use renderer::material::TerrainPlugin;
+use renderer::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
+use renderer::world_sync::{
+    InitialWorldSeed, SharedRenderTelemetry, WorldSyncPlugin, WorldSyncState,
+};
 
 struct CliOptions {
     radius_chunks: i64,
@@ -1313,9 +1306,9 @@ mod tests {
             let pose = parsed.repro_pose.expect("repro_pose 必须解析成功");
             let cam_state = CameraState::from_pose(true, pose.pos, pose.yaw, pose.pitch);
             let local_pos = Vec3::new(
-                pose.pos[0] - cam_state.anchor.x as f32 * crate::mesh_pack::CHUNK_SIZE_METERS,
-                pose.pos[1] - cam_state.anchor.y as f32 * crate::mesh_pack::CHUNK_SIZE_METERS,
-                pose.pos[2] - cam_state.anchor.z as f32 * crate::mesh_pack::CHUNK_SIZE_METERS,
+                pose.pos[0] - cam_state.anchor.x as f32 * renderer::mesh_pack::CHUNK_SIZE_METERS,
+                pose.pos[1] - cam_state.anchor.y as f32 * renderer::mesh_pack::CHUNK_SIZE_METERS,
+                pose.pos[2] - cam_state.anchor.z as f32 * renderer::mesh_pack::CHUNK_SIZE_METERS,
             );
             assert_eq!(
                 cam_state.chunk_coord(local_pos),

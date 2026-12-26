@@ -12,7 +12,6 @@ use world::{
     ResolvedDockSlot, SculptMode,
 };
 
-use crate::camera::CameraState;
 use crate::dock_ui::{
     SLOT_ACTIVE_BG, SLOT_DEPLETED_BG, SLOT_HOVER_BG, SLOT_IDLE_BG, SLOT_IDLE_BORDER,
     SLOT_MISSING_BORDER, TEXT_ERR, format_dock_meta, reset_rel_if_set, short_name,
@@ -23,6 +22,7 @@ use crate::menu::{
     ACCENT_BORDER, BTN_PRESS_BG, CARD_BG, CARD_BORDER, GameMode, MenuStep, OVERLAY_BG,
     PauseMenuState, TEXT_MUTED, TEXT_PRIMARY, UiPage, set_flex_vis, set_text,
 };
+use renderer::camera::CameraState;
 
 /// 轮盘中心取消死区半径（像素）。
 pub(crate) const RADIAL_DEADZONE_PX: f32 = 28.0;
@@ -658,7 +658,6 @@ mod tests {
     use world::{CharacterState, MaterialForm, PlacementContext, PlacementShape, SculptContext};
 
     use super::*;
-    use crate::camera::{CameraPlugin, FlyCamera, ViewConfig};
     use crate::data_paths::LocalDataPaths;
     use crate::dock_ui::{
         DockRoot, DockUiPlugin, ItemContextAction, ItemContextButton, ItemContextOverlay,
@@ -666,12 +665,13 @@ mod tests {
     use crate::editing::EditingPlugin;
     use crate::hud::HudPlugin;
     use crate::inventory_ui::{InventoryOverlay, InventoryUiPlugin};
-    use crate::material::{SharedTerrainMaterial, TerrainMaterial};
     use crate::menu::MenuPlugin;
     use crate::persist::PersistExitPlugin;
     use crate::player::{ColliderHoldState, MoveMode, PlayerPlugin, PlayerState};
     use crate::title::{BaseContentRegistry, TitleAction, TitleButton, TitlePlugin};
-    use crate::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
+    use renderer::camera::{CameraPlugin, FlyCamera, ViewConfig};
+    use renderer::material::{SharedTerrainMaterial, TerrainMaterial};
+    use renderer::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
 
     struct TempSaves(PathBuf);
 
@@ -1140,7 +1140,7 @@ mod tests {
         let mesh_ids_before: Vec<_> = {
             let world = app.world_mut();
             world
-                .query_filtered::<&Mesh3d, With<crate::world_sync::TerrainChunk>>()
+                .query_filtered::<&Mesh3d, With<renderer::world_sync::TerrainChunk>>()
                 .iter(world)
                 .map(|m| m.0.id())
                 .collect()
@@ -1175,7 +1175,7 @@ mod tests {
         let mesh_ids_after: Vec<_> = {
             let world = app.world_mut();
             world
-                .query_filtered::<&Mesh3d, With<crate::world_sync::TerrainChunk>>()
+                .query_filtered::<&Mesh3d, With<renderer::world_sync::TerrainChunk>>()
                 .iter(world)
                 .map(|m| m.0.id())
                 .collect()

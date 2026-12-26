@@ -9,16 +9,16 @@ use world::{
     DockSlotStatus, LOD_LEVEL_COUNT, MaterialForm, NaturalPlacementMode, PlacementShape, SculptMode,
 };
 
-use crate::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
-use crate::day_night::TimeOfDay;
 use crate::diagnostics::{DebugViewMode, FrameDiagnostics, SPARKLINE_BARS};
 use crate::editing::EditState;
 use crate::inventory_ui::PlayerInventory;
 use crate::menu::{GameMode, PauseMenuState};
-use crate::pbr_atlas::PbrAtlasStats;
 use crate::player::{ColliderHoldState, MoveMode, PlayerState};
 use crate::settings::scaled_3d_size;
-use crate::world_sync::{SharedRenderTelemetry, WorldSyncState};
+use renderer::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
+use renderer::day_night::TimeOfDay;
+use renderer::pbr_atlas::PbrAtlasStats;
+use renderer::world_sync::{SharedRenderTelemetry, WorldSyncState};
 
 const HUD_REFRESH_INTERVAL_SECS: f32 = 0.18;
 const SPARKLINE_MAX_MS: f32 = 25.0;
@@ -1440,7 +1440,7 @@ mod tests {
         use voxel::ChunkCoord;
         use world::ContentRegistry;
 
-        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
         // 模拟隐藏前遗留的旧正值（1 MiB），但当前已过时（fresh=false）。
         telemetry.update_published_metrics(|m| m.gpu_geom_bytes = 1024 * 1024);
 
@@ -1513,7 +1513,7 @@ mod tests {
         use std::sync::Arc;
         use world::ContentRegistry;
 
-        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
         let mut player = PlayerState::from_meta([8.0, 16.0, 8.0], true);
         player.collider_hold = ColliderHoldState::WaitingLoading;
 
@@ -1561,7 +1561,7 @@ mod tests {
         use std::sync::Arc;
         use world::ContentRegistry;
 
-        let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+        let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
         let mut sync = WorldSyncState::new(false);
         sync.set_active_world(Some("Demo".to_owned()), 1);
 

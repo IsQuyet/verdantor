@@ -10,11 +10,11 @@ use voxel::ChunkCoord;
 #[cfg(test)]
 use world::LodCoord;
 
-use crate::camera::CameraState;
 use crate::diagnostics::{BenchActivity, FrameDiagnostics};
 use crate::persist::create_world_storage;
 use crate::player::PlayerState;
-use crate::world_sync::{RenderSnapshot, WorldSyncState};
+use renderer::camera::CameraState;
+use renderer::world_sync::{RenderSnapshot, WorldSyncState};
 
 use super::config::{
     ACK_ENDPOINT_DESCRIPTION, BenchOutcome, BenchStage, DEST_RENDER_ACK_TIMEOUT_SECS,

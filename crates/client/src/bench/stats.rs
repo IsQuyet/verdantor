@@ -1,7 +1,7 @@
 use crate::diagnostics::FrameDiagnostics;
 #[cfg(any(feature = "gpu-timing", test))]
 use crate::diagnostics::GpuPassBatch;
-use crate::world_sync::{RenderSnapshot, WorldSyncState};
+use renderer::world_sync::{RenderSnapshot, WorldSyncState};
 
 use super::config::{
     BenchStage, EXPLORE_SEGMENT_COUNT, EXPLORE_SEGMENT_DISTANCE_M, OVER_BUDGET_THRESHOLD_MS,

@@ -12,7 +12,6 @@ use world::{
     SculptMode,
 };
 
-use crate::camera::CameraState;
 use crate::editing::EditState;
 use crate::inventory_ui::{InventoryCell, InventoryUiState, PlayerInventory};
 use crate::menu::{
@@ -20,6 +19,7 @@ use crate::menu::{
     OVERLAY_BG, PauseMenuState, ROW_BG, TEXT_MUTED, TEXT_PRIMARY, UiPage, apply_button_style,
     set_flex_vis, set_text,
 };
+use renderer::camera::CameraState;
 
 const DOCK_KEYS: [KeyCode; DEFAULT_DOCK_SLOTS] = [
     KeyCode::Digit1,
@@ -1658,17 +1658,17 @@ mod tests {
     use world::{CharacterState, VOXEL_SIZE_METERS, WorldStorage};
 
     use super::*;
-    use crate::camera::{CameraPlugin, FlyCamera, ViewConfig};
     use crate::data_paths::LocalDataPaths;
     use crate::editing::EditingPlugin;
     use crate::hud::HudPlugin;
     use crate::inventory_ui::{InventoryOverlay, InventoryUiPlugin};
-    use crate::material::{SharedTerrainMaterial, TerrainMaterial};
     use crate::menu::{GameMode, MenuAction, MenuButton, MenuPlugin};
     use crate::persist::PersistExitPlugin;
     use crate::player::{ColliderHoldState, MoveMode, PlayerPlugin, PlayerState};
     use crate::title::{BaseContentRegistry, TitleAction, TitleButton, TitlePlugin};
-    use crate::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
+    use renderer::camera::{CameraPlugin, FlyCamera, ViewConfig};
+    use renderer::material::{SharedTerrainMaterial, TerrainMaterial};
+    use renderer::world_sync::{StreamerHost, WorldSyncPlugin, WorldSyncState};
 
     struct TempSaves(PathBuf);
 

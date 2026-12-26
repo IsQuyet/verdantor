@@ -1,8 +1,8 @@
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 use bevy::diagnostic::{Diagnostic, DiagnosticsStore};
 #[cfg(feature = "gpu-timing")]
 use bevy::prelude::Local;
@@ -28,7 +28,7 @@ pub struct MainCpuFrameTimer {
     last_completed_post_update_ms: Option<f32>,
     last_main_end_telemetry_ns: u64,
     last_first_next_telemetry_ns: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     test_clock_offset_ns: u64,
 }
 
@@ -48,7 +48,7 @@ impl Default for MainCpuFrameTimer {
             last_completed_post_update_ms: None,
             last_main_end_telemetry_ns: 0,
             last_first_next_telemetry_ns: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_clock_offset_ns: 0,
         }
     }
@@ -58,11 +58,11 @@ impl MainCpuFrameTimer {
     #[inline]
     fn monotonic_ns_from(&self, now: Instant) -> u64 {
         let base = now.duration_since(self.clock_epoch).as_nanos() as u64;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             base.saturating_add(self.test_clock_offset_ns)
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             base
         }
@@ -122,7 +122,7 @@ impl MainCpuFrameTimer {
         self.last_completed_mono_ms
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn rewind_prev_first(&mut self, delta: Duration) {
         if self.prev_first_ns.is_some() {
             self.test_clock_offset_ns = self
@@ -186,7 +186,7 @@ pub fn record_main_cpu_end(
     }
 }
 
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 #[inline]
 fn is_top_level_gpu_pass_diag(diag: &Diagnostic) -> bool {
     let path = diag.path().as_str();
@@ -197,7 +197,7 @@ fn is_top_level_gpu_pass_diag(diag: &Diagnostic) -> bool {
 }
 
 /// 返回诊断存储中最新顶层 GPU Pass 时间戳批次时刻（无有效样本时为 `None`）。
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 #[inline]
 #[must_use]
 pub fn latest_gpu_batch_time(store: &DiagnosticsStore) -> Option<Instant> {
@@ -220,7 +220,7 @@ pub fn latest_gpu_batch_time(store: &DiagnosticsStore) -> Option<Instant> {
 /// 与单帧 GPU 时间戳同批回读的基准源阶段/圈次标签名（由 `DiagnosticsRecorder::record_u32` 随同帧写入）。
 #[cfg(feature = "gpu-timing")]
 pub const BENCH_GPU_PHASE_TAG_NAME: &str = "verdantor_bench_phase_tag";
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 pub const BENCH_GPU_PHASE_TAG_PATH: &str = "render/verdantor_bench_phase_tag";
 
 /// 与单帧 GPU 时间戳同批回读的诊断帧序号 `frame_seq` 低/高 32 位标签名（`gpu-timing` + `TIMESTAMP_QUERY` 下启用）。
@@ -228,9 +228,9 @@ pub const BENCH_GPU_PHASE_TAG_PATH: &str = "render/verdantor_bench_phase_tag";
 const DIAG_GPU_FRAME_SEQ_LO_NAME: &str = "verdantor_diag_frame_seq_lo";
 #[cfg(feature = "gpu-timing")]
 const DIAG_GPU_FRAME_SEQ_HI_NAME: &str = "verdantor_diag_frame_seq_hi";
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 pub const DIAG_GPU_FRAME_SEQ_LO_PATH: &str = "render/verdantor_diag_frame_seq_lo";
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 pub const DIAG_GPU_FRAME_SEQ_HI_PATH: &str = "render/verdantor_diag_frame_seq_hi";
 
 /// 在 `RenderApp` 提取当帧诊断帧序号供 GPU 时间戳标签同批写入。
@@ -306,7 +306,7 @@ pub fn record_diag_gpu_frame_seq(
 }
 
 /// 单批异步硬件 GPU Pass 耗时拆解（严格分离主 3D 视图、深度预通道、阴影、显式后处理/UI 与未分类通道，不累加嵌套子区间）。
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuPassBatch {
     pub main_opaque_pass_ms: Option<f64>,
@@ -327,7 +327,7 @@ pub struct GpuPassBatch {
     pub source_phase_tag: Option<u32>,
 }
 
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GpuPassBucket {
     MainOpaque3d,
@@ -337,7 +337,7 @@ enum GpuPassBucket {
     Other,
 }
 
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 #[inline]
 fn classify_top_level_gpu_pass(pass: &str) -> GpuPassBucket {
     match pass {
@@ -369,14 +369,14 @@ fn classify_top_level_gpu_pass(pass: &str) -> GpuPassBucket {
     }
 }
 
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 #[inline]
 fn add_opt_ms(acc: &mut Option<f64>, val: f64) {
     *acc = Some(acc.unwrap_or(0.0) + val);
 }
 
 /// 采集最新到达的单批异步硬件 GPU Pass 耗时拆解（同批次时间戳不重复返回）。
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 pub fn collect_fresh_gpu_pass_batch(
     store: &DiagnosticsStore,
     last_batch_time: &mut Option<Instant>,
@@ -516,7 +516,7 @@ pub fn collect_fresh_gpu_pass_batch(
 }
 
 /// 单帧异步硬件 GPU Pass 耗时汇总（附带同批解码的可选 `frame_seq`）。
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GpuPassSample {
     pub frame_seq: Option<u64>,
@@ -528,7 +528,7 @@ pub struct GpuPassSample {
     pub other_ms: Option<f32>,
 }
 
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 fn read_single_u32_tag_at(
     store: &DiagnosticsStore,
     path: &str,
@@ -554,7 +554,7 @@ fn read_single_u32_tag_at(
     found
 }
 
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 fn read_gpu_frame_seq_at(store: &DiagnosticsStore, batch_time: Instant) -> Option<u64> {
     let lo = read_single_u32_tag_at(store, DIAG_GPU_FRAME_SEQ_LO_PATH, batch_time)?;
     let hi = read_single_u32_tag_at(store, DIAG_GPU_FRAME_SEQ_HI_PATH, batch_time)?;
@@ -566,7 +566,7 @@ fn read_gpu_frame_seq_at(store: &DiagnosticsStore, batch_time: Instant) -> Optio
 /// - 同一批时间戳若包含双相机同名 Pass 的多条记录，均会完整累加而不被 `back()` 丢弃；
 /// - 无新批次到达或 3D 视图无新时间戳时自动排除陈旧时间片且零堆分配返回空；
 /// - 缺失或冲突的 `frame_seq` 标签返回 `frame_seq: None`，上层绝不误归属到到达帧。
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 pub fn collect_fresh_gpu_pass_samples(
     store: &DiagnosticsStore,
     last_batch_time: &mut Option<Instant>,

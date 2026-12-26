@@ -6,7 +6,7 @@ use world::{
     WorldEvent, WorldStorage, WorldStreamer, toml,
 };
 
-use crate::world_sync::SpatialProbeStatus;
+use renderer::world_sync::SpatialProbeStatus;
 
 use super::super::*;
 use super::harness::{
@@ -567,9 +567,9 @@ fn settled_but_never_recovered_catch_up_keeps_recovery_none_and_fails_validity()
                     continue;
                 }
                 let c = ChunkCoord::new(
-                    (pt[0] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
-                    (pt[1] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
-                    (pt[2] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                    (pt[0] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                    (pt[1] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                    (pt[2] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
                 );
                 sync.test_apply_mesh_event(WorldEvent::MeshUnloaded(LodCoord::l0(c)), false);
             }

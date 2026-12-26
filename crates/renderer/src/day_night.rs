@@ -4,10 +4,10 @@ use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder};
 use bevy::prelude::*;
 
 use crate::camera::{FlyCamera, ViewConfig};
+use crate::config::TimeMode;
 use crate::material::{
     DAY_CAVE_AMBIENT, DAY_SKY_AMBIENT, NIGHT_CAVE_AMBIENT, NIGHT_SKY_AMBIENT, TerrainGlobals,
 };
-use crate::render_config::TimeMode;
 
 /// `Auto` 模式冷启动相位（对应明亮晴朗的上午时段，确保玩家首帧即看到清晰日照与立体阴影）。
 pub(crate) const AUTO_INITIAL_PHASE: f32 = 0.34;
@@ -320,7 +320,7 @@ pub fn sample_lighting(phase: f32) -> LightingSample {
     }
 }
 
-pub(crate) fn setup_lighting(
+pub fn setup_lighting(
     mut commands: Commands,
     view_config: Res<ViewConfig>,
     time_of_day: Option<Res<TimeOfDay>>,

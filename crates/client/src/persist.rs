@@ -13,11 +13,11 @@ use bevy::prelude::*;
 use voxel::{BlockId, ChunkCoord, NaturalSample};
 use world::{ContentRegistry, PlayerProfile, WorldMeta, WorldStorage, WorldStreamer};
 
-use crate::camera::{CameraState, ClientStep, FlyCamera};
 use crate::inventory_ui::PlayerInventory;
-use crate::material::TerrainGlobals;
 use crate::player::{MoveMode, PlayerState};
-use crate::world_sync::StreamerHost;
+use renderer::camera::{CameraState, ClientStep, FlyCamera};
+use renderer::material::TerrainGlobals;
+use renderer::world_sync::StreamerHost;
 
 pub(crate) fn create_world_storage(
     dir: &Path,
@@ -203,7 +203,7 @@ struct AutosaveContext<'w, 's> {
 fn autosave_world_checkpoint(
     ctx: AutosaveContext,
     mut streamer_host: NonSendMut<StreamerHost>,
-    mut sync: Option<ResMut<crate::world_sync::WorldSyncState>>,
+    mut sync: Option<ResMut<renderer::world_sync::WorldSyncState>>,
     mut guard: ResMut<PersistExitGuard>,
 ) {
     let Some(streamer) = streamer_host.streamer.as_mut() else {
@@ -423,7 +423,7 @@ mod tests {
     use voxel::LocalPos;
     use world::{StreamerConfig, TerrainConfig, TerrainGenerator};
 
-    use crate::mesh_pack::CHUNK_SIZE_METERS;
+    use renderer::mesh_pack::CHUNK_SIZE_METERS;
 
     use super::*;
 

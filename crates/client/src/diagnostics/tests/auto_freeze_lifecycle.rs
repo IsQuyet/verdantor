@@ -8,7 +8,7 @@ use super::harness::{
 #[test]
 fn auto_freeze_thresholds_instant_10s_pre_snapshot_3s_post_tail_and_late_render_ack() {
     let dir = TempDiagDir::new("auto_freeze_core");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let mut app = make_auto_freeze_app(dir.path(), Arc::clone(&telemetry), true);
 
     // 先跑 10.2s 正常 300 FPS 帧（3,060 帧 @ 3.34ms）填满 10s 事前窗。
@@ -172,7 +172,7 @@ fn auto_freeze_thresholds_instant_10s_pre_snapshot_3s_post_tail_and_late_render_
     let dir_short = TempDiagDir::new("auto_freeze_gaps");
     let mut app_short = make_auto_freeze_app(
         dir_short.path(),
-        Arc::new(crate::world_sync::RenderTelemetry::default()),
+        Arc::new(renderer::world_sync::RenderTelemetry::default()),
         true,
     );
     app_short
@@ -203,7 +203,7 @@ fn auto_freeze_thresholds_instant_10s_pre_snapshot_3s_post_tail_and_late_render_
 #[test]
 fn expected_pauses_are_tagged_and_excluded_from_auto_freeze_and_bench_cold_load_is_excluded() {
     let dir = TempDiagDir::new("auto_freeze_pauses");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let mut app = make_auto_freeze_app(dir.path(), Arc::clone(&telemetry), true);
 
     step_synthetic_frames(&mut app, 70, 5_000);
@@ -253,7 +253,7 @@ fn expected_pauses_are_tagged_and_excluded_from_auto_freeze_and_bench_cold_load_
     let dir_bench = TempDiagDir::new("auto_freeze_bench");
     let mut bench_app = make_auto_freeze_app(
         dir_bench.path(),
-        Arc::new(crate::world_sync::RenderTelemetry::default()),
+        Arc::new(renderer::world_sync::RenderTelemetry::default()),
         false,
     );
     bench_app
@@ -307,7 +307,7 @@ fn expected_pauses_are_tagged_and_excluded_from_auto_freeze_and_bench_cold_load_
 #[test]
 fn world_switch_mid_tail_and_app_exit_finalize_without_losing_pre_history() {
     let dir = TempDiagDir::new("auto_freeze_lifecycle");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let mut app = make_auto_freeze_app(dir.path(), Arc::clone(&telemetry), true);
 
     // 1. 世界 A 中触发 350ms 冻结，仅收集 200ms 尾段即切换至世界 B：必须立刻收口并标注 world_switch。
@@ -373,7 +373,7 @@ fn world_switch_mid_tail_and_app_exit_finalize_without_losing_pre_history() {
 #[test]
 fn ab003_ab004_concurrent_f10_same_second_non_collision_alignment_and_anti_recursion() {
     let dir = TempDiagDir::new("auto_freeze_ab003_004");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let mut app = make_auto_freeze_app(dir.path(), Arc::clone(&telemetry), true);
 
     step_synthetic_frames(&mut app, 70, 5_000);
@@ -438,7 +438,7 @@ fn ab003_ab004_concurrent_f10_same_second_non_collision_alignment_and_anti_recur
 #[test]
 fn auto_freeze_gpu_pass_backfills_exact_frame_seq_during_tail_without_misattribution() {
     let dir = TempDiagDir::new("auto_freeze_gpu_backfill");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let mut app = make_auto_freeze_app(dir.path(), Arc::clone(&telemetry), true);
     app.insert_resource(DiagnosticsStore::default());
     app.world_mut()
@@ -667,7 +667,7 @@ fn auto_freeze_gpu_pass_backfills_exact_frame_seq_during_tail_without_misattribu
 fn auto_freeze_skips_only_one_boundary_frame_after_unpause_and_focus_regain_while_preserving_hud_warmup()
  {
     let dir = TempDiagDir::new("auto_freeze_1f_boundary");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let mut app = make_auto_freeze_app(dir.path(), Arc::clone(&telemetry), true);
     app.world_mut()
         .resource_mut::<FrameDiagnostics>()
@@ -767,7 +767,7 @@ fn auto_freeze_skips_only_one_boundary_frame_after_unpause_and_focus_regain_whil
     let saves_existed_before = Path::new("saves").exists();
     let mut headless_app = build_plugin_diag_app(
         None,
-        Arc::new(crate::world_sync::RenderTelemetry::default()),
+        Arc::new(renderer::world_sync::RenderTelemetry::default()),
         false,
         None,
     );
@@ -839,7 +839,7 @@ fn auto_freeze_skips_only_one_boundary_frame_after_unpause_and_focus_regain_whil
 #[test]
 fn bench_active_focus_regain_skips_only_one_boundary_frame_while_preserving_cold_load_warmup() {
     let dir = TempDiagDir::new("auto_freeze_bench_focus");
-    let telemetry = Arc::new(crate::world_sync::RenderTelemetry::default());
+    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let mut app = make_auto_freeze_app(dir.path(), Arc::clone(&telemetry), false);
     app.world_mut()
         .resource_mut::<FrameDiagnostics>()

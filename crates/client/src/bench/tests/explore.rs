@@ -579,9 +579,9 @@ fn explore_strict_gate_rejects_transient_recovery_degraded_at_catch_up_end() {
             {
                 let first_pt = build_spatial_probe_points(anchor, view_cfg)[0];
                 let first_l0 = LodCoord::l0(ChunkCoord::new(
-                    (first_pt[0] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
-                    (first_pt[1] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
-                    (first_pt[2] / crate::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                    (first_pt[0] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                    (first_pt[1] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
+                    (first_pt[2] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
                 ));
                 if degrade_to_parent_fallback {
                     let non_empty_geom = Arc::new(mesher::SurfaceGeometry {
