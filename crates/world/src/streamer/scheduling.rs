@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
@@ -174,6 +174,259 @@ impl PartialOrd for PendingGenEntry {
     }
 }
 
+fn gen_sift_up(
+    heap: &mut [PendingGenEntry],
+    pos: &mut HashMap<ChunkCoord, usize>,
+    mut idx: usize,
+) -> bool {
+    let mut moved = false;
+    while idx > 0 {
+        let parent = (idx - 1) >> 1;
+        if heap[idx] > heap[parent] {
+            heap.swap(idx, parent);
+            pos.insert(heap[idx].coord, idx);
+            idx = parent;
+            moved = true;
+        } else {
+            break;
+        }
+    }
+    pos.insert(heap[idx].coord, idx);
+    moved
+}
+
+fn gen_sift_down(
+    heap: &mut [PendingGenEntry],
+    pos: &mut HashMap<ChunkCoord, usize>,
+    mut idx: usize,
+) {
+    let len = heap.len();
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let best = if right < len && heap[right] > heap[left] {
+            right
+        } else {
+            left
+        };
+        if heap[best] > heap[idx] {
+            heap.swap(idx, best);
+            pos.insert(heap[idx].coord, idx);
+            idx = best;
+        } else {
+            break;
+        }
+    }
+    pos.insert(heap[idx].coord, idx);
+}
+
+fn gen_heapify(heap: &mut [PendingGenEntry], pos: &mut HashMap<ChunkCoord, usize>) {
+    for (i, entry) in heap.iter().enumerate() {
+        pos.insert(entry.coord, i);
+    }
+    if heap.len() > 1 {
+        for i in (0..heap.len() / 2).rev() {
+            gen_sift_down(heap, pos, i);
+        }
+    }
+}
+
+/// 索引化 L0 生成优先堆（`heap.len() == pos.len()`）：
+/// 支持 O(log N) 入队、提优与精确删除，消除惰性墓碑导致的堆膨胀与旧高优冒领。
+#[derive(Default)]
+struct PendingGenQueue {
+    heap: Vec<PendingGenEntry>,
+    pos: HashMap<ChunkCoord, usize>,
+    heap_focus: ChunkCoord,
+    heap_dirty: bool,
+}
+
+impl PendingGenQueue {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.pos.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.pos.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn contains(&self, coord: ChunkCoord) -> bool {
+        self.pos.contains_key(&coord)
+    }
+
+    fn clear(&mut self, focus: ChunkCoord) {
+        self.heap.clear();
+        self.pos.clear();
+        self.heap_focus = focus;
+        self.heap_dirty = false;
+    }
+
+    fn push(&mut self, coord: ChunkCoord, prio: bool, focus: ChunkCoord) -> bool {
+        if let Some(&idx) = self.pos.get(&coord) {
+            if prio && !self.heap[idx].prio {
+                self.heap[idx].prio = true;
+                if !self.heap_dirty {
+                    if self.heap_focus == focus {
+                        gen_sift_up(&mut self.heap, &mut self.pos, idx);
+                    } else {
+                        self.heap_dirty = true;
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+        if self.heap.is_empty() {
+            self.heap_focus = focus;
+            self.heap_dirty = false;
+        } else if self.heap_focus != focus {
+            self.heap_dirty = true;
+        }
+        let idx = self.heap.len();
+        self.heap.push(PendingGenEntry {
+            prio,
+            dist2: distance_sq(focus, coord),
+            coord,
+        });
+        if self.heap_dirty {
+            self.pos.insert(coord, idx);
+        } else {
+            gen_sift_up(&mut self.heap, &mut self.pos, idx);
+        }
+        true
+    }
+
+    fn remove(&mut self, coord: ChunkCoord) -> bool {
+        let Some(idx) = self.pos.remove(&coord) else {
+            return false;
+        };
+        let _ = self.heap.swap_remove(idx);
+        if idx < self.heap.len() {
+            if self.heap_dirty {
+                self.pos.insert(self.heap[idx].coord, idx);
+            } else if !gen_sift_up(&mut self.heap, &mut self.pos, idx) {
+                gen_sift_down(&mut self.heap, &mut self.pos, idx);
+            }
+        }
+        if self.heap.is_empty() {
+            self.heap_dirty = false;
+        }
+        true
+    }
+
+    #[inline]
+    fn note_focus(&mut self, focus: ChunkCoord) {
+        if !self.heap.is_empty() && self.heap_focus != focus {
+            self.heap_dirty = true;
+        }
+    }
+
+    fn pop(
+        &mut self,
+        focus: ChunkCoord,
+        priority_gen: &HashSet<ChunkCoord>,
+    ) -> (Option<ChunkCoord>, bool) {
+        if self.heap.is_empty() {
+            self.heap_focus = focus;
+            self.heap_dirty = false;
+            return (None, false);
+        }
+        let mut reheapified = false;
+        if self.heap_dirty || self.heap_focus != focus {
+            for entry in &mut self.heap {
+                entry.prio = priority_gen.contains(&entry.coord);
+                entry.dist2 = distance_sq(focus, entry.coord);
+            }
+            gen_heapify(&mut self.heap, &mut self.pos);
+            self.heap_focus = focus;
+            self.heap_dirty = false;
+            reheapified = true;
+        }
+        let root = self.heap.swap_remove(0);
+        self.pos.remove(&root.coord);
+        if !self.heap.is_empty() {
+            gen_sift_down(&mut self.heap, &mut self.pos, 0);
+        }
+        (Some(root.coord), reheapified)
+    }
+
+    fn retain(
+        &mut self,
+        focus: ChunkCoord,
+        priority_gen: &mut HashSet<ChunkCoord>,
+        mut keep: impl FnMut(ChunkCoord) -> bool,
+    ) {
+        if self.heap.is_empty() {
+            self.heap_focus = focus;
+            self.heap_dirty = false;
+            return;
+        }
+        let pos = &mut self.pos;
+        self.heap.retain_mut(|entry| {
+            let c = entry.coord;
+            if keep(c) {
+                entry.prio = priority_gen.contains(&c);
+                entry.dist2 = distance_sq(focus, c);
+                true
+            } else {
+                pos.remove(&c);
+                priority_gen.remove(&c);
+                false
+            }
+        });
+        gen_heapify(&mut self.heap, &mut self.pos);
+        self.heap_focus = focus;
+        self.heap_dirty = false;
+    }
+
+    #[cfg(test)]
+    fn push_raw(&mut self, prio: bool, dist2: i128, coord: ChunkCoord, focus: ChunkCoord) {
+        if self.heap.is_empty() {
+            self.heap_focus = focus;
+            self.heap_dirty = false;
+        }
+        if let Some(&idx) = self.pos.get(&coord) {
+            self.heap[idx] = PendingGenEntry { prio, dist2, coord };
+            gen_heapify(&mut self.heap, &mut self.pos);
+            return;
+        }
+        let idx = self.heap.len();
+        self.heap.push(PendingGenEntry { prio, dist2, coord });
+        gen_sift_up(&mut self.heap, &mut self.pos, idx);
+    }
+
+    #[cfg(test)]
+    fn assert_consistent(&self) {
+        assert_eq!(
+            self.heap.len(),
+            self.pos.len(),
+            "PendingGenQueue 长度与索引不一致"
+        );
+        for (i, entry) in self.heap.iter().enumerate() {
+            assert_eq!(
+                self.pos.get(&entry.coord).copied(),
+                Some(i),
+                "PendingGenQueue 坐标 {:?} 索引不一致",
+                entry.coord
+            );
+            if !self.heap_dirty && i > 0 {
+                let parent = (i - 1) >> 1;
+                assert!(
+                    self.heap[parent] >= *entry,
+                    "PendingGenQueue 堆序违反 at {parent} -> {i}"
+                );
+            }
+        }
+    }
+}
+
 /// 视图参数、后台异步队列与网格 LRU 缓存状态机（全部字段严格私有）。
 pub(super) struct ViewScheduler {
     view: Option<LodViewParams>,
@@ -182,12 +435,8 @@ pub(super) struct ViewScheduler {
     lod_tree: LodTree,
     node_class_cache: RefCell<NodeClassCache>,
     hysteresis_l0: HashSet<ChunkCoord>,
-    pending_gen: BinaryHeap<PendingGenEntry>,
-    pending_gen_set: HashSet<ChunkCoord>,
+    pending_gen: PendingGenQueue,
     priority_gen: HashSet<ChunkCoord>,
-    pending_gen_heap_focus: ChunkCoord,
-    pending_gen_heap_dirty: bool,
-    pending_gen_needs_dedup: bool,
     in_flight_gen: HashMap<ChunkCoord, u64>,
     needs_mesh: HashSet<ChunkCoord>,
     ready_mesh: HashSet<ChunkCoord>,
@@ -221,12 +470,8 @@ impl ViewScheduler {
             lod_tree: LodTree::default(),
             node_class_cache: RefCell::new(NodeClassCache::default()),
             hysteresis_l0: HashSet::new(),
-            pending_gen: BinaryHeap::new(),
-            pending_gen_set: HashSet::new(),
+            pending_gen: PendingGenQueue::default(),
             priority_gen: HashSet::new(),
-            pending_gen_heap_focus: ChunkCoord::default(),
-            pending_gen_heap_dirty: false,
-            pending_gen_needs_dedup: false,
             in_flight_gen: HashMap::new(),
             needs_mesh: HashSet::new(),
             ready_mesh: HashSet::new(),
@@ -256,12 +501,8 @@ impl ViewScheduler {
         self.lod_tree.clear();
         self.node_class_cache.borrow_mut().clear();
         self.hysteresis_l0.clear();
-        self.pending_gen.clear();
-        self.pending_gen_set.clear();
+        self.pending_gen.clear(self.focus_chunk);
         self.priority_gen.clear();
-        self.pending_gen_heap_focus = self.focus_chunk;
-        self.pending_gen_heap_dirty = false;
-        self.pending_gen_needs_dedup = false;
         self.in_flight_gen.clear();
         self.needs_mesh.clear();
         self.ready_mesh.clear();
@@ -386,115 +627,35 @@ impl ViewScheduler {
         self.next_ticket
     }
 
-    /// O(log N) 入队待生成区块，仅在必要时由 `pop_pending_gen` 惰性 O(N) 重建堆。
+    /// O(log N) 入队待生成区块（索引堆零墓碑、零重复、零旧高优残留）。
     pub(super) fn enqueue_gen(&mut self, coord: ChunkCoord, high_priority: bool) -> bool {
-        let newly_prio = if high_priority {
-            self.priority_gen.insert(coord)
-        } else {
-            false
-        };
-        if self.pending_gen_set.insert(coord) {
-            let prio = self.priority_gen.contains(&coord);
-            self.pending_gen.push(PendingGenEntry {
-                prio,
-                dist2: distance_sq(self.focus_chunk, coord),
-                coord,
-            });
-            if self.pending_gen_heap_focus != self.focus_chunk {
-                self.pending_gen_heap_dirty = true;
-            }
-            return true;
+        if high_priority {
+            self.priority_gen.insert(coord);
         }
-        if newly_prio {
-            self.pending_gen.push(PendingGenEntry {
-                prio: true,
-                dist2: distance_sq(self.focus_chunk, coord),
-                coord,
-            });
-            self.pending_gen_needs_dedup = true;
-            if self.pending_gen_heap_focus != self.focus_chunk {
-                self.pending_gen_heap_dirty = true;
-            }
-            return true;
-        }
-        false
+        let prio = self.priority_gen.contains(&coord);
+        self.pending_gen.push(coord, prio, self.focus_chunk)
     }
 
     #[inline]
     pub(super) fn sort_pending_gen(&mut self) {
-        if self.pending_gen_heap_focus != self.focus_chunk {
-            self.pending_gen_heap_dirty = true;
-        }
-    }
-
-    fn ensure_pending_gen_heap_fresh(&mut self) {
-        if self.pending_gen_set.is_empty() {
-            self.pending_gen.clear();
-            self.pending_gen_heap_dirty = false;
-            self.pending_gen_needs_dedup = false;
-            self.pending_gen_heap_focus = self.focus_chunk;
-            return;
-        }
-        let bloated = self.pending_gen.len() > self.pending_gen_set.len() * 2 + 128;
-        if !self.pending_gen_heap_dirty
-            && self.pending_gen_heap_focus == self.focus_chunk
-            && !bloated
-        {
-            return;
-        }
-        let focus = self.focus_chunk;
-        let pending_gen_set = &self.pending_gen_set;
-        let priority_gen = &self.priority_gen;
-        let mut vec = std::mem::take(&mut self.pending_gen).into_vec();
-        if self.pending_gen_needs_dedup {
-            let mut seen = HashSet::with_capacity(pending_gen_set.len());
-            vec.retain_mut(|entry| {
-                if pending_gen_set.contains(&entry.coord) && seen.insert(entry.coord) {
-                    entry.prio = priority_gen.contains(&entry.coord);
-                    entry.dist2 = distance_sq(focus, entry.coord);
-                    true
-                } else {
-                    false
-                }
-            });
-            self.pending_gen_needs_dedup = false;
-        } else {
-            vec.retain_mut(|entry| {
-                if pending_gen_set.contains(&entry.coord) {
-                    entry.prio = priority_gen.contains(&entry.coord);
-                    entry.dist2 = distance_sq(focus, entry.coord);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        self.pending_gen = BinaryHeap::from(vec);
-        self.pending_gen_heap_focus = focus;
-        self.pending_gen_heap_dirty = false;
-        #[cfg(test)]
-        {
-            self.pending_gen_reheapifies += 1;
-        }
+        self.pending_gen.note_focus(self.focus_chunk);
     }
 
     pub(super) fn pop_pending_gen(&mut self) -> Option<ChunkCoord> {
-        self.ensure_pending_gen_heap_fresh();
-        while let Some(entry) = self.pending_gen.pop() {
-            if self.pending_gen_set.remove(&entry.coord) {
-                return Some(entry.coord);
-            }
+        let (coord, reheapified) = self.pending_gen.pop(self.focus_chunk, &self.priority_gen);
+        #[cfg(test)]
+        if reheapified {
+            self.pending_gen_reheapifies += 1;
         }
-        None
+        #[cfg(not(test))]
+        let _ = reheapified;
+        coord
     }
 
     #[inline]
     pub(super) fn remove_pending_gen_fast(&mut self, coord: ChunkCoord) {
-        if self.pending_gen_set.remove(&coord) && self.pending_gen_set.is_empty() {
-            self.pending_gen.clear();
-            self.pending_gen_heap_dirty = false;
-            self.pending_gen_needs_dedup = false;
-        }
+        self.pending_gen.remove(coord);
+        self.priority_gen.remove(&coord);
     }
 
     #[cfg(test)]
@@ -511,38 +672,12 @@ impl ViewScheduler {
         {
             self.pending_gen_full_retains += 1;
         }
-        if self.pending_gen_set.is_empty() {
-            self.pending_gen.clear();
-            self.pending_gen_heap_focus = focus_chunk;
-            self.pending_gen_heap_dirty = false;
-            self.pending_gen_needs_dedup = false;
-            return;
-        }
         let lod_tree = &self.lod_tree;
-        let pending_gen_set = &mut self.pending_gen_set;
-        let priority_gen = &mut self.priority_gen;
         let in_flight_gen = &self.in_flight_gen;
-        let mut vec = std::mem::take(&mut self.pending_gen).into_vec();
-        let mut seen = HashSet::with_capacity(pending_gen_set.len());
-        vec.retain_mut(|entry| {
-            let c = entry.coord;
-            if !pending_gen_set.contains(&c) || !seen.insert(c) {
-                return false;
-            }
-            if !in_flight_gen.contains_key(&c) && keep(lod_tree, c) {
-                entry.prio = priority_gen.contains(&c);
-                entry.dist2 = distance_sq(focus_chunk, c);
-                true
-            } else {
-                pending_gen_set.remove(&c);
-                priority_gen.remove(&c);
-                false
-            }
-        });
-        self.pending_gen = BinaryHeap::from(vec);
-        self.pending_gen_heap_focus = focus_chunk;
-        self.pending_gen_heap_dirty = false;
-        self.pending_gen_needs_dedup = false;
+        self.pending_gen
+            .retain(focus_chunk, &mut self.priority_gen, |c| {
+                !in_flight_gen.contains_key(&c) && keep(lod_tree, c)
+            });
     }
 
     #[inline]
@@ -583,13 +718,13 @@ impl ViewScheduler {
 
     #[inline]
     pub(super) fn pending_gen_is_empty(&self) -> bool {
-        self.pending_gen_set.is_empty()
+        self.pending_gen.is_empty()
     }
 
     #[cfg(test)]
     #[inline]
     pub(super) fn pending_gen_len(&self) -> usize {
-        self.pending_gen_set.len()
+        self.pending_gen.len()
     }
 
     #[inline]
@@ -774,24 +909,52 @@ impl ViewScheduler {
         self.pending_lod.contains(lod)
     }
 
+    fn note_pending_lod_push_focus(&mut self, focus_chunk: ChunkCoord) {
+        if self.pending_lod.is_empty() {
+            self.pending_lod_sorted_focus = Some(focus_chunk);
+            self.pending_lod_reclassify_dirty = false;
+        } else if self.pending_lod_sorted_focus != Some(focus_chunk) {
+            self.pending_lod_reclassify_dirty = true;
+        }
+    }
+
     #[inline]
     pub(super) fn push_pending_lod_coarsen(
         &mut self,
         level: u8,
         dist2: i128,
         lod: LodCoord,
+        focus_chunk: ChunkCoord,
     ) -> bool {
+        if self.pending_lod.contains(lod) {
+            return false;
+        }
+        self.note_pending_lod_push_focus(focus_chunk);
         self.pending_lod.push_coarsen(level, dist2, lod)
     }
 
     #[inline]
-    pub(super) fn push_pending_lod_regular(&mut self, dist2: i128, lod: LodCoord) -> bool {
+    pub(super) fn push_pending_lod_regular(
+        &mut self,
+        dist2: i128,
+        lod: LodCoord,
+        focus_chunk: ChunkCoord,
+    ) -> bool {
+        if self.pending_lod.contains(lod) {
+            return false;
+        }
+        self.note_pending_lod_push_focus(focus_chunk);
         self.pending_lod.push_regular(dist2, lod)
     }
 
     #[inline]
     pub(super) fn remove_pending_lod(&mut self, lod: LodCoord) -> bool {
-        self.pending_lod.remove(lod)
+        let removed = self.pending_lod.remove(lod);
+        if removed && self.pending_lod.is_empty() {
+            self.pending_lod_sorted_focus = None;
+            self.pending_lod_reclassify_dirty = false;
+        }
+        removed
     }
 
     #[inline]
@@ -803,13 +966,6 @@ impl ViewScheduler {
     pub(super) fn clear_pending_lod_reclassify(&mut self, focus_chunk: ChunkCoord) {
         self.pending_lod_sorted_focus = Some(focus_chunk);
         self.pending_lod_reclassify_dirty = false;
-    }
-
-    #[inline]
-    pub(super) fn ensure_pending_lod_sorted_focus(&mut self, focus_chunk: ChunkCoord) {
-        if self.pending_lod_sorted_focus.is_none() {
-            self.pending_lod_sorted_focus = Some(focus_chunk);
-        }
     }
 
     #[inline]
@@ -876,7 +1032,7 @@ impl ViewScheduler {
 
     #[inline]
     pub(super) fn is_idle(&self) -> bool {
-        self.pending_gen_set.is_empty()
+        self.pending_gen.is_empty()
             && self.in_flight_gen.is_empty()
             && self.needs_mesh.is_empty()
             && self.ready_mesh.is_empty()
@@ -888,7 +1044,7 @@ impl ViewScheduler {
     #[inline]
     pub(super) fn idle_progress_counts(&self) -> (usize, usize, usize, usize) {
         (
-            self.pending_gen_set.len(),
+            self.pending_gen.len(),
             self.needs_mesh.len(),
             self.ready_mesh.len(),
             self.pending_lod.len(),
@@ -898,7 +1054,7 @@ impl ViewScheduler {
     #[inline]
     pub(super) fn queue_stats(&self) -> (usize, usize, usize, usize, usize) {
         (
-            self.pending_gen_set.len(),
+            self.pending_gen.len(),
             self.in_flight_gen.len(),
             self.needs_mesh.len() + self.ready_mesh.len() + self.pending_lod.len(),
             self.in_flight_mesh.len() + self.in_flight_lod.len(),
@@ -951,11 +1107,13 @@ impl ViewScheduler {
 
     #[cfg(test)]
     pub(super) fn clear_pending_gen(&mut self) {
-        self.pending_gen.clear();
-        self.pending_gen_set.clear();
+        self.pending_gen.clear(self.focus_chunk);
         self.priority_gen.clear();
-        self.pending_gen_heap_dirty = false;
-        self.pending_gen_needs_dedup = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_pending_gen_consistent(&self) {
+        self.pending_gen.assert_consistent();
     }
 
     #[cfg(test)]
@@ -1008,7 +1166,7 @@ impl ViewScheduler {
     #[cfg(test)]
     #[inline]
     pub(super) fn pending_gen_set_contains(&self, coord: ChunkCoord) -> bool {
-        self.pending_gen_set.contains(&coord)
+        self.pending_gen.contains(coord)
     }
 
     #[cfg(test)]
@@ -1070,6 +1228,7 @@ impl ViewScheduler {
     #[inline]
     pub(super) fn clear_pending_lod_for_test(&mut self) {
         self.pending_lod.clear();
+        self.pending_lod_sorted_focus = None;
         self.pending_lod_reclassify_dirty = false;
     }
 
@@ -1080,9 +1239,7 @@ impl ViewScheduler {
             self.priority_gen.insert(coord);
         }
         self.pending_gen
-            .push(PendingGenEntry { prio, dist2, coord });
-        self.pending_gen_set.insert(coord);
-        self.pending_gen_heap_focus = self.focus_chunk;
+            .push_raw(prio, dist2, coord, self.focus_chunk);
     }
 
     #[cfg(test)]

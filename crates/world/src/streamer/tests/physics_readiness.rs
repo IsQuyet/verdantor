@@ -39,9 +39,12 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
         streamer
             .scheduling
             .insert_in_flight_gen(far, 10_000 + i as u64);
-        streamer
-            .scheduling
-            .push_pending_lod_regular(1_000_000, LodCoord::new(2, ChunkCoord::new(i, 0, 0)));
+        let focus = streamer.scheduling.focus_chunk();
+        streamer.scheduling.push_pending_lod_regular(
+            1_000_000,
+            LodCoord::new(2, ChunkCoord::new(i, 0, 0)),
+            focus,
+        );
     }
     assert!(!streamer.is_idle());
     assert!(

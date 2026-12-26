@@ -3144,3 +3144,387 @@ fn high_backlog_turnaround_with_edits_and_physics_hold_converges_consistently() 
     assert_eq!(demand_total, delivered_total);
     streamer.assert_transition_index_consistent();
 }
+
+#[test]
+fn downgraded_l2_stale_ancestor_moving_out_of_l0_coverage_unloads_cleanly() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        base_height: 8,
+        relief: 0.0,
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(2, 64, 0));
+
+    // 1. 先在 max_lod = 2 下交付非空 L2 节点。
+    let v_l2 = view_params_vh(
+        [100.0, 12.0, 100.0],
+        [1.0, 0.0, 0.0],
+        200.0,
+        2,
+        LodQuality::Low,
+        2,
+    );
+    streamer.update_view(v_l2);
+    let mut ev = wait_idle(&mut streamer);
+    let l2_anc = streamer
+        .delivery
+        .delivered_bucket(2)
+        .iter()
+        .find(|(_, node)| node.non_empty)
+        .map(|(&c, _)| LodCoord::new(2, c))
+        .expect("应已交付至少 1 个非空 L2 节点");
+
+    // 2. 冻结构网后降至 max_lod = 0：l2_anc 进入 stale_delivered 并等待 L0 子树细化。
+    streamer.set_in_flight_limits(1, 0);
+    let v_l0_near = LodViewParams {
+        camera_pos: [
+            l2_anc.coord.x as f32 * 64.0 + 32.0,
+            12.0,
+            l2_anc.coord.z as f32 * 64.0 + 32.0,
+        ],
+        max_lod: 0,
+        root_radius: 2,
+        ..v_l2
+    };
+    streamer.update_view(v_l0_near);
+    assert!(streamer.delivery.is_stale(l2_anc));
+    assert!(streamer.overlaps_desired_space(l2_anc));
+
+    // 3. 在仍处于 max_lod = 0 的增量移动中移出 l2_anc 的覆盖范围。
+    let v_l0_far = LodViewParams {
+        camera_pos: [
+            l2_anc.coord.x as f32 * 64.0 + 512.0,
+            12.0,
+            l2_anc.coord.z as f32 * 64.0 + 512.0,
+        ],
+        ..v_l0_near
+    };
+    streamer.update_view(v_l0_far);
+    assert!(!streamer.overlaps_desired_space(l2_anc));
+
+    // 4. 恢复并发并结算：必须发出 MeshUnloaded(l2_anc)，零残留、零假收敛。
+    streamer.set_in_flight_limits(64, 64);
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, WorldEvent::MeshUnloaded(c) if *c == l2_anc)),
+        "移出 L0 覆盖后的旧 L2 stale 节点必须被卸载并发送 MeshUnloaded"
+    );
+    assert!(!streamer.delivery.is_stale(l2_anc));
+    assert!(!streamer.is_delivered(l2_anc));
+    assert!(streamer.is_idle());
+    streamer.assert_transition_index_consistent();
+}
+
+#[test]
+fn mixed_supply_chunk_boundary_lantern_edit_updates_neighbor_light_tile_same_frame() {
+    let content = ContentRegistry::builtin_core_arc();
+    let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
+    let brick = brick_id();
+    let generator = TerrainGenerator::new(TerrainConfig {
+        base_height: -64,
+        relief: 0.0,
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let mut streamer =
+        WorldStreamer::new(generator, m1_config(32, 0)).with_content(Arc::clone(&content));
+
+    // 1. 聚焦于编辑块 edit_c = (0, 2, 0) 并先稳定加载。
+    let edit_c = ChunkCoord::new(0, 2, 0);
+    let supply_c = ChunkCoord::new(1, 2, 0);
+    streamer.update_focus(edit_c, 0);
+    let _ = wait_idle(&mut streamer);
+    assert!(!streamer.scheduling.lod_tree().contains_l0(supply_c));
+
+    // 2. 在邻块 supply_c 中构造混合块（含砖块，非均匀）放入 l0_supply_chunks，
+    //    随后扩展半径使 supply_c 晋升入驻 chunks（摘要延迟队列尚未在 poll() 提取）。
+    let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
+    editor.set_block(LocalPos::new(16, 16, 16).unwrap().index(), brick);
+    let mixed_supply = editor.finish();
+    assert!(mixed_supply.uniform_value().is_none());
+    streamer
+        .residency
+        .insert_supply_for_test(supply_c, Arc::new(mixed_supply));
+    streamer.update_focus(edit_c, 1);
+    assert!(streamer.residency.has_chunk(supply_c));
+    assert!(
+        streamer.lighting.pending_summary_extract_len() >= 1,
+        "前置条件：晋升后的混合 supply_c 处于待提取状态"
+    );
+
+    // 3. 在下一次 poll() 之前，立刻在 edit_c 与 supply_c 交界面放置灯笼石。
+    let lantern_voxel = WorldVoxel::new(31, 2 * 32 + 16, 16);
+    let lantern_sample = VoxelSample {
+        block: lantern,
+        ..VoxelSample::AIR
+    };
+    let (outcome, _) = streamer
+        .commit_vdb_edits(&[(lantern_voxel, lantern_sample)])
+        .unwrap();
+
+    // 验证当帧 updated_lights 立即包含 supply_c 的切片，且邻界光照格点亮（零漏片）。
+    assert!(
+        outcome
+            .updated_lights
+            .iter()
+            .any(|tile| tile.coord == supply_c),
+        "紧邻混合 supply 块边界放置光源时，当帧 updated_lights 必须包含邻块 {supply_c:?}"
+    );
+    let nb_light = streamer.light_sample_at(supply_c, [0, 8, 8]).unwrap();
+    assert!(
+        nb_light[0] > 0,
+        "邻块边界格点应立即收到自发光 RGB 光照: {nb_light:?}"
+    );
+}
+
+#[test]
+fn pending_gen_repeated_withdraw_requeue_never_bloats_or_impersonates_high_priority() {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer = WorldStreamer::new(generator, m1_config(16, 0));
+    let focus = ChunkCoord::new(0, 0, 0);
+    streamer.scheduling.set_focus_chunk(focus);
+
+    // 1. 先入队近处普通块与远处普通块作为基线。
+    let near_c = ChunkCoord::new(1, 0, 0);
+    let mid_c = ChunkCoord::new(3, 0, 0);
+    let far_c = ChunkCoord::new(10, 0, 0);
+    assert!(streamer.scheduling.enqueue_gen(near_c, false));
+    assert!(streamer.scheduling.enqueue_gen(mid_c, false));
+    assert!(streamer.scheduling.enqueue_gen(far_c, true));
+
+    // 2. 模拟物理释放撤回 far_c，再以普通优先级重入队，并重复多次边缘撤回重入。
+    for _ in 0..300 {
+        streamer.scheduling.remove_pending_gen_fast(far_c);
+        assert!(streamer.scheduling.enqueue_gen(far_c, false));
+        streamer.scheduling.remove_pending_gen_fast(mid_c);
+        assert!(streamer.scheduling.enqueue_gen(mid_c, false));
+    }
+    assert_eq!(streamer.scheduling.pending_gen_len(), 3);
+    streamer.scheduling.assert_pending_gen_consistent();
+
+    // 3. 验证 pop 零多余重建，且已降为普通优先级的远块绝不冒领高优抢跑近块。
+    streamer.scheduling.reset_backlog_scan_counters();
+    let first = streamer.scheduling.pop_pending_gen();
+    let second = streamer.scheduling.pop_pending_gen();
+    let third = streamer.scheduling.pop_pending_gen();
+    let (reheapifies, _, _, _) = streamer.scheduling.backlog_scan_counters();
+    assert_eq!(reheapifies, 0, "索引堆精确删除与更新不得引起墓碑膨胀重建");
+    assert_eq!(first, Some(near_c));
+    assert_eq!(second, Some(mid_c));
+    assert_eq!(third, Some(far_c));
+}
+
+#[test]
+fn focus_roundtrip_a_b_a_under_backpressure_reorders_pending_queues_without_inversion() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 64, 0));
+
+    let view_a = view_params_vh(
+        [8.0, 24.0, 8.0],
+        [1.0, 0.0, 0.0],
+        720.0,
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        3,
+    );
+    streamer.update_view(view_a);
+    let _ = wait_idle(&mut streamer);
+
+    // 在焦点 A 建立初始队列态后，锁死并发槽并移至远方焦点 B 扩视距以在 B 处灌入新条目。
+    streamer.set_in_flight_limits(1, 0);
+    streamer
+        .scheduling
+        .insert_in_flight_gen(ChunkCoord::new(77_777, 0, 77_777), 777_777);
+    let view_b = view_params_vh(
+        [400.0, 24.0, 400.0],
+        [1.0, 0.0, 0.0],
+        720.0,
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        5,
+    );
+    streamer.update_view(view_b);
+    assert!(streamer.scheduling.pending_gen_len() > 0);
+    assert!(!streamer.scheduling.pending_lod().is_empty());
+
+    // 折返至 A 并保持扩后半径 5（此时队列内含在 B 处按 B 距离入队的条目）。
+    let view_a_expanded = LodViewParams {
+        root_radius: 5,
+        ..view_a
+    };
+    streamer.update_view(view_a_expanded);
+    streamer.scheduling.in_flight_gen_clear_for_test();
+    streamer.set_in_flight_limits(64, 64);
+
+    // 手动触发按 A 焦点重分类并逐个出队校验严格单调由近及远（绝不因曾回到 A 而免重排导致倒置）。
+    let focus_a = streamer.scheduling.focus_chunk();
+    streamer.reclassify_and_sort_pending_lod(focus_a);
+
+    let mut prev_gen_d2 = -1_i128;
+    while let Some(c) = streamer.scheduling.pop_pending_gen() {
+        let d2 = distance_sq(focus_a, c);
+        assert!(
+            d2 >= prev_gen_d2,
+            "折返 A->B->A 后 pending_gen 出队必须严格按 A 距离由近及远: {d2} < {prev_gen_d2}"
+        );
+        prev_gen_d2 = d2;
+    }
+
+    let mut lod_probe = streamer.scheduling.pending_lod().clone();
+    let mut prev_lod_d2 = -1_i128;
+    while let Some(lod) = lod_probe.pop_fair(false) {
+        if streamer.coarsening_priority_level(lod).is_some() {
+            break;
+        }
+        let d2 = world_distance_sq(focus_a, lod);
+        assert!(
+            d2 >= prev_lod_d2,
+            "折返 A->B->A 后 regular pending_lod 出队必须严格按 A 距离由近及远: {d2} < {prev_lod_d2}"
+        );
+        prev_lod_d2 = d2;
+    }
+}
+
+#[test]
+fn tight_light_budget_with_mixed_summaries_advances_light_without_starvation() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = brick_id();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer =
+        WorldStreamer::new(generator, m1_config(8, 0)).with_content(Arc::clone(&content));
+
+    // 1. 预先装载 8 个已有摘要的光照脏块，同时注入 8 个待延迟提取摘要的混合块。
+    for i in 0..8_i64 {
+        let ready_c = ChunkCoord::new(i, 4, 0);
+        let air = Arc::new(ChunkData::uniform(VoxelSample::AIR));
+        let summary = ChunkLightSummary::extract(&air, &content);
+        streamer.insert_chunk(ready_c, air);
+        streamer
+            .lighting
+            .upsert_summary_and_mark_dirty(ready_c, summary);
+
+        let mixed_c = ChunkCoord::new(i, 6, 0);
+        let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
+        editor.set_block(LocalPos::new(1, 1, 1).unwrap().index(), brick);
+        let mixed = Arc::new(editor.finish());
+        streamer.insert_chunk(mixed_c, Arc::clone(&mixed));
+        streamer
+            .lighting
+            .enqueue_summary_extract(mixed_c, mixed, &content);
+    }
+
+    // 2. 在 Duration::ZERO 极端预算下每轮再补入 1 个新混合块：光照求解仍须每轮稳定前向推进。
+    let mut ev = Vec::new();
+    for round in 0..4_i64 {
+        let extra_c = ChunkCoord::new(100 + round, 6, 0);
+        let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
+        editor.set_block(LocalPos::new(2, 2, 2).unwrap().index(), brick);
+        let extra = Arc::new(editor.finish());
+        streamer.insert_chunk(extra_c, Arc::clone(&extra));
+        streamer
+            .lighting
+            .enqueue_summary_extract(extra_c, extra, &content);
+
+        let before_events = ev.len();
+        streamer.poll_with_budget(&mut ev, Some(Duration::ZERO));
+        let new_light_events = ev[before_events..]
+            .iter()
+            .filter(|e| matches!(e, WorldEvent::LightUpdated(_)))
+            .count();
+        assert!(
+            new_light_events >= LIGHT_MICRO_BATCH_SEEDS,
+            "零预算且持续补入混合块时，光照求解第 {round} 轮仍须至少推进 1 微批 ({LIGHT_MICRO_BATCH_SEEDS})，实得 {new_light_events}"
+        );
+    }
+
+    // 3. wait_until_idle 使用 streamer_pool() 并行排空全部剩余摘要与光照。
+    streamer.wait_until_idle(&mut ev);
+    assert_eq!(streamer.lighting.pending_summary_extract_len(), 0);
+    assert!(streamer.lighting.pending_dirty_is_empty());
+    assert!(streamer.is_idle());
+}
+
+#[test]
+fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 64, 0));
+
+    let make_2k_view = |pos: [f32; 3], fwd: [f32; 3]| {
+        view_params_vh(pos, fwd, 1440.0, MAX_LOD_LEVEL, LodQuality::Medium, 7)
+    };
+
+    streamer.update_view(make_2k_view([8.0, 24.0, 8.0], [1.0, -0.15, 0.0]));
+    let mut ev = wait_idle(&mut streamer);
+
+    // 先以背压远跳建立数千级真实积压队列，随后开放真实活跃并发槽模拟边走边后台完工放槽。
+    streamer.set_in_flight_limits(1, 0);
+    streamer
+        .scheduling
+        .insert_in_flight_gen(ChunkCoord::new(66_666, 0, 66_666), 666_666);
+    let mut pos = [512.0_f32, 24.0, 512.0];
+    streamer.update_view(make_2k_view(pos, [1.0, -0.15, 0.0]));
+    assert!(streamer.scheduling.pending_gen_len() >= 1000);
+    assert!(streamer.scheduling.pending_lod().len() >= 300);
+
+    streamer.scheduling.in_flight_gen_clear_for_test();
+    streamer.set_in_flight_limits(16, 16);
+    streamer.scheduling.reset_backlog_scan_counters();
+    streamer.delivery.reset_stale_full_scans();
+    streamer.delivery.reset_coarsening_priority_rebuilds();
+
+    let mut focus_changes = 0_usize;
+    let mut prev_focus = streamer.scheduling.focus_chunk();
+    for frame in 0..16_usize {
+        pos[0] += 8.0;
+        let fwd = if frame < 12 {
+            [1.0, -0.15, 0.0]
+        } else {
+            [-1.0, -0.15, 0.0]
+        };
+        streamer.update_view(make_2k_view(pos, fwd));
+        let cur_focus = streamer.scheduling.focus_chunk();
+        if cur_focus != prev_focus {
+            focus_changes += 1;
+            prev_focus = cur_focus;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        ev.clear();
+        streamer.poll(&mut ev);
+    }
+
+    let (gen_reheapifies, gen_full_retains, lod_reclassifies, lod_full_retains) =
+        streamer.scheduling.backlog_scan_counters();
+    let priority_rebuilds = streamer.delivery.coarsening_priority_rebuilds();
+
+    assert_eq!(streamer.delivery.stale_full_scans(), 0);
+    assert_eq!(gen_full_retains, 0);
+    assert_eq!(lod_full_retains, 0);
+    assert!(
+        gen_reheapifies <= focus_changes + 1,
+        "活跃完工放槽下 pending_gen 重建次数 ({gen_reheapifies}) 必须受限于实际焦点跨越次数 ({focus_changes})"
+    );
+    // 每帧包含 update_view 与 poll 两次 dispatch_pending 机会（16 帧共 32 次调度窗口），
+    // 且期间伴随 8m 连续位移、180° 掉头与活跃后台完工放槽；重构/优先级传播次数必须严格受限于调度窗口数。
+    assert!(
+        lod_reclassifies <= 32 && priority_rebuilds <= 32,
+        "16 帧持续移动+活跃放槽期间重分类({lod_reclassifies})与优先级传播({priority_rebuilds})不得超越调度窗口上界(32)"
+    );
+    streamer.scheduling.assert_pending_gen_consistent();
+    streamer.assert_transition_index_consistent();
+
+    ev.clear();
+    streamer.wait_until_idle(&mut ev);
+    assert!(streamer.is_idle());
+    assert!(streamer.delivery.stale_delivered().is_empty());
+    let (demand_total, delivered_total) = streamer.spatial_demand_counts();
+    assert_eq!(demand_total, delivered_total);
+    streamer.assert_transition_index_consistent();
+}

@@ -14,7 +14,7 @@ use voxel::ChunkCoord;
 
 use super::{
     DEFAULT_INTERACTIVE_LIGHT_BUDGET, INTERACTIVE_GEN_LIMIT_THRESHOLD, LIGHT_MICRO_BATCH_SEEDS,
-    WorldEvent, WorldStreamer, transition::TransitionAction, world_distance_sq,
+    WorldEvent, WorldStreamer, streamer_pool, transition::TransitionAction, world_distance_sq,
 };
 use crate::{lighting::ChunkLightSummary, lod::LodCoord};
 
@@ -461,10 +461,12 @@ impl WorldStreamer {
                 if !pending.is_empty() {
                     let content = &self.content;
                     let extracted: Vec<(ChunkCoord, ChunkLightSummary)> = if pending.len() > 1 {
-                        pending
-                            .into_par_iter()
-                            .map(|(c, data)| (c, ChunkLightSummary::extract(&data, content)))
-                            .collect()
+                        streamer_pool().install(|| {
+                            pending
+                                .into_par_iter()
+                                .map(|(c, data)| (c, ChunkLightSummary::extract(&data, content)))
+                                .collect()
+                        })
                     } else {
                         pending
                             .into_iter()
@@ -490,29 +492,29 @@ impl WorldStreamer {
             return;
         }
 
-        // 交互期按距焦点从近到远消费，并以墙钟微批时间预算限流（每帧至少推进 1 批保证前向推进）。
+        // 交互期按距焦点从近到远消费：先在最多半数预算内增量提取至少 1 份延迟摘要（若存在），
+        // 再确保光照求解微批始终具备确定性前向推进（即使零/紧预算也不被连续混合块入队饿死）。
         let max_dur = budget.unwrap_or(DEFAULT_INTERACTIVE_LIGHT_BUDGET);
+        let summary_budget = max_dur / 2;
         let start = Instant::now();
         let focus_chunk = self.scheduling.focus_chunk();
-        let mut extracted_any = false;
         if !self.lighting.pending_summary_extract_is_empty() {
-            let residency = &self.residency;
-            let mut order = self
-                .lighting
-                .sorted_pending_summary_coords(focus_chunk, |c| residency.has_chunk(c));
-            while let Some(coord) = order.pop() {
-                if let Some(data) = self.lighting.take_pending_summary_entry(coord) {
-                    let summary = ChunkLightSummary::extract(&data, &self.content);
-                    self.lighting.upsert_summary_and_mark_dirty(coord, summary);
-                    extracted_any = true;
-                }
-                if start.elapsed() >= max_dur {
+            loop {
+                let residency = &self.residency;
+                let Some((coord, data)) = self
+                    .lighting
+                    .pop_nearest_pending_summary(focus_chunk, |c| residency.has_chunk(c))
+                else {
+                    break;
+                };
+                let summary = ChunkLightSummary::extract(&data, &self.content);
+                self.lighting.upsert_summary_and_mark_dirty(coord, summary);
+                if self.lighting.pending_summary_extract_is_empty()
+                    || start.elapsed() >= summary_budget
+                {
                     break;
                 }
             }
-        }
-        if extracted_any && start.elapsed() >= max_dur {
-            return;
         }
 
         let residency = &self.residency;
@@ -617,8 +619,9 @@ impl WorldStreamer {
     /// 覆盖直接粗化节点与多跳传递 `UpdateSpec`/`Refine` 粗尺度依赖，消除持续近景积压下的整批粗化饿死。
     pub(super) fn refresh_coarsening_priorities(&mut self) {
         if self.delivery.stale_ancestor_counts_is_empty() {
-            self.delivery.clear_coarsening_priorities();
-            self.scheduling.mark_pending_lod_reclassify_dirty();
+            if self.delivery.clear_coarsening_priorities() {
+                self.scheduling.mark_pending_lod_reclassify_dirty();
+            }
             return;
         }
         let mut best_act: crate::lod_tree::FastHashMap<TransitionAction, u8> =
@@ -686,8 +689,9 @@ impl WorldStreamer {
                 }
             }
         }
-        self.delivery.replace_coarsening_priorities(priorities);
-        self.scheduling.mark_pending_lod_reclassify_dirty();
+        if self.delivery.replace_coarsening_priorities(priorities) {
+            self.scheduling.mark_pending_lod_reclassify_dirty();
+        }
     }
 
     #[inline]
@@ -717,23 +721,29 @@ impl WorldStreamer {
             // 批量入队路径仅做去重入队，绝不在循环内抢先清脏并重建整张粗化依赖图；
             // 统一由批末 `reclassify_and_sort_pending_lod` 或 `dispatch_pending` 按脏标单次传播分类。
             if let Some(lvl) = self.coarsening_priority_level(lod) {
-                self.scheduling.push_pending_lod_coarsen(lvl, dist2, lod);
+                self.scheduling
+                    .push_pending_lod_coarsen(lvl, dist2, lod, focus_chunk);
             } else {
-                self.scheduling.push_pending_lod_regular(dist2, lod);
+                self.scheduling
+                    .push_pending_lod_regular(dist2, lod, focus_chunk);
             }
             return;
         }
         if self.delivery.coarsening_priorities_dirty() {
-            self.scheduling.push_pending_lod_regular(dist2, lod);
+            self.scheduling
+                .push_pending_lod_regular(dist2, lod, focus_chunk);
             self.reclassify_and_sort_pending_lod(focus_chunk);
             return;
         }
         if let Some(lvl) = self.coarsening_priority_level(lod) {
-            let _ = self.scheduling.push_pending_lod_coarsen(lvl, dist2, lod);
+            let _ = self
+                .scheduling
+                .push_pending_lod_coarsen(lvl, dist2, lod, focus_chunk);
         } else {
-            let _ = self.scheduling.push_pending_lod_regular(dist2, lod);
+            let _ = self
+                .scheduling
+                .push_pending_lod_regular(dist2, lod, focus_chunk);
         }
-        self.scheduling.ensure_pending_lod_sorted_focus(focus_chunk);
     }
 
     pub(super) fn reclassify_and_sort_pending_lod(&mut self, focus_chunk: ChunkCoord) {

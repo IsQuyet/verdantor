@@ -33,6 +33,9 @@ pub(super) struct LightingScheduler {
     pending_light_dirty: Vec<ChunkCoord>,
     /// 延迟到 `poll_with_budget` 按预算提取的光照摘要队列（避免主线程 `reconcile_view` / `dispatch_pending` 同步全砖解码）。
     pending_summary_extract: HashMap<ChunkCoord, Arc<ChunkData>>,
+    pending_summary_order: Vec<ChunkCoord>,
+    pending_summary_order_focus: Option<ChunkCoord>,
+    pending_summary_order_dirty: bool,
     /// 等待在下次 `poll()` 统一发射的已卸载光照区块集合（若同一区块在 `poll()` 前重载则自动取消）。
     pending_light_unloads: HashSet<ChunkCoord>,
     /// 稀疏脏块 16×16 天光列遮挡缓存（供 `#76` 天光列顶解耦在未驻留脏块列上 O(1) 复用，编辑/撤销/折叠时失效）。
@@ -45,6 +48,9 @@ impl LightingScheduler {
             light: LightWorld::new(),
             pending_light_dirty: Vec::new(),
             pending_summary_extract: HashMap::new(),
+            pending_summary_order: Vec::new(),
+            pending_summary_order_focus: None,
+            pending_summary_order_dirty: false,
             pending_light_unloads: HashSet::new(),
             dirty_sky_col_blocked: HashMap::new(),
         }
@@ -53,6 +59,9 @@ impl LightingScheduler {
     pub(super) fn clear_pending_and_sky_cache(&mut self) {
         self.pending_light_dirty.clear();
         self.pending_summary_extract.clear();
+        self.pending_summary_order.clear();
+        self.pending_summary_order_focus = None;
+        self.pending_summary_order_dirty = false;
         self.pending_light_unloads.clear();
         self.dirty_sky_col_blocked.clear();
     }
@@ -113,6 +122,7 @@ impl LightingScheduler {
             self.upsert_summary_and_mark_dirty(coord, summary);
         } else {
             self.pending_summary_extract.insert(coord, data);
+            self.pending_summary_order_dirty = true;
         }
     }
 
@@ -347,22 +357,67 @@ impl LightingScheduler {
         &mut self,
         is_chunk_resident: impl Fn(ChunkCoord) -> bool,
     ) -> Vec<(ChunkCoord, Arc<ChunkData>)> {
+        self.pending_summary_order.clear();
+        self.pending_summary_order_dirty = false;
         self.pending_summary_extract
             .drain()
             .filter(|(c, _)| is_chunk_resident(*c))
             .collect()
     }
 
-    pub(super) fn sorted_pending_summary_coords(
+    pub(super) fn pop_nearest_pending_summary(
         &mut self,
         focus_chunk: ChunkCoord,
         is_chunk_resident: impl Fn(ChunkCoord) -> bool,
-    ) -> Vec<ChunkCoord> {
-        self.pending_summary_extract
-            .retain(|c, _| is_chunk_resident(*c));
-        let mut coords: Vec<ChunkCoord> = self.pending_summary_extract.keys().copied().collect();
-        coords.sort_unstable_by_key(|&c| std::cmp::Reverse(distance_sq(focus_chunk, c)));
-        coords
+    ) -> Option<(ChunkCoord, Arc<ChunkData>)> {
+        if self.pending_summary_extract.is_empty() {
+            self.pending_summary_order.clear();
+            self.pending_summary_order_dirty = false;
+            return None;
+        }
+        if self.pending_summary_order_dirty || self.pending_summary_order_focus != Some(focus_chunk)
+        {
+            self.pending_summary_extract
+                .retain(|c, _| is_chunk_resident(*c));
+            self.pending_summary_order.clear();
+            self.pending_summary_order
+                .extend(self.pending_summary_extract.keys().copied());
+            self.pending_summary_order
+                .sort_unstable_by_key(|&c| std::cmp::Reverse(distance_sq(focus_chunk, c)));
+            self.pending_summary_order_focus = Some(focus_chunk);
+            self.pending_summary_order_dirty = false;
+        }
+        while let Some(coord) = self.pending_summary_order.pop() {
+            if let Some(data) = self.pending_summary_extract.remove(&coord)
+                && is_chunk_resident(coord)
+            {
+                return Some((coord, data));
+            }
+        }
+        self.pending_summary_extract.clear();
+        None
+    }
+
+    pub(super) fn take_pending_summary_entries_in_columns(
+        &mut self,
+        cols: &HashSet<(i64, i64)>,
+    ) -> Vec<(ChunkCoord, Arc<ChunkData>)> {
+        if self.pending_summary_extract.is_empty() || cols.is_empty() {
+            return Vec::new();
+        }
+        let coords: Vec<ChunkCoord> = self
+            .pending_summary_extract
+            .keys()
+            .copied()
+            .filter(|c| cols.contains(&(c.x, c.z)))
+            .collect();
+        let mut out = Vec::with_capacity(coords.len());
+        for c in coords {
+            if let Some(data) = self.pending_summary_extract.remove(&c) {
+                out.push((c, data));
+            }
+        }
+        out
     }
 
     #[inline]

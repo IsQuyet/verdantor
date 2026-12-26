@@ -313,8 +313,25 @@ impl WorldStreamer {
                     .retain_pending_lod(|_, lod| !drop_pending_lods.contains(&lod));
             }
         } else if cut_changed && !self.delivery.stale_is_empty() {
-            // 常规增量移动仅沿 `diff.removed` 剪枝回溯失去替代者的滞留节点，绝不每步全表扫描 `stale_delivered`。
+            // 常规增量移动沿 `diff.removed` 向上回溯至 MAX_LOD_LEVEL（覆盖降档后残留的高层旧祖先）
+            // 并剪枝向下遍历失去替代者的滞留子节点，绝不每步全表扫描 `stale_delivered`。
+            let mut checked_ancestors: HashSet<LodCoord> = HashSet::new();
             for &r in &diff.removed {
+                let mut cur = r;
+                while cur.level < MAX_LOD_LEVEL {
+                    cur = cur.parent();
+                    if !checked_ancestors.insert(cur) {
+                        break;
+                    }
+                    if self.delivery.is_stale(cur)
+                        && !self.overlaps_desired_space(cur)
+                        && self.find_desired_ancestor(cur).is_none()
+                    {
+                        self.delivery.mark_stale_cleanup_dirty(cur);
+                        self.delivery
+                            .wake_action_waiters(TransitionAction::Refine(cur));
+                    }
+                }
                 if r.level > 0
                     && self.stale_ancestor_count(r) > 0
                     && !self.overlaps_desired_space(r)
@@ -465,8 +482,8 @@ impl WorldStreamer {
                             touches_coarsening = true;
                         }
                     } else if track_coarsen_dirty
-                        && (self.stale_ancestor_count(x) > 0
-                            || self.coarsening_priority_level(x).is_some())
+                        && ((self.is_desired(x) && self.stale_ancestor_count(x) > 0)
+                            || self.delivery.coarsening_priority_in_map(x))
                     {
                         touches_coarsening = true;
                     }
@@ -474,9 +491,9 @@ impl WorldStreamer {
                         for (_, dir) in TRANSITION_FACE_DIRS {
                             if let Some(c) = x.coord.offset(dir[0], dir[1], dir[2]) {
                                 let nb = LodCoord::new(x.level, c);
-                                if self.stale_ancestor_count(nb) > 0
+                                if (self.is_desired(nb) && self.stale_ancestor_count(nb) > 0)
                                     || self.delivery.is_stale(nb)
-                                    || self.coarsening_priority_level(nb).is_some()
+                                    || self.delivery.coarsening_priority_in_map(nb)
                                     || self.delivery.pending_spec_contains(nb)
                                 {
                                     touches_coarsening = true;
