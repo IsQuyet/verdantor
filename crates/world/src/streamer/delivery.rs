@@ -12,10 +12,7 @@ use super::{
     delivery_key::{DeliveredNode, DeliveryKey, StagedNode},
     transition::{ClusterAttempt, ClusterScratch, TransitionAction, TransitionDirtyState},
 };
-use crate::{
-    lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
-    worldgen::TerrainFieldMode,
-};
+use crate::lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 
 /// 视觉交付表、暂存换挡表与增量过渡状态机（全部字段严格私有）。
 pub(super) struct VisualDelivery {
@@ -140,26 +137,6 @@ impl VisualDelivery {
             self.empty_stale_refine_candidates.remove(&lod);
         }
         self.delivered[lod.level as usize].remove(&lod.coord)
-    }
-
-    /// 原地晋升无深洞粗节点在 `delivered` / `staged` 中的场求值域（几何逐位一致，零重建）。
-    pub(super) fn promote_coarse_field_mode(
-        &mut self,
-        lod: LodCoord,
-        desired_mode: TerrainFieldMode,
-    ) -> bool {
-        debug_assert!(lod.level > 0);
-        if let Some(node) = self.delivered[lod.level as usize].get_mut(&lod.coord) {
-            node.key = node.key.with_coarse_field_mode(desired_mode);
-        }
-        let mut staged_promoted = false;
-        if let Some(staged) = self.staged_meshes.get_mut(&lod)
-            && staged.key.field_mode() != desired_mode
-        {
-            staged.key = staged.key.with_coarse_field_mode(desired_mode);
-            staged_promoted = true;
-        }
-        staged_promoted
     }
 
     #[inline]

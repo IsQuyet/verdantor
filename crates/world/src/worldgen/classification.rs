@@ -10,118 +10,7 @@ use crate::{
     lod_tree::{LodContentBounds, RegionClass},
 };
 
-/// 默认浅表洞口窄带埋深（体素；`24` 体素 = `12.0m`）。
-///
-/// 密度编码饱和半宽为 `2.0` 体素，因此在距真 3D 宏壳外表面 `0..11.0m` 埋深内，
-/// 表壳场 `F_shell` 与完整场 `F_full` 逐位完全一致，完整保留可见洞口与浅层凹陷；
-/// 在 `11.0..12.0m` 埋深处通过宏壳有符号距离平滑封为水密实岩后壁，深腹跳过洞穴噪声。
-pub const DEFAULT_CAVE_MOUTH_DEPTH_VOXELS: u16 = 24;
-
-/// 消费方无关的真 3D 宏壳（Macro Shell）保守区域分类结果。
-///
-/// 将“宏壳外表面与 3D 埋深”和“内部洞穴网络”显式解耦为真 3D 场语义（不假设 2D 高度图，
-/// 兼容未来真 3D 悬崖、浮岛与巨型洞窟扩展），供 `LodTree`、天光列顶遮挡以及未来粗光照剪裁图等
-/// 下游消费方统一查询，不把特定消费方策略写死在地形生成器内。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MacroShellClass {
-    /// 区域（含可选构网边带）严格位于宏壳之外且全为均匀空气。
-    OutsideAir,
-    /// 区域（含可选构网边带）严格位于宏壳之外且全为均匀水体。
-    OutsideWater,
-    /// 区域可能触及宏壳外表面或海面。
-    SurfaceBand,
-    /// 区域严格埋藏于宏壳实体内部，任意采样点到宏壳外表面的 3D 保守最小埋深不小于
-    /// `min_burial_voxels`（体素，>= 0，1 体素 = 0.5m）。
-    DeepInterior { min_burial_voxels: f32 },
-}
-
-impl MacroShellClass {
-    #[inline]
-    #[must_use]
-    pub const fn is_outside_air(self) -> bool {
-        matches!(self, Self::OutsideAir)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_outside_water(self) -> bool {
-        matches!(self, Self::OutsideWater)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_surface_band(self) -> bool {
-        matches!(self, Self::SurfaceBand)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_deep_interior(self) -> bool {
-        matches!(self, Self::DeepInterior { .. })
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn min_burial_voxels(self) -> Option<f32> {
-        match self {
-            Self::DeepInterior { min_burial_voxels } => Some(min_burial_voxels),
-            Self::OutsideAir | Self::OutsideWater | Self::SurfaceBand => None,
-        }
-    }
-}
-
-/// 地形场求值域：显式区分完整内部洞穴场（`F_full`）与深腹封洞宏壳场（`F_shell`）。
-///
-/// 同一求值域内全层 `L0..=L4` 共享逐格位级一致的有效 L0 符号与 1:2 过渡二分，保证严格 0 开放边水密。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum TerrainFieldMode {
-    /// 完整权威场（`F_full`）：宏壳外表面 + 全深度内部洞穴网络（用于玩家近身完整域、物理碰撞与 VDB 脏块区）。
-    #[default]
-    Full,
-    /// 远景宏壳表壳场（`F_shell`）：宏壳外表面 + 埋深 `<= cave_mouth_depth_voxels` 的浅表洞口窄带；
-    /// 凡 3D 宏壳有符号距离 `d_macro < -cave_mouth_depth_voxels` 的深腹区域封为实心岩并跳过洞穴噪声。
-    MacroShell { cave_mouth_depth_voxels: u16 },
-}
-
-impl TerrainFieldMode {
-    /// 返回默认浅表洞口窄带宽度（`DEFAULT_CAVE_MOUTH_DEPTH_VOXELS`）的宏壳表壳场模式。
-    #[inline]
-    #[must_use]
-    pub const fn default_macro_shell() -> Self {
-        Self::MacroShell {
-            cave_mouth_depth_voxels: DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
-        }
-    }
-}
-
-/// 计算指定场求值域下当前点的有效洞穴上界（返回 `None` 表示深腹已饱和封死为实心岩，可跳过洞穴噪声求值）。
-#[inline]
-pub(super) fn cave_cap_for_mode(
-    terrain_dist: f32,
-    rel_y: f32,
-    mode: TerrainFieldMode,
-) -> Option<f32> {
-    let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
-    let cap = match mode {
-        TerrainFieldMode::Full => roof_cap,
-        TerrainFieldMode::MacroShell {
-            cave_mouth_depth_voxels,
-        } => roof_cap.min(f32::from(cave_mouth_depth_voxels) + terrain_dist),
-    };
-    if cap > -2.5 { Some(cap) } else { None }
-}
-
 impl TerrainGenerator {
-    /// 采样指定 L0 体素处的真 3D 宏壳有符号距离（体素；`< 0` 表示位于宏壳实体内部，埋深为 `-sdf`；`> 0` 表示位于宏壳之外）。
-    #[inline]
-    #[must_use]
-    pub fn eval_macro_shell_sdf_at(&self, wx: i64, wy: i64, wz: i64) -> f32 {
-        let base_i = i128::from(self.config.base_height);
-        let rel_y = (i128::from(wy) - base_i) as f32 + 0.5;
-        let (rel_h, inv_norm) = self.eval_height_at_i128(i128::from(wx), i128::from(wz));
-        (rel_y - rel_h) * inv_norm
-    }
-
     /// 判断指定 L0 区块按当前地形生成器配置是否严格位于程序化纯空天区域（全空气、无液体、无自然/洞穴地形）。
     #[must_use]
     pub fn is_chunk_uniform_sky(&self, coord: ChunkCoord) -> bool {
@@ -188,152 +77,67 @@ impl TerrainGenerator {
         self.uniform_sample_for_class(self.classify_lod_node(LodCoord::l0(coord)))
     }
 
-    /// 直接按精确整数体素坐标对任意 LOD 节点执行保守单态/表面分类（完整权威场 `TerrainFieldMode::Full`）。
+    /// 直接按精确整数体素坐标对任意 LOD 节点执行保守单态/表面分类（含构网 Halo 边带）。
     #[must_use]
     pub(crate) fn classify_lod_node(&self, node: LodCoord) -> RegionClass {
-        self.classify_lod_node_in_mode(node, TerrainFieldMode::Full)
-    }
-
-    /// 按指定场求值域（`Full` 或 `MacroShell`）对任意 LOD 节点执行精确整数保守单态/表面分类。
-    #[must_use]
-    pub(crate) fn classify_lod_node_in_mode(
-        &self,
-        node: LodCoord,
-        mode: TerrainFieldMode,
-    ) -> RegionClass {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
             return RegionClass::MaybeSurface;
         };
-        self.classify_voxel_box_in_mode(min_v, max_excl, mode)
+        self.classify_voxel_box(min_v, max_excl)
     }
 
-    /// 按精确整数体素坐标对任意 LOD 节点执行消费方无关的真 3D 宏壳分类（含构网 Halo 边带）。
-    #[must_use]
-    pub fn classify_macro_shell_lod_node(&self, node: LodCoord) -> MacroShellClass {
-        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
-            return MacroShellClass::SurfaceBand;
-        };
-        self.classify_macro_shell_voxel_box(min_v, max_excl, true)
-    }
-
-    /// 尝试仅凭全局高度包络 O(1) 解析判定节点宏壳分类（无需 5×5 噪声求值与缓存驻留）。
+    /// 尝试仅凭全局高度包络 O(1) 解析判定节点分类（无需 5×5 噪声求值与缓存驻留）。
     #[inline]
     #[must_use]
-    pub(crate) fn try_classify_macro_shell_lod_node_analytic(
-        &self,
-        node: LodCoord,
-    ) -> Option<MacroShellClass> {
+    pub(crate) fn try_classify_lod_node_analytic(&self, node: LodCoord) -> Option<RegionClass> {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
-            return Some(MacroShellClass::SurfaceBand);
+            return Some(RegionClass::MaybeSurface);
         };
-        let params = self.macro_shell_box_params(min_v, max_excl, true);
-        self.try_classify_macro_shell_analytic(&params)
+        let params = self.region_box_params(min_v, max_excl, true);
+        self.try_classify_analytic(&params)
     }
 
-    /// 在已排除 O(1) 解析早退后执行局部 5×5 宏壳高度包络分类（供分类缓存未命中路径复用）。
+    /// 在已排除 O(1) 解析早退后执行局部 5×5 高度包络分类（供分类缓存未命中路径复用）。
     #[must_use]
-    pub(crate) fn classify_macro_shell_lod_node_local(&self, node: LodCoord) -> MacroShellClass {
+    pub(crate) fn classify_lod_node_local(&self, node: LodCoord) -> RegionClass {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
-            return MacroShellClass::SurfaceBand;
+            return RegionClass::MaybeSurface;
         };
-        let params = self.macro_shell_box_params(min_v, max_excl, true);
-        self.classify_macro_shell_local(&params)
+        let params = self.region_box_params(min_v, max_excl, true);
+        self.classify_local(&params)
     }
 
-    /// 将已求得的消费方无关 [`MacroShellClass`] 按指定场求值域映射为 [`RegionClass`]（O(1)，零噪声）。
-    #[inline]
+    /// 直接按精确整数体素半开包围盒 `[min_voxel, max_excl_voxel)` 执行保守单态/表面分类（含构网 Halo 边带）。
     #[must_use]
-    pub(crate) fn region_class_for_lod_macro_shell(
+    pub(crate) fn classify_voxel_box(
         &self,
-        node: LodCoord,
-        shell: MacroShellClass,
-        mode: TerrainFieldMode,
+        min_voxel: [i128; 3],
+        max_excl_voxel: [i128; 3],
     ) -> RegionClass {
-        match shell {
-            MacroShellClass::OutsideAir => RegionClass::AlwaysAir,
-            MacroShellClass::OutsideWater => RegionClass::AlwaysWater,
-            MacroShellClass::SurfaceBand => RegionClass::MaybeSurface,
-            MacroShellClass::DeepInterior { min_burial_voxels } => {
-                let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
-                    return RegionClass::MaybeSurface;
-                };
-                self.deep_interior_region_class(min_v, max_excl, min_burial_voxels, mode, true)
-            }
-        }
+        self.classify_voxel_box_opt_halo(min_voxel, max_excl_voxel, true)
     }
 
-    /// 判断指定 LOD 节点在 `MacroShell { cave_mouth_depth_voxels }` 域下的构网结果是否可能与 `Full` 域不同。
-    ///
-    /// 返回 `false` 表示该节点（含构网边带）无深腹洞穴被封死，两种场求值域逐位完全等价（例如纯地表 `cy = 0` 块），
-    /// 下游可免于在跨近身域边界时做无意义的双模式重网。
     #[must_use]
-    pub(crate) fn may_have_deep_caves_beyond_mouth(
-        &self,
-        node: LodCoord,
-        cave_mouth_depth_voxels: u16,
-    ) -> bool {
-        if !self.config.caves {
-            return false;
-        }
-        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
-            return true;
-        };
-        if !self.has_interior_caves_in_voxel_box(min_v, max_excl, true) {
-            return false;
-        }
-        let (halo_min_y, _, _, _) = voxel_box_halo_y(min_v, max_excl, true);
-        let base_i = i128::from(self.config.base_height);
-        let rel_min_y = (halo_min_y - base_i) as f32;
-        // 埋深 d = (rel_h - rel_y) * inv_norm <= max_relief - rel_min_y；
-        // 当最大可能埋深 <= cave_mouth_depth_voxels - 2.5 时，mouth_cap >= 2.5，F_shell 与 F_full 逐位一致。
-        let max_possible_burial = self.max_relief - rel_min_y;
-        max_possible_burial > f32::from(cave_mouth_depth_voxels) - 2.5
-    }
-
-    /// 判断体素半开包围盒（可选含构网 Halo 边带）是否可能与内部洞穴网络带相交。
-    #[must_use]
-    pub(crate) fn has_interior_caves_in_voxel_box(
+    fn classify_voxel_box_opt_halo(
         &self,
         min_voxel: [i128; 3],
         max_excl_voxel: [i128; 3],
         include_halo: bool,
-    ) -> bool {
-        if !self.config.caves {
-            return false;
+    ) -> RegionClass {
+        let params = self.region_box_params(min_voxel, max_excl_voxel, include_halo);
+        if let Some(class) = self.try_classify_analytic(&params) {
+            return class;
         }
-        let (halo_min_y, halo_max_y, _, _) =
-            voxel_box_halo_y(min_voxel, max_excl_voxel, include_halo);
-        let base_i = i128::from(self.config.base_height);
-        let rel_min_y = (halo_min_y - base_i) as f32;
-        let rel_max_y = (halo_max_y - base_i) as f32;
-        rel_max_y >= CAVE_MIN_REL_Y - 4.0 && rel_min_y <= CAVE_MAX_REL_Y + 4.0
-    }
-
-    /// 直接按精确整数体素半开包围盒 `[min_voxel, max_excl_voxel)` 执行消费方无关的真 3D 宏壳保守分类。
-    ///
-    /// - `include_halo = true`：扩充与 `fill_lod_halo_impl` 严格对齐的构网 Halo 边带（供 `LodTree`/构网剪枝）；
-    /// - `include_halo = false`：仅检查精确体素本体（供天光列顶遮挡等无 Halo 消费者）。
-    #[must_use]
-    pub(crate) fn classify_macro_shell_voxel_box(
-        &self,
-        min_voxel: [i128; 3],
-        max_excl_voxel: [i128; 3],
-        include_halo: bool,
-    ) -> MacroShellClass {
-        let params = self.macro_shell_box_params(min_voxel, max_excl_voxel, include_halo);
-        if let Some(shell) = self.try_classify_macro_shell_analytic(&params) {
-            return shell;
-        }
-        self.classify_macro_shell_local(&params)
+        self.classify_local(&params)
     }
 
     #[inline]
-    fn macro_shell_box_params(
+    fn region_box_params(
         &self,
         min_voxel: [i128; 3],
         max_excl_voxel: [i128; 3],
         include_halo: bool,
-    ) -> MacroShellBoxParams {
+    ) -> RegionBoxParams {
         let ox = min_voxel[0].min(max_excl_voxel[0]);
         let oy = min_voxel[1].min(max_excl_voxel[1]);
         let oz = min_voxel[2].min(max_excl_voxel[2]);
@@ -358,8 +162,11 @@ impl TerrainGenerator {
         let sea_i = i128::from(self.config.sea_level);
         let rel_min_y = (halo_min_y - base_i) as f32;
         let rel_max_y = (halo_max_y - base_i) as f32;
+        let in_cave_band = self.config.caves
+            && rel_max_y >= CAVE_MIN_REL_Y - 4.0
+            && rel_min_y <= CAVE_MAX_REL_Y + 4.0;
 
-        MacroShellBoxParams {
+        RegionBoxParams {
             ox,
             oz,
             span_x,
@@ -371,135 +178,65 @@ impl TerrainGenerator {
             rel_min_y,
             rel_max_y,
             sea_i,
+            in_cave_band,
         }
     }
 
     #[inline]
-    fn try_classify_macro_shell_analytic(
-        &self,
-        params: &MacroShellBoxParams,
-    ) -> Option<MacroShellClass> {
-        // 1. O(1) 全局高空纯空天早退（相对 base_height 整数差值，避免大绝对高度 f32 舍入失精）。
-        if params.rel_min_y >= self.max_relief + 2.5 * self.max_normalizer
-            && params.halo_min_y >= params.sea_i
-        {
-            return Some(MacroShellClass::OutsideAir);
+    fn try_classify_analytic(&self, params: &RegionBoxParams) -> Option<RegionClass> {
+        // 1. O(1) 全局高空纯空天或纯深水早退（相对 base_height 整数差值，避免大绝对高度 f32 舍入失精）。
+        if params.rel_min_y >= self.max_relief + 2.5 * self.max_normalizer {
+            if params.halo_min_y >= params.sea_i {
+                return Some(RegionClass::AlwaysAir);
+            }
+            if params.halo_max_y <= params.sea_i {
+                return Some(RegionClass::AlwaysWater);
+            }
         }
-        // 2. O(1) 全局极深内部早退：当全局最浅可能埋深已 >= 64 体素（32m）时免算 5×5 局部高度包络。
-        let global_min_burial = (-self.max_relief - params.rel_max_y) / self.max_normalizer;
-        if global_min_burial >= 64.0 {
-            return Some(MacroShellClass::DeepInterior {
-                min_burial_voxels: global_min_burial,
-            });
+        // 2. O(1) 全局深地下早退：洞穴带内必为 MaybeSurface，洞穴带外埋深 >= 4.0 体素必为 AlwaysSolid。
+        if params.rel_max_y < -self.max_relief {
+            if params.in_cave_band {
+                return Some(RegionClass::MaybeSurface);
+            }
+            let global_min_burial = (-self.max_relief - params.rel_max_y) / self.max_normalizer;
+            if global_min_burial >= 4.0 {
+                return Some(RegionClass::AlwaysSolid);
+            }
         }
         None
     }
 
-    fn classify_macro_shell_local(&self, params: &MacroShellBoxParams) -> MacroShellClass {
-        // 局部 5×5 宏观倍频 + 高频解析幅值包络，计算保守局部宏壳边界。
-        let (local_min_rel_h, local_max_rel_h) = self.local_macro_height_bounds(
+    fn classify_local(&self, params: &RegionBoxParams) -> RegionClass {
+        // 局部 5×5 宏观倍频 + 高频解析幅值包络，计算保守局部地表高度边界。
+        let (local_min_rel_h, local_max_rel_h) = self.local_height_bounds(
             params.ox - params.halo_neg,
             params.oz - params.halo_neg,
             params.span_x + params.halo_neg + params.halo_pos,
             params.span_z + params.halo_neg + params.halo_pos,
         );
 
-        // 严格位于宏壳外表面之外：全在海平面以上为纯空天，全在海平面以下为均匀纯水体。
+        // 严格位于地表之上：全在海平面以上为纯空天，全在海平面以下为均匀纯水体。
         if params.rel_min_y >= local_max_rel_h + 2.5 * self.max_normalizer {
             if params.halo_min_y >= params.sea_i {
-                return MacroShellClass::OutsideAir;
+                return RegionClass::AlwaysAir;
             }
             if params.halo_max_y <= params.sea_i {
-                return MacroShellClass::OutsideWater;
+                return RegionClass::AlwaysWater;
             }
         }
 
-        // 严格埋藏于宏壳实体内部：按最大法向归一化系数换算保守 3D 欧氏最小埋深（体素）。
-        if params.rel_max_y < local_min_rel_h {
+        // 严格位于地表之下且不与洞穴带相交：埋深 >= 4.0 体素保证为均匀实心岩。
+        if !params.in_cave_band && params.rel_max_y < local_min_rel_h {
             let min_burial_voxels = (local_min_rel_h - params.rel_max_y) / self.max_normalizer;
-            return MacroShellClass::DeepInterior { min_burial_voxels };
-        }
-
-        MacroShellClass::SurfaceBand
-    }
-
-    /// 直接按精确整数体素半开包围盒 `[min_voxel, max_excl_voxel)` 执行保守单态/表面分类（完整权威场 `Full`）。
-    #[must_use]
-    pub(crate) fn classify_voxel_box(
-        &self,
-        min_voxel: [i128; 3],
-        max_excl_voxel: [i128; 3],
-    ) -> RegionClass {
-        self.classify_voxel_box_in_mode(min_voxel, max_excl_voxel, TerrainFieldMode::Full)
-    }
-
-    /// 按指定场求值域（`Full` 或 `MacroShell`）对精确整数体素半开包围盒执行保守单态/表面分类。
-    #[must_use]
-    pub(crate) fn classify_voxel_box_in_mode(
-        &self,
-        min_voxel: [i128; 3],
-        max_excl_voxel: [i128; 3],
-        mode: TerrainFieldMode,
-    ) -> RegionClass {
-        self.classify_voxel_box_in_mode_opt_halo(min_voxel, max_excl_voxel, mode, true)
-    }
-
-    #[must_use]
-    fn classify_voxel_box_in_mode_opt_halo(
-        &self,
-        min_voxel: [i128; 3],
-        max_excl_voxel: [i128; 3],
-        mode: TerrainFieldMode,
-        include_halo: bool,
-    ) -> RegionClass {
-        match self.classify_macro_shell_voxel_box(min_voxel, max_excl_voxel, include_halo) {
-            MacroShellClass::OutsideAir => RegionClass::AlwaysAir,
-            MacroShellClass::OutsideWater => RegionClass::AlwaysWater,
-            MacroShellClass::SurfaceBand => RegionClass::MaybeSurface,
-            MacroShellClass::DeepInterior { min_burial_voxels } => self.deep_interior_region_class(
-                min_voxel,
-                max_excl_voxel,
-                min_burial_voxels,
-                mode,
-                include_halo,
-            ),
-        }
-    }
-
-    #[inline]
-    fn deep_interior_region_class(
-        &self,
-        min_voxel: [i128; 3],
-        max_excl_voxel: [i128; 3],
-        min_burial_voxels: f32,
-        mode: TerrainFieldMode,
-        include_halo: bool,
-    ) -> RegionClass {
-        let in_cave_band =
-            self.has_interior_caves_in_voxel_box(min_voxel, max_excl_voxel, include_halo);
-        if !in_cave_band {
             if min_burial_voxels >= 4.0 {
-                RegionClass::AlwaysSolid
-            } else {
-                RegionClass::MaybeSurface
-            }
-        } else {
-            match mode {
-                TerrainFieldMode::Full => RegionClass::MaybeSurface,
-                TerrainFieldMode::MacroShell {
-                    cave_mouth_depth_voxels,
-                } => {
-                    if min_burial_voxels >= f32::from(cave_mouth_depth_voxels) + 4.0 {
-                        RegionClass::AlwaysSolid
-                    } else {
-                        RegionClass::MaybeSurface
-                    }
-                }
+                return RegionClass::AlwaysSolid;
             }
         }
+
+        RegionClass::MaybeSurface
     }
 
-    fn local_macro_height_bounds(
+    fn local_height_bounds(
         &self,
         x0: i128,
         z0: i128,
@@ -546,41 +283,19 @@ impl TerrainGenerator {
         }
     }
 
-    /// 对任意 3D 世界空间包围盒 `[min_m, max_m)`（米）执行消费方无关的真 3D 宏壳保守分类（含构网 Halo 边带）。
-    ///
-    /// 当 `f32` 输入边界超出逐整数体素可精确分辨的范围（`|v_voxel| > 2^24`）时，保守退回 [`MacroShellClass::SurfaceBand`]。
-    #[must_use]
-    pub fn classify_macro_shell_region(&self, min_m: [f32; 3], max_m: [f32; 3]) -> MacroShellClass {
-        let Some((min_v, max_excl)) = meters_box_to_exact_voxels(min_m, max_m) else {
-            return MacroShellClass::SurfaceBand;
-        };
-        self.classify_macro_shell_voxel_box(min_v, max_excl, true)
-    }
-
-    /// 对任意 3D 世界空间包围盒 `[min_m, max_m)`（米）执行保守单态/表面分类（完整权威场 `Full`）。
+    /// 对任意 3D 世界空间包围盒 `[min_m, max_m)`（米）执行保守单态/表面分类。
     ///
     /// 当 `f32` 输入边界超出逐整数体素可精确分辨的范围（`|v_voxel| > 2^24`）时，保守退回 [`RegionClass::MaybeSurface`]，
     /// 避免大绝对坐标下因 `f32` 舍入丢失区块跨度而误剪混合地表。
     #[must_use]
     pub fn classify_region(&self, min_m: [f32; 3], max_m: [f32; 3]) -> RegionClass {
-        self.classify_region_in_mode(min_m, max_m, TerrainFieldMode::Full)
-    }
-
-    /// 按指定场求值域（`Full` 或 `MacroShell`）对任意 3D 世界空间包围盒执行保守单态/表面分类。
-    #[must_use]
-    pub fn classify_region_in_mode(
-        &self,
-        min_m: [f32; 3],
-        max_m: [f32; 3],
-        mode: TerrainFieldMode,
-    ) -> RegionClass {
         let Some((min_v, max_excl)) = meters_box_to_exact_voxels(min_m, max_m) else {
             return RegionClass::MaybeSurface;
         };
-        self.classify_voxel_box_in_mode(min_v, max_excl, mode)
+        self.classify_voxel_box(min_v, max_excl)
     }
 
-    /// 按真 3D 宏壳与权威程序化体素场计算垂直区块列 `(cx, cz)` 在未驻留区块区间 `[cy_lo, cy_hi_incl]`
+    /// 按权威程序化体素场计算垂直区块列 `(cx, cz)` 在未驻留区块区间 `[cy_lo, cy_hi_incl]`
     /// （跳过 `dirty_ys` 中已由 `VdbVolume` 覆写的区块）上的 16×16（1.0m 单元）天光遮挡位掩码。
     ///
     /// 用于将 `LightWorld` 列顶天光入射基线彻底解耦于视觉 `L0` 驻留，同时保持与 `ChunkLightSummary::extract`
@@ -612,7 +327,7 @@ impl TerrainGenerator {
         let ox = i128::from(cx) * edge;
         let oz = i128::from(cz) * edge;
 
-        // 1. O(1) 宏壳快路径：找到区间内最底部的未脏区块；若整块（或底板 2 体素岩层）严格位于宏壳深腹且无洞穴，直接全遮断。
+        // 1. O(1) 保守实心快路径：找到区间内最底部的未脏区块；若整块（或底板 2 体素岩层）保证为无洞实心岩，直接全遮断。
         let mut probe_cy = cy_lo;
         while probe_cy <= eff_hi && dirty_ys.contains(&probe_cy) {
             if probe_cy == eff_hi {
@@ -622,19 +337,17 @@ impl TerrainGenerator {
         }
         if probe_cy <= eff_hi {
             let oy = i128::from(probe_cy) * edge;
-            let full_class = self.classify_voxel_box_in_mode_opt_halo(
+            let full_class = self.classify_voxel_box_opt_halo(
                 [ox, oy, oz],
                 [ox + edge, oy + edge, oz + edge],
-                TerrainFieldMode::Full,
                 false,
             );
             if full_class.is_solid() {
                 return [u64::MAX; 4];
             }
-            let slab_class = self.classify_voxel_box_in_mode_opt_halo(
+            let slab_class = self.classify_voxel_box_opt_halo(
                 [ox, oy, oz],
                 [ox + edge, oy + 2, oz + edge],
-                TerrainFieldMode::Full,
                 false,
             );
             if slab_class.is_solid() {
@@ -774,7 +487,7 @@ impl TerrainGenerator {
     }
 }
 
-struct MacroShellBoxParams {
+struct RegionBoxParams {
     ox: i128,
     oz: i128,
     span_x: i128,
@@ -786,6 +499,7 @@ struct MacroShellBoxParams {
     rel_min_y: f32,
     rel_max_y: f32,
     sea_i: i128,
+    in_cave_band: bool,
 }
 
 #[inline]
@@ -798,31 +512,6 @@ fn lod_node_voxel_box(node: LodCoord) -> Option<([i128; 3], [i128; 3])> {
         i128::from(origin[2]),
     ];
     Some((min_v, [min_v[0] + span, min_v[1] + span, min_v[2] + span]))
-}
-
-#[inline]
-fn voxel_box_halo_y(
-    min_voxel: [i128; 3],
-    max_excl_voxel: [i128; 3],
-    include_halo: bool,
-) -> (i128, i128, i128, i128) {
-    let ox = min_voxel[0].min(max_excl_voxel[0]);
-    let oy = min_voxel[1].min(max_excl_voxel[1]);
-    let oz = min_voxel[2].min(max_excl_voxel[2]);
-    let x1 = min_voxel[0].max(max_excl_voxel[0]);
-    let y1 = min_voxel[1].max(max_excl_voxel[1]);
-    let z1 = min_voxel[2].max(max_excl_voxel[2]);
-    let span_x = (x1 - ox).max(0);
-    let span_y = (y1 - oy).max(0);
-    let span_z = (z1 - oz).max(0);
-    let (halo_neg, halo_pos) = if include_halo {
-        let max_span = span_x.max(span_y).max(span_z);
-        let step = (max_span / i128::from(CHUNK_EDGE)).max(1);
-        (2 * step, step + 1)
-    } else {
-        (0, 0)
-    };
-    (oy - halo_neg, oy + span_y + halo_pos, halo_neg, halo_pos)
 }
 
 #[inline]

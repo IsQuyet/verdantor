@@ -1,6 +1,6 @@
-//! 视图切面协调与近场深洞/宏壳模式切换。
+//! 视图切面协调与增量队列重对账。
 
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
 use voxel::ChunkCoord;
 
@@ -10,8 +10,8 @@ use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
     lod_tree::{LodContentBounds, LodViewParams, NodeEval, RegionClass},
     streamer::{
-        CAMERA_ROOT_VERT_MARGIN_M, WorldStreamer, delivery_key::DeliveryKey, same_view_geometry,
-        streamer_pool, transition::TransitionAction, within_radius,
+        CAMERA_ROOT_VERT_MARGIN_M, WorldStreamer, same_view_geometry, streamer_pool,
+        transition::TransitionAction, within_radius,
     },
 };
 
@@ -84,8 +84,6 @@ impl WorldStreamer {
         let prev_max_lod = prev_view.map(|v| v.max_lod);
         let prev_focus_chunk = self.scheduling.focus_chunk();
         let focus_chunk = view.focus_chunk();
-        let prev_near_anchor = self.scheduling.near_field_anchor();
-        let near_field_moved = self.update_near_field_anchor(view.camera_pos);
         self.scheduling.set_view(view);
         self.scheduling.set_focus_chunk(focus_chunk);
 
@@ -128,24 +126,15 @@ impl WorldStreamer {
         };
         let overlay = self.residency.lod_overlay();
         let generator = &self.generator;
-        let diff = self.scheduling.update_lod_tree(
-            view,
-            content,
-            generator,
-            |node, _, _| {
+        let diff = self
+            .scheduling
+            .update_lod_tree(view, content, generator, |node, _, _| {
                 overlay
                     .has_dirty_in_node(node)
                     .then_some(NodeEval::from_class(RegionClass::MaybeSurface))
-            },
-            Self::is_box_in_near_field,
-        );
+            });
         let cut_changed = !diff.is_empty();
-        if !cut_changed
-            && !force
-            && !near_field_moved
-            && prev_view.is_some()
-            && prev_focus_chunk == focus_chunk
-        {
+        if !cut_changed && !force && prev_view.is_some() && prev_focus_chunk == focus_chunk {
             return;
         }
 
@@ -167,13 +156,6 @@ impl WorldStreamer {
                 let phys_held = self.physics.has_demand(coord);
                 if !phys_held {
                     self.cancel_l0_mesh(coord);
-                }
-                if self
-                    .scheduling
-                    .in_flight_mesh_key(coord)
-                    .is_some_and(DeliveryKey::is_l0_macro_shell)
-                {
-                    self.scheduling.remove_in_flight_mesh(coord);
                 }
                 self.remove_staged_and_release_l0(lod);
 
@@ -275,32 +257,15 @@ impl WorldStreamer {
             }
         }
 
-        let mut gen_to_check = Vec::new();
         let residency = &self.residency;
         self.scheduling
             .retain_pending_gen(focus_chunk, |lod_tree, c| {
                 if residency.has_chunk(c) {
                     return false;
                 }
-                if lod_tree.contains_l0(c) {
-                    gen_to_check.push(c);
-                    return true;
-                }
-                residency.has_supply_ref(c) && !residency.has_l0_data_excluding_baseline(c)
+                lod_tree.contains_l0(c)
+                    || (residency.has_supply_ref(c) && !residency.has_l0_data_excluding_baseline(c))
             });
-        let pruned_gen: Vec<ChunkCoord> = gen_to_check
-            .into_iter()
-            .filter(|&c| {
-                self.scheduling.has_in_flight_gen(c)
-                    || (self.is_l0_deep_interior_pruned(c)
-                        && !(self.residency.has_supply_ref(c)
-                            && !self.residency.has_l0_data_excluding_baseline(c)))
-            })
-            .collect();
-        for c in pruned_gen {
-            self.scheduling.remove_pending_gen(c);
-            self.scheduling.clear_priority_gen(c);
-        }
 
         let mut clear_refreshes = Vec::new();
         let pending_candidates: Vec<LodCoord> = {
@@ -350,83 +315,35 @@ impl WorldStreamer {
                 let coord = lod.coord;
                 self.scheduling.remove_hysteresis(coord);
 
-                let mut target = self.desired_delivery_key(lod);
-                if matches!(target, DeliveryKey::L0Pruned { .. }) {
-                    self.cancel_l0_mesh(coord);
-                    self.scheduling.remove_in_flight_mesh(coord);
-                    self.release_visual_full_l0_slot(coord);
-                    if !self.is_delivered_or_staged_matching(lod, target) {
-                        self.stage_node(lod, target, Arc::clone(&self.empty_geometry));
-                    }
-                    continue;
-                }
-
                 if !self.residency.has_chunk(coord)
                     && let Some(supply) = self.residency.take_supply_chunk(coord)
                 {
-                    if self.maybe_fold_loaded_uniform_dirty(coord, &supply) {
-                        target = self.desired_delivery_key(lod);
-                        if matches!(target, DeliveryKey::L0Pruned { .. }) {
-                            let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
-                            let _ = self
-                                .residency
-                                .insert_supply_after_remove(coord, supply, is_clean);
-                            self.wake_waiting_l0_meshes_for_data(coord);
-                            continue;
-                        }
-                    }
+                    self.maybe_fold_loaded_uniform_dirty(coord, &supply);
                     let summary = ChunkLightSummary::extract(&supply, &self.content);
                     self.insert_chunk(coord, supply);
                     self.lighting.upsert_summary_and_mark_dirty(coord, summary);
                 }
 
-                match target {
-                    DeliveryKey::L0MacroShell { field_mode } => {
-                        if !self.residency.has_chunk(coord) {
-                            self.enqueue_gen(coord, false);
-                        }
-                        if self.is_delivered_or_staged_matching(lod, target) {
-                            continue;
-                        }
-                        if let Some(geom) = self.scheduling.cache_get_l0_shell(coord, field_mode) {
-                            self.cancel_l0_mesh(coord);
-                            self.scheduling.remove_in_flight_mesh(coord);
-                            self.release_visual_full_l0_slot(coord);
-                            self.stage_node(lod, target, geom);
-                            continue;
-                        }
-                        if self.is_in_flight_key_current(lod) {
-                            continue;
-                        }
-                        self.scheduling.remove_in_flight_mesh(coord);
-                        self.scheduling.mark_mesh_ready(coord);
-                    }
-                    DeliveryKey::L0Full { .. } => {
-                        if !self.residency.has_chunk(coord) {
-                            self.enqueue_gen(coord, false);
-                        }
-                        if self.is_delivered_or_staged_matching(lod, target) {
-                            continue;
-                        }
-                        if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
-                            self.cancel_l0_mesh(coord);
-                            self.scheduling.remove_in_flight_mesh(coord);
-                            let phys_held = self.physics.has_demand(coord);
-                            self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
-                            self.stage_node(lod, target, geom);
-                            continue;
-                        }
-                        if self.is_in_flight_key_current(lod) {
-                            continue;
-                        }
-                        self.scheduling.remove_in_flight_mesh(coord);
-                        let _ =
-                            self.schedule_l0_mesh_deferred(coord, self.physics.has_demand(coord));
-                    }
-                    DeliveryKey::L0Pruned { .. } | DeliveryKey::Coarse { .. } => {
-                        unreachable!("已前置处理 L0Pruned，L0 节点必为 L0 变体");
-                    }
+                let target = self.desired_delivery_key(lod);
+                if !self.residency.has_chunk(coord) {
+                    self.enqueue_gen(coord, false);
                 }
+                if self.is_delivered_or_staged_matching(lod, target) {
+                    continue;
+                }
+                if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
+                    self.cancel_l0_mesh(coord);
+                    self.scheduling.remove_in_flight_mesh(coord);
+                    let phys_held = self.physics.has_demand(coord);
+                    self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
+                    self.stage_node(lod, target, geom);
+                    continue;
+                }
+                if self.is_in_flight_key_current(lod) {
+                    continue;
+                }
+                self.scheduling.remove_in_flight_mesh(coord);
+                let _ = self.schedule_l0_mesh_deferred(coord, self.physics.has_demand(coord));
             } else {
                 if self.stale_ancestor_count(lod) > 0 {
                     self.delivery.mark_coarsening_priorities_dirty();
@@ -581,17 +498,6 @@ impl WorldStreamer {
             }
         }
 
-        // 当玩家近身完整域锚点移动、强制刷新或 max_lod 切换（含切回 max_lod==0 纯 L0）时，
-        // 协调已驻留在 desired 中但求值域发生变化的叶节点，确保无遗留旧 Shell/剪枝。
-        if near_field_moved || force || prev_max_lod != Some(view.max_lod) {
-            let full_scan =
-                force || prev_max_lod != Some(view.max_lod) || prev_near_anchor.is_none();
-            self.reconcile_near_field_mode_flips(
-                focus_chunk,
-                if full_scan { None } else { prev_near_anchor },
-            );
-        }
-
         // 升序排列 (priority, Reverse(dist2))，使 pop() 优先弹出高优先级且距焦点最近的区块。
         if !self.scheduling.pending_gen_is_empty() {
             self.sort_pending_gen();
@@ -603,213 +509,6 @@ impl WorldStreamer {
         // 非 poll() 入口仅启动后台任务与写入 staged_meshes，绝不提前结算换挡或发射视觉事件。
         if dispatch_async {
             self.dispatch_pending();
-        }
-    }
-
-    pub(in crate::streamer) fn reconcile_single_l0_field_mode(&mut self, coord: ChunkCoord) {
-        let lod = LodCoord::l0(coord);
-        let was_pruned = self.is_l0_pruned_visual(coord);
-        let target = self.desired_delivery_key(lod);
-
-        if matches!(target, DeliveryKey::L0Pruned { .. }) {
-            let need_stage =
-                !self.is_delivered_key_current(lod) || self.delivery.staged_contains(lod);
-            if !self.physics.has_demand(coord) {
-                self.cancel_l0_mesh(coord);
-                self.scheduling.remove_in_flight_mesh(coord);
-                self.release_visual_full_l0_slot(coord);
-                if let Some(prev) = self.remove_chunk(coord) {
-                    let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
-                    let _ = self
-                        .residency
-                        .insert_supply_after_remove(coord, prev, is_clean);
-                }
-            }
-            if need_stage {
-                self.delivery.remove_staged(lod);
-                self.stage_node(lod, target, Arc::clone(&self.empty_geometry));
-            }
-            return;
-        }
-
-        if was_pruned {
-            self.delivery.remove_staged(lod);
-            if !self.residency.has_chunk(coord) {
-                self.enqueue_gen(coord, false);
-            }
-        }
-
-        if self.is_delivered_or_staged_matching(lod, target) {
-            // 即便在屏/暂存键已与目标一致，仍须作废折返残留的异键在途/排队构网任务，
-            // 并确保 Shell 路径下不残留旧 Full 碰撞槽。
-            if target.is_l0_macro_shell() {
-                self.release_visual_full_l0_slot(coord);
-                if !self.physics.has_demand(coord) {
-                    if !self.is_in_flight_key_current(lod) {
-                        self.scheduling.remove_in_flight_mesh(coord);
-                    }
-                    self.cancel_l0_mesh(coord);
-                }
-            } else if !self.is_in_flight_key_current(lod) {
-                self.scheduling.remove_in_flight_mesh(coord);
-            }
-            return;
-        }
-
-        match target {
-            DeliveryKey::L0MacroShell { field_mode } => {
-                if !self.residency.has_chunk(coord) {
-                    self.enqueue_gen(coord, false);
-                }
-                if let Some(geom) = self.scheduling.cache_get_l0_shell(coord, field_mode) {
-                    self.cancel_l0_mesh(coord);
-                    self.scheduling.remove_in_flight_mesh(coord);
-                    self.delivery.remove_staged(lod);
-                    self.release_visual_full_l0_slot(coord);
-                    self.stage_node(lod, target, geom);
-                } else if !self.is_in_flight_key_current(lod) {
-                    self.cancel_l0_mesh(coord);
-                    self.scheduling.remove_in_flight_mesh(coord);
-                    self.delivery.remove_staged(lod);
-                    self.scheduling.mark_mesh_ready(coord);
-                }
-            }
-            DeliveryKey::L0Full { .. } => {
-                if !self.residency.has_chunk(coord) {
-                    self.enqueue_gen(coord, false);
-                }
-                if let Some((geom, stamp)) = self.try_reuse_complete_l0_geometry(coord) {
-                    self.cancel_l0_mesh(coord);
-                    self.scheduling.remove_in_flight_mesh(coord);
-                    self.delivery.remove_staged(lod);
-                    let phys_held = self.physics.has_demand(coord);
-                    self.install_complete_l0_slot(coord, &geom, stamp, true, phys_held);
-                    self.stage_node(lod, target, geom);
-                } else if !self.is_in_flight_key_current(lod) {
-                    self.scheduling.remove_in_flight_mesh(coord);
-                    self.delivery.remove_staged(lod);
-                    let _ = self.schedule_l0_mesh_deferred(coord, self.physics.has_demand(coord));
-                }
-            }
-            DeliveryKey::L0Pruned { .. } | DeliveryKey::Coarse { .. } => {
-                unreachable!("已前置处理 L0Pruned，L0 节点必为 L0 变体");
-            }
-        }
-    }
-
-    fn reconcile_near_field_mode_flips(
-        &mut self,
-        focus_chunk: ChunkCoord,
-        prev_near_anchor: Option<[f32; 3]>,
-    ) {
-        let new_anchor = self.scheduling.near_field_anchor();
-        let mut flipped_l0 = Vec::new();
-        let mut flipped_coarse = Vec::new();
-        for &lod in self.scheduling.lod_tree().desired() {
-            if let (Some(old_a), Some(new_a)) = (prev_near_anchor, new_anchor) {
-                let (min_m, max_m) = Self::lod_bounds_m(lod);
-                if Self::is_box_in_near_field(old_a, min_m, max_m)
-                    == Self::is_box_in_near_field(new_a, min_m, max_m)
-                {
-                    continue;
-                }
-            }
-            if lod.level == 0 {
-                flipped_l0.push(lod.coord);
-            } else {
-                flipped_coarse.push(lod);
-            }
-        }
-
-        for coord in flipped_l0 {
-            self.reconcile_single_l0_field_mode(coord);
-        }
-
-        for lod in flipped_coarse {
-            let _ = self.reconcile_single_coarse_field_mode(lod, focus_chunk);
-        }
-    }
-
-    pub(in crate::streamer) fn reconcile_single_coarse_field_mode(
-        &mut self,
-        lod: LodCoord,
-        focus_chunk: ChunkCoord,
-    ) -> bool {
-        let target = self.desired_delivery_key(lod);
-        let desired_mode = target.field_mode();
-
-        // 1. 不含深腹洞穴的粗节点在 Full 与 MacroShell 下几何逐位一致，直接原位晋升场求值域。
-        let needs_mode_promote = self
-            .delivered_field_mode(lod)
-            .is_some_and(|m| m != desired_mode)
-            || self
-                .staged_key(lod)
-                .is_some_and(|k| k.field_mode() != desired_mode);
-        if needs_mode_promote
-            && !self.generator.may_have_deep_caves_beyond_mouth(
-                lod,
-                crate::worldgen::DEFAULT_CAVE_MOUTH_DEPTH_VOXELS,
-            )
-            && self.promote_coarse_field_mode(lod, desired_mode)
-        {
-            self.on_mesh_staged(lod);
-        }
-
-        // 2. 统一对账：清理与目标键失配的在途票据与暂存网格，未对齐且无匹配生产者时立即补排。
-        if self
-            .in_flight_key(lod)
-            .is_some_and(|k| !k.satisfies(target))
-        {
-            self.scheduling.remove_in_flight_lod(lod);
-        }
-        if self.staged_key(lod).is_some_and(|k| !k.satisfies(target)) {
-            self.delivery.remove_staged(lod);
-        }
-        let delivered_ok = self.delivered_key(lod).is_some_and(|k| k.satisfies(target));
-        let staged_ok = self.staged_key(lod).is_some_and(|k| k.satisfies(target));
-        let in_flight_ok = self.in_flight_key(lod).is_some_and(|k| k.satisfies(target));
-        if !delivered_ok && !staged_ok && !in_flight_ok {
-            let before = self.scheduling.pending_lod_len();
-            self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
-            return self.scheduling.pending_lod_len() > before;
-        }
-        false
-    }
-
-    /// 折叠移除某个恢复为基线均匀态的活跃脏 `L0` 块后，立即重对账其 `3×3×3` `L0` 邻域
-    /// 与受影响的期望粗节点，闭合 `Full -> MacroShell / L0Pruned` 目标键切换，避免热路径退回全表扫描。
-    pub(in crate::streamer) fn reconcile_folded_dirty_targets(
-        &mut self,
-        coord: ChunkCoord,
-        affected_lods: &[LodCoord],
-    ) {
-        if self.scheduling.view().is_none() {
-            return;
-        }
-        let focus_chunk = self.scheduling.focus_chunk();
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    if let Some(nb) = coord.offset(dx, dy, dz)
-                        && self.scheduling.lod_tree().contains_l0(nb)
-                    {
-                        self.reconcile_single_l0_field_mode(nb);
-                    }
-                }
-            }
-        }
-        let mut enqueued_any = false;
-        for &lod in affected_lods {
-            if self.is_desired(lod) {
-                enqueued_any |= self.reconcile_single_coarse_field_mode(lod, focus_chunk);
-            }
-        }
-        if enqueued_any {
-            if self.delivery.coarsening_priorities_dirty() {
-                self.reclassify_and_sort_pending_lod(focus_chunk);
-            } else {
-                self.scheduling.sort_pending_lod_all();
-            }
         }
     }
 }

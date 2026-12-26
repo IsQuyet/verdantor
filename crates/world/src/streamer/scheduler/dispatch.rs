@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use mesher::{SurfaceGeometry, SurfaceScratch, TransitionSpec};
+use mesher::{SurfaceGeometry, SurfaceScratch};
 use voxel::ChunkCoord;
 
 use crate::{
@@ -18,7 +18,7 @@ use crate::{
         scheduling::{InFlightL0Mesh, InFlightLodMesh},
         streamer_pool,
     },
-    worldgen::{TerrainFieldMode, WorldgenScratch},
+    worldgen::WorldgenScratch,
 };
 
 impl WorldStreamer {
@@ -34,9 +34,8 @@ impl WorldStreamer {
                     return;
                 }
 
-                let had_visual = (self.scheduling.lod_tree().contains_l0(coord)
-                    || self.scheduling.hysteresis_contains(coord))
-                    && !self.is_l0_deep_interior_pruned(coord);
+                let had_visual = self.scheduling.lod_tree().contains_l0(coord)
+                    || self.scheduling.hysteresis_contains(coord);
                 let had_supply = self.residency.has_supply_ref(coord);
                 if !had_visual && !had_supply {
                     return;
@@ -49,14 +48,9 @@ impl WorldStreamer {
                     (data, false)
                 };
 
-                // 先执行基线均匀脏块折叠，再基于折叠后的最新真实状态判定视觉驻留与供给留存。
+                // 先执行基线均匀脏块折叠，再按既定视觉/供给去向安装或缓存（折叠不改变切面与供给引用）。
                 self.maybe_fold_loaded_uniform_dirty(coord, &auth_data);
-                let keep_visual = (self.scheduling.lod_tree().contains_l0(coord)
-                    || self.scheduling.hysteresis_contains(coord))
-                    && !self.is_l0_deep_interior_pruned(coord);
-                let keep_supply = self.residency.has_supply_ref(coord);
-
-                if keep_visual {
+                if had_visual {
                     let auth_summary = if vdb_override {
                         ChunkLightSummary::extract(&auth_data, &self.content)
                     } else {
@@ -64,13 +58,11 @@ impl WorldStreamer {
                             ChunkLightSummary::extract(&auth_data, &self.content)
                         })
                     };
-                    let _ = self.install_loaded_l0_chunk_folded(coord, auth_data, auth_summary);
+                    self.install_loaded_l0_chunk_folded(coord, auth_data, auth_summary);
                 } else {
-                    if keep_supply {
-                        let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
-                        self.residency
-                            .insert_supply_if_needed(coord, auth_data, is_clean);
-                    }
+                    let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
+                    self.residency
+                        .insert_supply_if_needed(coord, auth_data, is_clean);
                     self.wake_waiting_l0_meshes_for_data(coord);
                 }
             }
@@ -88,38 +80,8 @@ impl WorldStreamer {
                 }
 
                 let lod = LodCoord::l0(coord);
-                if let DeliveryKey::L0MacroShell { field_mode } = key {
-                    let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                    if !self
-                        .residency
-                        .lod_overlay()
-                        .has_dirty_in_l0_neighborhood(coord)
-                    {
-                        self.scheduling
-                            .cache_insert_l0_shell(coord, field_mode, Arc::clone(&geom));
-                    }
-                    let need_visual = self.scheduling.lod_tree().contains_l0(coord);
-                    if !need_visual {
-                        return;
-                    }
-                    let target = self.desired_delivery_key(lod);
-                    if matches!(target, DeliveryKey::L0Pruned { .. }) {
-                        self.release_visual_full_l0_slot(coord);
-                        self.stage_node(lod, target, Arc::clone(&self.empty_geometry));
-                        return;
-                    }
-                    if key.satisfies(target) {
-                        self.release_visual_full_l0_slot(coord);
-                        self.stage_node(lod, key, geom);
-                        return;
-                    }
-                    // 在途期间已切回完整权威域（如进入近身域、出现物理需求或发生编辑），立刻转调度 Full L0 构网。
-                    self.schedule_l0_mesh(coord, self.physics.has_demand(coord));
-                    return;
-                }
-
                 let DeliveryKey::L0Full { input_rev } = key else {
-                    unreachable!("WorkerDone::Mesh 非 MacroShell 变体必为 L0Full");
+                    unreachable!("WorkerDone::Mesh 必携带 DeliveryKey::L0Full");
                 };
                 let need_visual = self.scheduling.lod_tree().contains_l0(coord);
                 let need_physics = self.physics.has_demand(coord);
@@ -138,14 +100,6 @@ impl WorldStreamer {
                 let current_rev = self.surface_input_rev(coord);
                 if input_rev != current_rev {
                     let still_phys = self.physics.has_demand(coord);
-                    if !still_phys
-                        && need_visual
-                        && (self.is_l0_deep_interior_pruned(coord)
-                            || self.use_l0_macro_shell_mesh(coord))
-                    {
-                        self.reconcile_single_l0_field_mode(coord);
-                        return;
-                    }
                     if need_visual || still_phys {
                         self.schedule_l0_mesh(coord, still_phys);
                     }
@@ -154,16 +108,6 @@ impl WorldStreamer {
 
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                 let stamp = L0GeometryStamp::new(current_rev);
-                if !need_physics
-                    && need_visual
-                    && (self.is_l0_deep_interior_pruned(coord)
-                        || self.use_l0_macro_shell_mesh(coord))
-                {
-                    self.scheduling.cache_insert_l0(coord, stamp, geom);
-                    self.reconcile_single_l0_field_mode(coord);
-                    return;
-                }
-
                 self.install_complete_l0_slot(coord, &geom, stamp, need_visual, need_physics);
                 if need_visual {
                     self.stage_node(
@@ -188,7 +132,6 @@ impl WorldStreamer {
                     return;
                 }
                 let DeliveryKey::Coarse {
-                    field_mode,
                     spec,
                     content_rev: job_content_rev,
                 } = key
@@ -202,8 +145,7 @@ impl WorldStreamer {
                     return;
                 }
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                self.scheduling
-                    .cache_insert_in_mode(coord, spec, field_mode, Arc::clone(&geom));
+                self.scheduling.cache_insert(coord, spec, Arc::clone(&geom));
                 if !self.is_desired(coord) {
                     if !self.is_delivered(coord) {
                         self.residency.clear_lod_refresh(coord);
@@ -239,14 +181,11 @@ impl WorldStreamer {
         if self.is_delivered_key_current(lod) {
             return;
         }
-        let DeliveryKey::Coarse {
-            field_mode, spec, ..
-        } = target
-        else {
+        let DeliveryKey::Coarse { spec, .. } = target else {
             unreachable!("enqueue_or_stage_cached_lod 仅用于粗节点");
         };
         if !self.residency.lod_overlay().has_refresh(lod)
-            && let Some(geom) = self.scheduling.cache_get_in_mode(lod, spec, field_mode)
+            && let Some(geom) = self.scheduling.cache_get(lod, spec)
         {
             self.stage_node(lod, target, geom);
         } else if !self.scheduling.has_in_flight_lod(lod) {
@@ -282,7 +221,7 @@ impl WorldStreamer {
         }
     }
 
-    /// 派发后台生成/构网任务，并将 O(1) 缓存命中、纯均匀空块短路与深腹剪枝写入 `staged_meshes`；
+    /// 派发后台生成/构网任务，并将 O(1) 缓存命中与纯均匀空块短路写入 `staged_meshes`；
     /// 本函数绝不修改 `delivered` 或直接发射流式视觉事件。
     pub(in crate::streamer) fn dispatch_pending(&mut self) {
         let center = self.scheduling.focus_chunk();
@@ -293,8 +232,7 @@ impl WorldStreamer {
             };
             let need_visual = self.scheduling.view().is_some()
                 && (self.scheduling.lod_tree().contains_l0(coord)
-                    || self.scheduling.hysteresis_contains(coord))
-                && !self.is_l0_deep_interior_pruned(coord);
+                    || self.scheduling.hysteresis_contains(coord));
             let need_supply = self.residency.has_supply_ref(coord);
             if (!need_visual && !need_supply)
                 || self.residency.has_chunk(coord)
@@ -403,87 +341,7 @@ impl WorldStreamer {
                     self.cancel_l0_mesh(coord);
                     continue;
                 }
-                if !need_physics && self.is_l0_deep_interior_pruned(coord) {
-                    self.cancel_l0_mesh(coord);
-                    self.release_visual_full_l0_slot(coord);
-                    self.stage_node(
-                        lod,
-                        DeliveryKey::L0Pruned {
-                            field_mode: TerrainFieldMode::default_macro_shell(),
-                        },
-                        Arc::clone(&self.empty_geometry),
-                    );
-                    continue;
-                }
                 if !need_physics && visual_l0_budget == 0 {
-                    continue;
-                }
-
-                // 远景未编辑且含被封死深腹洞穴的 L0 区块直接走 MacroShell 表壳视觉构网（无需 3×3×3 供给闭包，绝不唤醒 cy=-2 废块）。
-                if !need_physics && self.use_l0_macro_shell_mesh(coord) {
-                    let shell_mode = TerrainFieldMode::default_macro_shell();
-                    let shell_key = DeliveryKey::L0MacroShell {
-                        field_mode: shell_mode,
-                    };
-                    if let Some(geom) = self.scheduling.cache_get_l0_shell(coord, shell_mode) {
-                        self.cancel_l0_mesh(coord);
-                        self.release_visual_full_l0_slot(coord);
-                        self.stage_node(lod, shell_key, geom);
-                        continue;
-                    }
-                    if spawned_visual_l0 >= visual_l0_budget {
-                        break;
-                    }
-                    self.cancel_l0_mesh(coord);
-                    let ticket = self.scheduling.alloc_ticket();
-                    self.scheduling.insert_in_flight_mesh(
-                        coord,
-                        InFlightL0Mesh {
-                            ticket,
-                            key: shell_key,
-                            physics_producer: false,
-                        },
-                    );
-                    let generator = self.generator;
-                    let tx = self.done_tx.clone();
-                    streamer_pool().spawn(move || {
-                        let out = GEN_SCRATCH.with(|gen_cell| {
-                            MESH_SCRATCH.with(|mesh_cell| {
-                                let mut out = SurfaceGeometry::default();
-                                let mut build =
-                                    |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
-                                        generator.generate_lod_mesh_in_mode_into(
-                                            LodCoord::l0(coord),
-                                            shell_mode,
-                                            gs,
-                                            ms,
-                                            TransitionSpec::NONE,
-                                            &mut out,
-                                        );
-                                    };
-                                match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut()) {
-                                    (Ok(mut gs), Ok(mut ms)) => build(&mut gs, &mut ms),
-                                    _ => build(
-                                        &mut WorldgenScratch::default(),
-                                        &mut SurfaceScratch::default(),
-                                    ),
-                                }
-                                out
-                            })
-                        });
-                        let geometry = if out.is_empty() {
-                            None
-                        } else {
-                            Some(Arc::new(out))
-                        };
-                        let _ = tx.send(WorkerDone::Mesh {
-                            coord,
-                            ticket,
-                            key: shell_key,
-                            geometry,
-                        });
-                    });
-                    spawned_visual_l0 += 1;
                     continue;
                 }
 
@@ -639,17 +497,12 @@ impl WorldStreamer {
                 continue;
             }
             let target = self.desired_delivery_key(coord);
-            let DeliveryKey::Coarse {
-                field_mode, spec, ..
-            } = target
-            else {
+            let DeliveryKey::Coarse { spec, .. } = target else {
                 unreachable!("pending_lod 仅包含粗节点");
             };
             if !self.residency.lod_overlay().has_refresh(coord)
                 && !self.residency.lod_overlay().has_dirty_in_node(coord)
-                && !self
-                    .classify_lod_node_cached(coord, field_mode)
-                    .may_have_surface()
+                && !self.classify_lod_node_cached(coord).may_have_surface()
             {
                 self.stage_node(coord, target, Arc::clone(&self.empty_geometry));
                 continue;
@@ -679,11 +532,10 @@ impl WorldStreamer {
                     MESH_SCRATCH.with(|mesh_cell| {
                         let mut out = SurfaceGeometry::default();
                         let build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
-                            LodOverlayJob::run_or_procedural_in_mode(
+                            LodOverlayJob::run_or_procedural(
                                 overlay_job,
                                 &generator,
                                 coord,
-                                field_mode,
                                 gs,
                                 ms,
                                 spec,

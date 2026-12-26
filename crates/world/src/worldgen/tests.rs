@@ -774,123 +774,16 @@ fn extreme_base_height_classify_and_non_uniform_bounds_stay_conservative() {
 }
 
 #[test]
-fn macro_shell_field_preserves_shallow_mouth_and_seals_deep_interior() {
-    let generator = TerrainGenerator::new(TerrainConfig::default());
-    let shell_mode = TerrainFieldMode::default_macro_shell();
-    let mouth_depth = f32::from(DEFAULT_CAVE_MOUTH_DEPTH_VOXELS);
-
-    // 1. 深腹远低于宏壳洞口封口带（默认 base_height=16、relief=22，y=-120..-64 远深于 -24 体素）必须归类为 DeepInterior，
-    //    在 MacroShell 模式下被判定为 AlwaysSolid（L0..L4 零子节点、零体素生成、零构网），而在 Full 模式下仍保留深层洞穴。
-    let deep_l0 = LodCoord::l0(ChunkCoord::new(0, -4, 0));
-    assert!(matches!(
-        generator.classify_macro_shell_lod_node(deep_l0),
-        MacroShellClass::DeepInterior { .. }
-    ));
-    assert_eq!(
-        generator.classify_lod_node_in_mode(deep_l0, shell_mode),
-        RegionClass::AlwaysSolid
-    );
-    assert_eq!(
-        generator.classify_lod_node_in_mode(deep_l0, TerrainFieldMode::Full),
-        RegionClass::MaybeSurface
-    );
-    let deep_l2 = LodCoord::new(2, ChunkCoord::new(0, -2, 0));
-    assert!(matches!(
-        generator.classify_macro_shell_lod_node(deep_l2),
-        MacroShellClass::DeepInterior { .. }
-    ));
-    assert_eq!(
-        generator.classify_lod_node_in_mode(deep_l2, shell_mode),
-        RegionClass::AlwaysSolid
-    );
-
-    // 2. 逐体素验证：浅表洞口窄带（d_macro >= -D_mouth + 2.0）与 Full 逐位一致；
-    //    深腹内部（d_macro <= -D_mouth - 2.5）即便 Full 有洞穴，MacroShell 也严格封死为饱和实心岩。
-    let mut saw_shallow_mouth_air = false;
-    let mut saw_sealed_deep_cave = false;
-    for wz in -24..24_i64 {
-        for wx in -24..24_i64 {
-            for wy in -96..32_i64 {
-                let d_macro = generator.eval_macro_shell_sdf_at(wx, wy, wz);
-                let full = generator.sample_l0_voxel_in_mode(wx, wy, wz, TerrainFieldMode::Full);
-                let shell = generator.sample_l0_voxel_in_mode(wx, wy, wz, shell_mode);
-                if d_macro >= -mouth_depth + 2.0 {
-                    assert_eq!(
-                        shell, full,
-                        "浅表洞口窄带 ({wx},{wy},{wz}) d_macro={d_macro:.2} 必须与 Full 逐位一致"
-                    );
-                    if d_macro <= -3.0 && !full.natural.is_inside() {
-                        saw_shallow_mouth_air = true;
-                    }
-                } else if d_macro <= -mouth_depth - 2.5 {
-                    assert_eq!(
-                        shell.natural.density(),
-                        0,
-                        "深腹 ({wx},{wy},{wz}) d_macro={d_macro:.2} 在 MacroShell 下必须严格封死为饱和实心岩"
-                    );
-                    if !full.natural.is_inside() {
-                        saw_sealed_deep_cave = true;
-                    }
-                }
-            }
-        }
-    }
-    assert!(
-        saw_shallow_mouth_air,
-        "测试区域应命中至少一个浅表暴露洞口空气体素（验证洞口自然保留）"
-    );
-    assert!(
-        saw_sealed_deep_cave,
-        "测试区域应命中至少一个 Full 存在但 MacroShell 封死的深腹洞穴体素"
-    );
-}
-
-#[test]
-fn macro_shell_l0_to_l4_watertight_and_seals_mixed_coarse_deep_caves() {
+fn procedural_l0_to_l4_transition_seams_are_watertight() {
     use std::collections::HashMap;
 
     let generator = TerrainGenerator::new(TerrainConfig::default());
-    let shell_mode = TerrainFieldMode::default_macro_shell();
     let mut gs = WorldgenScratch::default();
     let mut ss = SurfaceScratch::default();
 
-    // 1. 跨地表与深腹的混合 L1 粗块（cy = -1 覆盖 y = [-32m, 0m]，既含低谷地表/浅表洞口又含深腹洞穴）：
-    //    MacroShell 必须封死下层深腹洞穴，三角形数严格少于 Full，且生成稳定无 NaN。
-    let mut total_full_tris = 0_usize;
-    let mut total_shell_tris = 0_usize;
-    for cz in -1..=1_i64 {
-        for cx in -1..=1_i64 {
-            let lod = LodCoord::new(1, ChunkCoord::new(cx, -1, cz));
-            let mut g_full = SurfaceGeometry::default();
-            let mut g_shell = SurfaceGeometry::default();
-            generator.generate_lod_mesh_in_mode_into(
-                lod,
-                TerrainFieldMode::Full,
-                &mut gs,
-                &mut ss,
-                TransitionSpec::NONE,
-                &mut g_full,
-            );
-            generator.generate_lod_mesh_in_mode_into(
-                lod,
-                shell_mode,
-                &mut gs,
-                &mut ss,
-                TransitionSpec::NONE,
-                &mut g_shell,
-            );
-            total_full_tris += g_full.indices.len() / 3;
-            total_shell_tris += g_shell.indices.len() / 3;
-        }
-    }
-    assert!(
-        total_shell_tris < total_full_tris,
-        "混合地表+深腹 L1 粗块在 MacroShell 下必须封死深腹废洞三角形: shell={total_shell_tris}, full={total_full_tris}"
-    );
-
-    // 2. 跨 LOD 水密性：验证全部 4 对相邻层级（L0↔L1、L1↔L2、L2↔L3、L3↔L4）在真实共享边界平面 x = 0.25m
-    //    （coarse(0, -1..=0, 0) NegX 过渡面 vs fine(-1, -2..2, 0..2)）使用统一 MacroShell 场时，
-    //    必须命中真实缝边样本（seam_edges > 0）且严格 0 条开放边（0 open edges）。
+    // 跨 LOD 水密性：验证全部 4 对相邻层级（L0↔L1、L1↔L2、L2↔L3、L3↔L4）在真实共享边界平面 x = 0.25m
+    // （coarse(0, -1..=0, 0) NegX 过渡面 vs fine(-1, -2..2, 0..2)）使用统一完整地形场时，
+    // 必须命中真实缝边样本（seam_edges > 0）且严格 0 条开放边（0 open edges）。
     let quant = |p: [f32; 3]| -> [i64; 3] {
         [
             (f64::from(p[0]) * 1000.0).round() as i64,
@@ -907,9 +800,8 @@ fn macro_shell_l0_to_l4_watertight_and_seals_mixed_coarse_deep_caves() {
         for cy in -1..=0_i64 {
             let coarse = LodCoord::new(coarse_level, ChunkCoord::new(0, cy, 0));
             let mut g_coarse = SurfaceGeometry::default();
-            generator.generate_lod_mesh_in_mode_into(
+            generator.generate_lod_mesh_into(
                 coarse,
-                shell_mode,
                 &mut gs,
                 &mut ss,
                 TransitionSpec::uniform(TransitionFace::NegX.bit()),
@@ -921,9 +813,8 @@ fn macro_shell_l0_to_l4_watertight_and_seals_mixed_coarse_deep_caves() {
             for fz in 0..2_i64 {
                 let fine = LodCoord::new(fine_level, ChunkCoord::new(-1, fy, fz));
                 let mut g_fine = SurfaceGeometry::default();
-                generator.generate_lod_mesh_in_mode_into(
+                generator.generate_lod_mesh_into(
                     fine,
-                    shell_mode,
                     &mut gs,
                     &mut ss,
                     TransitionSpec::NONE,
@@ -994,7 +885,7 @@ fn macro_shell_l0_to_l4_watertight_and_seals_mixed_coarse_deep_caves() {
         );
         assert_eq!(
             open_seam_edges, 0,
-            "MacroShell 模式下 L{fine_level}↔L{coarse_level} 过渡接缝（seam_edges={seam_edges}）必须严格水密（0 open edges）"
+            "完整地形场下 L{fine_level}↔L{coarse_level} 过渡接缝（seam_edges={seam_edges}）必须严格水密（0 open edges）"
         );
     }
 }

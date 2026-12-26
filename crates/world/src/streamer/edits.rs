@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use mesher::{SurfaceGeometry, SurfaceScratch, TransitionSpec};
+use mesher::SurfaceGeometry;
 use rayon::prelude::*;
 use voxel::{
     BlockId, CHUNK_EDGE, ChunkCoord, ChunkData, EditUndo, LocalPos, NaturalId, RegionState,
@@ -13,9 +13,9 @@ use voxel::{
 };
 
 use super::{
-    EditedVoxels, GEN_SCRATCH, L0NeighborSlots, MESH_SCRATCH, VdbUndoError, WorldStreamer,
-    build_l0_mesh, delivery_key::DeliveryKey, is_guaranteed_empty_l0, load_or_generate_chunk,
-    streamer_pool, transition::edited_voxels_touch_lod_halo,
+    EditedVoxels, GEN_SCRATCH, L0NeighborSlots, VdbUndoError, WorldStreamer, build_l0_mesh,
+    delivery_key::DeliveryKey, is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
+    transition::edited_voxels_touch_lod_halo,
 };
 use crate::{
     content::ContentRegistry,
@@ -23,7 +23,6 @@ use crate::{
     lighting::ChunkLightSummary,
     lod::{LodCoord, MAX_LOD_LEVEL},
     mesh_cache::L0GeometryStamp,
-    worldgen::WorldgenScratch,
 };
 
 impl WorldStreamer {
@@ -570,10 +569,10 @@ impl WorldStreamer {
         Some(loaded)
     }
 
-    /// 物化指定期望 L0 区块；若本次实际新装入非全不透明区块（需要列顶天光封顶检查），返回 `true`。
-    fn materialize_desired_l0_chunk_for_edit(&mut self, coord: ChunkCoord) -> bool {
+    /// 物化指定期望 L0 区块以供邻域点光直达。
+    fn materialize_desired_l0_chunk_for_edit(&mut self, coord: ChunkCoord) {
         if self.residency.has_chunk(coord) || !self.is_visual_l0_target(coord) {
-            return false;
+            return;
         }
         let data = if self.residency.vdb_contains(coord) {
             self.residency.vdb_get_chunk_arc_or_uniform(coord)
@@ -584,8 +583,7 @@ impl WorldStreamer {
         };
         self.scheduling.remove_in_flight_gen(coord);
         let summary = ChunkLightSummary::extract(&data, &self.content);
-        let needs_sky_roof = !summary.is_all_opaque();
-        self.install_loaded_l0_chunk(coord, data, summary) && needs_sky_roof
+        self.install_loaded_l0_chunk(coord, data, summary);
     }
 
     fn finalize_authoritative_chunk_edits(
@@ -634,13 +632,6 @@ impl WorldStreamer {
         let mut visual_modified: Vec<(ChunkCoord, Arc<ChunkData>)> = Vec::new();
         for (coord, chunk) in &modified_chunks {
             self.lighting.invalidate_sky_col_blocked(*coord);
-            if self.scheduling.lod_tree().contains_l0(*coord)
-                && self.is_l0_deep_interior_pruned(*coord)
-            {
-                self.reconcile_single_l0_field_mode(*coord);
-                self.lighting.mark_dirty_if_column_below(*coord);
-                continue;
-            }
             if self.residency.has_chunk(*coord) {
                 visual_modified.push((*coord, Arc::clone(chunk)));
             } else if self.is_visual_l0_target(*coord) {
@@ -681,7 +672,7 @@ impl WorldStreamer {
             }
 
             // 仅当变更块涉及发光体或既有 RGB 光照时，提前物化其未加载期望 L0 3×3×3 邻域，
-            // 确保冷启动边界发光块点光直达邻块；天光列顶遮挡已由真 3D 宏壳与 VDB 摘要权威解耦，
+            // 确保冷启动边界发光块点光直达邻块；天光列顶遮挡已由程序化地形场与 VDB 摘要权威解耦，
             // 彻底移除向上同步批量物化最多 +64 块的 `sky_cols` 补丁。
             for coord in emissive_centers {
                 for dz in -1_i64..=1 {
@@ -691,7 +682,7 @@ impl WorldStreamer {
                                 continue;
                             }
                             if let Some(nb) = coord.offset(dx, dy, dz) {
-                                let _ = self.materialize_desired_l0_chunk_for_edit(nb);
+                                self.materialize_desired_l0_chunk_for_edit(nb);
                             }
                         }
                     }
@@ -702,7 +693,7 @@ impl WorldStreamer {
         let dirty_chunks =
             self.finish_dirty_l0_geometry_refresh(&dirty_set, dispatch_after_refresh);
 
-        // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，通过宏壳 + VDB 权威列顶遮挡保证 0 漏光。
+        // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，通过程序化地形场 + VDB 权威列顶遮挡保证 0 漏光。
         let light_seeds = self.lighting.take_pending_dirty();
         let light_changed = self.relight_dirty_chunks(&light_seeds);
         let updated_lights = self
@@ -960,17 +951,9 @@ impl WorldStreamer {
                 let _ = self.physics.remove_slot(coord);
             }
             if self.is_desired(lod) {
-                let target = self.desired_delivery_key(lod);
-                if !physics_held && target.is_l0_pruned() {
-                    continue;
-                }
                 requeued_gen |= self.enqueue_gen(coord, false);
                 if !physics_held {
-                    if target.is_l0_macro_shell() {
-                        self.scheduling.mark_mesh_ready(coord);
-                    } else {
-                        requeued_gen |= self.schedule_l0_mesh_deferred(coord, false);
-                    }
+                    requeued_gen |= self.schedule_l0_mesh_deferred(coord, false);
                 }
             }
         }
@@ -987,62 +970,6 @@ impl WorldStreamer {
         for &coord in dirty_set {
             let lod = LodCoord::l0(coord);
             let physics_active = self.physics.has_demand(coord);
-            let target_key = self.desired_delivery_key(lod);
-            // 编辑或撤销将区块折叠回干净基线后，无物理保活的期望 L0 必须严格遵循目标交付键
-            // （深腹剪枝或 MacroShell），严禁撤掉 Shell 工作后误交付 Full 并残留旧 Full 碰撞槽。
-            if !physics_active && self.is_desired(lod) && target_key.is_l0_pruned() {
-                self.reconcile_single_l0_field_mode(coord);
-                continue;
-            }
-            if !physics_active
-                && self.is_desired(lod)
-                && let DeliveryKey::L0MacroShell { field_mode } = target_key
-            {
-                let geom = if let Some(cached) =
-                    self.scheduling.cache_get_l0_shell(coord, field_mode)
-                {
-                    cached
-                } else {
-                    let generator = self.generator;
-                    let built = GEN_SCRATCH.with(|gen_cell| {
-                        MESH_SCRATCH.with(|mesh_cell| {
-                            let mut out = SurfaceGeometry::default();
-                            let mut build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
-                                generator.generate_lod_mesh_in_mode_into(
-                                    lod,
-                                    field_mode,
-                                    gs,
-                                    ms,
-                                    TransitionSpec::NONE,
-                                    &mut out,
-                                );
-                            };
-                            match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut()) {
-                                (Ok(mut gs), Ok(mut ms)) => build(&mut gs, &mut ms),
-                                _ => build(
-                                    &mut WorldgenScratch::default(),
-                                    &mut SurfaceScratch::default(),
-                                ),
-                            }
-                            out
-                        })
-                    });
-                    let geom = if built.is_empty() {
-                        Arc::clone(&self.empty_geometry)
-                    } else {
-                        Arc::new(built)
-                    };
-                    self.scheduling
-                        .cache_insert_l0_shell(coord, field_mode, Arc::clone(&geom));
-                    geom
-                };
-                self.cancel_l0_mesh(coord);
-                self.scheduling.remove_in_flight_mesh(coord);
-                self.delivery.remove_staged(lod);
-                self.release_visual_full_l0_slot(coord);
-                self.stage_node(lod, target_key, geom);
-                continue;
-            }
             let visual_resident_active = self.residency.has_chunk(coord)
                 && (self.scheduling.view().is_none()
                     || self.is_desired(lod)
@@ -1191,19 +1118,18 @@ impl WorldStreamer {
         }
         let solid_matches = is_surface_dirty && self.chunk_solid_matches_baseline(coord, chunk);
         let full_matches = is_active_dirty && self.chunk_matches_uniform_baseline(coord, chunk);
-        let Some(affected_lods) = self.residency.fold_uniform_dirty(
+        if !self.residency.fold_uniform_dirty(
             coord,
             self.config.max_lod,
             solid_matches,
             full_matches,
-        ) else {
+        ) {
             return false;
-        };
+        }
         self.lighting.invalidate_sky_col_blocked(coord);
         crate::lod_overlay::for_each_affected_lod(coord, MAX_LOD_LEVEL, |lod| {
             self.scheduling.cache_invalidate(lod);
         });
-        self.reconcile_folded_dirty_targets(coord, &affected_lods);
         true
     }
 

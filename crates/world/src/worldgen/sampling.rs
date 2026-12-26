@@ -7,9 +7,8 @@ use voxel::{
 };
 
 use super::{
-    COARSE_EDGE, COARSE_STEP, TerrainFieldMode, TerrainGenerator, WATER_ID, WorldgenScratch,
-    classify_material, encode_distance_f32,
-    macro_shell::cave_cap_for_mode,
+    COARSE_EDGE, COARSE_STEP, TerrainGenerator, WATER_ID, WorldgenScratch, classify_material,
+    encode_distance_f32,
     noise::{
         CAVE_MAX_REL_Y, CAVE_MIN_REL_Y, eval_cave_raw, sample_coarse_trilinear, sample_l0_cave_grid,
     },
@@ -61,42 +60,27 @@ struct CaveGridMeta {
     nz: usize,
 }
 
-/// 轻量栈上程序化 L0 采样器（含 1-slot 高度列与 1-slot 4×4×4 洞穴格缓存，与 `sample_l0_voxel_in_mode` 逐位一致）。
+/// 轻量栈上程序化 L0 采样器（含 1-slot 高度列与 1-slot 4×4×4 洞穴格缓存，与 `sample_l0_voxel` 逐位一致）。
 pub(crate) struct ProceduralL0Sampler<'a> {
     generator: &'a TerrainGenerator,
-    mode: TerrainFieldMode,
     cached_col: Option<(i128, i128, f32, f32)>,
     cave_grid: Option<CaveGridView<'a>>,
     cached_cave_cell: Option<([i128; 3], [f32; 8])>,
 }
 
 impl<'a> ProceduralL0Sampler<'a> {
-    #[cfg(test)]
     #[inline]
     pub(crate) fn new(generator: &'a TerrainGenerator) -> Self {
-        Self::new_in_mode(generator, TerrainFieldMode::Full)
+        Self::with_cave_grid(generator, None)
     }
 
     #[inline]
-    pub(crate) fn new_in_mode(generator: &'a TerrainGenerator, mode: TerrainFieldMode) -> Self {
-        Self {
-            generator,
-            mode,
-            cached_col: None,
-            cave_grid: None,
-            cached_cave_cell: None,
-        }
-    }
-
-    #[inline]
-    fn with_cave_grid_in_mode(
+    fn with_cave_grid(
         generator: &'a TerrainGenerator,
-        mode: TerrainFieldMode,
         cave_grid: Option<CaveGridView<'a>>,
     ) -> Self {
         Self {
             generator,
-            mode,
             cached_col: None,
             cave_grid,
             cached_cave_cell: None,
@@ -108,17 +92,7 @@ impl<'a> ProceduralL0Sampler<'a> {
         let base_i = i128::from(self.generator.config.base_height);
         let sea_i = i128::from(self.generator.config.sea_level);
         let rel_y = (wy - base_i) as f32 + 0.5;
-        let deep_rock_margin = match self.mode {
-            TerrainFieldMode::Full => 4.0 * self.generator.max_normalizer,
-            TerrainFieldMode::MacroShell {
-                cave_mouth_depth_voxels,
-            } => (f32::from(cave_mouth_depth_voxels) + 4.0) * self.generator.max_normalizer,
-        };
-        let deep_below = rel_y <= -self.generator.max_relief - deep_rock_margin;
-
-        if deep_below && matches!(self.mode, TerrainFieldMode::MacroShell { .. }) {
-            return NaturalSample::from_density(0, self.generator.nz.rock);
-        }
+        let deep_below = rel_y <= -self.generator.max_relief - 4.0 * self.generator.max_normalizer;
 
         let (terrain_dist, inv_norm) = if deep_below {
             (-4.0_f32, 1.0_f32)
@@ -137,9 +111,10 @@ impl<'a> ProceduralL0Sampler<'a> {
         let mut dist = terrain_dist;
         let in_cave_y =
             self.generator.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
-        if in_cave_y && let Some(cap) = cave_cap_for_mode(terrain_dist, rel_y, self.mode) {
+        if in_cave_y {
+            let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
             let cave_dist = self.eval_cave_cached(wx, wy, wz);
-            dist = dist.max(cave_dist.min(cap));
+            dist = dist.max(cave_dist.min(roof_cap));
         }
 
         let density = encode_distance_f32(dist);
@@ -245,22 +220,11 @@ impl TerrainGenerator {
         self.generate_chunk_with(coord, &mut scratch)
     }
 
-    /// 复用工作缓冲生成确定性 32³ Chunk（完整权威场 `TerrainFieldMode::Full`）。
+    /// 复用工作缓冲生成确定性 32³ Chunk。
     #[must_use]
     pub fn generate_chunk_with(
         &self,
         coord: ChunkCoord,
-        scratch: &mut WorldgenScratch,
-    ) -> ChunkData {
-        self.generate_chunk_in_mode_with(coord, TerrainFieldMode::Full, scratch)
-    }
-
-    /// 按指定场求值域（`Full` 或 `MacroShell`）复用工作缓冲生成确定性 32³ Chunk。
-    #[must_use]
-    pub fn generate_chunk_in_mode_with(
-        &self,
-        coord: ChunkCoord,
-        mode: TerrainFieldMode,
         scratch: &mut WorldgenScratch,
     ) -> ChunkData {
         let Some([ox, oy, oz]) = coord.origin_voxel() else {
@@ -279,17 +243,7 @@ impl TerrainGenerator {
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
-        let rock_depth_voxels = match mode {
-            TerrainFieldMode::Full => 4.0,
-            TerrainFieldMode::MacroShell {
-                cave_mouth_depth_voxels,
-            } => f32::from(cave_mouth_depth_voxels) + 4.0,
-        };
-        let deep_below_surface =
-            rel_max_y <= -self.max_relief - rock_depth_voxels * self.max_normalizer;
-        if deep_below_surface && matches!(mode, TerrainFieldMode::MacroShell { .. }) {
-            return ChunkData::uniform(self.rock_sample());
-        }
+        let deep_below_surface = rel_max_y <= -self.max_relief - 4.0 * self.max_normalizer;
 
         let (min_rel_h, max_rel_h, max_norm) = if deep_below_surface {
             (-self.max_relief, self.max_relief, self.max_normalizer)
@@ -307,10 +261,8 @@ impl TerrainGenerator {
             }
         }
 
-        // 局部地表远高于当前块：无洞穴或 MacroShell 深腹超过洞口窄带时 O(1) 深岩快路径。
-        if (!in_cave_band || matches!(mode, TerrainFieldMode::MacroShell { .. }))
-            && (deep_below_surface || rel_max_y <= min_rel_h - rock_depth_voxels * max_norm)
-        {
+        // 局部地表远高于当前块且不与洞穴带相交：O(1) 深岩快路径。
+        if !in_cave_band && (deep_below_surface || rel_max_y <= min_rel_h - 4.0 * max_norm) {
             return ChunkData::uniform(self.rock_sample());
         }
 
@@ -321,7 +273,7 @@ impl TerrainGenerator {
                 if c_max <= -2.2 {
                     return ChunkData::uniform(self.rock_sample());
                 }
-                if c_min >= 2.2 && matches!(mode, TerrainFieldMode::Full) {
+                if c_min >= 2.2 {
                     return ChunkData::uniform(VoxelSample::AIR);
                 }
             }
@@ -363,13 +315,11 @@ impl TerrainGenerator {
             let terrain_dist = (rel_y - rel_h) * inv_norm;
 
             let mut dist = terrain_dist;
-            if cave_active
-                && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y)
-                && let Some(cap) = cave_cap_for_mode(terrain_dist, rel_y, mode)
-            {
+            if cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y) {
+                let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
                 let cave_dist =
                     sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
-                dist = dist.max(cave_dist.min(cap));
+                dist = dist.max(cave_dist.min(roof_cap));
             }
 
             let density = encode_distance_f32(dist);
@@ -403,38 +353,20 @@ impl TerrainGenerator {
         surf_scratch: &mut SurfaceScratch,
     ) -> bool {
         !matches!(
-            self.fill_lod_halo_impl(
-                lod,
-                TerrainFieldMode::Full,
-                scratch,
-                surf_scratch,
-                false,
-                false
-            )
-            .0,
+            self.fill_lod_halo_impl(lod, scratch, surf_scratch, false, false)
+                .0,
             LodHaloFill::EmptyNoBuffers | LodHaloFill::EmptyWithBuffers(_)
         )
     }
 
     /// 始终将 36³ 密度与材料边带填充为确定性程序化有效 L0 基线（即使处于纯天空/深岩早退区也会写入均匀值，供稀疏脏块覆写）。
-    #[cfg(test)]
     pub(crate) fn fill_lod_halo_full(
         &self,
         lod: LodCoord,
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
     ) {
-        self.fill_lod_halo_full_in_mode(lod, TerrainFieldMode::Full, scratch, surf_scratch);
-    }
-
-    pub(crate) fn fill_lod_halo_full_in_mode(
-        &self,
-        lod: LodCoord,
-        mode: TerrainFieldMode,
-        scratch: &mut WorldgenScratch,
-        surf_scratch: &mut SurfaceScratch,
-    ) {
-        let _ = self.fill_lod_halo_impl(lod, mode, scratch, surf_scratch, true, false);
+        let _ = self.fill_lod_halo_impl(lod, scratch, surf_scratch, true, false);
     }
 
     /// 统一填充 `L0..=L4` 的 `36³` 共享有效 L0 符号边带（彻底移除 27-tap 滤波与 `73³` 半步长滚动缓冲）。
@@ -444,7 +376,6 @@ impl TerrainGenerator {
     fn fill_lod_halo_impl(
         &self,
         lod: LodCoord,
-        mode: TerrainFieldMode,
         scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         fill_uniform: bool,
@@ -478,24 +409,15 @@ impl TerrainGenerator {
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
         let mat_rock = self.palette.rock;
-        let rock_depth_voxels = match mode {
-            TerrainFieldMode::Full => 4.0,
-            TerrainFieldMode::MacroShell {
-                cave_mouth_depth_voxels,
-            } => f32::from(cave_mouth_depth_voxels) + 4.0,
-        };
         let rock_margin = 4.0 * self.max_normalizer;
-        let mode_rock_margin = rock_depth_voxels * self.max_normalizer;
         let air_margin = 2.5 * self.max_normalizer;
 
         // 1. 解析全局高度早退：全部采用相对 base_height 的 i128 差值，消除大绝对高度下 f32 舍入失真。
         if rel_min_y >= self.max_relief + air_margin {
             return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
         }
-        let deep_below_surface = rel_max_y <= -self.max_relief - mode_rock_margin;
-        if (!in_cave_band || matches!(mode, TerrainFieldMode::MacroShell { .. }))
-            && deep_below_surface
-        {
+        let deep_below_surface = rel_max_y <= -self.max_relief - rock_margin;
+        if !in_cave_band && deep_below_surface {
             return fill_uniform_state(surf_scratch, 0, mat_rock);
         }
 
@@ -508,20 +430,18 @@ impl TerrainGenerator {
         } else {
             0.0
         };
-        let (min_rel_h, _max_rel_h, local_max_norm) = if deep_below_surface {
-            (-self.max_relief, self.max_relief, self.max_normalizer)
+        let min_rel_h = if deep_below_surface {
+            -self.max_relief
         } else {
             let (min_rel_h, max_rel_h, max_norm) = self
                 .eval_height_columns_grid(halo_ox, halo_oz, step, half_voxel, FIELD_EDGE, scratch);
             if rel_min_y >= max_rel_h + 2.5 * max_norm + sub_margin {
                 return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
             }
-            if (!in_cave_band || matches!(mode, TerrainFieldMode::MacroShell { .. }))
-                && rel_max_y <= min_rel_h - rock_depth_voxels * max_norm - sub_margin
-            {
+            if !in_cave_band && rel_max_y <= min_rel_h - 4.0 * max_norm - sub_margin {
                 return fill_uniform_state(surf_scratch, 0, mat_rock);
             }
-            (min_rel_h, max_rel_h, max_norm)
+            min_rel_h
         };
 
         // 3. 洞穴网格预处理：
@@ -530,19 +450,7 @@ impl TerrainGenerator {
         let mut cave_active = false;
         let mut cave_meta: Option<CaveGridMeta> = None;
         if in_cave_band {
-            let mut cave_y_lo = base_i + CAVE_MIN_REL_Y.floor() as i128 - 1;
-            if let TerrainFieldMode::MacroShell {
-                cave_mouth_depth_voxels,
-            } = mode
-            {
-                // MacroShell 模式下低于 `min_rel_h - (mouth_depth + 3.0) * local_max_norm` 的体素必为纯实心岩，
-                // 跳过其 L0/L1 洞穴子网格采样。
-                let shell_floor = base_i
-                    + (min_rel_h - (f32::from(cave_mouth_depth_voxels) + 3.0) * local_max_norm)
-                        .floor() as i128
-                    - 1;
-                cave_y_lo = cave_y_lo.max(shell_floor);
-            }
+            let cave_y_lo = base_i + CAVE_MIN_REL_Y.floor() as i128 - 1;
             let cave_y_hi = base_i + CAVE_MAX_REL_Y.ceil() as i128 + 1;
             let eff_y_lo = min_y_i.max(cave_y_lo);
             let eff_y_hi = max_y_i.min(cave_y_hi);
@@ -584,7 +492,7 @@ impl TerrainGenerator {
                         if c_max <= -2.2 {
                             return fill_uniform_state(surf_scratch, 0, mat_rock);
                         }
-                        if c_min >= 2.2 && matches!(mode, TerrainFieldMode::Full) {
+                        if c_min >= 2.2 {
                             return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
                         }
                     }
@@ -635,7 +543,8 @@ impl TerrainGenerator {
                         (rel_y - h_row[fx]) * n_row[fx]
                     };
                     let mut dist = terrain_dist;
-                    if in_cave_y && let Some(cap) = cave_cap_for_mode(terrain_dist, rel_y, mode) {
+                    if in_cave_y {
+                        let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
                         let cave_dist = if let Some(meta) = cave_meta {
                             sample_l0_cave_grid(
                                 &scratch.cave_l0_grid,
@@ -651,7 +560,7 @@ impl TerrainGenerator {
                         } else {
                             eval_cave_raw(seed, wx, wy, wz)
                         };
-                        dist = dist.max(cave_dist.min(cap));
+                        dist = dist.max(cave_dist.min(roof_cap));
                     }
                     let density = encode_distance_f32(dist);
                     or_acc |= density;
@@ -694,37 +603,12 @@ impl TerrainGenerator {
     #[inline]
     #[must_use]
     pub fn sample_l0_voxel(&self, wx: i64, wy: i64, wz: i64) -> VoxelSample {
-        self.sample_l0_voxel_in_mode(wx, wy, wz, TerrainFieldMode::Full)
-    }
-
-    /// 按指定场求值域（`Full` 或 `MacroShell`）采样 L0 精确程序化三列体素。
-    #[inline]
-    #[must_use]
-    pub fn sample_l0_voxel_in_mode(
-        &self,
-        wx: i64,
-        wy: i64,
-        wz: i64,
-        mode: TerrainFieldMode,
-    ) -> VoxelSample {
-        self.sample_l0_voxel_i128_in_mode(i128::from(wx), i128::from(wy), i128::from(wz), mode)
+        self.sample_l0_voxel_i128(i128::from(wx), i128::from(wy), i128::from(wz))
     }
 
     #[inline]
     #[must_use]
     pub(crate) fn sample_l0_voxel_i128(&self, wx: i128, wy: i128, wz: i128) -> VoxelSample {
-        self.sample_l0_voxel_i128_in_mode(wx, wy, wz, TerrainFieldMode::Full)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn sample_l0_voxel_i128_in_mode(
-        &self,
-        wx: i128,
-        wy: i128,
-        wz: i128,
-        mode: TerrainFieldMode,
-    ) -> VoxelSample {
         let base_i = i128::from(self.config.base_height);
         let sea_i = i128::from(self.config.sea_level);
         let rel_y = (wy - base_i) as f32 + 0.5;
@@ -733,9 +617,10 @@ impl TerrainGenerator {
         let mut dist = terrain_dist;
 
         let in_cave_y = self.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
-        if in_cave_y && let Some(cap) = cave_cap_for_mode(terrain_dist, rel_y, mode) {
+        if in_cave_y {
+            let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
             let cave_dist = self.eval_cave_at_l0_i128(wx, wy, wz);
-            dist = dist.max(cave_dist.min(cap));
+            dist = dist.max(cave_dist.min(roof_cap));
         }
 
         let density = encode_distance_f32(dist);
@@ -764,33 +649,13 @@ impl TerrainGenerator {
         }
     }
 
-    /// 生成指定 LOD 区块的自然曲面网格（完整权威场 `TerrainFieldMode::Full`，共享有效 L0 符号 + 异号粗边 1:2 二分定位）。
+    /// 生成指定 LOD 区块的自然曲面网格（共享有效 L0 符号 + 异号粗边 1:2 二分定位）。
     ///
     /// 对完整埋藏于程序化地表高程带以下的未编辑地下粗块（`EnclosedUnderground`），将 `enclosed_underground` 置 `true`，
     /// 使其与 L0 零天光块统一走物理完备的零天光免阴影投射路径。
     pub fn generate_lod_mesh_into(
         &self,
         lod: LodCoord,
-        gen_scratch: &mut WorldgenScratch,
-        surf_scratch: &mut SurfaceScratch,
-        spec: TransitionSpec,
-        out: &mut SurfaceGeometry,
-    ) {
-        self.generate_lod_mesh_in_mode_into(
-            lod,
-            TerrainFieldMode::Full,
-            gen_scratch,
-            surf_scratch,
-            spec,
-            out,
-        );
-    }
-
-    /// 按指定场求值域（`Full` 或 `MacroShell`）生成指定 LOD 区块的自然曲面网格。
-    pub fn generate_lod_mesh_in_mode_into(
-        &self,
-        lod: LodCoord,
-        mode: TerrainFieldMode,
         gen_scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
@@ -806,7 +671,7 @@ impl TerrainGenerator {
         let has_transitions = lod.level > 0 && spec.faces != 0;
 
         let (fill, cave_meta) =
-            self.fill_lod_halo_impl(lod, mode, gen_scratch, surf_scratch, false, has_transitions);
+            self.fill_lod_halo_impl(lod, gen_scratch, surf_scratch, false, has_transitions);
         let cave_view = cave_meta.map(|meta| CaveGridView {
             grid: &gen_scratch.cave_l0_grid,
             cx0: meta.cx0,
@@ -816,7 +681,7 @@ impl TerrainGenerator {
             ny: meta.ny,
             nz: meta.nz,
         });
-        let mut sampler = ProceduralL0Sampler::with_cave_grid_in_mode(self, mode, cave_view);
+        let mut sampler = ProceduralL0Sampler::with_cave_grid(self, cave_view);
 
         let fill_slabs = |surf: &mut SurfaceScratch, sampler: &mut ProceduralL0Sampler<'_>| {
             if has_transitions {

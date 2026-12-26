@@ -144,7 +144,7 @@ impl LightingScheduler {
         )
     }
 
-    /// 统一天光求解入口：通过真 3D 宏壳与 `VdbVolume` 摘要共同计算未驻留上方列的天光遮挡基线，
+    /// 统一天光求解入口：通过程序化地形场与 `VdbVolume` 摘要共同计算未驻留上方列的天光遮挡基线，
     /// 彻底解耦 `LightWorld` 列顶入射与视觉 `L0` 驻留。
     pub(super) fn relight_dirty_chunks(
         &mut self,
@@ -231,7 +231,7 @@ impl LightingScheduler {
                     }
                 }
 
-                // 2. 对剩余仍透光的 1.0m 列，由消费方无关的真 3D 宏壳与程序化地形场计算未脏区间遮挡。
+                // 2. 对剩余仍透光的 1.0m 列，由程序化地形场计算未脏区间遮挡。
                 let remaining = [
                     beam[0] & !blocked[0],
                     beam[1] & !blocked[1],

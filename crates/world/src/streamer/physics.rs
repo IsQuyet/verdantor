@@ -135,13 +135,6 @@ impl WorldStreamer {
         {
             self.scheduling.cache_insert_l0(coord, stamp, geometry);
         }
-        // 释放最后一份远端物理保活后，若该 L0 仍在视觉 Cut 且当前视觉目标已转为深腹剪枝或 MacroShell，
-        // 须立刻清掉旧 Full 碰撞槽并切回目标场求值域，防止假收敛与残留 Full 槽。
-        if self.scheduling.lod_tree().contains_l0(coord)
-            && (self.is_l0_deep_interior_pruned(coord) || self.use_l0_macro_shell_mesh(coord))
-        {
-            self.reconcile_single_l0_field_mode(coord);
-        }
     }
 
     /// 供物理/交互消费者按需保活并申请指定 `L0` 区块的完整有效几何（严格遵循同输入 Single-Flight）。
@@ -431,10 +424,7 @@ impl WorldStreamer {
             return false;
         }
         matches!(
-            self.classify_lod_node_cached(
-                LodCoord::l0(coord),
-                crate::worldgen::TerrainFieldMode::Full,
-            ),
+            self.classify_lod_node_cached(LodCoord::l0(coord)),
             RegionClass::AlwaysAir | RegionClass::AlwaysWater
         )
     }
@@ -532,8 +522,7 @@ impl WorldStreamer {
         self.release_visual_full_l0_slot(coord);
     }
 
-    /// 显式解除视觉侧对 `Full` L0 共享槽位（`l0_geometries` 与 `collider`）的持有。
-    /// 用于视觉卸载，以及 `L0` 仍留在 Cut 但切换至深腹剪枝空壳或 `MacroShell` 视觉路径时清理旧 `Full` 碰撞槽。
+    /// 显式解除视觉侧对 `L0` 共享槽位（`l0_geometries` 与 `collider`）的持有。
     pub(super) fn release_visual_full_l0_slot(&mut self, coord: ChunkCoord) {
         match self.physics.release_visual_hold_slot(coord) {
             VisualReleaseOutcome::Missing => {}

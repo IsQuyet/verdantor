@@ -602,15 +602,16 @@ impl VoxelResidency {
         max_lod: u8,
         solid_matches_baseline: bool,
         full_matches_baseline: bool,
-    ) -> Option<Vec<LodCoord>> {
+    ) -> bool {
         if solid_matches_baseline && self.active_surface_dirty_l0.contains(&coord) {
             self.active_surface_dirty_l0.remove(&coord);
         }
         if full_matches_baseline && self.active_dirty_l0.contains(&coord) {
             self.active_dirty_l0.remove(&coord);
-            return Some(self.lod_overlay.remove_dirty_coord(coord, max_lod));
+            let _ = self.lod_overlay.remove_dirty_coord(coord, max_lod);
+            return true;
         }
-        None
+        false
     }
 
     /// 在编辑/撤销提交后同步登记唯一内存脏集 `dirty_chunks`、持久化历史脏表与表面脏表。
@@ -972,12 +973,6 @@ impl VoxelResidency {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn is_l0_mesh_closure_member(&self, coord: ChunkCoord) -> bool {
-        self.l0_mesh_closures.contains(&coord)
-    }
-
-    #[cfg(test)]
-    #[inline]
     pub(super) fn persisted_dirty_len(&self) -> usize {
         self.persisted_dirty.len()
     }
@@ -996,20 +991,8 @@ impl VoxelResidency {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn has_supply_chunk(&self, coord: ChunkCoord) -> bool {
-        self.l0_supply_chunks.contains_key(&coord)
-    }
-
-    #[cfg(test)]
-    #[inline]
     pub(super) fn supply_is_empty(&self) -> bool {
         self.l0_supply_chunks.is_empty()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn supply_ref_get(&self, coord: ChunkCoord) -> Option<&u32> {
-        self.supply_refcounts.get(&coord)
     }
 
     #[cfg(test)]
@@ -1026,40 +1009,7 @@ impl VoxelResidency {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn register_dirty_for_test(&mut self, coord: ChunkCoord, max_lod: u8) {
-        self.persisted_dirty.insert(coord);
-        self.active_dirty_l0.insert(coord);
-        self.lod_overlay.register_stored_coords(&[coord], max_lod);
-    }
-
-    #[cfg(test)]
-    #[inline]
     pub(super) fn insert_supply_for_test(&mut self, coord: ChunkCoord, data: Arc<ChunkData>) {
         self.l0_supply_chunks.insert(coord, data);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn remove_supply_for_test(&mut self, coord: ChunkCoord) {
-        self.l0_supply_chunks.remove(&coord);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn insert_supply_ref_for_test(&mut self, coord: ChunkCoord, count: u32) {
-        self.supply_refcounts.insert(coord, count);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn remove_supply_ref_for_test(&mut self, coord: ChunkCoord) {
-        self.supply_refcounts.remove(&coord);
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn clear_closures_and_supply_refs_for_test(&mut self) {
-        self.l0_mesh_closures.clear();
-        self.supply_refcounts.clear();
     }
 }
