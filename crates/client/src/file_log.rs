@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -25,9 +26,10 @@ pub(crate) const DEFAULT_MAX_TOTAL_BYTES: u64 = 24 * 1024 * 1024;
 
 const ARCHIVE_PREFIX: &str = "verdantor-";
 const ARCHIVE_SUFFIX: &str = ".log";
+const TRUNCATION_SUFFIX: &[u8] = b"...[truncated]\n";
 const ERROR_REPORT_COOLDOWN: Duration = Duration::from_secs(30);
 const REOPEN_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
-const MAX_SEQ_PROBE_ATTEMPTS: u64 = 10_000;
+const MAX_ARCHIVE_SEQ: u64 = 9_999;
 
 /// 本地滚动文件日志的体积与保留配额配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +71,8 @@ pub(crate) fn build_log_layer(app: &mut App) -> Option<BoxedLayer> {
             Some(layer)
         }
         Err(err) => {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "verdantor: warning: 无法初始化本地文件日志 '{}': {err}；已降级为仅终端输出",
                 logs_dir.display()
             );
@@ -117,31 +120,18 @@ impl RollingLogWriter {
         let latest_path = logs_dir.join(ACTIVE_LOG_FILE_NAME);
         let mut last_archive_stamp: Option<(u64, u64)> = None;
 
-        match fs::symlink_metadata(&latest_path) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                    return Err(format!(
-                        "日志文件 '{}' 已存在且不是常规文件",
-                        latest_path.display()
-                    ));
-                }
-                if meta.len() > 0 {
-                    let stamp = archive_latest_file(logs_dir, &latest_path, clock(), None)?;
-                    last_archive_stamp = Some(stamp);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(format!(
-                    "无法检查日志文件 '{}': {err}",
-                    latest_path.display()
-                ));
-            }
+        if let Some(existing_len) =
+            ensure_regular_latest_path(&latest_path, true).map_err(|err| err.to_string())?
+            && existing_len > 0
+        {
+            let stamp = archive_latest_file(logs_dir, &latest_path, clock(), None)?;
+            last_archive_stamp = Some(stamp);
         }
 
+        ensure_regular_latest_path(&latest_path, true).map_err(|err| err.to_string())?;
         let file = open_fresh_latest(&latest_path)
             .map_err(|err| format!("无法创建或打开日志文件 '{}': {err}", latest_path.display()))?;
-        prune_archives(logs_dir, config, 0);
+        prune_archives(logs_dir, config, 0)?;
 
         Ok(Self {
             inner: Arc::new(Mutex::new(RollingLogState {
@@ -243,6 +233,14 @@ struct RollingLogState {
 }
 
 impl RollingLogState {
+    fn effective_single_file_cap(&self) -> u64 {
+        if self.config.max_total_bytes > 0 {
+            self.config.max_file_bytes.min(self.config.max_total_bytes)
+        } else {
+            self.config.max_file_bytes
+        }
+    }
+
     fn flush_writer(&mut self) -> io::Result<()> {
         if let Some(writer) = self.writer.as_mut() {
             writer.flush()?;
@@ -251,23 +249,31 @@ impl RollingLogState {
     }
 
     fn write_bytes(&mut self, bytes: &[u8], flush_now: bool) -> io::Result<()> {
-        let incoming = bytes.len() as u64;
-        if self.config.max_file_bytes > 0
-            && self.current_bytes > 0
-            && (self.current_bytes >= self.config.max_file_bytes
-                || self.current_bytes.saturating_add(incoming) > self.config.max_file_bytes)
-        {
-            self.rotate_runtime()?;
-        }
-
         if self.writer.is_none() {
             self.try_reopen_append()?;
+        }
+
+        let single_cap = self.effective_single_file_cap();
+        let payload = if single_cap > 0 {
+            let cap_usize = usize::try_from(single_cap).unwrap_or(usize::MAX);
+            truncate_log_record_utf8(bytes, cap_usize)
+        } else {
+            Cow::Borrowed(bytes)
+        };
+        let incoming = payload.len() as u64;
+
+        if single_cap > 0
+            && self.current_bytes > 0
+            && (self.current_bytes >= single_cap
+                || self.current_bytes.saturating_add(incoming) > single_cap)
+        {
+            self.rotate_runtime()?;
         }
 
         let Some(writer) = self.writer.as_mut() else {
             return Err(io::Error::other("log file writer unavailable"));
         };
-        writer.write_all(bytes)?;
+        writer.write_all(&payload)?;
         self.current_bytes = self.current_bytes.saturating_add(incoming);
         if flush_now {
             writer.flush()?;
@@ -280,36 +286,55 @@ impl RollingLogState {
             let flush_res = writer.flush();
             drop(writer);
             if let Err(err) = flush_res {
-                // 刷新失败后仍尝试重新打开，避免后续日志彻底丧失句柄。
-                let _ = self.reopen_append_now();
+                self.last_reopen_attempt = Some(Instant::now());
                 return Err(err);
             }
         }
 
-        match archive_latest_file(
-            &self.logs_dir,
-            &self.latest_path,
-            (self.clock)(),
-            self.last_archive_stamp,
-        ) {
-            Ok(stamp) => {
-                self.last_archive_stamp = Some(stamp);
-            }
+        let existing_len = match ensure_regular_latest_path(&self.latest_path, true) {
+            Ok(len) => len,
             Err(err) => {
-                let _ = self.reopen_append_now();
-                return Err(io::Error::other(err));
+                self.last_reopen_attempt = Some(Instant::now());
+                return Err(err);
             }
+        };
+
+        if existing_len.is_some_and(|len| len > 0) {
+            match archive_latest_file(
+                &self.logs_dir,
+                &self.latest_path,
+                (self.clock)(),
+                self.last_archive_stamp,
+            ) {
+                Ok(stamp) => {
+                    self.last_archive_stamp = Some(stamp);
+                }
+                Err(err) => {
+                    self.last_reopen_attempt = Some(Instant::now());
+                    return Err(io::Error::other(err));
+                }
+            }
+        }
+
+        if let Err(err) = prune_archives(&self.logs_dir, self.config, 0) {
+            self.last_reopen_attempt = Some(Instant::now());
+            return Err(io::Error::other(err));
+        }
+
+        if let Err(err) = ensure_regular_latest_path(&self.latest_path, true) {
+            self.last_reopen_attempt = Some(Instant::now());
+            return Err(err);
         }
 
         match open_fresh_latest(&self.latest_path) {
             Ok(file) => {
                 self.writer = Some(BufWriter::new(file));
                 self.current_bytes = 0;
-                prune_archives(&self.logs_dir, self.config, 0);
                 Ok(())
             }
             Err(err) => {
                 self.current_bytes = 0;
+                self.last_reopen_attempt = Some(Instant::now());
                 Err(err)
             }
         }
@@ -327,6 +352,8 @@ impl RollingLogState {
     }
 
     fn reopen_append_now(&mut self) -> io::Result<()> {
+        ensure_logs_dir(&self.logs_dir).map_err(io::Error::other)?;
+        ensure_regular_latest_path(&self.latest_path, true)?;
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -348,17 +375,58 @@ impl RollingLogState {
         self.suppressed_errors = 0;
         self.last_error_report = Some(now);
         if suppressed > 0 {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "verdantor: warning: 运行期写入日志文件 '{}' 失败（此前已合并 {suppressed} 次同类错误）: {err}",
                 self.latest_path.display()
             );
         } else {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "verdantor: warning: 运行期写入日志文件 '{}' 失败: {err}",
                 self.latest_path.display()
             );
         }
     }
+}
+
+fn truncate_log_record_utf8(bytes: &[u8], max_bytes: usize) -> Cow<'_, [u8]> {
+    if bytes.len() <= max_bytes {
+        return Cow::Borrowed(bytes);
+    }
+    if max_bytes == 0 {
+        return Cow::Owned(Vec::new());
+    }
+    if max_bytes <= TRUNCATION_SUFFIX.len() {
+        return Cow::Owned(TRUNCATION_SUFFIX[..max_bytes].to_vec());
+    }
+
+    let prefix_budget = max_bytes - TRUNCATION_SUFFIX.len();
+    let prefix_end = match std::str::from_utf8(bytes) {
+        Ok(text) => floor_utf8_boundary(text, prefix_budget),
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            if valid_up_to >= prefix_budget {
+                let valid_str = std::str::from_utf8(&bytes[..valid_up_to]).unwrap_or_default();
+                floor_utf8_boundary(valid_str, prefix_budget)
+            } else {
+                prefix_budget
+            }
+        }
+    };
+
+    let mut out = Vec::with_capacity(prefix_end + TRUNCATION_SUFFIX.len());
+    out.extend_from_slice(&bytes[..prefix_end]);
+    out.extend_from_slice(TRUNCATION_SUFFIX);
+    Cow::Owned(out)
+}
+
+fn floor_utf8_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 fn ensure_logs_dir(logs_dir: &Path) -> Result<(), String> {
@@ -395,6 +463,22 @@ fn ensure_logs_dir(logs_dir: &Path) -> Result<(), String> {
     }
 }
 
+fn ensure_regular_latest_path(latest_path: &Path, allow_missing: bool) -> io::Result<Option<u64>> {
+    match fs::symlink_metadata(latest_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("日志文件 '{}' 已存在且不是常规文件", latest_path.display()),
+                ));
+            }
+            Ok(Some(meta.len()))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound && allow_missing => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 fn open_fresh_latest(latest_path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -409,8 +493,11 @@ fn archive_latest_file(
     now: SystemTime,
     last_stamp: Option<(u64, u64)>,
 ) -> Result<(u64, u64), String> {
+    ensure_regular_latest_path(latest_path, false)
+        .map_err(|err| format!("归档前核验日志文件 '{}' 失败: {err}", latest_path.display()))?;
+
     let time_key = utc_compact_stamp_key(now);
-    let mut seq = existing_max_seq_for_time_key(logs_dir, time_key)
+    let mut seq = existing_max_seq_for_time_key(logs_dir, time_key)?
         .saturating_add(1)
         .max(1);
     if let Some((prev_key, prev_seq)) = last_stamp
@@ -419,7 +506,7 @@ fn archive_latest_file(
         seq = seq.max(prev_seq.saturating_add(1));
     }
 
-    for _ in 0..MAX_SEQ_PROBE_ATTEMPTS {
+    while seq <= MAX_ARCHIVE_SEQ {
         let name = format_archive_file_name(time_key, seq);
         let target = logs_dir.join(&name);
         match fs::symlink_metadata(&target) {
@@ -443,17 +530,18 @@ fn archive_latest_file(
     }
 
     Err(format!(
-        "无法在 '{}' 下为日志归档分配不冲突文件名",
+        "无法在 '{}' 下为日志归档分配不冲突的 4 位序号",
         logs_dir.display()
     ))
 }
 
-fn existing_max_seq_for_time_key(logs_dir: &Path, time_key: u64) -> u64 {
-    let Ok(entries) = fs::read_dir(logs_dir) else {
-        return 0;
-    };
+fn existing_max_seq_for_time_key(logs_dir: &Path, time_key: u64) -> Result<u64, String> {
+    let entries = fs::read_dir(logs_dir)
+        .map_err(|err| format!("列举日志目录 '{}' 失败: {err}", logs_dir.display()))?;
     let mut max_seq = 0_u64;
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|err| format!("读取日志目录 '{}' 条目失败: {err}", logs_dir.display()))?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -463,7 +551,7 @@ fn existing_max_seq_for_time_key(logs_dir: &Path, time_key: u64) -> u64 {
             max_seq = max_seq.max(seq);
         }
     }
-    max_seq
+    Ok(max_seq)
 }
 
 #[derive(Debug, Clone)]
@@ -473,13 +561,26 @@ struct ArchivedLogEntry {
     len: u64,
 }
 
-fn prune_archives(logs_dir: &Path, config: RollingLogConfig, current_latest_bytes: u64) {
-    let Ok(entries) = fs::read_dir(logs_dir) else {
-        return;
-    };
+fn prune_archives(
+    logs_dir: &Path,
+    config: RollingLogConfig,
+    current_latest_bytes: u64,
+) -> Result<(), String> {
+    let entries = fs::read_dir(logs_dir).map_err(|err| {
+        format!(
+            "列举日志目录 '{}' 以执行配额清理失败: {err}",
+            logs_dir.display()
+        )
+    })?;
 
     let mut archives = Vec::new();
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            format!(
+                "读取日志目录 '{}' 条目以执行配额清理失败: {err}",
+                logs_dir.display()
+            )
+        })?;
         let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -518,6 +619,8 @@ fn prune_archives(logs_dir: &Path, config: RollingLogConfig, current_latest_byte
             total_archive_bytes = total_archive_bytes.saturating_sub(entry.len);
         }
     }
+
+    Ok(())
 }
 
 fn utc_compact_stamp_key(now: SystemTime) -> u64 {
@@ -539,7 +642,7 @@ fn format_archive_file_name(time_key: u64, seq: u64) -> String {
 }
 
 /// 解析本引擎归档日志文件名 `verdantor-YYYYMMDD-HHMMSS-NNNN.log`，
-/// 严格校验格式与日历时间字段范围，绝不匹配 `latest.log` 或用户无关文件。
+/// 严格校验真实公历日期（含闰年各月天数）、合法时间与恰好 4 位序号，绝不匹配 `latest.log` 或无关文件。
 fn parse_engine_archive_name(name: &str) -> Option<(u64, u64)> {
     let body = name
         .strip_prefix(ARCHIVE_PREFIX)?
@@ -549,7 +652,7 @@ fn parse_engine_archive_name(name: &str) -> Option<(u64, u64)> {
 
     if date_str.len() != 8
         || time_str.len() != 6
-        || seq_str.len() < 4
+        || seq_str.len() != 4
         || !date_str.bytes().all(|b| b.is_ascii_digit())
         || !time_str.bytes().all(|b| b.is_ascii_digit())
         || !seq_str.bytes().all(|b| b.is_ascii_digit())
@@ -559,17 +662,18 @@ fn parse_engine_archive_name(name: &str) -> Option<(u64, u64)> {
 
     let date: u64 = date_str.parse().ok()?;
     let time: u64 = time_str.parse().ok()?;
+    let year = date / 10_000;
     let month = (date / 100) % 100;
     let day = date % 100;
+    let max_day = days_in_month(year, month)?;
+    if !(1970..=9999).contains(&year) || !(1..=max_day).contains(&day) {
+        return None;
+    }
+
     let hour = time / 10_000;
     let minute = (time / 100) % 100;
     let second = time % 100;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
+    if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
 
@@ -578,6 +682,19 @@ fn parse_engine_archive_name(name: &str) -> Option<(u64, u64)> {
         return None;
     }
     Some((date * 1_000_000 + time, seq))
+}
+
+fn days_in_month(year: u64, month: u64) -> Option<u64> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => {
+            let is_leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            Some(if is_leap { 29 } else { 28 })
+        }
+        _ => None,
+    }
 }
 
 fn civil_utc_from_unix_secs(unix_secs: u64) -> (i64, u64, u64, u64, u64, u64) {
@@ -700,8 +817,12 @@ mod tests {
             Some((20_261_226_084_123, 1))
         );
         assert_eq!(
-            parse_engine_archive_name("verdantor-20261226-084123-10000.log"),
-            Some((20_261_226_084_123, 10000))
+            parse_engine_archive_name("verdantor-20240229-000000-9999.log"),
+            Some((20_240_229_000_000, 9999))
+        );
+        assert_eq!(
+            parse_engine_archive_name("verdantor-20000229-235959-0001.log"),
+            Some((20_000_229_235_959, 1))
         );
 
         for invalid in [
@@ -711,14 +832,25 @@ mod tests {
             "verdantor-20261226-084123.log",
             "verdantor-20261226-084123-0000.log",
             "verdantor-20261226-084123-001.log",
+            "verdantor-20261226-084123-00001.log",
+            "verdantor-20261226-084123-10000.log",
+            "verdantor-19691231-235959-0001.log",
+            "verdantor-20260015-084123-0001.log",
+            "verdantor-20260100-084123-0001.log",
             "verdantor-20261326-084123-0001.log",
-            "verdantor-20261226-254123-0001.log",
+            "verdantor-20260229-084123-0001.log",
+            "verdantor-20260231-084123-0001.log",
+            "verdantor-21000229-084123-0001.log",
+            "verdantor-20260431-084123-0001.log",
+            "verdantor-20261226-240000-0001.log",
+            "verdantor-20261226-086000-0001.log",
+            "verdantor-20261226-084160-0001.log",
             "verdantor-20261226-084123-0001.txt",
         ] {
             assert_eq!(
                 parse_engine_archive_name(invalid),
                 None,
-                "must reject non-archive filename: {invalid}"
+                "must reject non-archive or invalid calendar/seq filename: {invalid}"
             );
         }
     }
@@ -797,10 +929,14 @@ mod tests {
         let unrelated_txt = logs_dir.join("notes.txt");
         let unrelated_log = logs_dir.join("verdantor-manual.log");
         let other_log = logs_dir.join("other.log");
+        let bad_date_log = logs_dir.join("verdantor-20260231-084123-0001.log");
+        let five_digit_log = logs_dir.join("verdantor-20261226-084123-00001.log");
         let subdir = logs_dir.join("keep_dir");
         fs::write(&unrelated_txt, b"keep me").unwrap();
         fs::write(&unrelated_log, b"manual log").unwrap();
         fs::write(&other_log, b"third party log").unwrap();
+        fs::write(&bad_date_log, b"invalid date external").unwrap();
+        fs::write(&five_digit_log, b"5-digit external").unwrap();
         fs::create_dir_all(&subdir).unwrap();
 
         // 预先放一个 0 字节的 latest.log：启动时不应归档出空文件。
@@ -856,10 +992,12 @@ mod tests {
             ""
         );
 
-        // 无关文件与目录保持完整无损。
+        // 无关与非本引擎格式文件及目录保持完整无损。
         assert_eq!(fs::read(&unrelated_txt).unwrap(), b"keep me");
         assert_eq!(fs::read(&unrelated_log).unwrap(), b"manual log");
         assert_eq!(fs::read(&other_log).unwrap(), b"third party log");
+        assert_eq!(fs::read(&bad_date_log).unwrap(), b"invalid date external");
+        assert_eq!(fs::read(&five_digit_log).unwrap(), b"5-digit external");
         assert!(subdir.is_dir());
     }
 
@@ -903,10 +1041,19 @@ mod tests {
             );
         }
 
+        // 单条超大含多字节 UTF-8 的日志必须在字符边界安全截断且绝不突破单文件与总目录配额。
+        let oversized = format!("{}尾部\n", "中文日志内容".repeat(30));
+        assert!(oversized.len() as u64 > cfg.max_file_bytes);
+        writer.write_record(oversized.as_bytes(), true).unwrap();
+        let active_text = fs::read_to_string(logs_dir.join(ACTIVE_LOG_FILE_NAME))
+            .expect("truncated log must remain valid UTF-8");
+        assert!(active_text.ends_with("...[truncated]\n"));
+        assert!(active_text.len() as u64 <= cfg.max_file_bytes);
+        assert!(managed_total_bytes(&logs_dir) <= cfg.max_total_bytes);
+
         let archives = archive_names(&logs_dir);
         assert!(archives.len() >= 2, "must rotate multiple times at runtime");
         assert!(archives.len() <= cfg.max_archived_files);
-        // 每个归档均应为完整换行结束的记录，不得截断半行。
         for name in &archives {
             let content = fs::read_to_string(logs_dir.join(name)).unwrap();
             assert!(content.ends_with('\n'));
@@ -944,40 +1091,52 @@ mod tests {
     }
 
     #[test]
-    fn runtime_io_failure_degrades_with_rate_limited_reporting_and_debug_flushes_on_drop() {
-        let temp = TempDir::new("runtime_degrade_and_flush");
+    fn runtime_rotation_rejects_dir_or_symlink_latest_and_unreadable_dir_without_unbounded_growth()
+    {
+        let temp = TempDir::new("runtime_path_safety");
         let logs_dir = LocalDataPaths::from_root(temp.0.clone()).logs_dir();
         let cfg = RollingLogConfig {
-            max_file_bytes: 128,
+            max_file_bytes: 64,
             max_archived_files: 2,
-            max_total_bytes: 512,
+            max_total_bytes: 256,
         };
 
-        // 1. 验证 DEBUG 级别缓冲日志在 FileLogFlushGuard Drop 时会兜底刷盘。
-        {
-            let mut app = App::new();
-            let (layer, writer) = build_layer_for_dir(&logs_dir, cfg).expect("init file log");
-            app.insert_resource(FileLogFlushGuard(writer));
-            let subscriber = Registry::default()
-                .with(layer)
-                .with(EnvFilter::new("debug"));
-            tracing::subscriber::with_default(subscriber, || {
-                log::debug!("buffered debug tail before clean exit");
-            });
-        }
-        let latest_text = fs::read_to_string(logs_dir.join(ACTIVE_LOG_FILE_NAME)).unwrap();
-        assert!(latest_text.contains("buffered debug tail before clean exit"));
-
-        // 2. 验证运行期发生目录消失等瞬态 I/O 错误时绝不 panic，且同类错误报告会限频合并。
+        // 场景 1：运行期触发轮转前，latest.log 被替换为子目录 -> 必须拒绝改名与重开写入，走限频降级。
         let writer = RollingLogWriter::open_with_time(&logs_dir, cfg, fixed_clock_zero).unwrap();
-        writer.write_record(&[b'a'; 100], true).unwrap();
-        // 移除整个日志目录，随后写入超过单文件上限的新记录以触发旋转失败。
-        fs::remove_dir_all(&logs_dir).unwrap();
+        writer.write_record(&[b'a'; 50], true).unwrap();
+        {
+            let mut state = writer.inner.lock().unwrap();
+            let _ = state.writer.take();
+        }
+        let latest_path = logs_dir.join(ACTIVE_LOG_FILE_NAME);
+        fs::remove_file(&latest_path).unwrap();
+        fs::create_dir_all(&latest_path).unwrap();
+        assert!(writer.write_record(&[b'b'; 40], true).is_err());
+        assert!(latest_path.is_dir());
+        assert!(archive_names(&logs_dir).is_empty());
+
+        // 场景 2（Unix）：latest.log 被替换为符号链接 -> 必须拒绝改名与跟随写入。
+        #[cfg(unix)]
+        {
+            let target_file = temp.0.join("outside_target.txt");
+            fs::write(&target_file, b"untouched").unwrap();
+            fs::remove_dir_all(&latest_path).unwrap();
+            std::os::unix::fs::symlink(&target_file, &latest_path).unwrap();
+            assert!(writer.write_record(&[b'c'; 40], true).is_err());
+            assert_eq!(fs::read(&target_file).unwrap(), b"untouched");
+            assert!(archive_names(&logs_dir).is_empty());
+        }
+
+        // 场景 3：运行期目录消失（read_dir 不可列举）时绝不静默跳过淘汰或无界新建归档。
+        let logs_dir2 = temp.0.join("missing_dir_midrun");
+        let writer2 = RollingLogWriter::open_with_time(&logs_dir2, cfg, fixed_clock_zero).unwrap();
+        writer2.write_record(&[b'x'; 50], true).unwrap();
+        fs::remove_dir_all(&logs_dir2).unwrap();
 
         let subscriber = Registry::default().with(
             tracing_subscriber::fmt::Layer::default()
                 .with_ansi(false)
-                .with_writer(writer.clone()),
+                .with_writer(writer2.clone()),
         );
         tracing::subscriber::with_default(subscriber, || {
             log::error!("trigger runtime rotation failure 1");
@@ -985,11 +1144,52 @@ mod tests {
             log::error!("trigger runtime rotation failure 3");
         });
 
-        let state = writer.inner.lock().unwrap();
+        assert!(!logs_dir2.exists());
+        let state = writer2.inner.lock().unwrap();
         assert!(state.last_error_report.is_some());
         assert!(
             state.suppressed_errors >= 1,
             "30s 冷却期内连续错误应被合并限频而非刷屏"
         );
+    }
+
+    #[test]
+    fn flush_guard_drop_flushes_buffered_debug_while_other_writer_clones_stay_alive() {
+        let temp = TempDir::new("flush_guard_drop");
+        let logs_dir = LocalDataPaths::from_root(temp.0.clone()).logs_dir();
+        let cfg = RollingLogConfig {
+            max_file_bytes: 4096,
+            max_archived_files: 2,
+            max_total_bytes: 16384,
+        };
+
+        let (layer, writer) = build_layer_for_dir(&logs_dir, cfg).expect("init file log");
+        // 额外保留一份 Arc 写者引用，确保 BufWriter 不会因 subscriber 析构而被连带释放，
+        // 从而真正验证是 FileLogFlushGuard::drop 触发的刷盘。
+        let keep_alive_writer = writer.clone();
+        let guard = FileLogFlushGuard(writer);
+
+        let subscriber = Registry::default()
+            .with(layer)
+            .with(EnvFilter::new("debug"));
+        tracing::subscriber::with_default(subscriber, || {
+            log::debug!("buffered debug tail before clean exit");
+        });
+
+        let latest_path = logs_dir.join(ACTIVE_LOG_FILE_NAME);
+        let before_drop = fs::read_to_string(&latest_path).unwrap();
+        assert!(
+            !before_drop.contains("buffered debug tail before clean exit"),
+            "DEBUG 缓冲日志在 Guard Drop 前不应已强制刷盘"
+        );
+
+        drop(guard);
+        let after_drop = fs::read_to_string(&latest_path).unwrap();
+        assert!(
+            after_drop.contains("buffered debug tail before clean exit"),
+            "FileLogFlushGuard Drop 后必须立刻将该 DEBUG 日志刷盘"
+        );
+
+        drop(keep_alive_writer);
     }
 }
