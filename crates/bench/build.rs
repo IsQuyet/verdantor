@@ -49,6 +49,8 @@ fn emit_rerun_directives(manifest_dir: &Path) {
         "Cargo.lock",
         "crates/bench/Cargo.toml",
         "crates/bench/src",
+        "crates/client/Cargo.toml",
+        "crates/client/src",
         "crates/renderer/Cargo.toml",
         "crates/renderer/src",
         "crates/world/Cargo.toml",

@@ -39,6 +39,13 @@ use super::stats::{
     render_snapshot_matches_exact_frame,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BenchSpikeFrameState {
+    active: bool,
+    focused: bool,
+    world_epoch: u64,
+}
+
 #[derive(Resource)]
 pub(super) struct BenchRunner {
     pub(super) config: BenchConfig,
@@ -96,6 +103,7 @@ pub(super) struct BenchRunner {
     pub(super) last_step_benchmark_ms: f32,
     pub(super) recent_render_by_seq: VecDeque<RenderCpuSample>,
     pub(super) max_render_acked_seq: u64,
+    pub(super) prev_spike_state: Option<BenchSpikeFrameState>,
     pub(super) spike_active_frames: u64,
     pub(super) last_spike_seq: u64,
     pub(super) spike_seqs: [u64; BENCH_SPIKE_HISTORY_LEN],
@@ -185,6 +193,7 @@ impl BenchRunner {
             last_step_benchmark_ms: 0.0,
             recent_render_by_seq: VecDeque::with_capacity(64),
             max_render_acked_seq: 0,
+            prev_spike_state: None,
             spike_active_frames: 0,
             last_spike_seq: 0,
             spike_seqs: [0; BENCH_SPIKE_HISTORY_LEN],
@@ -572,31 +581,57 @@ impl BenchRunner {
         });
     }
 
-    pub(super) fn record_bench_spike(&mut self, main_timer: Option<&MainCpuFrameTimer>) {
+    pub(super) fn record_bench_spike(
+        &mut self,
+        main_timer: Option<&MainCpuFrameTimer>,
+        focused: Option<bool>,
+        world_epoch: u64,
+    ) {
         let Some(timer) = main_timer else {
             return;
         };
-        let active = !matches!(
-            self.phase,
-            BenchPhase::ColdLoad | BenchPhase::MovingLapReset | BenchPhase::Done
-        );
-        if active {
-            if let Some(completed_seq) = timer.last_completed_seq()
-                && completed_seq != self.last_spike_seq
-            {
-                self.last_spike_seq = completed_seq;
-                self.spike_active_frames = self.spike_active_frames.saturating_add(1);
-                if self.spike_active_frames > BENCH_SPIKE_WARMUP_FRAMES
-                    && timer
-                        .last_interval_ms()
-                        .is_some_and(|dt_ms| dt_ms.is_finite() && dt_ms >= BENCH_SPIKE_THRESHOLD_MS)
-                {
-                    self.spike_seqs[self.spike_cursor] = completed_seq;
-                    self.spike_cursor = (self.spike_cursor + 1) % BENCH_SPIKE_HISTORY_LEN;
-                }
-            }
-        } else {
+        let cur_state = BenchSpikeFrameState {
+            active: !matches!(
+                self.phase,
+                BenchPhase::ColdLoad | BenchPhase::MovingLapReset | BenchPhase::Done
+            ),
+            focused: focused == Some(true),
+            world_epoch,
+        };
+        let Some(completed_seq) = timer.last_completed_seq() else {
+            // 首帧尚未完成 Last，先捕获状态基线，不计入连续有效聚焦帧计数。
+            self.prev_spike_state = Some(cur_state);
+            return;
+        };
+        if completed_seq == self.last_spike_seq {
+            return;
+        }
+        self.last_spike_seq = completed_seq;
+        // First[N] -> First[N+1] 区间量度已完成帧 N，仅当两端均为活跃阶段、主窗口聚焦且世界纪元一致时累加。
+        let aligned = self
+            .prev_spike_state
+            .replace(cur_state)
+            .unwrap_or(cur_state);
+        let is_valid_focused_interval = aligned.active
+            && cur_state.active
+            && aligned.focused
+            && cur_state.focused
+            && aligned.world_epoch == cur_state.world_epoch;
+        if !is_valid_focused_interval {
             self.spike_active_frames = 0;
+            return;
+        }
+        let Some(dt_ms) = timer.last_interval_ms() else {
+            return;
+        };
+        if !dt_ms.is_finite() || dt_ms <= 0.0 {
+            return;
+        }
+        self.spike_active_frames = self.spike_active_frames.saturating_add(1);
+        if self.spike_active_frames > BENCH_SPIKE_WARMUP_FRAMES && dt_ms >= BENCH_SPIKE_THRESHOLD_MS
+        {
+            self.spike_seqs[self.spike_cursor] = completed_seq;
+            self.spike_cursor = (self.spike_cursor + 1) % BENCH_SPIKE_HISTORY_LEN;
         }
     }
 

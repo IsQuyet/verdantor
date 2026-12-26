@@ -863,3 +863,175 @@ fn default_world_sync_leaves_detailed_profiling_disabled_until_bench_enables_it(
         );
     }
 }
+
+#[test]
+fn spike_warmup_excludes_cold_load_exit_frame_and_triggers_on_61st_focused_interval() {
+    let dir = TempBenchDir::new("spike_warmup_61");
+    let report_path = dir.join("spike_warmup_61.toml");
+    let outcome = Arc::new(Mutex::new(None));
+    let mut opts =
+        BenchHarnessOpts::fast_stages(vec![BenchStage::Steady], 4, None, Some(report_path.clone()));
+    opts.config.steady_secs = 10.0;
+    let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+
+    for _ in 0..16 {
+        if app.world().resource::<BenchRunner>().phase != BenchPhase::ColdLoad {
+            break;
+        }
+        step_dt(&mut app, DT_60);
+    }
+    assert_eq!(
+        app.world().resource::<BenchRunner>().phase,
+        BenchPhase::StableAnchor
+    );
+    assert_eq!(app.world().resource::<BenchRunner>().spike_active_frames, 0);
+
+    // 切入 Anchor 首帧的已完成序号仍属于冷载末帧，绝不计为第 1 个有效聚焦间隔。
+    app.world_mut()
+        .resource_mut::<MainCpuFrameTimer>()
+        .rewind_prev_first(Duration::from_millis(65));
+    step_dt(&mut app, 65_000_000);
+    {
+        let r = app.world().resource::<BenchRunner>();
+        let cold_exit_seq = r.current_diag_seq;
+        assert_eq!(r.phase, BenchPhase::StableMeasure);
+        assert_eq!(r.spike_active_frames, 0);
+        assert!(!r.spike_seqs.contains(&cold_exit_seq));
+    }
+
+    for _ in 0..59 {
+        step_dt(&mut app, DT_60);
+    }
+    assert_eq!(
+        app.world().resource::<BenchRunner>().spike_active_frames,
+        59
+    );
+
+    // 第 60 个有效聚焦间隔（65ms）仍在预热窗内，不记录 diag_spike_seq。
+    app.world_mut()
+        .resource_mut::<MainCpuFrameTimer>()
+        .rewind_prev_first(Duration::from_millis(65));
+    step_dt(&mut app, 65_000_000);
+    let seq_60 = {
+        let r = app.world().resource::<BenchRunner>();
+        assert_eq!(r.spike_active_frames, 60);
+        assert!(!r.spike_seqs.contains(&r.current_diag_seq));
+        r.current_diag_seq
+    };
+
+    // 第 61 个有效聚焦间隔（65ms）起判定为尖刺并记录 diag_spike_seq。
+    app.world_mut()
+        .resource_mut::<MainCpuFrameTimer>()
+        .rewind_prev_first(Duration::from_millis(65));
+    step_dt(&mut app, 65_000_000);
+    let seq_61 = {
+        let r = app.world().resource::<BenchRunner>();
+        assert_eq!(r.spike_active_frames, 61);
+        assert!(r.spike_seqs.contains(&r.current_diag_seq));
+        r.current_diag_seq
+    };
+
+    app.world_mut()
+        .resource_mut::<BenchRunner>()
+        .config
+        .steady_secs = 0.0;
+    run_until_done(&mut app, DT_60, 64);
+
+    let parsed = parse_toml(&report_path);
+    let severe = parsed["stages"]["steady"]["metrics"]["severe_long_frames"]
+        .as_array()
+        .expect("severe_long_frames array");
+    let hit_60 = severe
+        .iter()
+        .find(|f| f["frame_seq"].as_integer() == Some(seq_60 as i64))
+        .expect("severe frame entry for 60th interval");
+    let hit_61 = severe
+        .iter()
+        .find(|f| f["frame_seq"].as_integer() == Some(seq_61 as i64))
+        .expect("severe frame entry for 61st interval");
+    assert!(
+        hit_60.get("diag_spike_seq").is_none(),
+        "60th focused interval must stay inside warmup window: {hit_60:?}"
+    );
+    assert_eq!(
+        hit_61.get("diag_spike_seq").and_then(|v| v.as_integer()),
+        Some(seq_61 as i64)
+    );
+}
+
+#[test]
+fn unfocused_long_frame_and_refocus_boundary_do_not_record_diag_spike_seq() {
+    let dir = TempBenchDir::new("spike_unfocused");
+    let report_path = dir.join("spike_unfocused.toml");
+    let outcome = Arc::new(Mutex::new(None));
+    let mut opts =
+        BenchHarnessOpts::fast_stages(vec![BenchStage::Steady], 4, None, Some(report_path.clone()));
+    opts.config.steady_secs = 10.0;
+    let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
+
+    for _ in 0..70 {
+        step_dt(&mut app, DT_60);
+    }
+    assert!(app.world().resource::<BenchRunner>().spike_active_frames > 60);
+
+    // 失焦 65ms 长帧：结束端失焦，重置计数且不记录 diag_spike_seq。
+    app.world_mut()
+        .query_filtered::<&mut Window, With<PrimaryWindow>>()
+        .single_mut(app.world_mut())
+        .expect("primary window")
+        .focused = false;
+    app.world_mut()
+        .resource_mut::<MainCpuFrameTimer>()
+        .rewind_prev_first(Duration::from_millis(65));
+    step_dt(&mut app, 65_000_000);
+    let seq_unfocused = {
+        let r = app.world().resource::<BenchRunner>();
+        assert_eq!(r.spike_active_frames, 0);
+        assert!(!r.spike_seqs.contains(&r.current_diag_seq));
+        r.current_diag_seq
+    };
+
+    // 复焦边界 65ms 长帧：起始端仍属失焦帧，继续保持重置且不记录 diag_spike_seq。
+    app.world_mut()
+        .query_filtered::<&mut Window, With<PrimaryWindow>>()
+        .single_mut(app.world_mut())
+        .expect("primary window")
+        .focused = true;
+    app.world_mut()
+        .resource_mut::<MainCpuFrameTimer>()
+        .rewind_prev_first(Duration::from_millis(65));
+    step_dt(&mut app, 65_000_000);
+    let seq_refocus = {
+        let r = app.world().resource::<BenchRunner>();
+        assert_eq!(r.spike_active_frames, 0);
+        assert!(!r.spike_seqs.contains(&r.current_diag_seq));
+        r.current_diag_seq
+    };
+
+    app.world_mut()
+        .resource_mut::<BenchRunner>()
+        .config
+        .steady_secs = 0.0;
+    run_until_done(&mut app, DT_60, 64);
+
+    let parsed = parse_toml(&report_path);
+    let severe = parsed["stages"]["steady"]["metrics"]["severe_long_frames"]
+        .as_array()
+        .expect("severe_long_frames array");
+    let hit_unfocused = severe
+        .iter()
+        .find(|f| f["frame_seq"].as_integer() == Some(seq_unfocused as i64))
+        .expect("severe frame entry for unfocused interval");
+    let hit_refocus = severe
+        .iter()
+        .find(|f| f["frame_seq"].as_integer() == Some(seq_refocus as i64))
+        .expect("severe frame entry for refocus boundary interval");
+    assert!(
+        hit_unfocused.get("diag_spike_seq").is_none(),
+        "unfocused long frame must not record diag_spike_seq: {hit_unfocused:?}"
+    );
+    assert!(
+        hit_refocus.get("diag_spike_seq").is_none(),
+        "refocus boundary long frame must not record diag_spike_seq: {hit_refocus:?}"
+    );
+}

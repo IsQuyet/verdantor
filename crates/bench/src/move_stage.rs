@@ -69,7 +69,8 @@ pub(super) fn step_benchmark_move(
     };
     runner.current_diag_seq = diag_seq;
     runner.diag_seq_source = seq_src;
-    runner.record_bench_spike(main_timer.as_deref());
+    let focused = windows.single().ok().map(|w| w.focused);
+    runner.record_bench_spike(main_timer.as_deref(), focused, sync.world_epoch());
 
     let Some(stage) = runner.current_stage() else {
         return;
@@ -77,7 +78,6 @@ pub(super) fn step_benchmark_move(
     let has_render_app = adapter_details.has_render_app();
     let render = telemetry.0.snapshot();
     let resident_gpu_bytes_est = sync.resident_gpu_bytes();
-    let focused = windows.single().ok().map(|w| w.focused);
     let streamer_ref = streamer_host.as_deref().and_then(|h| h.streamer.as_ref());
 
     match runner.phase {
