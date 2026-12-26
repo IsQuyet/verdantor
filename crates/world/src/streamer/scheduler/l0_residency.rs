@@ -222,58 +222,33 @@ impl WorldStreamer {
             .lod_tree()
             .contains_l0(coord)
             .then(|| self.desired_delivery_key(LodCoord::l0(coord)));
-        if matches!(target_if_desired, Some(DeliveryKey::L0Pruned { .. })) {
-            let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
-            self.residency
-                .insert_supply_if_needed(coord, data, is_clean);
-            self.wake_waiting_l0_meshes_for_data(coord);
-            return false;
-        }
         self.insert_chunk(coord, data);
         self.lighting.upsert_summary_and_mark_dirty(coord, summary);
         if let Some(target) = target_if_desired {
             let lod = LodCoord::l0(coord);
-            match target {
-                DeliveryKey::L0Pruned { .. } => unreachable!("已前置处理 L0Pruned"),
-                DeliveryKey::L0MacroShell { field_mode } => {
-                    if !self.is_delivered_or_staged_matching(lod, target) {
-                        if let Some(geom) = self.scheduling.cache_get_l0_shell(coord, field_mode) {
-                            self.cancel_l0_mesh(coord);
-                            self.scheduling.remove_in_flight_mesh(coord);
-                            self.release_visual_full_l0_slot(coord);
-                            self.stage_node(lod, target, geom);
-                        } else if !self.is_in_flight_key_current(lod) {
-                            self.scheduling.remove_in_flight_mesh(coord);
-                            self.scheduling.mark_mesh_ready(coord);
-                        }
-                    }
-                    self.wake_waiting_l0_meshes_for_data(coord);
-                    return true;
+            let DeliveryKey::L0Full { input_rev } = target else {
+                unreachable!("L0 节点的 DeliveryKey 必为 L0Full");
+            };
+            let expected = L0GeometryStamp::new(input_rev);
+            let slot_state = self
+                .physics
+                .slot_clone_if_stamp(coord, expected)
+                .map(|(geom, visual_held, _)| (visual_held, geom));
+            match slot_state {
+                Some((true, _)) if self.is_delivered_or_staged_matching(lod, target) => {}
+                Some((_, geom)) => {
+                    self.cancel_l0_mesh(coord);
+                    self.scheduling.remove_in_flight_mesh(coord);
+                    let phys_held = self.physics.has_demand(coord);
+                    self.install_complete_l0_slot(coord, &geom, expected, true, phys_held);
+                    self.stage_node(lod, target, geom);
                 }
-                DeliveryKey::L0Full { input_rev } => {
-                    let expected = L0GeometryStamp::new(input_rev);
-                    let slot_state = self
-                        .physics
-                        .slot_clone_if_stamp(coord, expected)
-                        .map(|(geom, visual_held, _)| (visual_held, geom));
-                    match slot_state {
-                        Some((true, _)) if self.is_delivered_or_staged_matching(lod, target) => {}
-                        Some((_, geom)) => {
-                            self.cancel_l0_mesh(coord);
-                            self.scheduling.remove_in_flight_mesh(coord);
-                            let phys_held = self.physics.has_demand(coord);
-                            self.install_complete_l0_slot(coord, &geom, expected, true, phys_held);
-                            self.stage_node(lod, target, geom);
-                        }
-                        None => {
-                            if !self.is_in_flight_key_current(lod) {
-                                self.scheduling.remove_in_flight_mesh(coord);
-                                self.schedule_l0_mesh(coord, self.physics.has_demand(coord));
-                            }
-                        }
+                None => {
+                    if !self.is_in_flight_key_current(lod) {
+                        self.scheduling.remove_in_flight_mesh(coord);
+                        self.schedule_l0_mesh(coord, self.physics.has_demand(coord));
                     }
                 }
-                DeliveryKey::Coarse { .. } => unreachable!("L0 节点的 DeliveryKey 必为 L0 变体"),
             }
         }
         self.wake_waiting_l0_meshes_for_data(coord);

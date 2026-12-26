@@ -409,18 +409,14 @@ fn dynamic_transition_face_mask_remeshes_boundary_coarse_chunks_and_isolates_cac
     assert_ne!(old_spec, new_spec);
 
     // 验证 MeshLruCache 按 TransitionSpec 隔离：即使新掩码已写入缓存，查询其他掩码不得误命中。
-    let mode = streamer.desired_lod_field_mode(lod);
-    let cached_new = streamer
-        .scheduling
-        .mesh_cache_mut()
-        .get_in_mode(lod, new_spec, mode);
+    let cached_new = streamer.scheduling.mesh_cache_mut().get(lod, new_spec);
     assert!(cached_new.is_some(), "新 TransitionSpec 粗网格应已入缓存");
     let diff_spec = TransitionSpec::uniform(old_spec.faces ^ 0b0011_1111);
     assert!(
         streamer
             .scheduling
             .mesh_cache_mut()
-            .get_in_mode(lod, diff_spec, mode)
+            .get(lod, diff_spec)
             .is_none(),
         "不同 TransitionSpec 不得命中错误掩码的缓存粗网格"
     );
@@ -467,6 +463,7 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
                 let opp = opposite_face(face);
                 if prev_cut.contains(&nb)
                     && probe.is_desired(nb)
+                    && probe.delivered_non_empty(nb)
                     && let Some(&old_s) = prev_specs.get(&nb)
                     && let Some(new_s) = probe.delivered_spec(nb)
                     && (old_s.faces & opp.bit()) == 0
@@ -496,46 +493,31 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
             let geom = probe
                 .shared_l0_geometry(c.coord)
                 .map(Arc::clone)
-                .or_else(|| {
-                    probe.scheduling.mesh_cache_mut().get_l0_shell(
-                        c.coord,
-                        crate::worldgen::TerrainFieldMode::default_macro_shell(),
-                    )
-                })
-                .or_else(|| {
-                    probe
-                        .is_l0_pruned_visual(c.coord)
-                        .then(|| Arc::clone(&probe.empty_geometry))
-                })
-                .expect("G->D 闭包下 probe L0 子块必具备有效共享/表壳/剪枝几何");
+                .expect("G->D 闭包下 probe L0 子块必具备有效共享几何");
             (c, geom)
         })
         .collect();
+
+    let nb_new_geom = probe
+        .scheduling
+        .mesh_cache_mut()
+        .get(nb, new_nb_spec)
+        .expect("probe nb new_spec 必在缓存");
 
     probe.update_view(make_view(pose_coarse));
     ev.clear();
     probe.wait_until_idle(&mut ev);
     let anc_spec = probe.scheduling.lod_tree().transition_spec(anc);
 
-    let nb_mode = probe.desired_lod_field_mode(nb);
-    let anc_mode = probe.desired_lod_field_mode(anc);
-    let nb_new_geom = probe
-        .scheduling
-        .mesh_cache_mut()
-        .get_in_mode(nb, new_nb_spec, nb_mode)
-        .or_else(|| probe.scheduling.mesh_cache_mut().get(nb, new_nb_spec))
-        .expect("probe nb new_spec 必在缓存");
     let nb_old_geom = probe
         .scheduling
         .mesh_cache_mut()
-        .get_in_mode(nb, old_nb_spec, nb_mode)
-        .or_else(|| probe.scheduling.mesh_cache_mut().get(nb, old_nb_spec))
+        .get(nb, old_nb_spec)
         .expect("probe nb old_spec 必在缓存");
     let anc_geom = probe
         .scheduling
         .mesh_cache_mut()
-        .get_in_mode(anc, anc_spec, anc_mode)
-        .or_else(|| probe.scheduling.mesh_cache_mut().get(anc, anc_spec))
+        .get(anc, anc_spec)
         .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
 
     let verify_step_atomic = |mut streamer: WorldStreamer,
@@ -552,12 +534,6 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
             } else {
                 Arc::clone(&nb_old_geom)
             };
-            streamer.scheduling.mesh_cache_mut().insert_in_mode(
-                nb,
-                target_spec,
-                nb_mode,
-                Arc::clone(&target_geom),
-            );
             streamer
                 .scheduling
                 .mesh_cache_mut()
@@ -571,19 +547,8 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
                         .scheduling
                         .mesh_cache_mut()
                         .insert_l0(c.coord, stamp, Arc::clone(g));
-                    streamer.scheduling.mesh_cache_mut().insert_l0_shell(
-                        c.coord,
-                        crate::worldgen::TerrainFieldMode::default_macro_shell(),
-                        Arc::clone(g),
-                    );
                 }
             } else {
-                streamer.scheduling.mesh_cache_mut().insert_in_mode(
-                    anc,
-                    anc_spec,
-                    anc_mode,
-                    Arc::clone(&anc_geom),
-                );
                 streamer
                     .scheduling
                     .mesh_cache_mut()
@@ -1226,12 +1191,6 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
             probe
                 .shared_l0_geometry(c.coord)
                 .map(Arc::clone)
-                .or_else(|| {
-                    probe.scheduling.mesh_cache_mut().get_l0_shell(
-                        c.coord,
-                        crate::worldgen::TerrainFieldMode::default_macro_shell(),
-                    )
-                })
                 .map(|g| (c, g))
         })
         .collect();
@@ -1240,12 +1199,10 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
     let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = delivered_specs
         .into_iter()
         .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .scheduling
                 .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
+                .get(lod, spec)
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -1267,21 +1224,10 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
                 .scheduling
                 .mesh_cache_mut()
                 .insert_l0(c.coord, stamp, Arc::clone(g));
-            streamer.scheduling.mesh_cache_mut().insert_l0_shell(
-                c.coord,
-                crate::worldgen::TerrainFieldMode::default_macro_shell(),
-                Arc::clone(g),
-            );
         }
     }
     for (lod, spec, geom) in fine_lod_geoms {
         if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
-            streamer.scheduling.mesh_cache_mut().insert_in_mode(
-                lod,
-                spec,
-                crate::worldgen::TerrainFieldMode::default_macro_shell(),
-                Arc::clone(&geom),
-            );
             streamer.scheduling.mesh_cache_mut().insert(lod, spec, geom);
         }
     }
@@ -1494,12 +1440,6 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
             probe
                 .shared_l0_geometry(c.coord)
                 .map(Arc::clone)
-                .or_else(|| {
-                    probe.scheduling.mesh_cache_mut().get_l0_shell(
-                        c.coord,
-                        crate::worldgen::TerrainFieldMode::default_macro_shell(),
-                    )
-                })
                 .map(|g| (c, g))
         })
         .collect();
@@ -1508,12 +1448,10 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
     let fine_lod_geoms: Vec<(LodCoord, TransitionSpec, Arc<SurfaceGeometry>)> = delivered_specs
         .into_iter()
         .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .scheduling
                 .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
+                .get(lod, spec)
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -1534,21 +1472,10 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
                 .scheduling
                 .mesh_cache_mut()
                 .insert_l0(c.coord, stamp, Arc::clone(g));
-            streamer.scheduling.mesh_cache_mut().insert_l0_shell(
-                c.coord,
-                crate::worldgen::TerrainFieldMode::default_macro_shell(),
-                Arc::clone(g),
-            );
         }
     }
     for (lod, spec, geom) in fine_lod_geoms {
         if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
-            streamer.scheduling.mesh_cache_mut().insert_in_mode(
-                lod,
-                spec,
-                crate::worldgen::TerrainFieldMode::default_macro_shell(),
-                Arc::clone(&geom),
-            );
             streamer.scheduling.mesh_cache_mut().insert(lod, spec, geom);
         }
     }
@@ -2000,9 +1927,7 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
         );
         let mut t1 = crate::lod_tree::LodTree::default();
         let _ = t1.update(view1, content, |node, _, _| {
-            crate::lod_tree::NodeEval::from_class(
-                generator.classify_lod_node_in_mode(node, crate::TerrainFieldMode::Full),
-            )
+            crate::lod_tree::NodeEval::from_class(generator.classify_lod_node(node))
         });
         for &p in t1.desired() {
             if p.level != 1 || p.coord.y != 0 {
@@ -2062,10 +1987,7 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
                         };
                         let mut t2 = crate::lod_tree::LodTree::default();
                         let _ = t2.update(view2, content, |node, _, _| {
-                            crate::lod_tree::NodeEval::from_class(
-                                generator
-                                    .classify_lod_node_in_mode(node, crate::TerrainFieldMode::Full),
-                            )
+                            crate::lod_tree::NodeEval::from_class(generator.classify_lod_node(node))
                         });
                         if t2.is_desired(p) || !p.children().into_iter().all(|ch| t2.is_desired(ch))
                         {
@@ -2111,11 +2033,7 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
         .scheduling
         .lod_tree_mut_for_test()
         .update(view1, content, |node, _, _| {
-            crate::lod_tree::NodeEval::from_class(
-                streamer
-                    .generator
-                    .classify_lod_node_in_mode(node, crate::TerrainFieldMode::Full),
-            )
+            crate::lod_tree::NodeEval::from_class(streamer.generator.classify_lod_node(node))
         });
     streamer.scheduling.set_view(view1);
     streamer
@@ -2139,21 +2057,17 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
             continue;
         }
         let key = if lod == p {
-            DeliveryKey::coarse(
-                streamer.desired_lod_field_mode(lod),
-                TransitionSpec::NONE,
-                0,
-            )
+            DeliveryKey::coarse(TransitionSpec::NONE, 0)
         } else {
             streamer.desired_delivery_key(lod)
         };
         streamer.upsert_delivered(lod, DeliveredNode::new(key, lod.level > 0));
     }
-    let r_key = DeliveryKey::coarse(streamer.desired_lod_field_mode(r), TransitionSpec::NONE, 0);
+    let r_key = DeliveryKey::coarse(TransitionSpec::NONE, 0);
     streamer.upsert_delivered(r, DeliveredNode::new(r_key, true));
     streamer.insert_stale_delivered(r);
 
-    let s_key = DeliveryKey::coarse(streamer.desired_lod_field_mode(s), TransitionSpec::NONE, 0);
+    let s_key = DeliveryKey::coarse(TransitionSpec::NONE, 0);
     streamer.upsert_delivered(s, DeliveredNode::new(s_key, true));
     streamer.insert_stale_delivered(s);
 
@@ -2229,10 +2143,7 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
 }
 
 #[test]
-fn transition_release_blocks_staged_coarse_with_stale_field_mode_for_deliver_update_spec_and_refine()
- {
-    use crate::{streamer::transition::TransitionAction, worldgen::TerrainFieldMode};
-
+fn staged_cleanup_never_publishes_mismatched_spec_on_same_spec_delivered_node() {
     let generator = TerrainGenerator::new(TerrainConfig {
         seed: 42,
         base_height: -4,
@@ -2258,219 +2169,6 @@ fn transition_release_blocks_staged_coarse_with_stale_field_mode_for_deliver_upd
         },
     );
     streamer.scheduling.set_view(view);
-    streamer
-        .scheduling
-        .set_near_field_anchor_for_test(view.camera_pos);
-
-    let flip_mode = |m: TerrainFieldMode| {
-        if m == TerrainFieldMode::Full {
-            TerrainFieldMode::default_macro_shell()
-        } else {
-            TerrainFieldMode::Full
-        }
-    };
-
-    // 找到一个全部 8 个 L1 子块均处于 desired 中的 L2 祖先用于测试 Refine，
-    // 再找两个不与该 L2 重叠的独立粗节点分别测试 Deliver 与 UpdateSpec。
-    let mut refine_anc = None;
-    for &lod in streamer.scheduling.lod_tree().desired() {
-        if lod.level == 1 {
-            let parent = lod.parent();
-            if parent
-                .children()
-                .into_iter()
-                .all(|c| streamer.is_desired(c))
-            {
-                refine_anc = Some(parent);
-                break;
-            }
-        }
-    }
-    let refine_anc =
-        refine_anc.expect("前置条件：切面中应存在 8 个 L1 子块全部在 desired 的 L2 祖先");
-    let refine_children: [LodCoord; 8] = refine_anc.children();
-    let refine_children_set: HashSet<LodCoord> = refine_children.into_iter().collect();
-
-    let extra_coarse: Vec<LodCoord> = streamer
-        .scheduling
-        .lod_tree()
-        .desired()
-        .iter()
-        .copied()
-        .filter(|n| n.level > 0 && !refine_children_set.contains(n))
-        .collect();
-    assert!(
-        extra_coarse.len() >= 2,
-        "前置条件：除 refine_anc 子块外还需至少 2 个独立粗节点"
-    );
-    let deliver_node = extra_coarse[0];
-    let update_node = extra_coarse[1];
-
-    // 将其余全部 desired 节点预标为已交付，保证三处目标动作的邻域依赖图干净独立。
-    let all_desired: Vec<LodCoord> = streamer
-        .scheduling
-        .lod_tree()
-        .desired()
-        .iter()
-        .copied()
-        .collect();
-    for lod in all_desired {
-        if lod == deliver_node || lod == update_node || refine_children_set.contains(&lod) {
-            continue;
-        }
-        let key = streamer.desired_delivery_key(lod);
-        streamer.upsert_delivered(lod, DeliveredNode::new(key, lod.level > 0));
-    }
-
-    let empty = Arc::clone(&streamer.empty_geometry);
-    let mut events = Vec::new();
-
-    // --- 分支 A：TransitionAction::Deliver ---
-    let deliver_target = streamer.desired_delivery_key(deliver_node);
-    let deliver_wrong =
-        deliver_target.with_coarse_field_mode(flip_mode(deliver_target.field_mode()));
-    streamer.stage_node(deliver_node, deliver_wrong, Arc::clone(&empty));
-    streamer.delivery.transitions_mut().clear();
-    streamer
-        .delivery
-        .mark_action_dirty(TransitionAction::Deliver(deliver_node));
-    streamer.flush_ready_transitions(&mut events);
-    assert!(
-        !streamer.is_delivered(deliver_node) && events.is_empty(),
-        "Deliver 放行前必须校验粗节点 field_mode，严禁放行异模式暂存网格"
-    );
-
-    streamer.stage_node(deliver_node, deliver_target, Arc::clone(&empty));
-    streamer.flush_ready_transitions(&mut events);
-    assert_eq!(
-        streamer.delivered_key(deliver_node),
-        Some(deliver_target),
-        "场模式匹配后 Deliver 必须立即放行"
-    );
-
-    // --- 分支 B：TransitionAction::UpdateSpec ---
-    let update_target = streamer.desired_delivery_key(update_node);
-    let update_target_spec = update_target.coarse_spec().unwrap();
-    let update_old_spec = TransitionSpec::uniform(update_target_spec.faces ^ 1);
-    let update_old_key = DeliveryKey::coarse(update_target.field_mode(), update_old_spec, 0);
-    streamer.upsert_delivered(update_node, DeliveredNode::new(update_old_key, true));
-    streamer.rebuild_pending_spec_updates_full();
-    assert!(
-        streamer
-            .delivery
-            .pending_spec_updates()
-            .contains(&update_node)
-    );
-
-    let update_wrong = update_target.with_coarse_field_mode(flip_mode(update_target.field_mode()));
-    streamer.stage_node(update_node, update_wrong, Arc::clone(&empty));
-    events.clear();
-    streamer.delivery.transitions_mut().clear();
-    streamer
-        .delivery
-        .mark_action_dirty(TransitionAction::UpdateSpec(update_node));
-    streamer.flush_ready_transitions(&mut events);
-    assert_eq!(
-        streamer.delivered_spec(update_node),
-        Some(update_old_spec),
-        "UpdateSpec 放行前必须校验粗节点 field_mode，严禁放行异模式暂存网格"
-    );
-    assert!(events.is_empty());
-
-    streamer.stage_node(update_node, update_target, Arc::clone(&empty));
-    streamer.flush_ready_transitions(&mut events);
-    assert_eq!(
-        streamer.delivered_key(update_node),
-        Some(update_target),
-        "场模式与 spec 均匹配后 UpdateSpec 必须立即放行"
-    );
-
-    // --- 分支 C：TransitionAction::Refine（校验粗后代 first_unready_desired_descendant） ---
-    let anc_key = DeliveryKey::coarse(
-        streamer.desired_lod_field_mode(refine_anc),
-        TransitionSpec::NONE,
-        0,
-    );
-    streamer.upsert_delivered(refine_anc, DeliveredNode::new(anc_key, true));
-    streamer.insert_stale_delivered(refine_anc);
-
-    let bad_child = refine_children[0];
-    for &ch in &refine_children {
-        let ch_target = streamer.desired_delivery_key(ch);
-        let key = if ch == bad_child {
-            ch_target.with_coarse_field_mode(flip_mode(ch_target.field_mode()))
-        } else {
-            ch_target
-        };
-        streamer.stage_node(ch, key, Arc::clone(&empty));
-    }
-    assert_eq!(
-        streamer.first_unready_desired_descendant(refine_anc),
-        Some(bad_child),
-        "Refine 就绪判定必须拒绝 field_mode 失配的粗后代"
-    );
-
-    events.clear();
-    streamer.delivery.transitions_mut().clear();
-    streamer
-        .delivery
-        .mark_action_dirty(TransitionAction::Refine(refine_anc));
-    streamer.flush_ready_transitions(&mut events);
-    assert!(
-        streamer.is_delivered(refine_anc) && streamer.delivery.is_stale(refine_anc),
-        "存在 field_mode 失配粗后代时 Refine 严禁放行"
-    );
-    assert!(events.is_empty());
-
-    let bad_child_target = streamer.desired_delivery_key(bad_child);
-    streamer.stage_node(bad_child, bad_child_target, Arc::clone(&empty));
-    streamer.flush_ready_transitions(&mut events);
-    assert!(
-        !streamer.is_delivered(refine_anc) && !streamer.delivery.is_stale(refine_anc),
-        "全部粗后代满足统一 DeliveryKey 后 Refine 必须原子释放旧祖先"
-    );
-    for &ch in &refine_children {
-        assert_eq!(
-            streamer.delivered_key(ch),
-            Some(streamer.desired_delivery_key(ch)),
-            "Refine 原子放行后粗子块 {ch:?} 必须以精确目标键交付"
-        );
-    }
-    streamer.assert_transition_index_consistent();
-}
-
-#[test]
-fn staged_cleanup_never_publishes_mismatched_spec_or_mode_on_same_spec_delivered_node() {
-    use crate::worldgen::TerrainFieldMode;
-
-    let generator = TerrainGenerator::new(TerrainConfig {
-        seed: 42,
-        base_height: -4,
-        sea_level: -64,
-        relief: 0.0,
-        caves: true,
-    });
-    let mut streamer = WorldStreamer::new(generator, lod_config(2, 4, 0));
-    let view = view_params_vh(
-        [8.0, 8.0, 8.0],
-        [1.0, 0.0, 0.0],
-        360.0,
-        2,
-        LodQuality::Medium,
-        3,
-    );
-    let content_bounds = streamer.generator.content_bounds();
-    let _ = streamer.scheduling.lod_tree_mut_for_test().update(
-        view,
-        content_bounds,
-        |_, min_m, max_m| {
-            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
-        },
-    );
-    streamer.scheduling.set_view(view);
-    streamer
-        .scheduling
-        .set_near_field_anchor_for_test(view.camera_pos);
 
     let node = streamer
         .scheduling
@@ -2482,21 +2180,11 @@ fn staged_cleanup_never_publishes_mismatched_spec_or_mode_on_same_spec_delivered
         .expect("前置条件：切面中应存在粗节点");
     let target = streamer.desired_delivery_key(node);
     let target_spec = target.coarse_spec().unwrap();
-    let target_mode = target.field_mode();
-    let wrong_mode = if target_mode == TerrainFieldMode::Full {
-        TerrainFieldMode::default_macro_shell()
-    } else {
-        TerrainFieldMode::Full
-    };
 
-    // 子用例 1：在屏节点已匹配目标键，暂存中残留旧 spec 网格 -> staged_cleanup 必须丢弃而非误发布。
+    // 在屏节点已匹配目标键，暂存中残留旧 spec 网格 -> staged_cleanup 必须丢弃而非误发布。
     streamer.upsert_delivered(node, DeliveredNode::new(target, false));
     streamer.rebuild_pending_spec_updates_full();
-    let stale_spec_key = DeliveryKey::coarse(
-        target_mode,
-        TransitionSpec::uniform(target_spec.faces ^ 1),
-        0,
-    );
+    let stale_spec_key = DeliveryKey::coarse(TransitionSpec::uniform(target_spec.faces ^ 1), 0);
     streamer
         .delivery
         .insert_staged(node, stale_spec_key, Arc::clone(&streamer.empty_geometry));
@@ -2510,29 +2198,6 @@ fn staged_cleanup_never_publishes_mismatched_spec_or_mode_on_same_spec_delivered
     );
     assert!(!streamer.delivery.staged_contains(node));
     assert_eq!(streamer.delivered_key(node), Some(target));
-
-    // 子用例 2：在屏节点 spec 相同但 field_mode 过时，暂存中残留同样过时的 wrong_mode 网格 ->
-    // staged_cleanup 必须丢弃过期暂存、绝不误发布，并把节点重排回 pending_lod 补算正确模式。
-    streamer.scheduling.mesh_cache_mut().clear();
-    let stale_mode_key = DeliveryKey::coarse(wrong_mode, target_spec, 0);
-    streamer.upsert_delivered(node, DeliveredNode::new(stale_mode_key, true));
-    streamer
-        .delivery
-        .insert_staged(node, stale_mode_key, Arc::clone(&streamer.empty_geometry));
-    streamer.delivery.transitions_mut().clear();
-    streamer.delivery.mark_staged_cleanup_dirty(node);
-    events.clear();
-    streamer.flush_ready_transitions(&mut events);
-    assert!(
-        events.is_empty(),
-        "pop_staged_cleanup 严禁把异 field_mode 的过期暂存网格误发给渲染层"
-    );
-    assert!(!streamer.delivery.staged_contains(node));
-    assert_eq!(streamer.delivered_key(node), Some(stale_mode_key));
-    assert!(
-        streamer.scheduling.pending_lod_contains(node),
-        "丢弃异模式过期暂存且在屏键不满足当前目标时，必须重排 pending_lod 补算"
-    );
 }
 
 #[test]
@@ -2650,12 +2315,10 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
         .delivered_coarse_specs()
         .into_iter()
         .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .scheduling
                 .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
+                .get(lod, spec)
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -2895,18 +2558,16 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
         .delivered_coarse_specs()
         .into_iter()
         .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .scheduling
                 .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
+                .get(lod, spec)
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
         .collect();
 
-    // 2. 新流式器收敛至 pose_coarse，记录旧 anc 的 spec、场模式与编辑前几何基线。
+    // 2. 新流式器收敛至 pose_coarse，记录旧 anc 的 spec 与编辑前几何基线。
     let mut streamer =
         WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
     streamer.update_view(make_view(pose_coarse));
@@ -2914,7 +2575,6 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
     streamer.wait_until_idle(&mut ev);
 
     let anc_coarse_spec = streamer.delivered_spec(anc).unwrap();
-    let anc_coarse_mode = streamer.delivered_field_mode(anc).unwrap();
     let mut old_anc_geom = SurfaceGeometry::default();
     {
         let mut gs = WorldgenScratch::default();
@@ -2991,7 +2651,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
         "待发 MeshSwap 卸载父块在回滚前不得被 clear_refresh 清掉新编辑刷新义务"
     );
 
-    // 5. 立即折返回 pose_coarse（完全相同的场模式与 TransitionSpec）：
+    // 5. 立即折返回 pose_coarse（完全相同的 TransitionSpec）：
     //    anc 必须因新编辑刷新失配而被重新排入 pending_lod，绝不得误判旧网格仍满足。
     streamer.update_view(make_view(pose_coarse));
     assert!(streamer.is_desired(anc));
@@ -2999,11 +2659,6 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
         streamer.scheduling.lod_tree().transition_spec(anc),
         anc_coarse_spec,
         "前置条件：折返后 anc 的 TransitionSpec 必须与编辑前一致"
-    );
-    assert_eq!(
-        streamer.desired_lod_field_mode(anc),
-        anc_coarse_mode,
-        "前置条件：折返后 anc 的场求值域必须与编辑前一致"
     );
     assert!(
         !streamer.is_delivered_key_current(anc),
@@ -3097,9 +2752,6 @@ fn coarse_delivery_key_monotonic_content_rev_never_accepts_older_rev() {
         },
     );
     streamer.scheduling.set_view(view);
-    streamer
-        .scheduling
-        .set_near_field_anchor_for_test(view.camera_pos);
 
     let nb = streamer
         .scheduling
@@ -3107,15 +2759,14 @@ fn coarse_delivery_key_monotonic_content_rev_never_accepts_older_rev() {
         .desired()
         .iter()
         .copied()
-        .find(|n| n.level == 1)
+        .find(|n| n.level > 0)
         .expect("前置条件：切面应包含至少一个 L1 粗节点");
 
-    let nb_mode = streamer.desired_lod_field_mode(nb);
     let nb_spec = streamer.scheduling.lod_tree().transition_spec(nb);
-    let old_key = DeliveryKey::coarse(nb_mode, nb_spec, 0);
+    let old_key = DeliveryKey::coarse(nb_spec, 0);
 
     let newer_rev = streamer.residency.mark_lod_refresh(nb);
-    let newer_key = DeliveryKey::coarse(nb_mode, nb_spec, newer_rev);
+    let newer_key = DeliveryKey::coarse(nb_spec, newer_rev);
     streamer.upsert_delivered(nb, DeliveredNode::new(newer_key, true));
     streamer
         .residency
@@ -3263,12 +2914,10 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
         .delivered_coarse_specs()
         .into_iter()
         .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .scheduling
                 .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
+                .get(lod, spec)
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -3459,10 +3108,7 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
         .delivery
         .staged_node(nb)
         .expect("回滚后 nb 最新 rev1 几何必须安全回退至 staged_meshes 等待与 Refine(anc) 原子放行");
-    assert_eq!(
-        staged_nb.key,
-        DeliveryKey::coarse(streamer.desired_lod_field_mode(nb), new_nb_spec, nb_rev1)
-    );
+    assert_eq!(staged_nb.key, DeliveryKey::coarse(new_nb_spec, nb_rev1));
     streamer.assert_transition_index_consistent();
 
     // 6. 解除冻结并收敛：anc 卸载与 nb 换面必须在同一个原子 MeshSwap 中释放，且 nb 几何精确反映 rev1 编辑。
@@ -3621,12 +3267,10 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
         .delivered_coarse_specs()
         .into_iter()
         .map(|(lod, spec)| {
-            let mode = coarse_probe.desired_lod_field_mode(lod);
             let geom = coarse_probe
                 .scheduling
                 .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| coarse_probe.scheduling.mesh_cache_mut().get(lod, spec))
+                .get(lod, spec)
                 .unwrap_or_else(|| Arc::clone(&coarse_probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -3655,12 +3299,10 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
         .delivered_coarse_specs()
         .into_iter()
         .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .scheduling
                 .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
+                .get(lod, spec)
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -3890,12 +3532,10 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
         .delivered_coarse_specs()
         .into_iter()
         .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .scheduling
                 .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
+                .get(lod, spec)
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -4065,388 +3705,6 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
 }
 
 #[test]
-fn coarse_mode_flip_refresh_during_pending_refine_swap_merges_and_rolls_back_atomically() {
-    let content = ContentRegistry::builtin_core_arc();
-    let brick = content.block_id_by_name("core:brick").unwrap();
-    let brick_sample = VoxelSample {
-        block: brick,
-        ..VoxelSample::AIR
-    };
-    // 开启洞穴并拉高视口高度，使 48m 外的 L1 邻块 nb 在未编辑时处于 MacroShell 求值域。
-    let generator = TerrainGenerator::new(TerrainConfig {
-        caves: true,
-        ..TerrainConfig::default()
-    });
-    let make_view = |cam_x: f32| {
-        view_params_vh(
-            [cam_x, 8.0, 8.0],
-            [1.0, 0.0, 0.0],
-            720.0,
-            3,
-            LodQuality::High,
-            3,
-        )
-    };
-
-    // 1. 探测 L1->L0 细化且邻接 48m 外非空 MacroShell 粗块 nb 发生 UpdateSpec 的场景，
-    //    并取 anc 远离 nb 侧在 pose_coarse 下未加载的冷非空子块 far_cold_child。
-    let mut probe =
-        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
-    probe.update_view(make_view(8.0));
-    let mut ev = wait_idle(&mut probe);
-
-    let mut scenario = None;
-    let mut prev_pos = 8.0_f32;
-    for next_pos in [24.0_f32, 40.0, 56.0, 72.0, 88.0] {
-        let prev_cut = probe.scheduling.lod_tree().desired().clone();
-        let prev_chunks: HashSet<ChunkCoord> = probe.residency.chunks().keys().copied().collect();
-        let prev_supply: HashSet<ChunkCoord> = probe.residency.supply_keys_for_test();
-        let prev_specs = probe.delivered_coarse_specs();
-        let prev_non_empty: HashSet<LodCoord> = prev_cut
-            .iter()
-            .copied()
-            .filter(|&n| probe.delivered_non_empty(n))
-            .collect();
-        probe.update_view(make_view(next_pos));
-        ev.clear();
-        probe.wait_until_idle(&mut ev);
-        'find_pair: for &anc in &prev_cut {
-            if anc.level != 1 || probe.is_desired(anc) || !prev_non_empty.contains(&anc) {
-                continue;
-            }
-            let children = anc.children();
-            if !children.iter().all(|&c| probe.is_desired(c)) {
-                continue;
-            }
-            for (face, dir) in TRANSITION_FACE_DIRS {
-                let Some(nb_c) = anc.coord.offset(dir[0], dir[1], dir[2]) else {
-                    continue;
-                };
-                let nb = LodCoord::new(1, nb_c);
-                let opp = opposite_face(face);
-                let (Some(&old_s), Some(new_s)) = (prev_specs.get(&nb), probe.delivered_spec(nb))
-                else {
-                    continue;
-                };
-                if !(prev_cut.contains(&nb)
-                    && prev_non_empty.contains(&nb)
-                    && probe.is_desired(nb)
-                    && probe.desired_lod_field_mode(nb) != TerrainFieldMode::Full
-                    && (old_s.faces & opp.bit()) == 0
-                    && (new_s.faces & opp.bit()) != 0)
-                {
-                    continue;
-                }
-                let far_child = children.into_iter().find(|&c| {
-                    if prev_chunks.contains(&c.coord) || prev_supply.contains(&c.coord) {
-                        return false;
-                    }
-                    if !probe.delivered_non_empty(c) {
-                        return false;
-                    }
-                    (dir[0] > 0 && (c.coord.x & 1) == 0)
-                        || (dir[0] < 0 && (c.coord.x & 1) == 1)
-                        || (dir[1] > 0 && (c.coord.y & 1) == 0)
-                        || (dir[1] < 0 && (c.coord.y & 1) == 1)
-                        || (dir[2] > 0 && (c.coord.z & 1) == 0)
-                        || (dir[2] < 0 && (c.coord.z & 1) == 1)
-                });
-                if let Some(far_cold_child) = far_child {
-                    scenario = Some((
-                        prev_pos,
-                        next_pos,
-                        anc,
-                        nb,
-                        old_s,
-                        new_s,
-                        dir,
-                        far_cold_child,
-                    ));
-                    break 'find_pair;
-                }
-            }
-        }
-        if scenario.is_some() {
-            break;
-        }
-        prev_pos = next_pos;
-    }
-    let (pose_coarse, pose_fine, anc, nb, old_nb_spec, new_nb_spec, dir, far_cold_child) = scenario
-        .expect("开启洞穴时应能找到 48m 外 MacroShell 邻块 nb 参与 Refine(P)+UpdateSpec(B) 的场景");
-    assert_ne!(old_nb_spec, new_nb_spec);
-
-    let fine_l0_coords: Vec<LodCoord> = probe
-        .scheduling
-        .lod_tree()
-        .desired()
-        .iter()
-        .copied()
-        .filter(|lod| lod.level == 0)
-        .collect();
-    let fine_l0_geoms: HashMap<LodCoord, (DeliveryKey, Arc<SurfaceGeometry>)> = fine_l0_coords
-        .into_iter()
-        .filter_map(|c| {
-            let key = probe.delivered_key(c)?;
-            let geom = match key {
-                DeliveryKey::L0Pruned { .. } => Arc::clone(&probe.empty_geometry),
-                DeliveryKey::L0MacroShell { field_mode } => probe
-                    .scheduling
-                    .mesh_cache_mut()
-                    .get_l0_shell(c.coord, field_mode)
-                    .unwrap_or_else(|| Arc::clone(&probe.empty_geometry)),
-                DeliveryKey::L0Full { .. } => probe
-                    .shared_l0_geometry(c.coord)
-                    .map(Arc::clone)
-                    .unwrap_or_else(|| Arc::clone(&probe.empty_geometry)),
-                DeliveryKey::Coarse { .. } => return None,
-            };
-            Some((c, (key, geom)))
-        })
-        .collect();
-    let fine_lod_geoms: Vec<(
-        LodCoord,
-        TransitionSpec,
-        TerrainFieldMode,
-        Arc<SurfaceGeometry>,
-    )> = probe
-        .delivered_coarse_specs()
-        .into_iter()
-        .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
-            let geom = probe
-                .scheduling
-                .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
-                .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
-            (lod, spec, mode, geom)
-        })
-        .collect();
-
-    // 2. 新流式器收敛至 pose_coarse 并重放至模拟客户端，记录换挡前状态。
-    let mut streamer =
-        WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
-    streamer.update_view(make_view(pose_coarse));
-    let mut client_live: HashMap<LodCoord, Arc<SurfaceGeometry>> = HashMap::new();
-    let apply_events = |events: &[WorldEvent],
-                        live: &mut HashMap<LodCoord, Arc<SurfaceGeometry>>| {
-        for ev in events {
-            match ev {
-                WorldEvent::MeshReady { coord, geometry } => {
-                    live.insert(*coord, Arc::clone(geometry));
-                }
-                WorldEvent::MeshUnloaded(coord) => {
-                    live.remove(coord);
-                }
-                WorldEvent::MeshSwap(batch) => {
-                    for u in &batch.unload {
-                        live.remove(u);
-                    }
-                    for (c, g) in &batch.install {
-                        live.insert(*c, Arc::clone(g));
-                    }
-                }
-                _ => {}
-            }
-        }
-    };
-    let init_ev = wait_idle(&mut streamer);
-    apply_events(&init_ev, &mut client_live);
-    let old_nb_client_geom = Arc::clone(client_live.get(&nb).expect("换挡前客户端必须持有 nb"));
-    let anc_before_node = streamer.delivered_node(anc).unwrap();
-
-    // 预热 pose_fine 缓存（含 MacroShell 模式），冻结生成/构网切至 pose_fine 产出未出屏 MeshSwap。
-    streamer.scheduling.mesh_cache_mut().clear();
-    for (&c, (key, g)) in &fine_l0_geoms {
-        if streamer.is_delivered(c) {
-            continue;
-        }
-        match *key {
-            DeliveryKey::L0MacroShell { field_mode } => {
-                streamer.scheduling.mesh_cache_mut().insert_l0_shell(
-                    c.coord,
-                    field_mode,
-                    Arc::clone(g),
-                );
-            }
-            DeliveryKey::L0Full { .. } => {
-                let stamp = streamer.authoritative_complete_stamp(c.coord).unwrap();
-                streamer
-                    .scheduling
-                    .mesh_cache_mut()
-                    .insert_l0(c.coord, stamp, Arc::clone(g));
-            }
-            _ => {}
-        }
-    }
-    for (lod, spec, mode, geom) in fine_lod_geoms {
-        if !streamer.is_delivered(lod) || streamer.delivered_spec(lod) != Some(spec) {
-            streamer
-                .scheduling
-                .mesh_cache_mut()
-                .insert_in_mode(lod, spec, mode, geom);
-        }
-    }
-
-    streamer.config.max_in_flight_gen = 0;
-    streamer.config.max_in_flight_mesh = 0;
-    streamer.update_view(make_view(pose_fine));
-    assert_ne!(
-        streamer.staged_key(nb).unwrap().field_mode(),
-        TerrainFieldMode::Full,
-        "前置条件：未编辑前暂存的 nb 必须处于 MacroShell 求值域"
-    );
-    assert!(
-        streamer.is_delivered(anc)
-            && streamer.delivery.is_stale(anc)
-            && streamer.delivery.staged_contains(nb)
-            && streamer.delivery.staged_contains(far_cold_child),
-        "前置条件：缓存细化后应暂存 nb 与 far_cold_child，并在 poll() 前保持 anc 在屏"
-    );
-
-    // 3. 在 nb 内部远离 anc 处提交 VDB 编辑，使 nb 从 MacroShell 翻为 Full 并升级 content_rev，
-    //    仅开放构网槽收割 nb(Full, new_nb_spec, rev1) 回包进 staged_meshes（全程不 poll）。
-    let nb_inner_l0 = nb
-        .children()
-        .into_iter()
-        .find(|&c| {
-            (dir[0] > 0 && (c.coord.x & 1) == 1)
-                || (dir[0] < 0 && (c.coord.x & 1) == 0)
-                || (dir[1] > 0 && (c.coord.y & 1) == 1)
-                || (dir[1] < 0 && (c.coord.y & 1) == 0)
-                || (dir[2] > 0 && (c.coord.z & 1) == 1)
-                || (dir[2] < 0 && (c.coord.z & 1) == 0)
-        })
-        .unwrap();
-    let nb_orig = nb_inner_l0.coord.origin_voxel().unwrap();
-    let mut nb_edits = Vec::new();
-    for dy in 20..26 {
-        for dz in 14..18 {
-            for dx in 14..18 {
-                nb_edits.push((
-                    WorldVoxel::new(nb_orig[0] + dx, nb_orig[1] + dy, nb_orig[2] + dz),
-                    brick_sample,
-                ));
-            }
-        }
-    }
-    let _ = streamer.commit_vdb_edits(&nb_edits).unwrap();
-    let nb_rev1 = streamer.residency.lod_overlay().content_rev(nb);
-    assert!(nb_rev1 > 0);
-    assert_eq!(
-        streamer.desired_lod_field_mode(nb),
-        TerrainFieldMode::Full,
-        "前置条件：内部 VDB 编辑必须使 nb 求值域由 MacroShell 切换为 Full"
-    );
-
-    streamer.config.max_in_flight_gen = 0;
-    streamer.config.max_in_flight_mesh = 4;
-    streamer.dispatch_pending();
-    let expected_full_key = DeliveryKey::coarse(TerrainFieldMode::Full, new_nb_spec, nb_rev1);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while streamer.staged_key(nb) != Some(expected_full_key) {
-        assert!(
-            Instant::now() < deadline,
-            "等待 nb Full rev1 后台构网收割超时"
-        );
-        streamer.drain_ready_worker_results();
-        streamer.dispatch_pending();
-        std::thread::sleep(Duration::from_millis(2));
-    }
-
-    assert_eq!(
-        streamer.delivered_spec(nb),
-        Some(old_nb_spec),
-        "poll() 结算前，收割 nb(Full, rev1) 严禁提前修改在屏 delivered"
-    );
-
-    // 4. 再次冻结生成/构网，远离 nb 侧冷编辑 far_cold_child 外邻界触发回滚，按顺序重放 poll 事件流。
-    streamer.config.max_in_flight_gen = 0;
-    streamer.config.max_in_flight_mesh = 0;
-    assert!(!streamer.residency.has_chunk(far_cold_child.coord));
-    let far_orig = far_cold_child.coord.origin_voxel().unwrap();
-    let far_border_voxel = WorldVoxel::new(
-        far_orig[0]
-            + if dir[0] > 0 {
-                -1
-            } else if dir[0] < 0 {
-                32
-            } else {
-                16
-            },
-        far_orig[1]
-            + if dir[1] > 0 {
-                -1
-            } else if dir[1] < 0 {
-                32
-            } else {
-                24
-            },
-        far_orig[2]
-            + if dir[2] > 0 {
-                -1
-            } else if dir[2] < 0 {
-                32
-            } else {
-                16
-            },
-    );
-    let _ = streamer
-        .commit_vdb_edits(&[(far_border_voxel, brick_sample)])
-        .unwrap();
-
-    let mut frozen_ev = Vec::new();
-    streamer.poll(&mut frozen_ev);
-    apply_events(&frozen_ev, &mut client_live);
-
-    // 核心断言 2：按顺序重放 poll 事件流后，客户端旧父 anc 仍在屏，且 nb 严格维持换挡前旧规格几何，
-    // 绝不出现旧父保留而 nb 单边换面。
-    assert!(
-        client_live.contains_key(&anc),
-        "回滚后客户端屏幕上旧父 anc 必须保持在屏"
-    );
-    let client_nb_during_freeze = client_live.get(&nb).expect("客户端必须仍持有 nb");
-    assert_eq!(
-        client_nb_during_freeze.vertices, old_nb_client_geom.vertices,
-        "ADR-0006：旧父 anc 保留期间，客户端 nb 绝不得单边切换至新规格几何"
-    );
-    assert_eq!(client_nb_during_freeze.indices, old_nb_client_geom.indices);
-    assert_eq!(streamer.delivered_node(anc), Some(anc_before_node));
-    assert_eq!(streamer.delivered_spec(nb), Some(old_nb_spec));
-    assert_eq!(
-        streamer.delivery.staged_node(nb).map(|s| s.key),
-        Some(expected_full_key),
-        "回滚后 nb 的最新 Full rev1 载荷必须安全暂存于 staged_meshes 等待原子重放"
-    );
-    streamer.assert_transition_index_consistent();
-
-    // 5. 解冻收敛并顺序重放：anc 卸载与 nb(Full, new_nb_spec, rev1) 在同一原子 MeshSwap 中交付。
-    streamer.set_in_flight_limits(16, 16);
-    let final_ev = wait_idle(&mut streamer);
-    apply_events(&final_ev, &mut client_live);
-    assert!(!client_live.contains_key(&anc));
-    let client_nb_final = client_live.get(&nb).expect("收敛后客户端必须持有 nb");
-
-    let overlay_job = streamer.residency.prepare_lod_job(nb);
-    assert!(overlay_job.is_some());
-    let mut gs = WorldgenScratch::default();
-    let mut ms = SurfaceScratch::default();
-    let mut expected_nb = SurfaceGeometry::default();
-    LodOverlayJob::run_or_procedural(
-        overlay_job,
-        &generator,
-        nb,
-        &mut gs,
-        &mut ms,
-        new_nb_spec,
-        &mut expected_nb,
-    );
-    assert_eq!(client_nb_final.vertices, expected_nb.vertices);
-    assert_eq!(client_nb_final.indices, expected_nb.indices);
-    streamer.assert_transition_index_consistent();
-}
-
-#[test]
 fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_cover() {
     let content = ContentRegistry::builtin_core_arc();
     let brick = content.block_id_by_name("core:brick").unwrap();
@@ -4534,12 +3792,10 @@ fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_
         .delivered_coarse_specs()
         .into_iter()
         .map(|(lod, spec)| {
-            let mode = probe.desired_lod_field_mode(lod);
             let geom = probe
                 .scheduling
                 .mesh_cache_mut()
-                .get_in_mode(lod, spec, mode)
-                .or_else(|| probe.scheduling.mesh_cache_mut().get(lod, spec))
+                .get(lod, spec)
                 .unwrap_or_else(|| Arc::clone(&probe.empty_geometry));
             (lod, spec, geom)
         })
@@ -4797,7 +4053,7 @@ fn poll_sole_exit_keeps_delivered_unchanged_across_non_poll_streaming_entries() 
 
     // 2. 连续调用各类非 poll() 流式/物理入口（切视距、物理保活、步行扫掠、射线查询、切换 max_lod），
     //    在调用 poll() 之前，在屏节点集合与非空状态必须与上次 poll() 后的快照逐项完全一致
-    //    （允许对已交付粗节点执行几何逐位一致的无表面 spec / 无深洞 field_mode 元数据原位晋升，绝不增删在屏节点）。
+    //    （绝不增删在屏节点）。
     streamer.update_view(view_b);
     assert_eq!(
         delivered_screen_state(&streamer),

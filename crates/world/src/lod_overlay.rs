@@ -15,10 +15,7 @@ use voxel::{
 use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
     storage::WorldStorage,
-    worldgen::{
-        MaterialVoteCounter, ProceduralL0Sampler, TerrainFieldMode, TerrainGenerator,
-        WorldgenScratch,
-    },
+    worldgen::{MaterialVoteCounter, ProceduralL0Sampler, TerrainGenerator, WorldgenScratch},
 };
 
 const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
@@ -199,27 +196,6 @@ impl LodOverlay {
         }
     }
 
-    /// O(1) 查询指定 `L0` 区块及其 3×3×3 构网邻域内是否存在玩家脏 L0 块。
-    #[inline]
-    #[must_use]
-    pub(crate) fn has_dirty_in_l0_neighborhood(&self, coord: ChunkCoord) -> bool {
-        if self.dirty_l0.is_empty() {
-            return false;
-        }
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    if let Some(nb) = coord.offset(dx, dy, dz)
-                        && self.dirty_l0.contains(&nb)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     /// O(1) 返回指定垂直列 `(cx, cz)` 内全部脏 L0 区块的 `cy` 列表（无脏块返回空切片）。
     #[inline]
     #[must_use]
@@ -349,8 +325,7 @@ impl LodOverlay {
 }
 
 impl LodOverlayJob {
-    /// 按可选叠加任务生成 LOD 网格（完整权威场 `TerrainFieldMode::Full`）；无叠加任务时直走纯程序化零开销快路径。
-    #[cfg(test)]
+    /// 按可选叠加任务生成 LOD 网格；无叠加任务时直走纯程序化零开销快路径。
     pub(crate) fn run_or_procedural(
         job: Option<Self>,
         generator: &TerrainGenerator,
@@ -360,55 +335,20 @@ impl LodOverlayJob {
         spec: TransitionSpec,
         out: &mut SurfaceGeometry,
     ) {
-        Self::run_or_procedural_in_mode(
-            job,
-            generator,
-            coord,
-            TerrainFieldMode::Full,
-            gen_scratch,
-            surf_scratch,
-            spec,
-            out,
-        );
-    }
-
-    /// 按指定场求值域（`Full` 或 `MacroShell`）与可选叠加任务生成 LOD 网格。
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "后台构网任务入口同时接收叠加快照、地形生成器、场求值域、双工作缓冲与过渡规格"
-    )]
-    pub(crate) fn run_or_procedural_in_mode(
-        job: Option<Self>,
-        generator: &TerrainGenerator,
-        coord: LodCoord,
-        mode: TerrainFieldMode,
-        gen_scratch: &mut WorldgenScratch,
-        surf_scratch: &mut SurfaceScratch,
-        spec: TransitionSpec,
-        out: &mut SurfaceGeometry,
-    ) {
         match job {
             Some(job) => {
-                job.generate_in_mode_into(generator, mode, gen_scratch, surf_scratch, spec, out);
+                job.generate_into(generator, gen_scratch, surf_scratch, spec, out);
             }
             None => {
-                generator.generate_lod_mesh_in_mode_into(
-                    coord,
-                    mode,
-                    gen_scratch,
-                    surf_scratch,
-                    spec,
-                    out,
-                );
+                generator.generate_lod_mesh_into(coord, gen_scratch, surf_scratch, spec, out);
             }
         }
     }
 
-    /// 按指定场求值域生成带稀疏脏块降采样覆写的 L1–L4 统一网格（含自然地形 + 硬方块 + 接触裁剪 + 1:2 Transvoxel 过渡）。
-    pub(crate) fn generate_in_mode_into(
+    /// 生成带稀疏脏块降采样覆写的 L1–L4 统一网格（含自然地形 + 硬方块 + 接触裁剪 + 1:2 Transvoxel 过渡）。
+    pub(crate) fn generate_into(
         self,
         generator: &TerrainGenerator,
-        mode: TerrainFieldMode,
         gen_scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
@@ -433,19 +373,12 @@ impl LodOverlayJob {
             }
         }
         if resolved.is_empty() {
-            generator.generate_lod_mesh_in_mode_into(
-                self.coord,
-                mode,
-                gen_scratch,
-                surf_scratch,
-                spec,
-                out,
-            );
+            generator.generate_lod_mesh_into(self.coord, gen_scratch, surf_scratch, spec, out);
             return;
         }
         resolved.sort_unstable_by_key(|(c, _)| (c.x, c.y, c.z));
 
-        generator.fill_lod_halo_full_in_mode(self.coord, mode, gen_scratch, surf_scratch);
+        generator.fill_lod_halo_full(self.coord, gen_scratch, surf_scratch);
 
         let any_blocks = resolved
             .iter()
@@ -480,7 +413,7 @@ impl LodOverlayJob {
             i128::from(lod_origin[1]),
             i128::from(lod_origin[2]),
         ];
-        let mut sampler = OverlayL0Sampler::new_in_mode(&resolved, generator, mode);
+        let mut sampler = OverlayL0Sampler::new(&resolved, generator);
         if self.coord.level > 0 && spec.faces != 0 {
             for face in TransitionFace::ALL {
                 if (spec.faces & face.bit()) == 0 {
@@ -645,22 +578,12 @@ struct OverlayL0Sampler<'a> {
 }
 
 impl<'a> OverlayL0Sampler<'a> {
-    #[cfg(test)]
     #[inline]
     fn new(resolved: &'a [(ChunkCoord, Arc<ChunkData>)], generator: &'a TerrainGenerator) -> Self {
-        Self::new_in_mode(resolved, generator, TerrainFieldMode::Full)
-    }
-
-    #[inline]
-    fn new_in_mode(
-        resolved: &'a [(ChunkCoord, Arc<ChunkData>)],
-        generator: &'a TerrainGenerator,
-        mode: TerrainFieldMode,
-    ) -> Self {
         Self {
             resolved,
             last_chunk: None,
-            procedural: ProceduralL0Sampler::new_in_mode(generator, mode),
+            procedural: ProceduralL0Sampler::new(generator),
         }
     }
 
@@ -1968,96 +1891,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn macro_shell_overlay_is_bit_exact_and_vdb_breaks_deep_seal() {
-        let generator = TerrainGenerator::new(TerrainConfig::default());
-        let shell_mode = TerrainFieldMode::default_macro_shell();
-        let mut gs = WorldgenScratch::default();
-        let mut ss_proc = SurfaceScratch::default();
-        let mut ss_ov = SurfaceScratch::default();
-
-        // 1. 将未改动的程序化 MacroShell L0 块注入 LodOverlay 后，L1..L2 在 MacroShell 模式与纯程序化逐位一致。
-        let coord = ChunkCoord::new(0, 0, 0);
-        let unmodified_shell =
-            Arc::new(generator.generate_chunk_in_mode_with(coord, shell_mode, &mut gs));
-        let mut overlay = LodOverlay::default();
-        overlay.upsert_dirty_batch(&[(coord, unmodified_shell)], 4);
-
-        for level in 1..=2_u8 {
-            let mut lod = LodCoord::l0(coord);
-            for _ in 0..level {
-                lod = lod.parent();
-            }
-            for spec in [
-                TransitionSpec::NONE,
-                TransitionSpec::uniform(TransitionFace::NegX.bit()),
-            ] {
-                let mut proc_geom = SurfaceGeometry::default();
-                generator.generate_lod_mesh_in_mode_into(
-                    lod,
-                    shell_mode,
-                    &mut gs,
-                    &mut ss_proc,
-                    spec,
-                    &mut proc_geom,
-                );
-                let mut ov_geom = SurfaceGeometry::default();
-                LodOverlayJob::run_or_procedural_in_mode(
-                    overlay.prepare_lod_job(lod, None),
-                    &generator,
-                    lod,
-                    shell_mode,
-                    &mut gs,
-                    &mut ss_ov,
-                    spec,
-                    &mut ov_geom,
-                );
-                assert_eq!(
-                    ov_geom.vertices, proc_geom.vertices,
-                    "L{level} {spec:?} MacroShell 未改动 LodOverlay 顶点必须与程序化逐位一致"
-                );
-                assert_eq!(
-                    ov_geom.indices, proc_geom.indices,
-                    "L{level} {spec:?} MacroShell 未改动 LodOverlay 索引必须与程序化逐位一致"
-                );
-            }
-        }
-
-        // 2. 在原本深腹被 MacroShell 封死的块 (0, -4, 0) 内注入 VDB 挖掘洞室，脏覆写必须击穿封口并在 L1 显形。
-        let deep_coord = ChunkCoord::new(0, -4, 0);
-        assert_eq!(
-            generator.classify_lod_node_in_mode(LodCoord::l0(deep_coord), shell_mode),
-            crate::lod_tree::RegionClass::AlwaysSolid
-        );
-        let mut editor = ChunkData::uniform(generator.rock_sample()).edit();
-        for lz in 8..24_u8 {
-            for ly in 8..24_u8 {
-                for lx in 8..24_u8 {
-                    let idx = voxel::LocalPos::new(lx, ly, lz).unwrap().index();
-                    editor.set_natural(idx, NaturalSample::AIR);
-                }
-            }
-        }
-        let carved = Arc::new(editor.finish());
-        let mut deep_overlay = LodOverlay::default();
-        deep_overlay.upsert_dirty_batch(&[(deep_coord, carved)], 4);
-        let deep_l1 = LodCoord::l0(deep_coord).parent();
-        let mut deep_geom = SurfaceGeometry::default();
-        LodOverlayJob::run_or_procedural_in_mode(
-            deep_overlay.prepare_lod_job(deep_l1, None),
-            &generator,
-            deep_l1,
-            TerrainFieldMode::Full,
-            &mut gs,
-            &mut ss_ov,
-            TransitionSpec::NONE,
-            &mut deep_geom,
-        );
-        assert!(
-            !deep_geom.is_empty(),
-            "深腹 VDB 编辑必须击穿 MacroShell 深腹剪枝并生成洞室网格"
-        );
     }
 }

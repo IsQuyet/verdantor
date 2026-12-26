@@ -8,11 +8,7 @@ use super::{ClusterAttempt, ClusterScratch, LocalReadiness, TransitionAction, op
 use crate::{
     lod::LodCoord,
     lod_tree::TRANSITION_FACE_DIRS,
-    streamer::{
-        MeshSwapBatch, WorldEvent, WorldStreamer,
-        delivery_key::{DeliveredNode, DeliveryKey},
-    },
-    worldgen::TerrainFieldMode,
+    streamer::{MeshSwapBatch, WorldEvent, WorldStreamer, delivery_key::DeliveredNode},
 };
 
 impl WorldStreamer {
@@ -91,19 +87,11 @@ impl WorldStreamer {
                 if !self.is_staged_current(lod) {
                     self.remove_staged_and_release_l0(lod);
                     if lod.level == 0 {
-                        let target = self.desired_delivery_key(lod);
-                        if matches!(target, DeliveryKey::L0Pruned { .. }) {
-                            self.reconcile_single_l0_field_mode(lod.coord);
-                        } else if !self.is_in_flight_key_current(lod) {
+                        if !self.is_in_flight_key_current(lod) {
                             let prio = self.physics.has_demand(lod.coord);
-                            let mut need_sort = false;
+                            let mut need_sort = self.schedule_l0_mesh_deferred(lod.coord, prio);
                             if !self.residency.has_chunk(lod.coord) {
                                 need_sort |= self.enqueue_gen(lod.coord, prio);
-                            }
-                            if target.is_l0_macro_shell() {
-                                self.scheduling.mark_mesh_ready(lod.coord);
-                            } else {
-                                need_sort |= self.schedule_l0_mesh_deferred(lod.coord, prio);
                             }
                             if need_sort {
                                 self.sort_pending_gen();
@@ -671,8 +659,8 @@ impl WorldStreamer {
         safe
     }
 
-    /// 节点级保守判空：仅当粗节点在屏为空、无未交付内容刷新、无活跃脏块覆盖（含构网边带）、
-    /// 无未同步存储故障或 Halo 内故障块，且 `Full` 域宏壳分类为单态均匀体素时返回 `true`。
+    /// 节点级保守判空：仅当粗节点在屏为空、无未交付内容刷新、无活跃脏块覆盖（含构网边带），
+    /// 且单态分类为均匀体素时返回 `true`。
     /// 既阻断粗网格漏采孤立奇数点后改面显形造成的半边撕裂，也不引入逐面/逐棱/子盒证明器。
     #[inline]
     fn is_node_guaranteed_surface_free(&self, node: LodCoord) -> bool {
@@ -683,7 +671,7 @@ impl WorldStreamer {
         {
             return false;
         }
-        let class = self.classify_lod_node_cached(node, TerrainFieldMode::Full);
+        let class = self.classify_lod_node_cached(node);
         self.generator.uniform_sample_for_class(class).is_some()
     }
 

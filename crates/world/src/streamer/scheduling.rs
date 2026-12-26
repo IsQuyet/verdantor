@@ -9,10 +9,7 @@ use std::{
 use mesher::{SurfaceGeometry, TransitionSpec};
 use voxel::ChunkCoord;
 
-use super::{
-    NEAR_FIELD_ANCHOR_HYSTERESIS_M, delivery_key::DeliveryKey, distance_sq,
-    scheduler::PendingLodQueue,
-};
+use super::{delivery_key::DeliveryKey, distance_sq, scheduler::PendingLodQueue};
 use crate::{
     lod::LodCoord,
     lod_tree::{
@@ -22,7 +19,7 @@ use crate::{
     mesh_cache::{
         DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, L0GeometryStamp, MeshLruCache,
     },
-    worldgen::{MacroShellClass, TerrainFieldMode, TerrainGenerator},
+    worldgen::TerrainGenerator,
 };
 
 /// 正在后台执行的 `L0` 单飞构网任务凭证（纯计算，数据闭包在派发前已由 `Gen` 层完整齐备）。
@@ -44,22 +41,22 @@ pub(super) struct InFlightLodMesh {
     pub(super) is_coarsening: bool,
 }
 
-/// 单个世代（`hot` 或 `warm`）的条目上限；双世代总上限为 `2 * NODE_SHELL_CACHE_HALF_CAP`。
+/// 单个世代（`hot` 或 `warm`）的条目上限；双世代总上限为 `2 * NODE_CLASS_CACHE_HALF_CAP`。
 ///
 /// 正常 `Medium` 质量（`max_lod = 4, root_radius = 8`）的活跃节点远低于 `half_cap`，
 /// `warm` 保持空表零分配；在极端大视距或 `High` 质量下仍严格保证总条目不超过 `65_536`。
-const NODE_SHELL_CACHE_HALF_CAP: usize = 32_768;
+const NODE_CLASS_CACHE_HALF_CAP: usize = 32_768;
 
-/// 双世代有界程序化节点宏壳分类缓存。
+/// 双世代有界程序化节点区域分类缓存。
 ///
-/// - 缓存不可变 `TerrainGenerator` 配置下的非平凡 `MacroShellClass`（供 `Full`/`MacroShell` 共享复用）；
-/// - 全局空天/极深岩在 O(1) 解析早退处直接返回而不占缓存槽位；
+/// - 缓存不可变 `TerrainGenerator` 配置下的非平凡 `RegionClass`；
+/// - 全局空天/极深地下在 O(1) 解析早退处直接返回而不占缓存槽位；
 /// - `LodTree` 根网格变化或清空时同步按活跃根范围（外扩 `L0` 余量）回收离窗条目，
 ///   确保长距离单向移动与极端视距下总条目严格有界。
 #[derive(Default)]
-struct NodeShellCache {
-    hot: crate::lod_tree::FastHashMap<LodCoord, MacroShellClass>,
-    warm: crate::lod_tree::FastHashMap<LodCoord, MacroShellClass>,
+struct NodeClassCache {
+    hot: crate::lod_tree::FastHashMap<LodCoord, RegionClass>,
+    warm: crate::lod_tree::FastHashMap<LodCoord, RegionClass>,
     last_roots: Option<RootGridBounds>,
     #[cfg(test)]
     hits: u64,
@@ -69,71 +66,51 @@ struct NodeShellCache {
     analytic_shortcuts: u64,
 }
 
-impl NodeShellCache {
+impl NodeClassCache {
     #[inline]
-    fn classify_lod_node(
-        &mut self,
-        generator: &TerrainGenerator,
-        node: LodCoord,
-        mode: TerrainFieldMode,
-    ) -> RegionClass {
-        let shell = self.classify_macro_shell(generator, node);
-        generator.region_class_for_lod_macro_shell(node, shell, mode)
+    fn evaluate_lod_node(&mut self, generator: &TerrainGenerator, node: LodCoord) -> NodeEval {
+        NodeEval::from_class(self.classify_lod_node(generator, node))
     }
 
     #[inline]
-    fn evaluate_lod_node(
-        &mut self,
-        generator: &TerrainGenerator,
-        node: LodCoord,
-        mode: TerrainFieldMode,
-    ) -> NodeEval {
-        NodeEval::from_class(self.classify_lod_node(generator, node, mode))
-    }
-
-    #[inline]
-    fn classify_macro_shell(
-        &mut self,
-        generator: &TerrainGenerator,
-        node: LodCoord,
-    ) -> MacroShellClass {
-        if let Some(&shell) = self.hot.get(&node) {
+    fn classify_lod_node(&mut self, generator: &TerrainGenerator, node: LodCoord) -> RegionClass {
+        if let Some(&class) = self.hot.get(&node) {
             #[cfg(test)]
             {
                 self.hits += 1;
             }
-            return shell;
+            return class;
         }
-        if let Some(shell) = generator.try_classify_macro_shell_lod_node_analytic(node) {
+        if let Some(class) = generator.try_classify_lod_node_analytic(node) {
             #[cfg(test)]
             {
                 self.analytic_shortcuts += 1;
             }
-            return shell;
+            return class;
         }
-        if let Some(shell) = self.warm.remove(&node) {
+        if let Some(class) = self.warm.remove(&node) {
             #[cfg(test)]
             {
                 self.hits += 1;
             }
-            self.insert(node, shell);
-            return shell;
+            self.insert(node, class);
+            return class;
         }
         #[cfg(test)]
         {
             self.misses += 1;
         }
-        let shell = generator.classify_macro_shell_lod_node_local(node);
-        self.insert(node, shell);
-        shell
+        let class = generator.classify_lod_node_local(node);
+        self.insert(node, class);
+        class
     }
 
     #[inline]
-    fn insert(&mut self, node: LodCoord, shell: MacroShellClass) {
-        if self.hot.len() >= NODE_SHELL_CACHE_HALF_CAP {
+    fn insert(&mut self, node: LodCoord, class: RegionClass) {
+        if self.hot.len() >= NODE_CLASS_CACHE_HALF_CAP {
             self.warm = std::mem::take(&mut self.hot);
         }
-        self.hot.insert(node, shell);
+        self.hot.insert(node, class);
     }
 
     fn sync_roots(&mut self, roots: Option<RootGridBounds>) {
@@ -177,11 +154,10 @@ impl NodeShellCache {
 /// 视图参数、后台异步队列与网格 LRU 缓存状态机（全部字段严格私有）。
 pub(super) struct ViewScheduler {
     view: Option<LodViewParams>,
-    near_field_anchor: Option<[f32; 3]>,
     focus_chunk: ChunkCoord,
     lod_quality: LodQuality,
     lod_tree: LodTree,
-    node_shell_cache: RefCell<NodeShellCache>,
+    node_class_cache: RefCell<NodeClassCache>,
     hysteresis_l0: HashSet<ChunkCoord>,
     pending_gen: Vec<(bool, i128, ChunkCoord)>,
     pending_gen_set: HashSet<ChunkCoord>,
@@ -204,11 +180,10 @@ impl ViewScheduler {
     pub(super) fn new() -> Self {
         Self {
             view: None,
-            near_field_anchor: None,
             focus_chunk: ChunkCoord::default(),
             lod_quality: LodQuality::default(),
             lod_tree: LodTree::default(),
-            node_shell_cache: RefCell::new(NodeShellCache::default()),
+            node_class_cache: RefCell::new(NodeClassCache::default()),
             hysteresis_l0: HashSet::new(),
             pending_gen: Vec::new(),
             pending_gen_set: HashSet::new(),
@@ -230,7 +205,7 @@ impl ViewScheduler {
     pub(super) fn clear(&mut self) {
         self.view = None;
         self.lod_tree.clear();
-        self.node_shell_cache.borrow_mut().clear();
+        self.node_class_cache.borrow_mut().clear();
         self.hysteresis_l0.clear();
         self.pending_gen.clear();
         self.pending_gen_set.clear();
@@ -257,33 +232,6 @@ impl ViewScheduler {
     #[inline]
     pub(super) fn set_view(&mut self, view: LodViewParams) {
         self.view = Some(view);
-    }
-
-    #[inline]
-    pub(super) fn near_field_anchor(&self) -> Option<[f32; 3]> {
-        self.near_field_anchor
-    }
-
-    #[inline]
-    pub(super) fn update_near_field_anchor(&mut self, camera_pos: [f32; 3]) -> bool {
-        match self.near_field_anchor {
-            Some(anchor) => {
-                let dx = camera_pos[0] - anchor[0];
-                let dy = camera_pos[1] - anchor[1];
-                let dz = camera_pos[2] - anchor[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 > NEAR_FIELD_ANCHOR_HYSTERESIS_M * NEAR_FIELD_ANCHOR_HYSTERESIS_M {
-                    self.near_field_anchor = Some(camera_pos);
-                    true
-                } else {
-                    false
-                }
-            }
-            None => {
-                self.near_field_anchor = Some(camera_pos);
-                true
-            }
-        }
     }
 
     #[inline]
@@ -316,11 +264,10 @@ impl ViewScheduler {
         &self,
         generator: &TerrainGenerator,
         node: LodCoord,
-        mode: TerrainFieldMode,
     ) -> RegionClass {
-        self.node_shell_cache
+        self.node_class_cache
             .borrow_mut()
-            .classify_lod_node(generator, node, mode)
+            .classify_lod_node(generator, node)
     }
 
     pub(super) fn update_lod_tree(
@@ -329,25 +276,14 @@ impl ViewScheduler {
         content: LodContentBounds,
         generator: &TerrainGenerator,
         mut eval_override: impl FnMut(LodCoord, [f32; 3], [f32; 3]) -> Option<NodeEval>,
-        is_box_in_near_field: impl Fn([f32; 3], [f32; 3], [f32; 3]) -> bool,
     ) -> LodCutDiff {
-        let use_macro_shell = view.max_lod > 0 && generator.config().caves;
-        let shell_mode = TerrainFieldMode::default_macro_shell();
-        let near_anchor = self.near_field_anchor;
-        let mut shell_cache = self.node_shell_cache.borrow_mut();
+        let mut class_cache = self.node_class_cache.borrow_mut();
         let diff = self.lod_tree.update(view, content, |node, min_m, max_m| {
-            if let Some(over) = eval_override(node, min_m, max_m) {
-                over
-            } else if !use_macro_shell
-                || near_anchor.is_none_or(|a| is_box_in_near_field(a, min_m, max_m))
-            {
-                shell_cache.evaluate_lod_node(generator, node, TerrainFieldMode::Full)
-            } else {
-                shell_cache.evaluate_lod_node(generator, node, shell_mode)
-            }
+            eval_override(node, min_m, max_m)
+                .unwrap_or_else(|| class_cache.evaluate_lod_node(generator, node))
         });
-        shell_cache.sync_roots(self.lod_tree.root_bounds());
-        drop(shell_cache);
+        class_cache.sync_roots(self.lod_tree.root_bounds());
+        drop(class_cache);
         #[cfg(test)]
         {
             self.last_cut_diff = diff.clone();
@@ -432,6 +368,7 @@ impl ViewScheduler {
         Some(coord)
     }
 
+    #[cfg(test)]
     pub(super) fn remove_pending_gen(&mut self, coord: ChunkCoord) {
         if self.pending_gen_set.remove(&coord) {
             self.pending_gen.retain(|&(_, _, c)| c != coord);
@@ -446,9 +383,10 @@ impl ViewScheduler {
         let lod_tree = &self.lod_tree;
         let pending_gen_set = &mut self.pending_gen_set;
         let priority_gen = &mut self.priority_gen;
+        let in_flight_gen = &self.in_flight_gen;
         self.pending_gen.retain_mut(|(prio, dist2, coord)| {
             let c = *coord;
-            if keep(lod_tree, c) {
+            if !in_flight_gen.contains_key(&c) && keep(lod_tree, c) {
                 *prio = priority_gen.contains(&c);
                 *dist2 = distance_sq(focus_chunk, c);
                 true
@@ -685,11 +623,6 @@ impl ViewScheduler {
     }
 
     #[inline]
-    pub(super) fn pending_lod_len(&self) -> usize {
-        self.pending_lod.len()
-    }
-
-    #[inline]
     pub(super) fn pending_lod_contains(&self, lod: LodCoord) -> bool {
         self.pending_lod.contains(lod)
     }
@@ -814,44 +747,22 @@ impl ViewScheduler {
     }
 
     #[inline]
-    pub(super) fn cache_get_l0_shell(
-        &mut self,
-        coord: ChunkCoord,
-        field_mode: TerrainFieldMode,
-    ) -> Option<Arc<SurfaceGeometry>> {
-        self.mesh_cache.get_l0_shell(coord, field_mode)
-    }
-
-    #[inline]
-    pub(super) fn cache_insert_l0_shell(
-        &mut self,
-        coord: ChunkCoord,
-        field_mode: TerrainFieldMode,
-        geometry: Arc<SurfaceGeometry>,
-    ) {
-        self.mesh_cache.insert_l0_shell(coord, field_mode, geometry);
-    }
-
-    #[inline]
-    pub(super) fn cache_get_in_mode(
+    pub(super) fn cache_get(
         &mut self,
         lod: LodCoord,
         spec: TransitionSpec,
-        field_mode: TerrainFieldMode,
     ) -> Option<Arc<SurfaceGeometry>> {
-        self.mesh_cache.get_in_mode(lod, spec, field_mode)
+        self.mesh_cache.get(lod, spec)
     }
 
     #[inline]
-    pub(super) fn cache_insert_in_mode(
+    pub(super) fn cache_insert(
         &mut self,
         lod: LodCoord,
         spec: TransitionSpec,
-        field_mode: TerrainFieldMode,
         geometry: Arc<SurfaceGeometry>,
     ) {
-        self.mesh_cache
-            .insert_in_mode(lod, spec, field_mode, geometry);
+        self.mesh_cache.insert(lod, spec, geometry);
     }
 
     #[inline]
@@ -870,10 +781,7 @@ impl ViewScheduler {
     pub(super) fn assert_in_flight_keys_valid(&self) {
         for (&coord, meta) in &self.in_flight_mesh {
             assert!(
-                !matches!(
-                    meta.key,
-                    DeliveryKey::Coarse { .. } | DeliveryKey::L0Pruned { .. }
-                ),
+                matches!(meta.key, DeliveryKey::L0Full { .. }),
                 "in_flight_mesh 节点 {coord:?} 交付键非法: {:?}",
                 meta.key
             );
@@ -930,21 +838,21 @@ impl ViewScheduler {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn node_shell_cache_stats(&self) -> (usize, u64, u64, u64) {
-        let c = self.node_shell_cache.borrow();
+    pub(super) fn node_class_cache_stats(&self) -> (usize, u64, u64, u64) {
+        let c = self.node_class_cache.borrow();
         (c.len(), c.hits, c.misses, c.analytic_shortcuts)
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn reset_node_shell_cache_counters(&self) {
-        self.node_shell_cache.borrow_mut().reset_counters();
+    pub(super) fn reset_node_class_cache_counters(&self) {
+        self.node_class_cache.borrow_mut().reset_counters();
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn node_shell_cache_len(&self) -> usize {
-        self.node_shell_cache.borrow().len()
+    pub(super) fn node_class_cache_len(&self) -> usize {
+        self.node_class_cache.borrow().len()
     }
 
     #[cfg(test)]
@@ -1010,12 +918,6 @@ impl ViewScheduler {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn clear_needs_mesh_for_test(&mut self) {
-        self.needs_mesh.clear();
-    }
-
-    #[cfg(test)]
-    #[inline]
     pub(super) fn insert_raw_needs_mesh_for_test(&mut self, coord: ChunkCoord) {
         self.needs_mesh.insert(coord);
     }
@@ -1024,12 +926,6 @@ impl ViewScheduler {
     #[inline]
     pub(super) fn in_flight_mesh_ticket(&self, coord: ChunkCoord) -> u64 {
         self.in_flight_mesh[&coord].ticket
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn set_near_field_anchor_for_test(&mut self, anchor: [f32; 3]) {
-        self.near_field_anchor = Some(anchor);
     }
 
     #[cfg(test)]
@@ -1044,31 +940,31 @@ impl ViewScheduler {
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn node_shell_cache_contains(&self, node: LodCoord) -> bool {
-        let c = self.node_shell_cache.borrow();
+    pub(super) fn node_class_cache_contains(&self, node: LodCoord) -> bool {
+        let c = self.node_class_cache.borrow();
         c.hot.contains_key(&node) || c.warm.contains_key(&node)
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn node_shell_cache_hot_contains(&self, node: LodCoord) -> bool {
-        self.node_shell_cache.borrow().hot.contains_key(&node)
+    pub(super) fn node_class_cache_hot_contains(&self, node: LodCoord) -> bool {
+        self.node_class_cache.borrow().hot.contains_key(&node)
     }
 
     #[cfg(test)]
     #[inline]
-    pub(super) fn node_shell_cache_last_roots_is_none(&self) -> bool {
-        self.node_shell_cache.borrow().last_roots.is_none()
+    pub(super) fn node_class_cache_last_roots_is_none(&self) -> bool {
+        self.node_class_cache.borrow().last_roots.is_none()
     }
 
     #[cfg(test)]
-    pub(super) fn verify_node_shell_cache_cap_for_test() {
-        let mut cache = NodeShellCache::default();
-        let node_cap = 2 * NODE_SHELL_CACHE_HALF_CAP;
+    pub(super) fn verify_node_class_cache_cap_for_test() {
+        let mut cache = NodeClassCache::default();
+        let node_cap = 2 * NODE_CLASS_CACHE_HALF_CAP;
         for i in 0..(node_cap + 256) as i64 {
             cache.insert(
                 LodCoord::l0(ChunkCoord::new(i, 0, 0)),
-                MacroShellClass::SurfaceBand,
+                RegionClass::MaybeSurface,
             );
         }
         assert!(cache.len() <= node_cap);
@@ -1081,5 +977,5 @@ impl ViewScheduler {
     }
 
     #[cfg(test)]
-    pub(super) const NODE_SHELL_CACHE_CAP: usize = 2 * NODE_SHELL_CACHE_HALF_CAP;
+    pub(super) const NODE_CLASS_CACHE_CAP: usize = 2 * NODE_CLASS_CACHE_HALF_CAP;
 }

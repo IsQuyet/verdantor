@@ -16,7 +16,7 @@ use std::sync::Arc;
 use mesher::{SurfaceGeometry, TransitionSpec};
 use voxel::ChunkCoord;
 
-use crate::{lod::LodCoord, worldgen::TerrainFieldMode};
+use crate::lod::LodCoord;
 
 pub(crate) const DEFAULT_MESH_LRU_MAX_ENTRIES: usize = 512;
 pub(crate) const DEFAULT_MESH_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
@@ -42,16 +42,11 @@ impl L0GeometryStamp {
 struct MeshCacheKey {
     coord: LodCoord,
     transition: TransitionSpec,
-    field_mode: TerrainFieldMode,
 }
 
 impl MeshCacheKey {
     #[inline]
-    const fn new(
-        coord: LodCoord,
-        transition: TransitionSpec,
-        field_mode: TerrainFieldMode,
-    ) -> Self {
+    const fn new(coord: LodCoord, transition: TransitionSpec) -> Self {
         let canonical = if coord.level == 0 || transition.faces == 0 {
             TransitionSpec::NONE
         } else {
@@ -60,7 +55,6 @@ impl MeshCacheKey {
         Self {
             coord,
             transition: canonical,
-            field_mode,
         }
     }
 }
@@ -107,11 +101,7 @@ impl MeshLruCache {
         geometry: Arc<SurfaceGeometry>,
     ) {
         self.insert_entry(
-            MeshCacheKey::new(
-                LodCoord::l0(coord),
-                TransitionSpec::NONE,
-                TerrainFieldMode::Full,
-            ),
+            MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE),
             Some(validity),
             geometry,
         );
@@ -124,11 +114,7 @@ impl MeshLruCache {
         coord: ChunkCoord,
         expected: L0GeometryStamp,
     ) -> Option<Arc<SurfaceGeometry>> {
-        let key = MeshCacheKey::new(
-            LodCoord::l0(coord),
-            TransitionSpec::NONE,
-            TerrainFieldMode::Full,
-        );
+        let key = MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE);
         let matches = self
             .entries
             .get(&key)
@@ -142,96 +128,26 @@ impl MeshLruCache {
         self.get_key(key)
     }
 
-    /// 将远景宏壳域（`MacroShell`）的纯视觉 `L0` 表壳网格写入 LRU 头部（独立于权威 `Full` L0 印记与碰撞几何）。
-    pub(crate) fn insert_l0_shell(
-        &mut self,
-        coord: ChunkCoord,
-        field_mode: TerrainFieldMode,
-        geometry: Arc<SurfaceGeometry>,
-    ) {
-        debug_assert!(
-            matches!(field_mode, TerrainFieldMode::MacroShell { .. }),
-            "insert_l0_shell 仅用于 MacroShell 视觉表壳网格"
-        );
-        self.insert_entry(
-            MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE, field_mode),
-            None,
-            geometry,
-        );
-    }
-
-    /// 按宏壳求值域命中远景 `L0` 视觉表壳网格缓存。
-    #[must_use]
-    pub(crate) fn get_l0_shell(
-        &mut self,
-        coord: ChunkCoord,
-        field_mode: TerrainFieldMode,
-    ) -> Option<Arc<SurfaceGeometry>> {
-        debug_assert!(
-            matches!(field_mode, TerrainFieldMode::MacroShell { .. }),
-            "get_l0_shell 仅用于 MacroShell 视觉表壳网格"
-        );
-        self.get_key(MeshCacheKey::new(
-            LodCoord::l0(coord),
-            TransitionSpec::NONE,
-            field_mode,
-        ))
-    }
-
-    /// 将最新构建的粗 `LOD` 网格写入或刷新到 LRU 头部（默认 `Full` 场求值域）。
-    #[cfg(test)]
+    /// 将最新构建的粗 `LOD` 网格写入或刷新到 LRU 头部；超大单块不挤爆预算。
     pub(crate) fn insert(
         &mut self,
         coord: LodCoord,
         transition: TransitionSpec,
         geometry: Arc<SurfaceGeometry>,
     ) {
-        self.insert_in_mode(coord, transition, TerrainFieldMode::Full, geometry);
+        debug_assert!(coord.level > 0, "L0 网格必须通过 insert_l0 入缓存");
+        self.insert_entry(MeshCacheKey::new(coord, transition), None, geometry);
     }
 
-    /// 将指定场求值域最新构建的粗 `LOD` 网格写入或刷新到 LRU 头部；超大单块不挤爆预算。
-    pub(crate) fn insert_in_mode(
-        &mut self,
-        coord: LodCoord,
-        transition: TransitionSpec,
-        field_mode: TerrainFieldMode,
-        geometry: Arc<SurfaceGeometry>,
-    ) {
-        debug_assert!(
-            coord.level > 0,
-            "L0 网格必须通过 insert_l0 / insert_l0_shell 入缓存"
-        );
-        self.insert_entry(
-            MeshCacheKey::new(coord, transition, field_mode),
-            None,
-            geometry,
-        );
-    }
-
-    /// 按坐标与过渡掩码命中粗 `LOD` 缓存（默认 `Full` 场求值域）。
-    #[cfg(test)]
+    /// 按坐标与过渡掩码命中粗 `LOD` 缓存并刷新其最近使用时间戳。
     #[must_use]
     pub(crate) fn get(
         &mut self,
         coord: LodCoord,
         transition: TransitionSpec,
     ) -> Option<Arc<SurfaceGeometry>> {
-        self.get_in_mode(coord, transition, TerrainFieldMode::Full)
-    }
-
-    /// 按坐标、过渡掩码与场求值域命中粗 `LOD` 缓存并刷新其最近使用时间戳。
-    #[must_use]
-    pub(crate) fn get_in_mode(
-        &mut self,
-        coord: LodCoord,
-        transition: TransitionSpec,
-        field_mode: TerrainFieldMode,
-    ) -> Option<Arc<SurfaceGeometry>> {
-        debug_assert!(
-            coord.level > 0,
-            "L0 网格必须通过 get_l0 / get_l0_shell 读取"
-        );
-        self.get_key(MeshCacheKey::new(coord, transition, field_mode))
+        debug_assert!(coord.level > 0, "L0 网格必须通过 get_l0 读取");
+        self.get_key(MeshCacheKey::new(coord, transition))
     }
 
     fn insert_entry(
@@ -282,7 +198,7 @@ impl MeshLruCache {
         Some(geom)
     }
 
-    /// 精确失效单个节点（同时移除该坐标全部过渡与场求值域变体）。
+    /// 精确失效单个节点（同时移除该坐标全部过渡变体）。
     pub(crate) fn invalidate(&mut self, coord: LodCoord) {
         let mut removed_bytes = 0_usize;
         self.entries.retain(|k, entry| {
@@ -313,7 +229,6 @@ impl MeshLruCache {
         self.entries.contains_key(&MeshCacheKey::new(
             LodCoord::l0(coord),
             TransitionSpec::NONE,
-            TerrainFieldMode::Full,
         ))
     }
 

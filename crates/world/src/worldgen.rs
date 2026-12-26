@@ -1,4 +1,4 @@
-mod macro_shell;
+mod classification;
 mod noise;
 mod sampling;
 
@@ -10,7 +10,6 @@ use std::num::NonZeroU16;
 use mesher::FIELD_EDGE;
 use voxel::{CHUNK_EDGE_USIZE, LiquidId, NaturalId, NaturalSample, VoxelSample};
 
-pub use self::macro_shell::{DEFAULT_CAVE_MOUTH_DEPTH_VOXELS, MacroShellClass, TerrainFieldMode};
 use self::noise::HEIGHT_OCTAVES;
 pub(crate) use self::sampling::ProceduralL0Sampler;
 use crate::content::ContentRegistry;

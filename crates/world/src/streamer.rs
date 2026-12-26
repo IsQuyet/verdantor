@@ -27,13 +27,13 @@ use self::{
     physics_retention::PhysicsRetention, residency::VoxelResidency, scheduling::ViewScheduler,
 };
 use crate::{
-    collision::{CHUNK_SIZE_METERS, RaycastHit, WorldCollider},
+    collision::{RaycastHit, WorldCollider},
     content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_tree::{LodQuality, LodViewParams, RegionClass},
     storage::{StorageStats, WorldStorage},
-    worldgen::{TerrainFieldMode, TerrainGenerator, WorldgenScratch},
+    worldgen::{TerrainGenerator, WorldgenScratch},
 };
 
 /// 交互游玩期主线程光照消费默认毫秒预算（跨硬件按时间限流，不写死机型块数）。
@@ -45,10 +45,6 @@ const INTERACTIVE_GEN_LIMIT_THRESHOLD: usize = 32;
 const MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH: usize = 256;
 /// 经典垂直有限世界沿 Y 轴在相机上下保留的最小根网格覆盖余量（米），保持既有地面/高空/深地垂直覆盖一致。
 const CAMERA_ROOT_VERT_MARGIN_M: f32 = 64.0;
-/// 玩家近身完整深洞域半径（米；360° 旋转不变，与锚点 8m 滞回结合保证玩家身周始终 >= 40m 全深洞覆盖）。
-const NEAR_FIELD_FULL_RADIUS_M: f32 = 48.0;
-/// 玩家近身完整域锚点重定位滞回死区（米；吸收 `root_jitter` 等跨界微动，避免深腹边界反复抖动）。
-const NEAR_FIELD_ANCHOR_HYSTERESIS_M: f32 = 8.0;
 const MAX_WORLD_WORKER_THREADS: usize = 32;
 /// 物理/交互消费者保活掩码位（允许手动保活、步行扫掠与瞄准射线并发持有同一 L0 区块而不互撤）。
 const PHYSICS_HOLD_MANUAL: u8 = 1 << 0;
@@ -526,82 +522,8 @@ impl WorldStreamer {
     }
 
     #[inline]
-    pub(super) fn update_near_field_anchor(&mut self, camera_pos: [f32; 3]) -> bool {
-        self.scheduling.update_near_field_anchor(camera_pos)
-    }
-
-    #[inline]
-    pub(super) fn is_box_in_near_field(anchor: [f32; 3], min_m: [f32; 3], max_m: [f32; 3]) -> bool {
-        let mut d2 = 0.0_f32;
-        for axis in 0..3 {
-            let p = anchor[axis];
-            let delta = if p < min_m[axis] {
-                min_m[axis] - p
-            } else if p > max_m[axis] {
-                p - max_m[axis]
-            } else {
-                0.0
-            };
-            d2 += delta * delta;
-        }
-        d2 <= NEAR_FIELD_FULL_RADIUS_M * NEAR_FIELD_FULL_RADIUS_M
-    }
-
-    #[inline]
-    pub(super) fn lod_bounds_m(lod: LodCoord) -> ([f32; 3], [f32; 3]) {
-        let size = CHUNK_SIZE_METERS * (1_u32 << lod.level) as f32;
-        let min = [
-            lod.coord.x as f32 * size,
-            lod.coord.y as f32 * size,
-            lod.coord.z as f32 * size,
-        ];
-        (min, [min[0] + size, min[1] + size, min[2] + size])
-    }
-
-    #[inline]
-    pub(super) fn is_lod_in_near_field(&self, lod: LodCoord) -> bool {
-        let Some(anchor) = self.scheduling.near_field_anchor() else {
-            return true;
-        };
-        let (min_m, max_m) = Self::lod_bounds_m(lod);
-        Self::is_box_in_near_field(anchor, min_m, max_m)
-    }
-
-    /// 计算任意 LOD 节点当前应使用的地形场求值域：
-    /// - 仅玩家近身完整域（含物理需求）、`max_lod == 0` 模式或含 `VdbVolume` 脏块覆盖区使用 `Full`；
-    /// - 其余远景宏壳域全层 `L0..L4` 统一使用 `MacroShell`（深腹封洞）。
-    #[inline]
-    pub(super) fn desired_lod_field_mode(&self, lod: LodCoord) -> TerrainFieldMode {
-        let max_lod = self
-            .scheduling
-            .view()
-            .map_or(self.config.max_lod, |v| v.max_lod);
-        if max_lod == 0 || !self.generator.config().caves {
-            return TerrainFieldMode::Full;
-        }
-        if self.residency.lod_overlay().has_dirty_in_node(lod) || self.is_lod_in_near_field(lod) {
-            return TerrainFieldMode::Full;
-        }
-        if lod.level == 0
-            && (self.physics.has_demand(lod.coord)
-                || self
-                    .residency
-                    .lod_overlay()
-                    .has_dirty_in_l0_neighborhood(lod.coord))
-        {
-            return TerrainFieldMode::Full;
-        }
-        TerrainFieldMode::default_macro_shell()
-    }
-
-    #[inline]
-    pub(super) fn classify_lod_node_cached(
-        &self,
-        node: LodCoord,
-        mode: TerrainFieldMode,
-    ) -> RegionClass {
-        self.scheduling
-            .classify_lod_node(&self.generator, node, mode)
+    pub(super) fn classify_lod_node_cached(&self, node: LodCoord) -> RegionClass {
+        self.scheduling.classify_lod_node(&self.generator, node)
     }
 
     #[inline]
@@ -615,39 +537,8 @@ impl WorldStreamer {
         {
             return Some(sample);
         }
-        let class = self.classify_lod_node_cached(LodCoord::l0(coord), TerrainFieldMode::Full);
+        let class = self.classify_lod_node_cached(LodCoord::l0(coord));
         self.generator.uniform_sample_for_class(class)
-    }
-
-    /// 判定视觉 `L0` 区块是否被远景宏壳深腹剪枝为 `AlwaysSolid`（零体素生成、零构网、零显存）。
-    #[inline]
-    pub(super) fn is_l0_deep_interior_pruned(&self, coord: ChunkCoord) -> bool {
-        let mode = self.desired_lod_field_mode(LodCoord::l0(coord));
-        if !matches!(mode, TerrainFieldMode::MacroShell { .. }) {
-            return false;
-        }
-        if self.physics.has_demand(coord) {
-            return false;
-        }
-        self.classify_lod_node_cached(LodCoord::l0(coord), mode)
-            .is_solid()
-    }
-
-    /// 判定远景未编辑 `L0` 区块是否应走纯表壳视觉构网路径（`MacroShell` 域且确含被封死的深腹洞穴）。
-    #[inline]
-    pub(super) fn use_l0_macro_shell_mesh(&self, coord: ChunkCoord) -> bool {
-        let lod = LodCoord::l0(coord);
-        let TerrainFieldMode::MacroShell {
-            cave_mouth_depth_voxels,
-        } = self.desired_lod_field_mode(lod)
-        else {
-            return false;
-        };
-        if self.physics.has_demand(coord) {
-            return false;
-        }
-        self.generator
-            .may_have_deep_caves_beyond_mouth(lod, cave_mouth_depth_voxels)
     }
 
     /// 只读访问稀疏体素权威目录（用于查询 `memory_breakdown`、`generation`、`emissive_rules` 等）。
@@ -992,9 +883,6 @@ impl WorldStreamer {
         let target_has_geometry = desired.is_some_and(|d| {
             if d.level == 0 {
                 self.physics.collider().contains(d.coord)
-                    || self
-                        .delivered_node(d)
-                        .is_some_and(|n| n.key.is_l0_macro_shell() && n.non_empty)
             } else {
                 self.delivered_non_empty(d)
             }
