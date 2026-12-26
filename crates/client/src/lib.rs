@@ -19,13 +19,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use bevy::app::{TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
+use bevy::app::TaskPoolPlugin;
 use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy::winit::WinitSettings;
 use bevy_framepace::{FramepacePlugin, FramepaceSettings, Limiter};
-use world::{LodQuality, MAX_LOD_LEVEL, ThreadBudget, active_thread_budget, parse_seed_input};
+use world::{LodQuality, MAX_LOD_LEVEL, active_thread_budget};
 
 use crate::bench::{
     BenchConfig, BenchOutcome, BenchPlugin, BenchStage, BenchSuite, RunnerIdentity,
@@ -48,13 +48,14 @@ use crate::player::PlayerState;
 use crate::radial_ui::RadialUiPlugin;
 use crate::settings::{
     AntiAliasing, CliOverrideFlags, DisplayMode, MaxFps, RenderScale, SettingsPlugin, TimeMode,
-    UserSettings, parse_anti_aliasing_arg, parse_max_fps_arg, parse_render_scale_arg,
-    parse_resolution_arg,
+    UserSettings, max_fps_to_framepace_limiter, parse_anti_aliasing_arg, parse_max_fps_arg,
+    parse_render_scale_arg, parse_resolution_arg,
 };
 use crate::title::{BaseContentRegistry, TitlePlugin};
 use renderer::camera::{
     CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
 };
+use renderer::config::{build_task_pool_options, parse_cli_seed_arg};
 use renderer::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use renderer::material::TerrainPlugin;
 use renderer::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
@@ -551,21 +552,6 @@ fn resolve_bench_plan(opts: &CliOptions) -> Option<(String, Vec<BenchStage>)> {
     }
 }
 
-fn parse_cli_seed_arg(raw: &str) -> Result<u64, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("--seed 不能为空".to_owned());
-    }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        return u64::from_str_radix(hex, 16)
-            .map_err(|e| format!("--seed 十六进制参数 '{raw}' 无效: {e}"));
-    }
-    Ok(parse_seed_input(trimmed))
-}
-
 #[inline]
 const fn resolve_bench_burst_budget(opts: &CliOptions) -> bool {
     (opts.bench_scene || opts.bench_suite.is_some() || opts.bench_stages.is_some())
@@ -582,7 +568,7 @@ const fn resolve_bench_max_fps(cli_max_fps: Option<MaxFps>) -> MaxFps {
 
 #[inline]
 fn resolve_bench_framepace_limiter(cli_max_fps: Option<MaxFps>) -> Limiter {
-    resolve_bench_max_fps(cli_max_fps).to_framepace_limiter()
+    max_fps_to_framepace_limiter(resolve_bench_max_fps(cli_max_fps))
 }
 
 #[inline]
@@ -697,24 +683,6 @@ fn resolve_interactive_startup(
         window_resolution,
         window_position,
         window_visible,
-    }
-}
-
-fn build_task_pool_options(budget: ThreadBudget) -> TaskPoolOptions {
-    let fixed = |n: usize| TaskPoolThreadAssignmentPolicy {
-        min_threads: n,
-        max_threads: n,
-        percent: 1.0,
-        on_thread_spawn: None,
-        on_thread_destroy: None,
-    };
-    let total = budget.bevy_io + budget.bevy_async_compute + budget.bevy_compute;
-    TaskPoolOptions {
-        min_total_threads: total,
-        max_total_threads: total,
-        io: fixed(budget.bevy_io),
-        async_compute: fixed(budget.bevy_async_compute),
-        compute: fixed(budget.bevy_compute),
     }
 }
 
@@ -835,7 +803,7 @@ pub fn run() -> ExitCode {
         let lod_quality = resolved.effective.lod_quality;
         let render_scale = resolved.effective.render_scale;
         let anti_aliasing = resolved.effective.anti_aliasing;
-        let framepace_limiter = resolved.effective.max_fps.to_framepace_limiter();
+        let framepace_limiter = max_fps_to_framepace_limiter(resolved.effective.max_fps);
         let time_mode = resolved.effective.time_mode;
         (
             Some((
@@ -1677,10 +1645,7 @@ mod tests {
             MaxFps::from_option(Some(90))
         );
         assert!(limiter_eq(
-            &resolved_interactive
-                .effective
-                .max_fps
-                .to_framepace_limiter(),
+            &max_fps_to_framepace_limiter(resolved_interactive.effective.max_fps),
             &Limiter::from_framerate(90.0)
         ));
         for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {

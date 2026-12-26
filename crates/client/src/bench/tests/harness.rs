@@ -248,7 +248,7 @@ pub(super) fn build_headless_bench_app(
                 .with_anti_aliasing(opts.config.anti_aliasing),
         )
         .insert_resource(FramepaceSettings {
-            limiter: opts.config.max_fps_requested.to_framepace_limiter(),
+            limiter: crate::settings::max_fps_to_framepace_limiter(opts.config.max_fps_requested),
         })
         .insert_resource(StreamObserved::default());
 

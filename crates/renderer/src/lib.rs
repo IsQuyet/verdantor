@@ -5,6 +5,7 @@
 
 pub mod camera;
 pub mod config;
+pub mod core_pack;
 pub mod day_night;
 pub mod light_volume;
 pub mod material;

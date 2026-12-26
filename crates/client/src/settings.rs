@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -17,7 +16,7 @@ use bevy::window::{
     WindowPosition,
 };
 use bevy_framepace::{FramepaceSettings, FrametimeLimit, Limiter};
-use world::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use world::serde::{Deserialize, Serialize};
 use world::toml;
 use world::{LodQuality, MAX_LOD_LEVEL};
 
@@ -27,16 +26,12 @@ use crate::menu::{MenuStep, PauseMenuState};
 use renderer::camera::{CameraPostStartupSync, ClientStep, RenderScalePresenter, ViewConfig};
 pub use renderer::config::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RenderScale, TimeMode, parse_anti_aliasing_arg,
-    parse_render_scale_arg, scaled_3d_size,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MaxFps, RenderScale, SAFE_INVALID_MAX_FPS_FALLBACK,
+    TimeMode, parse_anti_aliasing_arg, parse_max_fps_arg, parse_max_fps_toml_value,
+    parse_render_scale_arg, parse_resolution_arg, scaled_3d_size,
 };
 
 const SETTINGS_TMP_FILE_NAME: &str = "settings.toml.tmp";
-
-pub const MIN_MAX_FPS: u32 = 15;
-pub const MAX_MAX_FPS: u32 = 1000;
-/// `settings.toml` 显式写入非法 `max_fps` 时的确定性安全回退上限（避免误配静默解限帧）。
-pub const SAFE_INVALID_MAX_FPS_FALLBACK: u32 = 60;
 
 const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const UI_SCALE_REF_LOGICAL_HEIGHT: f32 = 680.0;
@@ -63,165 +58,12 @@ impl DisplayMode {
 }
 
 #[inline]
-const fn clamp_max_fps(fps: u32) -> u32 {
-    if fps < MIN_MAX_FPS {
-        MIN_MAX_FPS
-    } else if fps > MAX_MAX_FPS {
-        MAX_MAX_FPS
-    } else {
-        fps
+#[must_use]
+pub fn max_fps_to_framepace_limiter(max_fps: MaxFps) -> Limiter {
+    match max_fps.value() {
+        None => Limiter::Off,
+        Some(fps) => Limiter::from_framerate(f64::from(fps)),
     }
-}
-
-/// 独立于垂直同步的最大帧率上限（`None` 表示不限帧 `Unlimited`）。
-///
-/// 菜单预设循环为 `Unlimited -> 60 -> 90 -> 120 -> 165 -> Unlimited`，
-/// CLI `--max-fps <off|60|90|120|165|N>` 支持 `15..=1000` 任意整数或 `off` / `unlimited`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct MaxFps(Option<u32>);
-
-impl MaxFps {
-    pub const UNLIMITED: Self = Self(None);
-    pub const SAFE_INVALID_FALLBACK: Self = Self(Some(SAFE_INVALID_MAX_FPS_FALLBACK));
-
-    #[inline]
-    #[must_use]
-    pub const fn from_option(fps: Option<u32>) -> Self {
-        match fps {
-            None => Self(None),
-            Some(v) => Self(Some(clamp_max_fps(v))),
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_capped(self) -> bool {
-        self.0.is_some()
-    }
-
-    #[must_use]
-    pub fn config_value_string(self) -> String {
-        match self.0 {
-            None => "unlimited".to_owned(),
-            Some(fps) => clamp_max_fps(fps).to_string(),
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn clamped(self) -> Self {
-        Self::from_option(self.0)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self.0 {
-            None => Self(Some(60)),
-            Some(fps) if fps < 60 => Self(Some(60)),
-            Some(60) => Self(Some(90)),
-            Some(fps) if fps < 90 => Self(Some(90)),
-            Some(90) => Self(Some(120)),
-            Some(fps) if fps < 120 => Self(Some(120)),
-            Some(120) => Self(Some(165)),
-            Some(fps) if fps < 165 => Self(Some(165)),
-            Some(_) => Self(None),
-        }
-    }
-
-    #[must_use]
-    pub fn label(self) -> Cow<'static, str> {
-        match self.0 {
-            None => Cow::Borrowed("Unlimited"),
-            Some(60) => Cow::Borrowed("60 FPS"),
-            Some(90) => Cow::Borrowed("90 FPS"),
-            Some(120) => Cow::Borrowed("120 FPS"),
-            Some(165) => Cow::Borrowed("165 FPS"),
-            Some(fps) => Cow::Owned(format!("{fps} FPS")),
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn to_framepace_limiter(self) -> Limiter {
-        match self.0 {
-            None => Limiter::Off,
-            Some(fps) => Limiter::from_framerate(f64::from(clamp_max_fps(fps))),
-        }
-    }
-}
-
-impl Serialize for MaxFps {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            None => serializer.serialize_str("unlimited"),
-            Some(fps) => serializer.serialize_u32(clamp_max_fps(fps)),
-        }
-    }
-}
-
-/// 唯一权威的整数帧率上限校验函数（CLI 与 `settings.toml` 共用）。
-pub fn validate_max_fps_u32(fps: u32) -> Result<MaxFps, String> {
-    if !(MIN_MAX_FPS..=MAX_MAX_FPS).contains(&fps) {
-        return Err(format!(
-            "max_fps 值 '{fps}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
-        ));
-    }
-    Ok(MaxFps(Some(fps)))
-}
-
-/// 唯一权威的字符串 `max_fps` 解析与校验函数（支持 `off`/`unlimited`/`none` 与 `15..=1000`）。
-pub fn parse_max_fps_str(raw: &str) -> Result<MaxFps, String> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("off")
-        || trimmed.eq_ignore_ascii_case("unlimited")
-        || trimmed.eq_ignore_ascii_case("none")
-    {
-        return Ok(MaxFps::UNLIMITED);
-    }
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "max_fps 参数 '{raw}' 无效（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
-        ));
-    }
-    let fps: u32 = trimmed.parse().map_err(|_| {
-        format!(
-            "max_fps 参数 '{raw}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
-        )
-    })?;
-    validate_max_fps_u32(fps)
-}
-
-/// 唯一权威的 TOML `max_fps` 值解析与校验函数（复用 [`validate_max_fps_u32`] 与 [`parse_max_fps_str`]）。
-///
-/// 拒绝 `0`、负数、越界整数、浮点数、非法字符串及布尔/数组/表等错误类型，彻底消除静默夹紧与静默解限帧。
-pub fn parse_max_fps_toml_value(value: &toml::Value) -> Result<MaxFps, String> {
-    match value {
-        toml::Value::Integer(v) => {
-            let fps = u32::try_from(*v).map_err(|_| {
-                format!(
-                    "max_fps 值 '{v}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
-                )
-            })?;
-            validate_max_fps_u32(fps)
-        }
-        toml::Value::String(s) => parse_max_fps_str(s),
-        other => Err(format!(
-            "max_fps 值 '{other}' 类型无效（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS} 整数）"
-        )),
-    }
-}
-
-impl<'de> Deserialize<'de> for MaxFps {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = toml::Value::deserialize(deserializer)?;
-        parse_max_fps_toml_value(&raw).map_err(de::Error::custom)
-    }
-}
-
-/// 解析 CLI `--max-fps <off|60|90|120|165|N>` 参数（与 `settings.toml` 复用同一校验口径）。
-pub fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
-    parse_max_fps_str(raw).map_err(|err| format!("--max-fps: {err}"))
 }
 
 /// `settings.toml` 中 `max_fps` 字段的显式解析来源，避免按数值 60 误判合法配置与非法回退。
@@ -430,39 +272,6 @@ impl UserSettings {
     pub fn save_to_dir(&self, data_root: &Path) -> Result<(), String> {
         self.save_to_path(&data_root.join(SETTINGS_FILE_NAME))
     }
-}
-
-/// 解析 CLI `--resolution <WxH>` 参数（支持大小写 `x`/`X` 并校验物理像素范围）。
-pub fn parse_resolution_arg(raw: &str) -> Result<(u32, u32), String> {
-    let trimmed = raw.trim();
-    let Some((w_str, h_str)) = trimmed.split_once(['x', 'X']) else {
-        return Err(format!(
-            "--resolution 参数 '{raw}' 无效（应为 <W>x<H>，例如 1920x1080）"
-        ));
-    };
-    if w_str.is_empty()
-        || h_str.is_empty()
-        || !w_str.bytes().all(|b| b.is_ascii_digit())
-        || !h_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(format!(
-            "--resolution 参数 '{raw}' 无效（宽高必须为正整数）"
-        ));
-    }
-    let width: u32 = w_str
-        .parse()
-        .map_err(|e| format!("--resolution 宽度 '{w_str}' 无效: {e}"))?;
-    let height: u32 = h_str
-        .parse()
-        .map_err(|e| format!("--resolution 高度 '{h_str}' 无效: {e}"))?;
-    if !(MIN_WINDOW_WIDTH..=MAX_WINDOW_WIDTH).contains(&width)
-        || !(MIN_WINDOW_HEIGHT..=MAX_WINDOW_HEIGHT).contains(&height)
-    {
-        return Err(format!(
-            "--resolution '{raw}' 超出范围（要求宽度 {MIN_WINDOW_WIDTH}..={MAX_WINDOW_WIDTH}，高度 {MIN_WINDOW_HEIGHT}..={MAX_WINDOW_HEIGHT}）"
-        ));
-    }
-    Ok((width, height))
 }
 
 #[inline]
@@ -941,7 +750,7 @@ fn sync_framepace_limiter(
     let Some(mut framepace) = framepace else {
         return;
     };
-    let target = settings.max_fps.to_framepace_limiter();
+    let target = max_fps_to_framepace_limiter(settings.max_fps);
     if !limiter_eq(&framepace.limiter, &target) {
         framepace.limiter = target;
     } else if force_notify_proxy {
@@ -1796,11 +1605,11 @@ mod tests {
             assert!(step.label().is_ascii());
         }
         assert!(matches!(
-            MaxFps::UNLIMITED.to_framepace_limiter(),
+            max_fps_to_framepace_limiter(MaxFps::UNLIMITED),
             Limiter::Off
         ));
         assert!(limiter_eq(
-            &MaxFps::from_option(Some(90)).to_framepace_limiter(),
+            &max_fps_to_framepace_limiter(MaxFps::from_option(Some(90))),
             &Limiter::from_framerate(90.0)
         ));
 

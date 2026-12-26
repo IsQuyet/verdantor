@@ -3148,7 +3148,7 @@ mod tests {
             assert!(label.is_ascii());
             assert!(limiter_eq(
                 &app.world().resource::<FramepaceSettings>().limiter,
-                &MaxFps::from_option(expected_opt).to_framepace_limiter()
+                &crate::settings::max_fps_to_framepace_limiter(MaxFps::from_option(expected_opt))
             ));
             assert_eq!(
                 UserSettings::load_or_default(saves_dir.path()).max_fps,
