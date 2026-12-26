@@ -2875,6 +2875,7 @@ mod tests {
             data_paths: crate::data_paths::LocalDataPaths::from_root(
                 saves_dir.path().to_path_buf(),
             ),
+            needs_backup_before_save: false,
         });
 
         let mon_entity = app
@@ -3284,6 +3285,7 @@ mod tests {
             data_paths: crate::data_paths::LocalDataPaths::from_root(
                 saves_dir.path().to_path_buf(),
             ),
+            needs_backup_before_save: false,
         });
         app.update();
 
@@ -3354,6 +3356,7 @@ mod tests {
             data_paths: crate::data_paths::LocalDataPaths::from_root(
                 saves_dir.path().to_path_buf(),
             ),
+            needs_backup_before_save: false,
         });
         app.update();
 

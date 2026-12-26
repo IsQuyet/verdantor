@@ -424,13 +424,13 @@ pub fn run() -> ExitCode {
         startup_warnings.push(msg);
     }
 
-    let (disk, warnings) =
+    let loaded_settings =
         UserSettings::load_or_default_from_path_with_warnings(&data_paths.settings_path());
-    for msg in &warnings {
+    for msg in &loaded_settings.warnings {
         eprintln!("verdantor: warning: {msg}");
     }
-    startup_warnings.extend(warnings);
-    let resolved = resolve_interactive_startup(&opts, &disk);
+    startup_warnings.extend(loaded_settings.warnings);
+    let resolved = resolve_interactive_startup(&opts, &loaded_settings.settings);
     let mut cam_state = if let Some(pose) = opts.repro_pose {
         CameraState::from_pose(true, pose.pos, pose.yaw, pose.pitch)
     } else {
@@ -549,6 +549,7 @@ pub fn run() -> ExitCode {
                 persisted: Some(resolved.persisted),
                 cli_overrides: resolved.cli_overrides,
                 data_paths,
+                needs_backup_before_save: loaded_settings.had_invalid_content,
             },
             MenuPlugin,
             TitlePlugin,

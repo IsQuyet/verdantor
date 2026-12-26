@@ -15,8 +15,6 @@ pub const DEFAULT_WINDOW_HEIGHT: u32 = 900;
 
 pub const MIN_MAX_FPS: u32 = 15;
 pub const MAX_MAX_FPS: u32 = 1000;
-/// `settings.toml` 显式写入非法 `max_fps` 时的确定性安全回退上限（避免误配静默解限帧）。
-pub const SAFE_INVALID_MAX_FPS_FALLBACK: u32 = 60;
 
 /// 昼夜时间模式（`Auto` / `Dawn` / `Day` / `Sunset` / `Night`）。
 ///
@@ -123,32 +121,48 @@ impl<'de> Deserialize<'de> for RenderScale {
             }
 
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(u8::try_from(v)
+                u8::try_from(v)
                     .ok()
                     .and_then(RenderScale::from_percent_exact)
-                    .unwrap_or_default())
+                    .ok_or_else(|| {
+                        E::custom(format!(
+                            "render_scale 值 '{v}' 无效（仅支持 50、75、85 或 100）"
+                        ))
+                    })
             }
 
             fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(u8::try_from(v)
+                u8::try_from(v)
                     .ok()
                     .and_then(RenderScale::from_percent_exact)
-                    .unwrap_or_default())
+                    .ok_or_else(|| {
+                        E::custom(format!(
+                            "render_scale 值 '{v}' 无效（仅支持 50、75、85 或 100）"
+                        ))
+                    })
             }
 
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
                 if !v.is_finite() {
-                    return Ok(RenderScale::default());
+                    return Err(E::custom(format!(
+                        "render_scale 值 '{v}' 无效（仅支持 50、75、85 或 100）"
+                    )));
                 }
                 let rounded = v.round();
                 if (v - rounded).abs() > 1e-4 || !(0.0..=255.0).contains(&rounded) {
-                    return Ok(RenderScale::default());
+                    return Err(E::custom(format!(
+                        "render_scale 值 '{v}' 无效（仅支持 50、75、85 或 100）"
+                    )));
                 }
-                Ok(RenderScale::from_percent_exact(rounded as u8).unwrap_or_default())
+                RenderScale::from_percent_exact(rounded as u8).ok_or_else(|| {
+                    E::custom(format!(
+                        "render_scale 值 '{v}' 无效（仅支持 50、75、85 或 100）"
+                    ))
+                })
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(parse_render_scale_arg(v).unwrap_or_default())
+                parse_render_scale_str(v).map_err(E::custom)
             }
         }
 
@@ -156,20 +170,25 @@ impl<'de> Deserialize<'de> for RenderScale {
     }
 }
 
-/// 解析 CLI `--render-scale <50|75|85|100>` 参数（支持可选 `%` 后缀）。
-pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
+/// 唯一权威的字符串 `render_scale` 解析与校验函数（支持 `50`/`75`/`85`/`100` 及可选 `%` 后缀）。
+pub fn parse_render_scale_str(raw: &str) -> Result<RenderScale, String> {
     let trimmed = raw.trim();
     let digits = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!(
-            "--render-scale 参数 '{raw}' 无效（仅支持 50、75、85 或 100）"
+            "render_scale 参数 '{raw}' 无效（仅支持 50、75、85 或 100）"
         ));
     }
     let pct: u8 = digits
         .parse()
-        .map_err(|_| format!("--render-scale 参数 '{raw}' 超出范围（仅支持 50、75、85、100）"))?;
+        .map_err(|_| format!("render_scale 参数 '{raw}' 超出范围（仅支持 50、75、85、100）"))?;
     RenderScale::from_percent_exact(pct)
-        .ok_or_else(|| format!("--render-scale 参数 '{raw}' 无效（仅支持 50、75、85、100）"))
+        .ok_or_else(|| format!("render_scale 参数 '{raw}' 无效（仅支持 50、75、85 或 100）"))
+}
+
+/// 解析 CLI `--render-scale <50|75|85|100>` 参数（支持可选 `%` 后缀，与 `settings.toml` 复用同一校验口径）。
+pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
+    parse_render_scale_str(raw).map_err(|err| format!("--render-scale: {err}"))
 }
 
 /// 3D 抗锯齿模式（`Off` / `SMAA High` / `TAA + RCAS (0.6)` / `MSAA 2x` / `MSAA 4x`，默认 `SMAA High`）。
@@ -298,7 +317,6 @@ pub struct MaxFps(Option<u32>);
 
 impl MaxFps {
     pub const UNLIMITED: Self = Self(None);
-    pub const SAFE_INVALID_FALLBACK: Self = Self(Some(SAFE_INVALID_MAX_FPS_FALLBACK));
 
     #[inline]
     #[must_use]
@@ -410,7 +428,7 @@ pub fn parse_max_fps_str(raw: &str) -> Result<MaxFps, String> {
 
 /// 唯一权威的 TOML `max_fps` 值解析与校验函数（复用 [`validate_max_fps_u32`] 与 [`parse_max_fps_str`]）。
 ///
-/// 拒绝 `0`、负数、越界整数、浮点数、非法字符串及布尔/数组/表等错误类型，彻底消除静默夹紧与静默解限帧。
+/// 拒绝 `0`、负数、越界整数、浮点数、非法字符串及布尔/数组/表等错误类型。
 pub fn parse_max_fps_toml_value(value: &toml::Value) -> Result<MaxFps, String> {
     match value {
         toml::Value::Integer(v) => {

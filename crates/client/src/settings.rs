@@ -26,12 +26,12 @@ use crate::menu::{MenuStep, PauseMenuState};
 use renderer::camera::{CameraPostStartupSync, ClientStep, RenderScalePresenter, ViewConfig};
 pub use renderer::config::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MaxFps, RenderScale, SAFE_INVALID_MAX_FPS_FALLBACK,
-    TimeMode, parse_anti_aliasing_arg, parse_max_fps_arg, parse_max_fps_toml_value,
-    parse_render_scale_arg, parse_resolution_arg, scaled_3d_size,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MaxFps, RenderScale, TimeMode, parse_anti_aliasing_arg,
+    parse_max_fps_arg, parse_render_scale_arg, parse_resolution_arg, scaled_3d_size,
 };
 
 const SETTINGS_TMP_FILE_NAME: &str = "settings.toml.tmp";
+const SETTINGS_BAK_SUFFIX: &str = ".bak";
 
 const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const UI_SCALE_REF_LOGICAL_HEIGHT: f32 = 680.0;
@@ -66,20 +66,45 @@ pub fn max_fps_to_framepace_limiter(max_fps: MaxFps) -> Limiter {
     }
 }
 
-/// `settings.toml` 中 `max_fps` 字段的显式解析来源，避免按数值 60 误判合法配置与非法回退。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParsedMaxFpsField {
-    Omitted,
-    Valid(MaxFps),
-    InvalidFallback,
-}
-
 #[inline]
 pub(crate) fn limiter_eq(a: &Limiter, b: &Limiter) -> bool {
     match (a, b) {
         (Limiter::Auto, Limiter::Auto) | (Limiter::Off, Limiter::Off) => true,
         (Limiter::Manual(da), Limiter::Manual(db)) => da == db,
         _ => false,
+    }
+}
+
+/// `settings.toml` 加载结果：保留健康字段、收集逐键告警，并标记是否包含坏键、语法损坏或读盘错误。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedUserSettings {
+    pub settings: UserSettings,
+    pub warnings: Vec<String>,
+    pub had_invalid_content: bool,
+}
+
+fn parse_toml_field<T>(
+    table: &toml::Table,
+    key: &str,
+    default_val: T,
+    warnings: &mut Vec<String>,
+    had_invalid_content: &mut bool,
+) -> T
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let Some(raw) = table.get(key) else {
+        return default_val;
+    };
+    match raw.clone().try_into::<T>() {
+        Ok(val) => val,
+        Err(err) => {
+            *had_invalid_content = true;
+            warnings.push(format!(
+                "{SETTINGS_FILE_NAME} 中的 {key} 配置无效（{err}），已回退默认值"
+            ));
+            default_val
+        }
     }
 }
 
@@ -140,90 +165,187 @@ impl UserSettings {
         self
     }
 
-    /// 从 TOML 文本解析并返回所有配置告警；`max_fps` 与 CLI 复用同一校验口径：
-    /// 省略 `max_fps` 键沿用默认 `Unlimited`，显式写入非法值时确定性回退至安全上限 `60 FPS` 且保留其余合法字段。
+    /// 逐键隔离解析 `settings.toml` 文本并返回告警及损坏标记：
+    /// - 整份 TOML 语法损坏时整份回退默认值，记告警并标记 `had_invalid_content = true`；
+    /// - 语法合法时逐键独立反序列化与校验，单键非法仅隔离该键回退唯一默认值（`max_fps` 统一回退 `Unlimited`），其余健康字段完整保留；
+    /// - 仅在缺失 `time_mode` 时读取历史别名 `time_preset`，未知扩展键静默忽略。
     #[must_use]
-    pub fn from_toml_str_with_warnings(text: &str) -> (Self, Vec<String>) {
-        let mut warnings = Vec::new();
-        let mut table = match toml::from_str::<toml::Table>(text) {
+    pub fn from_toml_str_with_warnings(text: &str) -> LoadedUserSettings {
+        let table = match toml::from_str::<toml::Table>(text) {
             Ok(table) => table,
             Err(err) => {
-                warnings.push(format!(
-                    "解析 {SETTINGS_FILE_NAME} 失败（{err}），已回退默认设置"
-                ));
-                return (Self::default(), warnings);
+                return LoadedUserSettings {
+                    settings: Self::default(),
+                    warnings: vec![format!(
+                        "解析 {SETTINGS_FILE_NAME} 失败（{err}），已回退默认设置"
+                    )],
+                    had_invalid_content: true,
+                };
             }
         };
-        let max_fps_field = match table.remove("max_fps") {
-            None => ParsedMaxFpsField::Omitted,
-            Some(raw_max_fps) => match parse_max_fps_toml_value(&raw_max_fps) {
-                Ok(valid) => ParsedMaxFpsField::Valid(valid),
-                Err(reason) => {
-                    warnings.push(format!(
-                        "{SETTINGS_FILE_NAME} 中的 max_fps 配置无效（{reason}），已安全回退至 {SAFE_INVALID_MAX_FPS_FALLBACK} FPS"
-                    ));
-                    ParsedMaxFpsField::InvalidFallback
-                }
-            },
+
+        let defaults = Self::default();
+        let mut warnings = Vec::new();
+        let mut had_invalid_content = false;
+
+        let display_mode = parse_toml_field(
+            &table,
+            "display_mode",
+            defaults.display_mode,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let window_width = parse_toml_field(
+            &table,
+            "window_width",
+            defaults.window_width,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let window_height = parse_toml_field(
+            &table,
+            "window_height",
+            defaults.window_height,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let render_scale = parse_toml_field(
+            &table,
+            "render_scale",
+            defaults.render_scale,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let anti_aliasing = parse_toml_field(
+            &table,
+            "anti_aliasing",
+            defaults.anti_aliasing,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let vsync = parse_toml_field(
+            &table,
+            "vsync",
+            defaults.vsync,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let max_fps = parse_toml_field(
+            &table,
+            "max_fps",
+            defaults.max_fps,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let raw_sens = parse_toml_field(
+            &table,
+            "sensitivity_scale",
+            defaults.sensitivity_scale,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let sensitivity_scale = if raw_sens.is_finite() {
+            raw_sens
+        } else {
+            had_invalid_content = true;
+            warnings.push(format!(
+                "{SETTINGS_FILE_NAME} 中的 sensitivity_scale 配置无效（必须为有限数字），已回退默认值"
+            ));
+            defaults.sensitivity_scale
         };
-        let settings = match toml::Value::Table(table).try_into::<Self>() {
-            Ok(parsed) => {
-                let mut normalized = parsed.clamped();
-                match max_fps_field {
-                    ParsedMaxFpsField::Omitted => {}
-                    ParsedMaxFpsField::Valid(max_fps) => normalized.max_fps = max_fps,
-                    ParsedMaxFpsField::InvalidFallback => {
-                        normalized.max_fps = MaxFps::SAFE_INVALID_FALLBACK;
-                    }
-                }
-                normalized
-            }
-            Err(err) => {
-                warnings.push(format!(
-                    "解析 {SETTINGS_FILE_NAME} 字段失败（{err}），已回退默认设置"
-                ));
-                let mut fallback = Self::default();
-                if matches!(max_fps_field, ParsedMaxFpsField::InvalidFallback) {
-                    fallback.max_fps = MaxFps::SAFE_INVALID_FALLBACK;
-                }
-                fallback
-            }
+        let lod_max = parse_toml_field(
+            &table,
+            "lod_max",
+            defaults.lod_max,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let lod_quality = parse_toml_field(
+            &table,
+            "lod_quality",
+            defaults.lod_quality,
+            &mut warnings,
+            &mut had_invalid_content,
+        );
+        let time_mode = if table.contains_key("time_mode") {
+            parse_toml_field(
+                &table,
+                "time_mode",
+                defaults.time_mode,
+                &mut warnings,
+                &mut had_invalid_content,
+            )
+        } else if table.contains_key("time_preset") {
+            parse_toml_field(
+                &table,
+                "time_preset",
+                defaults.time_mode,
+                &mut warnings,
+                &mut had_invalid_content,
+            )
+        } else {
+            defaults.time_mode
         };
-        (settings, warnings)
+
+        let settings = Self {
+            display_mode,
+            window_width,
+            window_height,
+            render_scale,
+            anti_aliasing,
+            vsync,
+            max_fps,
+            sensitivity_scale,
+            lod_max,
+            lod_quality,
+            time_mode,
+        }
+        .clamped();
+
+        LoadedUserSettings {
+            settings,
+            warnings,
+            had_invalid_content,
+        }
     }
 
-    /// 从 TOML 文本解析；若存在非法 `max_fps` 或格式损坏则记录明确告警并安全回退且永不 panic。
+    /// 从 TOML 文本解析；若存在非法字段或格式损坏则记录明确告警并安全回退且永不 panic。
     #[cfg(test)]
     #[must_use]
     pub fn from_toml_str_or_default(text: &str) -> Self {
-        let (settings, warnings) = Self::from_toml_str_with_warnings(text);
-        for msg in &warnings {
+        let loaded = Self::from_toml_str_with_warnings(text);
+        for msg in &loaded.warnings {
             warn!("{msg}");
             eprintln!("verdantor: warning: {msg}");
         }
-        settings
+        loaded.settings
     }
 
-    /// 从指定 `settings.toml` 文件路径读取设置并返回告警列表（文件缺失视为首次启动，不产生告警）。
+    /// 从指定 `settings.toml` 文件路径读取设置并返回告警列表及损坏标记（文件缺失视为首次启动，不产生告警）。
     #[must_use]
-    pub fn load_or_default_from_path_with_warnings(path: &Path) -> (Self, Vec<String>) {
+    pub fn load_or_default_from_path_with_warnings(path: &Path) -> LoadedUserSettings {
         match fs::read_to_string(path) {
             Ok(text) => Self::from_toml_str_with_warnings(&text),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (Self::default(), Vec::new()),
-            Err(err) => (
-                Self::default(),
-                vec![format!(
+            Err(err) if err.kind() == io::ErrorKind::NotFound => LoadedUserSettings {
+                settings: Self::default(),
+                warnings: Vec::new(),
+                had_invalid_content: false,
+            },
+            Err(err) => LoadedUserSettings {
+                settings: Self::default(),
+                warnings: vec![format!(
                     "读取 '{}' 失败（{err}），已回退默认设置",
                     path.display()
                 )],
-            ),
+                had_invalid_content: true,
+            },
         }
     }
 
-    /// 从 `<data_root>/settings.toml` 读取设置并返回告警列表（文件缺失视为首次启动，不产生告警）。
+    /// 从 `<data_root>/settings.toml` 读取设置并返回告警列表及损坏标记（文件缺失视为首次启动，不产生告警）。
     #[cfg(test)]
     #[must_use]
-    pub fn load_or_default_with_warnings(data_root: &Path) -> (Self, Vec<String>) {
+    pub fn load_or_default_with_warnings(data_root: &Path) -> LoadedUserSettings {
         Self::load_or_default_from_path_with_warnings(&data_root.join(SETTINGS_FILE_NAME))
     }
 
@@ -231,12 +353,12 @@ impl UserSettings {
     #[cfg(test)]
     #[must_use]
     pub fn load_or_default(data_root: &Path) -> Self {
-        let (settings, warnings) = Self::load_or_default_with_warnings(data_root);
-        for msg in &warnings {
+        let loaded = Self::load_or_default_with_warnings(data_root);
+        for msg in &loaded.warnings {
             warn!("{msg}");
             eprintln!("verdantor: warning: {msg}");
         }
-        settings
+        loaded.settings
     }
 
     /// 原子写入指定 `settings.toml` 文件路径（必要时自动创建父目录）。
@@ -415,6 +537,7 @@ pub(crate) struct SettingsState {
     pending_graphics_intents: Vec<GraphicsSettingIntent>,
     pub(crate) data_paths: LocalDataPaths,
     pub(crate) startup_applied: bool,
+    needs_backup_before_save: bool,
     pending_windowed_restore: Option<((u32, u32), u8)>,
     last_observed_windowed_phys: Option<(u32, u32)>,
     pending_resize_save_deadline: Option<Duration>,
@@ -430,6 +553,7 @@ impl SettingsState {
             pending_graphics_intents: Vec::new(),
             data_paths,
             startup_applied: false,
+            needs_backup_before_save: false,
             pending_windowed_restore: None,
             last_observed_windowed_phys: None,
             pending_resize_save_deadline: None,
@@ -449,6 +573,7 @@ impl SettingsState {
             pending_graphics_intents: Vec::new(),
             data_paths,
             startup_applied: false,
+            needs_backup_before_save: false,
             pending_windowed_restore: None,
             last_observed_windowed_phys: None,
             pending_resize_save_deadline: None,
@@ -471,7 +596,33 @@ impl SettingsState {
         self.cli_overrides.lod_quality = false;
     }
 
-    pub(crate) fn save_quietly(&self) {
+    /// 显式用户设置变更落盘：若加载时曾检出坏键或语法损坏，先将原文件按原字节完整备份为
+    /// `settings.toml.bak`，备份成功后原子写回干净配置并清除备份标记；备份失败则不覆写原件。
+    pub(crate) fn save_explicit_user_change(&mut self) {
+        let path = self.data_paths.settings_path();
+        if self.needs_backup_before_save
+            && let Err(err) = backup_settings_file(&path)
+        {
+            eprintln!("verdantor: {err}");
+            warn!("{err}");
+            return;
+        }
+        match self.persisted.save_to_path(&path) {
+            Ok(()) => {
+                self.needs_backup_before_save = false;
+            }
+            Err(err) => {
+                eprintln!("verdantor: {err}");
+                warn!("{err}");
+            }
+        }
+    }
+
+    /// 窗口尺寸防抖/退出自动回写：若加载时源文件受损，绝不静默覆写用户原始 `settings.toml`。
+    pub(crate) fn save_auto_window_resize(&self) {
+        if self.needs_backup_before_save {
+            return;
+        }
         if let Err(err) = self
             .persisted
             .save_to_path(&self.data_paths.settings_path())
@@ -535,7 +686,7 @@ impl SettingsState {
             self.persisted.time_mode = tm;
         }
         self.pending_resize_save_deadline = None;
-        self.save_quietly();
+        self.save_explicit_user_change();
     }
 }
 
@@ -572,7 +723,7 @@ pub(crate) fn apply_display_mode_toggle(
                 state.pending_windowed_restore = None;
                 state.last_observed_windowed_phys = Some(remembered);
                 state.pending_resize_save_deadline = None;
-                state.save_quietly();
+                state.save_explicit_user_change();
             }
         }
         DisplayMode::Borderless => {
@@ -596,7 +747,7 @@ pub(crate) fn apply_display_mode_toggle(
                 state.pending_windowed_restore = Some(((w, h), 3));
                 state.last_observed_windowed_phys = Some((w, h));
                 state.pending_resize_save_deadline = None;
-                state.save_quietly();
+                state.save_explicit_user_change();
             }
         }
     }
@@ -608,6 +759,7 @@ pub struct SettingsPlugin {
     pub persisted: Option<UserSettings>,
     pub cli_overrides: CliOverrideFlags,
     pub data_paths: LocalDataPaths,
+    pub needs_backup_before_save: bool,
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -671,7 +823,7 @@ fn order_framepace_readers_after_settings_intents(world: &mut World) {
 
 impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
-        let state = match &self.persisted {
+        let mut state = match &self.persisted {
             Some(persisted) => SettingsState::with_cli_isolation(
                 self.initial.clone(),
                 persisted.clone(),
@@ -680,6 +832,7 @@ impl Plugin for SettingsPlugin {
             ),
             None => SettingsState::new(self.initial.clone(), self.data_paths.clone()),
         };
+        state.needs_backup_before_save = self.needs_backup_before_save;
         app.insert_resource(state)
             .add_systems(
                 PostStartup,
@@ -820,7 +973,7 @@ fn apply_graphics_setting_intents(
     if has_intents {
         settings.sync_window_snapshot(primary.single().ok());
         settings.pending_resize_save_deadline = None;
-        settings.save_quietly();
+        settings.save_explicit_user_change();
     }
 }
 
@@ -944,7 +1097,7 @@ fn track_windowed_resize(
         && now >= deadline
     {
         settings.pending_resize_save_deadline = None;
-        settings.save_quietly();
+        settings.save_auto_window_resize();
     }
 }
 
@@ -998,8 +1151,66 @@ fn save_pending_settings_on_exit(
         }
     }
     if dirty {
-        settings.save_quietly();
+        settings.save_auto_window_resize();
     }
+}
+
+fn backup_settings_file(path: &Path) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(SETTINGS_FILE_NAME);
+    let bak_name = format!("{file_name}{SETTINGS_BAK_SUFFIX}");
+    let bak_tmp_name = format!("{bak_name}.tmp");
+    let bak_path = dir.join(&bak_name);
+
+    let src_meta = fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "Failed to inspect original settings '{}' before backup: {e}",
+            path.display()
+        )
+    })?;
+    if src_meta.file_type().is_symlink() || src_meta.is_dir() {
+        return Err(format!(
+            "Refusing to back up non-regular settings path '{}'",
+            path.display()
+        ));
+    }
+
+    match fs::symlink_metadata(&bak_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(format!(
+                    "Refusing to overwrite non-regular backup target '{}'",
+                    bak_path.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "Failed to inspect backup target '{}': {err}",
+                bak_path.display()
+            ));
+        }
+    }
+
+    let raw_bytes = fs::read(path).map_err(|e| {
+        format!(
+            "Failed to read original settings '{}' for backup: {e}",
+            path.display()
+        )
+    })?;
+    write_atomic_file(dir, &bak_tmp_name, &bak_name, &raw_bytes).map_err(|e| {
+        format!(
+            "Failed to write settings backup '{}': {e}",
+            bak_path.display()
+        )
+    })
 }
 
 fn write_atomic_file(dir: &Path, tmp_name: &str, dst_name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -1128,15 +1339,17 @@ mod tests {
 
         // 旧版 settings.toml 残留 menu_bg_mode 键时必须静默忽略且不产生告警，保留其余字段。
         for legacy_bg in ["eco_off", "live_30_fps"] {
-            let (parsed, warnings) = UserSettings::from_toml_str_with_warnings(&format!(
+            let loaded = UserSettings::from_toml_str_with_warnings(&format!(
                 "display_mode = \"windowed\"\nrender_scale = 75\nmenu_bg_mode = \"{legacy_bg}\"\n"
             ));
+            assert!(!loaded.had_invalid_content);
             assert!(
-                warnings.is_empty(),
-                "legacy menu_bg_mode = {legacy_bg} must not emit warnings: {warnings:?}"
+                loaded.warnings.is_empty(),
+                "legacy menu_bg_mode = {legacy_bg} must not emit warnings: {:?}",
+                loaded.warnings
             );
-            assert_eq!(parsed.display_mode, DisplayMode::Windowed);
-            assert_eq!(parsed.render_scale, RenderScale::Scale75);
+            assert_eq!(loaded.settings.display_mode, DisplayMode::Windowed);
+            assert_eq!(loaded.settings.render_scale, RenderScale::Scale75);
         }
 
         // 向后兼容旧 settings.toml 中的 `time_preset = "day"` / `"night"`。
@@ -1360,6 +1573,7 @@ mod tests {
             persisted: None,
             cli_overrides: CliOverrideFlags::default(),
             data_paths: LocalDataPaths::from_root(dir.0.clone()),
+            needs_backup_before_save: false,
         });
 
         let mut win_res = WindowResolution::new(1280, 720);
@@ -1502,6 +1716,7 @@ mod tests {
             persisted: None,
             cli_overrides: CliOverrideFlags::default(),
             data_paths: LocalDataPaths::from_root(dir.0.clone()),
+            needs_backup_before_save: false,
         });
 
         let monitor_entity = app
@@ -1567,12 +1782,12 @@ mod tests {
             MaxFps::UNLIMITED
         );
 
-        let (off_parsed, off_warnings) =
-            UserSettings::from_toml_str_with_warnings("max_fps = \"off\"\n");
-        assert_eq!(off_parsed.max_fps, MaxFps::UNLIMITED);
-        assert!(off_warnings.is_empty());
+        let off_loaded = UserSettings::from_toml_str_with_warnings("max_fps = \"off\"\n");
+        assert_eq!(off_loaded.settings.max_fps, MaxFps::UNLIMITED);
+        assert!(!off_loaded.had_invalid_content);
+        assert!(off_loaded.warnings.is_empty());
 
-        // 非法 max_fps 必须与 CLI 统一拒绝并确定性回退至安全上限 60 FPS（绝不静默解限帧或静默夹紧）。
+        // 非法 max_fps 必须与 CLI 统一拒绝，在 settings.toml 中统一回退唯一默认值 Unlimited 并记告警。
         for raw_toml in [
             "max_fps = 0\n",
             "max_fps = -60\n",
@@ -1584,15 +1799,15 @@ mod tests {
             "max_fps = true\n",
             "max_fps = [60]\n",
         ] {
-            let (parsed, warnings) = UserSettings::from_toml_str_with_warnings(raw_toml);
+            let loaded = UserSettings::from_toml_str_with_warnings(raw_toml);
             assert_eq!(
-                parsed.max_fps,
-                MaxFps::SAFE_INVALID_FALLBACK,
-                "invalid {raw_toml:?} must fall back to 60 FPS instead of silently uncapping/clamping"
+                loaded.settings.max_fps,
+                MaxFps::UNLIMITED,
+                "invalid {raw_toml:?} must fall back to unique default Unlimited"
             );
-            assert_ne!(parsed.max_fps, MaxFps::UNLIMITED);
+            assert!(loaded.had_invalid_content);
             assert!(
-                !warnings.is_empty(),
+                !loaded.warnings.is_empty(),
                 "invalid {raw_toml:?} must emit explicit warning"
             );
         }
@@ -1636,6 +1851,7 @@ mod tests {
                 ..CliOverrideFlags::default()
             },
             data_paths: LocalDataPaths::from_root(dir.0.clone()),
+            needs_backup_before_save: false,
         });
         app.update();
 
@@ -1646,7 +1862,7 @@ mod tests {
         // 触发无关落盘后，磁盘上的 max_fps 仍保留 90。
         app.world_mut()
             .resource_mut::<SettingsState>()
-            .save_quietly();
+            .save_explicit_user_change();
         assert_eq!(
             UserSettings::load_or_default(&dir.0).max_fps,
             MaxFps::from_option(Some(90))
@@ -1739,6 +1955,7 @@ mod tests {
             persisted: None,
             cli_overrides: CliOverrideFlags::default(),
             data_paths: LocalDataPaths::from_root(dir.0.clone()),
+            needs_backup_before_save: false,
         });
         app.add_plugins(FramepacePlugin);
         app.add_systems(
@@ -1873,14 +2090,15 @@ mod tests {
     }
 
     #[test]
-    fn max_fps_unified_validation_across_settings_toml_and_cli_never_silently_uncaps() {
+    fn max_fps_unified_validation_across_settings_toml_and_cli_uses_unique_unlimited_default() {
         // 1. 省略 max_fps 键保持默认 Unlimited 且无告警（向后兼容旧 settings.toml）。
-        let (omitted, omitted_warnings) =
+        let omitted =
             UserSettings::from_toml_str_with_warnings("vsync = false\nwindow_width = 1920\n");
-        assert_eq!(omitted.max_fps, MaxFps::UNLIMITED);
-        assert!(!omitted.vsync);
-        assert_eq!(omitted.window_width, 1920);
-        assert!(omitted_warnings.is_empty());
+        assert_eq!(omitted.settings.max_fps, MaxFps::UNLIMITED);
+        assert!(!omitted.settings.vsync);
+        assert_eq!(omitted.settings.window_width, 1920);
+        assert!(!omitted.had_invalid_content);
+        assert!(omitted.warnings.is_empty());
 
         // 2. 所有合法值在 CLI 与 settings.toml 解析结果完全一致且无告警。
         for (cli_raw, toml_literal, expected) in [
@@ -1900,20 +2118,22 @@ mod tests {
             let cli_val = parse_max_fps_arg(cli_raw).expect("CLI should accept valid max_fps");
             assert_eq!(cli_val, expected);
             let toml_text = format!("max_fps = {toml_literal}\nvsync = false\n");
-            let (cfg, warnings) = UserSettings::from_toml_str_with_warnings(&toml_text);
-            assert_eq!(cfg.max_fps, cli_val);
-            assert!(!cfg.vsync);
+            let loaded = UserSettings::from_toml_str_with_warnings(&toml_text);
+            assert_eq!(loaded.settings.max_fps, cli_val);
+            assert!(!loaded.settings.vsync);
+            assert!(!loaded.had_invalid_content);
             assert!(
-                warnings.is_empty(),
-                "valid {toml_literal} must not warn: {warnings:?}"
+                loaded.warnings.is_empty(),
+                "valid {toml_literal} must not warn: {:?}",
+                loaded.warnings
             );
             let strict: UserSettings =
                 toml::from_str(&toml_text).expect("strict serde deserialize must accept valid");
             assert_eq!(strict.max_fps, cli_val);
         }
 
-        // 3. 所有非法值在 CLI 与直接 serde 反序列化均被拒绝；settings.toml 加载则确定性回退 60 FPS、
-        //    发出明确告警，且不得抹掉同文件内其余合法配置项。
+        // 3. 所有非法值在 CLI 与直接 serde 反序列化均被拒绝；settings.toml 加载则仅隔离 max_fps 回退唯一默认
+        //    Unlimited、发出明确告警、标记 had_invalid_content，且完整保留同文件内其余健康配置项。
         for (cli_raw, toml_literal) in [
             ("0", "0"),
             ("-1", "-1"),
@@ -1948,70 +2168,367 @@ mod tests {
                 toml::from_str::<UserSettings>(&toml_text).is_err(),
                 "strict UserSettings deserialize must reject invalid max_fps = {toml_literal}"
             );
-            let (cfg, warnings) = UserSettings::from_toml_str_with_warnings(&toml_text);
+            let loaded = UserSettings::from_toml_str_with_warnings(&toml_text);
             assert_eq!(
-                cfg.max_fps,
-                MaxFps::SAFE_INVALID_FALLBACK,
-                "settings.toml max_fps = {toml_literal} must fall back to 60 FPS, never Unlimited"
+                loaded.settings.max_fps,
+                MaxFps::UNLIMITED,
+                "settings.toml max_fps = {toml_literal} must fall back to unique default Unlimited"
             );
+            assert_eq!(loaded.settings.display_mode, DisplayMode::Windowed);
+            assert_eq!(loaded.settings.window_width, 1920);
+            assert_eq!(loaded.settings.render_scale, RenderScale::Scale75);
+            assert!(!loaded.settings.vsync);
+            assert!(loaded.had_invalid_content);
             assert_eq!(
-                cfg.max_fps,
-                MaxFps::from_option(Some(SAFE_INVALID_MAX_FPS_FALLBACK))
-            );
-            assert_eq!(cfg.display_mode, DisplayMode::Windowed);
-            assert_eq!(cfg.window_width, 1920);
-            assert_eq!(cfg.render_scale, RenderScale::Scale75);
-            assert!(!cfg.vsync);
-            assert_eq!(
-                warnings.len(),
+                loaded.warnings.len(),
                 1,
-                "invalid max_fps = {toml_literal} should emit exactly one warning: {warnings:?}"
+                "invalid max_fps = {toml_literal} should emit exactly one warning: {:?}",
+                loaded.warnings
             );
             assert!(
-                warnings[0].contains("max_fps") && warnings[0].contains("60 FPS"),
-                "warning should explain max_fps fallback: {}",
-                warnings[0]
+                loaded.warnings[0].contains("max_fps"),
+                "warning should mention max_fps: {}",
+                loaded.warnings[0]
             );
         }
 
-        // 4. 磁盘文件加载路径同样触发确定性回退与告警，且缺失文件不告警。
+        // 4. 磁盘文件加载路径同样触发确定性回退、告警与损坏标记，且缺失文件不告警不标记损坏。
         let dir = TempSettingsDir::new("max_fps_invalid_disk");
-        let (missing_cfg, missing_warnings) = UserSettings::load_or_default_with_warnings(&dir.0);
-        assert_eq!(missing_cfg.max_fps, MaxFps::UNLIMITED);
-        assert!(missing_warnings.is_empty());
+        let missing = UserSettings::load_or_default_with_warnings(&dir.0);
+        assert_eq!(missing.settings.max_fps, MaxFps::UNLIMITED);
+        assert!(!missing.had_invalid_content);
+        assert!(missing.warnings.is_empty());
 
         fs::write(
             dir.0.join(SETTINGS_FILE_NAME),
             "vsync = false\nmax_fps = 59.94\n",
         )
         .unwrap();
-        let (disk_cfg, disk_warnings) = UserSettings::load_or_default_with_warnings(&dir.0);
-        assert_eq!(disk_cfg.max_fps, MaxFps::SAFE_INVALID_FALLBACK);
-        assert!(!disk_cfg.vsync);
-        assert_eq!(disk_warnings.len(), 1);
+        let disk = UserSettings::load_or_default_with_warnings(&dir.0);
+        assert_eq!(disk.settings.max_fps, MaxFps::UNLIMITED);
+        assert!(!disk.settings.vsync);
+        assert!(disk.had_invalid_content);
+        assert_eq!(disk.warnings.len(), 1);
     }
 
     #[test]
-    fn valid_max_fps_60_and_90_behave_identically_when_unrelated_toml_field_fails() {
-        // 无关字段解析失败触发整体回退时，合法 max_fps = 60 与合法 max_fps = 90 必须表现完全一致，
-        // 不得因 60 恰好等于 SAFE_INVALID_MAX_FPS_FALLBACK 而走入非法回退分支。
-        let (cfg_60, warn_60) = UserSettings::from_toml_str_with_warnings(
+    fn per_key_isolation_preserves_healthy_fields_and_handles_aliases_and_unknown_keys() {
+        let healthy_template = "\
+display_mode = \"windowed\"
+window_width = 1920
+window_height = 1080
+render_scale = 75
+anti_aliasing = \"taa\"
+vsync = false
+max_fps = 90
+sensitivity_scale = 1.75
+lod_max = 3
+lod_quality = \"high\"
+time_mode = \"sunset\"
+";
+        let expected_healthy = UserSettings {
+            display_mode: DisplayMode::Windowed,
+            window_width: 1920,
+            window_height: 1080,
+            render_scale: RenderScale::Scale75,
+            anti_aliasing: AntiAliasing::Taa,
+            vsync: false,
+            max_fps: MaxFps::from_option(Some(90)),
+            sensitivity_scale: 1.75,
+            lod_max: 3,
+            lod_quality: LodQuality::High,
+            time_mode: TimeMode::Sunset,
+        };
+        let baseline = UserSettings::from_toml_str_with_warnings(healthy_template);
+        assert_eq!(baseline.settings, expected_healthy);
+        assert!(!baseline.had_invalid_content);
+        assert!(baseline.warnings.is_empty());
+
+        // 单键坏值绝不连坐重置其余健康字段，且准确回退唯一默认值并标记告警。
+        type FieldCheck = (&'static str, &'static str, fn(&UserSettings));
+        let bad_cases: [FieldCheck; 11] = [
+            ("display_mode", "display_mode = \"fullscreen\"", |s| {
+                assert_eq!(s.display_mode, UserSettings::default().display_mode)
+            }),
+            ("window_width", "window_width = \"wide\"", |s| {
+                assert_eq!(s.window_width, UserSettings::default().window_width)
+            }),
+            ("window_height", "window_height = -1", |s| {
+                assert_eq!(s.window_height, UserSettings::default().window_height)
+            }),
+            ("render_scale", "render_scale = 99", |s| {
+                assert_eq!(s.render_scale, UserSettings::default().render_scale)
+            }),
+            ("anti_aliasing", "anti_aliasing = \"8x\"", |s| {
+                assert_eq!(s.anti_aliasing, UserSettings::default().anti_aliasing)
+            }),
+            ("vsync", "vsync = \"yes\"", |s| {
+                assert_eq!(s.vsync, UserSettings::default().vsync)
+            }),
+            ("max_fps", "max_fps = \"abc\"", |s| {
+                assert_eq!(s.max_fps, MaxFps::UNLIMITED)
+            }),
+            ("sensitivity_scale", "sensitivity_scale = nan", |s| {
+                assert_eq!(
+                    s.sensitivity_scale,
+                    UserSettings::default().sensitivity_scale
+                )
+            }),
+            ("lod_max", "lod_max = \"far\"", |s| {
+                assert_eq!(s.lod_max, UserSettings::default().lod_max)
+            }),
+            ("lod_quality", "lod_quality = \"ultra\"", |s| {
+                assert_eq!(s.lod_quality, UserSettings::default().lod_quality)
+            }),
+            ("time_mode", "time_mode = \"noon\"", |s| {
+                assert_eq!(s.time_mode, UserSettings::default().time_mode)
+            }),
+        ];
+
+        for (key, bad_line, check_fallback) in &bad_cases {
+            let mut lines = Vec::new();
+            for line in healthy_template.lines() {
+                if line.starts_with(&format!("{key} =")) {
+                    lines.push((*bad_line).to_owned());
+                } else {
+                    lines.push(line.to_owned());
+                }
+            }
+            let text = lines.join("\n");
+            let loaded = UserSettings::from_toml_str_with_warnings(&text);
+            assert!(
+                loaded.had_invalid_content,
+                "{key} invalid value must set had_invalid_content"
+            );
+            assert_eq!(
+                loaded.warnings.len(),
+                1,
+                "{key} invalid value should emit 1 warning: {:?}",
+                loaded.warnings
+            );
+            assert!(
+                loaded.warnings[0].contains(key),
+                "warning for {key} should name the key: {}",
+                loaded.warnings[0]
+            );
+            check_fallback(&loaded.settings);
+            // 校验其余所有健康字段完整保留。
+            if *key != "display_mode" {
+                assert_eq!(loaded.settings.display_mode, expected_healthy.display_mode);
+            }
+            if *key != "window_width" {
+                assert_eq!(loaded.settings.window_width, expected_healthy.window_width);
+            }
+            if *key != "window_height" {
+                assert_eq!(
+                    loaded.settings.window_height,
+                    expected_healthy.window_height
+                );
+            }
+            if *key != "render_scale" {
+                assert_eq!(loaded.settings.render_scale, expected_healthy.render_scale);
+            }
+            if *key != "anti_aliasing" {
+                assert_eq!(
+                    loaded.settings.anti_aliasing,
+                    expected_healthy.anti_aliasing
+                );
+            }
+            if *key != "vsync" {
+                assert_eq!(loaded.settings.vsync, expected_healthy.vsync);
+            }
+            if *key != "max_fps" {
+                assert_eq!(loaded.settings.max_fps, expected_healthy.max_fps);
+            }
+            if *key != "sensitivity_scale" {
+                assert_eq!(
+                    loaded.settings.sensitivity_scale,
+                    expected_healthy.sensitivity_scale
+                );
+            }
+            if *key != "lod_max" {
+                assert_eq!(loaded.settings.lod_max, expected_healthy.lod_max);
+            }
+            if *key != "lod_quality" {
+                assert_eq!(loaded.settings.lod_quality, expected_healthy.lod_quality);
+            }
+            if *key != "time_mode" {
+                assert_eq!(loaded.settings.time_mode, expected_healthy.time_mode);
+            }
+        }
+
+        // 无关字段失败时，合法 max_fps = 60 与 90 均完整保留。
+        let loaded_60 = UserSettings::from_toml_str_with_warnings(
             "max_fps = 60\ndisplay_mode = \"invalid_mode\"\n",
         );
-        let (cfg_90, warn_90) = UserSettings::from_toml_str_with_warnings(
+        let loaded_90 = UserSettings::from_toml_str_with_warnings(
             "max_fps = 90\ndisplay_mode = \"invalid_mode\"\n",
         );
-        assert_eq!(cfg_60, UserSettings::default());
-        assert_eq!(cfg_90, UserSettings::default());
-        assert_eq!(cfg_60.max_fps, cfg_90.max_fps);
-        assert_eq!(warn_60.len(), 1);
-        assert_eq!(warn_90.len(), 1);
+        assert_eq!(loaded_60.settings.max_fps, MaxFps::from_option(Some(60)));
+        assert_eq!(loaded_90.settings.max_fps, MaxFps::from_option(Some(90)));
+        assert_eq!(loaded_60.settings.display_mode, DisplayMode::Borderless);
+        assert!(loaded_60.had_invalid_content);
+        assert_eq!(loaded_60.warnings.len(), 1);
 
-        // 仅当 max_fps 本身非法时，即使无关字段同时损坏也仍保留安全回退 60 FPS 并输出两条告警。
-        let (cfg_bad, warn_bad) = UserSettings::from_toml_str_with_warnings(
-            "max_fps = \"bad\"\ndisplay_mode = \"invalid_mode\"\n",
+        // 两个字段同时损坏时各自独立隔离并输出两条告警。
+        let both_bad = UserSettings::from_toml_str_with_warnings(
+            "max_fps = \"bad\"\ndisplay_mode = \"invalid_mode\"\nvsync = false\n",
         );
-        assert_eq!(cfg_bad.max_fps, MaxFps::SAFE_INVALID_FALLBACK);
-        assert_eq!(warn_bad.len(), 2);
+        assert_eq!(both_bad.settings.max_fps, MaxFps::UNLIMITED);
+        assert_eq!(both_bad.settings.display_mode, DisplayMode::Borderless);
+        assert!(!both_bad.settings.vsync);
+        assert!(both_bad.had_invalid_content);
+        assert_eq!(both_bad.warnings.len(), 2);
+
+        // 兼容 time_preset 别名：time_mode 合法存在时以 time_mode 为准，仅缺失 time_mode 时读 time_preset。
+        let both_time = UserSettings::from_toml_str_with_warnings(
+            "time_mode = \"day\"\ntime_preset = \"night\"\n",
+        );
+        assert_eq!(both_time.settings.time_mode, TimeMode::Day);
+        assert!(!both_time.had_invalid_content);
+        assert!(both_time.warnings.is_empty());
+
+        let only_preset = UserSettings::from_toml_str_with_warnings("time_preset = \"night\"\n");
+        assert_eq!(only_preset.settings.time_mode, TimeMode::Night);
+        assert!(!only_preset.had_invalid_content);
+        assert!(only_preset.warnings.is_empty());
+
+        let bad_preset = UserSettings::from_toml_str_with_warnings("time_preset = \"noon\"\n");
+        assert_eq!(bad_preset.settings.time_mode, TimeMode::Auto);
+        assert!(bad_preset.had_invalid_content);
+        assert_eq!(bad_preset.warnings.len(), 1);
+        assert!(bad_preset.warnings[0].contains("time_preset"));
+
+        // 未知扩展键静默忽略且不触发告警或损坏标记。
+        let extra = UserSettings::from_toml_str_with_warnings(
+            "vsync = false\nfuture_toggle = true\nfuture_nested = { a = 1 }\n",
+        );
+        assert!(!extra.settings.vsync);
+        assert!(!extra.had_invalid_content);
+        assert!(extra.warnings.is_empty());
+    }
+
+    #[test]
+    fn damaged_settings_file_resists_auto_resize_and_creates_exact_bak_once_on_explicit_save() {
+        let dir = TempSettingsDir::new("bak_protection");
+        let settings_path = dir.0.join(SETTINGS_FILE_NAME);
+        let bak_path = dir.0.join("settings.toml.bak");
+
+        // 1. 整文件 TOML 语法损坏：保留用户手写注释与原字节，不被窗口 resize / 退出自动覆写。
+        let raw_syntax_damaged =
+            b"# User custom header comment\r\n# Second comment\r\ndisplay_mode = [broken\r\n";
+        fs::write(&settings_path, raw_syntax_damaged).unwrap();
+        let loaded = UserSettings::load_or_default_from_path_with_warnings(&settings_path);
+        assert_eq!(loaded.settings, UserSettings::default());
+        assert!(loaded.had_invalid_content);
+        assert_eq!(loaded.warnings.len(), 1);
+
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.add_plugins(SettingsPlugin {
+            initial: loaded.settings.clone(),
+            persisted: Some(loaded.settings),
+            cli_overrides: CliOverrideFlags::default(),
+            data_paths: LocalDataPaths::from_root(dir.0.clone()),
+            needs_backup_before_save: loaded.had_invalid_content,
+        });
+        let win_entity = app
+            .world_mut()
+            .spawn((
+                PrimaryWindow,
+                Window {
+                    mode: WindowMode::Windowed,
+                    resolution: WindowResolution::new(1600, 900),
+                    ..default()
+                },
+            ))
+            .id();
+        app.update();
+
+        // 模拟窗口尺寸变更并触发 AppExit 自动回写：原文件必须一字节不变且尚未生成 .bak。
+        {
+            let mut win = app.world_mut().entity_mut(win_entity);
+            let mut win = win.get_mut::<Window>().unwrap();
+            win.resolution.set_physical_resolution(1280, 720);
+        }
+        app.update();
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert_eq!(fs::read(&settings_path).unwrap(), raw_syntax_damaged);
+        assert!(!bak_path.exists());
+
+        // 2. 用户显式修改设置：先逐字节生成 settings.toml.bak，再写出干净 settings.toml。
+        app.world_mut()
+            .resource_mut::<SettingsState>()
+            .submit_graphics_intent(GraphicsSettingIntent::CycleMaxFps);
+        app.update();
+        assert!(bak_path.exists());
+        assert_eq!(fs::read(&bak_path).unwrap(), raw_syntax_damaged);
+        let after_first_save = UserSettings::load_or_default_with_warnings(&dir.0);
+        assert!(!after_first_save.had_invalid_content);
+        assert_eq!(
+            after_first_save.settings.max_fps,
+            MaxFps::from_option(Some(60))
+        );
+
+        // 3. 第二次显式保存（60 -> 90）必须更新 settings.toml 但不得覆盖已保留的 settings.toml.bak。
+        app.world_mut()
+            .resource_mut::<SettingsState>()
+            .submit_graphics_intent(GraphicsSettingIntent::CycleMaxFps);
+        app.update();
+        assert_eq!(fs::read(&bak_path).unwrap(), raw_syntax_damaged);
+        let after_second_save = UserSettings::load_or_default_with_warnings(&dir.0);
+        assert_eq!(
+            after_second_save.settings.max_fps,
+            MaxFps::from_option(Some(90))
+        );
+
+        // 4. 非 UTF-8 受损文件加载时同样标记 had_invalid_content，并在显式保存时逐字节备份。
+        let non_utf8_dir = TempSettingsDir::new("bak_non_utf8");
+        let non_utf8_path = non_utf8_dir.0.join(SETTINGS_FILE_NAME);
+        let non_utf8_bak = non_utf8_dir.0.join("settings.toml.bak");
+        let raw_non_utf8 = b"# raw bytes\n\xff\xfe\xfd";
+        fs::write(&non_utf8_path, raw_non_utf8).unwrap();
+        let non_utf8_loaded = UserSettings::load_or_default_from_path_with_warnings(&non_utf8_path);
+        assert!(non_utf8_loaded.had_invalid_content);
+        let mut non_utf8_state = SettingsState::new(
+            non_utf8_loaded.settings,
+            LocalDataPaths::from_root(non_utf8_dir.0.clone()),
+        );
+        non_utf8_state.needs_backup_before_save = non_utf8_loaded.had_invalid_content;
+        non_utf8_state.save_auto_window_resize();
+        assert_eq!(fs::read(&non_utf8_path).unwrap(), raw_non_utf8);
+        assert!(!non_utf8_bak.exists());
+        non_utf8_state.save_explicit_user_change();
+        assert_eq!(fs::read(&non_utf8_bak).unwrap(), raw_non_utf8);
+        assert!(
+            !UserSettings::load_or_default_from_path_with_warnings(&non_utf8_path)
+                .had_invalid_content
+        );
+
+        // 5. 若备份目标为目录（备份失败）或原件在保存前已被删除不可读，则绝不覆写原件。
+        let fail_dir = TempSettingsDir::new("bak_fail_dir");
+        let fail_settings = fail_dir.0.join(SETTINGS_FILE_NAME);
+        let fail_bak_as_dir = fail_dir.0.join("settings.toml.bak");
+        let raw_bad_key = b"# keep me\nvsync = \"yes\"\nrender_scale = 75\n";
+        fs::write(&fail_settings, raw_bad_key).unwrap();
+        fs::create_dir(&fail_bak_as_dir).unwrap();
+        let fail_loaded = UserSettings::load_or_default_from_path_with_warnings(&fail_settings);
+        assert!(fail_loaded.had_invalid_content);
+        assert_eq!(fail_loaded.settings.render_scale, RenderScale::Scale75);
+        let mut fail_state = SettingsState::new(
+            fail_loaded.settings,
+            LocalDataPaths::from_root(fail_dir.0.clone()),
+        );
+        fail_state.needs_backup_before_save = fail_loaded.had_invalid_content;
+        fail_state.save_explicit_user_change();
+        assert_eq!(fs::read(&fail_settings).unwrap(), raw_bad_key);
+        assert!(fail_state.needs_backup_before_save);
+
+        fs::remove_dir(&fail_bak_as_dir).unwrap();
+        fs::remove_file(&fail_settings).unwrap();
+        fail_state.save_explicit_user_change();
+        assert!(!fail_settings.exists());
+        assert!(!fail_bak_as_dir.exists());
     }
 }
