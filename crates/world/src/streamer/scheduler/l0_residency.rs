@@ -199,16 +199,15 @@ impl WorldStreamer {
         }
     }
 
-    /// 安装已加载的 `L0` 区块（先执行基线均匀脏块折叠，再按最新真实状态决定视觉驻留/供给留存并唤醒等待邻块）。
-    /// 若实际写入视觉 `chunks` 与 `light`，返回 `true`。
+    /// 安装已加载的 `L0` 区块（先执行基线均匀脏块折叠，再写入视觉 `chunks`/`light` 并唤醒等待邻块）。
     pub(in crate::streamer) fn install_loaded_l0_chunk(
         &mut self,
         coord: ChunkCoord,
         data: Arc<ChunkData>,
         summary: ChunkLightSummary,
-    ) -> bool {
+    ) {
         self.maybe_fold_loaded_uniform_dirty(coord, &data);
-        self.install_loaded_l0_chunk_folded(coord, data, summary)
+        self.install_loaded_l0_chunk_folded(coord, data, summary);
     }
 
     pub(in crate::streamer) fn install_loaded_l0_chunk_folded(
@@ -216,7 +215,7 @@ impl WorldStreamer {
         coord: ChunkCoord,
         data: Arc<ChunkData>,
         summary: ChunkLightSummary,
-    ) -> bool {
+    ) {
         let target_if_desired = self
             .scheduling
             .lod_tree()
@@ -252,7 +251,6 @@ impl WorldStreamer {
             }
         }
         self.wake_waiting_l0_meshes_for_data(coord);
-        true
     }
 
     #[inline]

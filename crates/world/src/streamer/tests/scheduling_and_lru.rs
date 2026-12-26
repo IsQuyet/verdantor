@@ -2724,99 +2724,124 @@ fn node_class_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
 
 #[test]
 fn node_class_cache_never_masks_dynamic_edits_or_undo_collapse() {
-    let generator = TerrainGenerator::new(TerrainConfig::default());
-    let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 16, 2));
     let brick = brick_id();
 
-    let view = view_params(
-        [8.0, 14.0, 8.0],
-        [1.0, 0.0, 0.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        3,
-    );
-    streamer.update_view(view);
-    let _ = wait_idle(&mut streamer);
+    let assert_hot_cache_bypass_and_undo_collapse =
+        |config: TerrainConfig,
+         cy: i64,
+         expect_air: bool,
+         edit_sample: voxel::VoxelSample,
+         label: &str| {
+            let generator = TerrainGenerator::new(config);
+            let l1_node = (-16_i64..=16)
+                .flat_map(|cx| {
+                    (-16_i64..=16).map(move |cz| LodCoord::new(1, ChunkCoord::new(cx, cy, cz)))
+                })
+                .find(|&node| {
+                    generator.try_classify_lod_node_analytic(node).is_none()
+                        && if expect_air {
+                            generator.classify_lod_node(node).is_air()
+                        } else {
+                            generator.classify_lod_node(node).is_solid()
+                        }
+                })
+                .unwrap_or_else(|| panic!("{label}: 应存在绕过 O(1) 解析早退的 L1 节点"));
 
-    // 1. 选定一个位于局部谷地上空、未命中全局高空早退而是实际落入热缓存的纯空气节点。
-    let air_coord = (0_i64..=2)
-        .flat_map(|cy| {
-            (-8_i64..=8).flat_map(move |cx| (-8_i64..=8).map(move |cz| ChunkCoord::new(cx, cy, cz)))
-        })
-        .find(|&c| {
-            let node = LodCoord::l0(c);
-            generator.try_classify_lod_node_analytic(node).is_none()
-                && generator.classify_lod_node(node).is_air()
-        })
-        .expect("应存在需局部包络分类的纯空 L0 区块");
-    let air_node = LodCoord::l0(air_coord);
-    assert!(streamer.classify_lod_node_cached(air_node).is_air());
-    assert!(streamer.scheduling.node_class_cache_hot_contains(air_node));
+            let l1_origin = l1_node.origin_voxel().unwrap();
+            let center_m = [
+                l1_origin[0] as f32 * 0.5 + l1_node.size_meters() * 0.5,
+                l1_origin[1] as f32 * 0.5 + l1_node.size_meters() * 0.5,
+                l1_origin[2] as f32 * 0.5 + l1_node.size_meters() * 0.5,
+            ];
+            let view = view_params_vh(center_m, [1.0, 0.0, 0.0], 1440.0, 1, LodQuality::High, 2);
 
-    // 2. 选定一个洞穴带下方保证为无洞实心岩石的节点（AlwaysSolid）。
-    let solid_coord = ChunkCoord::new(6, -6, 0);
-    let solid_node = LodCoord::l0(solid_coord);
-    assert!(
-        streamer.classify_lod_node_cached(solid_node).is_solid(),
-        "洞穴带下方深岩节点必须被保守分类为 AlwaysSolid"
-    );
+            let mut streamer = WorldStreamer::new(generator, lod_config(1, 16, 2));
+            streamer.update_view(view);
+            let _ = wait_idle(&mut streamer);
 
-    let air_origin = air_coord.origin_voxel().unwrap();
-    let solid_origin = solid_coord.origin_voxel().unwrap();
-    let (_, air_undo) = streamer
-        .commit_vdb_edits(&[(
-            voxel::WorldVoxel::new(air_origin[0] + 16, air_origin[1] + 16, air_origin[2] + 16),
-            voxel::VoxelSample {
-                natural: voxel::NaturalSample::AIR,
-                block: brick,
-                liquid: voxel::LiquidId(0),
-            },
-        )])
-        .expect("编辑纯空块应成功");
-    let (_, solid_undo) = streamer
-        .commit_vdb_edits(&[(
-            voxel::WorldVoxel::new(
-                solid_origin[0] + 16,
-                solid_origin[1] + 16,
-                solid_origin[2] + 16,
-            ),
-            voxel::VoxelSample::AIR,
-        )])
-        .expect("编辑无洞实心岩块应成功");
+            let child_l0 = l1_node.children()[0].coord;
+            assert!(
+                streamer.scheduling.node_class_cache_hot_contains(l1_node),
+                "{label}: L1 节点必须实际写入并命中 NodeClassCache 热缓存"
+            );
+            assert!(
+                streamer.scheduling.lod_tree().is_desired(l1_node)
+                    && !streamer.scheduling.lod_tree().contains_l0(child_l0),
+                "{label}: 静态均匀 L1 节点在热缓存命中时应跳过细分"
+            );
 
-    assert!(
-        streamer.residency.lod_overlay().has_dirty_in_node(air_node),
-        "纯空块编辑必须击穿缓存并登记活跃脏叠层"
-    );
-    assert!(
-        streamer
-            .residency
-            .lod_overlay()
-            .has_dirty_in_node(solid_node),
-        "无洞实心岩块编辑必须击穿缓存并登记活跃脏叠层"
-    );
+            let child_origin = child_l0.origin_voxel().unwrap();
+            let (_, undo) = streamer
+                .commit_vdb_edits(&[(
+                    voxel::WorldVoxel::new(
+                        child_origin[0] + 16,
+                        child_origin[1] + 16,
+                        child_origin[2] + 16,
+                    ),
+                    edit_sample,
+                )])
+                .unwrap_or_else(|e| panic!("{label}: 提交体素编辑失败: {e:?}"));
+            let _ = wait_idle(&mut streamer);
 
-    // 撤销并等待折叠回基线均匀态。
-    streamer
-        .apply_vdb_undo(air_undo)
-        .expect("撤销纯空块编辑应成功");
-    streamer
-        .apply_vdb_undo(solid_undo)
-        .expect("撤销无洞实心岩块编辑应成功");
-    let _ = wait_idle(&mut streamer);
+            assert!(
+                streamer.residency.lod_overlay().has_dirty_in_node(l1_node),
+                "{label}: 编辑后应登记活跃脏叠层"
+            );
+            assert!(
+                !streamer.scheduling.lod_tree().is_desired(l1_node)
+                    && streamer.scheduling.lod_tree().contains_l0(child_l0)
+                    && streamer.is_delivered(LodCoord::l0(child_l0)),
+                "{label}: 存在脏叠层时 LodTree 切面必须绕过热缓存将 L1 细分到 L0 并完成交付"
+            );
 
-    assert!(
-        !streamer.residency.lod_overlay().has_dirty_in_node(air_node),
-        "撤销纯空块编辑后应折叠清除活跃脏标记"
+            streamer
+                .apply_vdb_undo(undo)
+                .unwrap_or_else(|e| panic!("{label}: 撤销体素编辑失败: {e:?}"));
+            let _ = wait_idle(&mut streamer);
+
+            assert!(
+                !streamer.residency.lod_overlay().has_dirty_in_node(l1_node),
+                "{label}: 撤销后应折叠清除活跃脏叠层"
+            );
+            assert!(
+                streamer.scheduling.lod_tree().is_desired(l1_node)
+                    && !streamer.scheduling.lod_tree().contains_l0(child_l0)
+                    && !streamer.is_delivered(LodCoord::l0(child_l0)),
+                "{label}: 撤销折叠后 LodTree 切面必须恢复跳过 L1 并收回 L0 交付"
+            );
+            streamer.shutdown_discard();
+        };
+
+    assert_hot_cache_bypass_and_undo_collapse(
+        TerrainConfig {
+            seed: 42,
+            base_height: 16,
+            sea_level: -64,
+            relief: 36.0,
+            caves: false,
+        },
+        1,
+        true,
+        voxel::VoxelSample {
+            natural: voxel::NaturalSample::AIR,
+            block: brick,
+            liquid: voxel::LiquidId(0),
+        },
+        "AlwaysAir",
     );
-    assert!(
-        !streamer
-            .residency
-            .lod_overlay()
-            .has_dirty_in_node(solid_node),
-        "撤销无洞实心岩块编辑后应折叠清除活跃脏标记"
+    assert_hot_cache_bypass_and_undo_collapse(
+        TerrainConfig {
+            seed: 42,
+            base_height: 70,
+            sea_level: -64,
+            relief: 48.0,
+            caves: false,
+        },
+        -1,
+        false,
+        voxel::VoxelSample::AIR,
+        "AlwaysSolid",
     );
-    streamer.shutdown_discard();
 }
 
 #[test]

@@ -513,7 +513,7 @@ impl WorldStreamer {
         self
     }
 
-    /// 统一天光求解入口：委托 [`LightingScheduler`] 通过真 3D 宏壳与 `VdbVolume` 摘要计算未驻留列天光遮挡。
+    /// 统一天光求解入口：委托 [`LightingScheduler`] 通过程序化地形场与 `VdbVolume` 摘要计算未驻留列天光遮挡。
     pub(super) fn relight_dirty_chunks(&mut self, dirty_coords: &[ChunkCoord]) -> Vec<ChunkCoord> {
         self.lighting.relight_dirty_chunks(
             dirty_coords,

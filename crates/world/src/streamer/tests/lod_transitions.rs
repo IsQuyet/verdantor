@@ -2467,7 +2467,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
         block: brick,
         ..VoxelSample::AIR
     };
-    // 关闭洞穴以保证折返前后 anc 具有完全相同的场求值域（Full）与相同 TransitionSpec。
+    // 使用无洞穴地形以保证折返前后 anc 保持相同的 TransitionSpec。
     let generator = TerrainGenerator::new(TerrainConfig {
         caves: false,
         ..TerrainConfig::default()

@@ -569,10 +569,10 @@ impl WorldStreamer {
         Some(loaded)
     }
 
-    /// 物化指定期望 L0 区块；若本次实际新装入非全不透明区块（需要列顶天光封顶检查），返回 `true`。
-    fn materialize_desired_l0_chunk_for_edit(&mut self, coord: ChunkCoord) -> bool {
+    /// 物化指定期望 L0 区块以供邻域点光直达。
+    fn materialize_desired_l0_chunk_for_edit(&mut self, coord: ChunkCoord) {
         if self.residency.has_chunk(coord) || !self.is_visual_l0_target(coord) {
-            return false;
+            return;
         }
         let data = if self.residency.vdb_contains(coord) {
             self.residency.vdb_get_chunk_arc_or_uniform(coord)
@@ -583,8 +583,7 @@ impl WorldStreamer {
         };
         self.scheduling.remove_in_flight_gen(coord);
         let summary = ChunkLightSummary::extract(&data, &self.content);
-        let needs_sky_roof = !summary.is_all_opaque();
-        self.install_loaded_l0_chunk(coord, data, summary) && needs_sky_roof
+        self.install_loaded_l0_chunk(coord, data, summary);
     }
 
     fn finalize_authoritative_chunk_edits(
@@ -673,7 +672,7 @@ impl WorldStreamer {
             }
 
             // 仅当变更块涉及发光体或既有 RGB 光照时，提前物化其未加载期望 L0 3×3×3 邻域，
-            // 确保冷启动边界发光块点光直达邻块；天光列顶遮挡已由真 3D 宏壳与 VDB 摘要权威解耦，
+            // 确保冷启动边界发光块点光直达邻块；天光列顶遮挡已由程序化地形场与 VDB 摘要权威解耦，
             // 彻底移除向上同步批量物化最多 +64 块的 `sky_cols` 补丁。
             for coord in emissive_centers {
                 for dz in -1_i64..=1 {
@@ -683,7 +682,7 @@ impl WorldStreamer {
                                 continue;
                             }
                             if let Some(nb) = coord.offset(dx, dy, dz) {
-                                let _ = self.materialize_desired_l0_chunk_for_edit(nb);
+                                self.materialize_desired_l0_chunk_for_edit(nb);
                             }
                         }
                     }
@@ -694,7 +693,7 @@ impl WorldStreamer {
         let dirty_chunks =
             self.finish_dirty_l0_geometry_refresh(&dirty_set, dispatch_after_refresh);
 
-        // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，通过宏壳 + VDB 权威列顶遮挡保证 0 漏光。
+        // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，通过程序化地形场 + VDB 权威列顶遮挡保证 0 漏光。
         let light_seeds = self.lighting.take_pending_dirty();
         let light_changed = self.relight_dirty_chunks(&light_seeds);
         let updated_lights = self

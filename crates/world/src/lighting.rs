@@ -106,11 +106,6 @@ impl ChunkLightSummary {
         !self.emitters.is_empty()
     }
 
-    #[inline]
-    pub(crate) fn is_all_opaque(&self) -> bool {
-        matches!(self.opaque, OpaqueMask::AllOpaque)
-    }
-
     /// 从 `ChunkData` 与 `ContentRegistry` 快速提取粗光照摘要（可在 Rayon 工作线程中并行执行）。
     #[must_use]
     pub fn extract(chunk: &ChunkData, content: &ContentRegistry) -> Self {
@@ -616,7 +611,7 @@ impl LightWorld {
     /// 对受影响的区块列表执行列天光更新与有界 15 步 3D BFS，返回 `ChunkLight` 真实发生变化的区块坐标。
     ///
     /// `sky_occlusion(cx, cz, y_lo, y_hi_incl, remaining_beam)` 为未驻留于 `LightWorld` 的上方区块区间
-    /// `[y_lo, y_hi_incl]`（`None` 表示直至正无穷高空）提供由真 3D 宏壳与 `VdbVolume` 摘要共同决定的
+    /// `[y_lo, y_hi_incl]`（`None` 表示直至正无穷高空）提供由程序化地形场与 `VdbVolume` 摘要共同决定的
     /// 16×16 天光遮挡位掩码，彻底解耦天光基线与视觉 `L0` 驻留。
     pub fn relight_dirty_with_sky_occlusion<F>(
         &mut self,

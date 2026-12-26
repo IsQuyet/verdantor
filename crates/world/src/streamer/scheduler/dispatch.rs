@@ -48,13 +48,9 @@ impl WorldStreamer {
                     (data, false)
                 };
 
-                // 先执行基线均匀脏块折叠，再基于折叠后的最新真实状态判定视觉驻留与供给留存。
+                // 先执行基线均匀脏块折叠，再按既定视觉/供给去向安装或缓存（折叠不改变切面与供给引用）。
                 self.maybe_fold_loaded_uniform_dirty(coord, &auth_data);
-                let keep_visual = self.scheduling.lod_tree().contains_l0(coord)
-                    || self.scheduling.hysteresis_contains(coord);
-                let keep_supply = self.residency.has_supply_ref(coord);
-
-                if keep_visual {
+                if had_visual {
                     let auth_summary = if vdb_override {
                         ChunkLightSummary::extract(&auth_data, &self.content)
                     } else {
@@ -62,13 +58,11 @@ impl WorldStreamer {
                             ChunkLightSummary::extract(&auth_data, &self.content)
                         })
                     };
-                    let _ = self.install_loaded_l0_chunk_folded(coord, auth_data, auth_summary);
+                    self.install_loaded_l0_chunk_folded(coord, auth_data, auth_summary);
                 } else {
-                    if keep_supply {
-                        let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
-                        self.residency
-                            .insert_supply_if_needed(coord, auth_data, is_clean);
-                    }
+                    let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
+                    self.residency
+                        .insert_supply_if_needed(coord, auth_data, is_clean);
                     self.wake_waiting_l0_meshes_for_data(coord);
                 }
             }
@@ -227,7 +221,7 @@ impl WorldStreamer {
         }
     }
 
-    /// 派发后台生成/构网任务，并将 O(1) 缓存命中、纯均匀空块短路与深腹剪枝写入 `staged_meshes`；
+    /// 派发后台生成/构网任务，并将 O(1) 缓存命中与纯均匀空块短路写入 `staged_meshes`；
     /// 本函数绝不修改 `delivered` 或直接发射流式视觉事件。
     pub(in crate::streamer) fn dispatch_pending(&mut self) {
         let center = self.scheduling.focus_chunk();
