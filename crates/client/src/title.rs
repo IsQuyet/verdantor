@@ -2981,6 +2981,139 @@ mod tests {
     }
 
     #[test]
+    fn pending_save_error_blocks_autosave_until_discard_and_title() {
+        use crate::persist::{AUTOSAVE_DIRTY_THRESHOLD, AUTOSAVE_INTERVAL_SECS};
+
+        let guard = TempSavesGuard::new("title_autosave_gate");
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        app.world_mut().resource_mut::<TitleState>().seed_input = "title-autosave-gate".to_owned();
+        click_title(&mut app, TitleAction::CreateAndPlay);
+        step_until_world_settled(&mut app);
+        let world_dir = guard.0.join("world-1");
+
+        let initial_yaw = app.world().resource::<CameraState>().yaw;
+        let brick_id = {
+            let world = app.world_mut();
+            let reg = Arc::clone(&world.resource::<BaseContentRegistry>().0);
+            let mut inv = world.resource_mut::<PlayerInventory>();
+            assert_eq!(inv.profile.inventory.add_item("core:brick", 4, &reg), 0);
+            world.resource_mut::<CameraState>().yaw = initial_yaw + 1.05;
+            let brick_id = reg.block_id_by_name("core:brick").unwrap();
+            let hit = world
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                .unwrap();
+            assert_eq!(
+                world
+                    .non_send_mut::<StreamerHost>()
+                    .streamer
+                    .as_mut()
+                    .unwrap()
+                    .edit_block(hit.place_voxel, brick_id)
+                    .modified_voxels,
+                1
+            );
+            brick_id
+        };
+
+        press_key(&mut app, KeyCode::Escape);
+        let orig_y = {
+            let world = app.world_mut();
+            let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+            let mut tf = cam_q.single_mut(world).expect("single FlyCamera");
+            let y = tf.translation.y;
+            tf.translation.y = f32::NAN;
+            y
+        };
+
+        click_menu(&mut app, MenuAction::SaveAndTitle);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Paused
+        );
+        assert_eq!(
+            app.world().resource::<PauseSaveError>().target(),
+            Some(SaveExitTarget::Title)
+        );
+
+        // Recover transient pose fault while waiting on user choice, then cross both the 30s
+        // autosave timer and >=128 dirty-chunk threshold across multiple frames.
+        let storage = {
+            let world = app.world_mut();
+            let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+            cam_q
+                .single_mut(world)
+                .expect("single FlyCamera")
+                .translation
+                .y = orig_y;
+            let mut host = world.non_send_mut::<StreamerHost>();
+            let streamer = host.streamer.as_mut().unwrap();
+            for idx in 0..AUTOSAVE_DIRTY_THRESHOLD {
+                let x = (idx as i64) * 32 + 1;
+                assert_eq!(
+                    streamer.edit_block([x, 200, 1], brick_id).modified_voxels,
+                    1
+                );
+            }
+            assert!(streamer.pending_dirty_chunks() >= AUTOSAVE_DIRTY_THRESHOLD);
+            Arc::clone(streamer.storage().expect("attached storage"))
+        };
+
+        for _ in 0..4 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs_f32(AUTOSAVE_INTERVAL_SECS / 3.0 + 1.0));
+            app.update();
+            assert!(
+                !app.world()
+                    .resource::<PersistExitGuard>()
+                    .has_pending_autosave(),
+                "autosave must not submit while PauseSaveError is pending for Title"
+            );
+            assert_eq!(
+                app.world()
+                    .non_send::<StreamerHost>()
+                    .streamer
+                    .as_ref()
+                    .unwrap()
+                    .last_checkpoint_outcome()
+                    .0,
+                0
+            );
+            assert!(!storage.has_in_flight_checkpoint());
+            assert_eq!(storage.saved_chunk_count(), 0);
+        }
+
+        click_menu(&mut app, MenuAction::DiscardAndTitle);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Title
+        );
+        assert!(app.world().resource::<PauseSaveError>().0.is_none());
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+
+        let base_reg = BaseContentRegistry::default().0;
+        let (reopened, meta, bound) = open_world_storage(&world_dir, &base_reg).expect("reopen");
+        assert!((meta.player_yaw_pitch[0] - initial_yaw).abs() < 1e-5);
+        assert_eq!(reopened.saved_chunk_count(), 0);
+        assert!(
+            reopened
+                .load_player_profile(&bound)
+                .unwrap()
+                .inventory
+                .instances()
+                .is_empty()
+        );
+        reopened.flush_and_shutdown().expect("shutdown");
+    }
+
+    #[test]
     fn title_ui_marks_legacy_chunks_log_save_as_unsupported_unplayable_and_deletable() {
         let guard = TempSavesGuard::new("legacy_ui");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);

@@ -15,6 +15,7 @@ use voxel::ChunkCoord;
 use world::{ContentRegistry, PlayerProfile, WorldMeta, WorldStorage, WorldStreamer};
 
 use crate::inventory_ui::PlayerInventory;
+use crate::menu::PauseSaveError;
 use crate::player::{MoveMode, PlayerState};
 use renderer::camera::{CameraState, ClientStep, FlyCamera};
 use renderer::material::TerrainGlobals;
@@ -131,8 +132,8 @@ impl Drop for TempWorldDir {
     }
 }
 
-const AUTOSAVE_INTERVAL_SECS: f32 = 30.0;
-const AUTOSAVE_DIRTY_THRESHOLD: usize = 128;
+pub(crate) const AUTOSAVE_INTERVAL_SECS: f32 = 30.0;
+pub(crate) const AUTOSAVE_DIRTY_THRESHOLD: usize = 128;
 
 struct PendingAutosave {
     expected_seq: u64,
@@ -186,6 +187,12 @@ impl PersistExitGuard {
         self.flushed
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_pending_autosave(&self) -> bool {
+        self.pending_autosave.is_some()
+    }
+
     #[inline]
     fn has_dirty_profile(&self) -> bool {
         self.profile_rev != self.saved_profile_rev
@@ -211,6 +218,7 @@ struct AutosaveContext<'w, 's> {
     player: Option<Res<'w, PlayerState>>,
     camera: Query<'w, 's, &'static Transform, With<FlyCamera>>,
     inventory: Option<Res<'w, PlayerInventory>>,
+    save_error: Option<Res<'w, PauseSaveError>>,
 }
 
 fn autosave_world_checkpoint(
@@ -265,6 +273,12 @@ fn autosave_world_checkpoint(
         && inv.is_changed()
     {
         guard.profile_rev = guard.profile_rev.wrapping_add(1);
+    }
+
+    // 手动存盘失败后待用户抉择期间（Retry / Discard / Resume）禁止提交新的后台检查点，
+    // 防止瞬态故障恢复后自动保存越过用户随后的 Discard 决定。
+    if ctx.save_error.as_deref().is_some_and(|e| e.0.is_some()) {
+        return;
     }
 
     let dirty_chunks = streamer.pending_dirty_chunks();

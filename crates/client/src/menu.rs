@@ -3597,4 +3597,230 @@ mod tests {
         assert_eq!(reopened.stats().saved_chunks, 1);
         reopened.flush_and_shutdown().expect("shutdown");
     }
+
+    #[test]
+    fn pending_save_error_blocks_autosave_across_timer_and_dirty_threshold_until_discard_or_resume()
+    {
+        use crate::persist::{AUTOSAVE_DIRTY_THRESHOLD, AUTOSAVE_INTERVAL_SECS};
+
+        let base_reg = ContentRegistry::builtin_core();
+        let brick = base_reg.block_id_by_name("core:brick").unwrap();
+
+        // Part A: transient failure recovered while PauseSaveError is active must NOT autosave
+        // across >30s timer or >=128 dirty chunks, and Discard & Quit leaves disk untouched.
+        let discard_dir = TempWorldDir::prepare().expect("temp discard dir");
+        {
+            let (storage, _, bound) =
+                create_world_storage(discard_dir.path(), TerrainConfig::default().seed, base_reg)
+                    .expect("create");
+            let (mut app, _) =
+                setup_interactive_test_app(PresentMode::AutoVsync, Some(Arc::clone(&storage)));
+
+            let orig_y = {
+                let world = app.world_mut();
+                world.resource_mut::<CameraState>().yaw = 1.23;
+                let mut inv = world.resource_mut::<PlayerInventory>();
+                assert_eq!(inv.profile.inventory.add_item("core:brick", 5, &bound), 0);
+                let mut host = world.non_send_mut::<StreamerHost>();
+                assert_eq!(
+                    host.streamer
+                        .as_mut()
+                        .unwrap()
+                        .edit_block([2, 20, 2], brick)
+                        .modified_voxels,
+                    1
+                );
+                let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                let mut tf = cam_q.single_mut(world).unwrap();
+                let y = tf.translation.y;
+                tf.translation.y = f32::NAN;
+                y
+            };
+
+            click_menu_button(&mut app, MenuAction::SaveAndQuit);
+            assert_eq!(
+                app.world().resource::<PauseSaveError>().target(),
+                Some(SaveExitTarget::Quit)
+            );
+            assert!(app.should_exit().is_none());
+
+            // Recover from transient failure while paused on PauseSaveError, then cross both
+            // the 30s autosave interval and >=128 dirty-chunk threshold across multiple updates.
+            {
+                let world = app.world_mut();
+                let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                cam_q.single_mut(world).unwrap().translation.y = orig_y;
+                let mut host = world.non_send_mut::<StreamerHost>();
+                let streamer = host.streamer.as_mut().unwrap();
+                for idx in 0..AUTOSAVE_DIRTY_THRESHOLD {
+                    let x = (idx as i64) * 32 + 1;
+                    assert_eq!(streamer.edit_block([x, 200, 1], brick).modified_voxels, 1);
+                }
+                assert!(streamer.pending_dirty_chunks() >= AUTOSAVE_DIRTY_THRESHOLD);
+            }
+
+            for _ in 0..4 {
+                app.world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(Duration::from_secs_f32(AUTOSAVE_INTERVAL_SECS / 3.0 + 1.0));
+                app.update();
+                assert!(
+                    !app.world()
+                        .resource::<PersistExitGuard>()
+                        .has_pending_autosave(),
+                    "autosave must not submit while PauseSaveError is pending"
+                );
+                assert_eq!(
+                    app.world()
+                        .non_send::<StreamerHost>()
+                        .streamer
+                        .as_ref()
+                        .unwrap()
+                        .last_checkpoint_outcome()
+                        .0,
+                    0
+                );
+                assert!(!storage.has_in_flight_checkpoint());
+                assert_eq!(storage.saved_chunk_count(), 0);
+            }
+
+            click_menu_button(&mut app, MenuAction::DiscardAndQuit);
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
+            assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+            assert!(app.world().resource::<PersistExitGuard>().is_flushed());
+        }
+        let (reopened_discard, meta_discard, bound_discard) =
+            open_world_storage(discard_dir.path(), base_reg).expect("reopen discard");
+        assert!((meta_discard.player_yaw_pitch[0] - CameraState::DEFAULT_YAW).abs() < 1e-6);
+        assert_eq!(reopened_discard.saved_chunk_count(), 0);
+        assert!(
+            reopened_discard
+                .load_player_profile(&bound_discard)
+                .unwrap()
+                .inventory
+                .instances()
+                .is_empty()
+        );
+        reopened_discard.flush_and_shutdown().expect("shutdown");
+
+        // Part B: Resume clears PauseSaveError and restores normal autosave & Save & Quit.
+        let resume_dir = TempWorldDir::prepare().expect("temp resume dir");
+        {
+            let (storage, _, bound) =
+                create_world_storage(resume_dir.path(), TerrainConfig::default().seed, base_reg)
+                    .expect("create");
+            let (mut app, _) =
+                setup_interactive_test_app(PresentMode::AutoVsync, Some(Arc::clone(&storage)));
+
+            let orig_y = {
+                let world = app.world_mut();
+                world.resource_mut::<CameraState>().yaw = 0.61;
+                let mut inv = world.resource_mut::<PlayerInventory>();
+                assert_eq!(inv.profile.inventory.add_item("core:brick", 3, &bound), 0);
+                let mut host = world.non_send_mut::<StreamerHost>();
+                assert_eq!(
+                    host.streamer
+                        .as_mut()
+                        .unwrap()
+                        .edit_block([2, 20, 2], brick)
+                        .modified_voxels,
+                    1
+                );
+                let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                let mut tf = cam_q.single_mut(world).unwrap();
+                let y = tf.translation.y;
+                tf.translation.y = f32::NAN;
+                y
+            };
+
+            click_menu_button(&mut app, MenuAction::SaveAndQuit);
+            assert!(app.world().resource::<PauseSaveError>().0.is_some());
+
+            // Recover pose and advance >30s while still paused on PauseSaveError -> still blocked.
+            {
+                let world = app.world_mut();
+                let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                cam_q.single_mut(world).unwrap().translation.y = orig_y;
+            }
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs_f32(AUTOSAVE_INTERVAL_SECS + 1.0));
+            app.update();
+            assert_eq!(
+                app.world()
+                    .non_send::<StreamerHost>()
+                    .streamer
+                    .as_ref()
+                    .unwrap()
+                    .last_checkpoint_outcome()
+                    .0,
+                0
+            );
+            assert!(!storage.has_in_flight_checkpoint());
+
+            // Resume clears PauseSaveError; next autosave interval submits and persists cleanly.
+            click_menu_button(&mut app, MenuAction::Resume);
+            assert!(app.world().resource::<PauseSaveError>().0.is_none());
+
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs_f32(AUTOSAVE_INTERVAL_SECS + 0.1));
+            app.update();
+            assert!(
+                app.world()
+                    .resource::<PersistExitGuard>()
+                    .has_pending_autosave()
+                    || app
+                        .world()
+                        .non_send::<StreamerHost>()
+                        .streamer
+                        .as_ref()
+                        .unwrap()
+                        .last_checkpoint_outcome()
+                        .0
+                        >= 1
+            );
+
+            while app
+                .world()
+                .resource::<PersistExitGuard>()
+                .has_pending_autosave()
+            {
+                std::thread::yield_now();
+                app.world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(Duration::from_secs_f32(0.05));
+                app.update();
+            }
+            assert!(
+                app.world()
+                    .non_send::<StreamerHost>()
+                    .streamer
+                    .as_ref()
+                    .unwrap()
+                    .last_checkpoint_outcome()
+                    .0
+                    >= 1
+            );
+            assert_eq!(storage.saved_chunk_count(), 1);
+
+            press_key_once(&mut app, KeyCode::Escape);
+            click_menu_button(&mut app, MenuAction::SaveAndQuit);
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
+        }
+        let (reopened_resume, meta_resume, bound_resume) =
+            open_world_storage(resume_dir.path(), base_reg).expect("reopen resume");
+        assert!((meta_resume.player_yaw_pitch[0] - 0.61).abs() < 1e-6);
+        assert_eq!(reopened_resume.saved_chunk_count(), 1);
+        assert_eq!(
+            reopened_resume
+                .load_player_profile(&bound_resume)
+                .unwrap()
+                .inventory
+                .instances()[0]
+                .count,
+            3
+        );
+        reopened_resume.flush_and_shutdown().expect("shutdown");
+    }
 }
