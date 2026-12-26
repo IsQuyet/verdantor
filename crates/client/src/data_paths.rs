@@ -308,11 +308,38 @@ fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
     }
 }
 
+fn normalize_for_compare(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    let joined = match (path.is_absolute(), cwd) {
+        (false, Some(cwd_dir)) => cwd_dir.join(path),
+        _ => path.to_path_buf(),
+    };
+    let lexical = normalize_lexical(&joined);
+    // 向上寻找最近已存在祖先尽力 canonicalize 并拼回未创建尾段，
+    // 兼容 packs/ 尚未创建但父目录（如 XDG_DATA_HOME）为软链接/Junction 的别名绕过。
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cursor = lexical.as_path();
+    loop {
+        if let Ok(resolved) = fs::canonicalize(cursor) {
+            let mut out = resolved;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cursor.file_name() else {
+            return lexical;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return lexical;
+        };
+        cursor = parent;
+    }
+}
+
 fn path_is_within(candidate: &Path, base: &Path) -> bool {
-    let cand_norm = normalize_lexical(candidate);
-    let base_norm = normalize_lexical(base);
-    let mut cand_iter = cand_norm.components();
-    let mut base_iter = base_norm.components();
+    let mut cand_iter = candidate.components();
+    let mut base_iter = base.components();
     loop {
         match (base_iter.next(), cand_iter.next()) {
             (None, _) => return true,
@@ -426,10 +453,15 @@ pub fn core_pack_candidates(
     excluded_packs_dirs: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::with_capacity(5);
+    let excluded_norm: Vec<PathBuf> = excluded_packs_dirs
+        .iter()
+        .map(|excluded| normalize_for_compare(excluded, cwd))
+        .collect();
     let push_candidate = |list: &mut Vec<PathBuf>, path: PathBuf| {
-        if excluded_packs_dirs
+        let cand_norm = normalize_for_compare(&path, cwd);
+        if excluded_norm
             .iter()
-            .any(|excluded| path_is_within(&path, excluded))
+            .any(|excluded| path_is_within(&cand_norm, excluded))
         {
             return;
         }
@@ -988,5 +1020,111 @@ ao_map = "textures/rock_ao.png"
                 .expect("non-target exe layout with empty cwd must not walk arbitrary ancestors");
         assert!(non_target_warn.is_some());
         assert_eq!(builtin_non_target.pack_dir(), None);
+
+        // 3. 相对路径 `--data-dir .` 以玩家数据根作为 cwd 启动外置无包程序时，同样必须排除玩家 packs/core。
+        let orphan_exe = temp.0.join("orphan_rel").join("bin").join("verdantor.exe");
+        let excluded_rel = excluded_player_packs_dirs(
+            DataDirPlatform::Linux,
+            &DataDirEnv::default(),
+            Some(Path::new(".")),
+        );
+        let (builtin_rel, rel_warn) = load_base_content_from(
+            None,
+            Ok(&orphan_exe),
+            Some(&player_data_root),
+            &excluded_rel,
+        )
+        .expect("relative --data-dir . must exclude player data root packs/core");
+        assert!(rel_warn.is_some());
+        assert_eq!(builtin_rel.pack_dir(), None);
+
+        // 4. 目录软链接/Junction 别名（含 packs/ 尚未创建时父目录为软链接）均不得绕过排除判定。
+        let real_data_root = temp.0.join("real_player_root");
+        let real_pack = real_data_root.join("packs").join("core");
+        write_minimal_textured_pack(&real_pack);
+        let link_data_root = temp.0.join("link_player_root");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link_data_root.to_str().unwrap(),
+                real_data_root.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn cmd mklink /J")
+            .status
+            .success();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_data_root, &link_data_root).is_ok();
+        #[cfg(not(any(windows, unix)))]
+        let linked = false;
+
+        if linked {
+            // 双向测试：排除表放软链接路径 vs 候选经软链接路径访问。
+            let excluded_via_link = vec![link_data_root.join("packs")];
+            let (builtin_via_link, warn_via_link) = load_base_content_from(
+                None,
+                Ok(&orphan_exe),
+                Some(&real_data_root),
+                &excluded_via_link,
+            )
+            .expect("symlinked excluded root must block real packs/core");
+            assert!(warn_via_link.is_some());
+            assert_eq!(builtin_via_link.pack_dir(), None);
+
+            let excluded_via_real = vec![real_data_root.join("packs")];
+            let (builtin_from_link, warn_from_link) = load_base_content_from(
+                None,
+                Ok(&orphan_exe),
+                Some(&link_data_root),
+                &excluded_via_real,
+            )
+            .expect("real excluded root must block symlinked packs/core");
+            assert!(warn_from_link.is_some());
+            assert_eq!(builtin_from_link.pack_dir(), None);
+
+            // 验证 packs/ 尚未创建时，指向父目录的软链接与真实父目录仍归一化到同一路径。
+            let uncreated_real = temp.0.join("real_empty_xdg");
+            let uncreated_link = temp.0.join("link_empty_xdg");
+            fs::create_dir_all(&uncreated_real).unwrap();
+            #[cfg(windows)]
+            let parent_linked = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    uncreated_link.to_str().unwrap(),
+                    uncreated_real.to_str().unwrap(),
+                ])
+                .output()
+                .expect("spawn cmd mklink /J")
+                .status
+                .success();
+            #[cfg(unix)]
+            let parent_linked =
+                std::os::unix::fs::symlink(&uncreated_real, &uncreated_link).is_ok();
+            #[cfg(not(any(windows, unix)))]
+            let parent_linked = false;
+            if parent_linked {
+                let norm_real =
+                    normalize_for_compare(&uncreated_real.join("verdantor").join("packs"), None);
+                let norm_link = normalize_for_compare(
+                    &uncreated_link.join("verdantor").join("packs").join("core"),
+                    None,
+                );
+                assert!(path_is_within(&norm_link, &norm_real));
+                #[cfg(windows)]
+                let _ = fs::remove_dir(&uncreated_link);
+                #[cfg(unix)]
+                let _ = fs::remove_file(&uncreated_link);
+            }
+
+            #[cfg(windows)]
+            let _ = fs::remove_dir(&link_data_root);
+            #[cfg(unix)]
+            let _ = fs::remove_file(&link_data_root);
+        }
     }
 }

@@ -35,11 +35,14 @@ pub(super) fn default_bench_report_path_in(default_dir: &Path, suite_label: &str
 }
 
 pub(super) fn derive_raw_csv_path(report_path: &Path) -> PathBuf {
-    let stem = report_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("bench");
-    let file_name = format!("{stem}.frames.csv");
+    let file_name = match report_path.file_stem().filter(|s| !s.is_empty()) {
+        Some(stem) => {
+            let mut name = stem.to_os_string();
+            name.push(".frames.csv");
+            name
+        }
+        None => std::ffi::OsString::from("bench.frames.csv"),
+    };
     match report_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
         _ => PathBuf::from(file_name),
