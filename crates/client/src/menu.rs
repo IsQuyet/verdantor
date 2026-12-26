@@ -12,6 +12,9 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use world::{LodQuality, PlayMode};
 
 use crate::inventory_ui::{PlayerInventory, set_play_mode};
+use crate::persist::{
+    PersistExitGuard, discard_active_streamer, save_active_world, shutdown_saved_streamer,
+};
 use crate::player::PlayerState;
 use crate::settings::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, GraphicsSettingIntent,
@@ -82,12 +85,41 @@ pub(crate) enum ButtonTone {
 #[derive(Resource, Default)]
 pub(crate) struct TitleAvailable;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveExitTarget {
+    Title,
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PauseSaveFailure {
+    pub(crate) target: SaveExitTarget,
+    pub(crate) message: String,
+}
+
 #[derive(Resource, Default, Debug, Clone)]
-pub(crate) struct PauseSaveError(pub(crate) Option<String>);
+pub(crate) struct PauseSaveError(pub(crate) Option<PauseSaveFailure>);
+
+impl PauseSaveError {
+    #[inline]
+    pub(crate) fn target(&self) -> Option<SaveExitTarget> {
+        self.0.as_ref().map(|err| err.target)
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, target: SaveExitTarget, message: String) {
+        self.0 = Some(PauseSaveFailure { target, message });
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
 
 #[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnloadToTitle {
-    SaveAndReturn,
+    CompleteSavedReturn,
     DiscardAndReturn,
 }
 
@@ -327,6 +359,7 @@ pub(crate) enum MenuAction {
     SaveAndTitle,
     RetrySave,
     DiscardAndTitle,
+    DiscardAndQuit,
     SaveAndQuit,
     TogglePlayMode,
     ToggleDisplayMode,
@@ -350,6 +383,8 @@ enum PauseMainSlot {
     SaveAndTitle,
     RetrySave,
     DiscardAndTitle,
+    DiscardAndQuit,
+    SaveAndQuit,
     ErrorBanner,
 }
 
@@ -363,7 +398,7 @@ enum MenuPageNode {
 }
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
-enum MenuTextSlot {
+pub(crate) enum MenuTextSlot {
     Title,
     Subtitle,
     SaveError,
@@ -624,6 +659,14 @@ fn spawn_pause_menu(
                         QUIT_BORDER,
                         PauseMainSlot::DiscardAndTitle,
                     );
+                    spawn_hidden_action_button(
+                        main_page,
+                        "Discard & Quit",
+                        MenuAction::DiscardAndQuit,
+                        QUIT_BG,
+                        QUIT_BORDER,
+                        PauseMainSlot::DiscardAndQuit,
+                    );
                     spawn_action_button(
                         main_page,
                         "Save & Quit",
@@ -631,7 +674,8 @@ fn spawn_pause_menu(
                         QUIT_BG,
                         QUIT_BORDER,
                         (),
-                    );
+                    )
+                    .insert(PauseMainSlot::SaveAndQuit);
                 });
 
                 // Settings page
@@ -1063,16 +1107,26 @@ const fn menu_action_visible(
     page: UiPage,
     can_return_title: bool,
     has_active_world: bool,
-    has_save_error: bool,
+    save_error_target: Option<SaveExitTarget>,
     action: MenuAction,
 ) -> bool {
+    let has_save_error = save_error_target.is_some();
     match page {
         UiPage::PauseMain => match action {
             MenuAction::SaveAndTitle => can_return_title && !has_save_error,
-            MenuAction::RetrySave | MenuAction::DiscardAndTitle => {
-                can_return_title && has_save_error
+            MenuAction::SaveAndQuit => !has_save_error,
+            MenuAction::RetrySave => match save_error_target {
+                Some(SaveExitTarget::Title) => can_return_title,
+                Some(SaveExitTarget::Quit) => true,
+                None => false,
+            },
+            MenuAction::DiscardAndTitle => {
+                can_return_title && matches!(save_error_target, Some(SaveExitTarget::Title))
             }
-            MenuAction::Resume | MenuAction::OpenSettings | MenuAction::SaveAndQuit => true,
+            MenuAction::DiscardAndQuit => {
+                matches!(save_error_target, Some(SaveExitTarget::Quit))
+            }
+            MenuAction::Resume | MenuAction::OpenSettings => true,
             MenuAction::TogglePlayMode
             | MenuAction::ToggleDisplayMode
             | MenuAction::CycleRenderScale
@@ -1104,6 +1158,7 @@ const fn menu_action_visible(
             | MenuAction::SaveAndTitle
             | MenuAction::RetrySave
             | MenuAction::DiscardAndTitle
+            | MenuAction::DiscardAndQuit
             | MenuAction::SaveAndQuit => false,
         },
         UiPage::TitleMain
@@ -1150,6 +1205,7 @@ struct MenuActionTargets<'w, 's> {
     monitors: Query<'w, 's, (Entity, &'static Monitor, Has<PrimaryMonitor>)>,
     settings: Option<ResMut<'w, SettingsState>>,
     time_of_day: Option<ResMut<'w, TimeOfDay>>,
+    persist_guard: Option<ResMut<'w, PersistExitGuard>>,
     fallback_windowed_size: Local<'s, Option<(u32, u32)>>,
 }
 
@@ -1168,7 +1224,7 @@ fn drive_pause_menu(
     mut targets: MenuActionTargets,
     nodes: Query<(&MenuButton, &RelativeCursorPosition)>,
     title_available: Option<Res<TitleAvailable>>,
-    streamer_host: NonSend<StreamerHost>,
+    mut streamer_host: NonSendMut<StreamerHost>,
     mut unload_to_title: MessageWriter<UnloadToTitle>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -1208,7 +1264,7 @@ fn drive_pause_menu(
     let can_interact = !lost_focus_now && !menu.window_unfocused;
     let has_active_world = streamer_host.streamer.is_some();
     let can_return_title = title_available.is_some() && has_active_world;
-    let has_save_error = save_error.0.is_some();
+    let save_error_target = save_error.target();
 
     if can_interact {
         if keys.just_pressed(KeyCode::Escape) {
@@ -1253,7 +1309,7 @@ fn drive_pause_menu(
                         active_page,
                         can_return_title,
                         has_active_world,
-                        has_save_error,
+                        save_error_target,
                         btn.0,
                     ) && rel_cursor.cursor_over
                 })
@@ -1263,9 +1319,11 @@ fn drive_pause_menu(
                 apply_menu_action(
                     action,
                     &mut menu,
+                    &mut save_error,
                     &mut cam_state,
                     &mut view_config,
                     &mut targets,
+                    &mut streamer_host,
                     &mut unload_to_title,
                     &mut exit,
                     left_held,
@@ -1275,7 +1333,7 @@ fn drive_pause_menu(
     }
 
     if menu.is_playing() && save_error.0.is_some() {
-        save_error.0 = None;
+        save_error.clear();
     }
 }
 
@@ -1321,7 +1379,7 @@ fn sync_menu_runtime(
     cam_state.cursor_locked = should_lock;
     let has_active_world = streamer_host.streamer.is_some();
     let can_return_title = title_available.is_some() && has_active_world;
-    let save_err_str = save_error.as_deref().and_then(|e| e.0.as_deref());
+    let save_failure = save_error.as_deref().and_then(|e| e.0.as_ref());
     let visual_left_held = mouse_buttons.pressed(MouseButton::Left) && !menu.nav.await_left_release;
     let play_mode = inventory
         .as_deref()
@@ -1357,7 +1415,7 @@ fn sync_menu_runtime(
             visual_left_held,
             can_return_title,
             has_active_world,
-            save_err_str,
+            save_failure,
             route_changed,
             &mut nodes,
             &mut texts,
@@ -1378,14 +1436,62 @@ fn sync_winit_update_mode(menu: &PauseMenuState, winit_settings: &mut WinitSetti
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "统一执行两段式安全存盘门禁：Phase 1 原子落盘，仅成功后按目标去向执行 Phase 2 卸载或退出"
+)]
+fn execute_two_phase_save_gate(
+    target: SaveExitTarget,
+    menu: &mut PauseMenuState,
+    save_error: &mut PauseSaveError,
+    cam_state: &CameraState,
+    targets: &mut MenuActionTargets,
+    streamer_host: &mut StreamerHost,
+    unload_to_title: &mut MessageWriter<UnloadToTitle>,
+    exit: &mut MessageWriter<AppExit>,
+    left_held: bool,
+) {
+    // Phase 1 (Non-destructive atomic save): keep streamer and world state intact on failure.
+    if let Some(streamer) = streamer_host.streamer.as_mut() {
+        let default_player = PlayerState::default();
+        let player = targets.player.as_deref().unwrap_or(&default_player);
+        let fly_cam = targets.fly_cam.single().ok();
+        let profile = targets.inventory.as_deref().map(|inv| &inv.profile);
+        if let Err(err) = save_active_world(streamer, cam_state, player, fly_cam, profile) {
+            save_error.set(target, err);
+            menu.nav.mark_transition(left_held);
+            return;
+        }
+    }
+
+    // Phase 2 (Teardown & Transition): only runs after Phase 1 fully succeeds.
+    save_error.clear();
+    menu.nav.mark_transition(left_held);
+    match target {
+        SaveExitTarget::Title => {
+            unload_to_title.write(UnloadToTitle::CompleteSavedReturn);
+        }
+        SaveExitTarget::Quit => {
+            if let Some(err) =
+                shutdown_saved_streamer(streamer_host, targets.persist_guard.as_deref_mut())
+            {
+                eprintln!("verdantor: {err}");
+            }
+            exit.write(AppExit::Success);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "菜单动作统一分发至状态路由、窗口参数、游玩模式与世界生命周期消息"
 )]
 fn apply_menu_action(
     action: MenuAction,
     menu: &mut PauseMenuState,
+    save_error: &mut PauseSaveError,
     cam_state: &mut CameraState,
     view_config: &mut ViewConfig,
     targets: &mut MenuActionTargets,
+    streamer_host: &mut StreamerHost,
     unload_to_title: &mut MessageWriter<UnloadToTitle>,
     exit: &mut MessageWriter<AppExit>,
     left_held: bool,
@@ -1406,13 +1512,56 @@ fn apply_menu_action(
         (Some(UiPage::PauseMain), MenuAction::OpenSettings) => {
             menu.goto_page(UiPage::Settings, left_held);
         }
-        (Some(UiPage::PauseMain), MenuAction::SaveAndTitle | MenuAction::RetrySave) => {
-            unload_to_title.write(UnloadToTitle::SaveAndReturn);
-        }
-        (Some(UiPage::PauseMain), MenuAction::DiscardAndTitle) => {
-            unload_to_title.write(UnloadToTitle::DiscardAndReturn);
+        (Some(UiPage::PauseMain), MenuAction::SaveAndTitle) => {
+            execute_two_phase_save_gate(
+                SaveExitTarget::Title,
+                menu,
+                save_error,
+                cam_state,
+                targets,
+                streamer_host,
+                unload_to_title,
+                exit,
+                left_held,
+            );
         }
         (Some(UiPage::PauseMain), MenuAction::SaveAndQuit) => {
+            execute_two_phase_save_gate(
+                SaveExitTarget::Quit,
+                menu,
+                save_error,
+                cam_state,
+                targets,
+                streamer_host,
+                unload_to_title,
+                exit,
+                left_held,
+            );
+        }
+        (Some(UiPage::PauseMain), MenuAction::RetrySave) => {
+            if let Some(target) = save_error.target() {
+                execute_two_phase_save_gate(
+                    target,
+                    menu,
+                    save_error,
+                    cam_state,
+                    targets,
+                    streamer_host,
+                    unload_to_title,
+                    exit,
+                    left_held,
+                );
+            }
+        }
+        (Some(UiPage::PauseMain), MenuAction::DiscardAndTitle) => {
+            save_error.clear();
+            menu.nav.mark_transition(left_held);
+            unload_to_title.write(UnloadToTitle::DiscardAndReturn);
+        }
+        (Some(UiPage::PauseMain), MenuAction::DiscardAndQuit) => {
+            save_error.clear();
+            discard_active_streamer(streamer_host, targets.persist_guard.as_deref_mut());
+            menu.nav.mark_transition(left_held);
             exit.write(AppExit::Success);
         }
         (Some(UiPage::Settings), MenuAction::TogglePlayMode) => {
@@ -1541,7 +1690,7 @@ fn sync_menu_ui(
     left_held: bool,
     can_return_title: bool,
     has_active_world: bool,
-    save_error: Option<&str>,
+    save_error: Option<&PauseSaveFailure>,
     route_changed: bool,
     nodes: &mut MenuNodes,
     texts: &mut Query<(&MenuTextSlot, &mut Text, &mut TextColor)>,
@@ -1549,19 +1698,51 @@ fn sync_menu_ui(
     let active_page = menu.active_page();
     let show_overlay = matches!(active_page, Some(UiPage::PauseMain | UiPage::Settings));
     let is_pause_main = active_page == Some(UiPage::PauseMain);
-    let has_save_error = save_error.is_some();
+    let save_error_target = save_error.map(|e| e.target);
     if let Ok((mut node, mut vis)) = nodes.overlay.single_mut() {
         set_flex_vis(&mut node, &mut vis, show_overlay);
     }
 
     for (slot, mut node, mut vis) in &mut nodes.main_slots {
-        let active = match *slot {
-            PauseMainSlot::SaveAndTitle => is_pause_main && can_return_title && !has_save_error,
-            PauseMainSlot::RetrySave | PauseMainSlot::DiscardAndTitle => {
-                is_pause_main && can_return_title && has_save_error
-            }
-            PauseMainSlot::ErrorBanner => is_pause_main && has_save_error,
-        };
+        let active = is_pause_main
+            && match *slot {
+                PauseMainSlot::SaveAndTitle => menu_action_visible(
+                    UiPage::PauseMain,
+                    can_return_title,
+                    has_active_world,
+                    save_error_target,
+                    MenuAction::SaveAndTitle,
+                ),
+                PauseMainSlot::RetrySave => menu_action_visible(
+                    UiPage::PauseMain,
+                    can_return_title,
+                    has_active_world,
+                    save_error_target,
+                    MenuAction::RetrySave,
+                ),
+                PauseMainSlot::DiscardAndTitle => menu_action_visible(
+                    UiPage::PauseMain,
+                    can_return_title,
+                    has_active_world,
+                    save_error_target,
+                    MenuAction::DiscardAndTitle,
+                ),
+                PauseMainSlot::DiscardAndQuit => menu_action_visible(
+                    UiPage::PauseMain,
+                    can_return_title,
+                    has_active_world,
+                    save_error_target,
+                    MenuAction::DiscardAndQuit,
+                ),
+                PauseMainSlot::SaveAndQuit => menu_action_visible(
+                    UiPage::PauseMain,
+                    can_return_title,
+                    has_active_world,
+                    save_error_target,
+                    MenuAction::SaveAndQuit,
+                ),
+                PauseMainSlot::ErrorBanner => save_error_target.is_some(),
+            };
         set_flex_vis(&mut node, &mut vis, active);
     }
     if let Ok((mut node, mut vis)) = nodes.play_mode_row.single_mut() {
@@ -1583,7 +1764,13 @@ fn sync_menu_ui(
     let is_borderless = display_mode == DisplayMode::Borderless;
     for (btn, mut rel_cursor, mut bg, mut border) in &mut nodes.buttons {
         let visible = active_page.is_some_and(|p| {
-            menu_action_visible(p, can_return_title, has_active_world, has_save_error, btn.0)
+            menu_action_visible(
+                p,
+                can_return_title,
+                has_active_world,
+                save_error_target,
+                btn.0,
+            )
         });
         if route_changed || !visible {
             *rel_cursor = RelativeCursorPosition::default();
@@ -1594,7 +1781,9 @@ fn sync_menu_ui(
         let hovered = visible && rel_cursor.cursor_over;
         let pressed = hovered && left_held;
         let tone = match btn.0 {
-            MenuAction::SaveAndQuit | MenuAction::DiscardAndTitle => ButtonTone::Danger,
+            MenuAction::SaveAndQuit | MenuAction::DiscardAndTitle | MenuAction::DiscardAndQuit => {
+                ButtonTone::Danger
+            }
             MenuAction::Resume | MenuAction::RetrySave => ButtonTone::Accent,
             MenuAction::TogglePlayMode if play_mode == PlayMode::Creative => ButtonTone::Accent,
             MenuAction::ToggleDisplayMode if is_borderless => ButtonTone::Accent,
@@ -1651,7 +1840,7 @@ fn sync_menu_ui(
             }
             MenuTextSlot::SaveError if is_pause_main => {
                 if let Some(err) = save_error {
-                    let clean = sanitize_ascii_ui(err);
+                    let clean = sanitize_ascii_ui(&err.message);
                     if clean.is_empty() {
                         set_text(&mut text, "Save failed: unknown error");
                     } else {
@@ -2316,6 +2505,9 @@ mod tests {
 
             click_menu_button(&mut app, MenuAction::SaveAndQuit);
             assert_eq!(app.should_exit(), Some(AppExit::Success));
+            assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+            assert!(app.world().resource::<PersistExitGuard>().is_flushed());
+            assert!(app.world().resource::<PauseSaveError>().0.is_none());
         }
 
         let (reopened, meta, _) = open_world_storage(temp_dir.path(), base_reg).expect("reopen");
@@ -2900,11 +3092,19 @@ mod tests {
             Display::Flex
         );
         assert_eq!(
+            slot_display(&mut app, PauseMainSlot::SaveAndQuit),
+            Display::Flex
+        );
+        assert_eq!(
             slot_display(&mut app, PauseMainSlot::RetrySave),
             Display::None
         );
         assert_eq!(
             slot_display(&mut app, PauseMainSlot::DiscardAndTitle),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::DiscardAndQuit),
             Display::None
         );
         assert_eq!(
@@ -2912,11 +3112,17 @@ mod tests {
             Display::None
         );
 
-        app.world_mut().resource_mut::<PauseSaveError>().0 = Some("disk full".to_owned());
+        app.world_mut()
+            .resource_mut::<PauseSaveError>()
+            .set(SaveExitTarget::Title, "disk full".to_owned());
         app.update();
 
         assert_eq!(
             slot_display(&mut app, PauseMainSlot::SaveAndTitle),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::SaveAndQuit),
             Display::None
         );
         assert_eq!(
@@ -2926,6 +3132,10 @@ mod tests {
         assert_eq!(
             slot_display(&mut app, PauseMainSlot::DiscardAndTitle),
             Display::Flex
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::DiscardAndQuit),
+            Display::None
         );
         assert_eq!(
             slot_display(&mut app, PauseMainSlot::ErrorBanner),
@@ -2956,6 +3166,10 @@ mod tests {
             Display::Flex
         );
         assert_eq!(
+            slot_display(&mut app, PauseMainSlot::SaveAndQuit),
+            Display::Flex
+        );
+        assert_eq!(
             slot_display(&mut app, PauseMainSlot::RetrySave),
             Display::None
         );
@@ -2964,8 +3178,42 @@ mod tests {
             Display::None
         );
         assert_eq!(
+            slot_display(&mut app, PauseMainSlot::DiscardAndQuit),
+            Display::None
+        );
+        assert_eq!(
             slot_display(&mut app, PauseMainSlot::ErrorBanner),
             Display::None
+        );
+
+        app.world_mut()
+            .resource_mut::<PauseSaveError>()
+            .set(SaveExitTarget::Quit, "read-only disk".to_owned());
+        app.update();
+
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::SaveAndTitle),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::SaveAndQuit),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::RetrySave),
+            Display::Flex
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::DiscardAndTitle),
+            Display::None
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::DiscardAndQuit),
+            Display::Flex
+        );
+        assert_eq!(
+            slot_display(&mut app, PauseMainSlot::ErrorBanner),
+            Display::Flex
         );
     }
 
@@ -2975,8 +3223,9 @@ mod tests {
         app.init_resource::<TitleAvailable>();
         app.update();
 
-        app.world_mut().resource_mut::<PauseSaveError>().0 =
-            Some("保存失败: 拒绝访问\n".to_owned());
+        app.world_mut()
+            .resource_mut::<PauseSaveError>()
+            .set(SaveExitTarget::Title, "保存失败: 拒绝访问\n".to_owned());
         app.update();
 
         let err_text = {
@@ -3155,5 +3404,197 @@ mod tests {
                 MaxFps::from_option(expected_opt)
             );
         }
+    }
+
+    #[test]
+    fn save_and_quit_failure_without_title_plugin_recovers_on_retry_and_supports_discard() {
+        let base_reg = ContentRegistry::builtin_core();
+        let brick = base_reg.block_id_by_name("core:brick").unwrap();
+
+        // Part A: without TitlePlugin (TitleAvailable absent), failure blocks exit and Retry Save succeeds.
+        let retry_dir = TempWorldDir::prepare().expect("temp dir");
+        {
+            let (storage, _, _) =
+                create_world_storage(retry_dir.path(), TerrainConfig::default().seed, base_reg)
+                    .expect("create");
+            let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, Some(storage));
+            assert!(app.world().get_resource::<TitleAvailable>().is_none());
+
+            let orig_y = {
+                let world = app.world_mut();
+                world.resource_mut::<CameraState>().yaw = 0.88;
+                world.resource_mut::<PlayerState>().mode = MoveMode::Walk;
+                let mut host = world.non_send_mut::<StreamerHost>();
+                assert_eq!(
+                    host.streamer
+                        .as_mut()
+                        .unwrap()
+                        .edit_block([2, 20, 2], brick)
+                        .modified_voxels,
+                    1
+                );
+                let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                let mut tf = cam_q.single_mut(world).unwrap();
+                let y = tf.translation.y;
+                tf.translation.y = f32::NAN;
+                y
+            };
+
+            click_menu_button(&mut app, MenuAction::SaveAndQuit);
+            assert!(app.should_exit().is_none());
+            assert!(app.world().non_send::<StreamerHost>().streamer.is_some());
+            assert!(!app.world().resource::<PersistExitGuard>().is_flushed());
+            assert_eq!(
+                app.world().resource::<PauseSaveError>().target(),
+                Some(SaveExitTarget::Quit)
+            );
+
+            let slot_display = |app: &mut App, target: PauseMainSlot| -> Display {
+                let world = app.world_mut();
+                let mut q = world.query::<(&PauseMainSlot, &Node)>();
+                q.iter(world)
+                    .find(|(slot, _)| **slot == target)
+                    .unwrap()
+                    .1
+                    .display
+            };
+            assert_eq!(
+                slot_display(&mut app, PauseMainSlot::SaveAndTitle),
+                Display::None
+            );
+            assert_eq!(
+                slot_display(&mut app, PauseMainSlot::SaveAndQuit),
+                Display::None
+            );
+            assert_eq!(
+                slot_display(&mut app, PauseMainSlot::DiscardAndTitle),
+                Display::None
+            );
+            assert_eq!(
+                slot_display(&mut app, PauseMainSlot::RetrySave),
+                Display::Flex
+            );
+            assert_eq!(
+                slot_display(&mut app, PauseMainSlot::DiscardAndQuit),
+                Display::Flex
+            );
+            assert_eq!(
+                slot_display(&mut app, PauseMainSlot::ErrorBanner),
+                Display::Flex
+            );
+
+            {
+                let world = app.world_mut();
+                let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                cam_q.single_mut(world).unwrap().translation.y = orig_y;
+            }
+            click_menu_button(&mut app, MenuAction::RetrySave);
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
+            assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+            assert!(app.world().resource::<PersistExitGuard>().is_flushed());
+            assert!(app.world().resource::<PauseSaveError>().0.is_none());
+        }
+        let (reopened, meta, _) = open_world_storage(retry_dir.path(), base_reg).expect("reopen");
+        assert_eq!(meta.player_yaw_pitch[0], 0.88);
+        assert!(meta.walk_mode);
+        assert_eq!(reopened.stats().saved_chunks, 1);
+        reopened.flush_and_shutdown().expect("shutdown");
+
+        // Part B: without TitlePlugin, Discard & Quit exits without writing unsaved changes.
+        let discard_dir = TempWorldDir::prepare().expect("temp dir");
+        {
+            let (storage, _, _) =
+                create_world_storage(discard_dir.path(), TerrainConfig::default().seed, base_reg)
+                    .expect("create");
+            let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, Some(storage));
+
+            {
+                let world = app.world_mut();
+                world.resource_mut::<CameraState>().yaw = 1.44;
+                let mut host = world.non_send_mut::<StreamerHost>();
+                assert_eq!(
+                    host.streamer
+                        .as_mut()
+                        .unwrap()
+                        .edit_block([2, 20, 2], brick)
+                        .modified_voxels,
+                    1
+                );
+                let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                cam_q.single_mut(world).unwrap().translation.y = f32::NAN;
+            }
+
+            click_menu_button(&mut app, MenuAction::SaveAndQuit);
+            assert!(app.should_exit().is_none());
+            assert_eq!(
+                app.world().resource::<PauseSaveError>().target(),
+                Some(SaveExitTarget::Quit)
+            );
+
+            click_menu_button(&mut app, MenuAction::DiscardAndQuit);
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
+            assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+            assert!(app.world().resource::<PersistExitGuard>().is_flushed());
+            assert!(app.world().resource::<PauseSaveError>().0.is_none());
+        }
+        let (reopened_discard, meta_discard, _) =
+            open_world_storage(discard_dir.path(), base_reg).expect("reopen");
+        assert!((meta_discard.player_yaw_pitch[0] - CameraState::DEFAULT_YAW).abs() < 1e-6);
+        assert_eq!(reopened_discard.stats().saved_chunks, 0);
+        reopened_discard.flush_and_shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn window_close_on_app_exit_preserves_best_effort_save_including_after_save_failure() {
+        let temp_dir = TempWorldDir::prepare().expect("temp dir");
+        let base_reg = ContentRegistry::builtin_core();
+        let brick = base_reg.block_id_by_name("core:brick").unwrap();
+        {
+            let (storage, _, _) =
+                create_world_storage(temp_dir.path(), TerrainConfig::default().seed, base_reg)
+                    .expect("create");
+            let (mut app, _) = setup_interactive_test_app(PresentMode::AutoVsync, Some(storage));
+
+            let orig_y = {
+                let world = app.world_mut();
+                world.resource_mut::<CameraState>().yaw = 0.55;
+                let mut host = world.non_send_mut::<StreamerHost>();
+                assert_eq!(
+                    host.streamer
+                        .as_mut()
+                        .unwrap()
+                        .edit_block([2, 20, 2], brick)
+                        .modified_voxels,
+                    1
+                );
+                let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                let mut tf = cam_q.single_mut(world).unwrap();
+                let y = tf.translation.y;
+                tf.translation.y = f32::NAN;
+                y
+            };
+
+            // Save & Quit fails Phase 1 -> PersistExitGuard stays unflushed and streamer intact.
+            click_menu_button(&mut app, MenuAction::SaveAndQuit);
+            assert!(!app.world().resource::<PersistExitGuard>().is_flushed());
+            assert!(app.world().non_send::<StreamerHost>().streamer.is_some());
+
+            // Restore valid state and simulate OS window close button (AppExit::Success -> OnAppExitSystems).
+            {
+                let world = app.world_mut();
+                let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+                cam_q.single_mut(world).unwrap().translation.y = orig_y;
+            }
+            app.world_mut().write_message(AppExit::Success);
+            app.update();
+
+            assert!(app.world().resource::<PersistExitGuard>().is_flushed());
+            assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        }
+
+        let (reopened, meta, _) = open_world_storage(temp_dir.path(), base_reg).expect("reopen");
+        assert!((meta.player_yaw_pitch[0] - 0.55).abs() < 1e-6);
+        assert_eq!(reopened.stats().saved_chunks, 1);
+        reopened.flush_and_shutdown().expect("shutdown");
     }
 }

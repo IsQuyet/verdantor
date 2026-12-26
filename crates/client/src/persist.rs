@@ -141,7 +141,7 @@ struct PendingAutosave {
 }
 
 #[derive(Resource)]
-struct PersistExitGuard {
+pub(crate) struct PersistExitGuard {
     flushed: bool,
     last_storage_ptr: Option<usize>,
     profile_rev: u64,
@@ -173,6 +173,17 @@ impl PersistExitGuard {
         self.last_pose = None;
         self.pending_autosave = None;
         self.autosave_timer.reset();
+    }
+
+    #[inline]
+    pub(crate) fn mark_flushed(&mut self) {
+        self.flushed = true;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_flushed(&self) -> bool {
+        self.flushed
     }
 
     #[inline]
@@ -332,7 +343,7 @@ pub(crate) fn build_updated_meta(
     }
 }
 
-/// Phase 1 of two-phase Save & Return to Title: atomically commit dirty terrain chunks,
+/// Phase 1 of two-phase Save & Return / Save & Quit: atomically commit dirty terrain chunks,
 /// `WorldMeta` (player pose/orientation/move mode), and `PlayerProfile` (play mode/inventory/dock)
 /// inside a single `world.redb` ACID transaction while keeping `WorldStreamer` intact.
 pub(crate) fn save_active_world(
@@ -349,6 +360,37 @@ pub(crate) fn save_active_world(
     streamer
         .save_snapshot(updated_meta, profile)
         .map_err(|err| format_io_save_error("Failed to save world state", &err))
+}
+
+/// Phase 2 shutdown after Phase 1 atomic save succeeded: take and shut down `WorldStreamer`,
+/// optionally marking [`PersistExitGuard`] as flushed so `OnAppExitSystems` does not double-save.
+pub(crate) fn shutdown_saved_streamer(
+    streamer_host: &mut StreamerHost,
+    guard: Option<&mut PersistExitGuard>,
+) -> Option<String> {
+    if let Some(guard) = guard {
+        guard.mark_flushed();
+    }
+    streamer_host.take_and_reset_channel().and_then(|streamer| {
+        streamer
+            .shutdown()
+            .err()
+            .map(|e| format_io_save_error("Failed to flush and close world storage", &e))
+    })
+}
+
+/// Discard active world session without saving pending dirty state, shutting down `WorldStreamer`
+/// and optionally marking [`PersistExitGuard`] as flushed when exiting the application.
+pub(crate) fn discard_active_streamer(
+    streamer_host: &mut StreamerHost,
+    guard: Option<&mut PersistExitGuard>,
+) {
+    if let Some(guard) = guard {
+        guard.mark_flushed();
+    }
+    if let Some(streamer) = streamer_host.take_and_reset_channel() {
+        streamer.shutdown_discard();
+    }
 }
 
 pub(crate) fn save_and_shutdown_streamer(

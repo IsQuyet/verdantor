@@ -28,8 +28,8 @@ use crate::menu::{
     UnloadToTitle, apply_button_style, set_flex_vis, set_text,
 };
 use crate::persist::{
-    OpenWorldError, format_db_fault_reason, format_io_save_error, open_world_storage,
-    save_active_world, save_and_shutdown_streamer,
+    OpenWorldError, discard_active_streamer, format_db_fault_reason, format_io_save_error,
+    open_world_storage, save_and_shutdown_streamer, shutdown_saved_streamer,
 };
 use crate::player::PlayerState;
 use renderer::camera::{CameraState, FlyCamera, ViewConfig};
@@ -815,7 +815,6 @@ fn drive_title_screen(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut unload_events: MessageReader<UnloadToTitle>,
     mut menu: ResMut<PauseMenuState>,
-    mut save_error: ResMut<PauseSaveError>,
     mut title: ResMut<TitleState>,
     mut prev_page: Local<Option<UiPage>>,
     mut last_route_key: Local<Option<(Option<UiPage>, u64)>>,
@@ -833,23 +832,11 @@ fn drive_title_screen(
     if let Some(unload_action) = unload_events.read().next().copied() {
         unload_events.clear();
         match unload_action {
-            UnloadToTitle::SaveAndReturn => {
-                unload_world_with_save(
-                    &mut menu,
-                    &mut title,
-                    &mut save_error,
-                    &mut lifecycle,
-                    left_held,
-                );
+            UnloadToTitle::CompleteSavedReturn => {
+                complete_saved_return_to_title(&mut menu, &mut title, &mut lifecycle, left_held);
             }
             UnloadToTitle::DiscardAndReturn => {
-                discard_world_to_title(
-                    &mut menu,
-                    &mut title,
-                    &mut save_error,
-                    &mut lifecycle,
-                    left_held,
-                );
+                discard_world_to_title(&mut menu, &mut title, &mut lifecycle, left_held);
             }
         }
     }
@@ -1280,52 +1267,24 @@ fn load_world(
     Ok(())
 }
 
-fn unload_world_with_save(
+fn complete_saved_return_to_title(
     menu: &mut PauseMenuState,
     title: &mut TitleState,
-    save_error: &mut PauseSaveError,
     lifecycle: &mut WorldLifecycleParams,
     left_held: bool,
 ) {
-    // Phase 1 (Non-destructive Save): keep streamer and all active world state intact.
-    if let Some(streamer) = lifecycle.streamer_host.streamer.as_mut()
-        && let Err(err) = save_active_world(
-            streamer,
-            &lifecycle.cam_state,
-            &lifecycle.player,
-            lifecycle.fly_cam.single().ok(),
-            Some(&lifecycle.inventory.profile),
-        )
-    {
-        save_error.0 = Some(err);
-        menu.nav.mark_transition(left_held);
-        return;
-    }
-
-    // Phase 2 (Teardown & Return to Title): only runs after Phase 1 fully succeeds.
-    save_error.0 = None;
-    let shutdown_err = if let Some(streamer) = lifecycle.streamer_host.take_and_reset_channel() {
-        streamer
-            .shutdown()
-            .err()
-            .map(|e| format_io_save_error("Failed to flush and close world storage", &e))
-    } else {
-        None
-    };
+    // Phase 2 (Teardown & Return to Title): Phase 1 already succeeded in the unified save gate.
+    let shutdown_err = shutdown_saved_streamer(&mut lifecycle.streamer_host, None);
     finish_teardown_to_title(menu, title, lifecycle, left_held, shutdown_err);
 }
 
 fn discard_world_to_title(
     menu: &mut PauseMenuState,
     title: &mut TitleState,
-    save_error: &mut PauseSaveError,
     lifecycle: &mut WorldLifecycleParams,
     left_held: bool,
 ) {
-    save_error.0 = None;
-    if let Some(streamer) = lifecycle.streamer_host.take_and_reset_channel() {
-        streamer.shutdown_discard();
-    }
+    discard_active_streamer(&mut lifecycle.streamer_host, None);
     finish_teardown_to_title(menu, title, lifecycle, left_held, None);
 }
 
@@ -1720,8 +1679,8 @@ mod tests {
     use super::*;
     use crate::editing::{CrosshairRoot, EditingPlugin};
     use crate::hud::{HudPanel, HudPlugin};
-    use crate::menu::{GameMode, MenuAction, MenuButton, MenuPlugin};
-    use crate::persist::PersistExitPlugin;
+    use crate::menu::{GameMode, MenuAction, MenuButton, MenuPlugin, SaveExitTarget};
+    use crate::persist::{PersistExitGuard, PersistExitPlugin};
     use crate::player::PlayerPlugin;
     use renderer::camera::{CameraPlugin, RenderScaleCompositeCamera};
     use renderer::world_sync::WorldSyncPlugin;
@@ -2648,9 +2607,25 @@ mod tests {
                 .unwrap()
                 .1
                 .display;
+            let save_quit_vis = world
+                .query::<(&MenuButton, &Node)>()
+                .iter(world)
+                .find(|(b, _)| b.0 == MenuAction::SaveAndQuit)
+                .unwrap()
+                .1
+                .display;
+            let discard_quit_vis = world
+                .query::<(&MenuButton, &Node)>()
+                .iter(world)
+                .find(|(b, _)| b.0 == MenuAction::DiscardAndQuit)
+                .unwrap()
+                .1
+                .display;
             assert_eq!(retry_vis, Display::Flex);
             assert_eq!(discard_vis, Display::Flex);
             assert_eq!(save_title_vis, Display::None);
+            assert_eq!(save_quit_vis, Display::None);
+            assert_eq!(discard_quit_vis, Display::None);
         }
 
         // Restore valid camera position and click Retry Save -> Phase 1 + Phase 2 succeed cleanly.
@@ -2795,6 +2770,214 @@ mod tests {
                 .instances()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn save_and_quit_failure_preserves_active_world_and_recovers_on_retry() {
+        let guard = TempSavesGuard::new("two_phase_quit_retry");
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        app.world_mut().resource_mut::<TitleState>().seed_input = "quit-retry".to_owned();
+        click_title(&mut app, TitleAction::CreateAndPlay);
+        step_until_world_settled(&mut app);
+        let world_dir = guard.0.join("world-1");
+
+        let (edited_vox, brick_id) = {
+            let world = app.world_mut();
+            let reg = Arc::clone(&world.resource::<BaseContentRegistry>().0);
+            {
+                let mut inv = world.resource_mut::<PlayerInventory>();
+                inv.profile.play_mode = PlayMode::Creative;
+                assert_eq!(inv.profile.inventory.add_item("core:brick", 6, &reg), 0);
+            }
+            world.resource_mut::<crate::player::PlayerState>().mode = crate::player::MoveMode::Walk;
+            world.resource_mut::<CameraState>().yaw = 0.72;
+            let hit = world
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                .unwrap();
+            let place = hit.place_voxel;
+            let brick_id = reg.block_id_by_name("core:brick").unwrap();
+            let out = world
+                .non_send_mut::<StreamerHost>()
+                .streamer
+                .as_mut()
+                .unwrap()
+                .edit_block(place, brick_id);
+            assert_eq!(out.modified_voxels, 1);
+            (place, brick_id)
+        };
+        let b_cc = ChunkCoord::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
+        let b_lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
+        let terrain_count_before = app
+            .world_mut()
+            .query_filtered::<Entity, With<TerrainChunk>>()
+            .iter(app.world())
+            .count();
+        assert!(terrain_count_before > 0);
+
+        press_key(&mut app, KeyCode::Escape);
+        let orig_y = {
+            let world = app.world_mut();
+            let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+            let mut tf = cam_q.single_mut(world).expect("single FlyCamera");
+            let y = tf.translation.y;
+            tf.translation.y = f32::NAN;
+            y
+        };
+
+        click_menu(&mut app, MenuAction::SaveAndQuit);
+        assert!(app.should_exit().is_none());
+
+        {
+            let world = app.world_mut();
+            let menu = world.resource::<PauseMenuState>();
+            assert_eq!(menu.mode, GameMode::Paused);
+            assert_eq!(menu.page, UiPage::PauseMain);
+            assert!(world.non_send::<StreamerHost>().streamer.is_some());
+            assert!(!world.resource::<PersistExitGuard>().is_flushed());
+            assert_eq!(
+                world
+                    .query_filtered::<Entity, With<TerrainChunk>>()
+                    .iter(world)
+                    .count(),
+                terrain_count_before
+            );
+            assert_eq!(
+                world.resource::<PauseSaveError>().target(),
+                Some(SaveExitTarget::Quit)
+            );
+
+            let mut btn_display = |action: MenuAction| -> Display {
+                world
+                    .query::<(&MenuButton, &Node)>()
+                    .iter(world)
+                    .find(|(b, _)| b.0 == action)
+                    .unwrap()
+                    .1
+                    .display
+            };
+            assert_eq!(btn_display(MenuAction::SaveAndTitle), Display::None);
+            assert_eq!(btn_display(MenuAction::SaveAndQuit), Display::None);
+            assert_eq!(btn_display(MenuAction::DiscardAndTitle), Display::None);
+            assert_eq!(btn_display(MenuAction::RetrySave), Display::Flex);
+            assert_eq!(btn_display(MenuAction::DiscardAndQuit), Display::Flex);
+            let err_banner_vis = world
+                .query::<(&crate::menu::MenuTextSlot, &Text)>()
+                .iter(world)
+                .find(|(slot, _)| **slot == crate::menu::MenuTextSlot::SaveError)
+                .map(|(_, t)| t.0.clone())
+                .unwrap();
+            assert!(err_banner_vis.starts_with("Save failed:") && err_banner_vis.is_ascii());
+        }
+
+        // Restore valid camera position and click Retry Save -> saves atomically and exits.
+        {
+            let world = app.world_mut();
+            let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+            cam_q
+                .single_mut(world)
+                .expect("single FlyCamera")
+                .translation
+                .y = orig_y;
+        }
+        click_menu(&mut app, MenuAction::RetrySave);
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+        assert!(app.world().resource::<PauseSaveError>().0.is_none());
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        assert!(app.world().resource::<PersistExitGuard>().is_flushed());
+
+        let base_reg = BaseContentRegistry::default().0;
+        let (reopened, meta, bound) = open_world_storage(&world_dir, &base_reg).expect("reopen");
+        assert!((meta.player_yaw_pitch[0] - 0.72).abs() < 1e-5);
+        assert!(meta.walk_mode);
+        let loaded_chunk = reopened.load_chunk(b_cc).unwrap().unwrap();
+        assert_eq!(loaded_chunk.get(b_lp.index()).block, brick_id);
+        let profile = reopened.load_player_profile(&bound).unwrap();
+        assert_eq!(profile.play_mode, PlayMode::Creative);
+        assert_eq!(profile.inventory.instances().len(), 1);
+        assert_eq!(profile.inventory.instances()[0].count, 6);
+        reopened.flush_and_shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn save_and_quit_failure_then_discard_and_quit_exits_without_saving() {
+        let guard = TempSavesGuard::new("two_phase_quit_discard");
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        app.world_mut().resource_mut::<TitleState>().seed_input = "quit-discard".to_owned();
+        click_title(&mut app, TitleAction::CreateAndPlay);
+        step_until_world_settled(&mut app);
+        let world_dir = guard.0.join("world-1");
+
+        let initial_yaw = app.world().resource::<CameraState>().yaw;
+        {
+            let world = app.world_mut();
+            let reg = Arc::clone(&world.resource::<BaseContentRegistry>().0);
+            let mut inv = world.resource_mut::<PlayerInventory>();
+            assert_eq!(inv.profile.inventory.add_item("core:brick", 4, &reg), 0);
+            world.resource_mut::<CameraState>().yaw = initial_yaw + 1.15;
+            let brick_id = reg.block_id_by_name("core:brick").unwrap();
+            let hit = world
+                .non_send::<StreamerHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .collider()
+                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+                .unwrap();
+            let out = world
+                .non_send_mut::<StreamerHost>()
+                .streamer
+                .as_mut()
+                .unwrap()
+                .edit_block(hit.place_voxel, brick_id);
+            assert_eq!(out.modified_voxels, 1);
+        }
+
+        press_key(&mut app, KeyCode::Escape);
+        {
+            let world = app.world_mut();
+            let mut cam_q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
+            cam_q
+                .single_mut(world)
+                .expect("single FlyCamera")
+                .translation
+                .y = f32::NAN;
+        }
+
+        click_menu(&mut app, MenuAction::SaveAndQuit);
+        assert!(app.should_exit().is_none());
+        assert_eq!(
+            app.world().resource::<PauseSaveError>().target(),
+            Some(SaveExitTarget::Quit)
+        );
+
+        click_menu(&mut app, MenuAction::DiscardAndQuit);
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+        assert!(app.world().resource::<PauseSaveError>().0.is_none());
+        assert!(app.world().non_send::<StreamerHost>().streamer.is_none());
+        assert!(app.world().resource::<PersistExitGuard>().is_flushed());
+
+        let base_reg = BaseContentRegistry::default().0;
+        let (reopened, meta, bound) = open_world_storage(&world_dir, &base_reg).expect("reopen");
+        assert!((meta.player_yaw_pitch[0] - initial_yaw).abs() < 1e-5);
+        assert_eq!(reopened.saved_chunk_count(), 0);
+        assert!(
+            reopened
+                .load_player_profile(&bound)
+                .unwrap()
+                .inventory
+                .instances()
+                .is_empty()
+        );
+        reopened.flush_and_shutdown().expect("shutdown");
     }
 
     #[test]
