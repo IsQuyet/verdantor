@@ -175,7 +175,7 @@ where
                     "Verdantor 体素地形客户端\n\
                      用法: verdantor [--data-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene [--bench-suite <render|streaming|edit|persist|full> | --bench-stages <s1,s2,...>] [--bench-out <path>] [--bench-warmup-secs <sec>] [--bench-steady-secs <sec>] [--bench-timeout-secs <sec>] [--bench-expected-res <WxH>] [--bench-max-throughput] | --bench-edit | --bench-persist] [--speed <mps>]\n\
                      --data-dir <dir>          覆盖本地游戏数据根目录（优先于 VERDANTOR_DATA_DIR；默认使用系统标准应用数据目录）\n\
-                     --pack <dir>              覆盖官方内容包目录（默认按可执行文件位置探测 packs/core，缺失则告警并回退内嵌核心包）\n\
+                     --pack <dir>              覆盖官方内容包目录（默认按 CARGO_MANIFEST_DIR、可执行文件目录及 Linux XDG_DATA_DIRS 探测 packs/core，缺失则告警并回退内嵌核心包）\n\
                      --texture-size <px>       覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
                      --radius <chunks>         基础视距半径（根网格半径，默认 8；L0-L4 有效半径 2048m）\n\
                      --lod-max <0..=4>         最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
@@ -318,10 +318,11 @@ where
                 bench_stages = Some(parse_bench_stages_cli(&val)?);
             }
             "--bench-out" => {
-                let Some(val) = args.next() else {
-                    return Err("--bench-out 缺少文件路径参数".to_owned());
-                };
-                bench_out = Some(PathBuf::from(val));
+                bench_out = Some(PathBuf::from(next_utf8_arg(
+                    &mut args,
+                    "--bench-out",
+                    "--bench-out 缺少文件路径参数",
+                )?));
             }
             "--bench-warmup-secs" => {
                 let val = next_utf8_arg(
@@ -734,14 +735,13 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let (base_registry, content_warning) =
-        match load_base_content(opts.pack_dir.as_deref(), opts.data_dir.as_deref()) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                eprintln!("{err}");
-                return ExitCode::FAILURE;
-            }
-        };
+    let (base_registry, content_warning) = match load_base_content(opts.pack_dir.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let content = Arc::new(base_registry.clone());
     let bench_plan = resolve_bench_plan(&opts);
@@ -1849,22 +1849,26 @@ mod tests {
         {
             let non_utf8_data = make_non_utf8(1);
             let non_utf8_pack = make_non_utf8(2);
-            let non_utf8_out = make_non_utf8(3);
             let parsed = parse_args_from([
                 OsString::from("--data-dir"),
                 non_utf8_data.clone(),
                 OsString::from("--pack"),
                 non_utf8_pack.clone(),
-                OsString::from("--bench-scene"),
-                OsString::from("--bench-out"),
-                non_utf8_out.clone(),
             ])
-            .expect("non-UTF-8 path args must parse without panic")
+            .expect("non-UTF-8 --data-dir/--pack args must parse without panic")
             .expect("should not exit on help");
             assert_eq!(parsed.data_dir, Some(PathBuf::from(non_utf8_data)));
             assert_eq!(parsed.pack_dir, Some(PathBuf::from(non_utf8_pack)));
-            assert_eq!(parsed.bench_out, Some(PathBuf::from(non_utf8_out)));
 
+            assert!(
+                parse_args_from([
+                    OsString::from("--bench-scene"),
+                    OsString::from("--bench-out"),
+                    make_non_utf8(3),
+                ])
+                .is_err(),
+                "--bench-out must reject non-UTF-8 path per TOML UTF-8 requirement"
+            );
             assert!(parse_args_from([OsString::from("--pack"), OsString::from("  ")]).is_err());
             assert!(parse_args_from([OsString::from("--radius"), make_non_utf8(4)]).is_err());
             assert!(parse_args_from([make_non_utf8(5)]).is_err());

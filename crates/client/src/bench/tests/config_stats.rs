@@ -279,78 +279,23 @@ fn runner_identity_embeds_compile_time_git_metadata_independently_of_cwd() {
 }
 
 #[test]
-fn derive_raw_csv_path_preserves_distinct_non_utf8_stems_in_same_directory() {
-    use std::ffi::OsString;
+fn derive_raw_csv_path_keeps_parent_dir_and_handles_empty_stem() {
     use std::path::Path;
 
     use crate::bench::export::derive_raw_csv_path;
 
-    let dir = Path::new("bench_out");
-    #[cfg(windows)]
-    let (name_a, name_b) = {
-        use std::os::windows::ffi::OsStringExt;
-        (
-            OsString::from_wide(&[
-                b'r' as u16,
-                0xD800,
-                b'1' as u16,
-                b'.' as u16,
-                b't' as u16,
-                b'o' as u16,
-                b'm' as u16,
-                b'l' as u16,
-            ]),
-            OsString::from_wide(&[
-                b'r' as u16,
-                0xD800,
-                b'2' as u16,
-                b'.' as u16,
-                b't' as u16,
-                b'o' as u16,
-                b'm' as u16,
-                b'l' as u16,
-            ]),
-        )
-    };
-    #[cfg(unix)]
-    let (name_a, name_b) = {
-        use std::os::unix::ffi::OsStringExt;
-        (
-            OsString::from_vec(b"r\xff1.toml".to_vec()),
-            OsString::from_vec(b"r\xff2.toml".to_vec()),
-        )
-    };
-    #[cfg(any(windows, unix))]
-    {
-        let report_a = dir.join(name_a);
-        let report_b = dir.join(name_b);
-        let csv_a = derive_raw_csv_path(&report_a);
-        let csv_b = derive_raw_csv_path(&report_b);
-        assert_eq!(csv_a.parent(), Some(dir));
-        assert_eq!(csv_b.parent(), Some(dir));
-        assert_ne!(csv_a, csv_b);
-        assert!(
-            csv_a
-                .as_os_str()
-                .as_encoded_bytes()
-                .ends_with(b".frames.csv")
-        );
-        assert!(
-            csv_b
-                .as_os_str()
-                .as_encoded_bytes()
-                .ends_with(b".frames.csv")
-        );
-        assert_ne!(
-            csv_a.file_name(),
-            Some(std::ffi::OsStr::new("bench.frames.csv"))
-        );
-        assert_ne!(
-            csv_b.file_name(),
-            Some(std::ffi::OsStr::new("bench.frames.csv"))
-        );
-    }
-
+    assert_eq!(
+        derive_raw_csv_path(Path::new("bench_out/render.toml")),
+        PathBuf::from("bench_out/render.frames.csv")
+    );
+    assert_eq!(
+        derive_raw_csv_path(Path::new("bench_out/run.2026.toml")),
+        PathBuf::from("bench_out/run.2026.frames.csv")
+    );
+    assert_eq!(
+        derive_raw_csv_path(Path::new("render.toml")),
+        PathBuf::from("render.frames.csv")
+    );
     assert_eq!(
         derive_raw_csv_path(Path::new("")),
         PathBuf::from("bench.frames.csv")
