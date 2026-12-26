@@ -999,6 +999,14 @@ fn handle_new_world_keys(
     lifecycle: &mut WorldLifecycleParams,
     left_held: bool,
 ) {
+    // 同帧先消费 IME 提交文本，确保随后到达的 Enter / Tab / Backspace 等按键作用于完整输入结果。
+    for ev in ime_events.read() {
+        if let Ime::Commit { value, .. } = ev {
+            push_field_text(title.focused_field, title.active_input_mut(), value);
+            title.error = None;
+        }
+    }
+
     let ctrl_held = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let mut submit = false;
     let mut cancel = false;
@@ -1047,17 +1055,6 @@ fn handle_new_world_keys(
                 _ => {}
             }
         }
-    }
-
-    if !cancel && !submit {
-        for ev in ime_events.read() {
-            if let Ime::Commit { value, .. } = ev {
-                push_field_text(title.focused_field, title.active_input_mut(), value);
-                title.error = None;
-            }
-        }
-    } else {
-        ime_events.clear();
     }
 
     if cancel {
@@ -4626,5 +4623,81 @@ mod tests {
         click_title(&mut app, TitleAction::ConfirmDelete);
         assert!(!world_dir.exists());
         assert!(app.world().resource::<TitleState>().worlds.is_empty());
+    }
+
+    #[test]
+    fn title_ui_same_frame_ime_commit_before_enter_and_tab_preserves_text_without_misrouting() {
+        // 1. 同一帧内先收到 Ime::Commit("我的世界") 再收到 KeyCode::Enter：
+        //    单次 app.update() 后必须完整写入 name_input 并立即创建该显示名的世界。
+        let enter_guard = TempSavesGuard::new("ime_same_frame_enter");
+        let (mut enter_app, enter_win) = setup_title_test_app(enter_guard.0.clone());
+        click_title(&mut enter_app, TitleAction::OpenNewWorld);
+        enter_app
+            .world_mut()
+            .resource_mut::<TitleState>()
+            .name_input
+            .clear();
+
+        enter_app.world_mut().write_message(Ime::Commit {
+            window: enter_win,
+            value: "我的世界".to_owned(),
+        });
+        enter_app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::Enter,
+            logical_key: Key::Enter,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: enter_win,
+        });
+        enter_app.update();
+
+        assert_eq!(
+            enter_app.world().resource::<TitleState>().name_input,
+            "我的世界"
+        );
+        assert_eq!(
+            enter_app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        let enter_storage = enter_app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .and_then(|s| s.storage())
+            .expect("enter should create and open world");
+        assert_eq!(enter_storage.meta().display_name, "我的世界");
+
+        // 2. 同一帧内先收到 Ime::Commit("我的世界") 再收到 KeyCode::Tab：
+        //    中文必须完整落入 name_input，随后才切焦点到 Seed（seed_input 保持为空）。
+        let tab_guard = TempSavesGuard::new("ime_same_frame_tab");
+        let (mut tab_app, tab_win) = setup_title_test_app(tab_guard.0.clone());
+        click_title(&mut tab_app, TitleAction::OpenNewWorld);
+        tab_app
+            .world_mut()
+            .resource_mut::<TitleState>()
+            .name_input
+            .clear();
+
+        tab_app.world_mut().write_message(Ime::Commit {
+            window: tab_win,
+            value: "我的世界".to_owned(),
+        });
+        tab_app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::Tab,
+            logical_key: Key::Tab,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: tab_win,
+        });
+        tab_app.update();
+
+        let title = tab_app.world().resource::<TitleState>();
+        assert_eq!(title.name_input, "我的世界");
+        assert!(title.seed_input.is_empty());
+        assert_eq!(title.focused_field, InputField::Seed);
+        assert!(!tab_app.world().get::<Window>(tab_win).unwrap().ime_enabled);
     }
 }
