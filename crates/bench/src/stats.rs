@@ -1,6 +1,5 @@
-use crate::diagnostics::FrameDiagnostics;
 #[cfg(any(feature = "gpu-timing", test))]
-use crate::diagnostics::GpuPassBatch;
+use renderer::telemetry::GpuPassBatch;
 use renderer::world_sync::{RenderSnapshot, WorldSyncState};
 
 use super::config::{
@@ -232,7 +231,7 @@ pub(super) struct PhaseAccum {
 
 pub(super) struct PhaseFinalizeCtx<'a> {
     pub(super) raw_samples: &'a [RawFrameSample],
-    pub(super) diag: Option<&'a FrameDiagnostics>,
+    pub(super) spike_seqs: &'a [u64],
     pub(super) gpu_timing_enabled: bool,
     pub(super) timestamp_query_supported: Option<bool>,
 }
@@ -363,17 +362,16 @@ impl PhaseAccum {
         let (over_budget_frames, longest_over_budget_streak) =
             count_over_budget(&dts, OVER_BUDGET_THRESHOLD_MS);
 
-        let spikes = ctx
-            .diag
-            .map(|d| d.spikes_in_seq_range(self.start_seq, self.end_seq));
         let severe_long_frames = ctx
             .raw_samples
             .iter()
             .filter(|s| matches_sample(s) && s.dt_ms >= SEVERE_FRAME_THRESHOLD_MS)
             .map(|s| {
-                let matched = spikes
-                    .as_ref()
-                    .and_then(|list| list.iter().find(|ev| ev.frame_index == s.frame_seq));
+                let in_seq_range = self.start_seq.is_none_or(|st| s.frame_seq >= st)
+                    && self.end_seq.is_none_or(|en| s.frame_seq <= en);
+                let diag_spike_seq =
+                    (s.frame_seq > 0 && in_seq_range && ctx.spike_seqs.contains(&s.frame_seq))
+                        .then_some(s.frame_seq);
                 let cur_render = s.render_timing;
                 let prev_render = s.prev_render_timing;
                 // Last(RecordFrameEnd) 至上一帧 RenderApp(PostCleanup) 的重叠窗（非可加窗口，可与 bench_last 重叠并包含在 pre_extract 内）。
@@ -387,14 +385,10 @@ impl PhaseAccum {
                     timestamp_ns: s.timestamp_ns,
                     frame_ms: s.dt_ms,
                     diag_first_interval_ms: s.diag_first_interval_ms,
-                    diag_spike_seq: matched.map(|ev| ev.frame_index),
-                    main_cpu_ms: matched.map(|ev| ev.main_cpu_ms).or(s.diag_main_cpu_ms),
-                    render_cpu_ms: matched
-                        .and_then(|ev| ev.render_cpu_ms)
-                        .or_else(|| cur_render.map(|r| r.render_cpu_ns as f32 / 1_000_000.0)),
-                    gpu_pass_ms: matched
-                        .and_then(|ev| ev.gpu_pass_ms)
-                        .or_else(|| s.gpu_timing.and_then(|g| g.gpu_pass_ms)),
+                    diag_spike_seq,
+                    main_cpu_ms: s.diag_main_cpu_ms,
+                    render_cpu_ms: cur_render.map(|r| r.render_cpu_ns as f32 / 1_000_000.0),
+                    gpu_pass_ms: s.gpu_timing.and_then(|g| g.gpu_pass_ms),
                     main_update_ms: s.diag_main_update_ms,
                     main_post_update_ms: s.diag_main_post_update_ms,
                     prev_render_cpu_ms: prev_render.map(|r| r.render_cpu_ns as f32 / 1_000_000.0),

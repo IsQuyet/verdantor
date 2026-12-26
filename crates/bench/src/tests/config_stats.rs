@@ -282,7 +282,7 @@ fn runner_identity_embeds_compile_time_git_metadata_independently_of_cwd() {
 fn derive_raw_csv_path_keeps_parent_dir_and_handles_empty_stem() {
     use std::path::Path;
 
-    use crate::bench::export::derive_raw_csv_path;
+    use crate::export::derive_raw_csv_path;
 
     assert_eq!(
         derive_raw_csv_path(Path::new("bench_out/render.toml")),

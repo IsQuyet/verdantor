@@ -1,10 +1,11 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use bevy_framepace::Limiter;
 use world::serde::Serialize;
 
-use crate::settings::{AntiAliasing, MaxFps, RenderScale};
 use renderer::camera::{CameraState, ViewConfig};
+use renderer::config::{AntiAliasing, MaxFps, RenderScale};
 
 use super::export::{default_bench_output_dir, default_bench_report_path_in};
 
@@ -333,7 +334,7 @@ impl RunnerIdentity {
         };
         let binary_path = std::env::current_exe()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "verdantor".to_owned());
+            .unwrap_or_else(|_| "verdantor-bench".to_owned());
         let mut build_features = Vec::new();
         if cfg!(feature = "gpu-timing") {
             build_features.push("gpu-timing".to_owned());
@@ -508,4 +509,13 @@ pub struct BenchOutcome {
     pub exit_success: bool,
     pub termination: TerminationStatus,
     pub failure_codes: Vec<String>,
+}
+
+#[inline]
+#[must_use]
+pub fn max_fps_to_framepace_limiter(max_fps: MaxFps) -> Limiter {
+    match max_fps.value() {
+        None => Limiter::Off,
+        Some(fps) => Limiter::from_framerate(f64::from(fps)),
+    }
 }

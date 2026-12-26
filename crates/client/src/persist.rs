@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -10,7 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::prelude::*;
-use voxel::{BlockId, ChunkCoord, NaturalSample};
+#[cfg(test)]
+use voxel::BlockId;
+use voxel::ChunkCoord;
 use world::{ContentRegistry, PlayerProfile, WorldMeta, WorldStorage, WorldStreamer};
 
 use crate::inventory_ui::PlayerInventory;
@@ -19,6 +20,7 @@ use renderer::camera::{CameraState, ClientStep, FlyCamera};
 use renderer::material::TerrainGlobals;
 use renderer::world_sync::StreamerHost;
 
+#[cfg(test)]
 pub(crate) fn create_world_storage(
     dir: &Path,
     seed: u64,
@@ -102,7 +104,7 @@ impl TempWorldDir {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!(
-            "verdantor_persist_bench_{}_{nanos}",
+            "verdantor_persist_test_{}_{nanos}",
             std::process::id()
         ));
         if dir.exists() {
@@ -404,18 +406,6 @@ fn flush_and_save_on_exit(
     ) {
         eprintln!("verdantor: {err}");
     }
-}
-
-#[derive(Clone)]
-pub(crate) struct PersistExpectation {
-    pub(crate) meta: WorldMeta,
-    pub(crate) focus_chunk: ChunkCoord,
-    pub(crate) brick_checks: Vec<([i64; 3], BlockId)>,
-    pub(crate) brick_ray_checks: Vec<([f32; 3], [f32; 3], [i64; 3])>,
-    pub(crate) sculpt_voxel_samples: Vec<([i64; 3], NaturalSample)>,
-    pub(crate) sculpt_ray_check: ([f32; 3], [f32; 3], [f32; 3]),
-    pub(crate) expected_non_empty_meshes: HashMap<ChunkCoord, (usize, usize)>,
-    pub(crate) target_chunks: Vec<ChunkCoord>,
 }
 
 #[cfg(test)]

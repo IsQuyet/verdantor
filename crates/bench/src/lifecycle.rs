@@ -10,9 +10,6 @@ use voxel::ChunkCoord;
 #[cfg(test)]
 use world::LodCoord;
 
-use crate::diagnostics::{BenchActivity, FrameDiagnostics};
-use crate::persist::create_world_storage;
-use crate::player::PlayerState;
 use renderer::camera::CameraState;
 use renderer::world_sync::{RenderSnapshot, WorldSyncState};
 
@@ -23,7 +20,7 @@ use super::config::{
     MAX_MOVING_LAPS, ROOT_JITTER_TARGET_DISTANCE_M, TURNAROUND_LEG_DISTANCE_M, TerminationStatus,
     stage_requires_world_reset,
 };
-use super::edit_persist::{BenchPersistDir, finalize_persist_stage};
+use super::edit_persist::{BenchPersistDir, create_bench_world_storage, finalize_persist_stage};
 use super::export::{derive_raw_csv_path, format_human_summary, write_bench_artifacts};
 use super::move_stage::{moving_target_distance, sample_spatial_probes};
 use super::render_bridge::SurfacePresentModeKey;
@@ -49,7 +46,11 @@ pub(super) fn step_benchmark(
         return;
     }
     let step_t0 = Instant::now();
-    runner.drain_and_backfill_timings(audit_env.diag.as_deref_mut());
+    runner.drain_and_backfill_timings(
+        &audit_env.telemetry,
+        #[cfg(any(feature = "gpu-timing", test))]
+        audit_env.diag_store.as_deref(),
+    );
 
     let now_ns = runner.current_monotonic_ns(&audit_env.telemetry);
     if runner.stage_failed_this_frame {
@@ -63,7 +64,6 @@ pub(super) fn step_benchmark(
             now_ns,
             Some(&mut exit),
         );
-        update_bench_diag_activity(&runner, audit_env.diag.as_deref_mut());
         return;
     }
     if runner.phase == BenchPhase::Done {
@@ -93,7 +93,6 @@ pub(super) fn step_benchmark(
                 now_ns,
                 Some(&mut exit),
             );
-            update_bench_diag_activity(&runner, audit_env.diag.as_deref_mut());
             return;
         }
     }
@@ -380,7 +379,6 @@ pub(super) fn step_benchmark(
             now_ns,
             &mut exit,
         );
-        update_bench_diag_activity(&runner, audit_env.diag.as_deref_mut());
         return;
     }
 
@@ -490,10 +488,7 @@ pub(super) fn step_benchmark(
             }
         }
         BenchPhase::SettlingDestination => {
-            let ack_seq = audit_env
-                .diag
-                .as_deref()
-                .map_or(0, FrameDiagnostics::max_render_acked_seq);
+            let ack_seq = runner.max_render_acked_seq;
             let render_acked = !require_ack || ack_seq >= runner.dest_target_render_seq;
             let wait_secs = runner
                 .dest_wait_started_ns
@@ -575,20 +570,7 @@ pub(super) fn step_benchmark(
         _ => {}
     }
 
-    update_bench_diag_activity(&runner, audit_env.diag.as_deref_mut());
     runner.last_step_benchmark_ms = step_t0.elapsed().as_secs_f32() * 1000.0;
-}
-
-fn update_bench_diag_activity(runner: &BenchRunner, diag: Option<&mut FrameDiagnostics>) {
-    if let Some(diag) = diag {
-        let activity = match runner.phase {
-            BenchPhase::ColdLoad | BenchPhase::MovingLapReset | BenchPhase::Done => {
-                BenchActivity::ColdLoad
-            }
-            _ => BenchActivity::Active,
-        };
-        diag.set_bench_activity(activity);
-    }
 }
 
 fn finish_current_stage_and_advance(
@@ -732,9 +714,6 @@ fn reset_world_for_stage(
         runner.config.start_pitch,
     );
     runner.reset_camera_for_stage(next_stage, &world_env.cam_state, &mut audit_env.camera.0);
-    if let Some(player) = world_env.player.as_deref_mut() {
-        *player = PlayerState::default();
-    }
     if let Some(globals) = world_env.terrain_globals.as_deref_mut() {
         globals.set_world_offset(world_env.cam_state.anchor);
     }
@@ -742,7 +721,7 @@ fn reset_world_for_stage(
     if let Some(host) = world_env.streamer_host.as_deref_mut() {
         if next_stage == BenchStage::Persist {
             let temp_dir = BenchPersistDir::prepare()?;
-            let (storage, meta, bound_content) = create_world_storage(
+            let (storage, meta, bound_content) = create_bench_world_storage(
                 temp_dir.path(),
                 runner.config.world_seed_requested,
                 &runner.content,
@@ -805,7 +784,7 @@ fn finalize_stage_into_report(
 ) {
     let finalize_ctx = PhaseFinalizeCtx {
         raw_samples: &runner.raw_samples,
-        diag: audit_env.diag.as_deref(),
+        spike_seqs: &runner.spike_seqs,
         gpu_timing_enabled: runner.is_gpu_timing_enabled(),
         timestamp_query_supported: runner
             .last_render

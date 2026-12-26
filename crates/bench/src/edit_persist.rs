@@ -6,15 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
-use voxel::{BlockId, ChunkCoord, LocalPos, NaturalId};
+use voxel::{BlockId, ChunkCoord, LocalPos, NaturalId, NaturalSample};
 use world::{
-    BLOCK_AIR, CHARACTER_EYE_HEIGHT, CharacterState, ContentRegistry, LodCoord, MAX_LOD_LEVEL,
-    StreamerConfig, TerrainConfig, TerrainGenerator, TerrainPalette, VOXEL_SIZE_METERS, WorldEvent,
-    WorldMeta, WorldStorage, WorldStreamer,
+    BLOCK_AIR, CHARACTER_EYE_HEIGHT, ContentRegistry, LodCoord, MAX_LOD_LEVEL, StreamerConfig,
+    TerrainConfig, TerrainGenerator, TerrainPalette, VOXEL_SIZE_METERS, WorldEvent, WorldMeta,
+    WorldStorage, WorldStreamer,
 };
 
-use crate::persist::{PersistExpectation, save_and_shutdown_streamer};
-use crate::player::{ColliderHoldState, MoveMode, PlayerState};
 use renderer::camera::{CameraState, FlyCamera};
 use renderer::light_volume::LightVolumeState;
 use renderer::material::SharedTerrainMaterial;
@@ -128,6 +126,86 @@ impl Drop for BenchPersistDir {
     }
 }
 
+#[derive(Clone)]
+struct PersistExpectation {
+    meta: WorldMeta,
+    focus_chunk: ChunkCoord,
+    brick_checks: Vec<([i64; 3], BlockId)>,
+    brick_ray_checks: Vec<([f32; 3], [f32; 3], [i64; 3])>,
+    sculpt_voxel_samples: Vec<([i64; 3], NaturalSample)>,
+    sculpt_ray_check: ([f32; 3], [f32; 3], [f32; 3]),
+    expected_non_empty_meshes: HashMap<ChunkCoord, (usize, usize)>,
+    target_chunks: Vec<ChunkCoord>,
+}
+
+pub(super) fn create_bench_world_storage(
+    dir: &Path,
+    seed: u64,
+    base_registry: &ContentRegistry,
+) -> Result<(Arc<WorldStorage>, WorldMeta, ContentRegistry), String> {
+    let mut meta = WorldMeta::with_seed(seed);
+    meta.natural_palette = base_registry.natural_palette().to_vec();
+    meta.block_palette = base_registry.block_palette().to_vec();
+    let storage = WorldStorage::create_new(dir, meta)
+        .map_err(|e| format!("Failed to create world directory '{}': {e}", dir.display()))?;
+    let mut meta = storage.meta();
+    let bound = base_registry.bind_world_palette(&meta.natural_palette, &meta.block_palette)?;
+    if meta.natural_palette != bound.natural_palette()
+        || meta.block_palette != bound.block_palette()
+    {
+        meta.natural_palette = bound.natural_palette().to_vec();
+        meta.block_palette = bound.block_palette().to_vec();
+        storage
+            .save_meta(meta.clone())
+            .map_err(|e| format!("Failed to save world palette to '{}': {e}", dir.display()))?;
+    }
+    Ok((Arc::new(storage), meta, bound))
+}
+
+fn format_io_save_error(context: &str, err: &std::io::Error) -> String {
+    let msg = err.to_string();
+    if msg.is_ascii() && !msg.chars().any(|c| c.is_ascii_control()) {
+        format!("{context}: {msg}")
+    } else {
+        format!("{context}: {:?}", err.kind())
+    }
+}
+
+fn save_and_shutdown_bench_streamer(
+    mut streamer: WorldStreamer,
+    cam_state: &CameraState,
+    walk_mode: bool,
+    camera_tf: &Transform,
+) -> Result<(), String> {
+    let commit_res = if let Some(storage) = streamer.storage() {
+        let prev_meta = storage.meta();
+        let updated_meta = WorldMeta {
+            player_pos: cam_state.world_meters_f32(camera_tf.translation),
+            player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
+            walk_mode,
+            ..prev_meta
+        };
+        streamer
+            .save_snapshot(updated_meta, None)
+            .map_err(|err| format_io_save_error("Failed to save world state", &err))
+    } else {
+        Ok(())
+    };
+    let shutdown_res = match &commit_res {
+        Ok(()) => streamer
+            .shutdown()
+            .map_err(|err| format_io_save_error("Failed to flush and close world storage", &err)),
+        Err(_) => {
+            streamer.shutdown_discard();
+            Ok(())
+        }
+    };
+    match (commit_res, shutdown_res) {
+        (Err(e), _) | (Ok(()), Err(e)) => Err(e),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PersistExecState {
     pub(super) temp_dir: Option<BenchPersistDir>,
@@ -140,6 +218,7 @@ pub(super) struct PersistExecState {
     sculpt_center: [f32; 3],
     sculpt_ray_origin: [f32; 3],
     sculpt_before_dist: f32,
+    walk_mode: bool,
     final_blocks: HashMap<[i64; 3], BlockId>,
     target_chunks: HashSet<ChunkCoord>,
     mesh_dims: HashMap<ChunkCoord, (usize, usize)>,
@@ -160,7 +239,6 @@ pub(super) fn step_benchmark_edit(
     mut commands: Commands,
     mut runner: ResMut<BenchRunner>,
     mut cam_state: ResMut<CameraState>,
-    mut player: Option<ResMut<PlayerState>>,
     shared_mat: Option<Res<SharedTerrainMaterial>>,
     telemetry: Res<SharedRenderTelemetry>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -328,7 +406,6 @@ pub(super) fn step_benchmark_edit(
                 &runner.content,
                 streamer_host.as_deref().and_then(|h| h.streamer.as_ref()),
                 &mut cam_state,
-                player.as_deref_mut(),
                 &mut camera,
             );
             match setup_res {
@@ -338,6 +415,7 @@ pub(super) fn step_benchmark_edit(
                     runner.persist_exec.sculpt_center = plan.sculpt_center;
                     runner.persist_exec.sculpt_ray_origin = plan.sculpt_ray_origin;
                     runner.persist_exec.sculpt_before_dist = plan.sculpt_before_dist;
+                    runner.persist_exec.walk_mode = true;
                     runner.persist_exec.settle_left =
                         PERSIST_SETTLE_FRAMES.min(runner.config.edit_interval_frames.max(1));
                     runner.phase = BenchPhase::PersistSettle;
@@ -632,7 +710,6 @@ fn prepare_persist_stage_ops(
     content: &ContentRegistry,
     streamer: Option<&WorldStreamer>,
     cam_state: &mut CameraState,
-    player: Option<&mut PlayerState>,
     camera: &mut Transform,
 ) -> Result<PersistStagePlan, String> {
     let streamer = streamer.ok_or_else(|| "persist 阶段缺少活跃 WorldStreamer".to_owned())?;
@@ -715,13 +792,6 @@ fn prepare_persist_stage_ops(
     ];
     cam_state.yaw = 0.28;
     cam_state.pitch = -0.24;
-    if let Some(p) = player {
-        p.mode = MoveMode::Walk;
-        p.collider_hold = ColliderHoldState::Active;
-        p.character =
-            CharacterState::new([eye_pos[0], eye_pos[1] - CHARACTER_EYE_HEIGHT, eye_pos[2]]);
-        p.character.grounded = true;
-    }
     camera.translation = cam_state.local_from_world(eye_pos);
     camera.rotation = Quat::from_euler(EulerRot::YXZ, cam_state.yaw, cam_state.pitch, 0.0);
 
@@ -772,7 +842,6 @@ pub(super) fn finalize_persist_stage(
                 .as_deref()
                 .and_then(|h| h.streamer.as_ref()),
             &world_env.cam_state,
-            world_env.player.as_deref(),
             &audit_env.camera.0,
         );
         match stage_a_res {
@@ -796,16 +865,13 @@ pub(super) fn finalize_persist_stage(
                     .streamer_host
                     .as_deref_mut()
                     .and_then(StreamerHost::take_and_reset_channel);
-                let player_fallback = PlayerState::default();
-                let player_ref = world_env.player.as_deref().unwrap_or(&player_fallback);
                 let t_flush = Instant::now();
                 let shutdown_res = match streamer {
-                    Some(s) => save_and_shutdown_streamer(
+                    Some(s) => save_and_shutdown_bench_streamer(
                         s,
                         &world_env.cam_state,
-                        player_ref,
-                        Some(&audit_env.camera.0),
-                        None,
+                        runner.persist_exec.walk_mode,
+                        &audit_env.camera.0,
                     ),
                     None => Err("persist 阶段 B 缺少活跃 WorldStreamer".to_owned()),
                 };
@@ -915,7 +981,6 @@ fn build_persist_expectation(
     exec: &PersistExecState,
     streamer: Option<&WorldStreamer>,
     cam_state: &CameraState,
-    player: Option<&PlayerState>,
     camera: &Transform,
 ) -> Result<PersistExpectation, String> {
     let streamer = streamer.ok_or_else(|| "persist 阶段 A 缺少活跃 WorldStreamer".to_owned())?;
@@ -987,11 +1052,10 @@ fn build_persist_expectation(
     }
 
     let base_meta = storage.meta();
-    let walk_mode = player.is_some_and(|p| p.mode == MoveMode::Walk);
     let expected_meta = WorldMeta {
         player_pos: cam_state.world_meters_f32(camera.translation),
         player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
-        walk_mode,
+        walk_mode: exec.walk_mode,
         ..base_meta
     };
     let focus_chunk = cam_state.chunk_coord(camera.translation);

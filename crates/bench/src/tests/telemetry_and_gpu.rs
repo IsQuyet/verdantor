@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bevy::diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath, DiagnosticsStore};
 
-use crate::diagnostics::MainCpuFrameTimer;
+use renderer::telemetry::MainCpuFrameTimer;
 
 use super::super::*;
 use super::harness::{
@@ -197,7 +197,7 @@ fn gpu_pass_metrics_isolate_warmup_steady_and_moving_stages() {
         if let Some(tag) = source_tag {
             upsert(
                 &mut store,
-                crate::diagnostics::BENCH_GPU_PHASE_TAG_PATH,
+                renderer::telemetry::BENCH_GPU_PHASE_TAG_PATH,
                 &[tag as f64],
             );
         }
@@ -824,7 +824,6 @@ fn default_world_sync_leaves_detailed_profiling_disabled_until_bench_enables_it(
         );
     }
 
-    app.add_plugins(crate::diagnostics::DiagnosticsPlugin);
     assert!(
         !app.world()
             .resource::<SharedRenderTelemetry>()

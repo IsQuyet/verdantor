@@ -47,8 +47,8 @@ fn emit_rerun_directives(manifest_dir: &Path) {
     for rel in [
         "Cargo.toml",
         "Cargo.lock",
-        "crates/client/Cargo.toml",
-        "crates/client/src",
+        "crates/bench/Cargo.toml",
+        "crates/bench/src",
         "crates/renderer/Cargo.toml",
         "crates/renderer/src",
         "crates/world/Cargo.toml",

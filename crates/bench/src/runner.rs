@@ -8,14 +8,20 @@ use bevy::prelude::*;
 use bevy_framepace::FramepaceSettings;
 use world::ContentRegistry;
 
-use crate::diagnostics::{FrameDiagnostics, MainCpuFrameTimer};
-#[cfg(any(feature = "gpu-timing", test))]
-use crate::diagnostics::{GpuPassSample, collect_fresh_gpu_pass_batch, latest_gpu_batch_time};
-use crate::settings::scaled_3d_size;
 use renderer::camera::{CameraState, RenderScalePresenter};
-use renderer::world_sync::{
-    RenderCpuSample, RenderSnapshot, SharedRenderTelemetry, WorldSyncState,
+use renderer::config::scaled_3d_size;
+use renderer::telemetry::MainCpuFrameTimer;
+#[cfg(any(feature = "gpu-timing", test))]
+use renderer::telemetry::{
+    collect_fresh_gpu_pass_batch, collect_fresh_gpu_pass_samples, latest_gpu_batch_time,
 };
+use renderer::world_sync::{
+    RENDER_CPU_RING_CAP, RenderCpuSample, RenderSnapshot, SharedRenderTelemetry, WorldSyncState,
+};
+
+const BENCH_SPIKE_WARMUP_FRAMES: u64 = 60;
+const BENCH_SPIKE_THRESHOLD_MS: f32 = 20.0;
+const BENCH_SPIKE_HISTORY_LEN: usize = 16;
 
 use super::config::{BenchConfig, BenchOutcome, BenchStage};
 use super::edit_persist::{EditExecState, PersistExecState};
@@ -89,13 +95,17 @@ pub(super) struct BenchRunner {
     pub(super) raw_samples: Vec<RawFrameSample>,
     pub(super) last_step_benchmark_ms: f32,
     pub(super) recent_render_by_seq: VecDeque<RenderCpuSample>,
-    pub(super) render_samples_buf: Vec<RenderCpuSample>,
-    #[cfg(any(feature = "gpu-timing", test))]
-    pub(super) gpu_samples_buf: Vec<GpuPassSample>,
+    pub(super) max_render_acked_seq: u64,
+    pub(super) spike_active_frames: u64,
+    pub(super) last_spike_seq: u64,
+    pub(super) spike_seqs: [u64; BENCH_SPIKE_HISTORY_LEN],
+    pub(super) spike_cursor: usize,
     pub(super) finalized: bool,
     pub(super) outcome_sink: Arc<Mutex<Option<BenchOutcome>>>,
     #[cfg(any(feature = "gpu-timing", test))]
     pub(super) last_gpu_batch_time: Option<Instant>,
+    #[cfg(any(feature = "gpu-timing", test))]
+    pub(super) last_gpu_sample_batch_time: Option<Instant>,
     #[cfg(test)]
     pub(super) test_clock_ns: Option<u64>,
     #[cfg(test)]
@@ -174,13 +184,17 @@ impl BenchRunner {
             raw_samples: Vec::with_capacity(2048),
             last_step_benchmark_ms: 0.0,
             recent_render_by_seq: VecDeque::with_capacity(64),
-            render_samples_buf: Vec::with_capacity(16),
-            #[cfg(any(feature = "gpu-timing", test))]
-            gpu_samples_buf: Vec::with_capacity(16),
+            max_render_acked_seq: 0,
+            spike_active_frames: 0,
+            last_spike_seq: 0,
+            spike_seqs: [0; BENCH_SPIKE_HISTORY_LEN],
+            spike_cursor: 0,
             finalized: false,
             outcome_sink,
             #[cfg(any(feature = "gpu-timing", test))]
             last_gpu_batch_time: None,
+            #[cfg(any(feature = "gpu-timing", test))]
+            last_gpu_sample_batch_time: None,
             #[cfg(test)]
             test_clock_ns: None,
             #[cfg(test)]
@@ -558,17 +572,46 @@ impl BenchRunner {
         });
     }
 
-    pub(super) fn drain_and_backfill_timings(&mut self, diag: Option<&mut FrameDiagnostics>) {
-        let Some(diag) = diag else {
+    pub(super) fn record_bench_spike(&mut self, main_timer: Option<&MainCpuFrameTimer>) {
+        let Some(timer) = main_timer else {
             return;
         };
-        self.render_samples_buf.clear();
-        diag.drain_bench_render_samples(&mut self.render_samples_buf);
-        for i in 0..self.render_samples_buf.len() {
-            let sample = self.render_samples_buf[i];
+        let active = !matches!(
+            self.phase,
+            BenchPhase::ColdLoad | BenchPhase::MovingLapReset | BenchPhase::Done
+        );
+        if active {
+            if let Some(completed_seq) = timer.last_completed_seq()
+                && completed_seq != self.last_spike_seq
+            {
+                self.last_spike_seq = completed_seq;
+                self.spike_active_frames = self.spike_active_frames.saturating_add(1);
+                if self.spike_active_frames > BENCH_SPIKE_WARMUP_FRAMES
+                    && timer
+                        .last_interval_ms()
+                        .is_some_and(|dt_ms| dt_ms.is_finite() && dt_ms >= BENCH_SPIKE_THRESHOLD_MS)
+                {
+                    self.spike_seqs[self.spike_cursor] = completed_seq;
+                    self.spike_cursor = (self.spike_cursor + 1) % BENCH_SPIKE_HISTORY_LEN;
+                }
+            }
+        } else {
+            self.spike_active_frames = 0;
+        }
+    }
+
+    pub(super) fn drain_and_backfill_timings(
+        &mut self,
+        telemetry: &SharedRenderTelemetry,
+        #[cfg(any(feature = "gpu-timing", test))] diag_store: Option<&DiagnosticsStore>,
+    ) {
+        let mut drained = [RenderCpuSample::default(); RENDER_CPU_RING_CAP];
+        let count = telemetry.0.drain_render_timing_samples(&mut drained);
+        for &sample in &drained[..count] {
             if sample.frame_seq == 0 {
                 continue;
             }
+            self.max_render_acked_seq = self.max_render_acked_seq.max(sample.frame_seq);
             if self.recent_render_by_seq.len() >= 64 {
                 self.recent_render_by_seq.pop_front();
             }
@@ -585,14 +628,12 @@ impl BenchRunner {
                 }
             }
         }
-        self.render_samples_buf.clear();
 
         #[cfg(any(feature = "gpu-timing", test))]
-        {
-            self.gpu_samples_buf.clear();
-            diag.drain_bench_gpu_samples(&mut self.gpu_samples_buf);
-            for i in 0..self.gpu_samples_buf.len() {
-                let sample = self.gpu_samples_buf[i];
+        if let Some(store) = diag_store {
+            let gpu_samples =
+                collect_fresh_gpu_pass_samples(store, &mut self.last_gpu_sample_batch_time);
+            for sample in gpu_samples {
                 let Some(seq) = sample.frame_seq else {
                     continue;
                 };
@@ -614,7 +655,6 @@ impl BenchRunner {
                     }
                 }
             }
-            self.gpu_samples_buf.clear();
         }
     }
 

@@ -1,4 +1,3 @@
-mod bench;
 mod data_paths;
 mod diagnostics;
 mod dock_ui;
@@ -14,24 +13,17 @@ mod title;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::num::NonZero;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bevy::app::TaskPoolPlugin;
 use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
-use bevy::winit::WinitSettings;
-use bevy_framepace::{FramepacePlugin, FramepaceSettings, Limiter};
+use bevy_framepace::{FramepacePlugin, FramepaceSettings};
 use world::{LodQuality, MAX_LOD_LEVEL, active_thread_budget};
 
-use crate::bench::{
-    BenchConfig, BenchOutcome, BenchPlugin, BenchStage, BenchSuite, RunnerIdentity,
-    STEADY_DEFAULT_SECS, WARMUP_DEFAULT_SECS, default_timeout_for_stages_with_durations,
-    parse_bench_stages_cli,
-};
 use crate::data_paths::{LocalDataPaths, is_blank_os, load_base_content};
 use crate::diagnostics::{
     DiagnosticsPlugin, ReproPose, default_world_seed, install_panic_diagnostic_hook,
@@ -46,9 +38,11 @@ use crate::persist::PersistExitPlugin;
 use crate::player::PlayerPlugin;
 use crate::player::PlayerState;
 use crate::radial_ui::RadialUiPlugin;
+#[cfg(test)]
+use crate::settings::TimeMode;
 use crate::settings::{
-    AntiAliasing, CliOverrideFlags, DisplayMode, MaxFps, RenderScale, SettingsPlugin, TimeMode,
-    UserSettings, max_fps_to_framepace_limiter, parse_anti_aliasing_arg, parse_max_fps_arg,
+    AntiAliasing, CliOverrideFlags, DisplayMode, MaxFps, RenderScale, SettingsPlugin, UserSettings,
+    max_fps_to_framepace_limiter, parse_anti_aliasing_arg, parse_max_fps_arg,
     parse_render_scale_arg, parse_resolution_arg,
 };
 use crate::title::{BaseContentRegistry, TitlePlugin};
@@ -59,28 +53,12 @@ use renderer::config::{build_task_pool_options, parse_cli_seed_arg};
 use renderer::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use renderer::material::TerrainPlugin;
 use renderer::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
-use renderer::world_sync::{
-    InitialWorldSeed, SharedRenderTelemetry, WorldSyncPlugin, WorldSyncState,
-};
+use renderer::world_sync::{InitialWorldSeed, WorldSyncPlugin};
 
 struct CliOptions {
     radius_chunks: i64,
     lod_max: Option<u8>,
     lod_quality: Option<LodQuality>,
-    bench_scene: bool,
-    bench_suite: Option<BenchSuite>,
-    bench_stages: Option<Vec<BenchStage>>,
-    bench_max_throughput: bool,
-    bench_out: Option<PathBuf>,
-    bench_warmup_secs: Option<f64>,
-    bench_steady_secs: Option<f64>,
-    bench_timeout_secs: Option<f64>,
-    bench_expected_res: Option<(u32, u32)>,
-    bench_artifact_id: Option<String>,
-    bench_runner_id: Option<String>,
-    bench_edit: bool,
-    bench_persist: bool,
-    bench_speed_mps: Option<f32>,
     data_dir: Option<PathBuf>,
     pack_dir: Option<PathBuf>,
     texture_size: Option<u32>,
@@ -129,28 +107,12 @@ where
     let mut radius_chunks = 8_i64;
     let mut lod_max = None;
     let mut lod_quality = None;
-    let mut bench_scene = false;
-    let mut bench_suite = None;
-    let mut bench_stages = None;
-    let mut bench_max_throughput = false;
-    let mut bench_out = None;
-    let mut bench_warmup_secs = None;
-    let mut bench_steady_secs = None;
-    let mut bench_timeout_secs = None;
-    let mut bench_expected_res = None;
-    let mut bench_artifact_id = None;
-    let mut bench_runner_id = None;
-    let mut bench_edit = false;
-    let mut bench_persist = false;
-    let mut bench_speed_mps = None;
     let mut data_dir = None;
     let mut pack_dir = None;
     let mut texture_size = None;
     let mut no_hud = false;
     let mut vsync = None;
-    let mut saw_vsync_on = false;
     let mut max_fps = None;
-    let mut saw_capped_max_fps = false;
     let mut resolution = None;
     let mut render_scale = None;
     let mut anti_aliasing = None;
@@ -169,33 +131,21 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--data-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud] [--bench-scene [--bench-suite <render|streaming|edit|persist|full> | --bench-stages <s1,s2,...>] [--bench-out <path>] [--bench-warmup-secs <sec>] [--bench-steady-secs <sec>] [--bench-timeout-secs <sec>] [--bench-expected-res <WxH>] [--bench-max-throughput] | --bench-edit | --bench-persist] [--speed <mps>]\n\
+                     用法: verdantor [--data-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud]\n\
                      --data-dir <dir>          覆盖本地游戏数据根目录（优先于 VERDANTOR_DATA_DIR；默认使用系统标准应用数据目录）\n\
                      --pack <dir>              覆盖官方内容包目录（默认按 CARGO_MANIFEST_DIR、可执行文件目录及 Linux XDG_DATA_DIRS 探测 packs/core，缺失则告警并回退内嵌核心包）\n\
                      --texture-size <px>       覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
                      --radius <chunks>         基础视距半径（根网格半径，默认 8；L0-L4 有效半径 2048m）\n\
                      --lod-max <0..=4>         最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
                      --lod-quality <tier>      LOD 像素细分质量档位（low | med | high，默认 med）\n\
-                     --vsync <on|off>          垂直同步开关（交互默认 on；基准模式强制 off，禁止传入 --vsync on）\n\
-                     --max-fps <limit>         独立最大帧率上限（off/unlimited 或 15..=1000，交互默认 off；基准模式强制不限帧，禁止传入限帧上限）\n\
+                     --vsync <on|off>          垂直同步开关（默认 on）\n\
+                     --max-fps <limit>         独立最大帧率上限（off/unlimited 或 15..=1000，默认 off）\n\
                      --resolution <WxH>        指定窗口物理分辨率并切为 Windowed（例如 1920x1080、1280x720；省略时默认无边框全屏）\n\
-                     --render-scale <pct>      覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀；交互与基准均生效）\n\
-                     --aa <mode>               覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 smaa；交互与基准均生效）\n\
+                     --render-scale <pct>      覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀）\n\
+                     --aa <mode>               覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 smaa）\n\
                      --seed <seed>             指定可复现内存世界种子（支持 0x 十六进制、十进制或文本）\n\
                      --repro-pose <...>        直接空投至诊断快照坐标与视角（x,y,z,yaw,pitch；不修改本地存档）\n\
-                     --no-hud                  启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）\n\
-                     --bench-scene             运行单进程多阶段真实 GPU 诚实基准（默认执行 render 套件：warmup,steady）并输出统一结构化报告\n\
-                     --bench-suite <suite>     命名基准套件（render | streaming | edit | persist | full；可独立启用基准模式）\n\
-                     --bench-stages <list>     显式有序阶段列表（逗号分隔，可选 warmup,steady,straight,turnaround,root_jitter,explore,edit,persist）\n\
-                     --bench-out <path>        指定结构化 TOML 结果文件路径（默认写入 .local/benchmarks/，同目录自动生成 .frames.csv 原始样本）\n\
-                     --bench-warmup-secs <s>   覆盖 warmup 预热阶段墙钟时长（秒，默认 3.0s，与后续测量阶段物理隔离）\n\
-                     --bench-steady-secs <s>   覆盖 steady 稳态测量墙钟时长（秒，默认 10.0s）\n\
-                     --bench-timeout-secs <s>  覆盖单进程受控超时上限（秒，默认按阶段列表自动汇总预算）\n\
-                     --bench-expected-res <WxH> 校验实际物理分辨率（Borderless 模式下也可强制核对期望分辨率）\n\
-                     --bench-max-throughput    仅可搭配场景/套件基准：开启极限满吞吐配额（非默认，结果独立标明）\n\
-                     --bench-edit              等价于 --bench-suite edit（单进程执行 warmup -> edit 并输出统一 TOML 报告）\n\
-                     --bench-persist           等价于 --bench-suite persist（单进程执行 warmup -> persist 并输出统一 TOML 报告）\n\
-                     --speed <mps>             覆盖基准移动阶段飞行速度（m/s，straight/turnaround/explore 默认 48.0，纯 L0 straight 默认 24.0，root_jitter 默认 1.0）"
+                     --no-hud                  启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）"
                 );
                 return Ok(None);
             }
@@ -241,9 +191,6 @@ where
                         return Err(format!("--vsync 参数 '{other}' 无效（应为 on 或 off）"));
                     }
                 };
-                if enabled {
-                    saw_vsync_on = true;
-                }
                 vsync = Some(enabled);
             }
             "--max-fps" => {
@@ -252,11 +199,7 @@ where
                     "--max-fps",
                     "--max-fps 缺少帧率上限参数（应为 off/unlimited 或 15..=1000）",
                 )?;
-                let parsed = parse_max_fps_arg(&val)?;
-                if parsed.is_capped() {
-                    saw_capped_max_fps = true;
-                }
-                max_fps = Some(parsed);
+                max_fps = Some(parse_max_fps_arg(&val)?);
             }
             "--resolution" => {
                 let val = next_utf8_arg(
@@ -293,109 +236,6 @@ where
                     "--repro-pose 缺少位姿参数（应为 x,y,z,yaw,pitch）",
                 )?;
                 repro_pose = Some(parse_repro_pose_arg(&val)?);
-            }
-            "--bench-scene" => {
-                bench_scene = true;
-            }
-            "--bench-suite" => {
-                let val = next_utf8_arg(
-                    &mut args,
-                    "--bench-suite",
-                    "--bench-suite 缺少参数（可选: render, streaming, edit, persist, full）",
-                )?;
-                bench_suite = Some(BenchSuite::parse_cli(&val)?);
-            }
-            "--bench-stages" => {
-                let val = next_utf8_arg(
-                    &mut args,
-                    "--bench-stages",
-                    "--bench-stages 缺少逗号分隔的阶段列表参数",
-                )?;
-                bench_stages = Some(parse_bench_stages_cli(&val)?);
-            }
-            "--bench-out" => {
-                bench_out = Some(PathBuf::from(next_utf8_arg(
-                    &mut args,
-                    "--bench-out",
-                    "--bench-out 缺少文件路径参数",
-                )?));
-            }
-            "--bench-warmup-secs" => {
-                let val = next_utf8_arg(
-                    &mut args,
-                    "--bench-warmup-secs",
-                    "--bench-warmup-secs 缺少数值参数",
-                )?;
-                let parsed: f64 = val
-                    .parse()
-                    .map_err(|e| format!("--bench-warmup-secs 参数 '{val}' 无效: {e}"))?;
-                if !parsed.is_finite() || parsed < WARMUP_DEFAULT_SECS {
-                    return Err(format!(
-                        "--bench-warmup-secs 必须 >= {WARMUP_DEFAULT_SECS:.1}s（single_strict 仅允许延长预热时长，禁止低于质量下限）"
-                    ));
-                }
-                bench_warmup_secs = Some(parsed);
-            }
-            "--bench-steady-secs" => {
-                let val = next_utf8_arg(
-                    &mut args,
-                    "--bench-steady-secs",
-                    "--bench-steady-secs 缺少数值参数",
-                )?;
-                let parsed: f64 = val
-                    .parse()
-                    .map_err(|e| format!("--bench-steady-secs 参数 '{val}' 无效: {e}"))?;
-                if !parsed.is_finite() || parsed < STEADY_DEFAULT_SECS {
-                    return Err(format!(
-                        "--bench-steady-secs 必须 >= {STEADY_DEFAULT_SECS:.1}s（single_strict 仅允许延长稳态时长，禁止低于质量下限）"
-                    ));
-                }
-                bench_steady_secs = Some(parsed);
-            }
-            "--bench-timeout-secs" => {
-                let val = next_utf8_arg(
-                    &mut args,
-                    "--bench-timeout-secs",
-                    "--bench-timeout-secs 缺少数值参数",
-                )?;
-                let parsed: f64 = val
-                    .parse()
-                    .map_err(|e| format!("--bench-timeout-secs 参数 '{val}' 无效: {e}"))?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return Err("--bench-timeout-secs 必须为正数".to_owned());
-                }
-                bench_timeout_secs = Some(parsed);
-            }
-            "--bench-expected-res" => {
-                let val = next_utf8_arg(
-                    &mut args,
-                    "--bench-expected-res",
-                    "--bench-expected-res 缺少分辨率参数（应为 <W>x<H>）",
-                )?;
-                bench_expected_res = Some(parse_resolution_arg(&val)?);
-            }
-            "--bench-artifact-id" => {
-                bench_artifact_id = Some(next_utf8_arg(
-                    &mut args,
-                    "--bench-artifact-id",
-                    "--bench-artifact-id 缺少标识参数",
-                )?);
-            }
-            "--bench-runner-id" => {
-                bench_runner_id = Some(next_utf8_arg(
-                    &mut args,
-                    "--bench-runner-id",
-                    "--bench-runner-id 缺少标识参数",
-                )?);
-            }
-            "--bench-max-throughput" => {
-                bench_max_throughput = true;
-            }
-            "--bench-edit" => {
-                bench_edit = true;
-            }
-            "--bench-persist" => {
-                bench_persist = true;
             }
             "--radius" => {
                 let val = next_utf8_arg(&mut args, "--radius", "--radius 缺少数值参数")?;
@@ -434,85 +274,16 @@ where
                     }
                 });
             }
-            "--speed" => {
-                let val = next_utf8_arg(&mut args, "--speed", "--speed 缺少数值参数")?;
-                let parsed: f32 = val
-                    .parse()
-                    .map_err(|e| format!("--speed 参数 '{val}' 无效: {e}"))?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return Err("--speed 必须为正数".to_owned());
-                }
-                bench_speed_mps = Some(parsed);
-            }
             other => {
                 return Err(format!("未知参数 '{other}'，使用 --help 查看说明"));
             }
         }
     }
 
-    if bench_suite.is_some() && bench_stages.is_some() {
-        return Err("--bench-suite 与 --bench-stages 不能同时指定".to_owned());
-    }
-    let scene_or_suite = bench_scene || bench_suite.is_some() || bench_stages.is_some();
-    let bench_mode_count =
-        u8::from(scene_or_suite) + u8::from(bench_edit) + u8::from(bench_persist);
-    if bench_mode_count > 1 {
-        return Err(
-            "--bench-scene/--bench-suite/--bench-stages、--bench-edit 与 --bench-persist 不能同时指定"
-                .to_owned(),
-        );
-    }
-    let is_bench = bench_mode_count > 0;
-    if is_bench && saw_vsync_on {
-        return Err(
-            "--vsync on 不能与基准模式同时使用（基准模式统一要求关闭垂直同步以维持唯一不限帧基线）"
-                .to_owned(),
-        );
-    }
-    if is_bench && saw_capped_max_fps {
-        return Err(
-            "--max-fps 限帧参数不能与基准模式同时使用（基准模式统一要求 off/unlimited 不限帧基线）"
-                .to_owned(),
-        );
-    }
-    if bench_max_throughput && !scene_or_suite {
-        return Err(
-            "--bench-max-throughput 仅可与 --bench-scene / --bench-suite / --bench-stages 搭配使用"
-                .to_owned(),
-        );
-    }
-    let has_bench_only_opt = bench_out.is_some()
-        || bench_warmup_secs.is_some()
-        || bench_steady_secs.is_some()
-        || bench_timeout_secs.is_some()
-        || bench_expected_res.is_some()
-        || bench_artifact_id.is_some()
-        || bench_runner_id.is_some();
-    if has_bench_only_opt && !is_bench {
-        return Err(
-            "--bench-out / --bench-warmup-secs / --bench-steady-secs 等基准参数仅可在基准模式下使用"
-                .to_owned(),
-        );
-    }
-
     Ok(Some(CliOptions {
         radius_chunks,
         lod_max,
         lod_quality,
-        bench_scene,
-        bench_suite,
-        bench_stages,
-        bench_max_throughput,
-        bench_out,
-        bench_warmup_secs,
-        bench_steady_secs,
-        bench_timeout_secs,
-        bench_expected_res,
-        bench_artifact_id,
-        bench_runner_id,
-        bench_edit,
-        bench_persist,
-        bench_speed_mps,
         data_dir,
         pack_dir,
         texture_size,
@@ -527,74 +298,16 @@ where
     }))
 }
 
-fn resolve_bench_plan(opts: &CliOptions) -> Option<(String, Vec<BenchStage>)> {
-    if opts.bench_edit {
-        Some((
-            BenchSuite::Edit.as_str().to_owned(),
-            BenchSuite::Edit.stages().to_vec(),
-        ))
-    } else if opts.bench_persist {
-        Some((
-            BenchSuite::Persist.as_str().to_owned(),
-            BenchSuite::Persist.stages().to_vec(),
-        ))
-    } else if let Some(stages) = &opts.bench_stages {
-        Some(("custom".to_owned(), stages.clone()))
-    } else if let Some(suite) = opts.bench_suite {
-        Some((suite.as_str().to_owned(), suite.stages().to_vec()))
-    } else if opts.bench_scene {
-        Some((
-            BenchSuite::Render.as_str().to_owned(),
-            BenchSuite::Render.stages().to_vec(),
-        ))
-    } else {
-        None
-    }
-}
-
 #[inline]
-const fn resolve_bench_burst_budget(opts: &CliOptions) -> bool {
-    (opts.bench_scene || opts.bench_suite.is_some() || opts.bench_stages.is_some())
-        && opts.bench_max_throughput
-}
-
-#[inline]
-const fn resolve_bench_max_fps(cli_max_fps: Option<MaxFps>) -> MaxFps {
-    match cli_max_fps {
-        Some(explicit) => explicit,
-        None => MaxFps::UNLIMITED,
-    }
-}
-
-#[inline]
-fn resolve_bench_framepace_limiter(cli_max_fps: Option<MaxFps>) -> Limiter {
-    max_fps_to_framepace_limiter(resolve_bench_max_fps(cli_max_fps))
-}
-
-#[inline]
-const fn resolve_present_mode(vsync: Option<bool>, is_bench: bool) -> PresentMode {
+const fn resolve_present_mode(vsync: Option<bool>) -> PresentMode {
     let enabled = match vsync {
         Some(explicit) => explicit,
-        None => !is_bench,
+        None => true,
     };
     if enabled {
         PresentMode::AutoVsync
     } else {
         PresentMode::AutoNoVsync
-    }
-}
-
-#[inline]
-const fn desired_frame_latency_for_mode(_is_bench: bool) -> Option<NonZero<u32>> {
-    // 交互与基准统一保持默认三缓冲流水并行，禁止设置 Some(1) 破坏 PipelinedRenderingPlugin 吞吐。
-    None
-}
-
-fn winit_settings_for_start(is_bench: bool) -> WinitSettings {
-    if is_bench {
-        WinitSettings::continuous()
-    } else {
-        interactive_winit_settings(GameMode::Title)
     }
 }
 
@@ -610,19 +323,6 @@ struct ResolvedInteractiveStartup {
     window_visible: bool,
 }
 
-fn resolve_bench_window(resolution: Option<(u32, u32)>) -> (WindowMode, WindowResolution) {
-    match resolution {
-        Some((w, h)) => (
-            WindowMode::Windowed,
-            WindowResolution::new(w, h).with_scale_factor_override(1.0),
-        ),
-        None => (
-            WindowMode::BorderlessFullscreen(MonitorSelection::Primary),
-            WindowResolution::new(1280, 720),
-        ),
-    }
-}
-
 fn resolve_interactive_startup(
     opts: &CliOptions,
     disk: &UserSettings,
@@ -630,7 +330,7 @@ fn resolve_interactive_startup(
     let view_lod_max = opts.lod_max.unwrap_or(disk.lod_max).min(MAX_LOD_LEVEL);
     let lod_quality = opts.lod_quality.unwrap_or(disk.lod_quality);
     let effective_vsync = opts.vsync.unwrap_or(disk.vsync);
-    let present_mode = resolve_present_mode(Some(effective_vsync), false);
+    let present_mode = resolve_present_mode(Some(effective_vsync));
     let (display_mode, target_w, target_h) = match opts.resolution {
         Some((w, h)) => (DisplayMode::Windowed, w, h),
         None => (disk.display_mode, disk.window_width, disk.window_height),
@@ -686,7 +386,7 @@ fn resolve_interactive_startup(
     }
 }
 
-/// 客户端二进制主入口：解析命令行参数并启动交互游玩或基准运行循环。
+/// 客户端二进制主入口：解析命令行参数并启动交互游玩运行循环。
 pub fn run() -> ExitCode {
     let opts = match parse_args() {
         Ok(Some(opts)) => opts,
@@ -706,126 +406,47 @@ pub fn run() -> ExitCode {
     };
 
     let content = Arc::new(base_registry.clone());
-    let bench_plan = resolve_bench_plan(&opts);
-    let is_bench = bench_plan.is_some();
-    let is_repro = !is_bench && (opts.repro_pose.is_some() || opts.seed.is_some());
-    let data_paths = match LocalDataPaths::resolve_for_startup(is_bench, opts.data_dir.as_deref()) {
+    let is_repro = opts.repro_pose.is_some() || opts.seed.is_some();
+    let data_paths = match LocalDataPaths::resolve_for_startup(opts.data_dir.as_deref()) {
         Ok(paths) => paths,
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::FAILURE;
         }
     };
-    install_panic_diagnostic_hook(data_paths.as_ref());
+    install_panic_diagnostic_hook(Some(&data_paths));
 
     let mut startup_warnings = Vec::new();
     if let Some(msg) = content_warning {
         eprintln!("verdantor: warning: {msg}");
         startup_warnings.push(msg);
     }
-    let (
-        interactive_settings,
-        lod_max,
-        lod_quality,
-        render_scale,
-        anti_aliasing,
-        framepace_limiter,
-        time_mode,
-        present_mode,
-        window_mode,
-        resolution,
-        window_position,
-        window_visible,
-        winit_settings,
-        cam_state,
-    ) = if let Some((_, ref stages)) = bench_plan {
-        let lod_max = opts.lod_max.unwrap_or(MAX_LOD_LEVEL);
-        let lod_quality = opts.lod_quality.unwrap_or(LodQuality::Medium);
-        let render_scale = opts.render_scale.unwrap_or_default();
-        let anti_aliasing = opts.anti_aliasing.unwrap_or_default();
-        let framepace_limiter = resolve_bench_framepace_limiter(opts.max_fps);
-        let present_mode = resolve_present_mode(opts.vsync, true);
-        let (window_mode, resolution) = resolve_bench_window(opts.resolution);
-        let cam_state = if let Some(pose) = opts.repro_pose {
-            CameraState::from_pose(false, pose.pos, pose.yaw, pose.pitch)
-        } else if let Some(&first_stage) = stages.first() {
-            CameraState::from_pose(
-                false,
-                first_stage.default_start_pos(),
-                CameraState::DEFAULT_YAW,
-                CameraState::DEFAULT_PITCH,
-            )
-        } else {
-            CameraState::new(false)
-        };
-        (
-            None,
-            lod_max,
-            lod_quality,
-            render_scale,
-            anti_aliasing,
-            framepace_limiter,
-            TimeMode::Day,
-            present_mode,
-            window_mode,
-            resolution,
-            WindowPosition::Automatic,
-            true,
-            winit_settings_for_start(true),
-            cam_state,
-        )
+
+    let (disk, warnings) =
+        UserSettings::load_or_default_from_path_with_warnings(&data_paths.settings_path());
+    for msg in &warnings {
+        eprintln!("verdantor: warning: {msg}");
+    }
+    startup_warnings.extend(warnings);
+    let resolved = resolve_interactive_startup(&opts, &disk);
+    let mut cam_state = if let Some(pose) = opts.repro_pose {
+        CameraState::from_pose(true, pose.pos, pose.yaw, pose.pitch)
     } else {
-        // --bench-* 分支绝不触碰 settings.toml 与玩家默认 OS 应用数据目录；仅交互模式按 CLI > settings.toml > 默认 优先级加载。
-        let interactive_data_paths = data_paths
-            .as_ref()
-            .expect("交互模式启动前已完成 LocalDataPaths 解析与校验");
-        let (disk, warnings) = UserSettings::load_or_default_from_path_with_warnings(
-            &interactive_data_paths.settings_path(),
-        );
-        for msg in &warnings {
-            eprintln!("verdantor: warning: {msg}");
-        }
-        startup_warnings.extend(warnings);
-        let resolved = resolve_interactive_startup(&opts, &disk);
-        let mut cam_state = if let Some(pose) = opts.repro_pose {
-            CameraState::from_pose(true, pose.pos, pose.yaw, pose.pitch)
-        } else {
-            CameraState::new(true)
-        };
-        cam_state.look_sensitivity =
-            DEFAULT_LOOK_SENSITIVITY * resolved.effective.sensitivity_scale;
-        let initial_game_mode = if is_repro {
-            GameMode::Paused
-        } else {
-            GameMode::Title
-        };
-        let winit_settings = interactive_winit_settings(initial_game_mode);
-        let lod_quality = resolved.effective.lod_quality;
-        let render_scale = resolved.effective.render_scale;
-        let anti_aliasing = resolved.effective.anti_aliasing;
-        let framepace_limiter = max_fps_to_framepace_limiter(resolved.effective.max_fps);
-        let time_mode = resolved.effective.time_mode;
-        (
-            Some((
-                resolved.effective,
-                resolved.persisted,
-                resolved.cli_overrides,
-            )),
-            resolved.view_lod_max,
-            lod_quality,
-            render_scale,
-            anti_aliasing,
-            framepace_limiter,
-            time_mode,
-            resolved.present_mode,
-            resolved.window_mode,
-            resolved.window_resolution,
-            resolved.window_position,
-            resolved.window_visible,
-            winit_settings,
-            cam_state,
-        )
+        CameraState::new(true)
     };
+    cam_state.look_sensitivity = DEFAULT_LOOK_SENSITIVITY * resolved.effective.sensitivity_scale;
+    let initial_game_mode = if is_repro {
+        GameMode::Paused
+    } else {
+        GameMode::Title
+    };
+    let winit_settings = interactive_winit_settings(initial_game_mode);
+    let lod_max = resolved.view_lod_max;
+    let lod_quality = resolved.effective.lod_quality;
+    let render_scale = resolved.effective.render_scale;
+    let anti_aliasing = resolved.effective.anti_aliasing;
+    let framepace_limiter = max_fps_to_framepace_limiter(resolved.effective.max_fps);
+    let time_mode = resolved.effective.time_mode;
 
     let view_config = ViewConfig {
         radius_chunks: opts.radius_chunks,
@@ -835,7 +456,7 @@ pub fn run() -> ExitCode {
 
     let mut app = App::new();
     let mut initial_time = TimeOfDay::new(time_mode);
-    initial_time.paused = interactive_settings.is_some();
+    initial_time.paused = true;
     let thread_budget = active_thread_budget();
     app.add_plugins(
         DefaultPlugins
@@ -845,12 +466,13 @@ pub fn run() -> ExitCode {
             .set(WindowPlugin {
                 primary_window: Some(Window {
                     title: view_config.window_title(),
-                    mode: window_mode,
-                    position: window_position,
-                    resolution,
-                    present_mode,
-                    visible: window_visible,
-                    desired_maximum_frame_latency: desired_frame_latency_for_mode(is_bench),
+                    mode: resolved.window_mode,
+                    position: resolved.window_position,
+                    resolution: resolved.window_resolution,
+                    present_mode: resolved.present_mode,
+                    visible: resolved.window_visible,
+                    // 保持默认三缓冲流水并行，禁止设置 Some(1) 破坏 PipelinedRenderingPlugin 吞吐。
+                    desired_maximum_frame_latency: None,
                     ..default()
                 }),
                 ..default()
@@ -877,23 +499,23 @@ pub fn run() -> ExitCode {
     } else if is_repro {
         app.insert_resource(InitialWorldSeed(default_world_seed()));
     }
-    let cam_initial_yaw = cam_state.yaw;
-    let cam_initial_pitch = cam_state.pitch;
-    let bench_starts_with_persist = bench_plan
-        .as_ref()
-        .is_some_and(|(_, stages)| stages.first() == Some(&BenchStage::Persist));
+
+    let mut menu_state = PauseMenuState::for_mode(initial_game_mode);
+    menu_state.sensitivity_scale = resolved.effective.sensitivity_scale;
 
     app.insert_resource(ClearColor(sample_lighting(initial_time.phase).sky_color))
         .insert_resource(GlobalAmbientLight {
             brightness: 0.0,
             ..default()
         })
-        .insert_resource(BaseContentRegistry(Arc::new(base_registry.clone())))
+        .insert_resource(BaseContentRegistry(Arc::new(base_registry)))
         .insert_resource(view_config)
         .insert_resource(cam_state)
         .insert_resource(initial_player)
         .insert_resource(PlayerInventory::default())
         .insert_resource(EditState::from_registry(Arc::clone(&content)))
+        .insert_resource(data_paths.clone())
+        .insert_resource(menu_state)
         .add_plugins((
             TerrainPlugin {
                 content: Arc::clone(&content),
@@ -901,9 +523,9 @@ pub fn run() -> ExitCode {
                 force_texture_size: opts.texture_size,
             },
             WorldSyncPlugin {
-                burst_load_budget: resolve_bench_burst_budget(&opts),
+                burst_load_budget: false,
                 lod_max,
-                load_initial_world: (is_bench && !bench_starts_with_persist) || is_repro,
+                load_initial_world: is_repro,
                 storage: None,
                 content: Arc::clone(&content),
             },
@@ -915,141 +537,28 @@ pub fn run() -> ExitCode {
                 enabled: !opts.no_hud,
             },
             DayNightPlugin,
-        ));
-
-    if let Some(paths) = data_paths.clone() {
-        app.insert_resource(paths);
-    }
-
-    if is_bench {
-        app.world()
-            .resource::<SharedRenderTelemetry>()
-            .0
-            .set_bench_inventory_active(true);
-    }
-
-    if let Some((effective_settings, persisted_settings, cli_overrides)) = interactive_settings {
-        let initial_mode = if is_repro {
-            GameMode::Paused
-        } else {
-            GameMode::Title
-        };
-        let mut menu_state = PauseMenuState::for_mode(initial_mode);
-        menu_state.sensitivity_scale = effective_settings.sensitivity_scale;
-        let interactive_data_paths = data_paths.expect("交互模式必已解析 LocalDataPaths");
-        app.insert_resource(menu_state).add_plugins((
             SettingsPlugin {
-                initial: effective_settings,
-                persisted: Some(persisted_settings),
-                cli_overrides,
-                data_paths: interactive_data_paths,
+                initial: resolved.effective,
+                persisted: Some(resolved.persisted),
+                cli_overrides: resolved.cli_overrides,
+                data_paths,
             },
             MenuPlugin,
             TitlePlugin,
             DockUiPlugin,
             RadialUiPlugin,
             InventoryUiPlugin,
+            PersistExitPlugin,
         ));
-    }
 
-    if !is_bench {
-        app.add_plugins(PersistExitPlugin);
-    }
-
-    let scene_bench_out: Arc<Mutex<Option<BenchOutcome>>> = Arc::new(Mutex::new(None));
-    if let Some((suite_label, stages)) = bench_plan {
-        let mut runner_identity = RunnerIdentity::from_process_env();
-        if let Some(a) = opts.bench_artifact_id.clone() {
-            runner_identity.artifact_id = Some(a);
-        }
-        if let Some(r) = opts.bench_runner_id.clone() {
-            runner_identity.runner_id = Some(r);
-        }
-        let active_seed = app.world().resource::<WorldSyncState>().active_seed();
-        let mut cfg = BenchConfig::for_stages(suite_label, stages, lod_max, opts.bench_speed_mps);
-        cfg.pipelined_rendering = true;
-        cfg.max_throughput = resolve_bench_burst_budget(&opts);
-        cfg.view_config = view_config;
-        cfg.window_mode_requested = if opts.resolution.is_some() {
-            "Windowed".to_owned()
-        } else {
-            "Borderless".to_owned()
-        };
-        cfg.resolution_requested = opts.resolution;
-        cfg.expected_resolution = opts.bench_expected_res.or(opts.resolution);
-        cfg.render_scale = render_scale;
-        cfg.anti_aliasing = anti_aliasing;
-        cfg.vsync_requested = opts.vsync.unwrap_or(false);
-        cfg.max_fps_requested = resolve_bench_max_fps(opts.max_fps);
-        cfg.pack_dir_requested = opts.pack_dir.as_ref().map(|p| p.display().to_string());
-        cfg.world_seed_requested = active_seed;
-        cfg.start_pos_override = opts.repro_pose.map(|p| p.pos);
-        cfg.start_yaw = cam_initial_yaw;
-        cfg.start_pitch = cam_initial_pitch;
-        if let Some(w) = opts.bench_warmup_secs {
-            cfg.warmup_secs = w;
-        }
-        if let Some(s) = opts.bench_steady_secs {
-            cfg.steady_secs = s;
-        }
-        if let Some(t) = opts.bench_timeout_secs {
-            cfg.timeout_secs = t;
-        } else {
-            cfg.timeout_secs = default_timeout_for_stages_with_durations(
-                &cfg.stages,
-                cfg.warmup_secs,
-                cfg.steady_secs,
-            );
-        }
-        cfg.output_path = opts.bench_out.clone();
-        cfg.runner_identity = runner_identity;
-
-        app.add_plugins(BenchPlugin {
-            config: cfg,
-            content: Arc::clone(&content),
-            outcome: Arc::clone(&scene_bench_out),
-        });
-    }
-
-    let exit_code = match app.run() {
+    match app.run() {
         AppExit::Success => ExitCode::SUCCESS,
         AppExit::Error(_) => ExitCode::FAILURE,
-    };
-
-    drop(app);
-
-    if is_bench {
-        let outcome = scene_bench_out.lock().ok().and_then(|mut g| g.take());
-        return resolve_scene_bench_exit_code(exit_code, outcome.as_ref());
-    }
-
-    exit_code
-}
-
-fn resolve_scene_bench_exit_code(app_exit: ExitCode, outcome: Option<&BenchOutcome>) -> ExitCode {
-    match outcome {
-        Some(out) if app_exit == ExitCode::SUCCESS && out.exit_success => ExitCode::SUCCESS,
-        Some(out) => {
-            eprintln!(
-                "[Verdantor] Scene benchmark failed (valid={}, termination={}, codes={:?}, report={:?}, raw_csv={:?})",
-                out.is_valid,
-                out.termination.as_str(),
-                out.failure_codes,
-                out.report_path,
-                out.raw_samples_path
-            );
-            ExitCode::FAILURE
-        }
-        None => {
-            eprintln!("[Verdantor] Scene benchmark exited early before producing a report outcome");
-            ExitCode::FAILURE
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::time::Duration;
 
     use bevy::winit::UpdateMode;
@@ -1061,35 +570,16 @@ mod tests {
         let interactive_default = parse_args_from(["--radius", "6"]).unwrap().unwrap();
         assert_eq!(interactive_default.vsync, None);
         assert_eq!(
-            resolve_present_mode(interactive_default.vsync, false),
+            resolve_present_mode(interactive_default.vsync),
             PresentMode::AutoVsync
         );
 
         let interactive_off = parse_args_from(["--vsync", "off"]).unwrap().unwrap();
         assert_eq!(interactive_off.vsync, Some(false));
         assert_eq!(
-            resolve_present_mode(interactive_off.vsync, false),
+            resolve_present_mode(interactive_off.vsync),
             PresentMode::AutoNoVsync
         );
-
-        let bench_default = parse_args_from(["--bench-scene"]).unwrap().unwrap();
-        assert_eq!(
-            resolve_present_mode(bench_default.vsync, true),
-            PresentMode::AutoNoVsync
-        );
-        let bench_explicit_off = parse_args_from(["--bench-persist", "--vsync", "off"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolve_present_mode(bench_explicit_off.vsync, true),
-            PresentMode::AutoNoVsync
-        );
-        for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {
-            assert!(
-                parse_args_from([bench_flag, "--vsync", "on"]).is_err(),
-                "must reject {bench_flag} with --vsync on"
-            );
-        }
 
         assert!(parse_args_from(["--vsync"]).is_err());
         assert!(parse_args_from(["--vsync", "adaptive"]).is_err());
@@ -1357,11 +847,8 @@ mod tests {
     }
 
     #[test]
-    fn interactive_and_bench_share_default_frame_latency_and_clean_winit_modes() {
-        assert_eq!(desired_frame_latency_for_mode(false), None);
-        assert_eq!(desired_frame_latency_for_mode(true), None);
-
-        let title = winit_settings_for_start(false);
+    fn interactive_winit_mode_uses_reactive_title_defaults() {
+        let title = interactive_winit_settings(GameMode::Title);
         assert_eq!(
             title.focused_mode,
             UpdateMode::Reactive {
@@ -1380,234 +867,12 @@ mod tests {
                 react_to_window_events: false,
             }
         );
-
-        let bench = winit_settings_for_start(true);
-        assert_eq!(bench.focused_mode, UpdateMode::Continuous);
-        assert_eq!(bench.unfocused_mode, UpdateMode::Continuous);
-
-        // --bench-* 省略 --resolution 时对齐默认无边框全屏；指定时按精确物理像素窗口运行。
-        let (default_mode, _) = resolve_bench_window(None);
-        assert_eq!(
-            default_mode,
-            WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
-        );
-        let (custom_mode, custom_res) = resolve_bench_window(Some((1920, 1080)));
-        assert_eq!(custom_mode, WindowMode::Windowed);
-        assert_eq!(
-            (custom_res.physical_width(), custom_res.physical_height()),
-            (1920, 1080)
-        );
-        assert_eq!(custom_res.scale_factor_override(), Some(1.0));
     }
 
     #[test]
-    fn honest_bench_defaults_disable_burst_budget_and_require_explicit_opt_in() {
-        let interactive = parse_args_from([] as [&str; 0]).unwrap().unwrap();
-        assert!(!resolve_bench_burst_budget(&interactive));
-
-        let scene_default = parse_args_from(["--bench-scene"]).unwrap().unwrap();
-        assert!(!scene_default.bench_max_throughput);
-        assert!(!resolve_bench_burst_budget(&scene_default));
-
-        let edit_default = parse_args_from(["--bench-edit"]).unwrap().unwrap();
-        assert!(!resolve_bench_burst_budget(&edit_default));
-
-        let persist_default = parse_args_from(["--bench-persist"]).unwrap().unwrap();
-        assert!(!resolve_bench_burst_budget(&persist_default));
-
-        let max_throughput = parse_args_from(["--bench-scene", "--bench-max-throughput"])
-            .unwrap()
-            .unwrap();
-        assert!(max_throughput.bench_max_throughput);
-        assert!(resolve_bench_burst_budget(&max_throughput));
-
-        assert!(parse_args_from(["--bench-max-throughput"]).is_err());
-        assert!(parse_args_from(["--bench-edit", "--bench-max-throughput"]).is_err());
-        assert!(parse_args_from(["--bench-persist", "--bench-max-throughput"]).is_err());
-    }
-
-    #[test]
-    fn scene_bench_suite_and_stages_cli_flags_and_exit_code_resolution_work() {
-        let full = parse_args_from([
-            "--bench-scene",
-            "--bench-suite",
-            "full",
-            "--bench-out",
-            ".local/benchmarks/full.toml",
-            "--bench-warmup-secs",
-            "4.5",
-            "--bench-steady-secs",
-            "12.5",
-            "--bench-timeout-secs",
-            "240",
-            "--bench-expected-res",
-            "2560x1440",
-            "--bench-artifact-id",
-            "sha256:abc",
-            "--bench-runner-id",
-            "local-win",
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(full.bench_suite, Some(BenchSuite::Full));
-        assert_eq!(full.bench_stages, None);
-        assert_eq!(
-            resolve_bench_plan(&full),
-            Some(("full".to_owned(), BenchSuite::Full.stages().to_vec()))
-        );
-        assert_eq!(
-            full.bench_out,
-            Some(PathBuf::from(".local/benchmarks/full.toml"))
-        );
-        assert_eq!(full.bench_warmup_secs, Some(4.5));
-        assert_eq!(full.bench_steady_secs, Some(12.5));
-        assert_eq!(full.bench_timeout_secs, Some(240.0));
-        assert_eq!(full.bench_expected_res, Some((2560, 1440)));
-        assert_eq!(full.bench_artifact_id.as_deref(), Some("sha256:abc"));
-        assert_eq!(full.bench_runner_id.as_deref(), Some("local-win"));
-
-        // --bench-suite / --bench-stages 可独立启用单进程多阶段基准。
-        let standalone_suite = parse_args_from(["--bench-suite", "streaming"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolve_bench_plan(&standalone_suite),
-            Some((
-                "streaming".to_owned(),
-                vec![
-                    BenchStage::Warmup,
-                    BenchStage::Straight,
-                    BenchStage::Turnaround,
-                    BenchStage::RootJitter,
-                    BenchStage::Explore,
-                ]
-            ))
-        );
-        let standalone_explore = parse_args_from(["--bench-stages", "explore"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolve_bench_plan(&standalone_explore),
-            Some(("custom".to_owned(), vec![BenchStage::Explore]))
-        );
-        let warmup_explore = parse_args_from(["--bench-stages", "warmup,explore"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolve_bench_plan(&warmup_explore),
-            Some((
-                "custom".to_owned(),
-                vec![BenchStage::Warmup, BenchStage::Explore]
-            ))
-        );
-        assert!(parse_args_from(["--bench-stages", "Explore"]).is_err());
-        assert!(parse_args_from(["--bench-stages", "explore", "--max-fps", "60"]).is_err());
-        assert!(parse_args_from(["--bench-stages", "explore", "--vsync", "on"]).is_err());
-        let standalone_stages = parse_args_from([
-            "--bench-stages",
-            "warmup,steady,turnaround,explore,edit",
-            "--bench-out",
-            "custom.toml",
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            resolve_bench_plan(&standalone_stages),
-            Some((
-                "custom".to_owned(),
-                vec![
-                    BenchStage::Warmup,
-                    BenchStage::Steady,
-                    BenchStage::Turnaround,
-                    BenchStage::Explore,
-                    BenchStage::Edit,
-                ]
-            ))
-        );
-
-        // --bench-edit / --bench-persist 统一映射到多阶段管线，并支持 --bench-out。
-        let edit_cli = parse_args_from(["--bench-edit", "--bench-out", "edit.toml"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolve_bench_plan(&edit_cli),
-            Some((
-                "edit".to_owned(),
-                vec![BenchStage::Warmup, BenchStage::Edit]
-            ))
-        );
-        let persist_cli = parse_args_from(["--bench-persist", "--bench-out", "persist.toml"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            resolve_bench_plan(&persist_cli),
-            Some((
-                "persist".to_owned(),
-                vec![BenchStage::Warmup, BenchStage::Persist]
-            ))
-        );
-
-        // 严格拒绝已废弃的双档位/单路线参数、伪造 git 元数据参数及冲突组合。
-        assert!(parse_args_from(["--bench-scene", "--bench-profile", "quick"]).is_err());
-        assert!(parse_args_from(["--bench-scene", "--bench-profile", "formal"]).is_err());
-        assert!(parse_args_from(["--bench-scene", "--bench-route", "straight"]).is_err());
-        assert!(parse_args_from(["--bench-suite", "quick"]).is_err());
-        assert!(parse_args_from(["--bench-suite", "formal"]).is_err());
-        assert!(
-            parse_args_from(["--bench-suite", "render", "--bench-stages", "warmup,steady"])
-                .is_err()
-        );
-        assert!(parse_args_from(["--bench-edit", "--bench-suite", "render"]).is_err());
-        assert!(parse_args_from(["--bench-persist", "--bench-stages", "persist"]).is_err());
-        assert!(parse_args_from(["--bench-stages", "warmup"]).is_err());
-        assert!(parse_args_from(["--bench-stages", "steady,warmup"]).is_err());
-        assert!(parse_args_from(["--bench-stages", "warmup,steady,steady"]).is_err());
-        assert!(parse_args_from(["--bench-scene", "--bench-git-commit", "deadbeef"]).is_err());
-        assert!(parse_args_from(["--bench-scene", "--bench-git-dirty", "false"]).is_err());
-        assert!(parse_args_from(["--bench-scene", "--bench-warmup-secs", "0"]).is_err());
-        assert!(parse_args_from(["--bench-scene", "--bench-warmup-secs", "2.9"]).is_err());
-        assert!(parse_args_from(["--bench-scene", "--bench-steady-secs", "0"]).is_err());
-        assert!(
-            parse_args_from(["--bench-stages", "steady", "--bench-steady-secs", "0.001"]).is_err()
-        );
-        assert!(parse_args_from(["--bench-scene", "--bench-steady-secs", "9.9"]).is_err());
-        assert!(parse_args_from(["--bench-scene", "--bench-timeout-secs", "-1"]).is_err());
-        assert!(parse_args_from(["--bench-out", "a.toml"]).is_err());
-
-        // 即使 AppExit::Success（如窗口关闭提前退出），outcome 为 None 或 exit_success=false 必须返回 FAILURE。
-        assert_eq!(
-            resolve_scene_bench_exit_code(ExitCode::SUCCESS, None),
-            ExitCode::FAILURE
-        );
-        let invalid_out = BenchOutcome {
-            report_path: None,
-            raw_samples_path: None,
-            is_valid: false,
-            exit_success: false,
-            termination: crate::bench::TerminationStatus::EarlyExit,
-            failure_codes: vec!["early_exit".to_owned()],
-        };
-        assert_eq!(
-            resolve_scene_bench_exit_code(ExitCode::SUCCESS, Some(&invalid_out)),
-            ExitCode::FAILURE
-        );
-        let valid_out = BenchOutcome {
-            report_path: None,
-            raw_samples_path: None,
-            is_valid: true,
-            exit_success: true,
-            termination: crate::bench::TerminationStatus::Completed,
-            failure_codes: Vec::new(),
-        };
-        assert_eq!(
-            resolve_scene_bench_exit_code(ExitCode::SUCCESS, Some(&valid_out)),
-            ExitCode::SUCCESS
-        );
-    }
-
-    #[test]
-    fn max_fps_cli_parsing_and_bench_uncapping_work() {
+    fn max_fps_cli_parsing_and_interactive_last_wins_work() {
         use crate::settings::limiter_eq;
+        use bevy_framepace::Limiter;
 
         // 1. 合法 CLI 参数：off / unlimited / 预设 / 自定义整数。
         for (raw, expected) in [
@@ -1633,7 +898,7 @@ mod tests {
             );
         }
 
-        // 2. 即使本地磁盘持久化了 max_fps = 90，交互启动会继承 90，而所有基准模式默认强制 Limiter::Off。
+        // 2. 即使本地磁盘持久化了 max_fps = 90，交互启动会继承 90，且 CLI 覆盖优先级更高。
         let disk_capped = UserSettings {
             max_fps: MaxFps::from_option(Some(90)),
             ..UserSettings::default()
@@ -1648,88 +913,20 @@ mod tests {
             &max_fps_to_framepace_limiter(resolved_interactive.effective.max_fps),
             &Limiter::from_framerate(90.0)
         ));
-        for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {
-            let opts = parse_args_from([bench_flag]).unwrap().unwrap();
-            assert_eq!(opts.max_fps, None);
-            assert!(matches!(
-                resolve_bench_framepace_limiter(opts.max_fps),
-                Limiter::Off
-            ));
-        }
 
-        // 3. 基准模式统一强制唯一不限帧基线：CLI 入口直接拒绝 --max-fps 限帧值与 --vsync on，
-        //    但允许显式传入 --max-fps off / unlimited（与唯一不限帧基线一致）。
-        for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {
-            for capped in ["60", "90", "120", "165"] {
-                assert!(
-                    parse_args_from([bench_flag, "--max-fps", capped]).is_err(),
-                    "must reject {bench_flag} --max-fps {capped}"
-                );
-            }
-            for uncapped in ["off", "unlimited"] {
-                let parsed = parse_args_from([bench_flag, "--max-fps", uncapped])
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(resolve_bench_max_fps(parsed.max_fps), MaxFps::UNLIMITED);
-                assert!(matches!(
-                    resolve_bench_framepace_limiter(parsed.max_fps),
-                    Limiter::Off
-                ));
-            }
-        }
-        for suite in ["render", "streaming", "edit", "persist", "full"] {
+        // 3. 交互模式重复参数维持常规 last-wins 覆盖语义，并拒绝已迁往 verdantor-bench 的 --bench-* 参数。
+        for bench_flag in [
+            "--bench-scene",
+            "--bench-suite",
+            "--bench-stages",
+            "--bench-edit",
+            "--bench-persist",
+            "--bench-out",
+            "--speed",
+        ] {
             assert!(
-                parse_args_from(["--bench-suite", suite, "--max-fps", "60"]).is_err(),
-                "suite '{suite}' must reject --max-fps cap"
-            );
-            assert!(
-                parse_args_from(["--bench-suite", suite, "--vsync", "on"]).is_err(),
-                "suite '{suite}' must reject --vsync on"
-            );
-        }
-        assert!(
-            parse_args_from(["--bench-stages", "warmup,steady", "--max-fps", "120"]).is_err(),
-            "--bench-stages must reject --max-fps cap"
-        );
-        assert!(
-            parse_args_from(["--bench-stages", "warmup,steady", "--vsync", "on"]).is_err(),
-            "--bench-stages must reject --vsync on"
-        );
-
-        // 4. 重复参数校验：基准模式只要出现过任意冲突 --vsync on 或限帧 --max-fps，即使后续再传 off 也必须拒绝；
-        //    非基准交互模式维持常规 last-wins 覆盖语义。
-        for bench_flag in ["--bench-scene", "--bench-edit", "--bench-persist"] {
-            assert!(
-                parse_args_from([bench_flag, "--vsync", "on", "--vsync", "off"]).is_err(),
-                "must reject repeated conflicting --vsync on then off with {bench_flag}"
-            );
-            assert!(
-                parse_args_from([bench_flag, "--vsync", "off", "--vsync", "on"]).is_err(),
-                "must reject repeated conflicting --vsync off then on with {bench_flag}"
-            );
-            assert!(
-                parse_args_from([bench_flag, "--max-fps", "60", "--max-fps", "off"]).is_err(),
-                "must reject repeated conflicting --max-fps 60 then off with {bench_flag}"
-            );
-            assert!(
-                parse_args_from([bench_flag, "--max-fps", "90", "--max-fps", "unlimited"]).is_err(),
-                "must reject repeated conflicting --max-fps 90 then unlimited with {bench_flag}"
-            );
-            let repeated_uncapped = parse_args_from([
-                bench_flag,
-                "--vsync",
-                "off",
-                "--max-fps",
-                "off",
-                "--max-fps",
-                "unlimited",
-            ])
-            .unwrap()
-            .unwrap();
-            assert_eq!(repeated_uncapped.vsync, Some(false));
-            assert_eq!(
-                resolve_bench_max_fps(repeated_uncapped.max_fps),
-                MaxFps::UNLIMITED
+                parse_args_from([bench_flag]).is_err(),
+                "client must reject removed benchmark flag {bench_flag}"
             );
         }
 
@@ -1738,7 +935,7 @@ mod tests {
             .unwrap();
         assert_eq!(interactive_vsync_last_wins.vsync, Some(false));
         assert_eq!(
-            resolve_present_mode(interactive_vsync_last_wins.vsync, false),
+            resolve_present_mode(interactive_vsync_last_wins.vsync),
             PresentMode::AutoNoVsync
         );
         let interactive_vsync_on_last = parse_args_from(["--vsync", "off", "--vsync", "on"])
@@ -1746,7 +943,7 @@ mod tests {
             .unwrap();
         assert_eq!(interactive_vsync_on_last.vsync, Some(true));
         assert_eq!(
-            resolve_present_mode(interactive_vsync_on_last.vsync, false),
+            resolve_present_mode(interactive_vsync_on_last.vsync),
             PresentMode::AutoVsync
         );
         let interactive_fps_off_last = parse_args_from(["--max-fps", "60", "--max-fps", "off"])
@@ -1760,33 +957,6 @@ mod tests {
             interactive_fps_cap_last.max_fps,
             Some(MaxFps::from_option(Some(120)))
         );
-    }
-
-    #[test]
-    fn scene_bench_default_output_is_decoupled_from_data_dir() {
-        let opts = parse_args_from(["--bench-scene", "--data-dir", "custom_data_root"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(opts.data_dir, Some(PathBuf::from("custom_data_root")));
-        assert_eq!(opts.bench_out, None);
-
-        let (suite_label, stages) = resolve_bench_plan(&opts).expect("bench plan");
-        let mut cfg = BenchConfig::for_stages(suite_label, stages, 4, Some(48.0));
-        cfg.output_path = opts.bench_out.clone();
-        let resolved = cfg.resolve_output_path();
-        assert_eq!(
-            resolved.parent(),
-            Some(crate::bench::default_bench_output_dir().as_path())
-        );
-        assert!(
-            resolved
-                .parent()
-                .is_some_and(|p| p.ends_with(Path::new(".local").join("benchmarks")))
-        );
-        assert!(!resolved.components().any(|c| {
-            c.as_os_str() == std::ffi::OsStr::new("custom_data_root")
-                || c.as_os_str() == std::ffi::OsStr::new("saves")
-        }));
     }
 
     #[test]
@@ -1817,15 +987,6 @@ mod tests {
             assert_eq!(parsed.data_dir, Some(PathBuf::from(non_utf8_data)));
             assert_eq!(parsed.pack_dir, Some(PathBuf::from(non_utf8_pack)));
 
-            assert!(
-                parse_args_from([
-                    OsString::from("--bench-scene"),
-                    OsString::from("--bench-out"),
-                    make_non_utf8(3),
-                ])
-                .is_err(),
-                "--bench-out must reject non-UTF-8 path per TOML UTF-8 requirement"
-            );
             assert!(parse_args_from([OsString::from("--pack"), OsString::from("  ")]).is_err());
             assert!(parse_args_from([OsString::from("--radius"), make_non_utf8(4)]).is_err());
             assert!(parse_args_from([make_non_utf8(5)]).is_err());

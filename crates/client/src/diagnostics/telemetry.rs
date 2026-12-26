@@ -3,17 +3,14 @@ use std::time::Duration;
 use bevy::prelude::{Res, ResMut, Time};
 
 use super::{
-    AUTO_PRESERVE_THRESHOLD_MS, BENCH_FREEZE_WARMUP_FRAMES, BenchActivity, CRASH_CONTEXT,
-    CRASH_CTX_SYNC_INTERVAL, DebugViewMode, DiagnosticSources, FrameContextTag, FrameDiagnostics,
-    FrameRuntimeState, FrameTimingSample, GameMode, MainCpuFrameTimer, PrevFrameTelemetry,
-    RENDER_CPU_RING_CAP, RenderCpuSample, TRACE_MAX_SAMPLES, flush_trace_to_disk,
-    format_repro_command, skip_trace_flush_without_data_paths, step_auto_freeze_capture,
+    AUTO_PRESERVE_THRESHOLD_MS, CRASH_CONTEXT, CRASH_CTX_SYNC_INTERVAL, DebugViewMode,
+    DiagnosticSources, FrameContextTag, FrameDiagnostics, FrameRuntimeState, FrameTimingSample,
+    GameMode, MainCpuFrameTimer, PrevFrameTelemetry, RENDER_CPU_RING_CAP, RenderCpuSample,
+    TRACE_MAX_SAMPLES, flush_trace_to_disk, format_repro_command,
+    skip_trace_flush_without_data_paths, step_auto_freeze_capture,
 };
 
-fn capture_frame_telemetry(
-    sources: &DiagnosticSources,
-    bench_activity: BenchActivity,
-) -> PrevFrameTelemetry {
+fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
     let cam_tf = sources.camera.single().ok();
     let pos = cam_tf.map_or([0.0; 3], |tf| {
         sources.cam_state.world_meters(tf.translation)
@@ -33,7 +30,6 @@ fn capture_frame_telemetry(
         || sources.window.single().is_ok_and(|w| !w.focused);
     let runtime = FrameRuntimeState {
         world_epoch: sources.sync.world_epoch(),
-        bench_activity,
         game_mode: menu.map(|m| m.mode),
         window_unfocused,
     };
@@ -67,7 +63,6 @@ fn resolve_interval_context(
     prev: FrameRuntimeState,
     cur: FrameRuntimeState,
     is_export_frame: bool,
-    bench_active_frames_after_step: u64,
 ) -> FrameContextTag {
     if is_export_frame {
         return FrameContextTag::DiagnosticExport;
@@ -84,18 +79,6 @@ fn resolve_interval_context(
     if prev.game_mode == Some(GameMode::Paused) || cur.game_mode == Some(GameMode::Paused) {
         return FrameContextTag::Paused;
     }
-    if prev.bench_activity == BenchActivity::ColdLoad
-        || cur.bench_activity == BenchActivity::ColdLoad
-    {
-        return FrameContextTag::ColdLoad;
-    }
-    if cur.bench_activity == BenchActivity::Active && prev.bench_activity == BenchActivity::Active {
-        return if bench_active_frames_after_step > BENCH_FREEZE_WARMUP_FRAMES {
-            FrameContextTag::Bench
-        } else {
-            FrameContextTag::Warmup
-        };
-    }
     // 自动冻结与 HUD 60 帧尖刺预热（SPIKE_WARMUP_FRAMES）解耦：
     // 失焦/暂停/标题页/切世界等切换的 1 帧边界帧已由上方 `prev || cur` 精确过滤，
     // 恢复后的第 2 帧即进入 `Active` 态恢复卡顿检测，不让 60 帧 HUD 预热掩盖真实卡顿。
@@ -107,7 +90,7 @@ pub(super) fn sample_frame_diagnostics(
     debug_view: Option<Res<DebugViewMode>>,
     mut diag: ResMut<FrameDiagnostics>,
 ) {
-    let cur = capture_frame_telemetry(&sources, diag.bench_activity);
+    let cur = capture_frame_telemetry(&sources);
     let now = sources
         .real_time
         .as_deref()
@@ -148,29 +131,8 @@ pub(super) fn sample_frame_diagnostics(
             .runtime
             .game_mode
             .is_none_or(|m| m == GameMode::Playing)
-        && cur.runtime.game_mode.is_none_or(|m| m == GameMode::Playing)
-        && aligned.runtime.bench_activity != BenchActivity::ColdLoad
-        && cur.runtime.bench_activity != BenchActivity::ColdLoad;
-    let in_bench_session = aligned.runtime.bench_activity == BenchActivity::Active
-        && cur.runtime.bench_activity == BenchActivity::Active
-        && aligned.runtime.world_epoch == cur.runtime.world_epoch
-        && aligned.runtime.game_mode != Some(GameMode::Title)
-        && cur.runtime.game_mode != Some(GameMode::Title);
-    // 基准冷载/初启预热与失焦/暂停恢复解耦：同一活跃基准会话内仅在失焦/暂停边界跳过 1 帧，
-    // 不重置已完成的冷载预热进度，避免复焦后第 2、3 帧继续被 Warmup 吞掉。
-    let next_bench_active_frames = if !in_bench_session {
-        0
-    } else if is_raw_active {
-        diag.bench_active_frames.saturating_add(1)
-    } else {
-        diag.bench_active_frames
-    };
-    let context = resolve_interval_context(
-        aligned.runtime,
-        cur.runtime,
-        is_export_frame,
-        next_bench_active_frames,
-    );
+        && cur.runtime.game_mode.is_none_or(|m| m == GameMode::Playing);
+    let context = resolve_interval_context(aligned.runtime, cur.runtime, is_export_frame);
     let timing = FrameTimingSample {
         frame: completed_seq,
         mono_ms,
@@ -185,14 +147,9 @@ pub(super) fn sample_frame_diagnostics(
     let recorded = diag.record_frame(row, is_raw_active, |frame_index| {
         aligned.to_spike_event(frame_index, timing)
     });
-    if !in_bench_session {
-        diag.bench_active_frames = 0;
-    } else if recorded.is_some() {
-        diag.bench_active_frames = next_bench_active_frames;
-    }
     if let Some(recorded_row) = recorded
         && recorded_row.frame_ms >= AUTO_PRESERVE_THRESHOLD_MS
-        && !recorded_row.context.is_active_play_or_bench()
+        && !recorded_row.context.is_active_play()
     {
         diag.expected_pauses.record(recorded_row.context);
     }
@@ -210,9 +167,6 @@ pub(super) fn sample_frame_diagnostics(
         .drain_render_timing_samples(&mut drained_render);
     for &sample in &drained_render[..drained_count] {
         diag.backfill_render_cpu_ms(sample.frame_seq, sample.render_cpu_ns as f32 / 1_000_000.0);
-        if diag.bench_activity != BenchActivity::None && diag.bench_render_inbox.len() < 512 {
-            diag.bench_render_inbox.push(sample);
-        }
     }
 
     #[cfg(feature = "gpu-timing")]

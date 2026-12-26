@@ -4,8 +4,8 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use world::WorldStreamer;
 
-use crate::diagnostics::MainCpuFrameTimer;
 use renderer::camera::{CameraState, FlyCamera, ViewConfig};
+use renderer::telemetry::MainCpuFrameTimer;
 use renderer::world_sync::{
     SharedRenderTelemetry, SpatialProbeStatus, StreamerHost, WorldSyncState,
 };
@@ -69,6 +69,7 @@ pub(super) fn step_benchmark_move(
     };
     runner.current_diag_seq = diag_seq;
     runner.diag_seq_source = seq_src;
+    runner.record_bench_spike(main_timer.as_deref());
 
     let Some(stage) = runner.current_stage() else {
         return;

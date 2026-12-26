@@ -47,27 +47,16 @@ impl LocalDataPaths {
         Self { root }
     }
 
-    /// 按启动模式解析并校验数据根目录。
-    ///
-    /// - 交互模式：`--data-dir` > 非空 `VERDANTOR_DATA_DIR` > OS 标准应用数据目录；
-    /// - 基准模式：默认返回 `Ok(None)` 以保持对玩家默认 OS 应用数据目录读写双向隔离；
-    ///   仅在显式传入 `--data-dir` 时校验该路径有效性。
-    pub fn resolve_for_startup(
-        is_bench: bool,
-        cli_override: Option<&Path>,
-    ) -> Result<Option<Self>, String> {
+    /// 解析并校验玩家客户端本地数据根目录（`--data-dir` > 非空 `VERDANTOR_DATA_DIR` > OS 标准应用数据目录）。
+    pub fn resolve_for_startup(cli_override: Option<&Path>) -> Result<Self, String> {
         let env = DataDirEnv::from_process();
-        let Some(root) = resolve_startup_data_paths_with(
-            is_bench,
+        let root = resolve_data_root_with(
             cli_override.map(Path::as_os_str),
             DataDirPlatform::CURRENT,
             &env,
-        )?
-        else {
-            return Ok(None);
-        };
+        )?;
         validate_data_root(&root)?;
-        Ok(Some(Self::from_root(root)))
+        Ok(Self::from_root(root))
     }
 
     #[must_use]
@@ -198,23 +187,6 @@ pub fn resolve_data_root_with(
     }
 
     resolve_os_default_data_root_with(platform, env)
-}
-
-/// 区分交互模式与基准模式解析启动期数据根（基准模式默认返回 `Ok(None)`，隔离玩家 OS 目录）。
-pub fn resolve_startup_data_paths_with(
-    is_bench: bool,
-    cli_override: Option<&OsStr>,
-    platform: DataDirPlatform,
-    env: &DataDirEnv,
-) -> Result<Option<PathBuf>, String> {
-    if is_bench {
-        return match cli_override {
-            Some(raw) if is_blank_os(raw) => Err("--data-dir 不能为空或纯空白路径".to_owned()),
-            Some(raw) => Ok(Some(PathBuf::from(raw))),
-            None => Ok(None),
-        };
-    }
-    resolve_data_root_with(cli_override, platform, env).map(Some)
 }
 
 /// 校验数据根目录合法且可写（仅创建数据根目录本身并用临时探针校验可写性，绝不提前创建子目录）。
@@ -418,43 +390,5 @@ mod tests {
         assert!(validate_data_root(&regular_file.join("child")).is_err());
         assert!(validate_data_root(Path::new("")).is_err());
         assert!(validate_data_root(Path::new("   ")).is_err());
-    }
-
-    #[test]
-    fn bench_mode_isolates_from_env_and_os_default_data_dirs_bidirectionally() {
-        let env = DataDirEnv {
-            verdantor_data_dir: Some(OsString::from("player_env_data")),
-            local_app_data: Some(OsString::from("player_local_app_data")),
-            xdg_data_home: Some(OsString::from("player_xdg")),
-            home: Some(OsString::from("player_home")),
-        };
-
-        assert_eq!(
-            resolve_startup_data_paths_with(true, None, DataDirPlatform::Windows, &env).unwrap(),
-            None
-        );
-        assert_eq!(
-            resolve_startup_data_paths_with(
-                true,
-                None,
-                DataDirPlatform::Windows,
-                &DataDirEnv::default()
-            )
-            .unwrap(),
-            None
-        );
-        assert!(
-            resolve_startup_data_paths_with(
-                true,
-                Some(OsStr::new("  ")),
-                DataDirPlatform::Windows,
-                &env
-            )
-            .is_err()
-        );
-        assert_eq!(
-            resolve_startup_data_paths_with(false, None, DataDirPlatform::Windows, &env).unwrap(),
-            Some(PathBuf::from("player_env_data"))
-        );
     }
 }

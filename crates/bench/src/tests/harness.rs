@@ -58,7 +58,6 @@ pub(super) struct BenchHarnessOpts {
     pub(super) pbr_stats: Option<PbrAtlasStats>,
     pub(super) visible_mesh: bool,
     pub(super) main_batches: usize,
-    pub(super) with_diag: bool,
 }
 
 impl Default for BenchHarnessOpts {
@@ -96,7 +95,6 @@ impl Default for BenchHarnessOpts {
             }),
             visible_mesh: true,
             main_batches: 1,
-            with_diag: true,
         }
     }
 }
@@ -242,21 +240,17 @@ pub(super) fn build_headless_bench_app(
             opts.config.start_yaw,
             opts.config.start_pitch,
         ))
-        .insert_resource(PlayerState::default())
         .insert_resource(
             RenderScalePresenter::new(opts.config.render_scale)
                 .with_anti_aliasing(opts.config.anti_aliasing),
         )
         .insert_resource(FramepaceSettings {
-            limiter: crate::settings::max_fps_to_framepace_limiter(opts.config.max_fps_requested),
+            limiter: max_fps_to_framepace_limiter(opts.config.max_fps_requested),
         })
         .insert_resource(StreamObserved::default());
 
     if let Some(pbr) = opts.pbr_stats {
         app.insert_resource(pbr);
-    }
-    if opts.with_diag {
-        app.add_plugins(crate::diagnostics::DiagnosticsPlugin);
     }
 
     if opts.with_camera_plugin {

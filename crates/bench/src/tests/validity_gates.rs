@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use bevy::window::{PresentMode, WindowResolution};
 
-use crate::settings::{AntiAliasing, MaxFps, RenderScale};
+use renderer::config::{AntiAliasing, MaxFps, RenderScale};
 
 use super::super::*;
 use super::harness::{

@@ -310,7 +310,7 @@ pub(super) fn record_bench_gpu_phase_tag(
     recorder.record_u32(
         &mut encoder,
         &buf.slice(..),
-        crate::diagnostics::BENCH_GPU_PHASE_TAG_NAME,
+        renderer::telemetry::BENCH_GPU_PHASE_TAG_NAME,
     );
     pending_buffers.push_encoder(encoder, "verdantor_bench_gpu_phase_tag");
 }

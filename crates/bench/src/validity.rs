@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 
-use crate::settings::scaled_3d_size;
+use renderer::config::scaled_3d_size;
 
 use super::config::{
     BENCH_SCHEMA_VERSION, BenchStage, EXPLORE_TARGET_DISTANCE_M, IN_PROCESS_COLD_LOAD_NOTE,

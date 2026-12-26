@@ -788,7 +788,7 @@ pub(super) fn step_auto_freeze_capture(
         if cap.post_rows.len() < diag.auto_limits.post_max_rows {
             cap.post_rows.push(row);
         }
-        if row.context.is_active_play_or_bench()
+        if row.context.is_active_play()
             && let Some(sev) = FreezeSeverity::from_frame_ms(row.frame_ms)
         {
             cap.coalesced_stalls += 1;
@@ -834,7 +834,7 @@ pub(super) fn step_auto_freeze_capture(
     let Some(event_row) = latest_row else {
         return;
     };
-    if !event_row.context.is_active_play_or_bench() {
+    if !event_row.context.is_active_play() {
         return;
     }
     let Some(severity) = FreezeSeverity::from_frame_ms(event_row.frame_ms) else {

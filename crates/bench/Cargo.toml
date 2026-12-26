@@ -1,0 +1,31 @@
+[package]
+name = "bench"
+description = "Verdantor 独立单进程多阶段真实 GPU 基准与验收报告二进制"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "verdantor-bench"
+path = "src/main.rs"
+
+[features]
+default = []
+gpu-timing = ["renderer/gpu-timing"]
+profile-tracy = ["gpu-timing", "renderer/profile-tracy", "bevy/trace", "bevy/trace_tracy"]
+
+[dependencies]
+bevy.workspace = true
+bevy_framepace.workspace = true
+mesher = { path = "../mesher" }
+renderer = { path = "../renderer" }
+voxel = { path = "../voxel" }
+world = { path = "../world" }
+
+[dev-dependencies]
+renderer = { path = "../renderer", features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -1,8 +1,8 @@
 use super::super::*;
 use super::harness::{
     TempDiagDir, add_diag_measurements, add_gpu_seq_tags, build_plugin_diag_app,
-    fast_auto_freeze_limits, make_auto_freeze_app, press_key_synthetic, read_toml,
-    step_synthetic_frame, step_synthetic_frames, wait_auto_freeze_idle,
+    make_auto_freeze_app, press_key_synthetic, read_toml, step_synthetic_frame,
+    step_synthetic_frames, wait_auto_freeze_idle,
 };
 
 #[test]
@@ -201,7 +201,7 @@ fn auto_freeze_thresholds_instant_10s_pre_snapshot_3s_post_tail_and_late_render_
 }
 
 #[test]
-fn expected_pauses_are_tagged_and_excluded_from_auto_freeze_and_bench_cold_load_is_excluded() {
+fn expected_pauses_are_tagged_and_excluded_from_auto_freeze() {
     let dir = TempDiagDir::new("auto_freeze_pauses");
     let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
     let mut app = make_auto_freeze_app(dir.path(), Arc::clone(&telemetry), true);
@@ -248,60 +248,6 @@ fn expected_pauses_are_tagged_and_excluded_from_auto_freeze_and_bench_cold_load_
     );
     assert!(dir.list_freeze("freeze-", ".toml").is_empty());
     assert!(dir.list_diag("freeze-", ".toml").is_empty());
-
-    // 5. 基准 ColdLoad 阶段 400ms 必须排除，进入 BenchActive 后 300ms 必须捕获并标记 context = "bench"。
-    let dir_bench = TempDiagDir::new("auto_freeze_bench");
-    let mut bench_app = make_auto_freeze_app(
-        dir_bench.path(),
-        Arc::new(renderer::world_sync::RenderTelemetry::default()),
-        false,
-    );
-    bench_app
-        .world_mut()
-        .resource_mut::<FrameDiagnostics>()
-        .set_bench_activity(BenchActivity::ColdLoad);
-    step_synthetic_frames(&mut bench_app, 5, 5_000);
-    step_synthetic_frame(&mut bench_app, 400_000);
-    assert_eq!(
-        bench_app
-            .world()
-            .resource::<FrameDiagnostics>()
-            .expected_pauses()
-            .cold_load,
-        1
-    );
-    assert!(
-        !bench_app
-            .world()
-            .resource::<FrameDiagnostics>()
-            .has_active_freeze_capture()
-    );
-
-    bench_app
-        .world_mut()
-        .resource_mut::<FrameDiagnostics>()
-        .set_bench_activity(BenchActivity::Active);
-    step_synthetic_frames(&mut bench_app, 6, 5_000);
-    step_synthetic_frame(&mut bench_app, 300_000);
-    assert!(
-        bench_app
-            .world()
-            .resource::<FrameDiagnostics>()
-            .has_active_freeze_capture()
-    );
-    step_synthetic_frames(&mut bench_app, 620, 5_000);
-    wait_auto_freeze_idle(&bench_app);
-    let bench_tomls = dir_bench.list_freeze("freeze-", ".toml");
-    assert_eq!(bench_tomls.len(), 1);
-    let bench_val = read_toml(&bench_tomls[0]);
-    assert_eq!(
-        bench_val["capture"]["event_context"].as_str(),
-        Some("bench")
-    );
-    assert_eq!(
-        bench_val["capture"]["expected_pauses"]["cold_load"].as_integer(),
-        Some(1)
-    );
 }
 
 #[test]
@@ -834,109 +780,4 @@ fn auto_freeze_skips_only_one_boundary_frame_after_unpause_and_focus_regain_whil
         saves_existed_before,
         "headless diagnostics without LocalDataPaths must never create ./saves"
     );
-}
-
-#[test]
-fn bench_active_focus_regain_skips_only_one_boundary_frame_while_preserving_cold_load_warmup() {
-    let dir = TempDiagDir::new("auto_freeze_bench_focus");
-    let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
-    let mut app = make_auto_freeze_app(dir.path(), Arc::clone(&telemetry), false);
-    app.world_mut()
-        .resource_mut::<FrameDiagnostics>()
-        .set_auto_freeze_limits(fast_auto_freeze_limits());
-    // 挂载真实 PrimaryWindow，覆盖 sources.window.single().is_ok_and(|w| !w.focused) 失焦/复焦路径。
-    let win_entity = app
-        .world_mut()
-        .spawn((
-            bevy::window::PrimaryWindow,
-            Window {
-                focused: true,
-                ..default()
-            },
-        ))
-        .id();
-
-    // 1. ColdLoad -> Active 仍保留 2 帧初始冷载预热（第 1 帧边界为 ColdLoad，第 2、3 帧为 Warmup）。
-    app.world_mut()
-        .resource_mut::<FrameDiagnostics>()
-        .set_bench_activity(BenchActivity::ColdLoad);
-    step_synthetic_frames(&mut app, 3, 5_000);
-    step_synthetic_frame(&mut app, 400_000);
-    assert_eq!(
-        app.world()
-            .resource::<FrameDiagnostics>()
-            .expected_pauses()
-            .cold_load,
-        1
-    );
-
-    app.world_mut()
-        .resource_mut::<FrameDiagnostics>()
-        .set_bench_activity(BenchActivity::Active);
-    // 边界帧（ColdLoad -> Active）跳过。
-    step_synthetic_frame(&mut app, 300_000);
-    assert_eq!(
-        app.world()
-            .resource::<FrameDiagnostics>()
-            .expected_pauses()
-            .cold_load,
-        2
-    );
-    // 冷载后初始 BENCH_FREEZE_WARMUP_FRAMES（2 帧）仍归入 Warmup。
-    for expected_warmup in 1..=BENCH_FREEZE_WARMUP_FRAMES {
-        step_synthetic_frame(&mut app, 300_000);
-        let diag = app.world().resource::<FrameDiagnostics>();
-        assert!(!diag.has_active_freeze_capture());
-        assert_eq!(diag.expected_pauses().warmup, expected_warmup);
-    }
-    // 第 3 帧进入正式 Bench 态。
-    step_synthetic_frame(&mut app, 5_000);
-
-    // 2. 活跃基准期间窗口失焦 -> 复焦：仅跳过 1 帧边界帧，第 2 帧卡顿立即触发捕获并标记为 bench！
-    app.world_mut()
-        .entity_mut(win_entity)
-        .get_mut::<Window>()
-        .unwrap()
-        .focused = false;
-    step_synthetic_frame(&mut app, 400_000);
-    {
-        let diag = app.world().resource::<FrameDiagnostics>();
-        assert!(!diag.has_active_freeze_capture());
-        assert_eq!(diag.expected_pauses().unfocused, 1);
-    }
-
-    app.world_mut()
-        .entity_mut(win_entity)
-        .get_mut::<Window>()
-        .unwrap()
-        .focused = true;
-    // 复焦后第 1 帧（边界帧）：跳过并归入 unfocused，不得增加 warmup。
-    step_synthetic_frame(&mut app, 310_000);
-    {
-        let diag = app.world().resource::<FrameDiagnostics>();
-        assert!(
-            !diag.has_active_freeze_capture(),
-            "frame 1 after benchmark focus-regain must be skipped as the single boundary frame"
-        );
-        assert_eq!(diag.expected_pauses().unfocused, 2);
-        assert_eq!(diag.expected_pauses().warmup, BENCH_FREEZE_WARMUP_FRAMES);
-    }
-
-    // 复焦后第 2 帧：必须立即触发自动冻结，不再被第 2/3 帧 Warmup 吞掉！
-    step_synthetic_frame(&mut app, 290_000);
-    {
-        let diag = app.world().resource::<FrameDiagnostics>();
-        assert!(
-            diag.has_active_freeze_capture(),
-            "frame 2 after active benchmark focus-regain must trigger auto-freeze immediately"
-        );
-        assert_eq!(diag.expected_pauses().warmup, BENCH_FREEZE_WARMUP_FRAMES);
-    }
-
-    step_synthetic_frames(&mut app, 15, 5_000);
-    wait_auto_freeze_idle(&app);
-    let tomls = dir.list_freeze("freeze-", ".toml");
-    assert_eq!(tomls.len(), 1);
-    let val = read_toml(&tomls[0]);
-    assert_eq!(val["capture"]["event_context"].as_str(), Some("bench"));
 }

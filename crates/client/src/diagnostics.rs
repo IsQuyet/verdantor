@@ -13,21 +13,19 @@ use auto_freeze::{
     ensure_safe_auto_freeze_dir, validate_existing_auto_freeze_dir,
 };
 use hud::{draw_chunk_bounds_gizmos, sync_debug_view_shader};
-#[cfg(feature = "gpu-timing")]
-pub(crate) use renderer::telemetry::{
-    BENCH_GPU_PHASE_TAG_NAME, ExtractedDiagGpuFrameSeq, extract_diag_gpu_frame_seq,
-    record_diag_gpu_frame_seq,
-};
+pub(crate) use renderer::telemetry::MainCpuFrameTimer;
+#[cfg(test)]
+pub(crate) use renderer::telemetry::collect_fresh_gpu_pass_batch;
+#[cfg(any(feature = "gpu-timing", test))]
+pub(crate) use renderer::telemetry::collect_fresh_gpu_pass_samples;
 #[cfg(test)]
 pub(crate) use renderer::telemetry::{
     BENCH_GPU_PHASE_TAG_PATH, DIAG_GPU_FRAME_SEQ_HI_PATH, DIAG_GPU_FRAME_SEQ_LO_PATH,
 };
-#[cfg(any(feature = "gpu-timing", test))]
+#[cfg(feature = "gpu-timing")]
 pub(crate) use renderer::telemetry::{
-    GpuPassBatch, GpuPassSample, collect_fresh_gpu_pass_batch, collect_fresh_gpu_pass_samples,
-    latest_gpu_batch_time,
+    ExtractedDiagGpuFrameSeq, extract_diag_gpu_frame_seq, record_diag_gpu_frame_seq,
 };
-pub(crate) use renderer::telemetry::{MainCpuFrameTimer, mark_main_update_end};
 use renderer::telemetry::{mark_main_cpu_start, record_main_cpu_end};
 use telemetry::sample_frame_diagnostics;
 
@@ -89,7 +87,6 @@ const AUTO_BURST_WINDOW_MS: f64 = 60_000.0;
 const AUTO_BURST_MAX_AUTO_PRESERVE: usize = 4;
 const AUTO_BURST_MAX_PRIORITY: usize = 8;
 const AUTO_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(2_000);
-const BENCH_FREEZE_WARMUP_FRAMES: u64 = 2;
 const SPIKE_HISTORY_LEN: usize = 16;
 const SPIKE_THRESHOLD_MS: f32 = 20.0;
 const SPIKE_WARMUP_FRAMES: u64 = 60;
@@ -277,27 +274,15 @@ pub struct FramePerfSummary {
     pub sparkline: [f32; SPARKLINE_BARS],
 }
 
-/// 基准插件同步给诊断层的运行阶段标记（区分冷载与活跃基准阶段）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum BenchActivity {
-    #[default]
-    None,
-    ColdLoad,
-    Active,
-}
-
-/// 单帧真实间隔所属的运行上下文标签（显式区分活跃游玩/基准与预期暂停/失焦/切世界/冷载）。
+/// 单帧真实间隔所属的运行上下文标签（显式区分活跃游玩与预期暂停/失焦/切世界/诊断导出）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FrameContextTag {
     #[default]
     Active,
-    Bench,
     Paused,
     Title,
     Unfocused,
     WorldSwitch,
-    ColdLoad,
-    Warmup,
     DiagnosticExport,
 }
 
@@ -307,21 +292,18 @@ impl FrameContextTag {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
-            Self::Bench => "bench",
             Self::Paused => "paused",
             Self::Title => "title",
             Self::Unfocused => "unfocused",
             Self::WorldSwitch => "world_switch",
-            Self::ColdLoad => "cold_load",
-            Self::Warmup => "warmup",
             Self::DiagnosticExport => "diagnostic_export",
         }
     }
 
     #[inline]
     #[must_use]
-    pub(crate) const fn is_active_play_or_bench(self) -> bool {
-        matches!(self, Self::Active | Self::Bench)
+    pub(crate) const fn is_active_play(self) -> bool {
+        matches!(self, Self::Active)
     }
 }
 
@@ -333,8 +315,6 @@ pub(crate) struct ExpectedPauseCounts {
     pub(crate) title: u64,
     pub(crate) unfocused: u64,
     pub(crate) world_switch: u64,
-    pub(crate) cold_load: u64,
-    pub(crate) warmup: u64,
     pub(crate) diagnostic_export: u64,
 }
 
@@ -345,10 +325,8 @@ impl ExpectedPauseCounts {
             FrameContextTag::Title => self.title += 1,
             FrameContextTag::Unfocused => self.unfocused += 1,
             FrameContextTag::WorldSwitch => self.world_switch += 1,
-            FrameContextTag::ColdLoad => self.cold_load += 1,
-            FrameContextTag::Warmup => self.warmup += 1,
             FrameContextTag::DiagnosticExport => self.diagnostic_export += 1,
-            FrameContextTag::Active | FrameContextTag::Bench => {}
+            FrameContextTag::Active => {}
         }
     }
 }
@@ -356,7 +334,6 @@ impl ExpectedPauseCounts {
 #[derive(Debug, Clone, Copy, Default)]
 struct FrameRuntimeState {
     world_epoch: u64,
-    bench_activity: BenchActivity,
     game_mode: Option<GameMode>,
     window_unfocused: bool,
 }
@@ -573,8 +550,6 @@ pub struct FrameDiagnostics {
     ema_ms: f64,
     total_frames: u64,
     playing_frames: u64,
-    bench_active_frames: u64,
-    bench_activity: BenchActivity,
     expected_pauses: ExpectedPauseCounts,
     suppress_export_frame_seq: Option<u64>,
     auto_limits: AutoFreezeLimits,
@@ -588,9 +563,6 @@ pub struct FrameDiagnostics {
     spike_cursor: usize,
     total_spikes: u64,
     max_render_acked_seq: u64,
-    bench_render_inbox: Vec<RenderCpuSample>,
-    #[cfg(any(feature = "gpu-timing", test))]
-    bench_gpu_inbox: Vec<GpuPassSample>,
     trace_recording: bool,
     trace_rows: Vec<TraceRow>,
     toast_message: Option<String>,
@@ -609,8 +581,6 @@ impl Default for FrameDiagnostics {
             ema_ms: 8.0,
             total_frames: 0,
             playing_frames: 0,
-            bench_active_frames: 0,
-            bench_activity: BenchActivity::None,
             expected_pauses: ExpectedPauseCounts::default(),
             suppress_export_frame_seq: None,
             auto_limits: AutoFreezeLimits::default(),
@@ -624,9 +594,6 @@ impl Default for FrameDiagnostics {
             spike_cursor: 0,
             total_spikes: 0,
             max_render_acked_seq: 0,
-            bench_render_inbox: Vec::new(),
-            #[cfg(any(feature = "gpu-timing", test))]
-            bench_gpu_inbox: Vec::new(),
             trace_recording: false,
             trace_rows: Vec::new(),
             toast_message: None,
@@ -802,20 +769,8 @@ impl FrameDiagnostics {
         for sample in samples {
             if let Some(seq) = sample.frame_seq {
                 self.backfill_gpu_pass_ms(seq, sample.gpu_pass_ms);
-                if self.bench_activity != BenchActivity::None && self.bench_gpu_inbox.len() < 512 {
-                    self.bench_gpu_inbox.push(sample);
-                }
             }
         }
-    }
-
-    pub(crate) fn drain_bench_render_samples(&mut self, out: &mut Vec<RenderCpuSample>) {
-        out.append(&mut self.bench_render_inbox);
-    }
-
-    #[cfg(any(feature = "gpu-timing", test))]
-    pub(crate) fn drain_bench_gpu_samples(&mut self, out: &mut Vec<GpuPassSample>) {
-        out.append(&mut self.bench_gpu_inbox);
     }
 
     fn total_dropped_captures(&self) -> u64 {
@@ -927,28 +882,9 @@ impl FrameDiagnostics {
     }
 
     #[inline]
-    pub(crate) fn set_bench_activity(&mut self, activity: BenchActivity) {
-        if activity != BenchActivity::Active {
-            self.bench_active_frames = 0;
-        }
-        if activity == BenchActivity::None {
-            self.bench_render_inbox.clear();
-            #[cfg(any(feature = "gpu-timing", test))]
-            self.bench_gpu_inbox.clear();
-        }
-        self.bench_activity = activity;
-    }
-
-    #[inline]
     #[must_use]
     pub(crate) const fn expected_pauses(&self) -> ExpectedPauseCounts {
         self.expected_pauses
-    }
-
-    /// 返回通过 `RenderTelemetry` 回签环形队列已确认完成的最大提取帧序号（`RenderSystems::PostCleanup`）。
-    #[must_use]
-    pub(crate) const fn max_render_acked_seq(&self) -> u64 {
-        self.max_render_acked_seq
     }
 
     pub fn start_trace(&mut self, now: Duration) {
@@ -1054,22 +990,6 @@ impl FrameDiagnostics {
             }
         }
         out
-    }
-
-    /// 返回 `[start_seq..=end_seq]` 区间内已记录的高耗时尖刺事件只读切片。
-    #[must_use]
-    pub(crate) fn spikes_in_seq_range(
-        &self,
-        start_seq: Option<u64>,
-        end_seq: Option<u64>,
-    ) -> Vec<SpikeEvent> {
-        self.recent_spikes()
-            .into_iter()
-            .filter(|ev| {
-                start_seq.is_none_or(|s| ev.frame_index >= s)
-                    && end_seq.is_none_or(|e| ev.frame_index <= e)
-            })
-            .collect()
     }
 
     pub fn set_toast(&mut self, msg: String, now: Duration) {

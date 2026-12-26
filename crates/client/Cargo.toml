@@ -1,6 +1,6 @@
 [package]
 name = "client"
-description = "Verdantor 极速单材质 GPU 合批地形客户端与性能基准入口"
+description = "Verdantor 极速单材质 GPU 合批地形客户端"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

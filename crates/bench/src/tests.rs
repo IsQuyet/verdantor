@@ -1,3 +1,4 @@
+mod cli;
 mod config_stats;
 mod delivery_probes;
 mod explore;
