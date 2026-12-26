@@ -285,9 +285,9 @@ impl UserSettings {
             &mut warnings,
             &mut had_invalid_content,
             |raw| {
-                let val = match raw {
-                    toml::Value::Float(v) => *v as f32,
-                    toml::Value::Integer(v) => *v as f32,
+                let val_f64 = match raw {
+                    toml::Value::Float(v) => *v,
+                    toml::Value::Integer(v) => *v as f64,
                     other => {
                         return Err(format!(
                             "类型无效 '{other}'，要求 {}..={} 有限数值",
@@ -296,20 +296,19 @@ impl UserSettings {
                         ));
                     }
                 };
-                if !val.is_finite()
-                    || !(PauseMenuState::MIN_SENSITIVITY_SCALE
-                        ..=PauseMenuState::MAX_SENSITIVITY_SCALE)
-                        .contains(&val)
-                {
+                let min = f64::from(PauseMenuState::MIN_SENSITIVITY_SCALE);
+                let max = f64::from(PauseMenuState::MAX_SENSITIVITY_SCALE);
+                if !val_f64.is_finite() || !(min..=max).contains(&val_f64) {
                     return Err(format!(
                         "值 '{raw}' 无效或超出范围（要求 {}..={}）",
                         PauseMenuState::MIN_SENSITIVITY_SCALE,
                         PauseMenuState::MAX_SENSITIVITY_SCALE
                     ));
                 }
-                Ok(val)
+                Ok(val_f64 as f32)
             },
         );
+        // 持久化设置域为 1..=MAX_LOD_LEVEL（CLI 单独允许 --lod-max 0 作为纯 L0 调试模式）。
         let lod_max = parse_toml_field_with(
             &table,
             "lod_max",
@@ -2366,7 +2365,7 @@ time_mode = \"sunset\"
 
         // 单键坏值（含类型错误与越界数值）绝不连坐重置其余健康字段，准确回退唯一默认值并标记告警。
         type FieldCheck = (&'static str, &'static str, fn(&UserSettings));
-        let bad_cases: [FieldCheck; 17] = [
+        let bad_cases: [FieldCheck; 19] = [
             ("display_mode", "display_mode = \"fullscreen\"", |s| {
                 assert_eq!(s.display_mode, UserSettings::default().display_mode)
             }),
@@ -2407,6 +2406,18 @@ time_mode = \"sunset\"
                 )
             }),
             ("sensitivity_scale", "sensitivity_scale = 99.0", |s| {
+                assert_eq!(
+                    s.sensitivity_scale,
+                    UserSettings::default().sensitivity_scale
+                )
+            }),
+            ("sensitivity_scale", "sensitivity_scale = 3.0000001", |s| {
+                assert_eq!(
+                    s.sensitivity_scale,
+                    UserSettings::default().sensitivity_scale
+                )
+            }),
+            ("sensitivity_scale", "sensitivity_scale = 0.09999999", |s| {
                 assert_eq!(
                     s.sensitivity_scale,
                     UserSettings::default().sensitivity_scale
@@ -2624,8 +2635,28 @@ time_mode = \"sunset\"
         assert_eq!(fs::read(&settings_path).unwrap(), raw_syntax_damaged);
         assert!(!bak_path.exists());
 
+        // 再次变更窗口尺寸但不推进 400ms 防抖时钟，验证带未到期 resize 退出保护分支也不覆写原件且不生成 .bak。
+        {
+            let mut win = app.world_mut().entity_mut(win_entity);
+            let mut win = win.get_mut::<Window>().unwrap();
+            win.resolution.set_physical_resolution(1200, 720);
+        }
+        app.update();
+        assert!(
+            app.world()
+                .resource::<SettingsState>()
+                .pending_resize_save_deadline
+                .is_some()
+        );
         app.world_mut().write_message(AppExit::Success);
         app.update();
+        assert!(
+            app.world()
+                .resource::<SettingsState>()
+                .pending_resize_save_deadline
+                .is_none(),
+            "AppExit flush must consume pending resize deadline"
+        );
         assert_eq!(fs::read(&settings_path).unwrap(), raw_syntax_damaged);
         assert!(!bak_path.exists());
 
