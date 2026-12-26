@@ -402,6 +402,34 @@ impl TerrainExtension {
     }
 }
 
+fn specialize_terrain_pipeline(
+    descriptor: &mut RenderPipelineDescriptor,
+    layout: &MeshVertexBufferLayoutRef,
+) -> Result<(), SpecializedMeshPipelineError> {
+    let has_def =
+        |flag: &str| {
+            descriptor.vertex.shader_defs.iter().any(
+                |value| matches!(value, ShaderDefVal::Bool(name, true) if name.as_ref() == flag),
+            )
+        };
+    if has_def("MESH_PIPELINE") {
+        descriptor.label = Some(Cow::Borrowed("verdantor_terrain_mesh_pipeline"));
+        descriptor.vertex.buffers = vec![
+            layout
+                .0
+                .get_layout(&[ATTRIBUTE_PACKED_VERTEX.at_shader_location(0)])?,
+        ];
+    } else if has_def("PREPASS_PIPELINE") {
+        descriptor.label = Some(Cow::Borrowed("verdantor_terrain_prepass_pipeline"));
+        descriptor.vertex.buffers = vec![
+            layout
+                .0
+                .get_layout(&[ATTRIBUTE_PACKED_VERTEX.at_shader_location(0)])?,
+        ];
+    }
+    Ok(())
+}
+
 impl MaterialExtension for TerrainExtension {
     fn vertex_shader() -> ShaderRef {
         terrain_shader()
@@ -421,27 +449,7 @@ impl MaterialExtension for TerrainExtension {
         layout: &MeshVertexBufferLayoutRef,
         _key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        let has_def = |flag: &str| {
-            descriptor.vertex.shader_defs.iter().any(
-                |value| matches!(value, ShaderDefVal::Bool(name, true) if name.as_ref() == flag),
-            )
-        };
-        if has_def("MESH_PIPELINE") {
-            descriptor.label = Some(Cow::Borrowed("verdantor_terrain_mesh_pipeline"));
-            descriptor.vertex.buffers = vec![
-                layout
-                    .0
-                    .get_layout(&[ATTRIBUTE_PACKED_VERTEX.at_shader_location(0)])?,
-            ];
-        } else if has_def("PREPASS_PIPELINE") {
-            descriptor.label = Some(Cow::Borrowed("verdantor_terrain_prepass_pipeline"));
-            descriptor.vertex.buffers = vec![
-                layout
-                    .0
-                    .get_layout(&[ATTRIBUTE_PACKED_VERTEX.at_shader_location(0)])?,
-            ];
-        }
-        Ok(())
+        specialize_terrain_pipeline(descriptor, layout)
     }
 }
 
@@ -813,7 +821,7 @@ emissive_light = [3, 9, 14]
                     }
                 }
                 PackedMaterial::Natural { ids, weights } => {
-                    for (&raw_id, &w) in ids.iter().zip(weights.iter()) {
+                    for (&raw_id, &w) in ids.iter().zip(weights.as_array().iter()) {
                         if raw_id == 0 || w == 0 {
                             continue;
                         }
@@ -871,7 +879,9 @@ emissive_light = [3, 9, 14]
     #[test]
     fn packed_mesh_vertex_buffer_layout_matches_16b_pipeline_specialization() {
         use bevy::mesh::MeshVertexBufferLayouts;
-        use bevy::render::render_resource::VertexFormat;
+        use bevy::render::render_resource::{
+            MultisampleState, PrimitiveState, VertexFormat, VertexState,
+        };
         use mesher::{SurfaceGeometry, SurfaceVertex};
         use voxel::NaturalId;
 
@@ -906,15 +916,53 @@ emissive_light = [3, 9, 14]
         let packed = pack_terrain_mesh(&geom, &mut scratch).expect("非空网格必须成功打包");
         let mut layouts = MeshVertexBufferLayouts::default();
         let layout_ref = packed.mesh.get_mesh_vertex_buffer_layout(&mut layouts);
-        let specialized = layout_ref
-            .0
-            .get_layout(&[ATTRIBUTE_PACKED_VERTEX.at_shader_location(0)])
-            .expect("主通道与 Prepass 共享的 16 B 顶点属性必须特化成功");
 
-        assert_eq!(specialized.array_stride, TERRAIN_VERTEX_STRIDE_BYTES as u64);
-        assert_eq!(specialized.attributes.len(), 1);
-        assert_eq!(specialized.attributes[0].shader_location, 0);
-        assert_eq!(specialized.attributes[0].offset, 0);
-        assert_eq!(specialized.attributes[0].format, VertexFormat::Uint32x4);
+        // 直接通过真实 RenderPipelineDescriptor 调用管线特化分支（覆盖主通道、Depth/CSM 阴影、法线/运动矢量 Prepass）。
+        let cases: &[(&[&str], &str)] = &[
+            (&["MESH_PIPELINE"], "verdantor_terrain_mesh_pipeline"),
+            (
+                &["PREPASS_PIPELINE", "UNCLIPPED_DEPTH_ORTHO_EMULATION"],
+                "verdantor_terrain_prepass_pipeline",
+            ),
+            (
+                &[
+                    "PREPASS_PIPELINE",
+                    "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                    "MOTION_VECTOR_PREPASS",
+                ],
+                "verdantor_terrain_prepass_pipeline",
+            ),
+        ];
+
+        for &(defs, expected_label) in cases {
+            let mut desc = RenderPipelineDescriptor {
+                label: None,
+                layout: Vec::new(),
+                immediate_size: 0,
+                vertex: VertexState {
+                    shader_defs: defs
+                        .iter()
+                        .map(|&name| ShaderDefVal::Bool(name.into(), true))
+                        .collect(),
+                    ..default()
+                },
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                fragment: None,
+                zero_initialize_workgroup_memory: true,
+            };
+            specialize_terrain_pipeline(&mut desc, &layout_ref)
+                .expect("主通道与各类 Prepass 分支必须特化成功");
+
+            assert_eq!(desc.label.as_deref(), Some(expected_label));
+            assert_eq!(desc.vertex.buffers.len(), 1);
+            let specialized = &desc.vertex.buffers[0];
+            assert_eq!(specialized.array_stride, TERRAIN_VERTEX_STRIDE_BYTES as u64);
+            assert_eq!(specialized.attributes.len(), 1);
+            assert_eq!(specialized.attributes[0].shader_location, 0);
+            assert_eq!(specialized.attributes[0].offset, 0);
+            assert_eq!(specialized.attributes[0].format, VertexFormat::Uint32x4);
+        }
     }
 }

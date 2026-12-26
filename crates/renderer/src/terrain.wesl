@@ -468,34 +468,29 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
         eval = eval_material_box(slot, world_pos, dpdx_w, dpdy_w, geom_n, an, sample_normal);
     } else {
         let ids = in.mat_ids;
-        let valid_mask = ids != vec4<u32>(0u);
-        var w = select(vec4<f32>(0.0), max(in.mat_weights, vec4<f32>(0.0)), valid_mask);
+        var w = max(in.mat_weights, vec4<f32>(0.0));
 
-        // 合并重复材质槽位权重，避免对同一材质重复采样。
-        if ids.y != 0u && ids.y == ids.x {
+        // 合并重复材质槽位权重（含 NaturalId >= 256 映射到 0 号回退槽的条目），避免对同一材质重复采样。
+        if ids.y == ids.x {
             w.x += w.y;
             w.y = 0.0;
         }
-        if ids.z != 0u {
-            if ids.z == ids.x {
-                w.x += w.z;
-                w.z = 0.0;
-            } else if ids.z == ids.y {
-                w.y += w.z;
-                w.z = 0.0;
-            }
+        if ids.z == ids.x {
+            w.x += w.z;
+            w.z = 0.0;
+        } else if ids.z == ids.y {
+            w.y += w.z;
+            w.z = 0.0;
         }
-        if ids.w != 0u {
-            if ids.w == ids.x {
-                w.x += w.w;
-                w.w = 0.0;
-            } else if ids.w == ids.y {
-                w.y += w.w;
-                w.w = 0.0;
-            } else if ids.w == ids.z {
-                w.z += w.w;
-                w.w = 0.0;
-            }
+        if ids.w == ids.x {
+            w.x += w.w;
+            w.w = 0.0;
+        } else if ids.w == ids.y {
+            w.y += w.w;
+            w.w = 0.0;
+        } else if ids.w == ids.z {
+            w.z += w.w;
+            w.w = 0.0;
         }
 
         // 沿 1–4 路有效自然材质权重平滑混合，跳过零权重与空槽位以保持 1–2 材质零额外采样。
