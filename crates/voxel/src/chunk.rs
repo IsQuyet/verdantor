@@ -305,8 +305,19 @@ impl ChunkData {
 
     #[must_use]
     pub fn memory_breakdown(&self) -> PageMemoryBreakdown {
-        let mut seen_ptrs = HashSet::new();
-        self.memory_breakdown_dedup(&mut seen_ptrs)
+        match &self.payload {
+            Payload::Uniform(_) => PageMemoryBreakdown::default(),
+            Payload::Mixed(chunk) => {
+                let (nd, nb, ns) = chunk.columns.natural.memory_breakdown();
+                let (bd, bb, bs) = chunk.columns.block.memory_breakdown();
+                let (ld, lb, ls) = chunk.columns.liquid.memory_breakdown();
+                PageMemoryBreakdown {
+                    header_bytes: Self::MIXED_OWNER_BYTES + nd + bd + ld,
+                    brick_payload_bytes: nb + bb + lb,
+                    shared_bricks: ns + bs + ls,
+                }
+            }
+        }
     }
 
     pub(crate) fn memory_breakdown_dedup(

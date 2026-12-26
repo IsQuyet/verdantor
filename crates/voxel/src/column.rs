@@ -480,8 +480,23 @@ impl<B: Brick> Column<B> {
     }
 
     pub(crate) fn memory_breakdown(&self) -> (usize, usize, usize) {
-        let mut seen_ptrs = HashSet::new();
-        self.memory_breakdown_dedup(&mut seen_ptrs)
+        match &self.slots {
+            None => (0, 0, 0),
+            Some(slots) => {
+                let dir_bytes =
+                    Self::DIRECTORY_OWNER_BYTES + slots.capacity() * size_of::<Slot<B>>();
+                let mut brick_bytes = 0;
+                let mut shared_bricks = 0;
+                for slot in slots.iter() {
+                    let b = slot.heap_bytes();
+                    if b > 0 {
+                        brick_bytes += b;
+                        shared_bricks += 1;
+                    }
+                }
+                (dir_bytes, brick_bytes, shared_bricks)
+            }
+        }
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
