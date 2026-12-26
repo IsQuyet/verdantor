@@ -1217,8 +1217,8 @@ uv_scale = 1.0
 
         // 2. 旧版 chunks.log 目录必须拒绝打开，且绝不生成 world.redb 或破坏 chunks.log。
         let legacy_dir = TempWorldDir::prepare().expect("temp legacy dir");
-        world::create_world_dir(legacy_dir.path(), "legacy-save", 77, base_reg).unwrap();
-        let world_sub = legacy_dir.path().join("legacy-save");
+        let world_sub =
+            world::create_world_dir(legacy_dir.path(), "legacy-save", 77, base_reg).unwrap();
         fs::remove_file(world_sub.join("world.redb")).unwrap();
         let legacy_bytes = b"VDRC_OLD_FORMAT".to_vec();
         fs::write(world_sub.join("chunks.log"), &legacy_bytes).unwrap();

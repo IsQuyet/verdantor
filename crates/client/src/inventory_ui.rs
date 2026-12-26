@@ -1622,8 +1622,13 @@ mod tests {
         );
         let reg = Arc::clone(&app.world().resource::<BaseContentRegistry>().0);
         let saves_dir = LocalDataPaths::from_root(saves.0.clone()).saves_dir();
-        assert!(!saves_dir.join("world-1").join("player.toml").exists());
-        let saved_a = WorldStorage::read_player_profile(saves_dir.join("world-1"), &reg).unwrap();
+        let world_a_dir = world::list_worlds(&saves_dir)
+            .into_iter()
+            .find(|w| w.display_name == "world-1")
+            .unwrap()
+            .path;
+        assert!(!world_a_dir.join("player.toml").exists());
+        let saved_a = WorldStorage::read_player_profile(&world_a_dir, &reg).unwrap();
         assert_eq!(saved_a.inventory.instances().len(), 1);
         assert_eq!(
             (
@@ -1657,7 +1662,7 @@ mod tests {
             .resource::<crate::title::TitleState>()
             .worlds
             .iter()
-            .position(|w| w.dir_name == "world-1")
+            .position(|w| w.display_name == "world-1")
             .unwrap();
         click_title_or_menu(&mut app, Some(TitleAction::PlayRow(row_w1)), None);
         let restored = &app

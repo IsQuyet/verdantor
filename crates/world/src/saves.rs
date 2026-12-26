@@ -1,5 +1,7 @@
 use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,17 +15,13 @@ use crate::storage::{
 };
 
 pub const MAX_WORLD_DISPLAY_NAME_CHARS: usize = 64;
-const MAX_WORLD_DIR_BASE_LEN: usize = 48;
-const FALLBACK_WORLD_DIR_BASE: &str = "world";
+const CROCKFORD_BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const MAX_DATE_CROCKFORD_SLOTS: usize = 1 << 20;
+const DATE_CROCKFORD_SLOT_MASK: u32 = (MAX_DATE_CROCKFORD_SLOTS as u32) - 1;
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 const STAGING_DIR_PREFIX: &str = ".creating-";
 const CREATION_LOCK_FILE: &str = ".creating.lock";
-
-const WINDOWS_RESERVED_NAMES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
 
 /// 世界存档目录健康状态（列表选档阶段仅基于纯文件系统元数据检查，绝不打开 `world.redb` 或扫描区块正文）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,62 +167,51 @@ pub fn normalize_world_display_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-/// 从世界显示名派生跨平台安全的 ASCII 磁盘目录基础名；若为空、命中 Windows 保留名或暂存前缀，则回退为 `"world"`。
+/// 校验目录名是否严格符合 `YYYY-MM-DD_XXXX`（15 字节：UTC 公历日期 + 下划线 + 4 位大写 Crockford Base32）。
 #[must_use]
-pub fn suggest_world_dir_base(display_name: &str) -> String {
-    let raw_trimmed = display_name.trim();
-    if raw_trimmed.is_empty() || raw_trimmed.starts_with('.') || is_staging_entry(raw_trimmed) {
-        return FALLBACK_WORLD_DIR_BASE.to_owned();
+pub fn is_date_crockford_world_dir_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != 15 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'_' {
+        return false;
     }
-
-    let mut slug = String::with_capacity(raw_trimmed.len().min(MAX_WORLD_DIR_BASE_LEN));
-    let mut pending_sep = false;
-
-    for ch in raw_trimmed.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            if pending_sep && !slug.is_empty() {
-                if slug.len() + 1 >= MAX_WORLD_DIR_BASE_LEN {
-                    break;
-                }
-                slug.push('-');
-            }
-            pending_sep = false;
-            if slug.len() >= MAX_WORLD_DIR_BASE_LEN {
-                break;
-            }
-            slug.push(ch);
-        } else if ch.is_ascii() || ch.is_whitespace() {
-            pending_sep = true;
-        }
-    }
-
-    let trimmed = slug.trim_matches(['-', '_']);
-    if trimmed.is_empty()
-        || trimmed.starts_with('.')
-        || is_staging_entry(trimmed)
-        || is_windows_reserved_name(trimmed)
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        || !bytes[11..15].iter().all(|b| CROCKFORD_BASE32.contains(b))
     {
-        FALLBACK_WORLD_DIR_BASE.to_owned()
-    } else {
-        trimmed.to_owned()
+        return false;
     }
+    let year = parse_ascii_u32(&bytes[0..4]);
+    let month = parse_ascii_u32(&bytes[5..7]);
+    let day = parse_ascii_u32(&bytes[8..10]);
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            if leap { 29 } else { 28 }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
 }
 
-/// 生成 `saves_root` 下自动避重的默认世界名称（如 `world-1`、`world-2`）。
+/// 生成 `saves_root` 下按显示名（兼顾目录名）大小写不敏感避重的默认世界名称（如 `world-1`、`world-2`）。
 #[must_use]
 pub fn next_default_world_name(saves_root: &Path) -> String {
     let mut existing = HashSet::new();
-    if let Ok(entries) = fs::read_dir(saves_root) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                existing.insert(name.to_ascii_lowercase());
-            }
-        }
+    for summary in list_worlds(saves_root) {
+        existing.insert(summary.display_name.to_ascii_lowercase());
+        existing.insert(summary.dir_name.to_ascii_lowercase());
     }
 
     for idx in 1_u64.. {
         let candidate = format!("world-{idx}");
-        if !existing.contains(&candidate) && !saves_root.join(&candidate).exists() {
+        if !existing.contains(&candidate) {
             return candidate;
         }
     }
@@ -270,8 +257,35 @@ fn create_world_dir_with_initializer<F>(
 where
     F: FnOnce(&Path, WorldMeta) -> io::Result<()>,
 {
+    let date_prefix = utc_date_prefix(SystemTime::now());
+    let (start_code, step) = random_dir_suffix_params();
+    create_world_dir_with_options(
+        saves_root,
+        name,
+        seed,
+        content,
+        &DateCrockfordAllocation {
+            date_prefix: &date_prefix,
+            start_code,
+            step,
+            max_slots: MAX_DATE_CROCKFORD_SLOTS,
+        },
+        init_staging,
+    )
+}
+
+fn create_world_dir_with_options<F>(
+    saves_root: &Path,
+    name: &str,
+    seed: u64,
+    content: &ContentRegistry,
+    alloc: &DateCrockfordAllocation<'_>,
+    init_staging: F,
+) -> Result<PathBuf, String>
+where
+    F: FnOnce(&Path, WorldMeta) -> io::Result<()>,
+{
     let display_name = normalize_world_display_name(name)?;
-    let base_dir_name = suggest_world_dir_base(&display_name);
     fs::create_dir_all(saves_root).map_err(|e| {
         format!(
             "Failed to create saves root '{}': {e}",
@@ -280,10 +294,10 @@ where
     })?;
 
     // 对永不 unlink 的单一 `.creating.lock` 获取阻塞 OS 内核排他锁（退出或崩溃时自动释放）：
-    // 在持锁临界区内扫描 `saves_root` 并挑选不与既有目录（含大小写折叠）冲突的可用目录名，
+    // 在持锁临界区内扫描 `saves_root` 并分配未占用的 `YYYY-MM-DD_XXXX` 目录名，
     // 消除 POSIX flock+unlink inode 分裂竞态与并发创建覆盖竞争。
-    let _creation_lock = CreationLockGuard::acquire(saves_root, &base_dir_name)?;
-    let dir_name = find_available_world_dir_name(saves_root, &base_dir_name)?;
+    let _creation_lock = CreationLockGuard::acquire(saves_root)?;
+    let dir_name = find_available_world_dir_name_in(saves_root, alloc)?;
     let target = saves_root.join(&dir_name);
 
     let staging = create_staging_dir(saves_root, &dir_name)
@@ -331,7 +345,7 @@ struct CreationLockGuard {
 }
 
 impl CreationLockGuard {
-    fn acquire(saves_root: &Path, dir_name: &str) -> Result<Self, String> {
+    fn acquire(saves_root: &Path) -> Result<Self, String> {
         let path = saves_root.join(CREATION_LOCK_FILE);
         let file = fs::OpenOptions::new()
             .read(true)
@@ -339,9 +353,18 @@ impl CreationLockGuard {
             .create(true)
             .truncate(false)
             .open(&path)
-            .map_err(|err| format!("Failed to open creation lock for '{dir_name}': {err}"))?;
-        file.lock()
-            .map_err(|err| format!("Failed to acquire creation lock for '{dir_name}': {err}"))?;
+            .map_err(|err| {
+                format!(
+                    "Failed to open creation lock in '{}': {err}",
+                    saves_root.display()
+                )
+            })?;
+        file.lock().map_err(|err| {
+            format!(
+                "Failed to acquire creation lock in '{}': {err}",
+                saves_root.display()
+            )
+        })?;
         Ok(Self { file })
     }
 }
@@ -352,18 +375,36 @@ impl Drop for CreationLockGuard {
     }
 }
 
-fn find_available_world_dir_name(saves_root: &Path, base: &str) -> Result<String, String> {
+struct DateCrockfordAllocation<'a> {
+    date_prefix: &'a str,
+    start_code: u32,
+    step: u32,
+    max_slots: usize,
+}
+
+fn format_crockford_world_dir_name(date_prefix: &str, code: u32) -> String {
+    let c0 = CROCKFORD_BASE32[((code >> 15) & 0x1F) as usize] as char;
+    let c1 = CROCKFORD_BASE32[((code >> 10) & 0x1F) as usize] as char;
+    let c2 = CROCKFORD_BASE32[((code >> 5) & 0x1F) as usize] as char;
+    let c3 = CROCKFORD_BASE32[(code & 0x1F) as usize] as char;
+    format!("{date_prefix}_{c0}{c1}{c2}{c3}")
+}
+
+fn find_available_world_dir_name_in(
+    saves_root: &Path,
+    alloc: &DateCrockfordAllocation<'_>,
+) -> Result<String, String> {
     let mut existing_lower = HashSet::new();
     let entries = fs::read_dir(saves_root).map_err(|err| {
         format!(
-            "Failed to inspect saves directory '{}' for '{base}': {err}",
+            "Failed to inspect saves directory '{}': {err}",
             saves_root.display()
         )
     })?;
     for entry in entries {
         let entry = entry.map_err(|err| {
             format!(
-                "Failed to inspect saves directory '{}' for '{base}': {err}",
+                "Failed to inspect saves directory '{}': {err}",
                 saves_root.display()
             )
         })?;
@@ -372,12 +413,14 @@ fn find_available_world_dir_name(saves_root: &Path, base: &str) -> Result<String
         }
     }
 
-    for idx in 1_u64.. {
-        let candidate = if idx == 1 {
-            base.to_owned()
-        } else {
-            format!("{base}-{idx}")
-        };
+    let step = (alloc.step | 1) & DATE_CROCKFORD_SLOT_MASK;
+    let limit = alloc.max_slots.min(MAX_DATE_CROCKFORD_SLOTS);
+    for attempt in 0..limit {
+        let code = alloc
+            .start_code
+            .wrapping_add((attempt as u32).wrapping_mul(step))
+            & DATE_CROCKFORD_SLOT_MASK;
+        let candidate = format_crockford_world_dir_name(alloc.date_prefix, code);
         if is_staging_entry(&candidate) || existing_lower.contains(&candidate.to_ascii_lowercase())
         {
             continue;
@@ -392,7 +435,60 @@ fn find_available_world_dir_name(saves_root: &Path, base: &str) -> Result<String
             }
         }
     }
-    unreachable!("u64 suffix search cannot exhaust")
+
+    Err(format!(
+        "No available world directory slots for UTC date {}",
+        alloc.date_prefix
+    ))
+}
+
+const fn parse_ascii_u32(bytes: &[u8]) -> u32 {
+    let mut val = 0_u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        val = val * 10 + (bytes[i] - b'0') as u32;
+        i += 1;
+    }
+    val
+}
+
+// Howard Hinnant civil-from-days conversion (proleptic Gregorian calendar, UTC).
+const fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    (year, month as u32, day as u32)
+}
+
+fn utc_date_prefix(now: SystemTime) -> String {
+    let days = match now.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() / 86_400) as i64,
+        Err(_) => 0,
+    };
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn random_dir_suffix_params() -> (u32, u32) {
+    static DIR_SUFFIX_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    hasher.write_u128(nanos);
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(DIR_SUFFIX_SEQ.fetch_add(1, Ordering::Relaxed));
+    let hash = hasher.finish();
+    let start_code = ((hash ^ (hash >> 20)) as u32) & DATE_CROCKFORD_SLOT_MASK;
+    let step = (((hash >> 40) as u32) | 1) & DATE_CROCKFORD_SLOT_MASK;
+    (start_code, step)
 }
 
 fn ensure_target_absent(saves_root: &Path, dir_name: &str, target: &Path) -> Result<(), String> {
@@ -509,13 +605,6 @@ fn is_staging_entry(name: &str) -> bool {
             .as_bytes()
             .get(..STAGING_DIR_PREFIX.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(STAGING_DIR_PREFIX.as_bytes()))
-}
-
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-    WINDOWS_RESERVED_NAMES
-        .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
 fn has_case_insensitive_entry(root: &Path, dir_name: &str) -> io::Result<bool> {
@@ -815,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn display_name_normalization_dir_suggestion_and_seed_parsing() {
+    fn display_name_normalization_crockford_validation_and_seed_parsing() {
         assert_eq!(
             normalize_world_display_name("  My World 1! ").unwrap(),
             "My World 1!"
@@ -841,40 +930,36 @@ mod tests {
             );
         }
 
-        assert_eq!(suggest_world_dir_base("My World 1!"), "My-World-1");
-        assert_eq!(suggest_world_dir_base("alpha_2-beta"), "alpha_2-beta");
-        assert_eq!(suggest_world_dir_base("a/b:c"), "a-b-c");
-        assert_eq!(suggest_world_dir_base("CON.txt"), "CON-txt");
-        for fallback in [
-            "我的世界",
-            "CON",
-            "nul",
-            "com1",
-            "LPT9",
-            "!!!",
-            ".",
-            "..",
-            "../escape",
-            ".hidden",
-            ".creating-",
-            ".creating-foo",
-            ".creating.lock",
-            "   ",
+        for valid in [
+            "2026-12-26_7K9M",
+            "1970-01-01_0000",
+            "2000-02-29_ZZZZ",
+            "2024-02-29_A7F3",
         ] {
-            assert_eq!(
-                suggest_world_dir_base(fallback),
-                "world",
-                "input={fallback}"
+            assert!(
+                is_date_crockford_world_dir_name(valid),
+                "must accept '{valid}'"
             );
         }
-        assert_eq!(
-            suggest_world_dir_base(&"x".repeat(MAX_WORLD_DIR_BASE_LEN + 10)),
-            "x".repeat(MAX_WORLD_DIR_BASE_LEN)
-        );
-        assert_eq!(
-            suggest_world_dir_base(&format!("{} ab", "x".repeat(MAX_WORLD_DIR_BASE_LEN - 1))),
-            "x".repeat(MAX_WORLD_DIR_BASE_LEN - 1)
-        );
+        for invalid in [
+            "2026-12-26_7k9m",   // 小写拒收
+            "2026-12-26_7K9I",   // 排除 I
+            "2026-12-26_7K9L",   // 排除 L
+            "2026-12-26_7K9O",   // 排除 O
+            "2026-12-26_7K9U",   // 排除 U
+            "2026-12-26_7K9",    // 长度不足
+            "2026-12-26_7K9M-2", // 禁止 -2 顺延后缀
+            "2026-13-01_0000",   // 非法月份
+            "2026-02-29_0000",   // 非闰年 2 月 29 日
+            "2026/12/26_7K9M",   // 分隔符错误
+            "2026-12-26-7K9M",   // 下划线位置错误
+            "world-1",
+        ] {
+            assert!(
+                !is_date_crockford_world_dir_name(invalid),
+                "must reject '{invalid}'"
+            );
+        }
 
         let s1 = parse_seed_input("");
         let s2 = parse_seed_input("   ");
@@ -891,6 +976,25 @@ mod tests {
     }
 
     #[test]
+    fn utc_civil_from_days_handles_leap_years_boundaries_and_pre_epoch_fallback() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_813), (2026, 12, 26));
+        assert_eq!(civil_from_days(47_541), (2100, 3, 1));
+
+        assert_eq!(utc_date_prefix(UNIX_EPOCH), "1970-01-01");
+        assert_eq!(
+            utc_date_prefix(UNIX_EPOCH - Duration::from_secs(1)),
+            "1970-01-01"
+        );
+        assert_eq!(
+            utc_date_prefix(UNIX_EPOCH + Duration::from_secs(20_813 * 86_400 + 43_200)),
+            "2026-12-26"
+        );
+    }
+
+    #[test]
     fn list_create_and_delete_sort_by_mtime_and_prevent_overwrite_or_traversal() {
         let root = TempSavesDir::new("crud");
         let missing = root.0.join("does_not_exist");
@@ -900,16 +1004,32 @@ mod tests {
         assert_eq!(next_default_world_name(&root.0), "world-1");
 
         let dir1 = create_world_dir(&root.0, "world-1", 101, reg).unwrap();
+        let dir1_name = dir1.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_date_crockford_world_dir_name(&dir1_name));
         assert_eq!(next_default_world_name(&root.0), "world-2");
         let dir2 = create_world_dir(&root.0, "world-2", 202, reg).unwrap();
+        let dir2_name = dir2.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_date_crockford_world_dir_name(&dir2_name));
+        assert_ne!(dir1_name, dir2_name);
 
-        // 同名及大小写碰撞不会覆盖既有目录，而是自动分配顺延目录。
+        // 同名及大小写碰撞不会覆盖既有目录，且继续分配 YYYY-MM-DD_XXXX（无 -2/-3 后缀）。
         let dup1 = create_world_dir(&root.0, "world-1", 303, reg).unwrap();
         let dup2 = create_world_dir(&root.0, "WORLD-1", 404, reg).unwrap();
-        assert_eq!(dup1.file_name().and_then(|n| n.to_str()), Some("world-1-2"));
-        assert_eq!(dup2.file_name().and_then(|n| n.to_str()), Some("WORLD-1-3"));
-        delete_world_dir(&root.0, "world-1-2").unwrap();
-        delete_world_dir(&root.0, "WORLD-1-3").unwrap();
+        let dup1_name = dup1.file_name().unwrap().to_str().unwrap().to_owned();
+        let dup2_name = dup2.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_date_crockford_world_dir_name(&dup1_name));
+        assert!(is_date_crockford_world_dir_name(&dup2_name));
+        let unique_names: HashSet<&str> = [
+            dir1_name.as_str(),
+            dir2_name.as_str(),
+            dup1_name.as_str(),
+            dup2_name.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(unique_names.len(), 4);
+        delete_world_dir(&root.0, &dup1_name).unwrap();
+        delete_world_dir(&root.0, &dup2_name).unwrap();
 
         // 显式区分修改时间：让 world-1 更新于 world-2。
         let t_old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -933,12 +1053,14 @@ mod tests {
 
         let listed = list_worlds(&root.0);
         assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].dir_name, "world-1");
+        assert_eq!(listed[0].dir_name, dir1_name);
+        assert_eq!(listed[0].display_name, "world-1");
         assert_eq!(listed[0].seed(), Some(101));
         assert!(listed[0].is_healthy());
         assert_eq!(listed[0].fault_reason(), None);
         assert_eq!(listed[0].modified_secs, 1_700_000_500);
-        assert_eq!(listed[1].dir_name, "world-2");
+        assert_eq!(listed[1].dir_name, dir2_name);
+        assert_eq!(listed[1].display_name, "world-2");
         assert_eq!(listed[1].seed(), Some(202));
         assert!(listed[1].is_healthy());
         assert_eq!(listed[1].modified_secs, 1_700_000_000);
@@ -955,7 +1077,7 @@ mod tests {
         assert!(outside.0.exists());
         assert!(non_world.exists());
 
-        delete_world_dir(&root.0, "world-1").unwrap();
+        delete_world_dir(&root.0, &dir1_name).unwrap();
         assert!(!dir1.exists());
         assert_eq!(list_worlds(&root.0).len(), 1);
     }
@@ -974,6 +1096,13 @@ mod tests {
 
         // 1. 健康世界：create_world_dir 已初始化非空 world.redb，在 Windows 下独占锁住证明 list_worlds 绝不打开/扫描 world.redb。
         let healthy_dir = create_world_dir(&root.0, "healthy-locked", 777, reg).unwrap();
+        let healthy_name = healthy_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(is_date_crockford_world_dir_name(&healthy_name));
         let redb_path = healthy_dir.join("world.redb");
         assert!(redb_path.is_file() && fs::metadata(&redb_path).unwrap().len() > 0);
         #[cfg(windows)]
@@ -1018,6 +1147,13 @@ mod tests {
 
         // 4b. 合法 world.meta + 旧版 chunks.log 但无 world.redb -> 必须标记为不支持旧版格式。
         let legacy_log_dir = create_world_dir(&root.0, "legacy-chunks-log", 888, reg).unwrap();
+        let legacy_log_name = legacy_log_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(is_date_crockford_world_dir_name(&legacy_log_name));
         fs::remove_file(legacy_log_dir.join("world.redb")).unwrap();
         fs::write(legacy_log_dir.join("chunks.log"), b"VDRC_LEGACY").unwrap();
 
@@ -1070,22 +1206,20 @@ mod tests {
         let listed = list_worlds(&root.0);
         let names: Vec<&str> = listed.iter().map(|w| w.dir_name.as_str()).collect();
         assert_eq!(names.len(), 6, "listed={names:?}");
-        assert!(names.contains(&"healthy-locked"));
+        assert!(names.contains(&healthy_name.as_str()));
         assert!(names.contains(&"corrupt-meta"));
         assert!(names.contains(&"missing-meta-log"));
         assert!(names.contains(&"missing-meta-redb"));
         assert!(names.contains(&"meta-is-dir"));
-        assert!(names.contains(&"legacy-chunks-log"));
+        assert!(names.contains(&legacy_log_name.as_str()));
         assert!(!names.contains(&"diagnostics"));
         assert!(!names.contains(&"unrelated-db"));
         assert!(!names.contains(&"subdir-named-log"));
         assert!(!names.contains(&"empty-utility-dir"));
 
-        let healthy = listed
-            .iter()
-            .find(|w| w.dir_name == "healthy-locked")
-            .unwrap();
+        let healthy = listed.iter().find(|w| w.dir_name == healthy_name).unwrap();
         assert!(healthy.is_healthy());
+        assert_eq!(healthy.display_name, "healthy-locked");
         assert_eq!(healthy.seed(), Some(777));
         assert_eq!(healthy.modified_secs, 1_750_000_000);
 
@@ -1107,14 +1241,14 @@ mod tests {
             "corrupt-meta",
             "missing-meta-log",
             "meta-is-dir",
-            "legacy-chunks-log",
+            legacy_log_name.as_str(),
         ] {
             let entry = listed.iter().find(|w| w.dir_name == fault_name).unwrap();
             assert!(entry.is_faulted(), "{fault_name} must be Faulted");
             assert_eq!(entry.seed(), None);
             let reason = entry.fault_reason().expect("fault reason present");
             assert!(!reason.is_empty() && reason.is_ascii(), "reason={reason}");
-            if fault_name == "legacy-chunks-log" {
+            if fault_name == legacy_log_name {
                 assert!(reason.contains("Unsupported legacy"), "reason={reason}");
             }
         }
@@ -1126,7 +1260,7 @@ mod tests {
         delete_world_dir(&root.0, "missing-meta-log").unwrap();
         delete_world_dir(&root.0, "missing-meta-redb").unwrap();
         delete_world_dir(&root.0, "meta-is-dir").unwrap();
-        delete_world_dir(&root.0, "legacy-chunks-log").unwrap();
+        delete_world_dir(&root.0, &legacy_log_name).unwrap();
         assert!(delete_world_dir(&root.0, "diagnostics").is_err());
         assert!(delete_world_dir(&root.0, "unrelated-db").is_err());
         assert!(delete_world_dir(&root.0, "subdir-named-log").is_err());
@@ -1139,7 +1273,7 @@ mod tests {
         drop(_exclusive_lock);
         let remaining = list_worlds(&root.0);
         assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].dir_name, "healthy-locked");
+        assert_eq!(remaining[0].dir_name, healthy_name);
     }
 
     #[test]
@@ -1151,14 +1285,16 @@ mod tests {
             normalize_world_display_name("diagnostics").unwrap(),
             "diagnostics"
         );
-        assert_eq!(suggest_world_dir_base("diagnostics"), "diagnostics");
         let world_dir = create_world_dir(&root.0, "diagnostics", 42, reg).unwrap();
+        let dir_name = world_dir.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_date_crockford_world_dir_name(&dir_name));
         assert!(world_dir.is_dir());
         let listed = list_worlds(&root.0);
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].dir_name, "diagnostics");
+        assert_eq!(listed[0].dir_name, dir_name);
+        assert_eq!(listed[0].display_name, "diagnostics");
         assert!(listed[0].is_healthy());
-        delete_world_dir(&root.0, "diagnostics").unwrap();
+        delete_world_dir(&root.0, &dir_name).unwrap();
         assert!(!world_dir.exists());
         assert!(list_worlds(&root.0).is_empty());
     }
@@ -1286,12 +1422,20 @@ mod tests {
         let reg = ContentRegistry::builtin_core();
 
         // 1. 初始化期间目标目录不可见，隐藏暂存目录在 list_worlds 中不可见；初始化失败后零残留。
-        let target_path = root.0.join("staged-fail");
-        let err = create_world_dir_with_initializer(
+        let fixed_alloc = DateCrockfordAllocation {
+            date_prefix: "2026-12-26",
+            start_code: 0x1_2345,
+            step: 1,
+            max_slots: MAX_DATE_CROCKFORD_SLOTS,
+        };
+        let expected_name = format_crockford_world_dir_name("2026-12-26", 0x1_2345);
+        let target_path = root.0.join(&expected_name);
+        let err = create_world_dir_with_options(
             &root.0,
             "staged-fail",
             1234,
             reg,
+            &fixed_alloc,
             |staging, meta| {
                 assert_eq!(staging.parent(), Some(root.0.as_path()));
                 let staging_name = staging.file_name().and_then(|n| n.to_str()).unwrap();
@@ -1325,8 +1469,9 @@ mod tests {
         // 失败后重试同名创建必须立即可用并正常发布。
         let retried = create_world_dir(&root.0, "staged-fail", 1234, reg)
             .expect("retry after staging failure must succeed");
-        assert_eq!(retried, target_path);
-        delete_world_dir(&root.0, "staged-fail").unwrap();
+        let retried_name = retried.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_date_crockford_world_dir_name(&retried_name));
+        delete_world_dir(&root.0, &retried_name).unwrap();
 
         // 2. 模拟进程崩溃遗留的 .creating-* 目录与持久 .creating.lock：list_worlds 忽略，delete_world_dir 拒绝；
         //    而非暂存前缀的点开头用户目录（如 `.alpha`）仍必须正常可见且允许删除。
@@ -1419,36 +1564,62 @@ mod tests {
         let root = TempSavesDir::new("staging_publish");
         let reg = ContentRegistry::builtin_core();
 
-        // 1. 已存在的空目录与普通文件均禁止覆盖，创建会顺延到不冲突目录且不得残留 .creating-* 目录。
-        let existing_empty = root.0.join("existing-empty");
+        // 1. 已存在的空目录与普通文件均禁止覆盖，碰撞时换抽同日期下一槽位（无 -2 后缀）且不得残留 .creating-* 目录。
+        let first_slot = format_crockford_world_dir_name("2026-12-26", 10);
+        let second_slot = format_crockford_world_dir_name("2026-12-26", 11);
+        let third_slot = format_crockford_world_dir_name("2026-12-26", 12);
+        let existing_empty = root.0.join(&first_slot);
         fs::create_dir(&existing_empty).unwrap();
-        let next_empty = create_world_dir(&root.0, "existing-empty", 1, reg).unwrap();
-        assert_eq!(
-            next_empty.file_name().and_then(|n| n.to_str()),
-            Some("existing-empty-2")
-        );
-        assert!(fs::read_dir(&existing_empty).unwrap().next().is_none());
-
-        let existing_file = root.0.join("existing-file");
+        let existing_file = root.0.join(&second_slot);
         fs::write(&existing_file, b"KEEP_FILE").unwrap();
-        let next_file = create_world_dir(&root.0, "existing-file", 2, reg).unwrap();
+
+        let next_dir = create_world_dir_with_options(
+            &root.0,
+            "existing-collision",
+            1,
+            reg,
+            &DateCrockfordAllocation {
+                date_prefix: "2026-12-26",
+                start_code: 10,
+                step: 1,
+                max_slots: MAX_DATE_CROCKFORD_SLOTS,
+            },
+            |staging, meta| {
+                WorldStorage::create_new(staging, meta).and_then(|s| s.flush_and_shutdown())
+            },
+        )
+        .unwrap();
         assert_eq!(
-            next_file.file_name().and_then(|n| n.to_str()),
-            Some("existing-file-2")
+            next_dir.file_name().and_then(|n| n.to_str()),
+            Some(third_slot.as_str())
         );
+        assert!(is_date_crockford_world_dir_name(&third_slot));
+        assert!(fs::read_dir(&existing_empty).unwrap().next().is_none());
         assert_eq!(fs::read(&existing_file).unwrap(), b"KEEP_FILE");
 
         // 2. 模拟发布窗口竞争：目标目录在暂存初始化完成后、重命名发布前突然出现 -> 不覆盖并清理暂存目录。
-        let race_target = root.0.join("raced-target");
-        let race_err =
-            create_world_dir_with_initializer(&root.0, "raced-target", 3, reg, |staging, meta| {
+        let race_slot = format_crockford_world_dir_name("2026-12-26", 0xBEEF);
+        let race_target = root.0.join(&race_slot);
+        let race_err = create_world_dir_with_options(
+            &root.0,
+            "raced-target",
+            3,
+            reg,
+            &DateCrockfordAllocation {
+                date_prefix: "2026-12-26",
+                start_code: 0xBEEF,
+                step: 1,
+                max_slots: MAX_DATE_CROCKFORD_SLOTS,
+            },
+            |staging, meta| {
                 WorldStorage::create_new(staging, meta)
                     .and_then(|storage| storage.flush_and_shutdown())?;
                 fs::create_dir(&race_target)?;
                 fs::write(race_target.join("sentinel.txt"), b"WINNER")?;
                 Ok(())
-            })
-            .expect_err("publish must refuse to overwrite newly-appeared target");
+            },
+        )
+        .expect_err("publish must refuse to overwrite newly-appeared target");
         assert!(race_err.contains("already exists"), "race_err={race_err}");
         assert_eq!(
             fs::read(race_target.join("sentinel.txt")).unwrap(),
@@ -1487,23 +1658,25 @@ mod tests {
         }
         assert_eq!(created.len(), workers);
 
-        // 校验根目录内包含 6 个互不冲突目录与持久 .creating.lock，零 .creating-* 暂存目录残留。
-        let mut entries: Vec<String> = fs::read_dir(&race_root.0)
+        // 校验根目录内包含 6 个互不冲突的 YYYY-MM-DD_XXXX 目录与持久 .creating.lock，零 .creating-* 暂存目录残留。
+        let entries: Vec<String> = fs::read_dir(&race_root.0)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        entries.sort();
-        let mut expected_entries = vec![
-            CREATION_LOCK_FILE.to_owned(),
-            "same-world".to_owned(),
-            "same-world-2".to_owned(),
-            "same-world-3".to_owned(),
-            "same-world-4".to_owned(),
-            "same-world-5".to_owned(),
-            "same-world-6".to_owned(),
-        ];
-        expected_entries.sort();
-        assert_eq!(entries, expected_entries);
+        assert_eq!(entries.len(), workers + 1);
+        assert!(entries.iter().any(|name| name == CREATION_LOCK_FILE));
+        let dir_entries: HashSet<&str> = entries
+            .iter()
+            .map(String::as_str)
+            .filter(|name| *name != CREATION_LOCK_FILE)
+            .collect();
+        assert_eq!(dir_entries.len(), workers);
+        for dir_name in dir_entries {
+            assert!(
+                is_date_crockford_world_dir_name(dir_name),
+                "unexpected dir_name={dir_name}"
+            );
+        }
 
         let listed = list_worlds(&race_root.0);
         assert_eq!(listed.len(), workers);
@@ -1515,15 +1688,23 @@ mod tests {
         }
 
         // 4. 确定性验证 `.creating.lock` 阻塞串行化：当 "Foo" 正持有锁并初始化时，
-        //    独立句柄试锁必须报 WouldBlock，另一线程并发创建 "foo" 阻塞等待直至 "Foo" 发布完成，
-        //    随后确定性观测到 "Foo" 已存在并顺延创建 "foo-2" 互不覆盖。
+        //    独立句柄试锁必须报 WouldBlock，另一线程并发创建 "foo" 使用相同起始码并阻塞等待直至 "Foo" 发布完成，
+        //    随后确定性观测到首发槽位已存在并换抽下一槽位互不覆盖。
         let inflight_root = TempSavesDir::new("staging_case_folded_inflight");
+        let slot_0 = format_crockford_world_dir_name("2026-12-26", 100);
+        let slot_1 = format_crockford_world_dir_name("2026-12-26", 101);
         let mut contender: Option<thread::JoinHandle<Result<PathBuf, String>>> = None;
-        let published = create_world_dir_with_initializer(
+        let published = create_world_dir_with_options(
             &inflight_root.0,
             "Foo",
             7777,
             reg,
+            &DateCrockfordAllocation {
+                date_prefix: "2026-12-26",
+                start_code: 100,
+                step: 1,
+                max_slots: MAX_DATE_CROCKFORD_SLOTS,
+            },
             |staging, meta| {
                 let lock_file = inflight_root.0.join(CREATION_LOCK_FILE);
                 assert!(
@@ -1544,11 +1725,20 @@ mod tests {
                 );
                 let contender_root = inflight_root.0.clone();
                 contender = Some(thread::spawn(move || {
-                    create_world_dir(
+                    create_world_dir_with_options(
                         &contender_root,
                         "foo",
                         8888,
                         ContentRegistry::builtin_core(),
+                        &DateCrockfordAllocation {
+                            date_prefix: "2026-12-26",
+                            start_code: 100,
+                            step: 1,
+                            max_slots: MAX_DATE_CROCKFORD_SLOTS,
+                        },
+                        |s, m| {
+                            WorldStorage::create_new(s, m).and_then(|st| st.flush_and_shutdown())
+                        },
                     )
                 }));
                 WorldStorage::create_new(staging, meta)
@@ -1556,13 +1746,13 @@ mod tests {
             },
         )
         .expect("holder of creation lock must publish cleanly");
-        assert_eq!(published, inflight_root.0.join("Foo"));
+        assert_eq!(published, inflight_root.0.join(&slot_0));
         let second_path = contender
             .expect("contender spawned")
             .join()
             .expect("contender must not panic")
-            .expect("serialized case-folded contender must allocate foo-2");
-        assert_eq!(second_path, inflight_root.0.join("foo-2"));
+            .expect("serialized contender must roll to next slot");
+        assert_eq!(second_path, inflight_root.0.join(&slot_1));
         let s1 = WorldStorage::open_existing(&published).unwrap();
         assert_eq!(s1.meta().seed, 7777);
         assert_eq!(s1.meta().display_name, "Foo");
@@ -1671,7 +1861,8 @@ mod tests {
         assert!(stale_lock.is_file());
         let alpha_dir = create_world_dir(&stale_lock_root.0, "Alpha", 4242, reg)
             .expect("pre-existing unlocked .creating.lock must never block creating Alpha");
-        assert_eq!(alpha_dir, stale_lock_root.0.join("Alpha"));
+        let alpha_dir_name = alpha_dir.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_date_crockford_world_dir_name(&alpha_dir_name));
         assert!(stale_lock.is_file(), ".creating.lock stays never-unlinked");
         assert_eq!(list_worlds(&stale_lock_root.0).len(), 1);
         assert!(delete_world_dir(&stale_lock_root.0, CREATION_LOCK_FILE).is_err());
@@ -1683,17 +1874,29 @@ mod tests {
         let not_a_dir = stale_lock_root.0.join("plain_file");
         fs::write(&not_a_dir, b"x").unwrap();
         assert!(
-            has_case_insensitive_entry(&not_a_dir, "Alpha").is_err(),
+            has_case_insensitive_entry(&not_a_dir, &alpha_dir_name).is_err(),
             "read_dir error must propagate rather than returning Ok(false)"
         );
-        let inspect_err = ensure_target_absent(&not_a_dir, "Alpha", &not_a_dir.join("Alpha"))
-            .expect_err("ensure_target_absent must fail when saves_root cannot be enumerated");
+        let inspect_err = ensure_target_absent(
+            &not_a_dir,
+            &alpha_dir_name,
+            &not_a_dir.join(&alpha_dir_name),
+        )
+        .expect_err("ensure_target_absent must fail when saves_root cannot be enumerated");
         assert!(
             inspect_err.contains("Failed to inspect saves directory"),
             "inspect_err={inspect_err}"
         );
-        let avail_err = find_available_world_dir_name(&not_a_dir, "Alpha")
-            .expect_err("find_available_world_dir_name must fail when saves_root cannot be read");
+        let avail_err = find_available_world_dir_name_in(
+            &not_a_dir,
+            &DateCrockfordAllocation {
+                date_prefix: "2026-12-26",
+                start_code: 0,
+                step: 1,
+                max_slots: MAX_DATE_CROCKFORD_SLOTS,
+            },
+        )
+        .expect_err("find_available_world_dir_name_in must fail when saves_root cannot be read");
         assert!(
             avail_err.contains("Failed to inspect saves directory"),
             "avail_err={avail_err}"
@@ -1701,11 +1904,11 @@ mod tests {
     }
 
     #[test]
-    fn decoupled_display_name_creates_clean_dirs_without_hashes_and_preserves_display_name() {
+    fn decoupled_display_name_creates_crockford_dirs_and_preserves_display_name() {
         let root = TempSavesDir::new("decoupled_names");
         let reg = ContentRegistry::builtin_core();
 
-        // 1. 中文、Windows 保留名、标点路径分隔符与重名世界均成功创建，生成干净顺延目录（零 FNV-1a 8 位哈希后缀）。
+        // 1. 中文、Windows 保留名、标点路径分隔符与重名世界均成功创建，生成 15 字节 YYYY-MM-DD_XXXX（无 -2 后缀）。
         let dir_cn1 = create_world_dir(&root.0, "我的世界", 1001, reg).unwrap();
         let dir_cn2 = create_world_dir(&root.0, "我的世界", 1002, reg).unwrap();
         let dir_con = create_world_dir(&root.0, "CON", 1003, reg).unwrap();
@@ -1713,46 +1916,42 @@ mod tests {
         let dir_mw2 = create_world_dir(&root.0, "My World 1!", 1005, reg).unwrap();
         let dir_slash = create_world_dir(&root.0, "a/b:c", 1006, reg).unwrap();
 
-        assert_eq!(dir_cn1.file_name().and_then(|n| n.to_str()), Some("world"));
-        assert_eq!(
-            dir_cn2.file_name().and_then(|n| n.to_str()),
-            Some("world-2")
-        );
-        assert_eq!(
-            dir_con.file_name().and_then(|n| n.to_str()),
-            Some("world-3")
-        );
-        assert_eq!(
-            dir_mw1.file_name().and_then(|n| n.to_str()),
-            Some("My-World-1")
-        );
-        assert_eq!(
-            dir_mw2.file_name().and_then(|n| n.to_str()),
-            Some("My-World-1-2")
-        );
-        assert_eq!(
-            dir_slash.file_name().and_then(|n| n.to_str()),
-            Some("a-b-c")
-        );
+        let created = [
+            (&dir_cn1, "我的世界", 1001_u64),
+            (&dir_cn2, "我的世界", 1002),
+            (&dir_con, "CON", 1003),
+            (&dir_mw1, "My World 1!", 1004),
+            (&dir_mw2, "My World 1!", 1005),
+            (&dir_slash, "a/b:c", 1006),
+        ];
+        let mut dir_names = Vec::with_capacity(created.len());
+        for (path, _, _) in &created {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap()
+                .to_owned();
+            assert!(
+                is_date_crockford_world_dir_name(&name),
+                "unexpected dir_name={name}"
+            );
+            dir_names.push(name);
+        }
+        let unique_names: HashSet<&str> = dir_names.iter().map(String::as_str).collect();
+        assert_eq!(unique_names.len(), 6);
 
         let listed = list_worlds(&root.0);
         assert_eq!(listed.len(), 6);
-        for (dir_name, expected_display, expected_seed) in [
-            ("world", "我的世界", 1001),
-            ("world-2", "我的世界", 1002),
-            ("world-3", "CON", 1003),
-            ("My-World-1", "My World 1!", 1004),
-            ("My-World-1-2", "My World 1!", 1005),
-            ("a-b-c", "a/b:c", 1006),
-        ] {
-            let summary = listed.iter().find(|w| w.dir_name == dir_name).unwrap();
+        for (dir_name, (_, expected_display, expected_seed)) in dir_names.iter().zip(created.iter())
+        {
+            let summary = listed.iter().find(|w| w.dir_name == *dir_name).unwrap();
             assert!(summary.is_healthy());
-            assert_eq!(summary.display_name, expected_display);
-            assert_eq!(summary.seed(), Some(expected_seed));
+            assert_eq!(summary.display_name, *expected_display);
+            assert_eq!(summary.seed(), Some(*expected_seed));
         }
 
-        // 删除其中一个重名世界目录，只移除目标目录，其余世界与 display_name 完好无损。
-        delete_world_dir(&root.0, "world").unwrap();
+        // 删除其中一个重名世界目录，只移除目标目录，其余世界与 display_name 完好无损，再建仍保持 YYYY-MM-DD_XXXX。
+        delete_world_dir(&root.0, &dir_names[0]).unwrap();
         assert!(!dir_cn1.exists());
         assert!(dir_cn2.exists());
         let storage_cn2 = WorldStorage::open_existing(&dir_cn2).unwrap();
@@ -1760,9 +1959,145 @@ mod tests {
         assert_eq!(storage_cn2.meta().seed, 1002);
         storage_cn2.flush_and_shutdown().unwrap();
 
+        let recreated = create_world_dir(&root.0, "我的世界", 1007, reg).unwrap();
+        let recreated_name = recreated.file_name().unwrap().to_str().unwrap();
+        assert!(is_date_crockford_world_dir_name(recreated_name));
+        assert_ne!(recreated_name, dir_names[1]);
+
         let storage_con = WorldStorage::open_existing(&dir_con).unwrap();
         assert_eq!(storage_con.meta().display_name, "CON");
         storage_con.flush_and_shutdown().unwrap();
+    }
+
+    #[test]
+    fn crockford_collision_rerolls_without_suffix_and_errors_when_slots_exhausted() {
+        let root = TempSavesDir::new("crockford_collision");
+        let reg = ContentRegistry::builtin_core();
+
+        // 验证任意奇数步长对 2^20 槽位全空间形成双射（抽样验证并全覆盖 1<<20 步）。
+        let mut visited = vec![false; MAX_DATE_CROCKFORD_SLOTS];
+        let step = 0x5_4321_u32 | 1;
+        let start = 0xA_BCDE_u32;
+        for attempt in 0..MAX_DATE_CROCKFORD_SLOTS {
+            let code =
+                start.wrapping_add((attempt as u32).wrapping_mul(step)) & DATE_CROCKFORD_SLOT_MASK;
+            assert!(
+                !visited[code as usize],
+                "duplicate slot at attempt={attempt}"
+            );
+            visited[code as usize] = true;
+        }
+        assert!(visited.into_iter().all(|v| v));
+
+        // 预设首个候选槽位与大小写变体已被占用，最大槽位集为 3：
+        // 第 1 次创建命中第 3 个槽位（无 -2 后缀），第 2 次创建直接报错且零暂存目录残留。
+        let slot_0 = format_crockford_world_dir_name("2026-12-26", 0x1_0000);
+        let slot_1 = format_crockford_world_dir_name("2026-12-26", 0x1_0003);
+        let slot_2 = format_crockford_world_dir_name("2026-12-26", 0x1_0006);
+        assert_eq!(slot_0, "2026-12-26_2000");
+        fs::create_dir(root.0.join(&slot_0)).unwrap();
+        fs::create_dir(root.0.join(slot_1.to_ascii_lowercase())).unwrap();
+
+        let alloc = DateCrockfordAllocation {
+            date_prefix: "2026-12-26",
+            start_code: 0x1_0000,
+            step: 3,
+            max_slots: 3,
+        };
+        let created = create_world_dir_with_options(
+            &root.0,
+            "collision-test",
+            77,
+            reg,
+            &alloc,
+            |staging, meta| {
+                WorldStorage::create_new(staging, meta).and_then(|s| s.flush_and_shutdown())
+            },
+        )
+        .unwrap();
+        let created_name = created.file_name().unwrap().to_str().unwrap();
+        assert_eq!(created_name, slot_2);
+        assert!(is_date_crockford_world_dir_name(created_name));
+        assert!(!created_name.ends_with("-2"));
+
+        let exhausted = create_world_dir_with_options(
+            &root.0,
+            "collision-test",
+            88,
+            reg,
+            &alloc,
+            |staging, meta| {
+                WorldStorage::create_new(staging, meta).and_then(|s| s.flush_and_shutdown())
+            },
+        )
+        .expect_err("exhausted slots must return Err instead of falling back to -2");
+        assert!(
+            exhausted.contains("No available world directory slots"),
+            "err={exhausted}"
+        );
+        for entry in fs::read_dir(&root.0).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(STAGING_DIR_PREFIX), "leftover={name}");
+        }
+    }
+
+    #[test]
+    fn next_default_world_name_deduplicates_by_display_name_for_crockford_dirs() {
+        let root = TempSavesDir::new("default_name_dedup");
+        let reg = ContentRegistry::builtin_core();
+
+        assert_eq!(next_default_world_name(&root.0), "world-1");
+        let d1 = create_world_dir(&root.0, "world-1", 1, reg).unwrap();
+        assert!(is_date_crockford_world_dir_name(
+            d1.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_eq!(next_default_world_name(&root.0), "world-2");
+
+        // 大小写变体 "WORLD-2" 同样必须避重。
+        let d2 = create_world_dir(&root.0, "WORLD-2", 2, reg).unwrap();
+        assert!(is_date_crockford_world_dir_name(
+            d2.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_eq!(next_default_world_name(&root.0), "world-3");
+
+        // 自定义外部导入目录名 "world-3" 也一并避重，直接递进到 "world-4"。
+        let imported = root.0.join("world-3");
+        let mut imported_meta = WorldMeta::with_seed(3);
+        imported_meta.display_name = "Imported World".to_owned();
+        imported_meta.natural_palette = reg.natural_palette().to_vec();
+        imported_meta.block_palette = reg.block_palette().to_vec();
+        WorldStorage::create_new(&imported, imported_meta)
+            .unwrap()
+            .flush_and_shutdown()
+            .unwrap();
+        assert_eq!(next_default_world_name(&root.0), "world-4");
+    }
+
+    #[test]
+    fn external_custom_named_world_dir_remains_listable_openable_and_deletable() {
+        let root = TempSavesDir::new("external_import");
+        let reg = ContentRegistry::builtin_core();
+
+        let created = create_world_dir(&root.0, "Imported Save", 0xCAFE_0001, reg).unwrap();
+        let imported_dir = root.0.join("Custom Legacy Folder");
+        fs::rename(&created, &imported_dir).unwrap();
+        assert!(!is_date_crockford_world_dir_name("Custom Legacy Folder"));
+
+        let listed = list_worlds(&root.0);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].dir_name, "Custom Legacy Folder");
+        assert_eq!(listed[0].display_name, "Imported Save");
+        assert!(listed[0].is_healthy());
+        assert_eq!(listed[0].seed(), Some(0xCAFE_0001));
+
+        let storage = WorldStorage::open_existing(&imported_dir).unwrap();
+        assert_eq!(storage.meta().display_name, "Imported Save");
+        assert_eq!(storage.meta().seed, 0xCAFE_0001);
+        storage.flush_and_shutdown().unwrap();
+
+        delete_world_dir(&root.0, "Custom Legacy Folder").unwrap();
+        assert!(!imported_dir.exists());
+        assert!(list_worlds(&root.0).is_empty());
     }
 
     #[test]
@@ -1773,12 +2108,24 @@ mod tests {
         // 1. 删除 world.meta 但 world.redb 非空 -> list_worlds 纯文件系统判为 Recoverable（绝不开库、不重建 world.meta）。
         let missing_meta_dir =
             create_world_dir(&root.0, "missing-meta-ok", 0x1111_2222, reg).unwrap();
+        let missing_meta_name = missing_meta_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         let redb_before_missing = fs::read(missing_meta_dir.join(REDB_FILE)).unwrap();
         fs::remove_file(missing_meta_dir.join(WORLD_META_FILE)).unwrap();
 
         // 2. 损坏 world.meta 但 world.redb 非空 -> Recoverable（保留损坏原文件，绝不自动覆盖）。
         let corrupt_meta_dir =
             create_world_dir(&root.0, "corrupt-meta-ok", 0x3333_4444, reg).unwrap();
+        let corrupt_meta_name = corrupt_meta_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         let corrupt_meta_bytes = b"CORRUPT_META_BYTES".to_vec();
         fs::write(corrupt_meta_dir.join(WORLD_META_FILE), &corrupt_meta_bytes).unwrap();
         let redb_before_corrupt = fs::read(corrupt_meta_dir.join(REDB_FILE)).unwrap();
@@ -1786,17 +2133,35 @@ mod tests {
         // 3. world.meta 被目录占用（即使 world.redb 完好）-> Faulted（无法安全原子替换目录）。
         let meta_dir_conflict =
             create_world_dir(&root.0, "meta-dir-conflict", 0x5555_6666, reg).unwrap();
+        let meta_dir_conflict_name = meta_dir_conflict
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         fs::remove_file(meta_dir_conflict.join(WORLD_META_FILE)).unwrap();
         fs::create_dir(meta_dir_conflict.join(WORLD_META_FILE)).unwrap();
 
         // 4. world.meta 缺失且 world.redb 为 0 字节 -> Faulted。
         let empty_redb_dir = create_world_dir(&root.0, "empty-redb", 0x6666_7777, reg).unwrap();
+        let empty_redb_name = empty_redb_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         fs::remove_file(empty_redb_dir.join(WORLD_META_FILE)).unwrap();
         fs::write(empty_redb_dir.join(REDB_FILE), b"").unwrap();
 
         // 5. world.meta 损坏且 world.redb 头部损坏（非空常规文件）：
         //    list_worlds 坚持不开库判为 Recoverable；真实打开入口 open_existing 才返回确认主库故障。
         let both_corrupt = create_world_dir(&root.0, "both-corrupt", 0x7777_8888, reg).unwrap();
+        let both_corrupt_name = both_corrupt
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         fs::write(both_corrupt.join(WORLD_META_FILE), b"BAD_META").unwrap();
         let mut bad_redb = fs::read(both_corrupt.join(REDB_FILE)).unwrap();
         bad_redb[0] ^= 0xFF;
@@ -1806,6 +2171,7 @@ mod tests {
         // 6. 崩溃待恢复态（redb 头部 god byte 含 RECOVERY_REQUIRED 位）且 world.meta 缺失：
         //    list_worlds 绝不开库且判为 Recoverable，显式 open_existing 后完成崩溃恢复并重建摘要。
         let repair_dir = create_world_dir(&root.0, "repair-needed", 0x9999_AAAA, reg).unwrap();
+        let repair_name = repair_dir.file_name().unwrap().to_str().unwrap().to_owned();
         fs::remove_file(repair_dir.join(WORLD_META_FILE)).unwrap();
         let repair_redb_path = repair_dir.join(REDB_FILE);
         let mut repair_bytes = fs::read(&repair_redb_path).unwrap();
@@ -1817,7 +2183,7 @@ mod tests {
 
         let missing_entry = listed
             .iter()
-            .find(|w| w.dir_name == "missing-meta-ok")
+            .find(|w| w.dir_name == missing_meta_name)
             .unwrap();
         assert!(missing_entry.is_recoverable());
         assert!(!missing_entry.is_healthy());
@@ -1836,7 +2202,7 @@ mod tests {
 
         let corrupt_entry = listed
             .iter()
-            .find(|w| w.dir_name == "corrupt-meta-ok")
+            .find(|w| w.dir_name == corrupt_meta_name)
             .unwrap();
         assert!(corrupt_entry.is_recoverable());
         assert!(!corrupt_entry.is_healthy());
@@ -1859,7 +2225,7 @@ mod tests {
 
         let dir_conflict_entry = listed
             .iter()
-            .find(|w| w.dir_name == "meta-dir-conflict")
+            .find(|w| w.dir_name == meta_dir_conflict_name)
             .unwrap();
         assert!(dir_conflict_entry.is_faulted());
         assert!(!dir_conflict_entry.is_recoverable());
@@ -1869,7 +2235,10 @@ mod tests {
             Some("world.meta is not a regular file")
         );
 
-        let empty_redb_entry = listed.iter().find(|w| w.dir_name == "empty-redb").unwrap();
+        let empty_redb_entry = listed
+            .iter()
+            .find(|w| w.dir_name == empty_redb_name)
+            .unwrap();
         assert!(empty_redb_entry.is_faulted());
         assert_eq!(
             empty_redb_entry.fault_reason(),
@@ -1878,7 +2247,7 @@ mod tests {
 
         let both_corrupt_entry = listed
             .iter()
-            .find(|w| w.dir_name == "both-corrupt")
+            .find(|w| w.dir_name == both_corrupt_name)
             .unwrap();
         assert!(both_corrupt_entry.is_recoverable());
         let both_corrupt_err = WorldStorage::open_existing(&both_corrupt)
@@ -1889,10 +2258,7 @@ mod tests {
             "err={both_corrupt_err:?}"
         );
 
-        let repair_entry = listed
-            .iter()
-            .find(|w| w.dir_name == "repair-needed")
-            .unwrap();
+        let repair_entry = listed.iter().find(|w| w.dir_name == repair_name).unwrap();
         assert!(repair_entry.is_recoverable());
         assert!(!repair_entry.is_faulted());
         assert_eq!(repair_entry.seed(), None);
@@ -1926,6 +2292,7 @@ mod tests {
         let root = TempSavesDir::new("v1_reject");
         let reg = ContentRegistry::builtin_core();
         let v1_dir = create_world_dir(&root.0, "legacy-v1-world", 0x1234_5678, reg).unwrap();
+        let v1_dir_name = v1_dir.file_name().unwrap().to_str().unwrap().to_owned();
 
         // 构造合法校验和的 v1 world.meta 字节。
         let mut v1_meta = vec![0_u8; 41];
@@ -1972,10 +2339,11 @@ mod tests {
         let listed = list_worlds(&root.0);
         assert_eq!(listed.len(), 1);
         assert!(listed[0].is_faulted());
-        assert_eq!(listed[0].display_name, "legacy-v1-world");
+        assert_eq!(listed[0].dir_name, v1_dir_name);
+        assert_eq!(listed[0].display_name, v1_dir_name);
         assert!(WorldStorage::open_existing(&v1_dir).is_err());
 
-        delete_world_dir(&root.0, "legacy-v1-world").unwrap();
+        delete_world_dir(&root.0, &v1_dir_name).unwrap();
         assert!(!v1_dir.exists());
         assert!(list_worlds(&root.0).is_empty());
     }
@@ -1985,6 +2353,7 @@ mod tests {
         let root = TempSavesDir::new("open_error_classify");
         let reg = ContentRegistry::builtin_core();
         let world_dir = create_world_dir(&root.0, "intact-meta-bad-id", 0x55AA_1234, reg).unwrap();
+        let world_dir_name = world_dir.file_name().unwrap().to_str().unwrap().to_owned();
         let meta_before = fs::read(world_dir.join(WORLD_META_FILE)).unwrap();
 
         // 1. 合法 world.meta + 完好主库被另一打开句柄锁占用：open_existing 失败但不得归类为主库故障。
@@ -2040,7 +2409,7 @@ mod tests {
         let fast_listed = list_worlds(&root.0);
         let entry = fast_listed
             .iter()
-            .find(|w| w.dir_name == "intact-meta-bad-id")
+            .find(|w| w.dir_name == world_dir_name)
             .unwrap();
         assert!(entry.is_healthy());
         assert!(matches!(
