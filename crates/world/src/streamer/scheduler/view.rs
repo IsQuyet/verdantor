@@ -8,7 +8,7 @@ use super::MANHATTAN_2_OFFSETS;
 use crate::{
     lighting::ChunkLightSummary,
     lod::{LodCoord, MAX_LOD_LEVEL},
-    lod_tree::{LodContentBounds, LodViewParams, RegionClass},
+    lod_tree::{LodContentBounds, LodViewParams, NodeEval, RegionClass},
     streamer::{
         CAMERA_ROOT_VERT_MARGIN_M, WorldStreamer, delivery_key::DeliveryKey, same_view_geometry,
         streamer_pool, transition::TransitionAction, within_radius,
@@ -135,7 +135,7 @@ impl WorldStreamer {
             |node, _, _| {
                 overlay
                     .has_dirty_in_node(node)
-                    .then_some(RegionClass::MaybeSurface)
+                    .then_some(NodeEval::from_class(RegionClass::MaybeSurface))
             },
             Self::is_box_in_near_field,
         );

@@ -363,7 +363,7 @@ fn dynamic_transition_face_mask_remeshes_boundary_coarse_chunks_and_isolates_cac
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,
@@ -433,7 +433,7 @@ fn atomic_swap_fence_prevents_refinement_and_coarsening_seams_in_both_arrival_or
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,
@@ -824,7 +824,9 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         coarse_view,
         content,
-        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+        |_, min_m, max_m| {
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+        },
     );
     streamer.scheduling.set_view(coarse_view);
     let coarse_desired: Vec<LodCoord> = streamer
@@ -848,7 +850,9 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
     let diff = streamer.scheduling.lod_tree_mut_for_test().update(
         fine_view,
         content,
-        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+        |_, min_m, max_m| {
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+        },
     );
     streamer.scheduling.set_view(fine_view);
     for lod in diff.removed {
@@ -1151,7 +1155,7 @@ fn active_pending_mesh_swap_invalidated_by_cold_neighbor_edit_never_substitutes_
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,
@@ -1413,7 +1417,7 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,
@@ -1743,7 +1747,9 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         coarse_view,
         content,
-        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+        |_, min_m, max_m| {
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+        },
     );
     streamer.scheduling.set_view(coarse_view);
     for lod in streamer
@@ -1766,7 +1772,9 @@ fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomica
     let diff = streamer.scheduling.lod_tree_mut_for_test().update(
         fine_view,
         content,
-        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+        |_, min_m, max_m| {
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+        },
     );
     streamer.scheduling.set_view(fine_view);
     for lod in diff.removed {
@@ -1981,7 +1989,7 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
     // 探测真实 L1/L0 切面：存在未细分 L1 节点 P 至少在两个正交面上邻接已细分的 L1 节点 S、R，
     // 且向 P 靠近后的 view2 会细分 P，同时保持 R 与 S 仍处于 L0 细分态（R 的切面完全不变）。
     let mut found = None;
-    for vh in [120.0_f32, 160.0, 200.0, 240.0, 280.0, 320.0] {
+    for vh in [200.0_f32, 260.0, 320.0, 400.0, 480.0, 560.0] {
         let view1 = view_params_vh(
             [16.0, 4.0, 16.0],
             [1.0, 0.0, 0.0],
@@ -1991,8 +1999,8 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
             3,
         );
         let mut t1 = crate::lod_tree::LodTree::default();
-        let _ = t1.update(view1, content, |_, min_m, max_m| {
-            generator.classify_region(min_m, max_m)
+        let _ = t1.update(view1, content, |node, _, _| {
+            generator.evaluate_lod_node_in_mode(node, crate::TerrainFieldMode::Full)
         });
         for &p in t1.desired() {
             if p.level != 1 || p.coord.y != 0 {
@@ -2051,8 +2059,8 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
                             ..view1
                         };
                         let mut t2 = crate::lod_tree::LodTree::default();
-                        let _ = t2.update(view2, content, |_, min_m, max_m| {
-                            generator.classify_region(min_m, max_m)
+                        let _ = t2.update(view2, content, |node, _, _| {
+                            generator.evaluate_lod_node_in_mode(node, crate::TerrainFieldMode::Full)
                         });
                         if t2.is_desired(p) || !p.children().into_iter().all(|ch| t2.is_desired(ch))
                         {
@@ -2094,13 +2102,14 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
 
     // 建立 view1 切面，将除 S/R 外全部期望节点设为已交付；P 持有旧 spec=NONE 且已暂存最新 spec1（UpdateSpec(P) 本地就绪）；
     // R 滞留于 stale_delivered 且全部 8 个 L0 子块已暂存就绪；S 滞留于 stale_delivered 且故意缺 1 个 L0 子块。
-    let _ =
-        streamer
-            .scheduling
-            .lod_tree_mut_for_test()
-            .update(view1, content, |_, min_m, max_m| {
-                streamer.generator.classify_region(min_m, max_m)
-            });
+    let _ = streamer
+        .scheduling
+        .lod_tree_mut_for_test()
+        .update(view1, content, |node, _, _| {
+            streamer
+                .generator
+                .evaluate_lod_node_in_mode(node, crate::TerrainFieldMode::Full)
+        });
     streamer.scheduling.set_view(view1);
     streamer
         .scheduling
@@ -2237,7 +2246,9 @@ fn transition_release_blocks_staged_coarse_with_stale_field_mode_for_deliver_upd
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         view,
         content_bounds,
-        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+        |_, min_m, max_m| {
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+        },
     );
     streamer.scheduling.set_view(view);
     streamer
@@ -2445,7 +2456,9 @@ fn staged_cleanup_never_publishes_mismatched_spec_or_mode_on_same_spec_delivered
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         view,
         content_bounds,
-        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+        |_, min_m, max_m| {
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+        },
     );
     streamer.scheduling.set_view(view);
     streamer
@@ -2531,7 +2544,7 @@ fn walk_prefetch_mesh_swap_binds_rollback_snapshot_and_restores_non_empty_parent
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,
@@ -2793,7 +2806,7 @@ fn pending_refine_swap_rollback_preserves_new_edit_refresh_on_parent_across_fold
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,
@@ -3072,7 +3085,9 @@ fn coarse_delivery_key_monotonic_content_rev_never_accepts_older_rev() {
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         view,
         content_bounds,
-        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+        |_, min_m, max_m| {
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+        },
     );
     streamer.scheduling.set_view(view);
     streamer
@@ -3127,7 +3142,7 @@ fn coarse_refresh_during_pending_refine_swap_never_leaks_unilateral_mesh_ready_o
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,
@@ -3495,7 +3510,7 @@ fn rollback_preserves_prior_initial_mesh_ready_before_rolled_back_mesh_swap() {
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,
@@ -3789,7 +3804,7 @@ fn pending_swap_merge_stops_at_most_recent_event_touching_node_across_unload_and
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,
@@ -4440,7 +4455,7 @@ fn invalidated_cold_child_after_unload_and_reinstall_rolls_back_to_single_layer_
         view_params_vh(
             [cam_x, 8.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             2,
             LodQuality::Medium,
             2,

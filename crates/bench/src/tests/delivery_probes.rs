@@ -30,6 +30,7 @@ fn sync_streamer_view_for_probe(
         max_lod: view_config.lod_max,
         quality: view_config.lod_quality,
         root_radius: view_config.radius_chunks,
+        ..LodViewParams::default()
     };
     streamer.update_view(view);
     let mut events = Vec::new();
@@ -502,6 +503,7 @@ fn spatial_probe_respects_persisted_edit_in_uniform_sky_chunk_outside_desired() 
         max_lod: 1,
         quality: LodQuality::Low,
         root_radius: 3,
+        ..LodViewParams::default()
     });
     let mut events = Vec::new();
     streamer.wait_until_idle(&mut events);

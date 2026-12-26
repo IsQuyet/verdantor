@@ -25,20 +25,13 @@ fn far_ln_edit_refreshes_coarse_mesh_without_l0_split_and_revert_folds_cleanly()
         sea_level: 0,
         caves: false,
     });
-    let mut streamer =
-        WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 16, 0)).with_content(content);
+    let mut streamer = WorldStreamer::new(generator, lod_config(2, 16, 0)).with_content(content);
 
-    let view = view_params(
-        [8.0, 20.0, 8.0],
-        [0.0, 0.0, 0.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        4,
-    );
+    let view = view_params([8.0, 20.0, 8.0], [0.0, 0.0, 0.0], 2, LodQuality::Medium, 9);
     streamer.update_view(view);
     let mut ev = wait_idle(&mut streamer);
 
-    // 选取一个已交付且完全在 L0 细化半径之外的远距 L2 粗节点（覆盖地表上方高空与地表）。
+    // 选取一个已交付且完全在 L0/L1 细化半径之外的远距 L2 粗节点（512m > 496m，编辑后亦保持 L2）。
     let far_lod = streamer
         .scheduling
         .lod_tree()
@@ -46,7 +39,7 @@ fn far_ln_edit_refreshes_coarse_mesh_without_l0_split_and_revert_folds_cleanly()
         .iter()
         .copied()
         .find(|lod| {
-            lod.level == 2 && streamer.is_delivered(*lod) && lod.coord.y == 0 && lod.coord.x >= 4
+            lod.level == 2 && streamer.is_delivered(*lod) && lod.coord.y == 0 && lod.coord.x >= 8
         })
         .expect("Medium 视距下必须存在远距已交付 L2 粗节点");
     let far_l0 = ChunkCoord::new(
@@ -434,7 +427,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         let view = view_params_vh(
             [-16.0, 8_008.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             1,
             LodQuality::Medium,
             4,
@@ -489,7 +482,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         let view = view_params_vh(
             [-16.0, 8_008.0, 32.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             1,
             LodQuality::Medium,
             4,
@@ -544,7 +537,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
         let far_view = view_params_vh(
             [-16.0, 8_008.0, 8.0],
             [1.0, 0.0, 0.0],
-            180.0,
+            90.0,
             1,
             LodQuality::Medium,
             4,
@@ -609,7 +602,7 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
     let view = view_params_vh(
         [-16.0, 8_008.0, 8.0],
         [1.0, 0.0, 0.0],
-        180.0,
+        90.0,
         1,
         LodQuality::Medium,
         4,
@@ -710,7 +703,7 @@ fn clearing_non_empty_cross_boundary_seam_under_single_slot_swaps_atomically() {
     let view = view_params_vh(
         [-16.0, 8_008.0, 8.0],
         [1.0, 0.0, 0.0],
-        180.0,
+        90.0,
         1,
         LodQuality::Medium,
         4,
@@ -827,7 +820,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     let base_view = view_params_vh(
         [24.0, 8_008.0, 8.0],
         [1.0, 0.0, 0.0],
-        45.0,
+        25.0,
         1,
         LodQuality::Low,
         4,
@@ -1000,7 +993,7 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
     let view = view_params_vh(
         [24.0, 8_008.0, 8.0],
         [1.0, 0.0, 0.0],
-        45.0,
+        25.0,
         1,
         LodQuality::Low,
         4,
@@ -1152,7 +1145,7 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
     let far_view = view_params_vh(
         [-48.0, 8_008.0, 8.0],
         [1.0, 0.0, 0.0],
-        180.0,
+        90.0,
         1,
         LodQuality::Medium,
         4,
@@ -1286,7 +1279,7 @@ fn physics_retained_coarsening_l0_undo_does_not_emit_standalone_mesh_ready() {
     let view = view_params_vh(
         [-16.0, 8_008.0, 8.0],
         [1.0, 0.0, 0.0],
-        180.0,
+        90.0,
         1,
         LodQuality::Medium,
         4,

@@ -193,6 +193,7 @@ fn main() {
         max_lod: world::MAX_LOD_LEVEL,
         quality: world::LodQuality::Medium,
         root_radius: 8,
+        ..world::LodViewParams::default()
     });
 
     let mut events_lod = Vec::with_capacity(24_000);

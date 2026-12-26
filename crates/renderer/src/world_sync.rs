@@ -43,9 +43,8 @@ use render_telemetry::{
 use swaps::{PendingSwapBatch, SwapInstallSlot};
 use view_stream::{drive_world_streaming, rebase_world_origin};
 
-/// 归一化 SSE 参考视口高度（像素）。
-/// 客户端固定使用 `720.0` 作为 LOD SSE 参考高度（仅 `fov_y_rad` 从相机透视投影实时读取），
-/// 使世界空间 LOD 切分半径、活跃区块数与 GPU 几何显存在 720p / 1080p / 2K / 4K 及窗口缩放、无边框全屏切换下完全不变。
+/// 无头默认 SSE 参考视口高度（像素）；存在主窗口时实际使用 3D 渲染像素高度。
+#[cfg(test)]
 pub(crate) const SSE_REFERENCE_HEIGHT_PX: f32 = world::DEFAULT_SSE_VIEWPORT_HEIGHT_PX;
 
 #[derive(Component)]

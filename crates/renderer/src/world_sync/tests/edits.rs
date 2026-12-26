@@ -319,6 +319,7 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             max_lod: 1,
             quality: LodQuality::Low,
             root_radius: 2,
+            ..LodViewParams::default()
         };
         streamer.update_view(coarse_view);
         let mut ev = Vec::new();
@@ -360,7 +361,7 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         //    让 7 个空兄弟及其邻域先就绪，仅保留 target_c0 的远角邻块 (1,1,-1) 未生成以维持 anc 编辑前在屏。
         let fine_view = LodViewParams {
             camera_pos: [48.0, 48.0, 16.0],
-            viewport_height_px: 16.0,
+            viewport_height_px: 9.0,
             root_radius: 3,
             ..coarse_view
         };

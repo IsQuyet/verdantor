@@ -1262,8 +1262,8 @@ mod tests {
 
             // 1. 飞远至 L1 视野（L0 完全卸载），验证内存中已卸载 L0 的改造仍在 L1 精确保留。
             events.clear();
-            let l1_focus = tower_chunk.offset(10, 0, 0).unwrap();
-            streamer.update_focus(l1_focus, 3);
+            let l1_focus = tower_chunk.offset(20, 0, 0).unwrap();
+            streamer.update_focus(l1_focus, 4);
             streamer.wait_until_idle(&mut events);
             assert!(
                 streamer.chunk(tower_chunk).is_none() && streamer.chunk(pit_chunk).is_none(),
@@ -1293,10 +1293,10 @@ mod tests {
                 assert_valid_geom(nb_geom);
             }
 
-            // 2. 再飞远至 L2 视野（720p 下 L2 带 [248m, 496m] 内），验证 L2 同样清晰呈现砖塔与大矿坑。
+            // 2. 再飞远至 L2 视野（720p Medium 下 L2 带外 > 496m），验证 L2 同样清晰呈现砖塔与大矿坑。
             let mut l2_events = Vec::new();
-            let l2_focus = tower_chunk.offset(20, 0, 0).unwrap();
-            streamer.update_focus(l2_focus, 3);
+            let l2_focus = tower_chunk.offset(38, 0, 0).unwrap();
+            streamer.update_focus(l2_focus, 6);
             streamer.wait_until_idle(&mut l2_events);
             collect_meshes(l2_events, &mut meshes);
             let l2_coord = l1_coord.parent();
@@ -1324,7 +1324,7 @@ mod tests {
         let mut streamer2 = WorldStreamer::with_storage(generator, cfg, storage2);
 
         let mut cold_l1_events = Vec::new();
-        streamer2.update_focus(tower_chunk.offset(10, 0, 0).unwrap(), 3);
+        streamer2.update_focus(tower_chunk.offset(20, 0, 0).unwrap(), 4);
         streamer2.wait_until_idle(&mut cold_l1_events);
         assert!(
             streamer2.chunk(tower_chunk).is_none(),
@@ -1348,7 +1348,7 @@ mod tests {
         );
 
         let mut cold_l2_events = Vec::new();
-        streamer2.update_focus(tower_chunk.offset(20, 0, 0).unwrap(), 3);
+        streamer2.update_focus(tower_chunk.offset(38, 0, 0).unwrap(), 6);
         streamer2.wait_until_idle(&mut cold_l2_events);
         collect_meshes(cold_l2_events, &mut cold_meshes);
         let l2_coord = l1_coord.parent();
@@ -1373,7 +1373,7 @@ mod tests {
         mem_only.wait_until_idle(&mut mem_events);
         let (mem_tc, mem_bv, mem_pit) = build_tower_and_pit(&mut mem_only);
         mem_events.clear();
-        mem_only.update_focus(mem_tc.offset(10, 0, 0).unwrap(), 3);
+        mem_only.update_focus(mem_tc.offset(20, 0, 0).unwrap(), 4);
         mem_only.wait_until_idle(&mut mem_events);
         assert!(mem_only.chunk(mem_tc).is_none());
         let mut mem_meshes = HashMap::new();
@@ -1409,7 +1409,7 @@ mod tests {
             ChunkCoord::new(0, 0, 0),
             1,
             crate::lod_tree::DEFAULT_FOV_Y_RAD,
-            90.0,
+            45.0,
         );
         streamer.wait_until_idle(&mut events);
         let mut meshes = HashMap::new();
@@ -1485,7 +1485,7 @@ mod tests {
             }
         }
         events.clear();
-        streamer.update_focus(sky_chunk.offset(10, 0, 0).unwrap(), 3);
+        streamer.update_focus(sky_chunk.offset(20, 0, 0).unwrap(), 6);
         streamer.wait_until_idle(&mut events);
         let mut meshes = HashMap::new();
         collect_meshes(events, &mut meshes);
@@ -1626,7 +1626,7 @@ mod tests {
         }
 
         ev.clear();
-        streamer.update_focus(base_chunk.offset(10, 0, 0).unwrap(), 3);
+        streamer.update_focus(base_chunk.offset(20, 0, 0).unwrap(), 6);
         streamer.wait_until_idle(&mut ev);
         assert!(streamer.chunk(base_chunk).is_none());
 

@@ -397,6 +397,7 @@ pub(super) fn setup_real_streamer_surface_probe() -> (
         max_lod: 1,
         quality: LodQuality::Low,
         root_radius: 3,
+        ..LodViewParams::default()
     };
     streamer.update_view(view);
     let mut events = Vec::new();
@@ -506,6 +507,7 @@ fn drive_real_streamer_sync_test(
             max_lod: view_config.lod_max,
             quality: view_config.lod_quality,
             root_radius: view_config.radius_chunks,
+            ..LodViewParams::default()
         };
         streamer.update_view(view);
         let mut events = Vec::new();

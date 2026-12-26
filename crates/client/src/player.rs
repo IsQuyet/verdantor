@@ -302,6 +302,7 @@ mod tests {
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
             root_radius,
+            ..LodViewParams::default()
         });
         let mut ev = Vec::new();
         streamer.wait_until_idle(&mut ev);
@@ -426,6 +427,7 @@ mod tests {
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
             root_radius: 8,
+            ..LodViewParams::default()
         });
         assert!(!streamer.is_idle(), "远处大视距任务队列必须处于积压状态");
 
@@ -480,6 +482,7 @@ mod tests {
                 max_lod: MAX_LOD_LEVEL,
                 quality: LodQuality::Medium,
                 root_radius: 2,
+                ..LodViewParams::default()
             });
             s.poll(&mut ev);
             // 视觉卸载不再回收步行保活块（M8.32），此处同步释放步行保活以模拟区块完整离开驻留集后再发生冷编辑。
@@ -505,6 +508,7 @@ mod tests {
                 max_lod: MAX_LOD_LEVEL,
                 quality: LodQuality::Medium,
                 root_radius: 8,
+                ..LodViewParams::default()
             });
         }
 
@@ -604,6 +608,7 @@ mod tests {
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
             root_radius: 4,
+            ..LodViewParams::default()
         });
 
         let start_feet = [8.0, 12.0, 8.0];
@@ -734,6 +739,7 @@ mod tests {
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
             root_radius: 4,
+            ..LodViewParams::default()
         });
         let mut ev = Vec::new();
         streamer.wait_until_idle(&mut ev);

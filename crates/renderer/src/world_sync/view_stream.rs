@@ -5,23 +5,23 @@ use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
+use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
 use world::{
-    LightChunkUpdate, LodCoord, LodViewParams, MAX_LOD_LEVEL, MeshSwapBatch, WorldEvent,
-    WorldStreamer, world_worker_threads,
+    DEFAULT_ASPECT_RATIO, DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LightChunkUpdate,
+    LodCoord, LodViewParams, MAX_LOD_LEVEL, MeshSwapBatch, WorldEvent, WorldStreamer,
+    world_worker_threads,
 };
 
-use crate::camera::{CameraState, FlyCamera, ViewConfig, should_rebase};
+use crate::camera::{CameraState, FlyCamera, RenderScalePresenter, ViewConfig, should_rebase};
+use crate::config::scaled_3d_size;
 use crate::light_volume::LightVolumeState;
 use crate::material::{SharedTerrainMaterial, TerrainGlobals};
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 
 use super::gpu_cache::{PendingInstallItem, chunk_casts_shadow, lod_dist_sq};
 use super::pack_install::{PackDone, pack_with_tls};
-use super::{
-    SSE_REFERENCE_HEIGHT_PX, StreamerHost, SyncFrameProfile, SyncFrameProfileAccum, TerrainChunk,
-    WorldSyncState,
-};
+use super::{StreamerHost, SyncFrameProfile, SyncFrameProfileAccum, TerrainChunk, WorldSyncState};
 
 const INTERACTIVE_LIGHT_BUDGET: Duration = Duration::from_micros(1_500);
 const INTERACTIVE_LIGHT_MIN_BUDGET: Duration = Duration::from_micros(400);
@@ -58,6 +58,19 @@ fn pos_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn normalize_finite_vec3(v: [f32; 3]) -> Option<[f32; 3]> {
+    if !v.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if len_sq < 1e-8 {
+        return None;
+    }
+    let inv = len_sq.sqrt().recip();
+    Some([v[0] * inv, v[1] * inv, v[2] * inv])
 }
 
 pub(super) fn rebase_world_origin(
@@ -103,6 +116,8 @@ pub(super) struct StreamingEnv<'w, 's> {
     camera_state: Res<'w, CameraState>,
     view_config: Res<'w, ViewConfig>,
     camera: Single<'w, 's, (&'static Transform, &'static Projection), With<FlyCamera>>,
+    primary_window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    render_scale: Option<Res<'w, RenderScalePresenter>>,
     shared_mat: Res<'w, SharedTerrainMaterial>,
     terrain_globals: Option<ResMut<'w, TerrainGlobals>>,
     light_volume: Option<ResMut<'w, LightVolumeState>>,
@@ -140,9 +155,22 @@ pub(super) fn drive_world_streaming(
     let focus = env.camera_state.chunk_coord(cam_tf.translation);
     let camera_pos = env.camera_state.world_meters_f32(cam_tf.translation);
     let camera_forward = cam_tf.forward().as_vec3().to_array();
+    let camera_up = cam_tf.up().as_vec3().to_array();
     let fov_y_rad = match *cam_proj {
         Projection::Perspective(ref p) => p.fov,
-        _ => std::f32::consts::FRAC_PI_4,
+        _ => DEFAULT_FOV_Y_RAD,
+    };
+    let (aspect_ratio, viewport_height_px) = match env.primary_window.single() {
+        Ok(win) if win.physical_width() > 0 && win.physical_height() > 0 => {
+            let phys_w = win.physical_width();
+            let phys_h = win.physical_height();
+            let aspect = phys_w as f32 / phys_h as f32;
+            let height_px = env.render_scale.as_deref().map_or(phys_h as f32, |p| {
+                scaled_3d_size((phys_w, phys_h), p.scale).1 as f32
+            });
+            (aspect, height_px)
+        }
+        _ => (DEFAULT_ASPECT_RATIO, DEFAULT_SSE_VIEWPORT_HEIGHT_PX),
     };
     sync.sync_streamer_view(
         streamer,
@@ -150,8 +178,10 @@ pub(super) fn drive_world_streaming(
         focus,
         camera_pos,
         camera_forward,
+        camera_up,
         fov_y_rad,
-        SSE_REFERENCE_HEIGHT_PX,
+        aspect_ratio,
+        viewport_height_px,
     );
     let after_view = Instant::now();
     sync.last_stream_view_ms = after_view.duration_since(frame_start).as_secs_f32() * 1000.0;
@@ -367,7 +397,9 @@ impl WorldSyncState {
         focus: ChunkCoord,
         camera_pos: [f32; 3],
         camera_forward: [f32; 3],
+        camera_up: [f32; 3],
         fov_y_rad: f32,
+        aspect_ratio: f32,
         viewport_height_px: f32,
     ) {
         self.sync_streamer_view_at(
@@ -376,7 +408,9 @@ impl WorldSyncState {
             focus,
             camera_pos,
             camera_forward,
+            camera_up,
             fov_y_rad,
+            aspect_ratio,
             viewport_height_px,
             Instant::now(),
         );
@@ -393,10 +427,34 @@ impl WorldSyncState {
         focus: ChunkCoord,
         camera_pos: [f32; 3],
         camera_forward: [f32; 3],
+        camera_up: [f32; 3],
         fov_y_rad: f32,
+        aspect_ratio: f32,
         viewport_height_px: f32,
         now: Instant,
     ) {
+        if !camera_pos.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let cur_fwd_norm = normalize_finite_vec3(camera_forward);
+        let sanitized_forward = cur_fwd_norm.unwrap_or([0.0, 0.0, 0.0]);
+        let sanitized_up = normalize_finite_vec3(camera_up).unwrap_or([0.0, 1.0, 0.0]);
+        let fov_y_rad = if fov_y_rad.is_finite() {
+            fov_y_rad
+        } else {
+            DEFAULT_FOV_Y_RAD
+        };
+        let aspect_ratio = if aspect_ratio.is_finite() {
+            aspect_ratio.clamp(0.25, 8.0)
+        } else {
+            DEFAULT_ASPECT_RATIO
+        };
+        let viewport_height_px = if viewport_height_px.is_finite() {
+            viewport_height_px.max(1.0)
+        } else {
+            DEFAULT_SSE_VIEWPORT_HEIGHT_PX
+        };
+
         let lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
         let quality = view_config.lod_quality;
         let radius_chunks = view_config.radius_chunks.max(0);
@@ -404,23 +462,38 @@ impl WorldSyncState {
             || self.last_lod_quality != Some(quality)
             || self.last_focus.is_none();
 
-        // 解耦 LOD 视图刷新门控（替代旧 N4 的 8m 滞回）：
-        // - 配置 / 投影 / 瞬移（>= 16m）立即生效；
-        // - 原地 360° 转向与微抖动（< 1.5m）零开销跳过；
-        // - 常规连续移动按位移 >= 1.5m 且最小间隔 >= 33ms（~30Hz）合并节流，
-        //   避免 170+ FPS 高速飞行时每帧重复重算八叉树。
+        // 真实视口 SSE + 视锥外粗壳视图刷新门控：
+        // - 配置 / 投影 / 宽高比（> 0.02）/ 视口高度（> 4px）/ 瞬移（>= 16m）/ 猛转（>= 45°）立即生效；
+        // - 微小瞄准晃动（< 8°）且位移（< 1.5m）零开销跳过；
+        // - 常规连续移动（>= 1.5m）或常规转头（>= 8°）按最小间隔 >= 33ms（~30Hz）合并节流。
         let should_update = if let Some(prev) = self.last_view {
             let move_dist_sq = pos_dist_sq(prev.camera_pos, camera_pos);
+            let prev_fwd_norm = normalize_finite_vec3(prev.camera_forward);
+            let (big_turn, regular_turn) = match (prev_fwd_norm, cur_fwd_norm) {
+                (Some(p), Some(c)) => {
+                    let rot_dot = (p[0] * c[0] + p[1] * c[1] + p[2] * c[2]).clamp(-1.0, 1.0);
+                    (
+                        rot_dot < std::f32::consts::FRAC_1_SQRT_2,
+                        rot_dot < 8.0_f32.to_radians().cos(),
+                    )
+                }
+                (None, None) => (false, false),
+                _ => (true, true),
+            };
             let immediate = config_changed
                 || (lod_max == 0 && self.last_focus != Some(focus))
                 || prev.root_radius != radius_chunks
                 || (prev.fov_y_rad - fov_y_rad).abs() > 1e-3
+                || (prev.aspect_ratio - aspect_ratio).abs() > 0.02
                 || (prev.viewport_height_px - viewport_height_px).abs() > 4.0
-                || move_dist_sq >= VIEW_SYNC_TELEPORT_DIST_SQ;
+                || move_dist_sq >= VIEW_SYNC_TELEPORT_DIST_SQ
+                || big_turn;
             let interval_elapsed = self
                 .last_view_sync_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= VIEW_SYNC_MIN_INTERVAL);
-            immediate || (move_dist_sq >= VIEW_SYNC_MIN_MOVE_DIST_SQ && interval_elapsed)
+            immediate
+                || ((move_dist_sq >= VIEW_SYNC_MIN_MOVE_DIST_SQ || regular_turn)
+                    && interval_elapsed)
         } else {
             true
         };
@@ -435,8 +508,10 @@ impl WorldSyncState {
 
         let view = LodViewParams {
             camera_pos,
-            camera_forward,
+            camera_forward: sanitized_forward,
+            camera_up: sanitized_up,
             fov_y_rad,
+            aspect_ratio,
             viewport_height_px,
             max_lod: lod_max,
             quality,

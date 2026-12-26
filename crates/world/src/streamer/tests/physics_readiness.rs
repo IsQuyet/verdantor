@@ -74,13 +74,13 @@ fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_
 fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swap() {
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 64, 0));
-    // 1. 先停在远景让粗祖先 L4(0, 0, 0) [0..256m] 交付（d=1144m => SSE≈6.07 < 7.0 保持 L4）。
+    // 1. 先停在远景让粗祖先 L4(0, 0, 0) [0..256m] 交付（d=2144m => SSE≈3.24 <= 3.5 保持 L4）。
     streamer.update_view(view_params(
-        [1400.0, 16.0, 8.0],
+        [2400.0, 16.0, 8.0],
         [-1.0, 0.0, 0.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
-        8,
+        10,
     ));
     let _ = wait_idle(&mut streamer);
     let l4_anc = LodCoord::new(4, ChunkCoord::new(0, 0, 0));

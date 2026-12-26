@@ -4,7 +4,7 @@ use bevy::app::TaskPoolPlugin;
 use bevy::camera::{Camera3d, RenderTarget};
 use bevy::light::NotShadowCaster;
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResolution};
-use world::{LightChunkUpdate, LodTree};
+use world::{LightChunkUpdate, LodTree, NodeEval};
 
 use crate::camera::{
     CameraState, FlyCamera, RenderScalePresenter, ViewConfig, sync_camera_render_pipeline,
@@ -29,7 +29,9 @@ fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
     let focus = ChunkCoord::new(0, 0, 0);
     let cam_pos = [8.0, 15.5, 8.0];
     let cam_fwd = [0.0, 0.0, -1.0];
+    let cam_up = [0.0, 1.0, 0.0];
     let fov = std::f32::consts::FRAC_PI_4;
+    let aspect = 16.0 / 9.0;
 
     let cfg = |lod_max, lod_quality| ViewConfig {
         radius_chunks: 2,
@@ -43,7 +45,9 @@ fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
         focus,
         cam_pos,
         cam_fwd,
+        cam_up,
         fov,
+        aspect,
         720.0,
     );
     assert_eq!(streamer.max_lod(), 4);
@@ -57,7 +61,9 @@ fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
         focus,
         cam_pos,
         cam_fwd,
+        cam_up,
         fov,
+        aspect,
         720.0,
     );
     assert_eq!(streamer.max_lod(), 1);
@@ -65,34 +71,122 @@ fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
     assert_eq!(sync.last_lod_max, Some(1));
 
     let low_cfg = cfg(2, LodQuality::Low);
-    sync.sync_streamer_view(&mut streamer, low_cfg, focus, cam_pos, cam_fwd, fov, 720.0);
+    sync.sync_streamer_view(
+        &mut streamer,
+        low_cfg,
+        focus,
+        cam_pos,
+        cam_fwd,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+    );
     assert_eq!(streamer.max_lod(), 2);
     assert_eq!(streamer.lod_quality(), LodQuality::Low);
     assert_eq!(sync.last_lod_max, Some(2));
 
-    // 原地 360° 转向（即使已超过 33ms 节拍）不得触发 update_view。
+    // 1. 微小瞄准晃动（5° < 8°）即使已超过 33ms 节拍也零开销跳过。
     let t0 = sync
         .last_view_sync_at
         .expect("view sync timestamp recorded");
     let before_rot = sync.last_view;
-    for (i, fwd) in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]
-        .into_iter()
-        .enumerate()
-    {
-        sync.sync_streamer_view_at(
-            &mut streamer,
-            low_cfg,
-            focus,
-            cam_pos,
-            fwd,
-            fov,
-            720.0,
-            t0 + Duration::from_millis(50 * (i as u64 + 1)),
-        );
-        assert_eq!(sync.last_view, before_rot);
-    }
+    let small_turn_5deg = [5.0_f32.to_radians().sin(), 0.0, -5.0_f32.to_radians().cos()];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        cam_pos,
+        small_turn_5deg,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t0 + Duration::from_millis(50),
+    );
+    assert_eq!(sync.last_view, before_rot, "< 8° 晃动必须跳过");
 
-    // 小于 1.5m 的微抖动（例如 0.2m root_jitter）即使已超过 33ms 也不触发 update_view。
+    // 2. 常规转头（15° >= 8° 且 < 45°）：间隔不足 33ms 时受节流保护，满 33ms 后触发。
+    let turn_15deg = [
+        15.0_f32.to_radians().sin(),
+        0.0,
+        -15.0_f32.to_radians().cos(),
+    ];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        cam_pos,
+        turn_15deg,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t0 + Duration::from_millis(16),
+    );
+    assert_eq!(sync.last_view, before_rot, "15° 转头未满 33ms 应暂缓");
+
+    let t_turn = t0 + Duration::from_millis(33);
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        cam_pos,
+        turn_15deg,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t_turn,
+    );
+    let actual_turn_15 = sync
+        .last_view
+        .map(|v| v.camera_forward)
+        .expect("15° 转头满 33ms 后必须记录视图");
+    assert!(
+        (actual_turn_15[0] - turn_15deg[0]).abs() < 1e-6
+            && (actual_turn_15[1] - turn_15deg[1]).abs() < 1e-6
+            && (actual_turn_15[2] - turn_15deg[2]).abs() < 1e-6,
+        "15° 转头满 33ms 后必须触发同步: actual={actual_turn_15:?}, expected={turn_15deg:?}"
+    );
+
+    // 3. 猛转 >= 45°（如 60° / 90°）即使 1ms 内也立即触发。
+    let turn_90deg = [1.0, 0.0, 0.0];
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        cam_pos,
+        turn_90deg,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t_turn + Duration::from_millis(1),
+    );
+    assert_eq!(
+        sync.last_view.map(|v| v.camera_forward),
+        Some(turn_90deg),
+        ">= 45° 猛转必须绕过 33ms 节流立即刷新"
+    );
+
+    // 重置回 cam_fwd 以便继续后续位移测试。
+    let t_reset = t_turn + Duration::from_millis(2);
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        cam_pos,
+        cam_fwd,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t_reset,
+    );
+    let before_move = sync.last_view;
+
+    // 小于 1.5m 的微抖动（例如 1.0m）即使已超过 33ms 也不触发 update_view。
     let jitter_pos = [cam_pos[0] + 1.0, cam_pos[1], cam_pos[2]];
     sync.sync_streamer_view_at(
         &mut streamer,
@@ -100,11 +194,13 @@ fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
         focus,
         jitter_pos,
         cam_fwd,
+        cam_up,
         fov,
+        aspect,
         720.0,
-        t0 + Duration::from_millis(100),
+        t_reset + Duration::from_millis(100),
     );
-    assert_eq!(sync.last_view, before_rot);
+    assert_eq!(sync.last_view, before_move);
 
     // 位移达到 1.5m 但间隔不足 33ms 时受 30Hz 节拍限流，暂不触发。
     let shifted_pos = [cam_pos[0] + 1.5, cam_pos[1], cam_pos[2]];
@@ -114,21 +210,25 @@ fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
         focus,
         shifted_pos,
         cam_fwd,
+        cam_up,
         fov,
+        aspect,
         720.0,
-        t0 + Duration::from_millis(16),
+        t_reset + Duration::from_millis(16),
     );
-    assert_eq!(sync.last_view, before_rot);
+    assert_eq!(sync.last_view, before_move);
 
     // 位移 >= 1.5m 且间隔 >= 33ms 时立即触发增量视图同步。
-    let t1 = t0 + Duration::from_millis(33);
+    let t1 = t_reset + Duration::from_millis(33);
     sync.sync_streamer_view_at(
         &mut streamer,
         low_cfg,
         focus,
         shifted_pos,
         cam_fwd,
+        cam_up,
         fov,
+        aspect,
         720.0,
         t1,
     );
@@ -142,15 +242,54 @@ fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
         focus,
         teleport_pos,
         cam_fwd,
+        cam_up,
         fov,
+        aspect,
         720.0,
         t1 + Duration::from_millis(1),
     );
     assert_eq!(sync.last_view.map(|v| v.camera_pos), Some(teleport_pos));
+
+    // 4. 非有限 camera_pos 不得污染 last_view；非有限 camera_forward 安全回退为全向 [0,0,0]。
+    let valid_before_nan = sync.last_view;
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        [f32::NAN, 15.5, 8.0],
+        cam_fwd,
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t1 + Duration::from_millis(100),
+    );
+    assert_eq!(
+        sync.last_view, valid_before_nan,
+        "非有限 camera_pos 必须安全忽略"
+    );
+
+    sync.sync_streamer_view_at(
+        &mut streamer,
+        low_cfg,
+        focus,
+        teleport_pos,
+        [f32::NAN, 0.0, -1.0],
+        cam_up,
+        fov,
+        aspect,
+        720.0,
+        t1 + Duration::from_millis(150),
+    );
+    assert_eq!(
+        sync.last_view.map(|v| v.camera_forward),
+        Some([0.0, 0.0, 0.0]),
+        "非有限 camera_forward 必须安全退化为全向零向量"
+    );
 }
 
 #[test]
-fn window_resize_and_borderless_keep_sse_view_and_lod_tree_invariant() {
+fn window_resize_and_render_scale_drive_real_viewport_height_and_aspect_ratio() {
     let mut app = App::new();
     app.add_plugins(TaskPoolPlugin::default())
         .init_resource::<Assets<Mesh>>()
@@ -179,16 +318,6 @@ fn window_resize_and_borderless_keep_sse_view_and_lod_tree_invariant() {
     );
     app.insert_non_send(StreamerHost::from_streamer(streamer));
 
-    let window_entity = app
-        .world_mut()
-        .spawn((
-            PrimaryWindow,
-            Window {
-                resolution: WindowResolution::new(1280, 720),
-                ..default()
-            },
-        ))
-        .id();
     let cam_entity = app
         .world_mut()
         .spawn((
@@ -199,19 +328,41 @@ fn window_resize_and_borderless_keep_sse_view_and_lod_tree_invariant() {
         ))
         .id();
 
+    // 1. 无主窗口（无头路径）必须回退 DEFAULT_SSE_VIEWPORT_HEIGHT_PX (720.0) 与 16/9 宽高比。
+    app.update();
+    let headless_view = app
+        .world()
+        .resource::<WorldSyncState>()
+        .last_view
+        .expect("无头首帧后必须记录 LodViewParams");
+    assert_eq!(headless_view.viewport_height_px, SSE_REFERENCE_HEIGHT_PX);
+    assert!((headless_view.aspect_ratio - (16.0 / 9.0)).abs() < 1e-4);
+
+    // 2. 注入主窗口后，真实传递 3D 渲染像素高度（含 RenderScalePresenter 缩放）与实时宽高比。
+    let window_entity = app
+        .world_mut()
+        .spawn((
+            PrimaryWindow,
+            Window {
+                resolution: WindowResolution::new(1280, 720),
+                ..default()
+            },
+        ))
+        .id();
     app.update();
     let baseline_view = app
         .world()
         .resource::<WorldSyncState>()
         .last_view
-        .expect("首帧后必须记录 LodViewParams");
-    assert_eq!(baseline_view.viewport_height_px, SSE_REFERENCE_HEIGHT_PX);
+        .expect("主窗口存在后必须记录 LodViewParams");
+    assert_eq!(baseline_view.viewport_height_px, 720.0);
+    assert!((baseline_view.aspect_ratio - (1280.0 / 720.0)).abs() < 1e-4);
 
     let mut tree = LodTree::default();
     let initial_diff = tree.update(
         baseline_view,
         world::LodContentBounds::default(),
-        |_, _, _| world::RegionClass::MaybeSurface,
+        |_, _, _| NodeEval::from_class(world::RegionClass::MaybeSurface),
     );
     assert!(!initial_diff.is_empty());
 
@@ -240,6 +391,7 @@ fn window_resize_and_borderless_keep_sse_view_and_lod_tree_invariant() {
         }
         app.update();
 
+        let expected_size = scaled_3d_size((w, h), scale);
         if scale == RenderScale::Scale100 {
             assert!(
                 app.world()
@@ -263,7 +415,7 @@ fn window_resize_and_borderless_keep_sse_view_and_lod_tree_invariant() {
                 .resource::<Assets<Image>>()
                 .get(&target_handle)
                 .unwrap();
-            assert_eq!((img.width(), img.height()), scaled_3d_size((w, h), scale));
+            assert_eq!((img.width(), img.height()), expected_size);
         }
 
         let current_view = app
@@ -271,18 +423,13 @@ fn window_resize_and_borderless_keep_sse_view_and_lod_tree_invariant() {
             .resource::<WorldSyncState>()
             .last_view
             .expect("view params present");
-        assert_eq!(current_view, baseline_view);
-        assert_eq!(current_view.viewport_height_px, 720.0);
+        assert_eq!(current_view.viewport_height_px, expected_size.1 as f32);
+        assert!((current_view.aspect_ratio - (w as f32 / h as f32)).abs() < 1e-4);
 
-        let diff = tree.update(
+        let _ = tree.update(
             current_view,
             world::LodContentBounds::default(),
-            |_, _, _| world::RegionClass::MaybeSurface,
-        );
-        assert!(
-            diff.is_empty(),
-            "窗口/渲染缩放切换到 {w}x{h} ({}%) 不得触发 LodTree 变更: {diff:?}",
-            scale.percent()
+            |_, _, _| NodeEval::from_class(world::RegionClass::MaybeSurface),
         );
     }
 }

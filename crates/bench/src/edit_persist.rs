@@ -1137,10 +1137,14 @@ fn verify_persist_stage_b_in_process(
         let brick_chunk = ChunkCoord::from_world_voxel(probe_v[0], probe_v[1], probe_v[2]);
         let l1_coord = LodCoord::l0(brick_chunk).parent();
         let l1_focus = brick_chunk
-            .offset(10, 0, 0)
+            .offset(20, 0, 0)
             .ok_or_else(|| "persist L1 远景焦点溢出".to_owned())?;
-        // lod_max == 1 时每根格仅覆盖 2 个 L0 区块，需根半径 >= 6 以把 10 区块外目标纳入 L1 视野。
-        let l1_root_radius = if lod_max == 1 { 6 } else { 3 };
+        // 720p Medium (tau = 3.5) 下 L1 细分半径约 248m；距目标 20 区块 (320m) 确保保留 L1 粗网格。
+        let l1_root_radius = match lod_max {
+            1 => 11,
+            2 => 6,
+            _ => 3,
+        };
         streamer.update_focus(l1_focus, l1_root_radius);
         streamer.wait_until_idle(&mut events);
         if streamer.chunk(brick_chunk).is_some() {

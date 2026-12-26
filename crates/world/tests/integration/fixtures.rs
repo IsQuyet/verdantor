@@ -70,6 +70,7 @@ pub fn view_params(
         max_lod,
         quality,
         root_radius,
+        ..LodViewParams::default()
     }
 }
 

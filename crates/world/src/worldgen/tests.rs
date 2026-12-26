@@ -762,9 +762,10 @@ fn extreme_base_height_classify_and_non_uniform_bounds_stay_conservative() {
         root_radius: 2,
         viewport_height_px: 720.0,
         fov_y_rad: 45.0_f32.to_radians(),
+        ..crate::lod_tree::LodViewParams::default()
     };
     let _ = tree.update(view, flat_high_gen.content_bounds(), |node, _, _| {
-        flat_high_gen.classify_lod_node(node)
+        crate::lod_tree::NodeEval::from_class(flat_high_gen.classify_lod_node(node))
     });
     assert!(
         !tree.desired().is_empty(),

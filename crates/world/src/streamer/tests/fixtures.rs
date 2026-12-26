@@ -101,6 +101,7 @@ pub(super) fn view_params_vh(
         max_lod,
         quality,
         root_radius,
+        ..LodViewParams::default()
     }
 }
 

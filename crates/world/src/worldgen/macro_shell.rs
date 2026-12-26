@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     lod::LodCoord,
-    lod_tree::{LodContentBounds, RegionClass},
+    lod_tree::{LodContentBounds, MIN_GEOM_ERROR_SCALE, NodeEval, RegionClass},
 };
 
 /// 默认浅表洞口窄带埋深（体素；`24` 体素 = `12.0m`）。
@@ -230,36 +230,59 @@ impl TerrainGenerator {
         self.try_classify_macro_shell_analytic(&params)
     }
 
-    /// 在已排除 O(1) 解析早退后执行局部 5×5 宏壳高度包络分类（供分类缓存未命中路径复用）。
+    /// 在已排除 O(1) 解析早退后执行局部 5×5 宏壳高度包络与几何误差评估（供分类缓存未命中路径复用）。
     #[must_use]
-    pub(crate) fn classify_macro_shell_lod_node_local(&self, node: LodCoord) -> MacroShellClass {
+    pub(crate) fn eval_macro_shell_lod_node_local(&self, node: LodCoord) -> (MacroShellClass, f32) {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
-            return MacroShellClass::SurfaceBand;
+            return (MacroShellClass::SurfaceBand, 1.0);
         };
         let params = self.macro_shell_box_params(min_v, max_excl, true);
-        self.classify_macro_shell_local(&params)
+        self.eval_macro_shell_local(&params)
     }
 
-    /// 将已求得的消费方无关 [`MacroShellClass`] 按指定场求值域映射为 [`RegionClass`]（O(1)，零噪声）。
+    /// 将已求得的消费方无关 [`MacroShellClass`] 与地表几何误差缩放按指定场求值域映射为 [`NodeEval`]（O(1)，零噪声）。
     #[inline]
     #[must_use]
-    pub(crate) fn region_class_for_lod_macro_shell(
+    pub(crate) fn node_eval_for_lod_macro_shell(
         &self,
         node: LodCoord,
         shell: MacroShellClass,
+        surface_error_scale: f32,
         mode: TerrainFieldMode,
-    ) -> RegionClass {
+    ) -> NodeEval {
         match shell {
-            MacroShellClass::OutsideAir => RegionClass::AlwaysAir,
-            MacroShellClass::OutsideWater => RegionClass::AlwaysWater,
-            MacroShellClass::SurfaceBand => RegionClass::MaybeSurface,
+            MacroShellClass::OutsideAir => NodeEval::from_class(RegionClass::AlwaysAir),
+            MacroShellClass::OutsideWater => NodeEval::from_class(RegionClass::AlwaysWater),
+            MacroShellClass::SurfaceBand => {
+                NodeEval::with_error_scale(RegionClass::MaybeSurface, surface_error_scale)
+            }
             MacroShellClass::DeepInterior { min_burial_voxels } => {
                 let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
-                    return RegionClass::MaybeSurface;
+                    return NodeEval::from_class(RegionClass::MaybeSurface);
                 };
-                self.deep_interior_region_class(min_v, max_excl, min_burial_voxels, mode, true)
+                let class =
+                    self.deep_interior_region_class(min_v, max_excl, min_burial_voxels, mode, true);
+                NodeEval::from_class(class)
             }
         }
+    }
+
+    /// 按指定场求值域对任意 LOD 节点直接执行未缓存评估（包含 5×5 局部几何误差估测）。
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "供无缓存对照单测直接复用同一评估口径")
+    )]
+    pub(crate) fn evaluate_lod_node_in_mode(
+        &self,
+        node: LodCoord,
+        mode: TerrainFieldMode,
+    ) -> NodeEval {
+        if let Some(shell) = self.try_classify_macro_shell_lod_node_analytic(node) {
+            return self.node_eval_for_lod_macro_shell(node, shell, 1.0, mode);
+        }
+        let (shell, surface_error_scale) = self.eval_macro_shell_lod_node_local(node);
+        self.node_eval_for_lod_macro_shell(node, shell, surface_error_scale, mode)
     }
 
     /// 判断指定 LOD 节点在 `MacroShell { cave_mouth_depth_voxels }` 域下的构网结果是否可能与 `Full` 域不同。
@@ -345,9 +368,9 @@ impl TerrainGenerator {
         let span_y = (y1 - oy).max(0);
         let span_z = (z1 - oz).max(0);
 
+        let max_span = span_x.max(span_y).max(span_z);
+        let step = (max_span / i128::from(CHUNK_EDGE)).max(1);
         let (halo_neg, halo_pos) = if include_halo {
-            let max_span = span_x.max(span_y).max(span_z);
-            let step = (max_span / i128::from(CHUNK_EDGE)).max(1);
             (2 * step, step + 1)
         } else {
             (0, 0)
@@ -371,6 +394,7 @@ impl TerrainGenerator {
             rel_min_y,
             rel_max_y,
             sea_i,
+            step_voxels: step as f32,
         }
     }
 
@@ -396,31 +420,52 @@ impl TerrainGenerator {
     }
 
     fn classify_macro_shell_local(&self, params: &MacroShellBoxParams) -> MacroShellClass {
-        // 局部 5×5 宏观倍频 + 高频解析幅值包络，计算保守局部宏壳边界。
-        let (local_min_rel_h, local_max_rel_h) = self.local_macro_height_bounds(
+        self.eval_macro_shell_local(params).0
+    }
+
+    fn eval_macro_shell_local(&self, params: &MacroShellBoxParams) -> (MacroShellClass, f32) {
+        // 局部 5×5 宏观倍频 + 高频解析幅值包络，计算保守局部宏壳边界与二阶局部几何误差缩放。
+        let (local_min_rel_h, local_max_rel_h, local_error_scale) = self.local_macro_height_bounds(
             params.ox - params.halo_neg,
             params.oz - params.halo_neg,
             params.span_x + params.halo_neg + params.halo_pos,
             params.span_z + params.halo_neg + params.halo_pos,
+            params.step_voxels,
         );
 
         // 严格位于宏壳外表面之外：全在海平面以上为纯空天，全在海平面以下为均匀纯水体。
         if params.rel_min_y >= local_max_rel_h + 2.5 * self.max_normalizer {
             if params.halo_min_y >= params.sea_i {
-                return MacroShellClass::OutsideAir;
+                return (MacroShellClass::OutsideAir, 1.0);
             }
             if params.halo_max_y <= params.sea_i {
-                return MacroShellClass::OutsideWater;
+                return (MacroShellClass::OutsideWater, 1.0);
             }
         }
 
         // 严格埋藏于宏壳实体内部：按最大法向归一化系数换算保守 3D 欧氏最小埋深（体素）。
         if params.rel_max_y < local_min_rel_h {
             let min_burial_voxels = (local_min_rel_h - params.rel_max_y) / self.max_normalizer;
-            return MacroShellClass::DeepInterior { min_burial_voxels };
+            return (MacroShellClass::DeepInterior { min_burial_voxels }, 1.0);
         }
 
-        MacroShellClass::SurfaceBand
+        // 海岸线与浅表洞口带保持 1.0 倍几何误差，避免降低轮廓/洞口细节。
+        let sea_rel_y = (params.sea_i - i128::from(self.config.base_height)) as f32;
+        let touches_coastline = params.halo_min_y <= params.sea_i + 4
+            && params.halo_max_y >= params.sea_i - 4
+            && local_min_rel_h <= sea_rel_y + 4.0
+            && local_max_rel_h >= sea_rel_y - 4.0;
+        let touches_shallow_cave_mouth = self.config.caves
+            && params.rel_min_y <= CAVE_MAX_REL_Y + 4.0
+            && params.rel_max_y >= CAVE_MIN_REL_Y - 4.0
+            && local_min_rel_h <= CAVE_MAX_REL_Y + 4.0;
+        let surface_error_scale = if touches_coastline || touches_shallow_cave_mouth {
+            1.0
+        } else {
+            local_error_scale
+        };
+
+        (MacroShellClass::SurfaceBand, surface_error_scale)
     }
 
     /// 直接按精确整数体素半开包围盒 `[min_voxel, max_excl_voxel)` 执行保守单态/表面分类（完整权威场 `Full`）。
@@ -505,7 +550,8 @@ impl TerrainGenerator {
         z0: i128,
         total_span_x: i128,
         total_span_z: i128,
-    ) -> (f32, f32) {
+        step_voxels: f32,
+    ) -> (f32, f32, f32) {
         // 宏观倍频（Octave 0，占总起伏 16/21）在 5×5 均匀格点上采样，高频倍频（Octave 1..）直接用解析幅值包络（<= 0.75 * amp）界定，
         // 避免高频倍频双向加倍；单层 2D 五次平滑梯度噪声在全部 8×8 单位梯度对上满足 |noise| < 0.75 且 |d(noise)/du| < 3.8（单测穷举验证）。
         let relief_abs = self.config.relief.abs();
@@ -518,12 +564,14 @@ impl TerrainGenerator {
             .sum();
 
         const GRID_STEPS: i128 = 4; // 5x5 采样点，覆盖含 Halo 的 X/Z 包围范围
+        const GRID_EDGE: usize = 5;
         let hw_x = total_span_x as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
         let hw_z = total_span_z as f32 / (2.0 * GRID_STEPS as f32) + 1.0;
         let macro_lip = macro_amp * (3.8 * (hw_x + hw_z) / macro_cell).min(1.5);
         let local_half_band = macro_lip + detail_amp_bound;
 
         if local_half_band < self.max_relief {
+            let mut grid = [0.0_f32; GRID_EDGE * GRID_EDGE];
             let mut s_min = f32::INFINITY;
             let mut s_max = f32::NEG_INFINITY;
             for iz in 0..=GRID_STEPS {
@@ -533,16 +581,51 @@ impl TerrainGenerator {
                     let dx = (total_span_x * ix) / GRID_STEPS;
                     let wx = (x0 + dx).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
                     let h0 = self.eval_height_octave_at(0, wx, wz);
+                    grid[iz as usize * GRID_EDGE + ix as usize] = h0;
                     s_min = s_min.min(h0);
                     s_max = s_max.max(h0);
                 }
             }
+            let h00 = grid[0];
+            let h40 = grid[4];
+            let h04 = grid[20];
+            let h44 = grid[24];
+            let mut max_curvature_voxels = 0.0_f32;
+            for iz in 0..GRID_EDGE {
+                let v = iz as f32 * 0.25;
+                for ix in 0..GRID_EDGE {
+                    let u = ix as f32 * 0.25;
+                    let h = grid[iz * GRID_EDGE + ix];
+                    let bilinear = (1.0 - u) * (1.0 - v) * h00
+                        + u * (1.0 - v) * h40
+                        + (1.0 - u) * v * h04
+                        + u * v * h44;
+                    max_curvature_voxels = max_curvature_voxels.max((h - bilinear).abs());
+                    if ix > 0 && ix + 1 < GRID_EDGE {
+                        let mid_x = 0.5
+                            * (grid[iz * GRID_EDGE + (ix - 1)] + grid[iz * GRID_EDGE + (ix + 1)]);
+                        max_curvature_voxels = max_curvature_voxels.max((h - mid_x).abs());
+                    }
+                    if iz > 0 && iz + 1 < GRID_EDGE {
+                        let mid_z = 0.5
+                            * (grid[(iz - 1) * GRID_EDGE + ix] + grid[(iz + 1) * GRID_EDGE + ix]);
+                        max_curvature_voxels = max_curvature_voxels.max((h - mid_z).abs());
+                    }
+                }
+            }
+            let slope_span = (s_max - s_min).max(0.0);
+            let geom_err_voxels =
+                max_curvature_voxels + 0.15 * detail_amp_bound + 0.04 * slope_span;
+            let ratio = geom_err_voxels / step_voxels.max(1.0);
+            let t = (ratio / 1.25).clamp(0.0, 1.0);
+            let error_scale = MIN_GEOM_ERROR_SCALE + (1.0 - MIN_GEOM_ERROR_SCALE) * t;
             (
                 (s_min - local_half_band).max(-self.max_relief),
                 (s_max + local_half_band).min(self.max_relief),
+                error_scale,
             )
         } else {
-            (-self.max_relief, self.max_relief)
+            (-self.max_relief, self.max_relief, 1.0)
         }
     }
 
@@ -786,6 +869,7 @@ struct MacroShellBoxParams {
     rel_min_y: f32,
     rel_max_y: f32,
     sea_i: i128,
+    step_voxels: f32,
 }
 
 #[inline]

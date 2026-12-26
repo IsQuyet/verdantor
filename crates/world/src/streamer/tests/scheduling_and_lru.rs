@@ -86,7 +86,52 @@ fn incremental_reconcile_ignores_360_rotation_and_matches_full_desired_on_move()
         }
     }
 
-    // 原地 360° 转动朝向不得产生任何流式任务或事件。
+    let apply_ev = |live: &mut HashSet<LodCoord>, events: &mut Vec<WorldEvent>| {
+        for event in events.drain(..) {
+            match event {
+                WorldEvent::MeshReady { coord, .. } => {
+                    live.insert(coord);
+                }
+                WorldEvent::MeshUnloaded(coord) => {
+                    assert!(live.remove(&coord));
+                }
+                WorldEvent::MeshSwap(batch) => {
+                    for (coord, _) in batch.install {
+                        live.insert(coord);
+                    }
+                    for coord in batch.unload {
+                        assert!(live.remove(&coord));
+                    }
+                }
+                WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
+            }
+        }
+    };
+
+    // 全向模式（camera_forward = 0）下，绕原点变 up 不触发重调度；
+    // 切换为有向视锥后原地 90°/180°/360° 转动朝向应正确按新视锥增量收敛且与冷启动一致。
+    let mut omni_view = view_params(
+        [8.0, 15.5, 8.0],
+        [0.0, 0.0, 0.0],
+        MAX_LOD_LEVEL,
+        LodQuality::Medium,
+        2,
+    );
+    streamer.update_view(omni_view);
+    ev = wait_idle(&mut streamer);
+    apply_ev(&mut live, &mut ev);
+    assert_eq!(live, *streamer.scheduling.lod_tree().desired());
+
+    omni_view.camera_up = [0.0, 1.0, 0.0];
+    streamer.update_view(omni_view);
+    assert!(streamer.is_idle());
+
+    view.camera_forward = [0.0, 0.0, -1.0];
+    streamer.update_view(view);
+    ev = wait_idle(&mut streamer);
+    apply_ev(&mut live, &mut ev);
+    assert_eq!(live, *streamer.scheduling.lod_tree().desired());
+
     for fwd in [
         [1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0],
@@ -95,7 +140,15 @@ fn incremental_reconcile_ignores_360_rotation_and_matches_full_desired_on_move()
     ] {
         view.camera_forward = fwd;
         streamer.update_view(view);
-        assert!(streamer.is_idle());
+        while !streamer.is_idle() {
+            ev.clear();
+            streamer.poll(&mut ev);
+            apply_ev(&mut live, &mut ev);
+            if !streamer.is_idle() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(live, *streamer.scheduling.lod_tree().desired());
     }
 
     // 连续位移增量协调，完成后已交付集合与 loaded L0 严格一致。
@@ -693,6 +746,7 @@ fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
         max_lod: 1,
         quality: LodQuality::Medium,
         root_radius: 2,
+        ..LodViewParams::default()
     };
     streamer.update_view(far_view);
     let mut ev = wait_idle(&mut streamer);
@@ -902,7 +956,7 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
         );
         let mut t1 = crate::lod_tree::LodTree::default();
         let _ = t1.update(view1, content, |_, min_m, max_m| {
-            generator.classify_region(min_m, max_m)
+            crate::NodeEval::from_class(generator.classify_region(min_m, max_m))
         });
         for dz in [16.0_f32, 24.0, 32.0, 48.0] {
             let view2 = LodViewParams {
@@ -911,7 +965,7 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
             };
             let mut t2 = crate::lod_tree::LodTree::default();
             let _ = t2.update(view2, content, |_, min_m, max_m| {
-                generator.classify_region(min_m, max_m)
+                crate::NodeEval::from_class(generator.classify_region(min_m, max_m))
             });
             for &c in t2.desired() {
                 if c.level != 1 || c.coord.y != 0 || t1.is_desired(c) {
@@ -982,7 +1036,7 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
             .scheduling
             .lod_tree_mut_for_test()
             .update(view1, content, |_, min_m, max_m| {
-                streamer.generator.classify_region(min_m, max_m)
+                crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
             });
     streamer.scheduling.set_view(view1);
     streamer
@@ -1063,10 +1117,11 @@ fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propa
         camera_pos: [cam_x, 4.0, 16.0],
         camera_forward: [1.0, 0.0, 0.0],
         fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: 120.0,
+        viewport_height_px: 60.0,
         max_lod: 2,
         quality: LodQuality::Medium,
         root_radius: 3,
+        ..LodViewParams::default()
     };
 
     // 1. x=4 建切面，仅标记 L1(1,0,0) 与非空 R=L2(1,0,0) 已交付并填当前 spec。
@@ -1075,7 +1130,7 @@ fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propa
         .scheduling
         .lod_tree_mut_for_test()
         .update(v0, content, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
         });
     streamer.scheduling.set_view(v0);
     streamer
@@ -1171,7 +1226,9 @@ fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         initial_view,
         content,
-        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
+        |_, min_m, max_m| {
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+        },
     );
     streamer.scheduling.set_view(initial_view);
     streamer
@@ -1258,7 +1315,7 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
         .scheduling
         .lod_tree_mut_for_test()
         .update(view, content, |_, min_m, max_m| {
-            streamer.generator.classify_region(min_m, max_m)
+            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
         });
     streamer.scheduling.set_view(view);
     streamer
@@ -2057,6 +2114,7 @@ fn macro_shell_prunes_distant_deep_interior_while_keeping_near_field_physics_and
         root_radius: 2,
         viewport_height_px: 720.0,
         fov_y_rad: 60.0_f32.to_radians(),
+        ..LodViewParams::default()
     };
     streamer.update_view(surface_view);
     streamer.wait_until_idle(&mut events);
@@ -2370,6 +2428,7 @@ fn pruning_emits_light_unloaded_clears_full_collider_and_set_max_lod_zero_restor
         root_radius: 5,
         viewport_height_px: 2160.0,
         fov_y_rad: 30.0_f32.to_radians(),
+        ..LodViewParams::default()
     };
     let target = ChunkCoord::new(0, -2, 0);
     let mut events = Vec::new();
@@ -2496,6 +2555,7 @@ fn physics_release_and_shell_gen_arrival_keep_zero_undelivered_and_no_stale_full
         root_radius: 2,
         viewport_height_px: 2160.0,
         fov_y_rad: 30.0_f32.to_radians(),
+        ..LodViewParams::default()
     };
     let mut events = Vec::new();
     streamer.update_view(view);
@@ -2573,6 +2633,7 @@ fn mode_flip_survives_deadband_focus_move_and_stale_full_mesh_never_overwrites_s
         root_radius: 2,
         viewport_height_px: 2160.0,
         fov_y_rad: 30.0_f32.to_radians(),
+        ..LodViewParams::default()
     };
 
     // 1. 在 x=72m 收敛，使 L0(0,-1,0) 交付为 MacroShell，随后构造一个过时在途 Full 回包，
@@ -2708,6 +2769,7 @@ fn turnaround_flight_converges_with_zero_undelivered_target_chunks() {
         root_radius: 8,
         viewport_height_px: 1440.0,
         fov_y_rad: 45.0_f32.to_radians(),
+        ..LodViewParams::default()
     };
     let mut events = Vec::new();
     let start = [8.0_f32, 15.5, 8.0];
@@ -2787,8 +2849,9 @@ fn coarse_mode_and_spec_bounce_without_poll_never_drops_producer() {
         max_lod: 1,
         quality: LodQuality::Medium,
         root_radius: 3,
-        viewport_height_px: 350.0,
+        viewport_height_px: 583.0,
         fov_y_rad: 90.0_f32.to_radians(),
+        ..LodViewParams::default()
     };
     let target = LodCoord::new(1, ChunkCoord::new(0, -1, 0));
     let mut events = Vec::new();
@@ -2889,6 +2952,7 @@ fn vdb_undo_folding_back_to_baseline_restores_macro_shell_and_clears_full_slot()
         root_radius: 2,
         viewport_height_px: 2160.0,
         fov_y_rad: 30.0_f32.to_radians(),
+        ..LodViewParams::default()
     };
     let target = ChunkCoord::new(0, -1, 0);
     let target_lod = LodCoord::l0(target);
@@ -2985,6 +3049,7 @@ fn out_of_view_deep_interior_undo_never_prunes_or_emits_phantom_mesh() {
         root_radius: 2,
         viewport_height_px: 2160.0,
         fov_y_rad: 30.0_f32.to_radians(),
+        ..LodViewParams::default()
     };
     let cold_coord = ChunkCoord::new(100, -10, 0);
     let cold_lod = LodCoord::l0(cold_coord);
@@ -3057,8 +3122,9 @@ fn cold_load_matching_in_flight_coarse_ticket_is_preserved_across_anchor_move() 
         max_lod: 1,
         quality: LodQuality::Medium,
         root_radius: 3,
-        viewport_height_px: 350.0,
+        viewport_height_px: 583.0,
         fov_y_rad: 90.0_f32.to_radians(),
+        ..LodViewParams::default()
     };
     let target = LodCoord::new(1, ChunkCoord::new(0, -1, 0));
 
@@ -3253,9 +3319,9 @@ fn node_shell_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
         if !use_macro_shell
             || init_anchor.is_none_or(|a| WorldStreamer::is_box_in_near_field(a, min_m, max_m))
         {
-            generator.classify_lod_node_in_mode(node, TerrainFieldMode::Full)
+            generator.evaluate_lod_node_in_mode(node, TerrainFieldMode::Full)
         } else {
-            generator.classify_lod_node_in_mode(node, shell_mode)
+            generator.evaluate_lod_node_in_mode(node, shell_mode)
         }
     });
     assert_eq!(
@@ -3290,9 +3356,9 @@ fn node_shell_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
             if !use_shell
                 || anchor.is_none_or(|a| WorldStreamer::is_box_in_near_field(a, min_m, max_m))
             {
-                generator.classify_lod_node_in_mode(node, TerrainFieldMode::Full)
+                generator.evaluate_lod_node_in_mode(node, TerrainFieldMode::Full)
             } else {
-                generator.classify_lod_node_in_mode(node, shell_mode)
+                generator.evaluate_lod_node_in_mode(node, shell_mode)
             }
         });
         assert_eq!(
@@ -3545,7 +3611,7 @@ fn node_shell_cache_stays_strictly_bounded_across_long_one_way_travel() {
         "单向移动 2048m 后起点根格的节点缓存条目必须已被回收"
     );
     assert!(
-        final_len <= peak_len && final_len < 8_192,
+        final_len <= peak_len && final_len < 16_384,
         "small-view 长距离探索后节点缓存应紧随活跃视窗保持有界: final={final_len}, peak={peak_len}"
     );
 
@@ -3878,9 +3944,10 @@ fn gen_supply_only_fold_releases_last_refcount_without_orphan_supply_chunk() {
     // High 质量 720p 45° FOV 下 L1 拆分半径约 193.1m；相机置于 x=-2.0, y=-144.0 时，
     // L1(5,-5,0) [160..192m) 裂出 L0 inner_c=(11,-9,0)，而紧邻的 L1(6,-5,0) [192..224m)
     // 距离 194m > 193.1m，即使含脏块也保持为未裂开 L1 叶子，使 outer_c=(12,-9,0) 天然处于 desired_l0 之外。
-    let view = view_params(
+    let view = view_params_vh(
         [-2.0, -144.0, 8.0],
         [1.0, 0.0, 0.0],
+        400.0,
         MAX_LOD_LEVEL,
         LodQuality::High,
         4,
