@@ -317,13 +317,13 @@ impl WorldStreamer {
                 return Some(Arc::clone(chunk));
             }
             if self.residency.vdb_contains(nb) {
-                return Some(Arc::new(self.residency.vdb_get_chunk32(nb)));
+                return Some(self.residency.vdb_get_chunk_arc_or_uniform(nb));
             }
             if let Some(chunk) = self.residency.get_supply_chunk(nb) {
                 return Some(Arc::clone(chunk));
             }
             self.clean_uniform_baseline_chunk(nb)
-                .map(|uni| Arc::new(ChunkData::uniform(uni)))
+                .map(|uni| self.residency.uniform_chunk_arc(uni))
         })
     }
 
@@ -332,13 +332,13 @@ impl WorldStreamer {
             return Arc::clone(chunk);
         }
         if self.residency.vdb_contains(coord) {
-            return Arc::new(self.residency.vdb_get_chunk32(coord));
+            return self.residency.vdb_get_chunk_arc_or_uniform(coord);
         }
         if let Some(chunk) = self.residency.get_supply_chunk(coord) {
             return Arc::clone(chunk);
         }
         if let Some(uni) = self.clean_uniform_baseline_chunk(coord) {
-            return Arc::new(ChunkData::uniform(uni));
+            return self.residency.uniform_chunk_arc(uni);
         }
         load_or_generate_chunk(self.residency.storage_ref(), &self.generator, coord)
     }

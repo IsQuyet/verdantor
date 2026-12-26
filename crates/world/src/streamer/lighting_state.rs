@@ -186,7 +186,7 @@ impl LightingScheduler {
                                     }
                                 }
                                 voxel::RegionState::Mixed => {
-                                    let data = ctx.vdb.get_chunk32(c);
+                                    let data = ctx.vdb.get_chunk_arc_or_uniform(c);
                                     ChunkLightSummary::extract_col_blocked(&data)
                                 }
                             }

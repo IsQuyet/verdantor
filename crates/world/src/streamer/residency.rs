@@ -59,6 +59,7 @@ pub(super) struct VoxelResidency {
     last_checkpoint_ok: bool,
     unresolved_checkpoint_failure: Option<(io::ErrorKind, String)>,
     lod_overlay: LodOverlay,
+    air_chunk: Arc<ChunkData>,
 }
 
 impl VoxelResidency {
@@ -85,6 +86,7 @@ impl VoxelResidency {
             last_checkpoint_ok: true,
             unresolved_checkpoint_failure: None,
             lod_overlay: LodOverlay::default(),
+            air_chunk: Arc::new(ChunkData::uniform(VoxelSample::AIR)),
         }
     }
 
@@ -269,7 +271,7 @@ impl VoxelResidency {
             return Some(chunk);
         }
         if self.vdb_present.contains(&coord) {
-            return Some(Arc::new(self.vdb.get_chunk32(coord)));
+            return Some(self.vdb_get_chunk_arc_or_uniform(coord));
         }
         self.l0_supply_chunks.get(&coord).cloned()
     }
@@ -402,15 +404,14 @@ impl VoxelResidency {
                                     }
                                 }
                                 voxel::RegionState::Mixed => {
-                                    let data = vdb.get_chunk32(coord);
+                                    let data = vdb.get_chunk_arc_or_uniform(coord);
                                     ChunkLightSummary::extract_col_blocked(&data)
                                 }
                             }
                         }),
                     );
                 }
-                self.vdb
-                    .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
+                self.vdb.set_chunk_arc(coord, Arc::clone(&self.air_chunk));
             }
         }
     }
@@ -446,8 +447,27 @@ impl VoxelResidency {
     }
 
     #[inline]
+    pub(super) fn uniform_chunk_arc(&self, sample: VoxelSample) -> Arc<ChunkData> {
+        if sample == VoxelSample::AIR {
+            Arc::clone(&self.air_chunk)
+        } else {
+            Arc::new(ChunkData::uniform(sample))
+        }
+    }
+
+    #[inline]
     pub(super) fn vdb_get_chunk32(&self, coord: ChunkCoord) -> ChunkData {
         self.vdb.get_chunk32(coord)
+    }
+
+    #[inline]
+    pub(super) fn vdb_get_chunk_arc_or_uniform(&self, coord: ChunkCoord) -> Arc<ChunkData> {
+        self.vdb.get_chunk_arc_or_uniform(coord)
+    }
+
+    #[inline]
+    pub(super) fn vdb_set_chunk_arc(&mut self, coord: ChunkCoord, data: Arc<ChunkData>) {
+        self.vdb.set_chunk_arc(coord, data);
     }
 
     #[inline]
@@ -478,11 +498,6 @@ impl VoxelResidency {
     #[inline]
     pub(super) fn vdb_emissive_rules(&self) -> &voxel::EmissiveRules {
         self.vdb.emissive_rules()
-    }
-
-    #[inline]
-    pub(super) fn vdb_write_chunk32(&mut self, coord: ChunkCoord, data: ChunkData) {
-        self.vdb.insert_chunk32(coord, data);
     }
 
     #[inline]
@@ -633,8 +648,7 @@ impl VoxelResidency {
                     self.l0_supply_chunks.insert(coord, Arc::clone(chunk));
                 }
                 self.vdb_present.remove(&coord);
-                self.vdb
-                    .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
+                self.vdb.set_chunk_arc(coord, Arc::clone(&self.air_chunk));
             }
             coverage_changed
         } else {
@@ -708,12 +722,12 @@ impl VoxelResidency {
 
     pub(super) fn insert_chunk(&mut self, coord: ChunkCoord, chunk: Arc<ChunkData>) {
         self.l0_supply_chunks.remove(&coord);
-        self.vdb.insert_chunk32(coord, (*chunk).clone());
+        self.vdb.set_chunk_arc(coord, Arc::clone(&chunk));
         self.vdb_present.insert(coord);
-        if let Some(prev) = self.chunks.insert(coord, Arc::clone(&chunk)) {
+        self.add_chunk_stats(&chunk);
+        if let Some(prev) = self.chunks.insert(coord, chunk) {
             self.sub_chunk_stats(&prev);
         }
-        self.add_chunk_stats(&chunk);
     }
 
     pub(super) fn sync_resident_chunk_from_vdb(
@@ -724,9 +738,16 @@ impl VoxelResidency {
         self.l0_supply_chunks.remove(&coord);
         self.vdb_present.insert(coord);
         if let std::collections::hash_map::Entry::Occupied(mut e) = self.chunks.entry(coord) {
-            let prev = e.insert(Arc::clone(&chunk));
+            let added_bytes = chunk.memory_usage().total_bytes();
+            let added_uniform = chunk.uniform_value().is_some();
+            let prev = e.insert(chunk);
+            self.total_chunk_bytes += added_bytes;
+            if added_uniform {
+                self.uniform_chunks += 1;
+            } else {
+                self.mixed_chunks += 1;
+            }
             self.sub_chunk_stats(&prev);
-            self.add_chunk_stats(&chunk);
         }
     }
 
@@ -745,8 +766,7 @@ impl VoxelResidency {
                 sky_mask_to_cache = Some(ChunkLightSummary::extract_col_blocked(&prev));
             }
             if self.vdb_present.remove(&coord) {
-                self.vdb
-                    .insert_chunk32(coord, ChunkData::uniform(VoxelSample::AIR));
+                self.vdb.set_chunk_arc(coord, Arc::clone(&self.air_chunk));
             }
             if self.storage.is_some() {
                 self.lod_overlay.remove_cached_chunk(coord);

@@ -1023,7 +1023,7 @@ impl WorldStreamer {
             self.sample_voxel([vx, vy, vz]).is_some_and(is_voxel_air)
         } else if self.residency.vdb_contains(l0_coord) {
             self.residency
-                .vdb_get_chunk32(l0_coord)
+                .vdb_get_chunk_arc_or_uniform(l0_coord)
                 .uniform_value()
                 .is_some_and(is_voxel_air)
         } else {

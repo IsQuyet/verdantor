@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     mem::size_of,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -661,6 +661,20 @@ fn inspect_chunk_subbox(
     }
 }
 
+fn shared_air_chunk_arc() -> Arc<ChunkData> {
+    static AIR_CHUNK: OnceLock<Arc<ChunkData>> = OnceLock::new();
+    Arc::clone(AIR_CHUNK.get_or_init(|| Arc::new(ChunkData::uniform(VoxelSample::AIR))))
+}
+
+#[inline]
+fn uniform_chunk_arc(sample: VoxelSample) -> Arc<ChunkData> {
+    if sample == VoxelSample::AIR {
+        shared_air_chunk_arc()
+    } else {
+        Arc::new(ChunkData::uniform(sample))
+    }
+}
+
 fn apply_local_chunk_edits(chunk: &ChunkData, edits: &mut [([u8; 3], VoxelSample)]) -> ChunkData {
     let mut indexed: Vec<(ChunkIndex, VoxelSample)> = edits
         .iter()
@@ -678,19 +692,26 @@ fn apply_local_chunk_edits(chunk: &ChunkData, edits: &mut [([u8; 3], VoxelSample
     chunk.apply_grouped_edits(&indexed)
 }
 
+enum PageWrite {
+    Uniform(VoxelSample),
+    MixedOwned(ChunkData),
+    MixedArc(Arc<ChunkData>),
+}
+
 #[derive(Debug, Clone)]
 struct MidNode {
     default_value: VoxelSample,
     non_default_mask: u64,
     child_mask: u64,
     uniform_tiles: Vec<VoxelSample>,
-    children: Vec<ChunkData>,
+    children: Vec<Arc<ChunkData>>,
     child_summaries: Vec<RegionSummary>,
     summary: RegionSummary,
 }
 
 impl MidNode {
     const OWNER_BYTES: usize = 2 * size_of::<usize>() + size_of::<Self>();
+    const LEAF_ARC_OWNER_BYTES: usize = 2 * size_of::<usize>() + size_of::<ChunkData>();
 
     fn uniform(value: VoxelSample, emissive: &EmissiveRules) -> Self {
         Self {
@@ -718,52 +739,104 @@ impl MidNode {
         }
     }
 
-    fn set_slot(
+    fn set_slot_write(
         &mut self,
         slot: u8,
-        page: ChunkData,
+        page: PageWrite,
         emissive: &EmissiveRules,
-    ) -> Option<VoxelSample> {
+    ) -> (Option<VoxelSample>, Option<Arc<ChunkData>>) {
         let bit = 1_u64 << slot;
         let was_non_default = (self.non_default_mask & bit) != 0;
         let was_child = (self.child_mask & bit) != 0;
 
-        if was_child {
-            let rank = bit_rank(self.child_mask, slot);
-            self.children.remove(rank);
-            self.child_summaries.remove(rank);
-            self.child_mask &= !bit;
-            self.non_default_mask &= !bit;
-        } else if was_non_default {
-            let u_mask = self.non_default_mask & !self.child_mask;
-            let rank = bit_rank(u_mask, slot);
-            self.uniform_tiles.remove(rank);
-            self.non_default_mask &= !bit;
-        }
+        match page {
+            PageWrite::Uniform(uni) => {
+                if was_child {
+                    let rank = bit_rank(self.child_mask, slot);
+                    self.children.remove(rank);
+                    self.child_summaries.remove(rank);
+                    self.child_mask &= !bit;
+                    self.non_default_mask &= !bit;
+                } else if was_non_default {
+                    let u_mask = self.non_default_mask & !self.child_mask;
+                    let rank = bit_rank(u_mask, slot);
+                    if self.uniform_tiles[rank] == uni {
+                        return (None, None);
+                    }
+                    self.uniform_tiles.remove(rank);
+                    self.non_default_mask &= !bit;
+                } else if uni == self.default_value {
+                    return (None, None);
+                }
 
-        if let Some(uni) = page.uniform_value() {
-            if uni != self.default_value {
-                let u_mask = self.non_default_mask & !self.child_mask;
-                let rank = bit_rank(u_mask, slot);
-                self.uniform_tiles.insert(rank, uni);
-                self.non_default_mask |= bit;
+                if uni != self.default_value {
+                    let u_mask = self.non_default_mask & !self.child_mask;
+                    let rank = bit_rank(u_mask, slot);
+                    self.uniform_tiles.insert(rank, uni);
+                    self.non_default_mask |= bit;
+                }
+
+                self.maybe_shrink_vecs();
+                if let Some(folded) = self.try_fold_uniform() {
+                    return (Some(folded), None);
+                }
+                self.recompute_summary(emissive);
+                (None, None)
             }
-        } else {
-            let page_summary = RegionSummary::from_chunk(&page, emissive);
-            let rank = bit_rank(self.child_mask, slot);
-            self.children.insert(rank, page);
-            self.child_summaries.insert(rank, page_summary);
-            self.child_mask |= bit;
-            self.non_default_mask |= bit;
+            PageWrite::MixedOwned(owned) => {
+                let page_summary = RegionSummary::from_chunk(&owned, emissive);
+                let stored = if was_child {
+                    let rank = bit_rank(self.child_mask, slot);
+                    // 若无外部快照共享则原地覆盖零 Arc 分配；若已有快照持有则自动 COW 隔离。
+                    *Arc::make_mut(&mut self.children[rank]) = owned;
+                    self.child_summaries[rank] = page_summary;
+                    Arc::clone(&self.children[rank])
+                } else {
+                    if was_non_default {
+                        let u_mask = self.non_default_mask & !self.child_mask;
+                        let rank = bit_rank(u_mask, slot);
+                        self.uniform_tiles.remove(rank);
+                    }
+                    let arc = Arc::new(owned);
+                    let rank = bit_rank(self.child_mask, slot);
+                    self.children.insert(rank, Arc::clone(&arc));
+                    self.child_summaries.insert(rank, page_summary);
+                    self.child_mask |= bit;
+                    self.non_default_mask |= bit;
+                    self.maybe_shrink_vecs();
+                    arc
+                };
+                self.recompute_summary(emissive);
+                (None, Some(stored))
+            }
+            PageWrite::MixedArc(arc) => {
+                if was_child {
+                    let rank = bit_rank(self.child_mask, slot);
+                    if Arc::ptr_eq(&self.children[rank], &arc) {
+                        return (None, Some(Arc::clone(&self.children[rank])));
+                    }
+                    let page_summary = RegionSummary::from_chunk(&arc, emissive);
+                    self.children[rank] = Arc::clone(&arc);
+                    self.child_summaries[rank] = page_summary;
+                    self.recompute_summary(emissive);
+                    return (None, Some(arc));
+                }
+                if was_non_default {
+                    let u_mask = self.non_default_mask & !self.child_mask;
+                    let rank = bit_rank(u_mask, slot);
+                    self.uniform_tiles.remove(rank);
+                }
+                let page_summary = RegionSummary::from_chunk(&arc, emissive);
+                let rank = bit_rank(self.child_mask, slot);
+                self.children.insert(rank, Arc::clone(&arc));
+                self.child_summaries.insert(rank, page_summary);
+                self.child_mask |= bit;
+                self.non_default_mask |= bit;
+                self.maybe_shrink_vecs();
+                self.recompute_summary(emissive);
+                (None, Some(arc))
+            }
         }
-
-        self.maybe_shrink_vecs();
-
-        if let Some(folded) = self.try_fold_uniform() {
-            return Some(folded);
-        }
-        self.recompute_summary(emissive);
-        None
     }
 
     fn maybe_shrink_vecs(&mut self) {
@@ -810,26 +883,32 @@ impl MidNode {
         self.recompute_summary(emissive);
     }
 
-    fn accumulate_memory(&self, out: &mut MemoryBreakdown) {
+    fn accumulate_memory(
+        &self,
+        out: &mut MemoryBreakdown,
+        seen_pages: &mut HashSet<*const ChunkData>,
+    ) {
         out.mid_nodes += 1;
         out.internal_node_bytes += Self::OWNER_BYTES
             + self.uniform_tiles.capacity() * size_of::<VoxelSample>()
-            + self.children.capacity() * size_of::<ChunkData>()
+            + self.children.capacity() * size_of::<Arc<ChunkData>>()
             + self.child_summaries.capacity() * size_of::<RegionSummary>();
         out.uniform_tiles += self.uniform_tiles.len();
         out.mixed_pages += self.children.len();
         for page in &self.children {
-            let pb = page.memory_breakdown();
-            out.page_header_bytes += pb.header_bytes;
-            out.brick_payload_bytes += pb.brick_payload_bytes;
-            out.shared_bricks += pb.shared_bricks;
+            if seen_pages.insert(Arc::as_ptr(page)) {
+                let pb = page.memory_breakdown();
+                out.page_header_bytes += Self::LEAF_ARC_OWNER_BYTES + pb.header_bytes;
+                out.brick_payload_bytes += pb.brick_payload_bytes;
+                out.shared_bricks += pb.shared_bricks;
+            }
         }
     }
 }
 
 enum MidSlot<'a> {
     Uniform(VoxelSample),
-    Page(&'a ChunkData, RegionSummary),
+    Page(&'a Arc<ChunkData>, RegionSummary),
 }
 
 #[derive(Debug, Clone)]
@@ -867,6 +946,16 @@ impl SuperNode {
         } else {
             let rank = bit_rank(self.child_mask, slot);
             SuperSlot::Mid(&self.children[rank])
+        }
+    }
+
+    fn get_mid_arc_mut(&mut self, slot: u8) -> Option<&mut Arc<MidNode>> {
+        let bit = 1_u64 << slot;
+        if (self.child_mask & bit) == 0 {
+            None
+        } else {
+            let rank = bit_rank(self.child_mask, slot);
+            Some(&mut self.children[rank])
         }
     }
 
@@ -955,14 +1044,18 @@ impl SuperNode {
         self.recompute_summary(emissive);
     }
 
-    fn accumulate_memory(&self, out: &mut MemoryBreakdown) {
+    fn accumulate_memory(
+        &self,
+        out: &mut MemoryBreakdown,
+        seen_pages: &mut HashSet<*const ChunkData>,
+    ) {
         out.super_nodes += 1;
         out.internal_node_bytes += Self::OWNER_BYTES
             + self.uniform_tiles.capacity() * size_of::<VoxelSample>()
             + self.children.capacity() * size_of::<Arc<MidNode>>();
         out.uniform_tiles += self.uniform_tiles.len();
         for mid in &self.children {
-            mid.accumulate_memory(out);
+            mid.accumulate_memory(out, seen_pages);
         }
     }
 }
@@ -1075,10 +1168,13 @@ impl VdbVolume {
             root_map_bytes: hashmap_heap_bytes::<[i64; 3], RootEntry>(self.roots.capacity()),
             ..MemoryBreakdown::default()
         };
+        let mut seen_pages = HashSet::new();
         for entry in self.roots.values() {
             match entry {
                 RootEntry::Uniform(_) => out.uniform_tiles += 1,
-                RootEntry::Branch(super_node) => super_node.accumulate_memory(&mut out),
+                RootEntry::Branch(super_node) => {
+                    super_node.accumulate_memory(&mut out, &mut seen_pages);
+                }
             }
         }
         out
@@ -1086,14 +1182,58 @@ impl VdbVolume {
 
     /// 直接插入或替换一个完整 `32³` `ChunkData`，均匀块自动折叠且不分配页对象。
     pub fn insert_chunk32(&mut self, coord: ChunkCoord, chunk: ChunkData) {
-        self.set_page_no_bump([coord.x, coord.y, coord.z], chunk);
-        self.bump_generation();
+        let page = if let Some(uni) = chunk.uniform_value() {
+            PageWrite::Uniform(uni)
+        } else {
+            PageWrite::MixedOwned(chunk)
+        };
+        if self
+            .set_page_write_no_bump([coord.x, coord.y, coord.z], page)
+            .1
+        {
+            self.bump_generation();
+        }
+    }
+
+    /// 零值克隆插入或替换一个共享 `Arc<ChunkData>`：均匀块保持单态折叠并释放混合页，混合块直接共享持有该 `Arc`。
+    pub fn set_chunk_arc(&mut self, coord: ChunkCoord, chunk: Arc<ChunkData>) {
+        let page = if let Some(uni) = chunk.uniform_value() {
+            PageWrite::Uniform(uni)
+        } else {
+            PageWrite::MixedArc(chunk)
+        };
+        if self
+            .set_page_write_no_bump([coord.x, coord.y, coord.z], page)
+            .1
+        {
+            self.bump_generation();
+        }
+    }
+
+    /// 零克隆读取已物化的混合 `32³` 叶页共享 `Arc<ChunkData>`；若该区块处于隐式均匀态（含空气）则返回 `None`。
+    #[must_use]
+    pub fn get_chunk_arc(&self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        self.lookup_page_slot([coord.x, coord.y, coord.z])
+            .ok()
+            .map(Arc::clone)
+    }
+
+    /// 读取指定 `32³` 块坐标的共享 `Arc<ChunkData>`：物化混合页直接 `Arc::clone`，均匀单态复用轻量均匀快照。
+    #[must_use]
+    pub fn get_chunk_arc_or_uniform(&self, coord: ChunkCoord) -> Arc<ChunkData> {
+        match self.lookup_page_slot([coord.x, coord.y, coord.z]) {
+            Ok(page) => Arc::clone(page),
+            Err(uni) => uniform_chunk_arc(uni),
+        }
     }
 
     /// 直接读取指定 `32³` 块坐标的不可变 `ChunkData` 快照。
     #[must_use]
     pub fn get_chunk32(&self, coord: ChunkCoord) -> ChunkData {
-        self.get_page_clone([coord.x, coord.y, coord.z])
+        match self.lookup_page_slot([coord.x, coord.y, coord.z]) {
+            Ok(page) => (**page).clone(),
+            Err(uni) => ChunkData::uniform(uni),
+        }
     }
 
     /// 无缓存统一只读单格点查（冷随机跳点推荐直接调用）。
@@ -1416,9 +1556,18 @@ impl VdbVolume {
             while cursor < sorted.len() && sorted[cursor].page_coord == page_coord {
                 cursor += 1;
             }
-            let current_page = fallback_page(page_coord)
-                .cloned()
-                .unwrap_or_else(|| self.get_page_clone(page_coord));
+            let uni_fallback;
+            let current_page: &ChunkData = if let Some(p) = fallback_page(page_coord) {
+                p
+            } else {
+                match self.lookup_page_slot(page_coord) {
+                    Ok(arc) => arc.as_ref(),
+                    Err(uni) => {
+                        uni_fallback = ChunkData::uniform(uni);
+                        &uni_fallback
+                    }
+                }
+            };
             local_batch.clear();
             for e in &sorted[group_start..cursor] {
                 let idx = ChunkIndex::from_coords(e.local[0], e.local[1], e.local[2])
@@ -1434,7 +1583,7 @@ impl VdbVolume {
                 }
             }
             if !local_batch.is_empty() {
-                let updated_page = apply_local_chunk_edits(&current_page, &mut local_batch);
+                let updated_page = apply_local_chunk_edits(current_page, &mut local_batch);
                 staged.push((page_coord, updated_page));
             }
         }
@@ -1446,7 +1595,12 @@ impl VdbVolume {
         let (staged, undo_entries) = self.stage_edits(edits, &mut |_| None);
         if !staged.is_empty() {
             for (page_coord, updated_page) in staged {
-                self.set_page_no_bump(page_coord, updated_page);
+                let write = if let Some(uni) = updated_page.uniform_value() {
+                    PageWrite::Uniform(uni)
+                } else {
+                    PageWrite::MixedOwned(updated_page)
+                };
+                let _ = self.set_page_write_no_bump(page_coord, write);
             }
             self.bump_generation();
         }
@@ -1461,7 +1615,7 @@ impl VdbVolume {
         &mut self,
         edits: &[(WorldVoxel, VoxelSample)],
         mut fallback_page: impl FnMut([i64; 3]) -> Option<&'a ChunkData>,
-    ) -> (EditUndo, Vec<(ChunkCoord, std::sync::Arc<ChunkData>)>) {
+    ) -> (EditUndo, Vec<(ChunkCoord, Arc<ChunkData>)>) {
         let (staged_raw, undo_entries) = self.stage_edits(edits, &mut fallback_page);
         if staged_raw.is_empty() {
             return (
@@ -1472,12 +1626,18 @@ impl VdbVolume {
                 Vec::new(),
             );
         }
-        let staged: Vec<(ChunkCoord, std::sync::Arc<ChunkData>)> = staged_raw
-            .into_iter()
-            .map(|(p, page)| (ChunkCoord::new(p[0], p[1], p[2]), std::sync::Arc::new(page)))
-            .collect();
-        for (coord, page) in &staged {
-            self.set_page_no_bump([coord.x, coord.y, coord.z], (**page).clone());
+        let mut staged = Vec::with_capacity(staged_raw.len());
+        for (page_coord, updated_page) in staged_raw {
+            let coord = ChunkCoord::new(page_coord[0], page_coord[1], page_coord[2]);
+            let shared = if let Some(uni) = updated_page.uniform_value() {
+                let _ = self.set_page_write_no_bump(page_coord, PageWrite::Uniform(uni));
+                uniform_chunk_arc(uni)
+            } else {
+                self.set_page_write_no_bump(page_coord, PageWrite::MixedOwned(updated_page))
+                    .0
+                    .expect("混合页写入必返回共享叶页 Arc")
+            };
+            staged.push((coord, shared));
         }
         self.bump_generation();
         (
@@ -1568,17 +1728,17 @@ impl VdbVolume {
         Ok(staged)
     }
 
-    fn get_page_clone(&self, page_coord: [i64; 3]) -> ChunkData {
+    fn lookup_page_slot(&self, page_coord: [i64; 3]) -> Result<&Arc<ChunkData>, VoxelSample> {
         let super_coord = [
             page_coord[0] >> (2 * VDB_INTERNAL_SHIFT),
             page_coord[1] >> (2 * VDB_INTERNAL_SHIFT),
             page_coord[2] >> (2 * VDB_INTERNAL_SHIFT),
         ];
         let Some(root) = self.roots.get(&super_coord) else {
-            return ChunkData::uniform(VoxelSample::AIR);
+            return Err(VoxelSample::AIR);
         };
         let super_node = match root {
-            RootEntry::Uniform(v) => return ChunkData::uniform(*v),
+            RootEntry::Uniform(v) => return Err(*v),
             RootEntry::Branch(node) => node,
         };
         let mid_slot = slot_4(
@@ -1587,7 +1747,7 @@ impl VdbVolume {
             ((page_coord[2] >> VDB_INTERNAL_SHIFT) & 3) as u8,
         );
         let mid_node = match super_node.get_slot(mid_slot) {
-            SuperSlot::Uniform(v) => return ChunkData::uniform(v),
+            SuperSlot::Uniform(v) => return Err(v),
             SuperSlot::Mid(node) => node,
         };
         let leaf_slot = slot_4(
@@ -1596,12 +1756,24 @@ impl VdbVolume {
             (page_coord[2] & 3) as u8,
         );
         match mid_node.get_slot(leaf_slot) {
-            MidSlot::Uniform(v) => ChunkData::uniform(v),
-            MidSlot::Page(page, _) => page.clone(),
+            MidSlot::Uniform(v) => Err(v),
+            MidSlot::Page(page, _) => Ok(page),
         }
     }
 
-    fn set_page_no_bump(&mut self, page_coord: [i64; 3], page: ChunkData) {
+    fn set_page_write_no_bump(
+        &mut self,
+        page_coord: [i64; 3],
+        page: PageWrite,
+    ) -> (Option<Arc<ChunkData>>, bool) {
+        match (&page, self.lookup_page_slot(page_coord)) {
+            (PageWrite::Uniform(uni), Err(existing)) if *uni == existing => return (None, false),
+            (PageWrite::MixedArc(arc), Ok(existing)) if Arc::ptr_eq(existing, arc) => {
+                return (Some(Arc::clone(existing)), false);
+            }
+            _ => {}
+        }
+
         let super_coord = [
             page_coord[0] >> (2 * VDB_INTERNAL_SHIFT),
             page_coord[1] >> (2 * VDB_INTERNAL_SHIFT),
@@ -1618,14 +1790,6 @@ impl VdbVolume {
             (page_coord[2] & 3) as u8,
         );
         let emissive = &self.emissive;
-
-        if let Some(uni) = page.uniform_value() {
-            match self.roots.get(&super_coord) {
-                None if uni == VoxelSample::AIR => return,
-                Some(RootEntry::Uniform(existing)) if *existing == uni => return,
-                _ => {}
-            }
-        }
 
         let root_entry = self
             .roots
@@ -1644,30 +1808,45 @@ impl VdbVolume {
         };
 
         let super_mut = Arc::make_mut(super_arc);
-        let mut mid_arc = match super_mut.get_slot(mid_slot) {
-            SuperSlot::Uniform(v) => {
-                if page.uniform_value() == Some(v) {
-                    return;
+        let stored_arc = if let Some(mid_arc) = super_mut.get_mid_arc_mut(mid_slot) {
+            let (mid_folded, stored_arc) =
+                Arc::make_mut(mid_arc).set_slot_write(leaf_slot, page, emissive);
+            if let Some(uni) = mid_folded {
+                let super_folded = super_mut.set_mid_slot(mid_slot, Err(uni), emissive);
+                if let Some(root_uni) = super_folded {
+                    if root_uni == VoxelSample::AIR {
+                        self.roots.remove(&super_coord);
+                    } else {
+                        self.roots.insert(super_coord, RootEntry::Uniform(root_uni));
+                    }
                 }
-                Arc::new(MidNode::uniform(v, emissive))
-            }
-            SuperSlot::Mid(existing) => Arc::clone(existing),
-        };
-
-        let mid_folded = Arc::make_mut(&mut mid_arc).set_slot(leaf_slot, page, emissive);
-        let replacement = match mid_folded {
-            Some(uni) => Err(uni),
-            None => Ok(mid_arc),
-        };
-        let super_folded = super_mut.set_mid_slot(mid_slot, replacement, emissive);
-
-        if let Some(uni) = super_folded {
-            if uni == VoxelSample::AIR {
-                self.roots.remove(&super_coord);
             } else {
-                self.roots.insert(super_coord, RootEntry::Uniform(uni));
+                super_mut.recompute_summary(emissive);
             }
-        }
+            stored_arc
+        } else {
+            let bg = match super_mut.get_slot(mid_slot) {
+                SuperSlot::Uniform(v) => v,
+                SuperSlot::Mid(_) => unreachable!(),
+            };
+            let mut mid_arc = Arc::new(MidNode::uniform(bg, emissive));
+            let (mid_folded, stored_arc) =
+                Arc::make_mut(&mut mid_arc).set_slot_write(leaf_slot, page, emissive);
+            let replacement = match mid_folded {
+                Some(uni) => Err(uni),
+                None => Ok(mid_arc),
+            };
+            let super_folded = super_mut.set_mid_slot(mid_slot, replacement, emissive);
+            if let Some(root_uni) = super_folded {
+                if root_uni == VoxelSample::AIR {
+                    self.roots.remove(&super_coord);
+                } else {
+                    self.roots.insert(super_coord, RootEntry::Uniform(root_uni));
+                }
+            }
+            stored_arc
+        };
+        (stored_arc, true)
     }
 }
 
@@ -1686,7 +1865,7 @@ enum CachedMid {
 #[derive(Debug, Clone)]
 enum CachedLeaf {
     Uniform(VoxelSample),
-    Page(ChunkData),
+    Page(Arc<ChunkData>),
 }
 
 /// OpenVDB `ValueAccessor` 风格调用方/线程局部路径缓存访问器。
@@ -1843,7 +2022,7 @@ impl PathAccessor {
             CachedMid::Uniform(v) => CachedLeaf::Uniform(*v),
             CachedMid::Node(mid) => match mid.get_slot(leaf_slot) {
                 MidSlot::Uniform(v) => CachedLeaf::Uniform(v),
-                MidSlot::Page(page, _) => CachedLeaf::Page(page.clone()),
+                MidSlot::Page(page, _) => CachedLeaf::Page(Arc::clone(page)),
             },
         });
     }
@@ -2674,5 +2853,143 @@ mod tests {
             m_after_undo.total_bytes(),
             m_after_undo.emissive_rules_bytes + m_after_undo.directory_bytes()
         );
+    }
+
+    #[test]
+    fn set_chunk_arc_and_get_chunk_arc_share_pointer_and_fold_uniform() {
+        let block_a = VoxelSample {
+            natural: NaturalSample::AIR,
+            block: BlockId(3),
+            liquid: LiquidId(0),
+        };
+        let solid_stone = VoxelSample {
+            natural: NaturalSample::saturated(NaturalId(2)),
+            block: BlockId(0),
+            liquid: LiquidId(0),
+        };
+        let mixed = Arc::new(ChunkData::from_fn(|idx| {
+            let [x, y, z] = idx.coords();
+            if x == 1 && y == 2 && z == 3 {
+                block_a
+            } else {
+                VoxelSample::AIR
+            }
+        }));
+
+        let mut vol = VdbVolume::new(EmissiveRules::NONE);
+        let c0 = ChunkCoord::new(0, 0, 0);
+        let c1 = ChunkCoord::new(1, 0, 0);
+
+        // 1. 混合页通过 set_chunk_arc 零值克隆存入，get_chunk_arc 返回完全同一 Arc。
+        vol.set_chunk_arc(c0, Arc::clone(&mixed));
+        let got0 = vol.get_chunk_arc(c0).expect("已物化混合页必须返回 Some");
+        assert!(Arc::ptr_eq(&got0, &mixed));
+        let gen_before_noop = vol.generation();
+        vol.set_chunk_arc(c0, Arc::clone(&mixed));
+        assert_eq!(
+            vol.generation(),
+            gen_before_noop,
+            "重复写入同一 Arc 应 O(1) 短路且不推进代次"
+        );
+
+        // 2. 相同 Arc 放入第二个坐标时 memory_breakdown 仅计一次堆载荷，不重复累加。
+        let mem_one = vol.memory_breakdown();
+        vol.set_chunk_arc(c1, Arc::clone(&mixed));
+        let mem_two = vol.memory_breakdown();
+        assert_eq!(mem_two.mixed_pages, 2);
+        assert_eq!(mem_two.page_header_bytes, mem_one.page_header_bytes);
+        assert_eq!(mem_two.brick_payload_bytes, mem_one.brick_payload_bytes);
+
+        // 3. 均匀块通过 set_chunk_arc 写入时自动折叠并释放混合页。
+        vol.set_chunk_arc(c0, Arc::new(ChunkData::uniform(solid_stone)));
+        assert!(vol.get_chunk_arc(c0).is_none());
+        assert_eq!(
+            vol.get_chunk_arc_or_uniform(c0).uniform_value(),
+            Some(solid_stone)
+        );
+        assert_eq!(
+            vol.query_region_summary([0, 0, 0], 32).state,
+            RegionState::Solid(solid_stone)
+        );
+        assert_eq!(vol.memory_breakdown().mixed_pages, 1);
+
+        vol.set_chunk_arc(c0, Arc::new(ChunkData::uniform(VoxelSample::AIR)));
+        vol.set_chunk_arc(c1, Arc::new(ChunkData::uniform(VoxelSample::AIR)));
+        assert!(vol.get_chunk_arc(c0).is_none());
+        assert!(vol.get_chunk_arc(c1).is_none());
+        assert_eq!(vol.memory_breakdown().mixed_pages, 0);
+        assert_eq!(vol.memory_breakdown().super_nodes, 0);
+    }
+
+    #[test]
+    fn cow_write_and_undo_preserve_external_snapshot_and_reuse_unique_arc() {
+        let block_a = VoxelSample {
+            natural: NaturalSample::AIR,
+            block: BlockId(4),
+            liquid: LiquidId(0),
+        };
+        let block_b = VoxelSample {
+            natural: NaturalSample::AIR,
+            block: BlockId(5),
+            liquid: LiquidId(0),
+        };
+        let cc = ChunkCoord::new(0, 0, 0);
+        let p0 = WorldVoxel::new(2, 3, 4);
+        let p1 = WorldVoxel::new(5, 6, 7);
+        let idx0 = ChunkIndex::from_coords(2, 3, 4).unwrap();
+        let idx1 = ChunkIndex::from_coords(5, 6, 7).unwrap();
+
+        let mut vol = VdbVolume::new(EmissiveRules::NONE);
+        let _u0 = vol.commit_edits(&[(p0, block_a)]);
+
+        // 1. 无外部持有者（strong_count == 1）时，写入与撤销通过 Arc::make_mut 原地复用同一 Arc。
+        let unique_ptr = {
+            let arc = vol.get_chunk_arc(cc).unwrap();
+            assert_eq!(Arc::strong_count(&arc), 2); // arc + vol
+            Arc::as_ptr(&arc)
+        };
+        let u_inplace = vol.commit_edits(&[(p1, block_b)]);
+        {
+            let after = vol.get_chunk_arc(cc).unwrap();
+            assert_eq!(Arc::as_ptr(&after), unique_ptr);
+            assert_eq!(after.get(idx1), block_b);
+        }
+        vol.apply_undo(u_inplace).unwrap();
+        {
+            let after_undo = vol.get_chunk_arc(cc).unwrap();
+            assert_eq!(Arc::as_ptr(&after_undo), unique_ptr);
+            assert_eq!(after_undo.get(idx1), VoxelSample::AIR);
+        }
+
+        // 2. 外部持有快照时，commit_edits / commit_edits_with_fallback / apply_undo 必须 COW 隔离，绝不污染旧快照。
+        let snap_before_edit = vol.get_chunk_arc(cc).unwrap();
+        assert_eq!(snap_before_edit.get(idx0), block_a);
+        assert_eq!(snap_before_edit.get(idx1), VoxelSample::AIR);
+
+        let (u_cow, staged) = vol.commit_edits_with_fallback(&[(p1, block_b)], |_| None);
+        assert_eq!(staged.len(), 1);
+        let live_after_edit = vol.get_chunk_arc(cc).unwrap();
+        assert!(Arc::ptr_eq(&staged[0].1, &live_after_edit));
+        assert!(!Arc::ptr_eq(&snap_before_edit, &live_after_edit));
+        assert_eq!(snap_before_edit.get(idx1), VoxelSample::AIR);
+        assert_eq!(live_after_edit.get(idx1), block_b);
+
+        let snap_before_undo = Arc::clone(&live_after_edit);
+        let undo_staged = vol
+            .apply_undo_with_fallback(u_cow, |_| None)
+            .expect("无冲突 COW 撤销必须成功");
+        assert_eq!(undo_staged.len(), 1);
+        let live_after_undo = vol.get_chunk_arc(cc).unwrap();
+        assert!(Arc::ptr_eq(&undo_staged[0].1, &live_after_undo));
+        assert!(!Arc::ptr_eq(&snap_before_undo, &live_after_undo));
+        assert_eq!(snap_before_undo.get(idx1), block_b);
+        assert_eq!(live_after_undo.get(idx1), VoxelSample::AIR);
+
+        // 3. 折叠回全空后旧快照仍保持不可变完整。
+        let snap_before_fold = Arc::clone(&live_after_undo);
+        let _ = vol.commit_edits(&[(p0, VoxelSample::AIR)]);
+        assert!(vol.get_chunk_arc(cc).is_none());
+        assert_eq!(vol.memory_breakdown().mixed_pages, 0);
+        assert_eq!(snap_before_fold.get(idx0), block_a);
     }
 }

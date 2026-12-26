@@ -44,7 +44,7 @@ impl WorldStreamer {
 
                 // 防止在途旧基线生成结果覆写已在 VDB 权威目录生效的写入或撤销。
                 let (auth_data, vdb_override) = if self.residency.vdb_contains(coord) {
-                    (Arc::new(self.residency.vdb_get_chunk32(coord)), true)
+                    (self.residency.vdb_get_chunk_arc_or_uniform(coord), true)
                 } else {
                     (data, false)
                 };
@@ -311,7 +311,7 @@ impl WorldStreamer {
             if self.residency.vdb_contains(coord) {
                 self.scheduling.clear_priority_gen(coord);
                 if need_visual {
-                    let data = Arc::new(self.residency.vdb_get_chunk32(coord));
+                    let data = self.residency.vdb_get_chunk_arc_or_uniform(coord);
                     let summary = ChunkLightSummary::extract(&data, &self.content);
                     self.install_loaded_l0_chunk(coord, data, summary);
                 } else {

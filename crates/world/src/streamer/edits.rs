@@ -85,6 +85,35 @@ impl WorldStreamer {
         }))
     }
 
+    fn sample_chunk_arc(&self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        if let Some(chunk) = self.residency.chunk(coord) {
+            return Some(Arc::clone(chunk));
+        }
+        if self.residency.vdb_contains(coord) {
+            return Some(self.residency.vdb_get_chunk_arc_or_uniform(coord));
+        }
+        if let Some(supply) = self.residency.get_supply_chunk(coord) {
+            return Some(Arc::clone(supply));
+        }
+        if let Some(storage) = self.residency.storage_ref()
+            && let Ok(Some(chunk)) = storage.load_chunk(coord)
+        {
+            return Some(chunk);
+        }
+        let generated = GEN_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                self.generator.generate_chunk_with(coord, &mut scratch)
+            } else {
+                self.generator.generate_chunk(coord)
+            }
+        });
+        if let Some(uni) = generated.uniform_value() {
+            Some(self.residency.uniform_chunk_arc(uni))
+        } else {
+            Some(Arc::new(generated))
+        }
+    }
+
     /// 权威只读批量采样轴对齐体素盒 `[min_voxel, min_voxel + dims)`（Z 主序写入 `out`）。
     ///
     /// 若盒内任意重叠区块处于不可读故障态则返回 `false` 并清空 `out`。
@@ -143,7 +172,7 @@ impl WorldStreamer {
             for cy in cmin.y..=cmax.y {
                 for cx in cmin.x..=cmax.x {
                     let cc = ChunkCoord::new(cx, cy, cz);
-                    let Some(chunk) = self.sample_chunk(cc) else {
+                    let Some(chunk) = self.sample_chunk_arc(cc) else {
                         out.clear();
                         return false;
                     };
@@ -529,7 +558,7 @@ impl WorldStreamer {
             return Some(Arc::clone(chunk));
         }
         if self.residency.vdb_contains(coord) {
-            return Some(Arc::new(self.residency.vdb_get_chunk32(coord)));
+            return Some(self.residency.vdb_get_chunk_arc_or_uniform(coord));
         }
         if let Some(supply) = self.residency.get_supply_chunk(coord) {
             return Some(Arc::clone(supply));
@@ -547,7 +576,7 @@ impl WorldStreamer {
             return false;
         }
         let data = if self.residency.vdb_contains(coord) {
-            Arc::new(self.residency.vdb_get_chunk32(coord))
+            self.residency.vdb_get_chunk_arc_or_uniform(coord)
         } else if let Some(supply) = self.residency.take_supply_chunk(coord) {
             supply
         } else {
@@ -591,7 +620,7 @@ impl WorldStreamer {
             self.scheduling.remove_in_flight_gen(*coord);
             self.residency.remove_supply_chunk(*coord);
             if write_to_vdb {
-                self.residency.vdb_write_chunk32(*coord, (**chunk).clone());
+                self.residency.vdb_set_chunk_arc(*coord, Arc::clone(chunk));
             }
             self.sync_resident_chunk_from_vdb(*coord, Arc::clone(chunk));
             self.wake_waiting_l0_meshes_for_data(*coord);

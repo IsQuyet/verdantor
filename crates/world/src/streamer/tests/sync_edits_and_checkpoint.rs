@@ -124,7 +124,7 @@ fn in_flight_gen_never_overwrites_vdb_edit_or_undo() {
     streamer
         .scheduling
         .insert_in_flight_gen(target_cc, stale_ticket);
-    let stale_edited = Arc::new(streamer.residency.vdb_get_chunk32(target_cc));
+    let stale_edited = streamer.residency.vdb_get_chunk_arc_or_uniform(target_cc);
     let stale_summary = ChunkLightSummary::extract(&stale_edited, &streamer.content);
     let _ = streamer.done_tx.send(WorkerDone::Gen {
         coord: target_cc,
@@ -718,4 +718,100 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
             .is_empty()
     );
     reopened5.close().unwrap();
+}
+
+#[test]
+fn vdb_and_resident_chunks_share_arc_across_insert_sculpt_and_undo_with_cow_isolation() {
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = content.block_id_by_name("core:brick").unwrap();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let mut streamer =
+        WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
+
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let _ = wait_idle(&mut streamer);
+
+    // 1. 选取一个已加载混合地形块，验证 insert_chunk 后 chunks 与 VdbVolume 共享同一 Arc<ChunkData>。
+    let mixed_cc = streamer
+        .chunks()
+        .iter()
+        .find_map(|(&coord, chunk)| chunk.uniform_value().is_none().then_some(coord))
+        .expect("默认地形近地面必存在混合 L0 块");
+    let resident_init = Arc::clone(streamer.chunk(mixed_cc).unwrap());
+    let vdb_init = streamer
+        .vdb()
+        .get_chunk_arc(mixed_cc)
+        .expect("混合驻留块必须在 VdbVolume 中物化为共享叶页");
+    assert!(Arc::ptr_eq(&resident_init, &vdb_init));
+
+    // 验证 WorldStats 内存统计口径与 chunks 一致，不双倍计入。
+    let stats_init = streamer.stats();
+    assert_eq!(
+        stats_init.uniform_chunks + stats_init.mixed_chunks,
+        stats_init.loaded_chunks
+    );
+    let expected_bytes_init: usize = streamer
+        .chunks()
+        .values()
+        .map(|c| c.memory_usage().total_bytes())
+        .sum();
+    assert_eq!(stats_init.total_chunk_bytes, expected_bytes_init);
+
+    // 2. 外部并发读/构网快照持有 resident_init 时执行球形雕刻，必须 COW 隔离且编辑后继续共享新 Arc。
+    let [ox, oy, oz] = mixed_cc.origin_voxel().unwrap();
+    let sculpt_center_m = [
+        (ox as f32 + 16.0) * 0.5,
+        (oy as f32 + 16.0) * 0.5,
+        (oz as f32 + 16.0) * 0.5,
+    ];
+    let rock = generator.palette().rock;
+    let sculpt_out = streamer.edit_natural_sphere(sculpt_center_m, 2.0, -255, rock);
+    assert!(sculpt_out.modified_voxels > 0);
+
+    let resident_after_sculpt = Arc::clone(streamer.chunk(mixed_cc).unwrap());
+    let vdb_after_sculpt = streamer.vdb().get_chunk_arc(mixed_cc).unwrap();
+    assert!(Arc::ptr_eq(&resident_after_sculpt, &vdb_after_sculpt));
+    assert!(!Arc::ptr_eq(&resident_init, &resident_after_sculpt));
+
+    // 3. VDB 原子提交编辑与撤销：chunks 与 vdb 始终共享同一 Arc，且不污染旧快照。
+    let v = WorldVoxel::new(ox + 3, oy + 18, oz + 3);
+    let lp = LocalPos::from_world_voxel(v.x, v.y, v.z);
+    let old_sample = resident_after_sculpt.get(lp.index());
+    let new_sample = VoxelSample {
+        block: brick,
+        ..VoxelSample::AIR
+    };
+    let (_, undo) = streamer
+        .commit_vdb_edits(&[(v, new_sample)])
+        .expect("VDB 编辑必须成功");
+    let resident_after_vdb_edit = Arc::clone(streamer.chunk(mixed_cc).unwrap());
+    let vdb_after_vdb_edit = streamer.vdb().get_chunk_arc(mixed_cc).unwrap();
+    assert!(Arc::ptr_eq(&resident_after_vdb_edit, &vdb_after_vdb_edit));
+    assert!(!Arc::ptr_eq(
+        &resident_after_sculpt,
+        &resident_after_vdb_edit
+    ));
+    assert_eq!(resident_after_sculpt.get(lp.index()), old_sample);
+    assert_eq!(resident_after_vdb_edit.get(lp.index()), new_sample);
+
+    let snap_before_undo = Arc::clone(&resident_after_vdb_edit);
+    let _ = streamer.apply_vdb_undo(undo).expect("VDB 撤销必须成功");
+    let resident_after_undo = Arc::clone(streamer.chunk(mixed_cc).unwrap());
+    let vdb_after_undo = streamer.vdb().get_chunk_arc(mixed_cc).unwrap();
+    assert!(Arc::ptr_eq(&resident_after_undo, &vdb_after_undo));
+    assert!(!Arc::ptr_eq(&snap_before_undo, &resident_after_undo));
+    assert_eq!(snap_before_undo.get(lp.index()), new_sample);
+    assert_eq!(resident_after_undo.get(lp.index()), old_sample);
+
+    let stats_final = streamer.stats();
+    assert_eq!(
+        stats_final.uniform_chunks + stats_final.mixed_chunks,
+        stats_final.loaded_chunks
+    );
+    let expected_bytes_final: usize = streamer
+        .chunks()
+        .values()
+        .map(|c| c.memory_usage().total_bytes())
+        .sum();
+    assert_eq!(stats_final.total_chunk_bytes, expected_bytes_final);
 }
