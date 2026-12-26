@@ -10,7 +10,7 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::prelude::*;
 use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
-use bevy::window::PrimaryWindow;
+use bevy::window::{Ime, PrimaryWindow};
 use voxel::ChunkCoord;
 use world::{
     ContentRegistry, MAX_WORLD_DISPLAY_NAME_CHARS, PlayMode, WorldHealth, WorldStorage,
@@ -74,11 +74,18 @@ fn redb_file_fingerprint(world_dir: &Path) -> Option<(u64, Option<SystemTime>)> 
     (meta.is_file() && meta.len() > 0).then(|| (meta.len(), meta.modified().ok()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingDelete {
+    pub(crate) dir_name: String,
+    pub(crate) display_name: String,
+    pub(crate) health: WorldHealth,
+}
+
 #[derive(Resource)]
 pub(crate) struct TitleState {
     pub(crate) worlds: Vec<WorldSummary>,
     pub(crate) page_index: usize,
-    pub(crate) pending_delete: Option<String>,
+    pub(crate) pending_delete: Option<PendingDelete>,
     pub(crate) focused_field: InputField,
     pub(crate) name_input: String,
     pub(crate) seed_input: String,
@@ -124,11 +131,43 @@ impl TitleState {
             summary.health = WorldHealth::Faulted {
                 reason: recorded.reason,
             };
+            summary.display_name = summary.dir_name.clone();
         }
 
         self.worlds = worlds;
         let max_page = self.total_pages().saturating_sub(1);
         self.page_index = self.page_index.min(max_page);
+    }
+
+    fn verify_pending_delete_matches_disk(
+        &self,
+        saves_root: &Path,
+        pending: &PendingDelete,
+    ) -> bool {
+        let target_dir = saves_root.join(&pending.dir_name);
+        let mut current_health = inspect_world_health(&target_dir);
+        let mut current_display_name = match &current_health {
+            Some(WorldHealth::Healthy { .. }) => WorldStorage::read_meta(&target_dir)
+                .ok()
+                .map(|m| m.display_name)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| pending.dir_name.clone()),
+            _ => pending.dir_name.clone(),
+        };
+        if let Some(recorded) = self.confirmed_db_faults.get(&target_dir)
+            && redb_file_fingerprint(&target_dir) == Some(recorded.redb_fingerprint)
+            && matches!(
+                current_health,
+                Some(WorldHealth::Healthy { .. } | WorldHealth::Recoverable { .. })
+            )
+        {
+            current_health = Some(WorldHealth::Faulted {
+                reason: recorded.reason.clone(),
+            });
+            current_display_name = pending.dir_name.clone();
+        }
+        current_health.as_ref() == Some(&pending.health)
+            && current_display_name == pending.display_name
     }
 
     fn record_open_failure(&mut self, world_dir: &Path, confirmed_db_fault: Option<String>) {
@@ -227,6 +266,9 @@ pub struct TitlePlugin;
 
 impl Plugin for TitlePlugin {
     fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<Messages<Ime>>() {
+            app.add_message::<Ime>();
+        }
         app.init_resource::<TitleAvailable>()
             .init_resource::<PauseSaveError>()
             .init_resource::<BaseContentRegistry>();
@@ -812,6 +854,7 @@ struct TitleUiNodes<'w, 's> {
 fn drive_title_screen(
     keys: Res<ButtonInput<KeyCode>>,
     mut key_events: MessageReader<KeyboardInput>,
+    mut ime_events: MessageReader<Ime>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut unload_events: MessageReader<UnloadToTitle>,
     mut menu: ResMut<PauseMenuState>,
@@ -824,6 +867,7 @@ fn drive_title_screen(
 ) {
     if !lifecycle.cam_state.interactive {
         key_events.clear();
+        ime_events.clear();
         unload_events.clear();
         return;
     }
@@ -853,6 +897,12 @@ fn drive_title_screen(
     );
     if !show_title {
         key_events.clear();
+        ime_events.clear();
+        if let Ok(mut win) = lifecycle.primary.single_mut()
+            && win.ime_enabled
+        {
+            win.ime_enabled = false;
+        }
         sync_title_ui(&menu, &title, false, false, &mut last_route_key, &mut ui);
         return;
     }
@@ -861,10 +911,12 @@ fn drive_title_screen(
         if current_page == Some(UiPage::TitleNewWorld) {
             if menu.nav.input_consumed_this_frame {
                 key_events.clear();
+                ime_events.clear();
             } else {
                 handle_new_world_keys(
                     &keys,
                     &mut key_events,
+                    &mut ime_events,
                     &mut title,
                     &mut menu,
                     &mut lifecycle,
@@ -873,6 +925,7 @@ fn drive_title_screen(
             }
         } else {
             key_events.clear();
+            ime_events.clear();
             if !menu.nav.input_consumed_this_frame
                 && keys.just_pressed(KeyCode::Escape)
                 && title.pending_delete.is_some()
@@ -907,6 +960,7 @@ fn drive_title_screen(
         }
     } else {
         key_events.clear();
+        ime_events.clear();
     }
 
     let now_page = menu.active_page();
@@ -914,6 +968,15 @@ fn drive_title_screen(
         title.error = None;
     }
     *prev_page = now_page;
+
+    let want_ime = now_page == Some(UiPage::TitleNewWorld)
+        && title.focused_field == InputField::Name
+        && !menu.window_unfocused;
+    if let Ok(mut win) = lifecycle.primary.single_mut()
+        && win.ime_enabled != want_ime
+    {
+        win.ime_enabled = want_ime;
+    }
 
     let now_visible = matches!(now_page, Some(UiPage::TitleMain | UiPage::TitleNewWorld));
     let visual_left_held = left_held && !menu.nav.await_left_release;
@@ -930,6 +993,7 @@ fn drive_title_screen(
 fn handle_new_world_keys(
     keys: &ButtonInput<KeyCode>,
     key_events: &mut MessageReader<KeyboardInput>,
+    ime_events: &mut MessageReader<Ime>,
     title: &mut TitleState,
     menu: &mut PauseMenuState,
     lifecycle: &mut WorldLifecycleParams,
@@ -983,6 +1047,17 @@ fn handle_new_world_keys(
                 _ => {}
             }
         }
+    }
+
+    if !cancel && !submit {
+        for ev in ime_events.read() {
+            if let Ime::Commit { value, .. } = ev {
+                push_field_text(title.focused_field, title.active_input_mut(), value);
+                title.error = None;
+            }
+        }
+    } else {
+        ime_events.clear();
     }
 
     if cancel {
@@ -1113,7 +1188,11 @@ fn apply_title_action(
         }
         TitleAction::DeleteRow(row) => {
             if let Some(summary) = title.row_world(row) {
-                title.pending_delete = Some(summary.dir_name.clone());
+                title.pending_delete = Some(PendingDelete {
+                    dir_name: summary.dir_name.clone(),
+                    display_name: summary.display_name.clone(),
+                    health: summary.health.clone(),
+                });
                 title.error = None;
             }
         }
@@ -1127,14 +1206,23 @@ fn apply_title_action(
             title.pending_delete = None;
         }
         TitleAction::ConfirmDelete => {
-            if let Some(dir_name) = title.pending_delete.take() {
-                match delete_world_dir(&lifecycle.data_paths.saves_dir(), &dir_name) {
-                    Ok(()) => {
-                        title.error = None;
-                        title.refresh_worlds(&lifecycle.data_paths.saves_dir());
-                    }
-                    Err(err) => {
-                        title.error = Some(err);
+            if let Some(pending) = title.pending_delete.take() {
+                let saves_dir = lifecycle.data_paths.saves_dir();
+                if !title.verify_pending_delete_matches_disk(&saves_dir, &pending) {
+                    title.refresh_worlds(&saves_dir);
+                    title.error = Some(format!(
+                        "World '{}' changed on disk; delete cancelled. Please confirm again.",
+                        sanitize_ascii_display(&pending.display_name),
+                    ));
+                } else {
+                    match delete_world_dir(&saves_dir, &pending.dir_name) {
+                        Ok(()) => {
+                            title.error = None;
+                            title.refresh_worlds(&saves_dir);
+                        }
+                        Err(err) => {
+                            title.error = Some(err);
+                        }
                     }
                 }
             }
@@ -1267,14 +1355,10 @@ fn load_world(
 
     lifecycle.sync.last_focus = None;
     lifecycle.sync.last_lod_max = None;
-    let world_name = if !meta.display_name.trim().is_empty() {
-        Some(sanitize_ascii_display(&meta.display_name))
-    } else {
-        world_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(sanitize_ascii_display)
-    };
+    let world_name = world_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToOwned::to_owned);
     lifecycle.sync.set_active_world(world_name, meta.seed);
     lifecycle
         .streamer_host
@@ -1454,14 +1538,11 @@ fn sync_title_ui(
     }
 
     if show_title {
-        let mut display_name_counts: HashMap<&str, usize> = HashMap::new();
-        if active_page == Some(UiPage::TitleMain) {
-            for w in &title.worlds {
-                *display_name_counts
-                    .entry(w.display_name.as_str())
-                    .or_insert(0) += 1;
-            }
-        }
+        let row_labels = if active_page == Some(UiPage::TitleMain) {
+            build_row_display_labels(&title.worlds)
+        } else {
+            HashMap::new()
+        };
         for (slot, mut text, mut color) in &mut ui.texts {
             match *slot {
                 TitleTextSlot::Subtitle => {
@@ -1474,7 +1555,9 @@ fn sync_title_ui(
                 }
                 TitleTextSlot::RowName(idx) => {
                     if let Some(w) = title.row_world(idx) {
-                        let clean_name = format_world_display_label(w, &display_name_counts);
+                        let clean_name = row_labels
+                            .get(&w.dir_name)
+                            .map_or_else(|| sanitize_ascii_display(&w.dir_name), String::clone);
                         match &w.health {
                             WorldHealth::Healthy { .. } => {
                                 set_text(&mut text, &clean_name);
@@ -1529,15 +1612,11 @@ fn sync_title_ui(
                     set_text(&mut text, &info);
                 }
                 TitleTextSlot::DeletePrompt => {
-                    if let Some(ref dir_name) = title.pending_delete {
-                        let clean_name = title
-                            .worlds
-                            .iter()
-                            .find(|w| w.dir_name == *dir_name)
-                            .map_or_else(
-                                || sanitize_ascii_display(dir_name),
-                                |w| format_world_display_label(w, &display_name_counts),
-                            );
+                    if let Some(ref pending) = title.pending_delete {
+                        let clean_name = row_labels.get(&pending.dir_name).map_or_else(
+                            || sanitize_ascii_display(&pending.display_name),
+                            String::clone,
+                        );
                         set_text(&mut text, &format!("Delete \"{clean_name}\"?"));
                     }
                 }
@@ -1647,14 +1726,60 @@ fn sync_title_ui(
     }
 }
 
-fn format_world_display_label(w: &WorldSummary, counts: &HashMap<&str, usize>) -> String {
-    let is_dup = counts.get(w.display_name.as_str()).copied().unwrap_or(0) > 1;
-    let raw = if is_dup {
-        format!("{} [{}]", w.display_name, w.dir_name)
-    } else {
-        w.display_name.clone()
-    };
-    sanitize_ascii_display(&raw)
+fn build_row_display_labels(worlds: &[WorldSummary]) -> HashMap<String, String> {
+    let mut labels: Vec<String> = worlds
+        .iter()
+        .map(|w| {
+            let source = match &w.health {
+                WorldHealth::Healthy { .. } => w.display_name.as_str(),
+                WorldHealth::Recoverable { .. } | WorldHealth::Faulted { .. } => {
+                    w.dir_name.as_str()
+                }
+            };
+            sanitize_ascii_display(source)
+        })
+        .collect();
+
+    let mut has_dir_suffix = vec![false; worlds.len()];
+    loop {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for label in &labels {
+            *counts.entry(label.as_str()).or_insert(0) += 1;
+        }
+        let dup_indices: Vec<usize> = labels
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| counts.get(label.as_str()).copied().unwrap_or(0) > 1)
+            .map(|(i, _)| i)
+            .collect();
+        if dup_indices.is_empty() {
+            break;
+        }
+        let mut progressed = false;
+        for &i in &dup_indices {
+            if !has_dir_suffix[i] {
+                labels[i] = format!(
+                    "{} [{}]",
+                    labels[i],
+                    sanitize_ascii_display(&worlds[i].dir_name)
+                );
+                has_dir_suffix[i] = true;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            for (ord, i) in dup_indices.into_iter().enumerate() {
+                labels[i] = format!("{} #{}", labels[i], ord + 1);
+            }
+            break;
+        }
+    }
+
+    worlds
+        .iter()
+        .zip(labels)
+        .map(|(w, label)| (w.dir_name.clone(), label))
+        .collect()
 }
 
 fn sanitize_ascii_display(raw: &str) -> String {
@@ -2322,7 +2447,8 @@ mod tests {
             app.world()
                 .resource::<TitleState>()
                 .pending_delete
-                .as_deref(),
+                .as_ref()
+                .map(|p| p.dir_name.as_str()),
             Some("world-2")
         );
         click_title(&mut app, TitleAction::CancelDelete);
@@ -2503,7 +2629,8 @@ mod tests {
             app.world()
                 .resource::<TitleState>()
                 .pending_delete
-                .as_deref(),
+                .as_ref()
+                .map(|p| p.dir_name.as_str()),
             Some("orphan-log")
         );
         click_title(&mut app, TitleAction::ConfirmDelete);
@@ -4298,6 +4425,206 @@ mod tests {
         click_title(&mut app, TitleAction::DeleteRow(0));
         click_title(&mut app, TitleAction::ConfirmDelete);
         assert!(!v1_dir.exists());
+        assert!(app.world().resource::<TitleState>().worlds.is_empty());
+    }
+
+    #[test]
+    fn title_ui_ime_commit_inputs_chinese_toggles_ime_and_keeps_lossless_diag_dir_name() {
+        let guard = TempSavesGuard::new("ime_commit_ui");
+        let (mut app, window) = setup_title_test_app(guard.0.clone());
+
+        assert!(!app.world().get::<Window>(window).unwrap().ime_enabled);
+        click_title(&mut app, TitleAction::OpenNewWorld);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().active_page(),
+            Some(UiPage::TitleNewWorld)
+        );
+        assert!(app.world().get::<Window>(window).unwrap().ime_enabled);
+
+        // 切到 Seed 输入框时关闭 IME，切回 Name 输入框时恢复启用。
+        click_title(&mut app, TitleAction::FocusField(InputField::Seed));
+        assert!(!app.world().get::<Window>(window).unwrap().ime_enabled);
+        click_title(&mut app, TitleAction::FocusField(InputField::Name));
+        assert!(app.world().get::<Window>(window).unwrap().ime_enabled);
+
+        // 清空默认 world-1 后通过真实的 Bevy Ime::Commit 事件提交中文名称。
+        app.world_mut()
+            .resource_mut::<TitleState>()
+            .name_input
+            .clear();
+        app.world_mut().write_message(Ime::Commit {
+            window,
+            value: "我的世界".to_owned(),
+        });
+        app.update();
+        assert_eq!(app.world().resource::<TitleState>().name_input, "我的世界");
+
+        click_title(&mut app, TitleAction::CreateAndPlay);
+        assert_eq!(
+            app.world().resource::<PauseMenuState>().mode,
+            GameMode::Playing
+        );
+        assert!(!app.world().get::<Window>(window).unwrap().ime_enabled);
+
+        // 诊断上下文持有无损磁盘目录名 "world"，绝不传入有损 "????"。
+        assert_eq!(
+            app.world().resource::<WorldSyncState>().active_world_name(),
+            Some("world")
+        );
+        let storage = app
+            .world()
+            .non_send::<StreamerHost>()
+            .streamer
+            .as_ref()
+            .and_then(|s| s.storage())
+            .expect("active storage");
+        assert_eq!(storage.meta().display_name, "我的世界");
+    }
+
+    #[test]
+    fn title_ui_disambiguates_colliding_visible_labels_and_resets_faulted_display_name() {
+        let guard = TempSavesGuard::new("visible_collision_and_fault_reset");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+
+        // 1. 两个不同中文显示名经 ASCII 映射后同为 "????"，必须附带 [<dir_name>] 消除碰撞；
+        //    同时覆盖本身含 "[...]" 后缀的显示名碰撞。
+        let dir_cn_a = world::create_world_dir(&guard.0, "世界甲", 11, &base_reg).unwrap();
+        let dir_cn_b = world::create_world_dir(&guard.0, "世界乙", 22, &base_reg).unwrap();
+        let dir_bracket_x = world::create_world_dir(&guard.0, "Alpha", 33, &base_reg).unwrap();
+        let dir_bracket_y = world::create_world_dir(&guard.0, "Alpha", 44, &base_reg).unwrap();
+        let dir_literal =
+            world::create_world_dir(&guard.0, "Alpha [Alpha]", 55, &base_reg).unwrap();
+
+        assert_eq!(dir_cn_a.file_name().and_then(|n| n.to_str()), Some("world"));
+        assert_eq!(
+            dir_cn_b.file_name().and_then(|n| n.to_str()),
+            Some("world-2")
+        );
+        assert_eq!(
+            dir_bracket_x.file_name().and_then(|n| n.to_str()),
+            Some("Alpha")
+        );
+        assert_eq!(
+            dir_bracket_y.file_name().and_then(|n| n.to_str()),
+            Some("Alpha-2")
+        );
+        assert_eq!(
+            dir_literal.file_name().and_then(|n| n.to_str()),
+            Some("Alpha-Alpha")
+        );
+
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+        {
+            let world = app.world_mut();
+            let count = world.resource::<TitleState>().worlds.len();
+            assert_eq!(count, 5);
+            let mut row_labels = Vec::new();
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                assert!(text.0.is_ascii(), "Non-ASCII UI text: {:?}", text.0);
+                if let TitleTextSlot::RowName(idx) = *slot
+                    && idx < count
+                {
+                    row_labels.push(text.0.clone());
+                }
+            }
+            let unique: HashSet<&str> = row_labels.iter().map(String::as_str).collect();
+            assert_eq!(
+                unique.len(),
+                5,
+                "every visible row label must be unique: {row_labels:?}"
+            );
+            assert!(row_labels.iter().any(|s| s == "??? [world]"));
+            assert!(row_labels.iter().any(|s| s == "??? [world-2]"));
+            assert!(
+                row_labels
+                    .iter()
+                    .any(|s| s == "Alpha [Alpha] [Alpha-Alpha]")
+            );
+            assert!(row_labels.iter().any(|s| s == "Alpha [Alpha]"));
+            assert!(row_labels.iter().any(|s| s == "Alpha [Alpha-2]"));
+        }
+
+        // 2. 运行时确认主库故障后，display_name 必须同步回退为 dir_name 并显示 [FAULT] <dir_name>。
+        let fault_guard = TempSavesGuard::new("runtime_fault_display_reset");
+        let fault_dir =
+            world::create_world_dir(&fault_guard.0, "My Custom World", 77, &base_reg).unwrap();
+        assert_eq!(
+            fault_dir.file_name().and_then(|n| n.to_str()),
+            Some("My-Custom-World")
+        );
+        let redb_path = fault_dir.join("world.redb");
+        let mut bytes = fs::read(&redb_path).unwrap();
+        bytes.pop();
+        fs::write(&redb_path, &bytes).unwrap();
+
+        let (mut fault_app, _) = setup_title_test_app(fault_guard.0.clone());
+        assert_eq!(
+            fault_app.world().resource::<TitleState>().worlds[0].display_name,
+            "My Custom World"
+        );
+        click_title(&mut fault_app, TitleAction::PlayRow(0));
+        {
+            let world = fault_app.world_mut();
+            let entry = &world.resource::<TitleState>().worlds[0];
+            assert!(entry.is_faulted());
+            assert_eq!(entry.display_name, "My-Custom-World");
+            let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
+            for (slot, text) in text_q.iter(world) {
+                if *slot == TitleTextSlot::RowName(0) {
+                    assert_eq!(text.0, "[FAULT] My-Custom-World");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn title_ui_confirm_delete_aborts_if_world_replaced_externally_during_confirmation() {
+        let guard = TempSavesGuard::new("confirm_delete_race");
+        let base_reg = Arc::clone(&BaseContentRegistry::default().0);
+        let world_dir = world::create_world_dir(&guard.0, "CON", 111, &base_reg).unwrap();
+        assert_eq!(
+            world_dir.file_name().and_then(|n| n.to_str()),
+            Some("world")
+        );
+
+        let (mut app, _) = setup_title_test_app(guard.0.clone());
+        click_title(&mut app, TitleAction::DeleteRow(0));
+        assert_eq!(
+            app.world()
+                .resource::<TitleState>()
+                .pending_delete
+                .as_ref()
+                .map(|p| (p.dir_name.as_str(), p.display_name.as_str())),
+            Some(("world", "CON"))
+        );
+
+        // 待确认期间外部删掉原 world/ 并用同一目录名替换为另一个显示名 "NUL" 的世界。
+        fs::remove_dir_all(&world_dir).unwrap();
+        let replacement = world::create_world_dir(&guard.0, "NUL", 222, &base_reg).unwrap();
+        assert_eq!(replacement, world_dir);
+
+        click_title(&mut app, TitleAction::ConfirmDelete);
+        assert!(
+            world_dir.is_dir(),
+            "ConfirmDelete must abort instead of deleting replaced world"
+        );
+        assert!(
+            app.world()
+                .resource::<TitleState>()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("changed on disk"))
+        );
+        assert_eq!(
+            app.world().resource::<TitleState>().worlds[0].display_name,
+            "NUL"
+        );
+
+        // 重新点击删除并确认，才允许真正删除替换后的 "NUL"。
+        click_title(&mut app, TitleAction::DeleteRow(0));
+        click_title(&mut app, TitleAction::ConfirmDelete);
+        assert!(!world_dir.exists());
         assert!(app.world().resource::<TitleState>().worlds.is_empty());
     }
 }

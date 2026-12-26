@@ -172,10 +172,15 @@ pub fn normalize_world_display_name(raw: &str) -> Result<String, String> {
 /// 从世界显示名派生跨平台安全的 ASCII 磁盘目录基础名；若为空、命中 Windows 保留名或暂存前缀，则回退为 `"world"`。
 #[must_use]
 pub fn suggest_world_dir_base(display_name: &str) -> String {
-    let mut slug = String::with_capacity(display_name.len().min(MAX_WORLD_DIR_BASE_LEN));
+    let raw_trimmed = display_name.trim();
+    if raw_trimmed.is_empty() || raw_trimmed.starts_with('.') || is_staging_entry(raw_trimmed) {
+        return FALLBACK_WORLD_DIR_BASE.to_owned();
+    }
+
+    let mut slug = String::with_capacity(raw_trimmed.len().min(MAX_WORLD_DIR_BASE_LEN));
     let mut pending_sep = false;
 
-    for ch in display_name.chars() {
+    for ch in raw_trimmed.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             if pending_sep && !slug.is_empty() {
                 if slug.len() + 1 >= MAX_WORLD_DIR_BASE_LEN {
@@ -840,8 +845,22 @@ mod tests {
         assert_eq!(suggest_world_dir_base("alpha_2-beta"), "alpha_2-beta");
         assert_eq!(suggest_world_dir_base("a/b:c"), "a-b-c");
         assert_eq!(suggest_world_dir_base("CON.txt"), "CON-txt");
-        assert_eq!(suggest_world_dir_base(".creating-foo"), "creating-foo");
-        for fallback in ["我的世界", "CON", "nul", "com1", "LPT9", "!!!", "..", "   "] {
+        for fallback in [
+            "我的世界",
+            "CON",
+            "nul",
+            "com1",
+            "LPT9",
+            "!!!",
+            ".",
+            "..",
+            "../escape",
+            ".hidden",
+            ".creating-",
+            ".creating-foo",
+            ".creating.lock",
+            "   ",
+        ] {
             assert_eq!(
                 suggest_world_dir_base(fallback),
                 "world",
