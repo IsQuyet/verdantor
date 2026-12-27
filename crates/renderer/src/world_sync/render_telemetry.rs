@@ -114,6 +114,7 @@ pub struct PublishedRenderMetrics {
 pub struct RenderTelemetry {
     published_metrics: Mutex<PublishedRenderMetrics>,
     pub preprocessing_mode: AtomicU8,
+    /// 设备特性位，保留 HUD / bench 的能力口径。DX12 地形即使支持也使用固定次数 MDI。
     pub multi_draw_indirect_count: AtomicBool,
     pub adapter_info: OnceLock<(String, String)>,
     pub clock_epoch: OnceLock<Instant>,
@@ -612,7 +613,8 @@ pub(super) fn collect_render_metrics(
         .as_deref()
         .map_or(0, |t| t.executed_shadow_calls.load(Ordering::Relaxed));
 
-    // 真实绘制批次数：非地形常规批次 + 绘制命令实际发射后的地形 GPU Draw Call（被 Skip 时严格计 0）。
+    // 地形按实际提交的 API 调用记账。间接绘制每桶一次（可见数可能为零），
+    // CPU 兜底每可见块一次。Skip 不计，避免同步读回 GPU 计数。
     let main_opaque_batches = if let Some(opaque_phases) = phases.opaque_phases {
         let mut batches = terrain_main_calls;
         for phase in opaque_phases.values() {
