@@ -958,8 +958,8 @@ impl ViewScheduler {
     }
 
     #[inline]
-    pub(super) fn mark_pending_lod_reclassify_dirty(&mut self) {
-        self.pending_lod_reclassify_dirty = true;
+    pub(super) fn reclassify_pending_lod_single(&mut self, lod: LodCoord, new_level: Option<u8>) {
+        self.pending_lod.reclassify_single(lod, new_level);
     }
 
     #[inline]
@@ -1155,6 +1155,24 @@ impl ViewScheduler {
     #[inline]
     pub(super) fn pending_lod(&self) -> &PendingLodQueue {
         &self.pending_lod
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn peek_next_ticket(&self) -> u64 {
+        self.next_ticket
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn in_flight_gen_coords(&self) -> Vec<ChunkCoord> {
+        self.in_flight_gen.keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn in_flight_lod_coords(&self) -> Vec<LodCoord> {
+        self.in_flight_lod.keys().copied().collect()
     }
 
     #[cfg(test)]

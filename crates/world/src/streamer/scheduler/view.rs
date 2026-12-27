@@ -468,29 +468,21 @@ impl WorldStreamer {
                 let track_coarsen_dirty = !self.delivery.stale_ancestor_counts_is_empty()
                     && !self.delivery.coarsening_priorities_dirty();
                 let mut touches_coarsening = false;
-                let mut spec_candidates: HashSet<LodCoord> = HashSet::new();
-                for &x in &changed_coarse {
-                    if self.delivery.is_stale(x) {
-                        if self.is_eligible_refine(x) {
-                            self.delivery.mark_action_dirty(TransitionAction::Refine(x));
-                        } else {
-                            self.delivery.mark_stale_cleanup_dirty(x);
-                            self.delivery
-                                .wake_action_waiters(TransitionAction::Refine(x));
+                if track_coarsen_dirty {
+                    for &n in diff.added.iter().chain(diff.removed.iter()) {
+                        if n.level == 0 {
+                            continue;
                         }
-                        if track_coarsen_dirty {
+                        if self.delivery.is_stale(n)
+                            || (self.is_desired(n) && self.stale_ancestor_count(n) > 0)
+                            || self.delivery.coarsening_priority_in_map(n)
+                        {
                             touches_coarsening = true;
+                            break;
                         }
-                    } else if track_coarsen_dirty
-                        && ((self.is_desired(x) && self.stale_ancestor_count(x) > 0)
-                            || self.delivery.coarsening_priority_in_map(x))
-                    {
-                        touches_coarsening = true;
-                    }
-                    if track_coarsen_dirty && !touches_coarsening {
                         for (_, dir) in TRANSITION_FACE_DIRS {
-                            if let Some(c) = x.coord.offset(dir[0], dir[1], dir[2]) {
-                                let nb = LodCoord::new(x.level, c);
+                            if let Some(c) = n.coord.offset(dir[0], dir[1], dir[2]) {
+                                let nb = LodCoord::new(n.level, c);
                                 if (self.is_desired(nb) && self.stale_ancestor_count(nb) > 0)
                                     || self.delivery.is_stale(nb)
                                     || self.delivery.coarsening_priority_in_map(nb)
@@ -500,6 +492,21 @@ impl WorldStreamer {
                                     break;
                                 }
                             }
+                        }
+                        if touches_coarsening {
+                            break;
+                        }
+                    }
+                }
+                let mut spec_candidates: HashSet<LodCoord> = HashSet::new();
+                for &x in &changed_coarse {
+                    if self.delivery.is_stale(x) {
+                        if self.is_eligible_refine(x) {
+                            self.delivery.mark_action_dirty(TransitionAction::Refine(x));
+                        } else {
+                            self.delivery.mark_stale_cleanup_dirty(x);
+                            self.delivery
+                                .wake_action_waiters(TransitionAction::Refine(x));
                         }
                     }
                     for [dx, dy, dz] in MANHATTAN_2_OFFSETS {

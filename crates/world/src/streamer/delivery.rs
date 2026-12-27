@@ -31,8 +31,8 @@ pub(super) struct VisualDelivery {
     coarsening_priorities: HashMap<LodCoord, u8>,
     /// 粗化优先级映射脏标志；仅在 `stale_ancestor_counts` 或 `pending_spec_updates` 变化时按需重算。
     coarsening_priorities_dirty: bool,
-    /// `stale_ancestor_counts` 自上次队列重分类以来是否变化（用于判断是否需要重分类 `PendingLodQueue`）。
-    stale_ancestor_classification_dirty: bool,
+    /// `stale_ancestor_counts` 自上次队列重分类以来发生 0<->1 支撑变化的祖先节点集合（用于过滤无关重建）。
+    dirty_stale_ancestors: HashSet<LodCoord>,
     #[cfg(test)]
     coarsening_priority_rebuilds: usize,
     #[cfg(test)]
@@ -52,7 +52,7 @@ impl VisualDelivery {
             pending_spec_updates: HashSet::new(),
             coarsening_priorities: HashMap::new(),
             coarsening_priorities_dirty: false,
-            stale_ancestor_classification_dirty: false,
+            dirty_stale_ancestors: HashSet::new(),
             #[cfg(test)]
             coarsening_priority_rebuilds: 0,
             #[cfg(test)]
@@ -72,7 +72,7 @@ impl VisualDelivery {
         self.pending_spec_updates.clear();
         self.coarsening_priorities.clear();
         self.coarsening_priorities_dirty = false;
-        self.stale_ancestor_classification_dirty = false;
+        self.dirty_stale_ancestors.clear();
         #[cfg(test)]
         {
             self.coarsening_priority_rebuilds = 0;
@@ -245,14 +245,16 @@ impl VisualDelivery {
             let entry = self.stale_ancestor_counts.entry(cur).or_insert(0);
             if *entry == 0 {
                 ancestor_support_changed = true;
+                self.dirty_stale_ancestors.insert(cur);
             }
             *entry += 1;
         }
-        if lod.level > 0 || ancestor_support_changed {
+        if ancestor_support_changed
+            || (lod.level > 0
+                && !self.coarsening_priorities.is_empty()
+                && self.lod_touches_coarsening_graph(lod))
+        {
             self.coarsening_priorities_dirty = true;
-        }
-        if ancestor_support_changed {
-            self.stale_ancestor_classification_dirty = true;
         }
         self.transitions.wake_lod(lod);
         self.transitions
@@ -284,6 +286,7 @@ impl VisualDelivery {
             if became_zero {
                 ancestor_support_changed = true;
                 self.stale_ancestor_counts.remove(&cur);
+                self.dirty_stale_ancestors.insert(cur);
                 for (_, dir) in crate::lod_tree::TRANSITION_FACE_DIRS {
                     if let Some(nb_c) = cur.coord.offset(dir[0], dir[1], dir[2]) {
                         let nb = LodCoord::new(cur.level, nb_c);
@@ -295,11 +298,12 @@ impl VisualDelivery {
                 }
             }
         }
-        if lod.level > 0 || ancestor_support_changed {
+        if ancestor_support_changed
+            || (lod.level > 0
+                && !self.coarsening_priorities.is_empty()
+                && self.lod_touches_coarsening_graph(lod))
+        {
             self.coarsening_priorities_dirty = true;
-        }
-        if ancestor_support_changed {
-            self.stale_ancestor_classification_dirty = true;
         }
         true
     }
@@ -387,31 +391,54 @@ impl VisualDelivery {
         self.coarsening_priorities_dirty = true;
     }
 
-    #[inline]
-    pub(super) fn clear_coarsening_priorities(&mut self) -> bool {
-        let had =
-            !self.coarsening_priorities.is_empty() || self.stale_ancestor_classification_dirty;
+    pub(super) fn clear_coarsening_priorities_collecting(
+        &mut self,
+        mut affects_pending: impl FnMut(LodCoord) -> bool,
+        changed_lods: &mut Vec<LodCoord>,
+    ) {
+        for anc in self.dirty_stale_ancestors.drain() {
+            if affects_pending(anc) {
+                changed_lods.push(anc);
+            }
+        }
+        for &lod in self.coarsening_priorities.keys() {
+            if affects_pending(lod) {
+                changed_lods.push(lod);
+            }
+        }
         self.coarsening_priorities.clear();
         self.coarsening_priorities_dirty = false;
-        self.stale_ancestor_classification_dirty = false;
-        had
     }
 
-    #[inline]
-    pub(super) fn replace_coarsening_priorities(
+    pub(super) fn replace_coarsening_priorities_collecting(
         &mut self,
         priorities: HashMap<LodCoord, u8>,
-    ) -> bool {
-        let changed =
-            self.stale_ancestor_classification_dirty || self.coarsening_priorities != priorities;
+        mut affects_pending: impl FnMut(LodCoord) -> bool,
+        changed_lods: &mut Vec<LodCoord>,
+    ) {
+        for anc in self.dirty_stale_ancestors.drain() {
+            if affects_pending(anc) {
+                changed_lods.push(anc);
+            }
+        }
+        for (&lod, &new_lvl) in &priorities {
+            if self.coarsening_priorities.get(&lod).copied() != Some(new_lvl)
+                && affects_pending(lod)
+            {
+                changed_lods.push(lod);
+            }
+        }
+        for &lod in self.coarsening_priorities.keys() {
+            if !priorities.contains_key(&lod) && affects_pending(lod) {
+                changed_lods.push(lod);
+            }
+        }
         self.coarsening_priorities = priorities;
         self.coarsening_priorities_dirty = false;
-        self.stale_ancestor_classification_dirty = false;
         #[cfg(test)]
         {
             self.coarsening_priority_rebuilds += 1;
         }
-        changed
     }
 
     #[inline]
@@ -522,30 +549,24 @@ impl VisualDelivery {
         if self.stale_ancestor_count(lod) > 0
             || self.coarsening_priorities.contains_key(&lod)
             || self.pending_spec_updates.contains(&lod)
-            || self.stale_delivered.contains(&lod)
         {
             return true;
         }
-        let mut cur = lod;
-        loop {
-            for (_, dir) in crate::lod_tree::TRANSITION_FACE_DIRS {
-                if let Some(c) = cur.coord.offset(dir[0], dir[1], dir[2]) {
-                    let nb = LodCoord::new(cur.level, c);
-                    if self.stale_ancestor_count(nb) > 0
-                        || self.coarsening_priorities.contains_key(&nb)
-                        || self.pending_spec_updates.contains(&nb)
-                        || self.stale_delivered.contains(&nb)
-                    {
-                        return true;
-                    }
+        for (_, dir) in crate::lod_tree::TRANSITION_FACE_DIRS {
+            if let Some(c) = lod.coord.offset(dir[0], dir[1], dir[2]) {
+                let nb = LodCoord::new(lod.level, c);
+                if self.stale_ancestor_count(nb) > 0
+                    || self.coarsening_priorities.contains_key(&nb)
+                    || self.pending_spec_updates.contains(&nb)
+                {
+                    return true;
                 }
             }
-            if cur.level >= MAX_LOD_LEVEL {
-                break;
-            }
+        }
+        let mut cur = lod;
+        while cur.level < MAX_LOD_LEVEL {
             cur = cur.parent();
-            if self.stale_delivered.contains(&cur) || self.coarsening_priorities.contains_key(&cur)
-            {
+            if self.coarsening_priorities.contains_key(&cur) {
                 return true;
             }
         }

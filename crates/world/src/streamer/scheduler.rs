@@ -357,6 +357,32 @@ impl PendingLodQueue {
         self.sort_all();
     }
 
+    pub(super) fn reclassify_single(&mut self, lod: LodCoord, new_level: Option<u8>) {
+        let Some(&(is_coarsen, idx)) = self.pos.get(&lod) else {
+            return;
+        };
+        let dist2 = if is_coarsen {
+            self.coarsen[idx].dist2
+        } else {
+            self.regular[idx].dist2
+        };
+        if is_coarsen
+            && let Some(lvl) = new_level
+            && self.coarsen[idx].level == lvl
+        {
+            return;
+        }
+        if !is_coarsen && new_level.is_none() {
+            return;
+        }
+        self.remove(lod);
+        if let Some(lvl) = new_level {
+            self.push_coarsen(lvl, dist2, lod);
+        } else {
+            self.push_regular(dist2, lod);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn coarsen_len(&self) -> usize {
         self.coarsen.len()
@@ -619,9 +645,13 @@ impl WorldStreamer {
     /// 覆盖直接粗化节点与多跳传递 `UpdateSpec`/`Refine` 粗尺度依赖，消除持续近景积压下的整批粗化饿死。
     pub(super) fn refresh_coarsening_priorities(&mut self) {
         if self.delivery.stale_ancestor_counts_is_empty() {
-            if self.delivery.clear_coarsening_priorities() {
-                self.scheduling.mark_pending_lod_reclassify_dirty();
-            }
+            let scheduling = &self.scheduling;
+            let mut changed_lods = Vec::new();
+            self.delivery.clear_coarsening_priorities_collecting(
+                |lod| scheduling.pending_lod_contains(lod),
+                &mut changed_lods,
+            );
+            self.apply_coarsening_priority_updates(&changed_lods);
             return;
         }
         let mut best_act: crate::lod_tree::FastHashMap<TransitionAction, u8> =
@@ -689,8 +719,28 @@ impl WorldStreamer {
                 }
             }
         }
-        if self.delivery.replace_coarsening_priorities(priorities) {
-            self.scheduling.mark_pending_lod_reclassify_dirty();
+        let scheduling = &self.scheduling;
+        let mut changed_lods = Vec::new();
+        self.delivery.replace_coarsening_priorities_collecting(
+            priorities,
+            |lod| scheduling.pending_lod_contains(lod),
+            &mut changed_lods,
+        );
+        self.apply_coarsening_priority_updates(&changed_lods);
+    }
+
+    fn apply_coarsening_priority_updates(&mut self, changed_lods: &[LodCoord]) {
+        if changed_lods.is_empty() {
+            return;
+        }
+        let focus = self.scheduling.focus_chunk();
+        if self.scheduling.pending_lod_needs_reclassify(focus) {
+            return;
+        }
+        for &lod in changed_lods {
+            let new_level = self.delivery.coarsening_priority_level(lod);
+            self.scheduling
+                .reclassify_pending_lod_single(lod, new_level);
         }
     }
 

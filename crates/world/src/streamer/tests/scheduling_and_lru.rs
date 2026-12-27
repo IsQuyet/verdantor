@@ -3324,6 +3324,11 @@ fn focus_roundtrip_a_b_a_under_backpressure_reorders_pending_queues_without_inve
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 64, 0));
 
+    // 不提前 wait_idle 排空 A：在背压下先建立 A 的冷载积压，并允许 1 槽 LOD 调度以将 sorted_focus 锚定为 A。
+    streamer.set_in_flight_limits(1, 1);
+    streamer
+        .scheduling
+        .insert_in_flight_gen(ChunkCoord::new(77_777, 0, 77_777), 777_777);
     let view_a = view_params_vh(
         [8.0, 24.0, 8.0],
         [1.0, 0.0, 0.0],
@@ -3333,13 +3338,11 @@ fn focus_roundtrip_a_b_a_under_backpressure_reorders_pending_queues_without_inve
         3,
     );
     streamer.update_view(view_a);
-    let _ = wait_idle(&mut streamer);
+    assert!(streamer.scheduling.pending_gen_len() > 50);
+    assert!(streamer.scheduling.pending_lod().len() > 20);
 
-    // 在焦点 A 建立初始队列态后，锁死并发槽并移至远方焦点 B 扩视距以在 B 处灌入新条目。
+    // 锁死网格并发槽并移至远方焦点 B 扩视距，向同一队列混入按 B 距离入队的条目。
     streamer.set_in_flight_limits(1, 0);
-    streamer
-        .scheduling
-        .insert_in_flight_gen(ChunkCoord::new(77_777, 0, 77_777), 777_777);
     let view_b = view_params_vh(
         [400.0, 24.0, 400.0],
         [1.0, 0.0, 0.0],
@@ -3349,45 +3352,73 @@ fn focus_roundtrip_a_b_a_under_backpressure_reorders_pending_queues_without_inve
         5,
     );
     streamer.update_view(view_b);
-    assert!(streamer.scheduling.pending_gen_len() > 0);
-    assert!(!streamer.scheduling.pending_lod().is_empty());
+    assert!(streamer.scheduling.pending_gen_len() > 100);
+    assert!(streamer.scheduling.pending_lod().len() > 40);
 
-    // 折返至 A 并保持扩后半径 5（此时队列内含在 B 处按 B 距离入队的条目）。
+    // 折返至 A 并保持扩后半径 5（此时队列内同时混合留存自 A 与自 B 的条目）。
     let view_a_expanded = LodViewParams {
         root_radius: 5,
         ..view_a
     };
     streamer.update_view(view_a_expanded);
-    streamer.scheduling.in_flight_gen_clear_for_test();
-    streamer.set_in_flight_limits(64, 64);
-
-    // 手动触发按 A 焦点重分类并逐个出队校验严格单调由近及远（绝不因曾回到 A 而免重排导致倒置）。
     let focus_a = streamer.scheduling.focus_chunk();
-    streamer.reclassify_and_sort_pending_lod(focus_a);
 
-    let mut prev_gen_d2 = -1_i128;
+    // 仅释放少量正常调度并发槽并走真实 poll() 自动触发重排与出队，严禁手动调用内部重分类方法。
+    streamer.scheduling.in_flight_gen_clear_for_test();
+    streamer.set_in_flight_limits(4, 4);
+    let mut ev = Vec::new();
+    streamer.poll(&mut ev);
+
+    let max_dispatched_gen_d2 = streamer
+        .scheduling
+        .in_flight_gen_coords()
+        .into_iter()
+        .map(|c| distance_sq(focus_a, c))
+        .max()
+        .unwrap_or(-1);
+    let max_dispatched_regular_lod_d2 = streamer
+        .scheduling
+        .in_flight_lod_coords()
+        .into_iter()
+        .filter(|&lod| streamer.coarsening_priority_level(lod).is_none())
+        .map(|lod| world_distance_sq(focus_a, lod))
+        .max()
+        .unwrap_or(-1);
+
+    let mut prev_gen_d2 = max_dispatched_gen_d2;
+    let mut gen_compared = 0_usize;
     while let Some(c) = streamer.scheduling.pop_pending_gen() {
         let d2 = distance_sq(focus_a, c);
         assert!(
             d2 >= prev_gen_d2,
-            "折返 A->B->A 后 pending_gen 出队必须严格按 A 距离由近及远: {d2} < {prev_gen_d2}"
+            "折返 A->B->A 后 pending_gen 正常出队必须严格按 A 距离由近及远: {d2} < {prev_gen_d2}"
         );
         prev_gen_d2 = d2;
+        gen_compared += 1;
     }
+    assert!(
+        gen_compared >= 100,
+        "pending_gen 有效距离比较次数不足 ({gen_compared} < 100)"
+    );
 
-    let mut lod_probe = streamer.scheduling.pending_lod().clone();
-    let mut prev_lod_d2 = -1_i128;
-    while let Some(lod) = lod_probe.pop_fair(false) {
+    let mut prev_lod_d2 = max_dispatched_regular_lod_d2;
+    let mut lod_compared = 0_usize;
+    while let Some(lod) = streamer.scheduling.pop_pending_lod_fair(1, 0) {
         if streamer.coarsening_priority_level(lod).is_some() {
             break;
         }
         let d2 = world_distance_sq(focus_a, lod);
         assert!(
             d2 >= prev_lod_d2,
-            "折返 A->B->A 后 regular pending_lod 出队必须严格按 A 距离由近及远: {d2} < {prev_lod_d2}"
+            "折返 A->B->A 后 regular pending_lod 正常出队必须严格按 A 距离由近及远: {d2} < {prev_lod_d2}"
         );
         prev_lod_d2 = d2;
+        lod_compared += 1;
     }
+    assert!(
+        lod_compared >= 30,
+        "regular pending_lod 有效距离比较次数不足 ({lod_compared} < 30)"
+    );
 }
 
 #[test]
@@ -3480,11 +3511,16 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     streamer.delivery.reset_stale_full_scans();
     streamer.delivery.reset_coarsening_priority_rebuilds();
 
+    let tickets_start = streamer.scheduling.peek_next_ticket();
     let mut focus_changes = 0_usize;
     let mut prev_focus = streamer.scheduling.focus_chunk();
-    for frame in 0..16_usize {
-        pos[0] += 8.0;
-        let fwd = if frame < 12 {
+    let mut active_completion_frames = 0_usize;
+    let mut total_worker_dones = 0_usize;
+    let mut total_mesh_ready = 0_usize;
+    const FRAMES: usize = 40;
+    for frame in 0..FRAMES {
+        pos[0] += 4.0;
+        let fwd = if frame < 30 {
             [1.0, -0.15, 0.0]
         } else {
             [-1.0, -0.15, 0.0]
@@ -3495,15 +3531,43 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
             focus_changes += 1;
             prev_focus = cur_focus;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        // 确定性等待并接收真实后台任务回包，确保每帧均发生有效完工、放槽与补派。
+        if streamer.scheduling.has_in_flight_work() {
+            let mut frame_dones = 0_usize;
+            if let Ok(done) = streamer.done_rx.recv_timeout(Duration::from_millis(500)) {
+                streamer.handle_done(done);
+                frame_dones += 1;
+                while let Ok(more) = streamer.done_rx.try_recv() {
+                    streamer.handle_done(more);
+                    frame_dones += 1;
+                }
+            }
+            if frame_dones > 0 {
+                active_completion_frames += 1;
+                total_worker_dones += frame_dones;
+            }
+        }
         ev.clear();
         streamer.poll(&mut ev);
+        total_mesh_ready += ev
+            .iter()
+            .filter(|e| matches!(e, WorldEvent::MeshReady { .. }))
+            .count();
     }
+    let tickets_dispatched = (streamer.scheduling.peek_next_ticket() - tickets_start) as usize;
 
     let (gen_reheapifies, gen_full_retains, lod_reclassifies, lod_full_retains) =
         streamer.scheduling.backlog_scan_counters();
     let priority_rebuilds = streamer.delivery.coarsening_priority_rebuilds();
 
+    assert!(
+        active_completion_frames >= 32 && total_worker_dones >= 40 && total_mesh_ready >= 32,
+        "持续移动期间必须真实收到后台完工回包并交付网格: frames={active_completion_frames}, dones={total_worker_dones}, mesh_ready={total_mesh_ready}"
+    );
+    assert!(
+        tickets_dispatched >= 80,
+        "持续移动期间必须真实发生持续放槽与新任务派发: tickets_dispatched={tickets_dispatched}"
+    );
     assert_eq!(streamer.delivery.stale_full_scans(), 0);
     assert_eq!(gen_full_retains, 0);
     assert_eq!(lod_full_retains, 0);
@@ -3511,11 +3575,89 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
         gen_reheapifies <= focus_changes + 1,
         "活跃完工放槽下 pending_gen 重建次数 ({gen_reheapifies}) 必须受限于实际焦点跨越次数 ({focus_changes})"
     );
-    // 每帧包含 update_view 与 poll 两次 dispatch_pending 机会（16 帧共 32 次调度窗口），
-    // 且期间伴随 8m 连续位移、180° 掉头与活跃后台完工放槽；重构/优先级传播次数必须严格受限于调度窗口数。
     assert!(
-        lod_reclassifies <= 32 && priority_rebuilds <= 32,
-        "16 帧持续移动+活跃放槽期间重分类({lod_reclassifies})与优先级传播({priority_rebuilds})不得超越调度窗口上界(32)"
+        lod_reclassifies <= focus_changes + 1,
+        "活跃完工放槽下 pending_lod 全队列重分类次数 ({lod_reclassifies}) 必须受限于实际焦点跨越次数 ({focus_changes})，不得在同焦点完工时反复全重排"
+    );
+    assert!(
+        priority_rebuilds <= focus_changes + active_completion_frames + 2,
+        "活跃粗化退场阶段优先级传播次数 ({priority_rebuilds}) 必须受限于实际焦点跨越 ({focus_changes}) 与完工退场帧数 ({active_completion_frames})"
+    );
+
+    // 阶段 2：在无陈旧粗化风暴的新视野前沿继续以高积压+活跃完工放槽连续移动 16 帧，
+    // 验证非粗化退场期间粗化优先级传播同样绝不每帧空转重建。
+    streamer.set_in_flight_limits(1, 0);
+    streamer
+        .scheduling
+        .insert_in_flight_gen(ChunkCoord::new(88_888, 0, 88_888), 888_888);
+    let mut far_pos = [4096.0_f32, 24.0, 4096.0];
+    streamer.update_view(make_2k_view(far_pos, [1.0, -0.15, 0.0]));
+    assert!(streamer.scheduling.pending_gen_len() >= 1000);
+    assert!(streamer.scheduling.pending_lod().len() >= 300);
+
+    streamer.scheduling.in_flight_gen_clear_for_test();
+    streamer.set_in_flight_limits(16, 16);
+    // 先驱动一帧 poll 让远距失联旧块完成无替补卸载，避免历史残留污染新视野移动期计数。
+    ev.clear();
+    streamer.poll(&mut ev);
+    streamer.scheduling.reset_backlog_scan_counters();
+    streamer.delivery.reset_stale_full_scans();
+    streamer.delivery.reset_coarsening_priority_rebuilds();
+
+    let tickets_start_2 = streamer.scheduling.peek_next_ticket();
+    let mut focus_changes_2 = 0_usize;
+    let mut prev_focus_2 = streamer.scheduling.focus_chunk();
+    let mut active_completion_frames_2 = 0_usize;
+    let mut total_mesh_ready_2 = 0_usize;
+    const PHASE2_FRAMES: usize = 16;
+    for _frame in 0..PHASE2_FRAMES {
+        far_pos[0] += 4.0;
+        streamer.update_view(make_2k_view(far_pos, [1.0, -0.15, 0.0]));
+        let cur_focus = streamer.scheduling.focus_chunk();
+        if cur_focus != prev_focus_2 {
+            focus_changes_2 += 1;
+            prev_focus_2 = cur_focus;
+        }
+        if streamer.scheduling.has_in_flight_work() {
+            let mut frame_dones = 0_usize;
+            if let Ok(done) = streamer.done_rx.recv_timeout(Duration::from_millis(500)) {
+                streamer.handle_done(done);
+                frame_dones += 1;
+                while let Ok(more) = streamer.done_rx.try_recv() {
+                    streamer.handle_done(more);
+                    frame_dones += 1;
+                }
+            }
+            if frame_dones > 0 {
+                active_completion_frames_2 += 1;
+            }
+        }
+        ev.clear();
+        streamer.poll(&mut ev);
+        total_mesh_ready_2 += ev
+            .iter()
+            .filter(|e| matches!(e, WorldEvent::MeshReady { .. }))
+            .count();
+    }
+    let tickets_dispatched_2 = (streamer.scheduling.peek_next_ticket() - tickets_start_2) as usize;
+    let (gen_reheapifies_2, gen_full_retains_2, lod_reclassifies_2, lod_full_retains_2) =
+        streamer.scheduling.backlog_scan_counters();
+    let priority_rebuilds_2 = streamer.delivery.coarsening_priority_rebuilds();
+
+    assert!(
+        active_completion_frames_2 >= 12 && total_mesh_ready_2 >= 16 && tickets_dispatched_2 >= 32,
+        "阶段 2 必须持续收到完工回包并派发新任务: frames={active_completion_frames_2}, mesh_ready={total_mesh_ready_2}, tickets={tickets_dispatched_2}"
+    );
+    assert_eq!(streamer.delivery.stale_full_scans(), 0);
+    assert_eq!(gen_full_retains_2, 0);
+    assert_eq!(lod_full_retains_2, 0);
+    assert!(
+        gen_reheapifies_2 <= focus_changes_2 + 1 && lod_reclassifies_2 <= focus_changes_2 + 1,
+        "阶段 2 重建/重分类次数 (gen={gen_reheapifies_2}, lod={lod_reclassifies_2}) 必须受限于实际焦点跨越次数 ({focus_changes_2})"
+    );
+    assert!(
+        priority_rebuilds_2 <= focus_changes_2 + 2 && priority_rebuilds_2 < PHASE2_FRAMES / 2,
+        "阶段 2 无粗化风暴时优先级传播次数 ({priority_rebuilds_2}, 焦点跨越={focus_changes_2}) 必须远低于帧数 ({PHASE2_FRAMES})"
     );
     streamer.scheduling.assert_pending_gen_consistent();
     streamer.assert_transition_index_consistent();
