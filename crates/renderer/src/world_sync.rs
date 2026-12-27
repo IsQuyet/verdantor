@@ -28,9 +28,9 @@ use crate::arena::{ExtractedArenaDelta, SharedTerrainArena, TerrainGpuPools};
 use crate::arena::{GeometryAllocation, PoolSlice, TerrainSlotGpu};
 use crate::arena_render::{
     ExtractedTerrainDraws, TerrainArenaBindGroups, TerrainChunkInfo, TerrainIndirectState,
-    TerrainPipelineCache, TerrainViewDrawTable, extract_arena_delta, extract_terrain_draws,
-    init_terrain_arena_layouts, init_terrain_material_layout_holder, prepare_terrain_arena_pools,
-    queue_terrain_arena_non_mesh,
+    TerrainPipelineCache, TerrainViewDrawTable, dispatch_terrain_culling, extract_arena_delta,
+    extract_terrain_draws, init_terrain_arena_layouts, init_terrain_culling,
+    init_terrain_material_layout_holder, prepare_terrain_arena_pools, queue_terrain_arena_non_mesh,
 };
 use crate::camera::ClientStep;
 use crate::light_volume::LightVolumeUniformParams;
@@ -1144,6 +1144,7 @@ impl Plugin for WorldSyncPlugin {
                     bevy::render::RenderStartup,
                     (
                         init_terrain_arena_layouts,
+                        init_terrain_culling,
                         init_terrain_material_layout_holder,
                     ),
                 )
@@ -1180,9 +1181,18 @@ impl Plugin for WorldSyncPlugin {
         use bevy::core_pipeline::prepass::Opaque3dPrepass;
         use bevy::pbr::Shadow;
         use bevy::render::render_phase::{AddRenderCommand, DrawFunctions};
+        use bevy::render::renderer::{RenderGraph, RenderGraphSystems};
 
         // 在 finish 阶段注册自定义 NonMesh 绘制命令，避免插件注册顺序差异或无 3D 相位的最小无头测试 panic。
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            if render_app.get_schedule(RenderGraph).is_some() {
+                render_app.add_systems(
+                    RenderGraph,
+                    dispatch_terrain_culling
+                        .after(RenderGraphSystems::Begin)
+                        .before(RenderGraphSystems::Render),
+                );
+            }
             if render_app
                 .world()
                 .contains_resource::<DrawFunctions<Opaque3d>>()
