@@ -223,7 +223,6 @@ fn open_air_above_terrain_band_is_ready_once_covering_sky_node_is_delivered() {
     let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
     streamer.update_view(view_params(
         [8.0, 300.0, 8.0],
-        [0.0, -1.0, 0.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         4,
@@ -252,7 +251,6 @@ fn high_plateau_above_default_terrain_band_never_false_positives_as_open_sky() {
     // 1. 相机位于高空 y=600m 俯瞰 300m 高地：高地仍处于粗节点覆盖下，绝不得误判为空域放行穿地。
     streamer.update_view(view_params(
         [8.0, 600.0, 8.0],
-        [0.0, -1.0, 0.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         4,
@@ -267,7 +265,6 @@ fn high_plateau_above_default_terrain_band_never_false_positives_as_open_sky() {
     //    而远处仍由粗节点覆盖的高地区域依旧严格返回未就绪（不误判为空域）。
     streamer.update_view(view_params(
         [8.0, 300.0, 8.0],
-        [0.0, -1.0, 0.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         4,

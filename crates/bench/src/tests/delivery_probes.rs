@@ -24,13 +24,13 @@ fn sync_streamer_view_for_probe(
 ) {
     let view = LodViewParams {
         camera_pos: pos,
-        camera_forward: [0.0, 0.0, -1.0],
-        fov_y_rad: std::f32::consts::FRAC_PI_4,
+        // 720p、Low、90° 时 L1 细分距离约 65m，返程最后一次 90m 位移会让探针从 L1 切入 L0。
+        // 这样延迟安装子块时能观测到仍在覆盖的父块。
+        fov_y_rad: std::f32::consts::FRAC_PI_2,
         viewport_height_px: 720.0,
         max_lod: view_config.lod_max,
         quality: view_config.lod_quality,
         root_radius: view_config.radius_chunks,
-        ..LodViewParams::default()
     };
     streamer.update_view(view);
     let mut events = Vec::new();
@@ -497,13 +497,11 @@ fn spatial_probe_respects_persisted_edit_in_uniform_sky_chunk_outside_desired() 
     );
     streamer.update_view(LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
-        camera_forward: [0.0, 0.0, -1.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
         viewport_height_px: 720.0,
         max_lod: 1,
         quality: LodQuality::Low,
         root_radius: 3,
-        ..LodViewParams::default()
     });
     let mut events = Vec::new();
     streamer.wait_until_idle(&mut events);

@@ -11,13 +11,6 @@ use crate::{
 
 pub const DEFAULT_FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_4;
 pub const DEFAULT_SSE_VIEWPORT_HEIGHT_PX: f32 = 720.0;
-pub const DEFAULT_ASPECT_RATIO: f32 = 16.0 / 9.0;
-pub const NEAR_OMNI_RADIUS_M: f32 = 48.0;
-pub const FRUSTUM_GUARD_ANGLE_RAD: f32 = 15.0_f32.to_radians();
-pub const OFFSCREEN_TAU_MULTIPLIER: f32 = 4.0;
-pub const MIN_GEOM_ERROR_SCALE: f32 = 0.30;
-const MAX_FRUSTUM_HALF_ANGLE_RAD: f32 = 85.0_f32.to_radians();
-
 /// 3D 轴对齐盒 `[min_m, max_m)` 的保守单态/表面分类结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RegionClass {
@@ -225,44 +218,11 @@ impl LodQuality {
     }
 }
 
-/// 八叉树节点细分与可见性评估结果。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NodeEval {
-    pub class: RegionClass,
-    pub error_scale: f32,
-    pub suppress_subdivision: bool,
-}
-
-impl NodeEval {
-    #[inline]
-    #[must_use]
-    pub const fn from_class(class: RegionClass) -> Self {
-        Self {
-            class,
-            error_scale: 1.0,
-            suppress_subdivision: false,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn with_error_scale(class: RegionClass, error_scale: f32) -> Self {
-        Self {
-            class,
-            error_scale,
-            suppress_subdivision: false,
-        }
-    }
-}
-
-/// 驱动自顶向下八叉树 SSE Cut 的相机视图参数。
+/// 全向八叉树切分仅依赖相机位置、垂直投影和 LOD 配置，转动相机不改变切面。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LodViewParams {
     pub camera_pos: [f32; 3],
-    pub camera_forward: [f32; 3],
-    pub camera_up: [f32; 3],
     pub fov_y_rad: f32,
-    pub aspect_ratio: f32,
     /// 实际 3D 渲染视口高度（像素）；无主窗口无头路径回退 [`DEFAULT_SSE_VIEWPORT_HEIGHT_PX`]。
     pub viewport_height_px: f32,
     pub max_lod: u8,
@@ -274,10 +234,7 @@ impl Default for LodViewParams {
     fn default() -> Self {
         Self {
             camera_pos: [8.0, 15.5, 8.0],
-            camera_forward: [0.0, 0.0, 0.0],
-            camera_up: [0.0, 1.0, 0.0],
             fov_y_rad: DEFAULT_FOV_Y_RAD,
-            aspect_ratio: DEFAULT_ASPECT_RATIO,
             viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
@@ -287,7 +244,7 @@ impl Default for LodViewParams {
 }
 
 impl LodViewParams {
-    /// 基于焦点块坐标与显式观察投影参数构造全向（`camera_forward = 0`）视图参数。
+    /// 基于焦点块坐标与显式观察投影参数构造全向视图参数。
     #[must_use]
     pub fn from_focus(
         center: ChunkCoord,
@@ -303,10 +260,7 @@ impl LodViewParams {
                 (center.y as f32 + 0.5) * CHUNK_SIZE_METERS,
                 (center.z as f32 + 0.5) * CHUNK_SIZE_METERS,
             ],
-            camera_forward: [0.0, 0.0, 0.0],
-            camera_up: [0.0, 1.0, 0.0],
             fov_y_rad,
-            aspect_ratio: DEFAULT_ASPECT_RATIO,
             viewport_height_px,
             max_lod: max_lod.min(MAX_LOD_LEVEL),
             quality,
@@ -417,167 +371,11 @@ impl std::hash::Hasher for FastHasher {
 pub(crate) type FastHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FastHasher>>;
 pub(crate) type FastHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 
-#[derive(Debug, Clone, Copy)]
-struct LodFrustum {
-    origin: [f32; 3],
-    planes: [[f32; 3]; 5],
-    plane_count: u8,
-    always_inside: bool,
-}
-
-impl LodFrustum {
-    fn from_view(view: LodViewParams) -> Self {
-        if !view.camera_pos.iter().all(|v| v.is_finite()) {
-            return Self {
-                origin: [0.0; 3],
-                planes: [[0.0; 3]; 5],
-                plane_count: 0,
-                always_inside: true,
-            };
-        }
-        let Some(f) = normalize_finite3(view.camera_forward) else {
-            return Self {
-                origin: view.camera_pos,
-                planes: [[0.0; 3]; 5],
-                plane_count: 0,
-                always_inside: true,
-            };
-        };
-
-        let up_cand = normalize_finite3(view.camera_up).unwrap_or([0.0, 1.0, 0.0]);
-        let r_raw = cross3(f, up_cand);
-        let r = if dot3(r_raw, r_raw) >= 1e-6 {
-            normalize3_unchecked(r_raw)
-        } else {
-            let fallback = if f[1].abs() < 0.9 {
-                [0.0, 1.0, 0.0]
-            } else {
-                [1.0, 0.0, 0.0]
-            };
-            normalize3_unchecked(cross3(f, fallback))
-        };
-        let u = normalize3_unchecked(cross3(r, f));
-
-        let fov_y = if view.fov_y_rad.is_finite() {
-            view.fov_y_rad.clamp(0.1, 2.8)
-        } else {
-            DEFAULT_FOV_Y_RAD
-        };
-        let aspect = if view.aspect_ratio.is_finite() {
-            view.aspect_ratio.clamp(0.25, 8.0)
-        } else {
-            DEFAULT_ASPECT_RATIO
-        };
-        let half_y = fov_y * 0.5;
-        let half_x = (half_y.tan() * aspect).atan();
-
-        let mut planes = [[0.0; 3]; 5];
-        // 第 5 个平面：相机前方半空间平面，严格剔除完全位于相机背后的 AABB，
-        // 即使双轴含护边后半角均 >= 85° 也绝不退化为全向。
-        planes[0] = f;
-        let mut plane_count = 1_u8;
-
-        let guard_half_x = half_x + FRUSTUM_GUARD_ANGLE_RAD;
-        if guard_half_x.is_finite() && guard_half_x < MAX_FRUSTUM_HALF_ANGLE_RAD {
-            let (sx, cx) = guard_half_x.sin_cos();
-            planes[plane_count as usize] = [
-                f[0] * sx + r[0] * cx,
-                f[1] * sx + r[1] * cx,
-                f[2] * sx + r[2] * cx,
-            ];
-            plane_count += 1;
-            planes[plane_count as usize] = [
-                f[0] * sx - r[0] * cx,
-                f[1] * sx - r[1] * cx,
-                f[2] * sx - r[2] * cx,
-            ];
-            plane_count += 1;
-        }
-
-        let guard_half_y = half_y + FRUSTUM_GUARD_ANGLE_RAD;
-        if guard_half_y.is_finite() && guard_half_y < MAX_FRUSTUM_HALF_ANGLE_RAD {
-            let (sy, cy) = guard_half_y.sin_cos();
-            planes[plane_count as usize] = [
-                f[0] * sy + u[0] * cy,
-                f[1] * sy + u[1] * cy,
-                f[2] * sy + u[2] * cy,
-            ];
-            plane_count += 1;
-            planes[plane_count as usize] = [
-                f[0] * sy - u[0] * cy,
-                f[1] * sy - u[1] * cy,
-                f[2] * sy - u[2] * cy,
-            ];
-            plane_count += 1;
-        }
-
-        Self {
-            origin: view.camera_pos,
-            planes,
-            plane_count,
-            always_inside: false,
-        }
-    }
-
-    #[inline]
-    fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
-        if self.always_inside {
-            return true;
-        }
-        for n in &self.planes[..usize::from(self.plane_count)] {
-            let px = if n[0] >= 0.0 { max[0] } else { min[0] };
-            let py = if n[1] >= 0.0 { max[1] } else { min[1] };
-            let pz = if n[2] >= 0.0 { max[2] } else { min[2] };
-            let dot = n[0] * (px - self.origin[0])
-                + n[1] * (py - self.origin[1])
-                + n[2] * (pz - self.origin[2]);
-            if dot < 0.0 {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-#[inline]
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn normalize_finite3(v: [f32; 3]) -> Option<[f32; 3]> {
-    if !v.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let len_sq = dot3(v, v);
-    if len_sq < 1e-8 {
-        return None;
-    }
-    let inv = len_sq.sqrt().recip();
-    Some([v[0] * inv, v[1] * inv, v[2] * inv])
-}
-
-#[inline]
-fn normalize3_unchecked(v: [f32; 3]) -> [f32; 3] {
-    let inv = dot3(v, v).sqrt().recip();
-    [v[0] * inv, v[1] * inv, v[2] * inv]
-}
-
 struct EvalContext<F> {
     camera_pos: [f32; 3],
     focal_px: f32,
     tau_split: f32,
-    frustum: LodFrustum,
-    evaluate: F,
+    classify: F,
 }
 
 /// `LodTree::update` 产出的精确增量叶子变化集。
@@ -652,13 +450,13 @@ pub struct LodTree {
 }
 
 impl LodTree {
-    /// 基于 3D 每轴可选内容边界与纯 3D 盒子评估器增量更新规范 Render Cut（真实视口 SSE + 视锥外粗壳 + 内容误差缩放/可见性抑制入口），
-    /// 支持任意轴有限裁剪与任意方向空气/实体夹层裁剪，并返回精确增量变化集。
+    /// 在各轴内容边界内，按相机到节点包围盒的最短距离计算真实视口 SSE。
+    /// 单态区域停止细分，可能含表面的区域按像素阈值细分并维持 2:1 平衡，返回精确叶子增量。
     pub fn update(
         &mut self,
         view: LodViewParams,
         content: LodContentBounds,
-        evaluate: impl FnMut(LodCoord, [f32; 3], [f32; 3]) -> NodeEval,
+        classify: impl FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
     ) -> LodCutDiff {
         let max_lod = view.max_lod.min(MAX_LOD_LEVEL);
 
@@ -692,13 +490,11 @@ impl LodTree {
             DEFAULT_SSE_VIEWPORT_HEIGHT_PX
         };
         let focal_px = vp_h / (2.0 * tan_half_y);
-        let frustum = LodFrustum::from_view(view);
         let mut ctx = EvalContext {
             camera_pos: view.camera_pos,
             focal_px,
             tau_split: view.quality.tau_split_px(),
-            frustum,
-            evaluate,
+            classify,
         };
 
         let mut prev_balance = std::mem::take(&mut self.balance_forced);
@@ -852,7 +648,7 @@ impl LodTree {
         diff
     }
 
-    fn update_existing_node<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> NodeEval>(
+    fn update_existing_node<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         node: LodCoord,
         ctx: &mut EvalContext<F>,
@@ -907,7 +703,7 @@ impl LodTree {
         }
     }
 
-    fn reconcile_2_to_1_balance<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> NodeEval>(
+    fn reconcile_2_to_1_balance<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         max_lod: u8,
         ctx: &mut EvalContext<F>,
@@ -1145,7 +941,7 @@ impl LodTree {
         false
     }
 
-    fn insert_fresh_node<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> NodeEval>(
+    fn insert_fresh_node<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
         &mut self,
         node: LodCoord,
         ctx: &mut EvalContext<F>,
@@ -1368,42 +1164,24 @@ fn node_bounds_m(node: LodCoord) -> ([f32; 3], [f32; 3]) {
 }
 
 #[inline]
-fn is_clean_uniform<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> NodeEval>(
+fn is_clean_uniform<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
     node: LodCoord,
     ctx: &mut EvalContext<F>,
 ) -> bool {
     let (min, max) = node_bounds_m(node);
-    !(ctx.evaluate)(node, min, max).class.may_have_surface()
+    !(ctx.classify)(node, min, max).may_have_surface()
 }
 
 #[inline]
-fn node_should_split<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> NodeEval>(
+fn node_should_split<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
     node: LodCoord,
     ctx: &mut EvalContext<F>,
 ) -> bool {
     let (min, max) = node_bounds_m(node);
     let d_min = distance_point_to_aabb(ctx.camera_pos, min, max).max(0.5);
-    let in_view = d_min <= NEAR_OMNI_RADIUS_M || ctx.frustum.intersects_aabb(min, max);
-    let eff_tau = if in_view {
-        ctx.tau_split
-    } else {
-        ctx.tau_split * OFFSCREEN_TAU_MULTIPLIER
-    };
     let step_m = VOXEL_SIZE_METERS * (1_u32 << node.level) as f32;
-    let base_sse_px = (step_m * ctx.focal_px) / d_min;
-    if base_sse_px <= eff_tau {
-        return false;
-    }
-    let eval = (ctx.evaluate)(node, min, max);
-    if !eval.class.may_have_surface() || eval.suppress_subdivision {
-        return false;
-    }
-    let scale = if eval.error_scale.is_finite() {
-        eval.error_scale.clamp(MIN_GEOM_ERROR_SCALE, 1.0)
-    } else {
-        1.0
-    };
-    (base_sse_px * scale) > eff_tau
+    let sse_px = step_m * ctx.focal_px / d_min;
+    sse_px > ctx.tau_split && (ctx.classify)(node, min, max).may_have_surface()
 }
 
 fn compute_root_bounds(

@@ -31,7 +31,7 @@ use crate::{
     content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate},
     lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
-    lod_tree::{LodQuality, LodViewParams, RegionClass},
+    lod_tree::{LodQuality, RegionClass},
     storage::{StorageStats, WorldStorage},
     worldgen::{TerrainGenerator, WorldgenScratch},
 };
@@ -1069,19 +1069,6 @@ fn build_l0_mesh(
     } else {
         (coord, Arc::new(geometry))
     }
-}
-
-#[inline]
-fn same_view_geometry(a: LodViewParams, b: LodViewParams) -> bool {
-    a.camera_pos == b.camera_pos
-        && a.camera_forward == b.camera_forward
-        && a.camera_up == b.camera_up
-        && a.fov_y_rad == b.fov_y_rad
-        && a.aspect_ratio == b.aspect_ratio
-        && a.viewport_height_px == b.viewport_height_px
-        && a.max_lod == b.max_lod
-        && a.quality == b.quality
-        && a.root_radius == b.root_radius
 }
 
 #[inline]

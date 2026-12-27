@@ -756,16 +756,14 @@ fn extreme_base_height_classify_and_non_uniform_bounds_stay_conservative() {
     let cam_y = exact_surface_m as f32 + 8.0;
     let view = crate::lod_tree::LodViewParams {
         camera_pos: [8.0, cam_y, 8.0],
-        camera_forward: [0.0, 0.0, -1.0],
         max_lod: 4,
         quality: crate::lod_tree::LodQuality::Medium,
         root_radius: 2,
         viewport_height_px: 720.0,
         fov_y_rad: 45.0_f32.to_radians(),
-        ..crate::lod_tree::LodViewParams::default()
     };
     let _ = tree.update(view, flat_high_gen.content_bounds(), |node, _, _| {
-        crate::lod_tree::NodeEval::from_class(flat_high_gen.classify_lod_node(node))
+        flat_high_gen.classify_lod_node(node)
     });
     assert!(
         !tree.desired().is_empty(),

@@ -392,13 +392,11 @@ pub(super) fn setup_real_streamer_surface_probe() -> (
     let mut sync = WorldSyncState::new(false);
     let view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
-        camera_forward: [0.0, 0.0, -1.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
         viewport_height_px: 720.0,
         max_lod: 1,
         quality: LodQuality::Low,
         root_radius: 3,
-        ..LodViewParams::default()
     };
     streamer.update_view(view);
     let mut events = Vec::new();
@@ -497,13 +495,11 @@ fn drive_real_streamer_sync_test(
     if needs_update {
         let view = LodViewParams {
             camera_pos: cam_pos,
-            camera_forward: [0.0, 0.0, -1.0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: view_config.lod_max,
             quality: view_config.lod_quality,
             root_radius: view_config.radius_chunks,
-            ..LodViewParams::default()
         };
         streamer.update_view(view);
         let mut events = Vec::new();

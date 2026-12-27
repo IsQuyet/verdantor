@@ -94,13 +94,11 @@ pub(super) fn make_lod1_streamer(content: &Arc<ContentRegistry>) -> WorldStreame
 pub(super) fn coarse_lod1_view() -> LodViewParams {
     LodViewParams {
         camera_pos: [8.0, 16.0, 8.0],
-        camera_forward: [0.0, 0.0, -1.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
         viewport_height_px: 25.0,
         max_lod: 1,
         quality: LodQuality::Low,
         root_radius: 2,
-        ..LodViewParams::default()
     }
 }
 
@@ -115,13 +113,11 @@ pub(super) fn fine_lod1_view() -> LodViewParams {
 pub(super) fn sky_4000m_view() -> LodViewParams {
     LodViewParams {
         camera_pos: [8.0, 4_000.0, 8.0],
-        camera_forward: [0.0, -1.0, 0.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
         viewport_height_px: 720.0,
         max_lod: MAX_LOD_LEVEL,
         quality: LodQuality::Medium,
         root_radius: 4,
-        ..LodViewParams::default()
     }
 }
 

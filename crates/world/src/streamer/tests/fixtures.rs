@@ -70,24 +70,15 @@ pub(super) fn lod_config(
 
 pub(super) fn view_params(
     camera_pos: [f32; 3],
-    camera_forward: [f32; 3],
     max_lod: u8,
     quality: LodQuality,
     root_radius: i64,
 ) -> LodViewParams {
-    view_params_vh(
-        camera_pos,
-        camera_forward,
-        720.0,
-        max_lod,
-        quality,
-        root_radius,
-    )
+    view_params_vh(camera_pos, 720.0, max_lod, quality, root_radius)
 }
 
 pub(super) fn view_params_vh(
     camera_pos: [f32; 3],
-    camera_forward: [f32; 3],
     viewport_height_px: f32,
     max_lod: u8,
     quality: LodQuality,
@@ -95,13 +86,11 @@ pub(super) fn view_params_vh(
 ) -> LodViewParams {
     LodViewParams {
         camera_pos,
-        camera_forward,
         fov_y_rad: std::f32::consts::FRAC_PI_4,
         viewport_height_px,
         max_lod,
         quality,
         root_radius,
-        ..LodViewParams::default()
     }
 }
 

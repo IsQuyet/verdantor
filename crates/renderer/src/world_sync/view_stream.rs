@@ -7,9 +7,8 @@ use bevy::tasks::AsyncComputeTaskPool;
 use bevy::window::PrimaryWindow;
 use voxel::ChunkCoord;
 use world::{
-    DEFAULT_ASPECT_RATIO, DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LightChunkUpdate,
-    LodCoord, LodViewParams, MAX_LOD_LEVEL, MeshSwapBatch, WorldEvent, WorldStreamer,
-    world_worker_threads,
+    DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LightChunkUpdate, LodCoord, LodViewParams,
+    MAX_LOD_LEVEL, MeshSwapBatch, WorldEvent, WorldStreamer, world_worker_threads,
 };
 
 use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
@@ -58,53 +57,6 @@ fn pos_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
-}
-
-#[inline]
-fn normalize_finite_vec3(v: [f32; 3]) -> Option<[f32; 3]> {
-    if !v.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-    if len_sq < 1e-8 {
-        return None;
-    }
-    let inv = len_sq.sqrt().recip();
-    Some([v[0] * inv, v[1] * inv, v[2] * inv])
-}
-
-#[inline]
-fn dot_vec3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross_vec3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-/// 构造与 `LodFrustum` 严格一致的右手正交相机基底 `(right, up, forward)`。
-#[inline]
-fn orthonormal_camera_basis(
-    forward: [f32; 3],
-    up: [f32; 3],
-) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
-    let f = normalize_finite_vec3(forward)?;
-    let up_cand = normalize_finite_vec3(up).unwrap_or([0.0, 1.0, 0.0]);
-    let r = normalize_finite_vec3(cross_vec3(f, up_cand)).unwrap_or_else(|| {
-        let fallback = if f[1].abs() < 0.9 {
-            [0.0, 1.0, 0.0]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
-        normalize_finite_vec3(cross_vec3(f, fallback)).unwrap_or([1.0, 0.0, 0.0])
-    });
-    let u = normalize_finite_vec3(cross_vec3(r, f)).unwrap_or([0.0, 1.0, 0.0]);
-    Some((r, u, f))
 }
 
 #[derive(SystemParam)]
@@ -194,34 +146,30 @@ pub(super) fn drive_world_streaming(
     let (cam_tf, cam_proj) = *env.camera;
     let focus = env.camera_state.chunk_coord(cam_tf.translation);
     let camera_pos = env.camera_state.world_meters_f32(cam_tf.translation);
-    let camera_forward = cam_tf.forward().as_vec3().to_array();
-    let camera_up = cam_tf.up().as_vec3().to_array();
     let fov_y_rad = match *cam_proj {
         Projection::Perspective(ref p) => p.fov,
         _ => DEFAULT_FOV_Y_RAD,
     };
-    let (aspect_ratio, viewport_height_px) = match env.primary_window.single() {
+    let viewport_height_px = match env.primary_window.single() {
         Ok(win) if win.physical_width() > 0 && win.physical_height() > 0 => {
             let phys_w = win.physical_width();
             let phys_h = win.physical_height();
-            let (w3d, h3d) = env.render_scale.as_deref().map_or((phys_w, phys_h), |p| {
+            let (_, h3d) = env.render_scale.as_deref().map_or((phys_w, phys_h), |p| {
                 scaled_3d_size((phys_w, phys_h), p.scale)
             });
-            (w3d as f32 / h3d.max(1) as f32, h3d as f32)
+            h3d as f32
         }
-        _ => (DEFAULT_ASPECT_RATIO, DEFAULT_SSE_VIEWPORT_HEIGHT_PX),
+        _ => DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
     };
-    sync.sync_streamer_view(
-        streamer,
-        *env.view_config,
-        focus,
+    let view = LodViewParams {
         camera_pos,
-        camera_forward,
-        camera_up,
         fov_y_rad,
-        aspect_ratio,
         viewport_height_px,
-    );
+        max_lod: env.view_config.lod_max.min(MAX_LOD_LEVEL),
+        quality: env.view_config.lod_quality,
+        root_radius: env.view_config.radius_chunks.max(0),
+    };
+    sync.sync_streamer_view_at(streamer, focus, view, Instant::now());
     let after_view = Instant::now();
     sync.last_stream_view_ms = after_view.duration_since(frame_start).as_secs_f32() * 1000.0;
 
@@ -411,141 +359,47 @@ pub(super) fn drive_world_streaming(
 }
 
 impl WorldSyncState {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "单帧内统一对齐八叉树视图参数并驱动增量刷新"
-    )]
-    pub(crate) fn sync_streamer_view(
+    pub(super) fn sync_streamer_view_at(
         &mut self,
         streamer: &mut WorldStreamer,
-        view_config: ViewConfig,
         focus: ChunkCoord,
-        camera_pos: [f32; 3],
-        camera_forward: [f32; 3],
-        camera_up: [f32; 3],
-        fov_y_rad: f32,
-        aspect_ratio: f32,
-        viewport_height_px: f32,
-    ) {
-        self.sync_streamer_view_at(
-            streamer,
-            view_config,
-            focus,
-            camera_pos,
-            camera_forward,
-            camera_up,
-            fov_y_rad,
-            aspect_ratio,
-            viewport_height_px,
-            Instant::now(),
-        );
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "单帧内统一对齐八叉树视图参数并驱动增量刷新，显式传入时间供确定性单测复用"
-    )]
-    pub(crate) fn sync_streamer_view_at(
-        &mut self,
-        streamer: &mut WorldStreamer,
-        view_config: ViewConfig,
-        focus: ChunkCoord,
-        camera_pos: [f32; 3],
-        camera_forward: [f32; 3],
-        camera_up: [f32; 3],
-        fov_y_rad: f32,
-        aspect_ratio: f32,
-        viewport_height_px: f32,
+        mut view: LodViewParams,
         now: Instant,
     ) {
-        if !camera_pos.iter().all(|v| v.is_finite()) {
+        if !view.camera_pos.iter().all(|v| v.is_finite()) {
             return;
         }
-        let cur_fwd_norm = normalize_finite_vec3(camera_forward);
-        let sanitized_forward = cur_fwd_norm.unwrap_or([0.0, 0.0, 0.0]);
-        let sanitized_up = normalize_finite_vec3(camera_up).unwrap_or([0.0, 1.0, 0.0]);
-        let fov_y_rad = if fov_y_rad.is_finite() {
-            fov_y_rad
-        } else {
-            DEFAULT_FOV_Y_RAD
-        };
-        let aspect_ratio = if aspect_ratio.is_finite() {
-            aspect_ratio.clamp(0.25, 8.0)
-        } else {
-            DEFAULT_ASPECT_RATIO
-        };
-        let viewport_height_px = if viewport_height_px.is_finite() {
-            viewport_height_px.max(1.0)
+        if !view.fov_y_rad.is_finite() {
+            view.fov_y_rad = DEFAULT_FOV_Y_RAD;
+        }
+        view.viewport_height_px = if view.viewport_height_px.is_finite() {
+            view.viewport_height_px.max(1.0)
         } else {
             DEFAULT_SSE_VIEWPORT_HEIGHT_PX
         };
 
-        let lod_max = view_config.lod_max.min(MAX_LOD_LEVEL);
-        let quality = view_config.lod_quality;
-        let radius_chunks = view_config.radius_chunks.max(0);
-        let config_changed = self.last_lod_max != Some(lod_max)
-            || self.last_lod_quality != Some(quality)
-            || self.last_focus.is_none();
-
-        // 真实视口 SSE + 视锥外粗壳视图刷新门控（按完整 3D 姿态角判定转向）：
-        // - 配置 / 投影 / 宽高比（> 1e-3）/ 视口高度（> 4px）/ 瞬移（>= 16m）/ 完整 3D 姿态猛转（>= 45°）立即生效；
-        // - 微小瞄准晃动（完整 3D 姿态角 < 8°）且位移（< 1.5m）零开销跳过；
-        // - 常规连续移动（>= 1.5m）或常规转头（完整 3D 姿态角 >= 8°）按最小间隔 >= 33ms（~30Hz）合并节流。
-        let should_update = if let Some(prev) = self.last_view {
-            let move_dist_sq = pos_dist_sq(prev.camera_pos, camera_pos);
-            let prev_basis = orthonormal_camera_basis(prev.camera_forward, prev.camera_up);
-            let cur_basis = orthonormal_camera_basis(sanitized_forward, sanitized_up);
-            let (big_turn, regular_turn) = match (prev_basis, cur_basis) {
-                (Some((r1, u1, f1)), Some((r2, u2, f2))) => {
-                    // 完整 3D 姿态角（由 SO(3) 旋转矩阵迹推导）：cos(theta) = (tr(R) - 1) / 2。
-                    let trace = dot_vec3(r1, r2) + dot_vec3(u1, u2) + dot_vec3(f1, f2);
-                    let cos_theta = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0);
-                    const TURN_COS_EPS: f32 = 1e-5;
-                    (
-                        cos_theta <= std::f32::consts::FRAC_1_SQRT_2 + TURN_COS_EPS,
-                        cos_theta <= 8.0_f32.to_radians().cos() + TURN_COS_EPS,
-                    )
-                }
-                (None, None) => (false, false),
-                _ => (true, true),
-            };
-            let immediate = config_changed
-                || (lod_max == 0 && self.last_focus != Some(focus))
-                || prev.root_radius != radius_chunks
-                || (prev.fov_y_rad - fov_y_rad).abs() > 1e-3
-                || (prev.aspect_ratio - aspect_ratio).abs() > 1e-3
-                || (prev.viewport_height_px - viewport_height_px).abs() > 4.0
-                || move_dist_sq >= VIEW_SYNC_TELEPORT_DIST_SQ
-                || big_turn;
+        // 投影、LOD 配置、纯 L0 跨块和瞬移立即生效。仅对普通位移合并节流。
+        if let Some(prev) = self.last_view {
+            let move_dist_sq = pos_dist_sq(prev.camera_pos, view.camera_pos);
+            let immediate = self.last_lod_max != Some(view.max_lod)
+                || self.last_lod_quality != Some(view.quality)
+                || self.last_focus.is_none()
+                || (view.max_lod == 0 && self.last_focus != Some(focus))
+                || prev.root_radius != view.root_radius
+                || prev.fov_y_rad != view.fov_y_rad
+                || prev.viewport_height_px != view.viewport_height_px
+                || move_dist_sq >= VIEW_SYNC_TELEPORT_DIST_SQ;
             let interval_elapsed = self
                 .last_view_sync_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= VIEW_SYNC_MIN_INTERVAL);
-            immediate
-                || ((move_dist_sq >= VIEW_SYNC_MIN_MOVE_DIST_SQ || regular_turn)
-                    && interval_elapsed)
-        } else {
-            true
-        };
-
-        if !should_update {
-            return;
+            if !immediate && (move_dist_sq < VIEW_SYNC_MIN_MOVE_DIST_SQ || !interval_elapsed) {
+                return;
+            }
         }
 
-        self.last_lod_max = Some(lod_max);
-        self.last_lod_quality = Some(quality);
+        self.last_lod_max = Some(view.max_lod);
+        self.last_lod_quality = Some(view.quality);
         self.last_focus = Some(focus);
-
-        let view = LodViewParams {
-            camera_pos,
-            camera_forward: sanitized_forward,
-            camera_up: sanitized_up,
-            fov_y_rad,
-            aspect_ratio,
-            viewport_height_px,
-            max_lod: lod_max,
-            quality,
-            root_radius: radius_chunks,
-        };
         self.last_view = Some(view);
         self.last_view_sync_at = Some(now);
         streamer.update_view(view);

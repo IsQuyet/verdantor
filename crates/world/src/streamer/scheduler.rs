@@ -648,7 +648,19 @@ impl WorldStreamer {
     /// 沿真实换挡依赖图（`push_action_dependencies`）从所有待交付粗化根节点前向传播粗化优先级，
     /// 覆盖直接粗化节点与多跳传递 `UpdateSpec`/`Refine` 粗尺度依赖，消除持续近景积压下的整批粗化饿死。
     pub(super) fn refresh_coarsening_priorities(&mut self) {
-        if self.delivery.stale_ancestor_counts_is_empty() {
+        let mut best_act: crate::lod_tree::FastHashMap<TransitionAction, u8> =
+            crate::lod_tree::FastHashMap::default();
+        // 按层级从高到低分桶出队，保证每个动作至多被最高优先级展开一次（消除跨层级重复回访）。
+        let mut buckets: [Vec<TransitionAction>; crate::lod::LOD_LEVEL_COUNT] = Default::default();
+        for anc in self.delivery.stale_ancestor_counts_iter() {
+            if anc.level > 0 && self.is_desired(anc) && !self.is_delivered(anc) {
+                let root = TransitionAction::Deliver(anc);
+                best_act.insert(root, anc.level);
+                buckets[anc.level as usize].push(root);
+            }
+        }
+        // 等待细化的旧父块也有祖先计数。只有待交付的粗化根才能发起优先级传播。
+        if best_act.is_empty() {
             let scheduling = &self.scheduling;
             let mut changed_lods = Vec::new();
             let had_ancestor_flip = self.delivery.clear_coarsening_priorities_collecting(
@@ -657,20 +669,6 @@ impl WorldStreamer {
             );
             self.apply_coarsening_priority_updates(&changed_lods, had_ancestor_flip);
             return;
-        }
-        let mut best_act: crate::lod_tree::FastHashMap<TransitionAction, u8> =
-            crate::lod_tree::FastHashMap::default();
-        // 按层级从高到低分桶出队，保证每个动作至多被最高优先级展开一次（消除跨层级重复回访）。
-        let mut buckets: [Vec<TransitionAction>; crate::lod::LOD_LEVEL_COUNT] = Default::default();
-        for anc in self.delivery.stale_ancestor_counts_iter() {
-            if anc.level > 0 && self.is_desired(anc) && !self.is_delivered(anc) {
-                let root = TransitionAction::Deliver(anc);
-                let prio = anc.level;
-                if prio > best_act.get(&root).copied().unwrap_or(0) {
-                    best_act.insert(root, prio);
-                    buckets[prio as usize].push(root);
-                }
-            }
         }
         let include_l0_leaves = !self.delivery.pending_spec_updates_is_empty();
         let mut memo = super::transition::PriorityDepMemo::default();
