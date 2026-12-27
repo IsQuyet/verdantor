@@ -135,11 +135,6 @@ impl WorldStreamer {
         need_sort
     }
 
-    pub(super) fn register_l0_closure(&mut self, coord: ChunkCoord, high_priority: bool) -> bool {
-        let _ = self.residency.register_l0_closure(coord);
-        self.ensure_closure_gen_queued(coord, high_priority)
-    }
-
     pub(super) fn unregister_l0_closure(&mut self, coord: ChunkCoord) {
         let released = self.residency.unregister_l0_closure(coord);
         for nb in released {
@@ -148,6 +143,7 @@ impl WorldStreamer {
             {
                 self.scheduling.remove_in_flight_gen(nb);
                 self.scheduling.clear_priority_gen(nb);
+                self.scheduling.remove_pending_gen_fast(nb);
             }
         }
     }
@@ -163,8 +159,25 @@ impl WorldStreamer {
         if high_priority {
             self.physics.mark_priority_mesh(coord);
         }
-        let need_sort = self.register_l0_closure(coord, high_priority);
-        if self.is_ready_to_mesh(coord) {
+        let _ = self.residency.register_l0_closure(coord);
+        let can_mesh =
+            self.scheduling.lod_tree().contains_l0(coord) || self.physics.has_demand(coord);
+        let mut need_sort = false;
+        let mut ready = can_mesh;
+        for dz in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    let Some(nb) = coord.offset(dx, dy, dz) else {
+                        continue;
+                    };
+                    if !self.has_l0_chunk_data(nb) {
+                        ready = false;
+                        need_sort |= self.enqueue_gen(nb, high_priority);
+                    }
+                }
+            }
+        }
+        if ready {
             self.scheduling.mark_mesh_ready(coord);
         } else {
             self.scheduling.mark_mesh_needs(coord);
@@ -204,7 +217,7 @@ impl WorldStreamer {
         &mut self,
         coord: ChunkCoord,
         data: Arc<ChunkData>,
-        summary: ChunkLightSummary,
+        summary: Option<ChunkLightSummary>,
     ) {
         self.maybe_fold_loaded_uniform_dirty(coord, &data);
         self.install_loaded_l0_chunk_folded(coord, data, summary);
@@ -214,15 +227,21 @@ impl WorldStreamer {
         &mut self,
         coord: ChunkCoord,
         data: Arc<ChunkData>,
-        summary: ChunkLightSummary,
+        summary: Option<ChunkLightSummary>,
     ) {
         let target_if_desired = self
             .scheduling
             .lod_tree()
             .contains_l0(coord)
             .then(|| self.desired_delivery_key(LodCoord::l0(coord)));
-        self.insert_chunk(coord, data);
-        self.lighting.upsert_summary_and_mark_dirty(coord, summary);
+        if let Some(s) = summary {
+            self.insert_chunk(coord, data);
+            self.lighting.upsert_summary_and_mark_dirty(coord, s);
+        } else {
+            self.lighting
+                .enqueue_summary_extract(coord, Arc::clone(&data), &self.content);
+            self.insert_chunk(coord, data);
+        }
         if let Some(target) = target_if_desired {
             let lod = LodCoord::l0(coord);
             let DeliveryKey::L0Full { input_rev } = target else {
@@ -330,6 +349,7 @@ impl WorldStreamer {
     }
 
     pub(in crate::streamer) fn insert_chunk(&mut self, coord: ChunkCoord, chunk: Arc<ChunkData>) {
+        self.scheduling.remove_pending_gen_fast(coord);
         self.lighting.cancel_pending_unload(coord);
         self.residency.insert_chunk(coord, chunk);
     }
@@ -346,7 +366,8 @@ impl WorldStreamer {
         &mut self,
         coord: ChunkCoord,
     ) -> Option<Arc<ChunkData>> {
-        let (prev, sky_mask) = self.residency.remove_chunk(coord)?;
+        let cached_col = self.lighting.summary_col_blocked(coord);
+        let (prev, sky_mask) = self.residency.remove_chunk(coord, cached_col)?;
         if let Some(mask) = sky_mask {
             self.lighting
                 .cache_sky_col_blocked_or_compute(coord, || mask);

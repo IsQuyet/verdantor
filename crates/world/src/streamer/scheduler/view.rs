@@ -1,14 +1,13 @@
 //! 视图切面协调与增量队列重对账。
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use voxel::ChunkCoord;
 
 use super::MANHATTAN_2_OFFSETS;
 use crate::{
-    lighting::ChunkLightSummary,
     lod::{LodCoord, MAX_LOD_LEVEL},
-    lod_tree::{LodContentBounds, LodViewParams, NodeEval, RegionClass},
+    lod_tree::{LodContentBounds, LodViewParams, NodeEval, RegionClass, TRANSITION_FACE_DIRS},
     streamer::{
         CAMERA_ROOT_VERT_MARGIN_M, WorldStreamer, same_view_geometry, streamer_pool,
         transition::TransitionAction, within_radius,
@@ -138,11 +137,13 @@ impl WorldStreamer {
             return;
         }
 
+        let full_reconcile = force || prev_max_lod != Some(view.max_lod);
         let max_lod = self.config.max_lod;
         let keep_radius = view
             .root_radius
             .saturating_add(self.config.unload_hysteresis);
         let mut dropped_chunks = Vec::new();
+        let mut clear_refreshes = Vec::new();
 
         for &lod in &diff.removed {
             let _ = self.delivery.pending_spec_remove(lod);
@@ -168,6 +169,8 @@ impl WorldStreamer {
                         || self.is_delivered(lod)
                     {
                         self.scheduling.insert_hysteresis(coord);
+                    } else if !self.residency.has_supply_ref(coord) {
+                        self.scheduling.remove_pending_gen_fast(coord);
                     }
                 } else {
                     self.scheduling.remove_hysteresis(coord);
@@ -183,6 +186,7 @@ impl WorldStreamer {
                     if !self.residency.has_supply_ref(coord) {
                         self.scheduling.remove_in_flight_gen(coord);
                         self.scheduling.clear_priority_gen(coord);
+                        self.scheduling.remove_pending_gen_fast(coord);
                     }
                     if self.is_delivered(lod) {
                         self.insert_stale_delivered(lod);
@@ -191,6 +195,9 @@ impl WorldStreamer {
             } else {
                 self.scheduling.remove_in_flight_lod(lod);
                 self.delivery.remove_staged(lod);
+                if self.scheduling.remove_pending_lod(lod) && !self.delivery.is_delivered(lod) {
+                    clear_refreshes.push(lod);
+                }
                 if self.is_delivered(lod) {
                     // 留在屏上等待 poll() 卸载或原子换挡退场的旧粗节点严禁提前清空刷新义务：
                     // 若在 poll() 前相机折返使其重回 desired，仍须继续完成最新内容刷新。
@@ -222,6 +229,7 @@ impl WorldStreamer {
             if !self.residency.has_supply_ref(coord) {
                 self.scheduling.remove_in_flight_gen(coord);
                 self.scheduling.clear_priority_gen(coord);
+                self.scheduling.remove_pending_gen_fast(coord);
             }
             let lod = LodCoord::l0(coord);
             if self.is_delivered(lod) {
@@ -233,47 +241,49 @@ impl WorldStreamer {
             streamer_pool().spawn(move || drop(dropped_chunks));
         }
 
-        if (cut_changed || force) && !self.delivery.stale_is_empty() {
-            let mut drop_stale = Vec::new();
-            let mut cleanup_stale = Vec::new();
-            for lod in self.delivery.stale_keys() {
-                if !self.is_delivered(lod) || self.is_desired(lod) {
-                    drop_stale.push(lod);
-                    continue;
+        if full_reconcile {
+            if !self.delivery.stale_is_empty() {
+                #[cfg(test)]
+                self.delivery.note_stale_full_scan();
+                let mut drop_stale = Vec::new();
+                let mut cleanup_stale = Vec::new();
+                for lod in self.delivery.stale_keys() {
+                    if !self.is_delivered(lod) || self.is_desired(lod) {
+                        drop_stale.push(lod);
+                        continue;
+                    }
+                    let has_replacement = self.find_desired_ancestor(lod).is_some()
+                        || (lod.level > 0 && self.overlaps_desired_space(lod));
+                    if !has_replacement {
+                        cleanup_stale.push(lod);
+                    }
                 }
-                let has_replacement = self.find_desired_ancestor(lod).is_some()
-                    || (lod.level > 0 && self.overlaps_desired_space(lod));
-                if !has_replacement {
-                    cleanup_stale.push(lod);
+                for lod in drop_stale {
+                    self.remove_stale_delivered(lod);
+                }
+                for lod in cleanup_stale {
+                    self.delivery.mark_stale_cleanup_dirty(lod);
+                    self.delivery
+                        .wake_action_waiters(TransitionAction::Refine(lod));
                 }
             }
-            for lod in drop_stale {
-                self.remove_stale_delivered(lod);
-            }
-            for lod in cleanup_stale {
-                self.delivery.mark_stale_cleanup_dirty(lod);
-                self.delivery
-                    .wake_action_waiters(TransitionAction::Refine(lod));
-            }
-        }
 
-        let residency = &self.residency;
-        self.scheduling
-            .retain_pending_gen(focus_chunk, |lod_tree, c| {
-                if residency.has_chunk(c) {
-                    return false;
-                }
-                lod_tree.contains_l0(c)
-                    || (residency.has_supply_ref(c) && !residency.has_l0_data_excluding_baseline(c))
-            });
+            let residency = &self.residency;
+            self.scheduling
+                .retain_pending_gen(focus_chunk, |lod_tree, c| {
+                    if residency.has_chunk(c) {
+                        return false;
+                    }
+                    lod_tree.contains_l0(c)
+                        || (residency.has_supply_ref(c)
+                            && !residency.has_l0_data_excluding_baseline(c))
+                });
 
-        let mut clear_refreshes = Vec::new();
-        let pending_candidates: Vec<LodCoord> = {
-            let mut list = Vec::new();
+            let mut pending_candidates = Vec::new();
             let delivery = &self.delivery;
             self.scheduling.retain_pending_lod(|lod_tree, lod| {
                 if lod_tree.is_desired(lod) {
-                    list.push(lod);
+                    pending_candidates.push(lod);
                     true
                 } else {
                     if !delivery.is_delivered(lod) {
@@ -282,28 +292,56 @@ impl WorldStreamer {
                     false
                 }
             });
-            list
-        };
-        let drop_pending_lods: HashSet<LodCoord> = pending_candidates
-            .into_iter()
-            .filter(|&lod| {
-                if self.scheduling.has_in_flight_lod(lod) {
-                    return true;
+            let drop_pending_lods: HashSet<LodCoord> = pending_candidates
+                .into_iter()
+                .filter(|&lod| {
+                    if self.scheduling.has_in_flight_lod(lod) {
+                        return true;
+                    }
+                    let target = self.desired_delivery_key(lod);
+                    let delivered_ok = self
+                        .delivered_key(lod)
+                        .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k));
+                    let staged_ok = self
+                        .staged_key(lod)
+                        .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k));
+                    delivered_ok || staged_ok
+                })
+                .collect();
+            if !drop_pending_lods.is_empty() {
+                self.scheduling
+                    .retain_pending_lod(|_, lod| !drop_pending_lods.contains(&lod));
+            }
+        } else if cut_changed && !self.delivery.stale_is_empty() {
+            // 常规增量移动沿 `diff.removed` 向上回溯至 MAX_LOD_LEVEL（覆盖降档后残留的高层旧祖先）
+            // 并剪枝向下遍历失去替代者的滞留子节点，绝不每步全表扫描 `stale_delivered`。
+            let mut checked_ancestors: HashSet<LodCoord> = HashSet::new();
+            for &r in &diff.removed {
+                let mut cur = r;
+                while cur.level < MAX_LOD_LEVEL {
+                    cur = cur.parent();
+                    if !checked_ancestors.insert(cur) {
+                        break;
+                    }
+                    if self.delivery.is_stale(cur)
+                        && !self.overlaps_desired_space(cur)
+                        && self.find_desired_ancestor(cur).is_none()
+                    {
+                        self.delivery.mark_stale_cleanup_dirty(cur);
+                        self.delivery
+                            .wake_action_waiters(TransitionAction::Refine(cur));
+                    }
                 }
-                let target = self.desired_delivery_key(lod);
-                let delivered_ok = self
-                    .delivered_key(lod)
-                    .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k));
-                let staged_ok = self
-                    .staged_key(lod)
-                    .is_some_and(|k| k.satisfies(target) && self.is_key_backed(lod, k));
-                delivered_ok || staged_ok
-            })
-            .collect();
-        if !drop_pending_lods.is_empty() {
-            self.scheduling
-                .retain_pending_lod(|_, lod| !drop_pending_lods.contains(&lod));
+                if r.level > 0
+                    && self.stale_ancestor_count(r) > 0
+                    && !self.overlaps_desired_space(r)
+                    && self.find_desired_ancestor(r).is_none()
+                {
+                    self.mark_stale_subtree_without_replacement(r);
+                }
+            }
         }
+
         for lod in clear_refreshes {
             self.residency.clear_lod_refresh(lod);
         }
@@ -319,9 +357,12 @@ impl WorldStreamer {
                     && let Some(supply) = self.residency.take_supply_chunk(coord)
                 {
                     self.maybe_fold_loaded_uniform_dirty(coord, &supply);
-                    let summary = ChunkLightSummary::extract(&supply, &self.content);
+                    self.lighting.enqueue_summary_extract(
+                        coord,
+                        Arc::clone(&supply),
+                        &self.content,
+                    );
                     self.insert_chunk(coord, supply);
-                    self.lighting.upsert_summary_and_mark_dirty(coord, summary);
                 }
 
                 let target = self.desired_delivery_key(lod);
@@ -359,6 +400,8 @@ impl WorldStreamer {
                     self.delivery.remove_staged(lod);
                     self.scheduling.remove_in_flight_lod(lod);
                     self.enqueue_or_stage_cached_lod(lod, target, focus_chunk);
+                } else if self.scheduling.pending_lod_contains(lod) {
+                    self.scheduling.remove_pending_lod(lod);
                 }
             }
         }
@@ -366,12 +409,10 @@ impl WorldStreamer {
         // 当邻近细化/粗化改变了留在 Cut 中粗块的 TransitionSpec 时，失效在途/暂存旧版并触发重构或缓存热替换。
         // 常规相机移动（max_lod 未变且 !force）仅增量检查切面变化集合 2 跳曼哈顿邻域内的粗节点，避免每步全表扫描已交付表。
         if cut_changed || force {
-            if !self.delivery.stale_ancestor_counts_is_empty() {
-                // 切面变化可能改变粗化根的边界依赖或仍 eligible 的 Refine 子树目标叶；
-                // 此处仅置脏，统一由批末 `reclassify_and_sort_pending_lod` 单次传播刷新。
-                self.delivery.mark_coarsening_priorities_dirty();
-            }
-            if force || prev_max_lod != Some(view.max_lod) {
+            if full_reconcile {
+                if !self.delivery.stale_ancestor_counts_is_empty() {
+                    self.delivery.mark_coarsening_priorities_dirty();
+                }
                 let stale_staged: Vec<LodCoord> = self
                     .delivery
                     .staged_keys()
@@ -417,13 +458,16 @@ impl WorldStreamer {
                     if cur.level > 0 {
                         changed_coarse.insert(cur);
                     }
-                    while cur.level < view.max_lod {
+                    while cur.level < MAX_LOD_LEVEL {
                         cur = cur.parent();
                         if !changed_coarse.insert(cur) {
                             break;
                         }
                     }
                 }
+                let track_coarsen_dirty = !self.delivery.stale_ancestor_counts_is_empty()
+                    && !self.delivery.coarsening_priorities_dirty();
+                let mut touches_coarsening = false;
                 let mut spec_candidates: HashSet<LodCoord> = HashSet::new();
                 for &x in &changed_coarse {
                     if self.delivery.is_stale(x) {
@@ -434,6 +478,29 @@ impl WorldStreamer {
                             self.delivery
                                 .wake_action_waiters(TransitionAction::Refine(x));
                         }
+                        if track_coarsen_dirty {
+                            touches_coarsening = true;
+                        }
+                    } else if track_coarsen_dirty
+                        && ((self.is_desired(x) && self.stale_ancestor_count(x) > 0)
+                            || self.delivery.coarsening_priority_in_map(x))
+                    {
+                        touches_coarsening = true;
+                    }
+                    if track_coarsen_dirty && !touches_coarsening {
+                        for (_, dir) in TRANSITION_FACE_DIRS {
+                            if let Some(c) = x.coord.offset(dir[0], dir[1], dir[2]) {
+                                let nb = LodCoord::new(x.level, c);
+                                if (self.is_desired(nb) && self.stale_ancestor_count(nb) > 0)
+                                    || self.delivery.is_stale(nb)
+                                    || self.delivery.coarsening_priority_in_map(nb)
+                                    || self.delivery.pending_spec_contains(nb)
+                                {
+                                    touches_coarsening = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
                     for [dx, dy, dz] in MANHATTAN_2_OFFSETS {
                         if let Some(c) = x.coord.offset(dx, dy, dz) {
@@ -441,11 +508,15 @@ impl WorldStreamer {
                             if self.delivery.staged_contains(cand)
                                 || self.scheduling.has_in_flight_lod(cand)
                                 || self.is_delivered(cand)
+                                || self.scheduling.pending_lod_contains(cand)
                             {
                                 spec_candidates.insert(cand);
                             }
                         }
                     }
+                }
+                if touches_coarsening {
+                    self.delivery.mark_coarsening_priorities_dirty();
                 }
                 if self.delivery.has_empty_stale_candidates() {
                     self.delivery.mark_empty_retire_dirty();
@@ -494,21 +565,50 @@ impl WorldStreamer {
                             }
                         }
                     }
+                    if self.scheduling.pending_lod_contains(lod)
+                        && (self.scheduling.has_in_flight_lod(lod)
+                            || self.is_delivered_key_current(lod)
+                            || self.is_staged_key_current(lod))
+                    {
+                        let _ = self.scheduling.remove_pending_lod(lod);
+                    }
                 }
             }
         }
 
-        // 升序排列 (priority, Reverse(dist2))，使 pop() 优先弹出高优先级且距焦点最近的区块。
         if !self.scheduling.pending_gen_is_empty() {
             self.sort_pending_gen();
         }
-        if !self.scheduling.pending_lod_is_empty() {
+        if !dispatch_async
+            && !self.scheduling.pending_lod_is_empty()
+            && (self.delivery.coarsening_priorities_dirty()
+                || self.scheduling.pending_lod_needs_reclassify(focus_chunk))
+        {
             self.reclassify_and_sort_pending_lod(focus_chunk);
         }
 
         // 非 poll() 入口仅启动后台任务与写入 staged_meshes，绝不提前结算换挡或发射视觉事件。
         if dispatch_async {
             self.dispatch_pending();
+        }
+    }
+
+    fn mark_stale_subtree_without_replacement(&mut self, node: LodCoord) {
+        if node.level == 0 {
+            return;
+        }
+        for child in node.children() {
+            if self.delivery.is_stale(child)
+                && self.find_desired_ancestor(child).is_none()
+                && !(child.level > 0 && self.overlaps_desired_space(child))
+            {
+                self.delivery.mark_stale_cleanup_dirty(child);
+                self.delivery
+                    .wake_action_waiters(TransitionAction::Refine(child));
+            }
+            if child.level > 0 && self.stale_ancestor_count(child) > 0 {
+                self.mark_stale_subtree_without_replacement(child);
+            }
         }
     }
 }

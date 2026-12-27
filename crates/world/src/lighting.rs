@@ -595,6 +595,12 @@ impl LightWorld {
         dirty
     }
 
+    /// 只读读取已注册区块的 16×16 天光列遮挡位掩码（若存在）。
+    #[must_use]
+    pub fn summary_col_blocked(&self, coord: ChunkCoord) -> Option<[u64; 4]> {
+        self.entries.get(&coord).map(|e| e.summary.col_blocked)
+    }
+
     /// 判断当前已驻留光照列 `(coord.x, coord.z)` 中是否存在位于 `coord.y` 以下的区块（供非 L0 远端编辑触发下层天光重算）。
     #[must_use]
     pub fn has_column_below(&self, coord: ChunkCoord) -> bool {

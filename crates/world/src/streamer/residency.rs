@@ -757,6 +757,7 @@ impl VoxelResidency {
     pub(super) fn remove_chunk(
         &mut self,
         coord: ChunkCoord,
+        cached_col_blocked: Option<[u64; 4]>,
     ) -> Option<(Arc<ChunkData>, Option<[u64; 4]>)> {
         let prev = self.chunks.remove(&coord)?;
         self.sub_chunk_stats(&prev);
@@ -764,7 +765,10 @@ impl VoxelResidency {
         let mut sky_mask_to_cache = None;
         if !keep_in_vdb {
             if self.active_dirty_l0.contains(&coord) {
-                sky_mask_to_cache = Some(ChunkLightSummary::extract_col_blocked(&prev));
+                sky_mask_to_cache = Some(
+                    cached_col_blocked
+                        .unwrap_or_else(|| ChunkLightSummary::extract_col_blocked(&prev)),
+                );
             }
             if self.vdb_present.remove(&coord) {
                 self.vdb.set_chunk_arc(coord, Arc::clone(&self.air_chunk));

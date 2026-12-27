@@ -569,9 +569,16 @@ impl WorldStreamer {
         Some(loaded)
     }
 
-    /// 物化指定期望 L0 区块以供邻域点光直达。
+    /// 物化指定期望 L0 区块以供邻域点光直达（若已驻留但摘要尚未提取，则立即同步补提）。
     fn materialize_desired_l0_chunk_for_edit(&mut self, coord: ChunkCoord) {
-        if self.residency.has_chunk(coord) || !self.is_visual_l0_target(coord) {
+        if self.residency.has_chunk(coord) {
+            if let Some(data) = self.lighting.take_pending_summary_entry(coord) {
+                let summary = ChunkLightSummary::extract(&data, &self.content);
+                self.lighting.upsert_summary_and_mark_dirty(coord, summary);
+            }
+            return;
+        }
+        if !self.is_visual_l0_target(coord) {
             return;
         }
         let data = if self.residency.vdb_contains(coord) {
@@ -583,7 +590,7 @@ impl WorldStreamer {
         };
         self.scheduling.remove_in_flight_gen(coord);
         let summary = ChunkLightSummary::extract(&data, &self.content);
-        self.install_loaded_l0_chunk(coord, data, summary);
+        self.install_loaded_l0_chunk(coord, data, Some(summary));
     }
 
     fn finalize_authoritative_chunk_edits(
@@ -692,6 +699,61 @@ impl WorldStreamer {
 
         let dirty_chunks =
             self.finish_dirty_l0_geometry_refresh(&dirty_set, dispatch_after_refresh);
+
+        if !self.lighting.pending_summary_extract_is_empty() {
+            let mut to_extract = Vec::new();
+            let mut touched_cols: HashSet<(i64, i64)> =
+                HashSet::with_capacity(modified_chunks.len());
+            for (coord, _) in &modified_chunks {
+                touched_cols.insert((coord.x, coord.z));
+                for dz in -1_i64..=1 {
+                    for dy in -1_i64..=1 {
+                        for dx in -1_i64..=1 {
+                            if let Some(nb) = coord.offset(dx, dy, dz)
+                                && self.residency.has_chunk(nb)
+                                && let Some(data) = self.lighting.take_pending_summary_entry(nb)
+                            {
+                                to_extract.push((nb, data));
+                            }
+                        }
+                    }
+                }
+            }
+            for &coord in &dirty_set {
+                if self.residency.has_chunk(coord)
+                    && let Some(data) = self.lighting.take_pending_summary_entry(coord)
+                {
+                    to_extract.push((coord, data));
+                }
+            }
+            for col_coord in self
+                .lighting
+                .take_pending_summary_entries_in_columns(&touched_cols)
+            {
+                if self.residency.has_chunk(col_coord.0) {
+                    to_extract.push(col_coord);
+                }
+            }
+            if !to_extract.is_empty() {
+                let extracted: Vec<(ChunkCoord, ChunkLightSummary)> = if to_extract.len() <= 1 {
+                    to_extract
+                        .into_iter()
+                        .map(|(c, d)| (c, ChunkLightSummary::extract(&d, &self.content)))
+                        .collect()
+                } else {
+                    let content = &self.content;
+                    streamer_pool().install(|| {
+                        to_extract
+                            .par_iter()
+                            .map(|(c, d)| (*c, ChunkLightSummary::extract(d, content)))
+                            .collect()
+                    })
+                };
+                for (c, summary) in extracted {
+                    self.lighting.upsert_summary_and_mark_dirty(c, summary);
+                }
+            }
+        }
 
         // 在全部受影响 L0 区块与邻域均已物化就绪后一次性结算光照，通过程序化地形场 + VDB 权威列顶遮挡保证 0 漏光。
         let light_seeds = self.lighting.take_pending_dirty();
@@ -1212,12 +1274,11 @@ impl WorldStreamer {
                 queued += 1;
             }
         }
-        if queued > 0 {
-            if self.delivery.coarsening_priorities_dirty() {
-                self.reclassify_and_sort_pending_lod(center);
-            } else {
-                self.scheduling.sort_pending_lod_all();
-            }
+        if queued > 0
+            && (self.delivery.coarsening_priorities_dirty()
+                || self.scheduling.pending_lod_needs_reclassify(center))
+        {
+            self.reclassify_and_sort_pending_lod(center);
         }
         coverage_changed || queued > 0
     }

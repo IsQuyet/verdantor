@@ -51,19 +51,20 @@ impl WorldStreamer {
                 // 先执行基线均匀脏块折叠，再按既定视觉/供给去向安装或缓存（折叠不改变切面与供给引用）。
                 self.maybe_fold_loaded_uniform_dirty(coord, &auth_data);
                 if had_visual {
-                    let auth_summary = if vdb_override {
-                        ChunkLightSummary::extract(&auth_data, &self.content)
-                    } else {
-                        summary.unwrap_or_else(|| {
-                            ChunkLightSummary::extract(&auth_data, &self.content)
-                        })
-                    };
+                    let auth_summary = if vdb_override { None } else { summary };
                     self.install_loaded_l0_chunk_folded(coord, auth_data, auth_summary);
+                    #[cfg(test)]
+                    self.scheduling.record_valid_worker_completion();
                 } else {
                     let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
-                    self.residency
+                    let _inserted = self
+                        .residency
                         .insert_supply_if_needed(coord, auth_data, is_clean);
                     self.wake_waiting_l0_meshes_for_data(coord);
+                    #[cfg(test)]
+                    if _inserted {
+                        self.scheduling.record_valid_worker_completion();
+                    }
                 }
             }
             WorkerDone::Mesh {
@@ -109,6 +110,8 @@ impl WorldStreamer {
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                 let stamp = L0GeometryStamp::new(current_rev);
                 self.install_complete_l0_slot(coord, &geom, stamp, need_visual, need_physics);
+                #[cfg(test)]
+                self.scheduling.record_valid_worker_completion();
                 if need_visual {
                     self.stage_node(
                         lod,
@@ -159,6 +162,8 @@ impl WorldStreamer {
                     }
                     return;
                 }
+                #[cfg(test)]
+                self.scheduling.record_valid_worker_completion();
                 self.stage_node(coord, key, geom);
             }
         }
@@ -250,8 +255,7 @@ impl WorldStreamer {
                 self.scheduling.clear_priority_gen(coord);
                 if need_visual {
                     let data = self.residency.vdb_get_chunk_arc_or_uniform(coord);
-                    let summary = ChunkLightSummary::extract(&data, &self.content);
-                    self.install_loaded_l0_chunk(coord, data, summary);
+                    self.install_loaded_l0_chunk(coord, data, None);
                 } else {
                     self.wake_waiting_l0_meshes_for_data(coord);
                 }
@@ -467,8 +471,9 @@ impl WorldStreamer {
 
         let lod_slots = visual_mesh_slots.saturating_sub(spawned_visual_l0);
         if lod_slots > 0
-            && self.delivery.coarsening_priorities_dirty()
             && !self.scheduling.pending_lod_is_empty()
+            && (self.delivery.coarsening_priorities_dirty()
+                || self.scheduling.pending_lod_needs_reclassify(center))
         {
             self.reclassify_and_sort_pending_lod(center);
         }

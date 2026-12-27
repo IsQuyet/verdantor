@@ -341,6 +341,27 @@ impl WorldStreamer {
         }
     }
 
+    pub(in crate::streamer) fn for_each_desired_leaf_for_priority(
+        &self,
+        node: LodCoord,
+        include_l0: bool,
+        f: &mut impl FnMut(LodCoord),
+    ) {
+        if self.is_desired(node) {
+            if include_l0 || node.level > 0 {
+                f(node);
+            }
+            return;
+        }
+        if node.level == 0 || (!include_l0 && node.level == 1) || !self.overlaps_desired_space(node)
+        {
+            return;
+        }
+        for child in node.children() {
+            self.for_each_desired_leaf_for_priority(child, include_l0, f);
+        }
+    }
+
     fn check_action_locally_ready(&self, act: TransitionAction) -> LocalReadiness {
         match act {
             TransitionAction::Refine(anc) => {
@@ -464,6 +485,10 @@ impl WorldStreamer {
         mut memo: Option<&mut PriorityDepMemo>,
         push_dep: &mut impl FnMut(TransitionAction),
     ) {
+        let use_pending_index = memo.is_some();
+        if leaf.level == 0 && use_pending_index && self.delivery.pending_spec_updates_is_empty() {
+            return;
+        }
         let leaf_spec = if leaf.level > 0 {
             match memo.as_deref_mut() {
                 Some(m) => m.transition_spec(self.scheduling.lod_tree(), leaf),
@@ -483,7 +508,8 @@ impl WorldStreamer {
                 {
                     push_dep(TransitionAction::Refine(nb_anc));
                 }
-            } else if let Some(nb_anc) = self.delivered_covering_node(nb_same)
+            } else if (!use_pending_index || !self.delivery.pending_spec_updates_is_empty())
+                && let Some(nb_anc) = self.delivered_covering_node(nb_same)
                 && nb_anc.level > leaf.level
                 && self.is_desired(nb_anc)
                 && self.needs_delivered_spec_update_memoized(nb_anc, memo.as_deref_mut())
@@ -516,8 +542,16 @@ impl WorldStreamer {
         mut memo: Option<&mut PriorityDepMemo>,
         push_dep: &mut impl FnMut(TransitionAction),
     ) {
+        let use_pending_index = memo.is_some();
+        if use_pending_index && self.delivery.pending_spec_updates_is_empty() {
+            return;
+        }
         let mut check_neighbor = |opp_face: mesher::TransitionFace, nb: LodCoord| {
-            if nb.level == 0 || !self.is_desired(nb) || !self.is_delivered(nb) {
+            if nb.level == 0
+                || (use_pending_index && !self.delivery.pending_spec_contains(nb))
+                || !self.is_desired(nb)
+                || !self.is_delivered(nb)
+            {
                 return;
             }
             let Some(delivered_spec) = self.delivered_spec(nb) else {
@@ -923,12 +957,6 @@ impl PriorityDepMemo {
 
     #[inline]
     fn needs_spec_update(&mut self, streamer: &WorldStreamer, nb: LodCoord) -> bool {
-        if nb.level == 0 || !streamer.is_desired(nb) || !streamer.is_delivered(nb) {
-            return false;
-        }
-        match streamer.delivered_spec(nb) {
-            None => false,
-            Some(old_spec) => old_spec != self.transition_spec(streamer.scheduling.lod_tree(), nb),
-        }
+        nb.level > 0 && streamer.delivery.pending_spec_contains(nb)
     }
 }
