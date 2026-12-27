@@ -343,9 +343,9 @@ impl WorldSyncState {
                     old.slot_gpu.flags &= !TerrainSlotGpu::FLAG_ACTIVE;
                     arena.with_bridge(|b| b.update_slot(old.slot_id, old.slot_gpu));
                     if let Some(t0) = hide_t0 {
-                        self.frame_profile_accum.hide_cmd_ns = self
+                        self.frame_profile_accum.slot_deactivate_ns = self
                             .frame_profile_accum
-                            .hide_cmd_ns
+                            .slot_deactivate_ns
                             .saturating_add(t0.elapsed().as_nanos() as u64);
                     }
                     let mut evicted = Vec::new();

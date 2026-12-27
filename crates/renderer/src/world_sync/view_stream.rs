@@ -353,7 +353,7 @@ pub(super) fn drive_world_streaming(
     let after_pack_dispatch = profiling.then(Instant::now);
 
     sync.sweep_dead_gpu_lru(&arena);
-    let after_flush_despawns = profiling.then(Instant::now);
+    let after_lru_sweep = profiling.then(Instant::now);
 
     sync.install_ready_meshes(&arena, focus, frame_start);
     let after_install = Instant::now();
@@ -362,11 +362,11 @@ pub(super) fn drive_world_streaming(
     if profiling {
         let pack_recv_dispatch_ms = after_pack_dispatch
             .map_or(0.0, |t| t.duration_since(after_poll).as_secs_f32() * 1000.0);
-        let flush_despawns_ms = match (after_pack_dispatch, after_flush_despawns) {
+        let lru_sweep_ms = match (after_pack_dispatch, after_lru_sweep) {
             (Some(a), Some(b)) => b.duration_since(a).as_secs_f32() * 1000.0,
             _ => 0.0,
         };
-        let install_ready_ms = after_flush_despawns.map_or(0.0, |t| {
+        let install_ready_ms = after_lru_sweep.map_or(0.0, |t| {
             after_install.duration_since(t).as_secs_f32() * 1000.0
         });
         let acc = sync.frame_profile_accum;
@@ -379,15 +379,13 @@ pub(super) fn drive_world_streaming(
             poll_other_events_ms: acc.poll_other_events_ns as f32 / 1_000_000.0,
             pack_install_ms: sync.last_pack_install_ms,
             pack_recv_dispatch_ms,
-            flush_despawns_ms,
+            lru_sweep_ms,
             install_ready_ms,
             commit_swap_ms: acc.commit_swap_ns as f32 / 1_000_000.0,
             install_standalone_ms: acc.install_standalone_ns as f32 / 1_000_000.0,
-            hide_cmd_ms: acc.hide_cmd_ns as f32 / 1_000_000.0,
-            despawn_cmd_ms: acc.despawn_cmd_ns as f32 / 1_000_000.0,
-            mesh_remove_ms: acc.mesh_remove_ns as f32 / 1_000_000.0,
-            mesh_add_spawn_ms: acc.mesh_add_spawn_ns as f32 / 1_000_000.0,
-            overlap_flush_ms: acc.overlap_flush_ns as f32 / 1_000_000.0,
+            slot_deactivate_ms: acc.slot_deactivate_ns as f32 / 1_000_000.0,
+            arena_free_ms: acc.arena_free_ns as f32 / 1_000_000.0,
+            arena_upload_ms: acc.arena_upload_ns as f32 / 1_000_000.0,
             gpu_lru_ops_ms: acc.gpu_lru_ops_ns as f32 / 1_000_000.0,
             events_drained: acc.events_drained,
             swap_batches_received: acc.swap_batches_received,
@@ -400,15 +398,10 @@ pub(super) fn drive_world_streaming(
             chunks_installed_restored: acc.chunks_installed_restored,
             gpu_lru_parked: acc.gpu_lru_parked,
             gpu_lru_evicted: acc.gpu_lru_evicted,
-            entities_hidden: acc.entities_hidden,
-            entities_despawned_queued: acc.entities_despawned_queued,
-            entities_despawned_immediate: acc.entities_despawned_immediate,
-            meshes_removed: acc.meshes_removed,
+            chunks_unloaded_immediate: acc.chunks_unloaded_immediate,
             pending_swaps_len: sync.pending_swaps.len() as u32,
             coord_to_swap_len: sync.coord_to_swap.len() as u32,
             gpu_lru_len: sync.gpu_lru.entries.len() as u32,
-            pending_hide_len: 0,
-            pending_despawn_len: 0,
             superseded: sync.pending_swap_unloads as u32,
             pending_pack_len: sync.pending_pack.len() as u32,
             in_flight_pack_len: sync.in_flight_pack.len() as u32,

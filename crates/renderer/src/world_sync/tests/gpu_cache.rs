@@ -231,15 +231,17 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
         });
     }
     assert_eq!(h.sync.pending_install.len(), 4);
-    // 预算 3 个 -> 第 1 帧恢复 3 个，剩 1 个 Restored 跨帧滞留于 pending_install。
+    // 预算 3 个 -> 第 1 帧恢复 3 个，剩 1 个 Restored 跨帧滞留于 pending_install，总驻留块数仍必须精确报告为 4。
     h.step_ecs();
     assert_eq!(h.sync.pending_install.len(), 1);
+    assert_eq!(h.sync.resident_chunk_count(), 4);
     assert_eq!(h.sync.resident_gpu_bytes(), h.live_ecs_bytes());
     h.step_ecs();
     assert!(h.sync.pending_install.is_empty());
+    assert_eq!(h.sync.resident_chunk_count(), 4);
     assert_eq!(h.sync.resident_gpu_bytes(), h.live_ecs_bytes());
 
-    // 2. 安装 15 个无弱引用块并一次性全部卸载：零 ECS 实体、零 pending_despawn 积压，立即 O(1) 交还 Arena 延迟释放队列。
+    // 2. 安装 15 个无弱引用块并一次性全部卸载：零 ECS 实体、无延迟销毁积压，立即 O(1) 交还 Arena 延迟释放队列。
     for i in 0..15 {
         h.install_fresh(LodCoord::l0(ChunkCoord::new(i, 0, 1)), sample_packed());
     }
@@ -254,7 +256,7 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
             i, 0, 1,
         ))));
     }
-    assert_eq!(h.sync.pending_despawn_count(), 0);
+    assert_eq!(h.sync.resident_chunk_count(), 4);
     assert_eq!(h.sync.resident_gpu_bytes(), h.live_ecs_bytes());
     assert_eq!(h.world.entities().len(), h.baseline_entities);
     assert_eq!(h.arena().stats_snapshot().vertex.pending_free_count, 15);
@@ -561,14 +563,15 @@ fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_
     mark_render_cpu_start_for_test(&mut render_world);
     sched.run(&mut render_world);
 
-    // 1. 管线未就绪被 Skip 时：地形绘制计数必须为 0，仅保留非地形 NonMesh (1)。
+    // 1. 管线未就绪被 Skip 时：地形绘制计数与桶数必须为 0，仅保留非地形 NonMesh (1)。
     let skip_snap = telemetry.snapshot();
     assert_eq!(skip_snap.gpu_ready_meshes, 1);
     assert_eq!(skip_snap.gpu_geom_bytes, 76);
     assert_eq!(skip_snap.main_opaque_batches, 1);
+    assert_eq!(skip_snap.main_opaque_bins, 0);
     assert_eq!(skip_snap.shadow_batches, 0);
 
-    // 2. 实际发射绘制命令后记账（无 MDI 回退：主通道 5 次 / 阴影 12 次）。
+    // 2. 实际发射绘制命令后记账（无 MDI 回退：主通道 1 桶共 5 次绘制 / 阴影 12 次）。
     {
         let table = render_world.resource::<crate::arena_render::TerrainViewDrawTable>();
         table.record_executed_batch(crate::arena_render::TERRAIN_PASS_OPAQUE, 5);
@@ -581,9 +584,10 @@ fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_
     // 必须上报已上传 GPU 的真实水位（1 块 / 76 B），而非主世界提前入队的 2 块。
     assert_eq!(snap.gpu_ready_meshes, 1);
     assert_eq!(snap.gpu_geom_bytes, 76);
-    // 真实批次数 = 实际发射的地形绘制 (5) + 非地形 NonMesh (1) = 6，地形代理项不得重复计入。
+    // 真实批次数 = 实际发射的地形绘制 (5) + 非地形 NonMesh (1) = 6，地形代理项不得重复计入；
+    // main_opaque_bins 仅计真实桶/批次数（此处 1 桶，不得把分块数 5 混入 bins）。
     assert_eq!(snap.main_opaque_batches, 6);
-    assert_eq!(snap.main_opaque_bins, 5);
+    assert_eq!(snap.main_opaque_bins, 1);
     assert_eq!(snap.shadow_views, 4);
     assert_eq!(snap.shadow_batches, 12);
     assert_eq!(snap.metrics_frame_seq, 7);
@@ -598,6 +602,65 @@ fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_
     assert_eq!(samples[1].extracted_mesh_adds, 0);
     assert_eq!(samples[1].extracted_mesh_removes, 3);
     assert_eq!(samples[1].gpu_geom_bytes, Some(76));
+
+    // 3. 真 MDI 单池多块场景：1 次 MDI 桶绘制 42 块 -> 地形绘制 1 次、真实桶数 1（不显示为 42 bins）。
+    {
+        let mut table = render_world.resource_mut::<crate::arena_render::TerrainViewDrawTable>();
+        table.clear(true);
+        table.record_executed_batch(crate::arena_render::TERRAIN_PASS_OPAQUE, 42);
+    }
+    mark_render_cpu_start_for_test(&mut render_world);
+    sched.run(&mut render_world);
+    let mdi_snap = telemetry.snapshot();
+    assert_eq!(mdi_snap.main_opaque_batches, 2);
+    assert_eq!(mdi_snap.main_opaque_bins, 1);
+}
+
+#[test]
+fn test_apply_mesh_event_defer_install_keeps_arena_none_bytes_symmetric() {
+    let mut sync = WorldSyncState::new(false);
+    let c = LodCoord::l0(ChunkCoord::new(3, 4, 5));
+
+    // 1. 延迟安装入待处理队列后直接卸载：模拟字节与块数必须严格归零，不得下溢。
+    sync.test_apply_mesh_event(
+        WorldEvent::MeshReady {
+            coord: c,
+            geometry: sample_geometry(),
+        },
+        true,
+    );
+    assert_eq!(sync.resident_chunk_count(), 1);
+    assert_eq!(sync.resident_gpu_bytes(), 4096);
+
+    sync.test_apply_mesh_event(WorldEvent::MeshUnloaded(c), true);
+    assert_eq!(sync.resident_chunk_count(), 0);
+    assert_eq!(sync.resident_gpu_bytes(), 0);
+
+    // 2. 连续同坐标覆写后再排空安装并卸载：不得下溢或重复累加。
+    sync.test_apply_mesh_event(
+        WorldEvent::MeshReady {
+            coord: c,
+            geometry: sample_geometry(),
+        },
+        true,
+    );
+    sync.test_apply_mesh_event(
+        WorldEvent::MeshReady {
+            coord: c,
+            geometry: sample_geometry(),
+        },
+        true,
+    );
+    assert_eq!(sync.resident_chunk_count(), 1);
+    assert_eq!(sync.resident_gpu_bytes(), 4096);
+
+    sync.test_drain_pending_installs(usize::MAX);
+    assert_eq!(sync.resident_chunk_count(), 1);
+    assert_eq!(sync.resident_gpu_bytes(), 4096);
+
+    sync.test_apply_mesh_event(WorldEvent::MeshUnloaded(c), true);
+    assert_eq!(sync.resident_chunk_count(), 0);
+    assert_eq!(sync.resident_gpu_bytes(), 0);
 }
 
 fn mark_render_cpu_start_for_test(world: &mut World) {

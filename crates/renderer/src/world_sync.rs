@@ -80,15 +80,13 @@ pub struct SyncFrameProfile {
     pub poll_other_events_ms: f32,
     pub pack_install_ms: f32,
     pub pack_recv_dispatch_ms: f32,
-    pub flush_despawns_ms: f32,
+    pub lru_sweep_ms: f32,
     pub install_ready_ms: f32,
     pub commit_swap_ms: f32,
     pub install_standalone_ms: f32,
-    pub hide_cmd_ms: f32,
-    pub despawn_cmd_ms: f32,
-    pub mesh_remove_ms: f32,
-    pub mesh_add_spawn_ms: f32,
-    pub overlap_flush_ms: f32,
+    pub slot_deactivate_ms: f32,
+    pub arena_free_ms: f32,
+    pub arena_upload_ms: f32,
     pub gpu_lru_ops_ms: f32,
     pub events_drained: u32,
     pub swap_batches_received: u32,
@@ -101,15 +99,10 @@ pub struct SyncFrameProfile {
     pub chunks_installed_restored: u32,
     pub gpu_lru_parked: u32,
     pub gpu_lru_evicted: u32,
-    pub entities_hidden: u32,
-    pub entities_despawned_queued: u32,
-    pub entities_despawned_immediate: u32,
-    pub meshes_removed: u32,
+    pub chunks_unloaded_immediate: u32,
     pub pending_swaps_len: u32,
     pub coord_to_swap_len: u32,
     pub gpu_lru_len: u32,
-    pub pending_hide_len: u32,
-    pub pending_despawn_len: u32,
     pub superseded: u32,
     pub pending_pack_len: u32,
     pub in_flight_pack_len: u32,
@@ -122,11 +115,9 @@ pub(super) struct SyncFrameProfileAccum {
     pub(super) poll_other_events_ns: u64,
     pub(super) commit_swap_ns: u64,
     pub(super) install_standalone_ns: u64,
-    pub(super) hide_cmd_ns: u64,
-    pub(super) despawn_cmd_ns: u64,
-    pub(super) mesh_remove_ns: u64,
-    pub(super) mesh_add_spawn_ns: u64,
-    pub(super) overlap_flush_ns: u64,
+    pub(super) slot_deactivate_ns: u64,
+    pub(super) arena_free_ns: u64,
+    pub(super) arena_upload_ns: u64,
     pub(super) gpu_lru_ops_ns: u64,
     pub(super) events_drained: u32,
     pub(super) swap_batches_received: u32,
@@ -139,10 +130,7 @@ pub(super) struct SyncFrameProfileAccum {
     pub(super) chunks_installed_restored: u32,
     pub(super) gpu_lru_parked: u32,
     pub(super) gpu_lru_evicted: u32,
-    pub(super) entities_hidden: u32,
-    pub(super) entities_despawned_queued: u32,
-    pub(super) entities_despawned_immediate: u32,
-    pub(super) meshes_removed: u32,
+    pub(super) chunks_unloaded_immediate: u32,
 }
 
 /// 基准阶段边界对固定空间参考点的覆盖分类结果（绝不进入生产热路径）。
@@ -175,6 +163,7 @@ pub struct WorldSyncState {
     in_flight_pack: HashMap<LodCoord, u64>,
     next_pack_ticket: u64,
     pending_install: HashMap<LodCoord, PendingInstallItem>,
+    pending_restored_count: usize,
     next_swap_id: u64,
     pending_swaps: HashMap<u64, PendingSwapBatch>,
     coord_to_swap: HashMap<LodCoord, u64>,
@@ -333,6 +322,7 @@ impl WorldSyncState {
             in_flight_pack: HashMap::new(),
             next_pack_ticket: 0,
             pending_install: HashMap::new(),
+            pending_restored_count: 0,
             next_swap_id: 0,
             pending_swaps: HashMap::new(),
             coord_to_swap: HashMap::new(),
@@ -484,10 +474,6 @@ impl WorldSyncState {
         self.installed_by_level
     }
 
-    pub fn pending_despawn_count(&self) -> usize {
-        0
-    }
-
     /// 当前因等待权威换挡批次打包就绪而暂留屏幕的旧网格数量（O(1)）。
     pub fn superseded_count(&self) -> usize {
         self.pending_swap_unloads
@@ -498,11 +484,11 @@ impl WorldSyncState {
         self.last_stats.mesh_cache_bytes
     }
 
-    /// O(1) 返回全部常驻 GPU Arena 区块数（含在屏 `installed` 与 `gpu_lru` 隐藏泊位）。
+    /// O(1) 返回全部常驻 GPU Arena 区块数（含在屏 `installed`、`gpu_lru` 隐藏泊位与待恢复 `pending_install::Restored`）。
     #[inline]
     #[must_use]
     pub fn resident_chunk_count(&self) -> usize {
-        self.installed.len() + self.gpu_lru.entries.len()
+        self.installed.len() + self.gpu_lru.entries.len() + self.pending_restored_count
     }
 
     /// O(1) 返回全部常驻 GPU 地形区块的几何字节数（随 Arena 分配 / 热替换 / 释放严格守恒）。
@@ -681,11 +667,9 @@ impl WorldSyncState {
                         self.resident_gpu_bytes -= prev.gpu_bytes;
                     }
                 } else if defer_install {
-                    self.insert_pending_install(
-                        coord,
-                        PendingInstallItem::Restored(make_dummy(coord, &geometry)),
-                        None,
-                    );
+                    let dummy = make_dummy(coord, &geometry);
+                    self.resident_gpu_bytes += dummy.gpu_bytes;
+                    self.insert_pending_install(coord, PendingInstallItem::Restored(dummy), None);
                 } else {
                     self.seed_test_installed_bytes(coord, 4096);
                     self.chunks_installed_total += 1;
@@ -743,9 +727,11 @@ impl WorldSyncState {
                     if geometry.is_empty() {
                         merged.installs.insert(coord, SwapInstallSlot::Empty);
                     } else {
+                        let dummy = make_dummy(coord, &geometry);
+                        self.resident_gpu_bytes += dummy.gpu_bytes;
                         self.insert_pending_install(
                             coord,
-                            PendingInstallItem::Restored(make_dummy(coord, &geometry)),
+                            PendingInstallItem::Restored(dummy),
                             None,
                         );
                         merged.installs.insert(coord, SwapInstallSlot::Ready);
@@ -779,6 +765,17 @@ impl WorldSyncState {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    fn install_test_pending_restored(&mut self, coord: LodCoord, chunk: InstalledChunk) {
+        if let Some(prev) = self.installed.remove(&coord) {
+            self.subtract_installed_stats(coord, &prev);
+            self.resident_gpu_bytes -= prev.gpu_bytes;
+        }
+        self.add_installed_chunk_stats(coord.level, &chunk);
+        self.installed.insert(coord, chunk);
+        self.chunks_installed_total += 1;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn test_drain_pending_installs(&mut self, max_count: usize) -> usize {
         let mut drained = 0_usize;
         let mut ready_swaps: Vec<u64> = self
@@ -800,8 +797,7 @@ impl WorldSyncState {
                         if let Some(PendingInstallItem::Restored(chunk)) =
                             self.remove_pending_install(coord)
                         {
-                            self.seed_test_installed_bytes(coord, chunk.gpu_bytes);
-                            self.chunks_installed_total += 1;
+                            self.install_test_pending_restored(coord, chunk);
                             drained += 1;
                         }
                     }
@@ -833,9 +829,7 @@ impl WorldSyncState {
                 break;
             }
             if let Some(PendingInstallItem::Restored(chunk)) = self.remove_pending_install(coord) {
-                let bytes = chunk.gpu_bytes;
-                self.seed_test_installed_bytes(coord, bytes);
-                self.chunks_installed_total += 1;
+                self.install_test_pending_restored(coord, chunk);
                 drained += 1;
             }
         }
@@ -1050,6 +1044,7 @@ impl WorldSyncState {
         self.pending_pack.clear();
         self.in_flight_pack.clear();
         self.pending_install.clear();
+        self.pending_restored_count = 0;
         self.pending_swaps.clear();
         self.coord_to_swap.clear();
         self.pending_swap_unloads = 0;

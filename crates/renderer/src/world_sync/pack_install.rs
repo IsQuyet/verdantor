@@ -124,9 +124,9 @@ impl WorldSyncState {
                 arena.with_bridge(|b| b.update_slot(chunk.slot_id, chunk.slot_gpu));
             }
             if let Some(t0) = hide_t0 {
-                self.frame_profile_accum.hide_cmd_ns = self
+                self.frame_profile_accum.slot_deactivate_ns = self
                     .frame_profile_accum
-                    .hide_cmd_ns
+                    .slot_deactivate_ns
                     .saturating_add(t0.elapsed().as_nanos() as u64);
             }
             let mut evicted = Vec::new();
@@ -392,9 +392,9 @@ impl WorldSyncState {
         });
         let gpu_bytes = packed.stats.gpu_bytes;
         if let Some(t0) = spawn_t0 {
-            self.frame_profile_accum.mesh_add_spawn_ns = self
+            self.frame_profile_accum.arena_upload_ns = self
                 .frame_profile_accum
-                .mesh_add_spawn_ns
+                .arena_upload_ns
                 .saturating_add(t0.elapsed().as_nanos() as u64);
             self.frame_profile_accum.chunks_installed_fresh = self
                 .frame_profile_accum
@@ -430,7 +430,7 @@ impl WorldSyncState {
         self.installed_by_level[level as usize] += 1;
     }
 
-    fn add_installed_chunk_stats(&mut self, level: u8, chunk: &InstalledChunk) {
+    pub(super) fn add_installed_chunk_stats(&mut self, level: u8, chunk: &InstalledChunk) {
         self.total_input_vertices += chunk.input_vertices;
         self.total_output_vertices += chunk.output_vertices;
         self.total_triangles += chunk.triangles;
@@ -667,16 +667,14 @@ impl WorldSyncState {
             let remove_t0 = self.detailed_profiling.then(Instant::now);
             arena.with_bridge(|b| b.free_chunk(prev.slot_id, prev.alloc));
             if let Some(t0) = remove_t0 {
-                self.frame_profile_accum.mesh_remove_ns = self
+                self.frame_profile_accum.arena_free_ns = self
                     .frame_profile_accum
-                    .mesh_remove_ns
+                    .arena_free_ns
                     .saturating_add(t0.elapsed().as_nanos() as u64);
-                self.frame_profile_accum.entities_despawned_immediate = self
+                self.frame_profile_accum.chunks_unloaded_immediate = self
                     .frame_profile_accum
-                    .entities_despawned_immediate
+                    .chunks_unloaded_immediate
                     .saturating_add(1);
-                self.frame_profile_accum.meshes_removed =
-                    self.frame_profile_accum.meshes_removed.saturating_add(1);
             }
         }
     }
@@ -713,14 +711,22 @@ impl WorldSyncState {
         item: PendingInstallItem,
         arena: Option<&SharedTerrainArena>,
     ) {
+        if matches!(item, PendingInstallItem::Restored(_)) {
+            self.pending_restored_count += 1;
+        }
         if let Some(PendingInstallItem::Restored(chunk)) = self.pending_install.insert(coord, item)
         {
+            self.pending_restored_count -= 1;
             self.free_retired_chunk(arena, chunk);
         }
     }
 
     pub(super) fn remove_pending_install(&mut self, coord: LodCoord) -> Option<PendingInstallItem> {
-        self.pending_install.remove(&coord)
+        let item = self.pending_install.remove(&coord)?;
+        if matches!(item, PendingInstallItem::Restored(_)) {
+            self.pending_restored_count -= 1;
+        }
+        Some(item)
     }
 
     #[cfg(any(test, feature = "test-support"))]

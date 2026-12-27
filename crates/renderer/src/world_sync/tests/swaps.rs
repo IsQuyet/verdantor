@@ -77,7 +77,6 @@ fn coarsening_and_out_of_range_unloads_never_leak_entities_or_holes() {
     }));
     h.apply_event(WorldEvent::MeshUnloaded(far));
     assert_eq!(h.sync.superseded_count(), 2);
-    assert_eq!(h.sync.pending_despawn_count(), 0);
     assert_eq!(h.arena().stats_snapshot().active_slots, 2);
 
     h.step_ecs();
@@ -87,7 +86,6 @@ fn coarsening_and_out_of_range_unloads_never_leak_entities_or_holes() {
     h.step_ecs();
 
     assert_eq!(h.sync.superseded_count(), 0);
-    assert_eq!(h.sync.pending_despawn_count(), 0);
     assert_eq!(h.sync.lod_mesh_counts(), [0, 1, 0, 0, 0]);
     assert_eq!(h.arena().stats_snapshot().active_slots, 1);
     assert_eq!(h.world.entities().len(), h.baseline_entities);

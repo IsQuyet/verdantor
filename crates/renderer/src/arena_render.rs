@@ -285,6 +285,7 @@ pub struct TerrainViewDrawTable {
     pub supports_mdi: bool,
     /// 仅在 `Render` 阶段实际发射 GPU 绘制命令后递增（若被 `SetItemPipeline` / 绑定组跳过则保持为 0）。
     pub executed_main_calls: AtomicUsize,
+    pub executed_main_bins: AtomicUsize,
     pub executed_shadow_calls: AtomicUsize,
     pub executed_prepass_calls: AtomicUsize,
     pub executed_main_chunks: AtomicUsize,
@@ -297,6 +298,7 @@ impl TerrainViewDrawTable {
         self.fallback_args.clear();
         self.supports_mdi = supports_mdi;
         self.executed_main_calls.store(0, Ordering::Relaxed);
+        self.executed_main_bins.store(0, Ordering::Relaxed);
         self.executed_shadow_calls.store(0, Ordering::Relaxed);
         self.executed_prepass_calls.store(0, Ordering::Relaxed);
         self.executed_main_chunks.store(0, Ordering::Relaxed);
@@ -313,6 +315,7 @@ impl TerrainViewDrawTable {
         match pass_kind {
             TERRAIN_PASS_OPAQUE => {
                 self.executed_main_calls.fetch_add(calls, Ordering::Relaxed);
+                self.executed_main_bins.fetch_add(1, Ordering::Relaxed);
                 self.executed_main_chunks
                     .fetch_add(chunk_count as usize, Ordering::Relaxed);
             }
@@ -372,7 +375,7 @@ fn build_arena_group_layout() -> BindGroupLayoutDescriptor {
                 storage_buffer_read_only_sized(false, Some(TerrainSlotGpu::min_size())),
                 // @binding(1): 物理大池 packed 16 B 顶点数据 vec4<u32>[]
                 storage_buffer_read_only_sized(false, Some(std::num::NonZeroU64::new(16).unwrap())),
-                // @binding(2): 帧级浮动原点重基准偏移 uniform（16 B）
+                // @binding(2): 帧级浮动原点锚点与重基准偏移 uniform（48 B）
                 uniform_buffer::<TerrainFrameUniform>(false).visibility(ShaderStages::VERTEX),
             ),
         ),
@@ -1371,12 +1374,14 @@ mod tests {
         let mut table = TerrainViewDrawTable::default();
         table.clear(true);
         assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(table.executed_main_bins.load(Ordering::Relaxed), 0);
         assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 0);
 
         table.record_executed_batch(TERRAIN_PASS_OPAQUE, 42);
         table.record_executed_batch(TERRAIN_PASS_PREPASS, 42);
         table.record_executed_batch(TERRAIN_PASS_SHADOW, 17);
         assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(table.executed_main_bins.load(Ordering::Relaxed), 1);
         assert_eq!(table.executed_main_chunks.load(Ordering::Relaxed), 42);
         assert_eq!(table.executed_prepass_calls.load(Ordering::Relaxed), 1);
         assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 1);
@@ -1384,10 +1389,12 @@ mod tests {
 
         table.clear(false);
         assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(table.executed_main_bins.load(Ordering::Relaxed), 0);
         assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 0);
         table.record_executed_batch(TERRAIN_PASS_OPAQUE, 5);
         table.record_executed_batch(TERRAIN_PASS_SHADOW, 3);
         assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 5);
+        assert_eq!(table.executed_main_bins.load(Ordering::Relaxed), 1);
         assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 3);
     }
 

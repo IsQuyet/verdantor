@@ -605,9 +605,9 @@ pub(super) fn collect_render_metrics(
     let terrain_main_calls = draw_table
         .as_deref()
         .map_or(0, |t| t.executed_main_calls.load(Ordering::Relaxed));
-    let terrain_main_chunks = draw_table
+    let terrain_main_bins = draw_table
         .as_deref()
-        .map_or(0, |t| t.executed_main_chunks.load(Ordering::Relaxed));
+        .map_or(0, |t| t.executed_main_bins.load(Ordering::Relaxed));
     let terrain_shadow_calls = draw_table
         .as_deref()
         .map_or(0, |t| t.executed_shadow_calls.load(Ordering::Relaxed));
@@ -641,9 +641,9 @@ pub(super) fn collect_render_metrics(
             .map(|opaque| opaque.indexed.batch_count())
     });
     let main_opaque_bins = match (bevy_bins, draw_table.as_deref()) {
-        (Some(b), Some(_)) => Some(b + terrain_main_chunks),
+        (Some(b), Some(_)) => Some(b + terrain_main_bins),
         (Some(b), None) => Some(b),
-        (None, Some(_)) => Some(terrain_main_chunks),
+        (None, Some(_)) => Some(terrain_main_bins),
         (None, None) => None,
     };
 
