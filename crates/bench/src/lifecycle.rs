@@ -161,7 +161,6 @@ pub(super) fn step_benchmark(
         mv.gpu_geom_max_bytes = mv.gpu_geom_max_bytes.max(render.gpu_geom_bytes);
         mv.cpu_cache_max_bytes = mv.cpu_cache_max_bytes.max(sync.cpu_mesh_cache_bytes());
         mv.superseded_max = mv.superseded_max.max(sync.superseded_count());
-        mv.pending_despawn_max = mv.pending_despawn_max.max(sync.pending_despawn_count());
     };
     if runner.phase == BenchPhase::OutboundMeasure || runner.outbound_closed_this_frame {
         runner
@@ -696,11 +695,7 @@ fn reset_world_for_stage(
         prev_streamer.shutdown_discard();
     }
 
-    world_env.sync.clear_all(
-        &mut world_env.commands,
-        &world_env.arena,
-        &world_env.terrain_entities,
-    );
+    world_env.sync.clear_all(&world_env.arena);
     if let Some(lv) = world_env.light_volume.as_deref_mut() {
         lv.reset_for_world_change();
     }
@@ -1344,7 +1339,6 @@ fn build_route_metrics(
         completed_route,
         sufficient_samples: sample_count >= min_moving_samples,
         superseded_max: mv.superseded_max,
-        pending_despawn_max: mv.pending_despawn_max,
         gpu_geom_end_mib: last_render.map_or(0.0, |r| r.gpu_geom_bytes as f64 / (1024.0 * 1024.0)),
         gpu_geom_peak_mib: mv.gpu_geom_max_bytes as f64 / (1024.0 * 1024.0),
         cpu_mesh_cache_peak_mib: mv.cpu_cache_max_bytes as f64 / (1024.0 * 1024.0),

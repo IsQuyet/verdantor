@@ -1137,14 +1137,10 @@ mod tests {
         press_key(&mut app, KeyCode::Escape);
 
         let target_cc = ChunkCoord::from_world_voxel(aim_coord[0], aim_coord[1], aim_coord[2]);
-        let draw_ids_before: Vec<_> = {
-            let world = app.world_mut();
-            world
-                .query_filtered::<&renderer::arena_render::TerrainChunkDraw, With<renderer::world_sync::TerrainChunk>>()
-                .iter(world)
-                .map(|d| (d.slot_id, d.first_index, d.index_count))
-                .collect()
-        };
+        let draw_ids_before = app
+            .world()
+            .resource::<WorldSyncState>()
+            .test_installed_draw_signatures();
         let solid_before: usize = ChunkIndex::all()
             .filter(|&idx| {
                 app.world()
@@ -1172,14 +1168,10 @@ mod tests {
             .reset_all();
 
         assert!(app.world().resource::<EditState>().last_edit_voxels > 0);
-        let draw_ids_after: Vec<_> = {
-            let world = app.world_mut();
-            world
-                .query_filtered::<&renderer::arena_render::TerrainChunkDraw, With<renderer::world_sync::TerrainChunk>>()
-                .iter(world)
-                .map(|d| (d.slot_id, d.first_index, d.index_count))
-                .collect()
-        };
+        let draw_ids_after = app
+            .world()
+            .resource::<WorldSyncState>()
+            .test_installed_draw_signatures();
         assert_ne!(
             draw_ids_after, draw_ids_before,
             "sculpt must refresh chunk arena draw allocation in WorldSyncState"

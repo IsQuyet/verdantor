@@ -25,7 +25,7 @@ fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
     let mut ev = Vec::new();
     streamer.wait_until_idle(&mut ev);
     for e in ev.drain(..) {
-        h.sync.apply_world_event(e);
+        h.apply_event(e);
     }
     h.drain_pending_packs(None);
     while !h.sync.pending_install.is_empty() {
@@ -52,12 +52,16 @@ fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
     assert!(h.sync.in_flight_pack.is_empty());
 
     // 滞后的旧异步打包结果到达必须被丢弃，不能覆写编辑结果。
-    h.sync.apply_pack_done(PackDone {
-        coord,
-        ticket: 99,
-        packed: Some(sample_packed()),
-        source_geom: Weak::new(),
-    });
+    let arena = h.arena();
+    h.sync.apply_pack_done(
+        PackDone {
+            coord,
+            ticket: 99,
+            packed: Some(sample_packed()),
+            source_geom: Weak::new(),
+        },
+        Some(&arena),
+    );
     assert_eq!(h.sync.installed[&coord].triangles, after_tris);
     assert!(h.sync.pending_install.is_empty());
 }
@@ -75,7 +79,7 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
     let mut events = Vec::new();
     streamer.wait_until_idle(&mut events);
     for ev in events.drain(..) {
-        h.sync.apply_world_event(ev);
+        h.apply_event(ev);
     }
     h.drain_pending_packs(None);
     while !h.sync.pending_install.is_empty() {
@@ -97,7 +101,7 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
         events.clear();
         streamer.poll_with_budget(&mut events, None);
         for ev in events.drain(..) {
-            h.sync.apply_world_event(ev);
+            h.apply_event(ev);
         }
 
         // 每次仅打包少量队列，刻意拉长多帧细化换挡窗口并插入即时编辑。
@@ -124,7 +128,7 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
                 "单通道交付后后续 poll() 不得重复发射 MeshReady"
             );
             for ev in poll_check {
-                h.sync.apply_world_event(ev);
+                h.apply_event(ev);
             }
             did_edit = true;
         }
@@ -196,7 +200,7 @@ fn staged_edit_before_siblings_ready_defers_delivery_without_overlap_while_paren
     let mut events = Vec::new();
     streamer.wait_until_idle(&mut events);
     for ev in events.drain(..) {
-        h.sync.apply_world_event(ev);
+        h.apply_event(ev);
     }
     h.drain_pending_packs(None);
     // 故意先让父块 anc 滞留在客户端 pending_install（尚未安装到 ECS）。
@@ -234,7 +238,7 @@ fn staged_edit_before_siblings_ready_defers_delivery_without_overlap_while_paren
                 }
                 _ => {}
             }
-            h.sync.apply_world_event(ev);
+            h.apply_event(ev);
         }
         h.drain_pending_packs(None);
         h.step_ecs();
@@ -334,7 +338,7 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             {
                 anc_arc = Some(Arc::clone(geometry));
             }
-            h.sync.apply_world_event(e);
+            h.apply_event(e);
         }
         let anc_arc = anc_arc.expect("粗视距下应交付非空 L1 父块");
         assert!(!anc_arc.is_empty());
@@ -355,7 +359,7 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             drop(anc_arc);
         }
         assert!(h.sync.installed.contains_key(&anc));
-        let anc_entity = h.sync.installed[&anc].entity;
+        let anc_slot = h.sync.installed[&anc].slot_id;
 
         // 2. 切入细化视图（仅令 anc 自身因相机落入其包围盒而细分，邻块保持 L1 不触发全图连带裂分），
         //    让 7 个空兄弟及其邻域先就绪，仅保留 target_c0 的远角邻块 (1,1,-1) 未生成以维持 anc 编辑前在屏。
@@ -376,7 +380,7 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             ev.clear();
             streamer.poll_with_budget(&mut ev, None);
             for e in ev.drain(..) {
-                h.sync.apply_world_event(e);
+                h.apply_event(e);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -415,13 +419,16 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         assert_eq!(h.sync.installed.contains_key(&target_lod), !carve_to_empty);
         assert!(!h.sync.installed.contains_key(&anc));
         if keep_parent_arc {
-            assert!(h.sync.gpu_lru.contains_entity(anc, anc_entity));
-            assert_eq!(
-                *h.world.entity(anc_entity).get::<Visibility>().unwrap(),
-                Visibility::Hidden
+            assert!(
+                h.sync
+                    .gpu_lru
+                    .entries
+                    .get(&anc)
+                    .is_some_and(|e| e.chunk.slot_id == anc_slot && !e.chunk.slot_gpu.is_active()),
+                "保留强引用时父块槽位必须泊入 GPU LRU 并清零 FLAG_ACTIVE"
             );
         } else {
-            assert!(h.world.get_entity(anc_entity).is_err());
+            assert!(!h.sync.gpu_lru.entries.contains_key(&anc));
         }
         h.assert_ecs_visible_no_overlap_and_bytes_conserved();
 
@@ -449,7 +456,7 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
         let mut ev = Vec::new();
         streamer.wait_until_idle(&mut ev);
         for e in ev.drain(..) {
-            h.sync.apply_world_event(e);
+            h.apply_event(e);
         }
         h.step_ecs();
         assert!(h.sync.installed.is_empty());
@@ -530,7 +537,7 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
         let mut ev = Vec::new();
         streamer.wait_until_idle(&mut ev);
         for e in ev.drain(..) {
-            h.sync.apply_world_event(e);
+            h.apply_event(e);
         }
         h.step_ecs();
         assert!(h.sync.installed.is_empty());
@@ -581,7 +588,7 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     assert!(target_lod.has_ancestor(empty_l1));
 
     let old_geom = sample_geometry();
-    h.sync.apply_world_event(WorldEvent::MeshReady {
+    h.apply_event(WorldEvent::MeshReady {
         coord: old_anc,
         geometry: Arc::clone(&old_geom),
     });
@@ -590,14 +597,13 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     assert!(h.sync.installed.contains_key(&old_anc));
 
     let other_geom = sample_geometry();
-    h.sync
-        .apply_world_event(WorldEvent::MeshSwap(MeshSwapBatch {
-            install: vec![
-                (empty_l1, Arc::new(SurfaceGeometry::default())),
-                (other_l1, Arc::clone(&other_geom)),
-            ],
-            unload: vec![old_anc],
-        }));
+    h.apply_event(WorldEvent::MeshSwap(MeshSwapBatch {
+        install: vec![
+            (empty_l1, Arc::new(SurfaceGeometry::default())),
+            (other_l1, Arc::clone(&other_geom)),
+        ],
+        unload: vec![old_anc],
+    }));
     assert_eq!(h.sync.pending_swaps.len(), 1);
     assert!(h.sync.pending_pack.contains_key(&other_l1));
 
@@ -609,7 +615,7 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     // 暂停后台异步构网派发，确保测试确定性维持 other_l1 的客户端在途打包瞬态窗口（不依赖线程时序）。
     streamer.set_in_flight_limits(1, 0);
 
-    h.sync.apply_world_event(WorldEvent::MeshUnloaded(empty_l1));
+    h.apply_event(WorldEvent::MeshUnloaded(empty_l1));
     let orig = target_c0.origin_voxel().unwrap();
     let outcome = streamer.edit_block([orig[0] + 4, orig[1] + 4, orig[2] + 4], brick);
     assert_eq!(outcome.modified_voxels, 1);
@@ -657,7 +663,7 @@ fn breaking_last_high_sky_brick_unloads_gpu_light_volume_slot_via_edit_fast_path
     let mut ev = Vec::new();
     streamer.wait_until_idle(&mut ev);
     for e in ev.drain(..) {
-        h.sync.apply_world_event(e);
+        h.apply_event(e);
     }
     h.step_ecs();
 

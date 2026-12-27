@@ -2,11 +2,9 @@ use std::time::Duration;
 
 use bevy::app::TaskPoolPlugin;
 use bevy::camera::{Camera3d, RenderTarget};
-use bevy::light::NotShadowCaster;
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResolution};
 use world::{LightChunkUpdate, LodTree, NodeEval};
 
-use crate::arena_render::TerrainChunkDraw;
 use crate::camera::{
     CameraState, FlyCamera, RenderScalePresenter, ViewConfig, sync_camera_render_pipeline,
 };
@@ -627,13 +625,14 @@ fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
     h.sync.l0_skylight.insert(dark_coord, false);
     h.install_fresh(coord, sample_packed());
     h.step_ecs();
-    let entity = h.sync.installed[&coord].entity;
+    assert_eq!(h.world.entities().len(), h.baseline_entities);
+    assert!(!h.sync.installed[&coord].casts_shadow);
     assert!(
-        h.world.entity(entity).contains::<NotShadowCaster>(),
-        "零天光地下 L0 块必须挂 NotShadowCaster"
+        !h.sync.installed[&coord].slot_gpu.casts_shadow(),
+        "零天光地下 L0 块必须清零槽位阴影标志"
     );
 
-    // 模拟玩家挖穿洞顶后天光进入：仅通过解耦光照切片更新即可原位移除 NotShadowCaster，无需重建网格。
+    // 模拟玩家挖穿洞顶后天光进入：仅通过解耦光照切片更新即可原位开启槽位阴影标志，无需重建网格。
     let lit_tile = LightChunkUpdate {
         coord: dark_coord,
         has_skylight: true,
@@ -643,12 +642,13 @@ fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
         },
     };
     h.apply_light_tile(&lit_tile);
+    assert!(h.sync.installed[&coord].casts_shadow);
     assert!(
-        !h.world.entity(entity).contains::<NotShadowCaster>(),
-        "受天光照射后光照元数据更新必须立即原位移除 NotShadowCaster"
+        h.sync.installed[&coord].slot_gpu.casts_shadow(),
+        "受天光照射后光照元数据更新必须立即原位开启槽位阴影标志"
     );
 
-    // 再次封顶至零天光后，仅通过光照切片即可恢复 NotShadowCaster。
+    // 再次封顶至零天光后，仅通过光照切片即可关闭槽位阴影标志。
     let dark_tile = LightChunkUpdate {
         coord: dark_coord,
         has_skylight: false,
@@ -658,9 +658,10 @@ fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
         },
     };
     h.apply_light_tile(&dark_tile);
+    assert!(!h.sync.installed[&coord].casts_shadow);
     assert!(
-        h.world.entity(entity).contains::<NotShadowCaster>(),
-        "重新封闭为零天光后必须恢复 NotShadowCaster"
+        !h.sync.installed[&coord].slot_gpu.casts_shadow(),
+        "重新封闭为零天光后必须关闭槽位阴影标志"
     );
 
     // L1 地下封闭洞穴块同样直接凭 enclosed_underground 免投射太阳阴影。
@@ -669,11 +670,10 @@ fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
     assert!(l1_packed.enclosed_underground);
     h.install_fresh(l1_coord, l1_packed);
     h.step_ecs();
+    assert!(!h.sync.installed[&l1_coord].casts_shadow);
     assert!(
-        h.world
-            .entity(h.sync.installed[&l1_coord].entity)
-            .contains::<NotShadowCaster>(),
-        "L1 地下封闭洞穴块必须挂 NotShadowCaster"
+        !h.sync.installed[&l1_coord].slot_gpu.casts_shadow(),
+        "L1 地下封闭洞穴块必须关闭槽位阴影标志"
     );
 
     // 暴露在地表的 L2 粗块与 L0/L1 一样参与阴影投射，封闭地下 L2 则跳过阴影投射（阴影与 LOD 层级解耦）。
@@ -683,17 +683,14 @@ fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
     h.install_fresh(l2_enclosed, sample_enclosed_packed());
     h.step_ecs();
     assert!(
-        !h.world
-            .entity(h.sync.installed[&l2_exposed].entity)
-            .contains::<NotShadowCaster>(),
+        h.sync.installed[&l2_exposed].slot_gpu.casts_shadow(),
         "地表暴露 L2 块必须参与阴影投射"
     );
     assert!(
-        h.world
-            .entity(h.sync.installed[&l2_enclosed].entity)
-            .contains::<NotShadowCaster>(),
-        "封闭地下 L2 块必须挂 NotShadowCaster"
+        !h.sync.installed[&l2_enclosed].slot_gpu.casts_shadow(),
+        "封闭地下 L2 块必须跳过阴影投射"
     );
+    assert_eq!(h.world.entities().len(), h.baseline_entities);
 }
 
 #[test]
@@ -711,15 +708,28 @@ fn streaming_in_flight_limits_scale_with_worker_count_and_respect_backpressure()
 }
 
 #[test]
-fn rebase_shifts_pending_despawn_and_draw_aabb_and_records_motion_vector_shift() {
+fn rebase_is_o1_zero_slot_writes_and_preserves_aabb_and_motion_vector_consistency_at_huge_coords() {
     let mut app = App::new();
     let arena = crate::arena::SharedTerrainArena::default();
     let mut sync = WorldSyncState::new(false);
+    // 起点设在亿级米坐标（10^8 区块 = 1.6e9 米），验证大坐标整数差值下 AABB 与重基准零精度损失。
+    let base_anchor = ChunkCoord::new(100_000_000, -50_000, 200_000_000);
     let mut cam_state = CameraState::new(false);
-    cam_state.anchor = ChunkCoord::new(0, 0, 0);
+    cam_state.anchor = base_anchor;
 
-    let installed_coord = LodCoord::l0(ChunkCoord::new(0, 0, 0));
-    let despawn_coord = LodCoord::l0(ChunkCoord::new(1, 0, 0));
+    let installed_coord = LodCoord::l0(base_anchor);
+    let neighbor_coord = LodCoord::new(
+        1,
+        ChunkCoord::new(base_anchor.x >> 1, 0, base_anchor.z >> 1),
+    );
+    let l0_inst = installed_coord.coord;
+    let l0_nb = ChunkCoord::new(
+        neighbor_coord.coord.x << 1,
+        neighbor_coord.coord.y << 1,
+        neighbor_coord.coord.z << 1,
+    );
+    let aabb_min = Vec3::new(-0.5, 0.0, -0.5);
+    let aabb_max = Vec3::new(16.5, 16.0, 16.5);
     let (slot_inst, alloc_inst, slot_gpu_inst) = arena.with_bridge(|b| {
         b.upload_chunk(
             vec![0_u8; 48],
@@ -727,58 +737,33 @@ fn rebase_shifts_pending_despawn_and_draw_aabb_and_records_motion_vector_shift()
             3,
             3,
             false,
-            Vec3::new(0.0, 0.0, 0.0),
-            1.0,
+            l0_inst,
+            aabb_min,
+            aabb_max,
             0,
             true,
         )
     });
-    let (slot_old, alloc_old, slot_gpu_old) = arena.with_bridge(|b| {
+    let (slot_nb, alloc_nb, slot_gpu_nb) = arena.with_bridge(|b| {
         b.upload_chunk(
             vec![0_u8; 48],
             vec![0_u8; 8],
             3,
             3,
             false,
-            Vec3::new(16.0, 0.0, 0.0),
-            1.0,
-            0,
+            l0_nb,
+            aabb_min,
+            aabb_max,
+            1,
             true,
         )
     });
-    let aabb = bevy::camera::primitives::Aabb::from_min_max(Vec3::ZERO, Vec3::splat(16.0));
-    let ent_inst = app
-        .world_mut()
-        .spawn((
-            TerrainChunk,
-            TerrainChunkDraw::from_alloc(slot_inst, alloc_inst, true, true, Vec3::ZERO, 1.0, aabb),
-            Transform::from_translation(Vec3::ZERO),
-        ))
-        .id();
-    let ent_old = app
-        .world_mut()
-        .spawn((
-            TerrainChunk,
-            TerrainChunkDraw::from_alloc(
-                slot_old,
-                alloc_old,
-                true,
-                true,
-                Vec3::new(16.0, 0.0, 0.0),
-                1.0,
-                aabb,
-            ),
-            Transform::from_translation(Vec3::new(16.0, 0.0, 0.0)),
-        ))
-        .id();
     sync.installed.insert(
         installed_coord,
         InstalledChunk {
-            entity: ent_inst,
             slot_id: slot_inst,
             alloc: alloc_inst,
             slot_gpu: slot_gpu_inst,
-            aabb,
             enclosed_underground: false,
             source_geom: Weak::new(),
             input_vertices: 0,
@@ -788,23 +773,33 @@ fn rebase_shifts_pending_despawn_and_draw_aabb_and_records_motion_vector_shift()
             casts_shadow: true,
         },
     );
-    sync.pending_despawn.push_back(PendingDespawn {
-        coord: despawn_coord,
-        entity: ent_old,
-        slot_id: slot_old,
-        alloc: alloc_old,
-        slot_gpu: slot_gpu_old,
-        gpu_bytes: alloc_old.gpu_bytes(),
-    });
-    // 清空初始上传的脏槽位，以便精确断言 rebase_world_origin 产生的槽位更新与偏移。
+    sync.installed.insert(
+        neighbor_coord,
+        InstalledChunk {
+            slot_id: slot_nb,
+            alloc: alloc_nb,
+            slot_gpu: slot_gpu_nb,
+            enclosed_underground: false,
+            source_geom: Weak::new(),
+            input_vertices: 0,
+            output_vertices: 0,
+            triangles: 0,
+            gpu_bytes: alloc_nb.gpu_bytes(),
+            casts_shadow: true,
+        },
+    );
+    // 清空初始上传的脏槽位：验证后续 O(1) rebase 产生零槽位改写。
     arena.with_bridge(|b| {
         let _ = b.slots.take_dirty();
     });
 
-    app.world_mut().spawn((
-        FlyCamera,
-        Transform::from_translation(Vec3::new(1200.0, 0.0, 0.0)),
-    ));
+    let cam_ent = app
+        .world_mut()
+        .spawn((
+            FlyCamera,
+            Transform::from_translation(Vec3::new(1200.0, 0.0, 0.0)),
+        ))
+        .id();
     let streamer = WorldStreamer::new(
         TerrainGenerator::new(TerrainConfig::default()),
         StreamerConfig::default(),
@@ -814,44 +809,63 @@ fn rebase_shifts_pending_despawn_and_draw_aabb_and_records_motion_vector_shift()
         .insert_resource(arena.clone())
         .insert_resource(sync)
         .add_systems(Update, rebase_world_origin);
+
+    // 记录重基准前的绘制世界坐标与相机局部坐标。
+    let mut pre_draws = Vec::new();
+    app.world()
+        .resource::<WorldSyncState>()
+        .write_extracted_draws(base_anchor, &mut pre_draws);
+    let pre_inst = pre_draws.iter().find(|d| d.slot_id == slot_inst).unwrap();
+    assert_eq!(pre_inst.world_min, aabb_min);
+    assert_eq!(pre_inst.world_max, aabb_max);
+
+    // 触发 O(1) 重基准：主世界中只有唯一带 Transform 的 FlyCamera 实体，零地形实体。
     app.update();
+    assert_eq!(
+        app.world_mut()
+            .query::<&Transform>()
+            .iter(app.world())
+            .count(),
+        1
+    );
 
     let cam_state = app.world().resource::<CameraState>();
-    let shift_x = cam_state.anchor.x as f32 * CHUNK_SIZE_METERS;
+    let shift_x = (cam_state.anchor.x - base_anchor.x) as f32 * CHUNK_SIZE_METERS;
     assert!(shift_x > 1000.0);
+    let cam_x_after = app.world().get::<Transform>(cam_ent).unwrap().translation.x;
+    assert!((cam_x_after - (1200.0 - shift_x)).abs() < 1e-4);
 
-    let sync = app.world().resource::<WorldSyncState>();
+    // 验证重基准后 AABB 与上一帧位置加回 shift 后的运动矢量位置完全一致（无任何大坐标精度损失）。
+    let mut post_draws = Vec::new();
+    app.world()
+        .resource::<WorldSyncState>()
+        .write_extracted_draws(cam_state.anchor, &mut post_draws);
+    let post_inst = post_draws.iter().find(|d| d.slot_id == slot_inst).unwrap();
+    assert_eq!(post_inst.world_min, pre_inst.world_min - Vec3::X * shift_x);
+    assert_eq!(post_inst.world_max, pre_inst.world_max - Vec3::X * shift_x);
     assert_eq!(
-        sync.installed[&installed_coord]
-            .slot_gpu
-            .translation_scale
-            .x,
-        -shift_x
+        post_inst.world_min + Vec3::X * shift_x,
+        pre_inst.world_min,
+        "Prepass 加上 rebase_shift 后必须精确还原上一帧世界坐标"
     );
-    assert_eq!(
-        sync.pending_despawn[0].slot_gpu.translation_scale.x,
-        16.0 - shift_x
-    );
-    assert_eq!(
-        app.world()
-            .get::<TerrainChunkDraw>(ent_inst)
-            .unwrap()
-            .translation
-            .x,
-        -shift_x
-    );
-    assert_eq!(
-        app.world()
-            .get::<TerrainChunkDraw>(ent_old)
-            .unwrap()
-            .translation
-            .x,
-        16.0 - shift_x
-    );
+
+    // 验证 O(1) 特性：Arena 槽位表脏列表必须严格为空，且 delta 准确携带新锚点与重基准偏移。
     arena.with_bridge(|b| {
-        assert_eq!(b.pending_rebase_shift, Vec3::new(shift_x, 0.0, 0.0));
-        let dirty = b.slots.take_dirty();
-        assert!(dirty.iter().any(|&(id, _)| id == slot_old));
+        assert!(
+            b.slots.take_dirty().is_empty(),
+            "O(1) 重基准不得遍历或脏标任何地形槽位"
+        );
+        let delta = b.drain_frame_delta();
+        assert_eq!(delta.anchor, cam_state.anchor);
+        assert_eq!(delta.rebase_shift, Vec3::new(shift_x, 0.0, 0.0));
+        let frame_u = crate::arena::TerrainFrameUniform::from_anchor_and_shift(
+            delta.anchor,
+            delta.rebase_shift,
+        );
+        assert_eq!(
+            crate::arena::TerrainSlotGpu::join_i64_coord(frame_u.anchor_lo, frame_u.anchor_hi),
+            cam_state.anchor
+        );
     });
 }
 
@@ -873,38 +887,33 @@ fn light_unload_and_gpu_lru_restore_resync_casts_shadow_and_slot_flags() {
         },
     });
     h.step_ecs();
-    let entity = h.sync.installed[&coord].entity;
     assert!(!h.sync.installed[&coord].casts_shadow);
     assert!(!h.sync.installed[&coord].slot_gpu.casts_shadow());
-    assert!(h.world.entity(entity).contains::<NotShadowCaster>());
 
-    // 2. LightUnloaded 移除 l0_skylight 记录后，默认恢复天光投射阴影。
-    let mut state: bevy::ecs::system::SystemState<(
-        Commands,
-        Res<crate::arena::SharedTerrainArena>,
-    )> = bevy::ecs::system::SystemState::new(&mut h.world);
-    let (mut cmds, arena) = state.get_mut(&mut h.world).unwrap();
-    h.sync.apply_stream_event(
-        WorldEvent::LightUnloaded(coord.coord),
-        &mut cmds,
-        Some(&arena),
-        None,
-    );
-    state.apply(&mut h.world);
+    // 2. LightUnloaded 移除 l0_skylight 记录后，默认恢复天光投射阴影并同步 Arena 脏槽位。
+    let arena = h.arena();
+    arena.with_bridge(|b| {
+        let _ = b.slots.take_dirty();
+    });
+    h.sync
+        .apply_stream_event(WorldEvent::LightUnloaded(coord.coord), Some(&arena), None);
     assert!(h.sync.installed[&coord].casts_shadow);
     assert!(h.sync.installed[&coord].slot_gpu.casts_shadow());
-    assert!(!h.world.entity(entity).contains::<NotShadowCaster>());
-    assert!(
-        h.world
-            .get::<TerrainChunkDraw>(entity)
-            .unwrap()
-            .casts_shadow
-    );
+    let slot_id = h.sync.installed[&coord].slot_id;
+    arena.with_bridge(|b| {
+        let dirty = b.slots.take_dirty();
+        assert!(
+            dirty
+                .iter()
+                .any(|&(id, s)| id == slot_id && s.casts_shadow())
+        );
+    });
 
-    // 3. 泊入 GPU LRU 期间光照转为零天光 -> 恢复时必须同步关闭阴影与槽位标记。
-    h.sync.apply_world_event(WorldEvent::MeshUnloaded(coord));
+    // 3. 泊入 GPU LRU 期间光照转为零天光 -> 恢复时必须同步关闭阴影与槽位标记并置位 FLAG_ACTIVE。
+    h.apply_event(WorldEvent::MeshUnloaded(coord));
     h.step_ecs();
     assert_eq!(h.sync.gpu_lru.entries.len(), 1);
+    assert!(!h.sync.gpu_lru.entries[&coord].chunk.slot_gpu.is_active());
     h.apply_light_tile(&LightChunkUpdate {
         coord: coord.coord,
         has_skylight: false,
@@ -913,18 +922,13 @@ fn light_unload_and_gpu_lru_restore_resync_casts_shadow_and_slot_flags() {
             valid: 0,
         },
     });
-    h.sync.apply_world_event(WorldEvent::MeshReady {
+    h.apply_event(WorldEvent::MeshReady {
         coord,
         geometry: Arc::clone(&arc),
     });
     h.step_ecs();
     assert!(!h.sync.installed[&coord].casts_shadow);
+    assert!(h.sync.installed[&coord].slot_gpu.is_active());
     assert!(!h.sync.installed[&coord].slot_gpu.casts_shadow());
-    assert!(h.world.entity(entity).contains::<NotShadowCaster>());
-    assert!(
-        !h.world
-            .get::<TerrainChunkDraw>(entity)
-            .unwrap()
-            .casts_shadow
-    );
+    assert_eq!(h.world.entities().len(), h.baseline_entities);
 }

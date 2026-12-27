@@ -1,16 +1,13 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bevy::ecs::system::SystemState;
 use mesher::SurfaceVertex;
 use voxel::NaturalId;
 use world::LightChunkUpdate;
 
 use crate::arena::SharedTerrainArena;
-use crate::arena_render::TerrainChunkDraw;
 use crate::mesh_pack::{MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
 
 use super::super::gpu_cache::lod_overlaps;
@@ -131,6 +128,7 @@ pub(super) fn sky_4000m_view() -> LodViewParams {
 pub(super) struct SyncHarness {
     pub(super) world: World,
     pub(super) sync: WorldSyncState,
+    pub(super) baseline_entities: u32,
     next_ticket: u64,
 }
 
@@ -138,9 +136,11 @@ impl SyncHarness {
     pub(super) fn new(burst_load_budget: bool) -> Self {
         let mut world = World::new();
         world.insert_resource(SharedTerrainArena::default());
+        let baseline_entities = world.entities().len();
         Self {
             world,
             sync: WorldSyncState::new(burst_load_budget),
+            baseline_entities,
             next_ticket: 1,
         }
     }
@@ -149,20 +149,17 @@ impl SyncHarness {
         self.world.resource::<SharedTerrainArena>().clone()
     }
 
+    pub(super) fn apply_event(&mut self, ev: WorldEvent) {
+        let arena = self.arena();
+        self.sync.apply_world_event(ev, Some(&arena));
+    }
+
     pub(super) fn step_ecs(&mut self) {
-        let mut state: SystemState<(Commands, Res<SharedTerrainArena>)> =
-            SystemState::new(&mut self.world);
-        let (mut commands, arena) = state.get_mut(&mut self.world).unwrap();
+        let arena = self.arena();
         let now = Instant::now() + Duration::from_secs(60);
-        self.sync.flush_pending_despawns(&mut commands, &arena, now);
-        self.sync.install_ready_meshes(
-            &mut commands,
-            &arena,
-            ChunkCoord::default(),
-            ChunkCoord::default(),
-            now,
-        );
-        state.apply(&mut self.world);
+        self.sync.sweep_dead_gpu_lru(&arena);
+        self.sync
+            .install_ready_meshes(&arena, ChunkCoord::default(), now);
     }
 
     pub(super) fn alloc_ticket(&mut self) -> u64 {
@@ -180,12 +177,16 @@ impl SyncHarness {
         self.sync.remove_pending_pack(coord);
         let ticket = self.alloc_ticket();
         self.sync.insert_in_flight_pack(coord, ticket);
-        self.sync.apply_pack_done(PackDone {
-            coord,
-            ticket,
-            packed,
-            source_geom,
-        });
+        let arena = self.arena();
+        self.sync.apply_pack_done(
+            PackDone {
+                coord,
+                ticket,
+                packed,
+                source_geom,
+            },
+            Some(&arena),
+        );
     }
 
     pub(super) fn finish_pack_sample(&mut self, coord: LodCoord) {
@@ -204,29 +205,35 @@ impl SyncHarness {
     }
 
     pub(super) fn install_fresh(&mut self, coord: LodCoord, packed: PackedTerrainMesh) {
+        let arena = self.arena();
         self.sync.insert_pending_install(
             coord,
             PendingInstallItem::Fresh {
                 packed: Box::new(packed),
                 source_geom: Weak::new(),
             },
+            Some(&arena),
         );
     }
 
     pub(super) fn drain_pending_packs(&mut self, max_count: Option<usize>) {
         let limit = max_count.unwrap_or(usize::MAX);
         let batch: Vec<LodCoord> = self.sync.pending_pack.keys().copied().take(limit).collect();
+        let arena = self.arena();
         for coord in batch {
             if let Some(geom) = self.sync.remove_pending_pack(coord) {
                 let packed = pack_with_tls(&geom);
                 let ticket = self.alloc_ticket();
                 self.sync.insert_in_flight_pack(coord, ticket);
-                self.sync.apply_pack_done(PackDone {
-                    coord,
-                    ticket,
-                    packed,
-                    source_geom: Arc::downgrade(&geom),
-                });
+                self.sync.apply_pack_done(
+                    PackDone {
+                        coord,
+                        ticket,
+                        packed,
+                        source_geom: Arc::downgrade(&geom),
+                    },
+                    Some(&arena),
+                );
             }
         }
     }
@@ -246,40 +253,24 @@ impl SyncHarness {
         dirty_chunks: &[ChunkCoord],
         light_volume: Option<&mut crate::light_volume::LightVolumeState>,
     ) {
-        let mut state: SystemState<(Commands, Res<SharedTerrainArena>)> =
-            SystemState::new(&mut self.world);
-        let (mut commands, arena) = state.get_mut(&mut self.world).unwrap();
+        let arena = self.arena();
         self.sync.apply_edit_immediately(
             streamer,
             updated_lights,
             dirty_chunks,
-            &mut commands,
             &arena,
             light_volume,
-            ChunkCoord::default(),
         );
-        state.apply(&mut self.world);
     }
 
     pub(super) fn apply_light_tile(&mut self, tile: &LightChunkUpdate) {
-        let mut state: SystemState<(Commands, Res<SharedTerrainArena>)> =
-            SystemState::new(&mut self.world);
-        let (mut commands, arena) = state.get_mut(&mut self.world).unwrap();
-        self.sync
-            .apply_light_tile_state(tile, &mut commands, Some(&arena), None);
-        state.apply(&mut self.world);
+        let arena = self.arena();
+        self.sync.apply_light_tile_state(tile, Some(&arena), None);
     }
 
     pub(super) fn clear_all(&mut self) {
-        type ClearParams<'w, 's> = (
-            Commands<'w, 's>,
-            Res<'w, SharedTerrainArena>,
-            Query<'w, 's, Entity, With<TerrainChunk>>,
-        );
-        let mut state: SystemState<ClearParams> = SystemState::new(&mut self.world);
-        let (mut commands, arena, terrain_q) = state.get_mut(&mut self.world).unwrap();
-        self.sync.clear_all(&mut commands, &arena, &terrain_q);
-        state.apply(&mut self.world);
+        let arena = self.arena();
+        self.sync.clear_all(&arena);
     }
 
     pub(super) fn live_ecs_bytes(&mut self) -> usize {
@@ -289,9 +280,6 @@ impl SyncHarness {
         }
         for entry in self.sync.gpu_lru.entries.values() {
             total += entry.chunk.gpu_bytes;
-        }
-        for old in &self.sync.pending_despawn {
-            total += old.gpu_bytes;
         }
         for item in self.sync.pending_install.values() {
             if let PendingInstallItem::Restored(chunk) = item {
@@ -317,43 +305,20 @@ impl SyncHarness {
     }
 
     pub(super) fn assert_ecs_visible_no_overlap_and_bytes_conserved(&mut self) {
-        let mut entity_coords: HashMap<Entity, LodCoord> = HashMap::new();
-        for (&coord, chunk) in &self.sync.installed {
-            entity_coords.insert(chunk.entity, coord);
-        }
-        for (&coord, entry) in &self.sync.gpu_lru.entries {
-            entity_coords.insert(entry.chunk.entity, coord);
-        }
-        for old in &self.sync.pending_despawn {
-            entity_coords.insert(old.entity, old.coord);
-        }
-
-        let mut q = self
-            .world
-            .query_filtered::<(Entity, Option<&Visibility>, &TerrainChunkDraw), With<TerrainChunk>>(
-            );
-        let mut visible_coords = Vec::new();
-        let mut live_draw_count = 0_usize;
-        for (entity, vis, draw) in q.iter(&self.world) {
-            live_draw_count += 1;
-            if !matches!(vis, Some(Visibility::Hidden)) {
-                assert!(draw.visible, "可见实体 TerrainChunkDraw.visible 必为 true");
-                let coord = *entity_coords
-                    .get(&entity)
-                    .expect("可见 TerrainChunk 必须可追溯到 WorldSyncState 协调节点");
-                visible_coords.push(coord);
-            }
-        }
-        assert!(live_draw_count >= visible_coords.len());
+        assert_eq!(
+            self.world.entities().len(),
+            self.baseline_entities,
+            "无 ECS 实体直驱模式下不得创建任何每块 ECS 实体"
+        );
+        let visible_coords: Vec<LodCoord> = self.sync.installed.keys().copied().collect();
         for (i, &a) in visible_coords.iter().enumerate() {
             for &b in &visible_coords[i + 1..] {
                 assert!(
                     !lod_overlaps(a, b),
-                    "ECS 同帧可见实体出现重叠: a={a:?}, b={b:?}"
+                    "同帧可见区块出现重叠: a={a:?}, b={b:?}"
                 );
             }
         }
-
         assert_eq!(self.sync.resident_gpu_bytes(), self.live_ecs_bytes());
     }
 }

@@ -84,7 +84,6 @@ pub(crate) struct PipelineEndSnapshot {
     pub(crate) in_flight_pack: usize,
     pub(crate) pending_install: usize,
     pub(crate) superseded: usize,
-    pub(crate) pending_despawn: usize,
     pub(crate) is_settled: bool,
     pub(crate) visible_meshes: usize,
     pub(crate) lod_meshes: [usize; LOD_LEVEL_COUNT],
@@ -103,7 +102,6 @@ impl PipelineEndSnapshot {
             in_flight_pack: q.in_flight_pack,
             pending_install: q.pending_install,
             superseded: q.superseded,
-            pending_despawn: sync.pending_despawn_count(),
             is_settled: sync.is_settled(),
             visible_meshes: sync.visible_mesh_count(),
             lod_meshes: sync.lod_mesh_counts(),
@@ -120,7 +118,6 @@ impl PipelineEndSnapshot {
             + self.in_flight_pack
             + self.pending_install
             + self.superseded
-            + self.pending_despawn
     }
 }
 
@@ -312,7 +309,6 @@ pub(crate) struct MovingRouteMetrics {
     pub(crate) completed_route: bool,
     pub(crate) sufficient_samples: bool,
     pub(crate) superseded_max: usize,
-    pub(crate) pending_despawn_max: usize,
     pub(crate) gpu_geom_end_mib: f64,
     pub(crate) gpu_geom_peak_mib: f64,
     pub(crate) cpu_mesh_cache_peak_mib: f64,

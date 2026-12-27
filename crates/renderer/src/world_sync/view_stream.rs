@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bevy::ecs::system::SystemParam;
-use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 use bevy::window::PrimaryWindow;
@@ -14,7 +13,6 @@ use world::{
 };
 
 use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
-use crate::arena_render::TerrainChunkDraw;
 use crate::camera::{CameraState, FlyCamera, RenderScalePresenter, ViewConfig, should_rebase};
 use crate::config::scaled_3d_size;
 use crate::light_volume::LightVolumeState;
@@ -23,7 +21,7 @@ use crate::mesh_pack::CHUNK_SIZE_METERS;
 
 use super::gpu_cache::{PendingInstallItem, chunk_casts_shadow, lod_dist_sq};
 use super::pack_install::{PackDone, pack_with_tls};
-use super::{StreamerHost, SyncFrameProfile, SyncFrameProfileAccum, TerrainChunk, WorldSyncState};
+use super::{StreamerHost, SyncFrameProfile, SyncFrameProfileAccum, WorldSyncState};
 
 const INTERACTIVE_LIGHT_BUDGET: Duration = Duration::from_micros(1_500);
 const INTERACTIVE_LIGHT_MIN_BUDGET: Duration = Duration::from_micros(400);
@@ -116,18 +114,10 @@ pub(super) struct RebaseGlobals<'w> {
     arena: Res<'w, SharedTerrainArena>,
 }
 
-type RebaseChunkQuery<'w, 's> = Query<
-    'w,
-    's,
-    (&'static mut Transform, &'static mut TerrainChunkDraw),
-    (With<TerrainChunk>, Without<FlyCamera>),
->;
-
 pub(super) fn rebase_world_origin(
     streamer_host: NonSend<StreamerHost>,
     mut state: ResMut<CameraState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
-    mut chunks: RebaseChunkQuery,
     mut globals: RebaseGlobals,
     mut sync: ResMut<WorldSyncState>,
 ) {
@@ -147,32 +137,10 @@ pub(super) fn rebase_world_origin(
     );
     state.anchor = next_anchor;
     camera.translation -= shift;
-    for (mut transform, mut draw) in &mut chunks {
-        transform.translation -= shift;
-        draw.translation -= shift;
-    }
-    // 同步平移已安装、GPU LRU 缓存及仍可见的待销毁槽位局部坐标，并记录重基准偏移供 Prepass 还原运动矢量。
-    globals.arena.with_bridge(|b| {
-        b.record_rebase_shift(shift);
-        for chunk in sync.installed.values_mut() {
-            chunk.slot_gpu.translation_scale.x -= shift.x;
-            chunk.slot_gpu.translation_scale.y -= shift.y;
-            chunk.slot_gpu.translation_scale.z -= shift.z;
-            b.update_slot(chunk.slot_id, chunk.slot_gpu);
-        }
-        for entry in sync.gpu_lru.entries.values_mut() {
-            entry.chunk.slot_gpu.translation_scale.x -= shift.x;
-            entry.chunk.slot_gpu.translation_scale.y -= shift.y;
-            entry.chunk.slot_gpu.translation_scale.z -= shift.z;
-            b.update_slot(entry.chunk.slot_id, entry.chunk.slot_gpu);
-        }
-        for old in &mut sync.pending_despawn {
-            old.slot_gpu.translation_scale.x -= shift.x;
-            old.slot_gpu.translation_scale.y -= shift.y;
-            old.slot_gpu.translation_scale.z -= shift.z;
-            b.update_slot(old.slot_id, old.slot_gpu);
-        }
-    });
+    // O(1) 重基准：仅更新 Arena 帧统一参数中的浮动原点与 TAA 重基准位移，零实体与零槽位遍历。
+    globals
+        .arena
+        .with_bridge(|b| b.record_rebase(next_anchor, shift));
     if let Some(tg) = globals.terrain_globals.as_deref_mut() {
         tg.set_world_offset(next_anchor);
         if let Some(lv) = globals.light_volume.as_deref() {
@@ -195,7 +163,6 @@ pub(super) struct StreamingEnv<'w, 's> {
 }
 
 pub(super) fn drive_world_streaming(
-    mut commands: Commands,
     mut env: StreamingEnv,
     arena: Res<SharedTerrainArena>,
     mut streamer_host: NonSendMut<StreamerHost>,
@@ -210,6 +177,8 @@ pub(super) fn drive_world_streaming(
         while pack_rx.try_recv().is_ok() {}
         return;
     };
+
+    arena.with_bridge(|b| b.set_anchor(env.camera_state.anchor));
 
     let frame_start = Instant::now();
     let profiling = sync.detailed_profiling;
@@ -300,12 +269,7 @@ pub(super) fn drive_world_streaming(
     }
     for ev in events.drain(..) {
         let light_t0 = profiling.then(Instant::now);
-        let is_light = sync.apply_stream_event(
-            ev,
-            &mut commands,
-            Some(&arena),
-            env.light_volume.as_deref_mut(),
-        );
+        let is_light = sync.apply_stream_event(ev, Some(&arena), env.light_volume.as_deref_mut());
         if is_light && let Some(t0) = light_t0 {
             poll_light_ns = poll_light_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         }
@@ -322,7 +286,7 @@ pub(super) fn drive_world_streaming(
     sync.last_stream_poll_ms = after_poll.duration_since(after_view).as_secs_f32() * 1000.0;
 
     while let Ok(done) = pack_rx.try_recv() {
-        sync.apply_pack_done(done);
+        sync.apply_pack_done(done, Some(&arena));
     }
 
     let (max_in_flight_pack, max_pending_install) = if sync.burst_load_budget {
@@ -388,27 +352,21 @@ pub(super) fn drive_world_streaming(
     }
     let after_pack_dispatch = profiling.then(Instant::now);
 
-    sync.flush_pending_despawns(&mut commands, &arena, frame_start);
-    let after_flush_despawns = profiling.then(Instant::now);
+    sync.sweep_dead_gpu_lru(&arena);
+    let after_lru_sweep = profiling.then(Instant::now);
 
-    sync.install_ready_meshes(
-        &mut commands,
-        &arena,
-        env.camera_state.anchor,
-        focus,
-        frame_start,
-    );
+    sync.install_ready_meshes(&arena, focus, frame_start);
     let after_install = Instant::now();
     sync.last_pack_install_ms = after_install.duration_since(after_poll).as_secs_f32() * 1000.0;
 
     if profiling {
         let pack_recv_dispatch_ms = after_pack_dispatch
             .map_or(0.0, |t| t.duration_since(after_poll).as_secs_f32() * 1000.0);
-        let flush_despawns_ms = match (after_pack_dispatch, after_flush_despawns) {
+        let lru_sweep_ms = match (after_pack_dispatch, after_lru_sweep) {
             (Some(a), Some(b)) => b.duration_since(a).as_secs_f32() * 1000.0,
             _ => 0.0,
         };
-        let install_ready_ms = after_flush_despawns.map_or(0.0, |t| {
+        let install_ready_ms = after_lru_sweep.map_or(0.0, |t| {
             after_install.duration_since(t).as_secs_f32() * 1000.0
         });
         let acc = sync.frame_profile_accum;
@@ -421,15 +379,13 @@ pub(super) fn drive_world_streaming(
             poll_other_events_ms: acc.poll_other_events_ns as f32 / 1_000_000.0,
             pack_install_ms: sync.last_pack_install_ms,
             pack_recv_dispatch_ms,
-            flush_despawns_ms,
+            lru_sweep_ms,
             install_ready_ms,
             commit_swap_ms: acc.commit_swap_ns as f32 / 1_000_000.0,
             install_standalone_ms: acc.install_standalone_ns as f32 / 1_000_000.0,
-            hide_cmd_ms: acc.hide_cmd_ns as f32 / 1_000_000.0,
-            despawn_cmd_ms: acc.despawn_cmd_ns as f32 / 1_000_000.0,
-            mesh_remove_ms: acc.mesh_remove_ns as f32 / 1_000_000.0,
-            mesh_add_spawn_ms: acc.mesh_add_spawn_ns as f32 / 1_000_000.0,
-            overlap_flush_ms: acc.overlap_flush_ns as f32 / 1_000_000.0,
+            slot_deactivate_ms: acc.slot_deactivate_ns as f32 / 1_000_000.0,
+            arena_free_ms: acc.arena_free_ns as f32 / 1_000_000.0,
+            arena_upload_ms: acc.arena_upload_ns as f32 / 1_000_000.0,
             gpu_lru_ops_ms: acc.gpu_lru_ops_ns as f32 / 1_000_000.0,
             events_drained: acc.events_drained,
             swap_batches_received: acc.swap_batches_received,
@@ -442,15 +398,10 @@ pub(super) fn drive_world_streaming(
             chunks_installed_restored: acc.chunks_installed_restored,
             gpu_lru_parked: acc.gpu_lru_parked,
             gpu_lru_evicted: acc.gpu_lru_evicted,
-            entities_hidden: acc.entities_hidden,
-            entities_despawned_queued: acc.entities_despawned_queued,
-            entities_despawned_immediate: acc.entities_despawned_immediate,
-            meshes_removed: acc.meshes_removed,
+            chunks_unloaded_immediate: acc.chunks_unloaded_immediate,
             pending_swaps_len: sync.pending_swaps.len() as u32,
             coord_to_swap_len: sync.coord_to_swap.len() as u32,
             gpu_lru_len: sync.gpu_lru.entries.len() as u32,
-            pending_hide_len: sync.pending_hide.len() as u32,
-            pending_despawn_len: sync.pending_despawn.len() as u32,
             superseded: sync.pending_swap_unloads as u32,
             pending_pack_len: sync.pending_pack.len() as u32,
             in_flight_pack_len: sync.in_flight_pack.len() as u32,
@@ -600,16 +551,19 @@ impl WorldSyncState {
         streamer.update_view(view);
     }
 
-    pub(super) fn apply_world_event(&mut self, ev: WorldEvent) {
+    pub(super) fn apply_world_event(&mut self, ev: WorldEvent, arena: Option<&SharedTerrainArena>) {
         let profiling = self.detailed_profiling;
         match ev {
             WorldEvent::MeshReady { coord, geometry } => {
                 let ev_t0 = profiling.then(Instant::now);
                 if self.has_overlapping_pending_swap_profiled(coord) {
-                    self.apply_swap_batch(MeshSwapBatch {
-                        install: vec![(coord, geometry)],
-                        unload: Vec::new(),
-                    });
+                    self.apply_swap_batch(
+                        MeshSwapBatch {
+                            install: vec![(coord, geometry)],
+                            unload: Vec::new(),
+                        },
+                        arena,
+                    );
                     if let Some(t0) = ev_t0 {
                         self.frame_profile_accum.poll_swap_merge_ns = self
                             .frame_profile_accum
@@ -618,10 +572,10 @@ impl WorldSyncState {
                     }
                     return;
                 }
-                self.cancel_pending_pack(coord);
+                self.cancel_pending_pack(coord, arena);
                 if geometry.is_empty() {
-                    self.evict_gpu_lru_to_despawn(coord);
-                    self.retire_live_chunk(coord);
+                    self.evict_gpu_lru_to_despawn(coord, arena);
+                    self.retire_live_chunk(coord, arena);
                 } else {
                     let mut evicted = Vec::new();
                     let lru_t0 = profiling.then(Instant::now);
@@ -638,11 +592,15 @@ impl WorldSyncState {
                             .gpu_lru_evicted
                             .saturating_add(evicted.len() as u32);
                     }
-                    for (ev_coord, old) in evicted {
-                        self.push_raw_pending_despawn(ev_coord, old);
+                    for (_, old) in evicted {
+                        self.free_retired_chunk(arena, old);
                     }
                     if let Some(chunk) = hit {
-                        self.insert_pending_install(coord, PendingInstallItem::Restored(chunk));
+                        self.insert_pending_install(
+                            coord,
+                            PendingInstallItem::Restored(chunk),
+                            arena,
+                        );
                     } else {
                         self.insert_pending_pack(coord, geometry);
                     }
@@ -657,10 +615,13 @@ impl WorldSyncState {
             WorldEvent::MeshUnloaded(coord) => {
                 let ev_t0 = profiling.then(Instant::now);
                 if self.has_overlapping_pending_swap_profiled(coord) {
-                    self.apply_swap_batch(MeshSwapBatch {
-                        install: Vec::new(),
-                        unload: vec![coord],
-                    });
+                    self.apply_swap_batch(
+                        MeshSwapBatch {
+                            install: Vec::new(),
+                            unload: vec![coord],
+                        },
+                        arena,
+                    );
                     if let Some(t0) = ev_t0 {
                         self.frame_profile_accum.poll_swap_merge_ns = self
                             .frame_profile_accum
@@ -669,7 +630,7 @@ impl WorldSyncState {
                     }
                     return;
                 }
-                self.cancel_pending_pack(coord);
+                self.cancel_pending_pack(coord, arena);
                 self.chunks_unloaded_total += 1;
                 if profiling {
                     self.frame_profile_accum.logical_unloads_req = self
@@ -684,7 +645,7 @@ impl WorldSyncState {
                             .logical_unloads_installed
                             .saturating_add(1);
                     }
-                    self.retire_to_cache_or_despawn(coord, chunk);
+                    self.retire_to_cache_or_despawn(coord, chunk, arena);
                 }
                 if let Some(t0) = ev_t0 {
                     self.frame_profile_accum.poll_other_events_ns = self
@@ -695,7 +656,7 @@ impl WorldSyncState {
             }
             WorldEvent::MeshSwap(batch) => {
                 let swap_t0 = profiling.then(Instant::now);
-                self.apply_swap_batch(batch);
+                self.apply_swap_batch(batch, arena);
                 if let Some(t0) = swap_t0 {
                     self.frame_profile_accum.poll_swap_merge_ns = self
                         .frame_profile_accum
@@ -718,13 +679,12 @@ impl WorldSyncState {
     pub(super) fn apply_stream_event(
         &mut self,
         ev: WorldEvent,
-        commands: &mut Commands,
         arena: Option<&SharedTerrainArena>,
         light_volume: Option<&mut LightVolumeState>,
     ) -> bool {
         match ev {
             WorldEvent::LightUpdated(tile) => {
-                self.apply_light_tile_state(&tile, commands, arena, light_volume);
+                self.apply_light_tile_state(&tile, arena, light_volume);
                 true
             }
             WorldEvent::LightUnloaded(coord) => {
@@ -735,22 +695,21 @@ impl WorldSyncState {
                 let lod = LodCoord::l0(coord);
                 if let Some(enclosed) = self.installed.get(&lod).map(|c| c.enclosed_underground) {
                     let casts_shadow = self.resolve_chunk_casts_shadow(lod, enclosed);
-                    self.sync_installed_chunk_shadow(lod, casts_shadow, commands, arena);
+                    self.sync_installed_chunk_shadow(lod, casts_shadow, arena);
                 }
                 true
             }
             other => {
-                self.apply_world_event(other);
+                self.apply_world_event(other, arena);
                 false
             }
         }
     }
 
-    /// 接收单块光照更新：同步至 GPU 3D 环形光照体，并按物理天光有无原位切换已安装 L0 槽位阴影标记与 `NotShadowCaster`。
+    /// 接收单块光照更新：同步至 GPU 3D 环形光照体，并按物理天光有无原位切换已安装 L0 槽位阴影标记。
     pub(crate) fn apply_light_tile_state(
         &mut self,
         tile: &LightChunkUpdate,
-        commands: &mut Commands,
         arena: Option<&SharedTerrainArena>,
         light_volume: Option<&mut LightVolumeState>,
     ) {
@@ -760,14 +719,13 @@ impl WorldSyncState {
         }
         let lod = LodCoord::l0(tile.coord);
         let casts_shadow = chunk_casts_shadow(tile.has_skylight);
-        self.sync_installed_chunk_shadow(lod, casts_shadow, commands, arena);
+        self.sync_installed_chunk_shadow(lod, casts_shadow, arena);
     }
 
     fn sync_installed_chunk_shadow(
         &mut self,
         lod: LodCoord,
         casts_shadow: bool,
-        commands: &mut Commands,
         arena: Option<&SharedTerrainArena>,
     ) {
         if let Some(chunk) = self.installed.get_mut(&lod)
@@ -780,21 +738,6 @@ impl WorldSyncState {
             }
             if let Some(arena) = arena {
                 arena.with_bridge(|b| b.update_slot(chunk.slot_id, chunk.slot_gpu));
-            }
-            let mut ent = commands.entity(chunk.entity);
-            ent.insert(TerrainChunkDraw::from_alloc(
-                chunk.slot_id,
-                chunk.alloc,
-                casts_shadow,
-                true,
-                chunk.slot_gpu.translation_scale.truncate(),
-                chunk.slot_gpu.translation_scale.w,
-                chunk.aabb,
-            ));
-            if casts_shadow {
-                ent.remove::<NotShadowCaster>();
-            } else {
-                ent.insert(NotShadowCaster);
             }
             chunk.casts_shadow = casts_shadow;
         }

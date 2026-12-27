@@ -16,7 +16,7 @@ use bevy::render::render_resource::WgpuFeatures;
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 
 use crate::arena::{SharedTerrainArena, TerrainGpuPools};
-use crate::arena_render::{TerrainChunkDraw, TerrainViewDrawTable};
+use crate::arena_render::TerrainViewDrawTable;
 use crate::material::TerrainMaterial;
 use crate::telemetry::MainCpuFrameTimer;
 
@@ -377,15 +377,15 @@ pub(crate) fn mark_mesh_alloc_end(
         timer.slabs_bytes = pools.uploaded_capacity_bytes;
         // 自定义按需物理大池永不触发整池搬迁拷贝，displaced_keys 恒为 0。
         timer.displaced_keys = 0;
-        timer.extracted_mesh_adds = pools.uploaded_active_slots;
-        timer.extracted_mesh_removes = pools.uploaded_pending_frees;
+        timer.extracted_mesh_adds = pools.uploaded_added_chunks;
+        timer.extracted_mesh_removes = pools.uploaded_freed_chunks;
     } else if let Some(arena) = arena {
         let stats = arena.stats_snapshot();
         timer.slab_count = stats.total_pool_count();
         timer.slabs_bytes = stats.total_capacity_bytes();
         timer.displaced_keys = 0;
-        timer.extracted_mesh_adds = stats.active_slots;
-        timer.extracted_mesh_removes = stats.vertex.pending_free_count;
+        timer.extracted_mesh_adds = 0;
+        timer.extracted_mesh_removes = 0;
     }
 }
 
@@ -479,7 +479,6 @@ pub fn record_render_cpu_end(
 }
 
 pub(super) fn extract_terrain_meshes(
-    query: Extract<Query<&TerrainChunkDraw>>,
     main_timer: Extract<Option<Res<MainCpuFrameTimer>>>,
     sync: Extract<Option<Res<WorldSyncState>>>,
     telemetry: Res<SharedRenderTelemetry>,
@@ -495,7 +494,9 @@ pub(super) fn extract_terrain_meshes(
     extracted.draw_count = 0;
     extracted.draw_bytes = 0;
     if collect_inventory {
-        extracted.draw_count = query.iter().count();
+        extracted.draw_count = sync
+            .as_deref()
+            .map_or(0, WorldSyncState::resident_chunk_count);
         extracted.draw_bytes = sync
             .as_deref()
             .map_or(0, WorldSyncState::resident_gpu_bytes);
@@ -604,6 +605,9 @@ pub(super) fn collect_render_metrics(
     let terrain_main_calls = draw_table
         .as_deref()
         .map_or(0, |t| t.executed_main_calls.load(Ordering::Relaxed));
+    let terrain_main_bins = draw_table
+        .as_deref()
+        .map_or(0, |t| t.executed_main_bins.load(Ordering::Relaxed));
     let terrain_shadow_calls = draw_table
         .as_deref()
         .map_or(0, |t| t.executed_shadow_calls.load(Ordering::Relaxed));
@@ -631,11 +635,17 @@ pub(super) fn collect_render_metrics(
         draw_table.as_deref().map(|_| terrain_main_calls)
     };
 
-    let main_opaque_bins = phases.indirect_buffers.and_then(|indirect| {
+    let bevy_bins = phases.indirect_buffers.and_then(|indirect| {
         indirect
             .get(&TypeId::of::<Opaque3d>())
             .map(|opaque| opaque.indexed.batch_count())
     });
+    let main_opaque_bins = match (bevy_bins, draw_table.as_deref()) {
+        (Some(b), Some(_)) => Some(b + terrain_main_bins),
+        (Some(b), None) => Some(b),
+        (None, Some(_)) => Some(terrain_main_bins),
+        (None, None) => None,
+    };
 
     let shadow_sample = if let Some(shadow_phases) = phases.shadow_phases {
         let mut batches = terrain_shadow_calls;

@@ -236,7 +236,6 @@ pub(super) struct PersistExecState {
     reason = "编辑与持久化基准步进系统需在同一帧协调流式器、体素编辑、光照同步与 GPU 替换"
 )]
 pub(super) fn step_benchmark_edit(
-    mut commands: Commands,
     mut runner: ResMut<BenchRunner>,
     mut cam_state: ResMut<CameraState>,
     shared_mat: Option<Res<SharedTerrainMaterial>>,
@@ -302,8 +301,6 @@ pub(super) fn step_benchmark_edit(
                 let frame_begin_ns = runner.frame_begin_ns;
                 let cooldown = runner.config.edit_interval_frames;
                 match execute_live_edit(
-                    &mut commands,
-                    &cam_state,
                     mat_ref,
                     &telemetry,
                     &arena,
@@ -362,8 +359,6 @@ pub(super) fn step_benchmark_edit(
                 let frame_begin_ns = runner.frame_begin_ns;
                 let cooldown = runner.config.edit_interval_frames;
                 match execute_live_edit(
-                    &mut commands,
-                    &cam_state,
                     mat_ref,
                     &telemetry,
                     &arena,
@@ -450,8 +445,6 @@ pub(super) fn step_benchmark_edit(
                 let frame_begin_ns = runner.frame_begin_ns;
                 let cooldown = PERSIST_EDIT_INTERVAL_FRAMES.min(runner.config.edit_interval_frames);
                 match execute_live_edit(
-                    &mut commands,
-                    &cam_state,
                     mat_ref,
                     &telemetry,
                     &arena,
@@ -501,8 +494,6 @@ pub(super) fn step_benchmark_edit(
             let frame_begin_ns = runner.frame_begin_ns;
             let cooldown = 4.min(runner.config.edit_interval_frames.max(1));
             match execute_live_edit(
-                &mut commands,
-                &cam_state,
                 mat_ref,
                 &telemetry,
                 &arena,
@@ -545,16 +536,10 @@ pub(super) fn step_benchmark_edit(
 }
 
 #[expect(
-    clippy::too_many_arguments,
-    reason = "同步执行实时体素编辑、光照/网格替换并提交渲染回签序号"
-)]
-#[expect(
     clippy::type_complexity,
     reason = "基准局部辅助返回序号、分项耗时、编辑结果与受影响 L0 几何尺寸"
 )]
 fn execute_live_edit(
-    commands: &mut Commands,
-    cam_state: &CameraState,
     _shared_mat: &SharedTerrainMaterial,
     telemetry: &SharedRenderTelemetry,
     arena: &renderer::arena::SharedTerrainArena,
@@ -586,10 +571,8 @@ fn execute_live_edit(
         streamer,
         &outcome.updated_lights,
         &outcome.dirty_chunks,
-        commands,
         arena,
         light_volume,
-        cam_state.anchor,
     );
     let gpu_pack_swap_cpu_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let mesh_dims = outcome
@@ -874,11 +857,7 @@ pub(super) fn finalize_persist_stage(
                 flush_close_ms = Some(t_flush.elapsed().as_secs_f64() * 1000.0);
 
                 if !has_next_stage {
-                    world_env.sync.clear_all(
-                        &mut world_env.commands,
-                        &world_env.arena,
-                        &world_env.terrain_entities,
-                    );
+                    world_env.sync.clear_all(&world_env.arena);
                     if let Some(lv) = world_env.light_volume.as_deref_mut() {
                         lv.reset_for_world_change();
                     }

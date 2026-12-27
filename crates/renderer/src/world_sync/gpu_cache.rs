@@ -1,8 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
-use bevy::camera::primitives::Aabb;
-use bevy::prelude::Entity;
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 use world::LodCoord;
@@ -14,11 +12,9 @@ const GPU_LRU_MAX_ENTRIES: usize = 256;
 const GPU_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 pub(super) struct InstalledChunk {
-    pub(super) entity: Entity,
     pub(super) slot_id: u32,
     pub(super) alloc: GeometryAllocation,
     pub(super) slot_gpu: TerrainSlotGpu,
-    pub(super) aabb: Aabb,
     pub(super) enclosed_underground: bool,
     pub(super) source_geom: Weak<SurfaceGeometry>,
     pub(super) input_vertices: usize,
@@ -69,14 +65,6 @@ impl GpuMeshLru {
     #[inline]
     pub(super) fn can_park(chunk: &InstalledChunk) -> bool {
         chunk.source_geom.strong_count() > 0 && chunk.gpu_bytes <= GPU_LRU_MAX_BYTES / 4
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn contains_entity(&self, coord: LodCoord, entity: Entity) -> bool {
-        self.entries
-            .get(&coord)
-            .is_some_and(|e| e.chunk.entity == entity)
     }
 
     pub(super) fn park(
@@ -190,15 +178,7 @@ pub(super) const fn chunk_casts_shadow(has_skylight: bool) -> bool {
     has_skylight
 }
 
-pub(super) struct PendingDespawn {
-    pub(super) coord: LodCoord,
-    pub(super) entity: Entity,
-    pub(super) slot_id: u32,
-    pub(super) alloc: GeometryAllocation,
-    pub(super) slot_gpu: TerrainSlotGpu,
-    pub(super) gpu_bytes: usize,
-}
-
+#[cfg(test)]
 #[inline]
 pub(super) fn lod_overlaps(a: LodCoord, b: LodCoord) -> bool {
     a == b || (a.level < b.level && a.has_ancestor(b)) || (b.level < a.level && b.has_ancestor(a))

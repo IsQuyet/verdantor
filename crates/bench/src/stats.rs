@@ -474,7 +474,6 @@ pub(super) struct MovingTracker {
     pub(super) gpu_geom_max_bytes: usize,
     pub(super) cpu_cache_max_bytes: usize,
     pub(super) superseded_max: usize,
-    pub(super) pending_despawn_max: usize,
 }
 
 #[derive(Debug, Clone)]
