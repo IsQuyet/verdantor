@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bevy::prelude::{Assets, Commands, Mesh, Visibility};
+use bevy::prelude::{Commands, Visibility};
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 use world::{LodCoord, MAX_LOD_LEVEL, MeshSwapBatch};
 
-use crate::material::SharedTerrainMaterial;
+use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
+use crate::arena_render::TerrainChunkDraw;
 
 use super::WorldSyncState;
 use super::gpu_cache::{GpuMeshLru, PendingInstallItem};
@@ -305,8 +306,7 @@ impl WorldSyncState {
         &mut self,
         swap_id: u64,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        shared_mat: &SharedTerrainMaterial,
+        arena: &SharedTerrainArena,
         anchor: ChunkCoord,
     ) -> (usize, usize) {
         let Some(batch) = self.take_swap_batch(swap_id) else {
@@ -326,24 +326,35 @@ impl WorldSyncState {
                 SwapInstallSlot::Ready => {
                     if let Some(pending) = self.remove_pending_install(coord) {
                         installed_bytes += pending.upload_bytes();
-                        self.install_pending_item(
-                            commands, meshes, shared_mat, anchor, coord, pending,
-                        );
+                        self.install_pending_item(commands, arena, anchor, coord, pending);
                         installed_count += 1;
                     }
                 }
                 SwapInstallSlot::Empty => {
-                    self.despawn_live_immediately(commands, meshes, coord);
+                    self.despawn_live_immediately(commands, arena, coord);
                 }
                 SwapInstallSlot::Packing => {}
             }
         }
         for u in batch.unloads {
-            if let Some(old) = self.installed.remove(&u) {
+            if let Some(mut old) = self.installed.remove(&u) {
                 if GpuMeshLru::can_park(&old) {
                     self.subtract_installed_stats(u, &old);
                     let hide_t0 = profiling.then(Instant::now);
-                    commands.entity(old.entity).insert(Visibility::Hidden);
+                    old.slot_gpu.flags &= !TerrainSlotGpu::FLAG_ACTIVE;
+                    arena.with_bridge(|b| b.update_slot(old.slot_id, old.slot_gpu));
+                    commands.entity(old.entity).insert((
+                        Visibility::Hidden,
+                        TerrainChunkDraw::from_alloc(
+                            old.slot_id,
+                            old.alloc,
+                            old.casts_shadow,
+                            false,
+                            old.slot_gpu.translation_scale.truncate(),
+                            old.slot_gpu.translation_scale.w,
+                            old.aabb,
+                        ),
+                    ));
                     if let Some(t0) = hide_t0 {
                         self.frame_profile_accum.hide_cmd_ns = self
                             .frame_profile_accum
@@ -371,7 +382,7 @@ impl WorldSyncState {
                         self.push_raw_pending_despawn(ev_coord, ev);
                     }
                 } else {
-                    self.despawn_chunk_immediately(commands, meshes, u, old);
+                    self.despawn_chunk_immediately(commands, arena, u, old);
                 }
             }
         }

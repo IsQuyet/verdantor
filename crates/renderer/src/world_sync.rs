@@ -23,6 +23,14 @@ use world::{
     WorldStorage, WorldStreamer,
 };
 
+use crate::arena::{ExtractedArenaDelta, SharedTerrainArena, TerrainGpuPools};
+#[cfg(any(test, feature = "test-support"))]
+use crate::arena::{GeometryAllocation, PoolSlice, TerrainSlotGpu};
+use crate::arena_render::{
+    ExtractedTerrainDraws, TerrainArenaBindGroups, TerrainIndirectState, TerrainPipelineCache,
+    TerrainViewDrawTable, extract_arena_delta, extract_terrain_draws, init_terrain_arena_layouts,
+    init_terrain_material_layout_holder, prepare_terrain_arena_pools, queue_terrain_arena_non_mesh,
+};
 use crate::camera::ClientStep;
 use crate::light_volume::LightVolumeUniformParams;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
@@ -518,7 +526,25 @@ impl WorldSyncState {
             coord,
             InstalledChunk {
                 entity: Entity::PLACEHOLDER,
-                mesh: Handle::default(),
+                slot_id: 0,
+                alloc: GeometryAllocation {
+                    vertex: PoolSlice {
+                        pool_id: 0,
+                        offset: 0,
+                        size: gpu_bytes as u64,
+                    },
+                    index: PoolSlice {
+                        pool_id: 0,
+                        offset: 0,
+                        size: 0,
+                    },
+                    vertex_count: 0,
+                    index_count: 0,
+                    index_is_u32: false,
+                },
+                slot_gpu: TerrainSlotGpu::default(),
+                aabb: bevy::camera::primitives::Aabb::default(),
+                enclosed_underground: false,
                 source_geom: Weak::new(),
                 input_vertices: 0,
                 output_vertices: 0,
@@ -541,7 +567,25 @@ impl WorldSyncState {
     pub fn test_apply_mesh_event(&mut self, ev: WorldEvent, defer_install: bool) {
         let make_dummy = |geometry: &Arc<SurfaceGeometry>| InstalledChunk {
             entity: Entity::PLACEHOLDER,
-            mesh: Handle::default(),
+            slot_id: 0,
+            alloc: GeometryAllocation {
+                vertex: PoolSlice {
+                    pool_id: 0,
+                    offset: 0,
+                    size: 4096,
+                },
+                index: PoolSlice {
+                    pool_id: 0,
+                    offset: 0,
+                    size: 0,
+                },
+                vertex_count: geometry.vertices.len() as u32,
+                index_count: geometry.indices.len() as u32,
+                index_is_u32: false,
+            },
+            slot_gpu: TerrainSlotGpu::default(),
+            aabb: bevy::camera::primitives::Aabb::default(),
+            enclosed_underground: geometry.enclosed_underground,
             source_geom: Arc::downgrade(geometry),
             input_vertices: geometry.vertices.len(),
             output_vertices: geometry.vertices.len(),
@@ -931,33 +975,26 @@ impl WorldSyncState {
             && self.pending_despawn.is_empty()
     }
 
-    /// 切世界/退回标题页时彻底清空全部已生成实体、网格句柄与同步状态（保留单调 `next_pack_ticket` 防旧任务串台）。
+    /// 切世界/退回标题页时彻底清空全部已生成实体、Arena 槽位/物理池与同步状态（保留单调 `next_pack_ticket` 防旧任务串台）。
     pub fn clear_all(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
+        arena: &SharedTerrainArena,
         terrain_entities: &Query<Entity, With<TerrainChunk>>,
     ) {
         self.events.clear();
         self.pending_pack.clear();
         self.in_flight_pack.clear();
-        for (_, item) in self.pending_install.drain() {
-            if let PendingInstallItem::Restored(chunk) = item {
-                meshes.remove(&chunk.mesh);
-            }
-        }
+        self.pending_install.clear();
         self.pending_swaps.clear();
         self.coord_to_swap.clear();
         self.pending_swap_unloads = 0;
         self.pending_hide.clear();
-        self.gpu_lru.clear_with_meshes(meshes);
-
-        for (_, chunk) in self.installed.drain() {
-            meshes.remove(&chunk.mesh);
-        }
-        for old in self.pending_despawn.drain(..) {
-            meshes.remove(&old.mesh);
-        }
+        self.gpu_lru.clear();
+        self.installed.clear();
+        self.pending_despawn.clear();
+        // 直接整体清空 Arena（避免对测试预置的占位条目逐个调用 free_chunk 触发断言）。
+        arena.with_bridge(crate::arena::TerrainArenaBridge::clear_all);
         for entity in terrain_entities {
             commands.entity(entity).despawn();
         }
@@ -1005,6 +1042,7 @@ impl Plugin for WorldSyncPlugin {
     fn build(&self, app: &mut App) {
         let telemetry = Arc::new(RenderTelemetry::default());
         telemetry.clock_epoch.get_or_init(Instant::now);
+        let shared_arena = SharedTerrainArena::default();
         let seed_override = app.world().get_resource::<InitialWorldSeed>().map(|s| s.0);
         let initial_seed = self.storage.as_ref().map_or_else(
             || seed_override.unwrap_or_else(|| TerrainConfig::default().seed),
@@ -1023,6 +1061,7 @@ impl Plugin for WorldSyncPlugin {
         let mut sync_state = WorldSyncState::new(self.burst_load_budget);
         sync_state.set_active_world(None, initial_seed);
         app.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
+            .insert_resource(shared_arena.clone())
             .insert_resource(sync_state)
             .insert_non_send(host)
             .add_systems(
@@ -1033,29 +1072,90 @@ impl Plugin for WorldSyncPlugin {
                 ),
             );
 
+        // 同步注册 RenderStartup 与 RenderPhase 资源。
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .insert_resource(SharedRenderTelemetry(telemetry))
+                .insert_resource(shared_arena)
+                .init_resource::<TerrainGpuPools>()
+                .init_resource::<ExtractedArenaDelta>()
+                .init_resource::<TerrainIndirectState>()
+                .init_resource::<TerrainViewDrawTable>()
+                .init_resource::<ExtractedTerrainDraws>()
+                .init_resource::<TerrainArenaBindGroups>()
+                .init_resource::<TerrainPipelineCache>()
                 .init_resource::<ExtractedTerrainMeshes>()
                 .init_resource::<RenderCpuFrameTimer>()
+                .add_systems(
+                    bevy::render::RenderStartup,
+                    (
+                        init_terrain_arena_layouts,
+                        init_terrain_material_layout_holder,
+                    ),
+                )
                 .add_systems(First, mark_render_cpu_start)
-                .add_systems(ExtractSchedule, extract_terrain_meshes)
+                .add_systems(
+                    ExtractSchedule,
+                    (
+                        extract_arena_delta,
+                        extract_terrain_meshes,
+                        extract_terrain_draws,
+                    ),
+                )
                 .add_systems(
                     Render,
                     (
-                        collect_render_metrics.in_set(RenderSystems::PrepareBindGroups),
-                        (record_render_done, record_render_cpu_end)
+                        // 必须在 PrepareMeshes（严格早于 CreateViews/QueueMeshes）刷入本帧提取快照，避免新池首帧漏画或并发错拍。
+                        prepare_terrain_arena_pools.in_set(RenderSystems::PrepareMeshes),
+                        queue_terrain_arena_non_mesh.in_set(RenderSystems::QueueMeshes),
+                        // 在 Render 阶段全部绘制命令实际发射后才统计并发布批次数（避免管线未就绪被 Skip 时误报正批次数）。
+                        (
+                            collect_render_metrics,
+                            record_render_done,
+                            record_render_cpu_end,
+                        )
+                            .chain()
                             .in_set(RenderSystems::PostCleanup),
                     ),
                 );
+        }
+    }
+
+    fn finish(&self, app: &mut App) {
+        use bevy::core_pipeline::core_3d::Opaque3d;
+        use bevy::core_pipeline::prepass::Opaque3dPrepass;
+        use bevy::pbr::Shadow;
+        use bevy::render::render_phase::{AddRenderCommand, DrawFunctions};
+
+        // 在 finish 阶段注册自定义 NonMesh 绘制命令，避免插件注册顺序差异或无 3D 相位的最小无头测试 panic。
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            if render_app
+                .world()
+                .contains_resource::<DrawFunctions<Opaque3d>>()
+            {
+                render_app
+                    .add_render_command::<Opaque3d, crate::arena_render::DrawTerrainArenaOpaque>();
+            }
+            if render_app
+                .world()
+                .contains_resource::<DrawFunctions<Opaque3dPrepass>>()
+            {
+                render_app
+                    .add_render_command::<Opaque3dPrepass, crate::arena_render::DrawTerrainArenaPrepass>();
+            }
+            if render_app
+                .world()
+                .contains_resource::<DrawFunctions<Shadow>>()
+            {
+                render_app
+                    .add_render_command::<Shadow, crate::arena_render::DrawTerrainArenaShadow>();
+            }
         }
     }
 }
 
 /// 仅在基准/精细剖析启用时向 `RenderApp` 注册分段检查点探针，避免默认游戏路径承担额外调度与读钟开销。
 pub fn register_detailed_render_profiling(render_app: &mut bevy::app::SubApp) {
-    use bevy::render::mesh::{RenderMesh, allocator::allocate_and_free_meshes};
-    use bevy::render::render_asset::prepare_assets;
     use bevy::render::renderer::{RenderGraph, RenderGraphSystems, render_system};
     use bevy::render::view::window::prepare_windows;
 
@@ -1065,12 +1165,11 @@ pub fn register_detailed_render_profiling(render_app: &mut bevy::app::SubApp) {
             Render,
             (
                 mark_mesh_alloc_start
-                    .in_set(RenderSystems::PrepareAssets)
-                    .before(allocate_and_free_meshes),
+                    .in_set(RenderSystems::PrepareMeshes)
+                    .before(prepare_terrain_arena_pools),
                 mark_mesh_alloc_end
-                    .in_set(RenderSystems::PrepareAssets)
-                    .after(allocate_and_free_meshes)
-                    .before(prepare_assets::<RenderMesh>),
+                    .in_set(RenderSystems::PrepareMeshes)
+                    .after(prepare_terrain_arena_pools),
                 mark_swapchain_acquire_start
                     .in_set(RenderSystems::PrepareViews)
                     .before(prepare_windows),

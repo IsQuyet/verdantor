@@ -1,11 +1,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
-use bevy::prelude::{Assets, Entity, Handle, Mesh};
+use bevy::camera::primitives::Aabb;
+use bevy::prelude::Entity;
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 use world::LodCoord;
 
+use crate::arena::{GeometryAllocation, TerrainSlotGpu};
 use crate::mesh_pack::PackedTerrainMesh;
 
 const GPU_LRU_MAX_ENTRIES: usize = 256;
@@ -13,7 +15,11 @@ const GPU_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 pub(super) struct InstalledChunk {
     pub(super) entity: Entity,
-    pub(super) mesh: Handle<Mesh>,
+    pub(super) slot_id: u32,
+    pub(super) alloc: GeometryAllocation,
+    pub(super) slot_gpu: TerrainSlotGpu,
+    pub(super) aabb: Aabb,
+    pub(super) enclosed_underground: bool,
     pub(super) source_geom: Weak<SurfaceGeometry>,
     pub(super) input_vertices: usize,
     pub(super) output_vertices: usize,
@@ -65,6 +71,7 @@ impl GpuMeshLru {
         chunk.source_geom.strong_count() > 0 && chunk.gpu_bytes <= GPU_LRU_MAX_BYTES / 4
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn contains_entity(&self, coord: LodCoord, entity: Entity) -> bool {
         self.entries
@@ -169,10 +176,8 @@ impl GpuMeshLru {
         }
     }
 
-    pub(super) fn clear_with_meshes(&mut self, meshes: &mut Assets<Mesh>) {
-        for (_, entry) in self.entries.drain() {
-            meshes.remove(&entry.chunk.mesh);
-        }
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
         self.order.clear();
         self.total_bytes = 0;
     }
@@ -188,7 +193,9 @@ pub(super) const fn chunk_casts_shadow(has_skylight: bool) -> bool {
 pub(super) struct PendingDespawn {
     pub(super) coord: LodCoord,
     pub(super) entity: Entity,
-    pub(super) mesh: Handle<Mesh>,
+    pub(super) slot_id: u32,
+    pub(super) alloc: GeometryAllocation,
+    pub(super) slot_gpu: TerrainSlotGpu,
     pub(super) gpu_bytes: usize,
 }
 

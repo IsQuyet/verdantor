@@ -1,7 +1,6 @@
-use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::Aabb;
 use bevy::math::Vec3;
-use bevy::mesh::{Indices, Mesh, MeshVertexAttribute, PrimitiveTopology, VertexAttributeValues};
+use bevy::mesh::{Mesh, MeshVertexAttribute};
 use bevy::render::render_resource::VertexFormat;
 use mesher::{SurfaceGeometry, SurfaceVertex, decode_block_material};
 use voxel::NaturalId;
@@ -333,13 +332,56 @@ pub struct VertexPackStats {
     pub gpu_bytes: usize,
 }
 
-/// 准备上传 GPU 的紧凑地形网格及精确包围盒。
+/// 准备上传 GPU 的紧凑地形网格及精确包围盒（零冗余 Bevy `Mesh` 副本）。
 pub struct PackedTerrainMesh {
-    pub mesh: Mesh,
+    /// 紧凑 16 B × `vertex_count` 小端字节流（严格 16 B 对齐）。
+    pub vertex_bytes: Vec<u8>,
+    /// `u16` 或 `u32` 小端索引字节流（末尾按 `wgpu` `COPY_BUFFER_ALIGNMENT` 补零对齐至 4 B 倍数）。
+    pub index_bytes: Vec<u8>,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub index_is_u32: bool,
     pub aabb: Aabb,
     pub stats: VertexPackStats,
     /// 粗 LOD 地下封闭洞穴免太阳阴影标记（直接透传自 `SurfaceGeometry::enclosed_underground`，零顶点开销）。
     pub enclosed_underground: bool,
+}
+
+impl PackedTerrainMesh {
+    /// 按 16 B 步长读取原始打包顶点词（`[u32; 4]`）。
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn vertex_words(&self) -> Vec<[u32; 4]> {
+        self.vertex_bytes
+            .chunks_exact(TERRAIN_VERTEX_STRIDE_BYTES)
+            .map(|c| {
+                [
+                    u32::from_le_bytes(c[0..4].try_into().unwrap()),
+                    u32::from_le_bytes(c[4..8].try_into().unwrap()),
+                    u32::from_le_bytes(c[8..12].try_into().unwrap()),
+                    u32::from_le_bytes(c[12..16].try_into().unwrap()),
+                ]
+            })
+            .collect()
+    }
+
+    /// 读取真实有效索引值（忽略末尾用于 4 B 对齐的补零字节）。
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn index_values(&self) -> Vec<u32> {
+        let count = self.index_count as usize;
+        if self.index_is_u32 {
+            self.index_bytes[..count * 4]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        } else {
+            self.index_bytes[..count * 2]
+                .chunks_exact(2)
+                .map(|c| u32::from(u16::from_le_bytes(c.try_into().unwrap())))
+                .collect()
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -439,27 +481,41 @@ pub fn pack_terrain_mesh(
 
     let triangle_count = scratch.indices.len() / 3;
     let output_vertices = vertices.len();
-    let mesh_indices = if output_vertices <= usize::from(u16::MAX) {
-        Indices::U16(scratch.indices.iter().map(|&i| i as u16).collect())
-    } else {
-        Indices::U32(scratch.indices.clone())
-    };
+    let index_count = u32::try_from(scratch.indices.len()).expect("单 Chunk 索引数不超过 u32 上限");
+    let vertex_count = u32::try_from(output_vertices).expect("单 Chunk 顶点数不超过 u32 上限");
+    let index_is_u32 = output_vertices > usize::from(u16::MAX);
 
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    mesh.insert_attribute(
-        ATTRIBUTE_PACKED_VERTEX,
-        VertexAttributeValues::Uint32x4(vertices),
-    );
-    mesh.insert_indices(mesh_indices);
+    let mut vertex_bytes = Vec::with_capacity(output_vertices * TERRAIN_VERTEX_STRIDE_BYTES);
+    for v in &vertices {
+        for word in v {
+            vertex_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    let index_bytes = if !index_is_u32 {
+        let extra = if scratch.indices.len() & 1 == 1 { 2 } else { 0 };
+        let mut bytes = Vec::with_capacity(scratch.indices.len() * 2 + extra);
+        for &i in &scratch.indices {
+            bytes.extend_from_slice(&(i as u16).to_le_bytes());
+        }
+        // wgpu queue.write_buffer 要求写入字节长度为 4 的倍数；index_count 仍保持精确有效索引数。
+        if extra > 0 {
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        bytes
+    } else {
+        let mut bytes = Vec::with_capacity(scratch.indices.len() * 4);
+        for &i in &scratch.indices {
+            bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        bytes
+    };
 
     let stats = VertexPackStats {
         input_vertices: input_count,
         output_vertices,
         triangle_count,
-        gpu_bytes: mesh_gpu_bytes(&mesh),
+        gpu_bytes: vertex_bytes.len() + index_bytes.len(),
     };
 
     // 包围盒预留 0.5 mm 量化余量，确保 GPU 解包顶点严格落在剔除边界内。
@@ -469,7 +525,11 @@ pub fn pack_terrain_mesh(
         Vec3::from_array(max) + Vec3::splat(QUANT_MARGIN),
     );
     Some(PackedTerrainMesh {
-        mesh,
+        vertex_bytes,
+        index_bytes,
+        vertex_count,
+        index_count,
+        index_is_u32,
         aabb,
         stats,
         enclosed_underground: geometry.enclosed_underground,
@@ -597,12 +657,13 @@ mod tests {
         }
     }
 
-    fn unpack_mesh_vertices(mesh: &Mesh) -> Vec<UnpackedTerrainVertex> {
-        let Some(VertexAttributeValues::Uint32x4(raw)) = mesh.attribute(ATTRIBUTE_PACKED_VERTEX)
-        else {
-            panic!("缺少 16 B ATTRIBUTE_PACKED_VERTEX 属性");
-        };
-        raw.iter().copied().map(unpack_terrain_vertex).collect()
+    fn unpack_packed_vertices(packed: &PackedTerrainMesh) -> Vec<UnpackedTerrainVertex> {
+        assert_eq!(packed.vertex_bytes.len() % TERRAIN_VERTEX_STRIDE_BYTES, 0);
+        packed
+            .vertex_words()
+            .into_iter()
+            .map(unpack_terrain_vertex)
+            .collect()
     }
 
     #[test]
@@ -622,12 +683,9 @@ mod tests {
         let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("非空网格必须成功打包");
         assert_eq!(packed.stats.input_vertices, 4);
         assert_eq!(packed.stats.output_vertices, 4);
-        assert_eq!(
-            packed.mesh.get_vertex_size(),
-            TERRAIN_VERTEX_STRIDE_BYTES as u64
-        );
+        assert_eq!(packed.vertex_bytes.len(), 4 * TERRAIN_VERTEX_STRIDE_BYTES);
 
-        let verts = unpack_mesh_vertices(&packed.mesh);
+        let verts = unpack_packed_vertices(&packed);
         for v in &verts {
             let PackedMaterial::Natural { ids, weights } = v.material else {
                 panic!("期望自然模式顶点");
@@ -675,13 +733,12 @@ mod tests {
         // 顶点 1 和 2 在两个三角形中的材质并集不同（[1,2] vs [1,2,3,4]），因此局部拆点。
         assert_eq!(packed.stats.output_vertices, 6);
 
-        let verts = unpack_mesh_vertices(&packed.mesh);
-        let Some(Indices::U16(indices)) = packed.mesh.indices() else {
-            panic!("缺少 U16 索引");
-        };
+        let verts = unpack_packed_vertices(&packed);
+        assert!(!packed.index_is_u32);
+        let indices = packed.index_values();
 
         for tri in indices.chunks_exact(3) {
-            let ids_of = |idx: u16| match verts[idx as usize].material {
+            let ids_of = |idx: u32| match verts[idx as usize].material {
                 PackedMaterial::Natural { ids, .. } => ids,
                 PackedMaterial::Block { .. } => panic!("期望自然模式"),
             };
@@ -724,18 +781,21 @@ mod tests {
                 total_out += packed.stats.output_vertices;
                 total_tris += packed.stats.triangle_count;
                 assert_eq!(
-                    packed.mesh.get_vertex_size(),
-                    TERRAIN_VERTEX_STRIDE_BYTES as u64
+                    packed.vertex_bytes.len(),
+                    packed.stats.output_vertices * TERRAIN_VERTEX_STRIDE_BYTES
                 );
-                assert_eq!(packed.stats.gpu_bytes, mesh_gpu_bytes(&packed.mesh));
-
-                let verts = unpack_mesh_vertices(&packed.mesh);
-                let Some(Indices::U16(indices)) = packed.mesh.indices() else {
-                    panic!("缺少 U16 索引");
-                };
+                assert_eq!(packed.index_bytes.len() % 4, 0);
                 assert_eq!(
                     packed.stats.gpu_bytes,
-                    packed.stats.output_vertices * TERRAIN_VERTEX_STRIDE_BYTES + indices.len() * 2
+                    packed.vertex_bytes.len() + packed.index_bytes.len()
+                );
+
+                let verts = unpack_packed_vertices(&packed);
+                assert!(!packed.index_is_u32);
+                let indices = packed.index_values();
+                assert_eq!(
+                    packed.index_bytes.len(),
+                    (indices.len() * 2).next_multiple_of(4)
                 );
                 #[derive(Debug, PartialEq, Eq)]
                 enum TriMaterialKey {
@@ -743,7 +803,7 @@ mod tests {
                     Block(u32),
                 }
                 for tri in indices.chunks_exact(3) {
-                    let key_of = |idx: u16| match verts[idx as usize].material {
+                    let key_of = |idx: u32| match verts[idx as usize].material {
                         PackedMaterial::Natural { ids, .. } => TriMaterialKey::Natural(ids),
                         PackedMaterial::Block { id } => TriMaterialKey::Block(id),
                     };
@@ -953,7 +1013,7 @@ mod tests {
             enclosed_underground: false,
         };
         let inf_packed = pack_terrain_mesh(&inf_geom, &mut scratch).expect("应成功打包");
-        for v in unpack_mesh_vertices(&inf_packed.mesh) {
+        for v in unpack_packed_vertices(&inf_packed) {
             let PackedMaterial::Natural { ids, weights } = v.material else {
                 panic!("期望自然模式");
             };
@@ -972,7 +1032,7 @@ mod tests {
             enclosed_underground: false,
         };
         let max_packed = pack_terrain_mesh(&max_geom, &mut scratch).expect("应成功打包");
-        for v in unpack_mesh_vertices(&max_packed.mesh) {
+        for v in unpack_packed_vertices(&max_packed) {
             let PackedMaterial::Natural { ids, weights } = v.material else {
                 panic!("期望自然模式");
             };
@@ -997,7 +1057,7 @@ mod tests {
             enclosed_underground: false,
         };
         let packed = pack_terrain_mesh(&geom, &mut scratch).expect("应成功打包");
-        for v in unpack_mesh_vertices(&packed.mesh) {
+        for v in unpack_packed_vertices(&packed) {
             let PackedMaterial::Natural { ids, weights } = v.material else {
                 panic!("期望自然模式");
             };
@@ -1016,7 +1076,7 @@ mod tests {
             enclosed_underground: false,
         };
         let multi_packed = pack_terrain_mesh(&multi_geom, &mut scratch).expect("应成功打包");
-        for v in unpack_mesh_vertices(&multi_packed.mesh) {
+        for v in unpack_packed_vertices(&multi_packed) {
             let PackedMaterial::Natural { ids, weights } = v.material else {
                 panic!("期望自然模式");
             };
@@ -1076,11 +1136,8 @@ mod tests {
 
         let mut scratch = MeshPackScratch::default();
         let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("混合网格应成功打包");
-        assert_eq!(
-            packed.mesh.get_vertex_size(),
-            TERRAIN_VERTEX_STRIDE_BYTES as u64
-        );
-        let verts = unpack_mesh_vertices(&packed.mesh);
+        assert_eq!(packed.vertex_bytes.len(), 6 * TERRAIN_VERTEX_STRIDE_BYTES);
+        let verts = unpack_packed_vertices(&packed);
         assert_eq!(verts.len(), 6);
         for v in &verts[0..3] {
             assert!(matches!(
@@ -1115,36 +1172,40 @@ mod tests {
         let mut scratch = MeshPackScratch::default();
         let u16_packed = pack_terrain_mesh(&make_n_verts(65_535), &mut scratch).unwrap();
         assert_eq!(
-            u16_packed.mesh.get_vertex_size(),
-            TERRAIN_VERTEX_STRIDE_BYTES as u64
+            u16_packed.vertex_bytes.len(),
+            3 * TERRAIN_VERTEX_STRIDE_BYTES
         );
-        assert!(matches!(u16_packed.mesh.indices(), Some(Indices::U16(_))));
-        assert!(!u16_packed.mesh.contains_attribute(Mesh::ATTRIBUTE_POSITION));
-        assert!(!u16_packed.mesh.contains_attribute(Mesh::ATTRIBUTE_NORMAL));
-        assert_eq!(u16_packed.stats.gpu_bytes, 3 * 16 + 3 * 2);
+        assert!(!u16_packed.index_is_u32);
+        assert_eq!(u16_packed.index_count, 3);
+        // 单三角形 3 个 u16 原始 6 B 必须补零对齐至 8 B 以满足 wgpu 4 B 复制约束。
+        assert_eq!(u16_packed.index_bytes.len(), 8);
+        assert_eq!(&u16_packed.index_bytes[6..8], &[0, 0]);
+        assert_eq!(u16_packed.stats.gpu_bytes, 3 * 16 + 8);
 
-        // 所有 65_535 个顶点均被引用的满载网格，依然走 U16 且字节数精确等于 65_535 * 16 + indices * 2。
+        // 所有 65_535 个顶点均被引用的满载网格，依然走 U16 且字节数按 4 B 对齐。
         let mut full_u16 = make_n_verts(65_535);
         full_u16.indices = (0..65_535_u32).collect();
         let full_u16_packed = pack_terrain_mesh(&full_u16, &mut scratch).unwrap();
-        assert!(matches!(
-            full_u16_packed.mesh.indices(),
-            Some(Indices::U16(_))
-        ));
-        assert_eq!(full_u16_packed.stats.gpu_bytes, 65_535 * 16 + 65_535 * 2);
+        assert!(!full_u16_packed.index_is_u32);
+        assert_eq!(full_u16_packed.index_count, 65_535);
+        assert_eq!(
+            full_u16_packed.index_bytes.len(),
+            (65_535 * 2_usize).next_multiple_of(4)
+        );
         assert_eq!(
             full_u16_packed.stats.gpu_bytes,
-            mesh_gpu_bytes(&full_u16_packed.mesh)
+            65_535 * 16 + (65_535 * 2_usize).next_multiple_of(4)
         );
 
-        // 65_536 顶点（补齐 3 的倍数个索引以覆盖 0..=65_535）必须安全回退 Indices::U32。
+        // 65_536 顶点（补齐 3 的倍数个索引以覆盖 0..=65_535）必须安全回退 U32 索引。
         let mut u32_geom = make_n_verts(65_536);
         u32_geom.indices = (0..65_536_u32).chain([0, 1]).collect();
         let u32_packed = pack_terrain_mesh(&u32_geom, &mut scratch).unwrap();
         assert_eq!(u32_packed.stats.output_vertices, 65_536);
-        assert!(matches!(u32_packed.mesh.indices(), Some(Indices::U32(_))));
+        assert!(u32_packed.index_is_u32);
+        assert_eq!(u32_packed.index_count, 65_538);
+        assert_eq!(u32_packed.index_bytes.len(), 65_538 * 4);
         assert_eq!(u32_packed.stats.gpu_bytes, 65_536 * 16 + 65_538 * 4);
-        assert_eq!(u32_packed.stats.gpu_bytes, mesh_gpu_bytes(&u32_packed.mesh));
     }
 
     #[test]
@@ -1180,7 +1241,7 @@ mod tests {
                 enclosed_underground: false,
             };
             let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("应成功打包");
-            let verts = unpack_mesh_vertices(&packed.mesh);
+            let verts = unpack_packed_vertices(&packed);
             let PackedMaterial::Natural {
                 ids: corner_ids,
                 weights: corner_w,

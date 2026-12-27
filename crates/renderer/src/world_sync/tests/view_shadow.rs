@@ -6,6 +6,7 @@ use bevy::light::NotShadowCaster;
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResolution};
 use world::{LightChunkUpdate, LodTree, NodeEval};
 
+use crate::arena_render::TerrainChunkDraw;
 use crate::camera::{
     CameraState, FlyCamera, RenderScalePresenter, ViewConfig, sync_camera_render_pipeline,
 };
@@ -14,7 +15,7 @@ use crate::material::SharedTerrainMaterial;
 
 use super::super::view_stream::{INTERACTIVE_MAX_PENDING_INSTALL, streaming_in_flight_limits};
 use super::super::*;
-use super::harness::{SyncHarness, sample_enclosed_packed, sample_packed};
+use super::harness::{SyncHarness, sample_enclosed_packed, sample_geometry, sample_packed};
 
 #[test]
 fn runtime_view_config_lod_max_syncs_world_streamer_without_reset() {
@@ -472,6 +473,7 @@ fn window_resize_and_render_scale_drive_real_viewport_height_and_aspect_ratio() 
         .init_resource::<Assets<Image>>()
         .init_resource::<RenderScalePresenter>()
         .insert_resource(SharedTerrainMaterial(Handle::default()))
+        .insert_resource(crate::arena::SharedTerrainArena::default())
         .insert_resource(CameraState::new(false))
         .insert_resource(ViewConfig {
             radius_chunks: 2,
@@ -706,4 +708,223 @@ fn streaming_in_flight_limits_scale_with_worker_count_and_respect_backpressure()
     assert_eq!(streaming_in_flight_limits(1, true, 0), (64, 64));
     assert_eq!(streaming_in_flight_limits(6, true, 0), (96, 96));
     assert_eq!(streaming_in_flight_limits(20, true, 0), (256, 256));
+}
+
+#[test]
+fn rebase_shifts_pending_despawn_and_draw_aabb_and_records_motion_vector_shift() {
+    let mut app = App::new();
+    let arena = crate::arena::SharedTerrainArena::default();
+    let mut sync = WorldSyncState::new(false);
+    let mut cam_state = CameraState::new(false);
+    cam_state.anchor = ChunkCoord::new(0, 0, 0);
+
+    let installed_coord = LodCoord::l0(ChunkCoord::new(0, 0, 0));
+    let despawn_coord = LodCoord::l0(ChunkCoord::new(1, 0, 0));
+    let (slot_inst, alloc_inst, slot_gpu_inst) = arena.with_bridge(|b| {
+        b.upload_chunk(
+            vec![0_u8; 48],
+            vec![0_u8; 8],
+            3,
+            3,
+            false,
+            Vec3::new(0.0, 0.0, 0.0),
+            1.0,
+            0,
+            true,
+        )
+    });
+    let (slot_old, alloc_old, slot_gpu_old) = arena.with_bridge(|b| {
+        b.upload_chunk(
+            vec![0_u8; 48],
+            vec![0_u8; 8],
+            3,
+            3,
+            false,
+            Vec3::new(16.0, 0.0, 0.0),
+            1.0,
+            0,
+            true,
+        )
+    });
+    let aabb = bevy::camera::primitives::Aabb::from_min_max(Vec3::ZERO, Vec3::splat(16.0));
+    let ent_inst = app
+        .world_mut()
+        .spawn((
+            TerrainChunk,
+            TerrainChunkDraw::from_alloc(slot_inst, alloc_inst, true, true, Vec3::ZERO, 1.0, aabb),
+            Transform::from_translation(Vec3::ZERO),
+        ))
+        .id();
+    let ent_old = app
+        .world_mut()
+        .spawn((
+            TerrainChunk,
+            TerrainChunkDraw::from_alloc(
+                slot_old,
+                alloc_old,
+                true,
+                true,
+                Vec3::new(16.0, 0.0, 0.0),
+                1.0,
+                aabb,
+            ),
+            Transform::from_translation(Vec3::new(16.0, 0.0, 0.0)),
+        ))
+        .id();
+    sync.installed.insert(
+        installed_coord,
+        InstalledChunk {
+            entity: ent_inst,
+            slot_id: slot_inst,
+            alloc: alloc_inst,
+            slot_gpu: slot_gpu_inst,
+            aabb,
+            enclosed_underground: false,
+            source_geom: Weak::new(),
+            input_vertices: 0,
+            output_vertices: 0,
+            triangles: 0,
+            gpu_bytes: alloc_inst.gpu_bytes(),
+            casts_shadow: true,
+        },
+    );
+    sync.pending_despawn.push_back(PendingDespawn {
+        coord: despawn_coord,
+        entity: ent_old,
+        slot_id: slot_old,
+        alloc: alloc_old,
+        slot_gpu: slot_gpu_old,
+        gpu_bytes: alloc_old.gpu_bytes(),
+    });
+    // 清空初始上传的脏槽位，以便精确断言 rebase_world_origin 产生的槽位更新与偏移。
+    arena.with_bridge(|b| {
+        let _ = b.slots.take_dirty();
+    });
+
+    app.world_mut().spawn((
+        FlyCamera,
+        Transform::from_translation(Vec3::new(1200.0, 0.0, 0.0)),
+    ));
+    let streamer = WorldStreamer::new(
+        TerrainGenerator::new(TerrainConfig::default()),
+        StreamerConfig::default(),
+    );
+    app.insert_non_send(StreamerHost::from_streamer(streamer))
+        .insert_resource(cam_state)
+        .insert_resource(arena.clone())
+        .insert_resource(sync)
+        .add_systems(Update, rebase_world_origin);
+    app.update();
+
+    let cam_state = app.world().resource::<CameraState>();
+    let shift_x = cam_state.anchor.x as f32 * CHUNK_SIZE_METERS;
+    assert!(shift_x > 1000.0);
+
+    let sync = app.world().resource::<WorldSyncState>();
+    assert_eq!(
+        sync.installed[&installed_coord]
+            .slot_gpu
+            .translation_scale
+            .x,
+        -shift_x
+    );
+    assert_eq!(
+        sync.pending_despawn[0].slot_gpu.translation_scale.x,
+        16.0 - shift_x
+    );
+    assert_eq!(
+        app.world()
+            .get::<TerrainChunkDraw>(ent_inst)
+            .unwrap()
+            .translation
+            .x,
+        -shift_x
+    );
+    assert_eq!(
+        app.world()
+            .get::<TerrainChunkDraw>(ent_old)
+            .unwrap()
+            .translation
+            .x,
+        16.0 - shift_x
+    );
+    arena.with_bridge(|b| {
+        assert_eq!(b.pending_rebase_shift, Vec3::new(shift_x, 0.0, 0.0));
+        let dirty = b.slots.take_dirty();
+        assert!(dirty.iter().any(|&(id, _)| id == slot_old));
+    });
+}
+
+#[test]
+fn light_unload_and_gpu_lru_restore_resync_casts_shadow_and_slot_flags() {
+    let mut h = SyncHarness::new(false);
+    let coord = LodCoord::l0(ChunkCoord::new(3, -1, 0));
+    let arc = sample_geometry();
+    h.finish_pack_arc(coord, &arc);
+    h.step_ecs();
+
+    // 1. 置为零天光（关闭阴影）。
+    h.apply_light_tile(&LightChunkUpdate {
+        coord: coord.coord,
+        has_skylight: false,
+        data: world::LightTileData::Uniform {
+            rgba: [0, 0, 0, 0],
+            valid: 0,
+        },
+    });
+    h.step_ecs();
+    let entity = h.sync.installed[&coord].entity;
+    assert!(!h.sync.installed[&coord].casts_shadow);
+    assert!(!h.sync.installed[&coord].slot_gpu.casts_shadow());
+    assert!(h.world.entity(entity).contains::<NotShadowCaster>());
+
+    // 2. LightUnloaded 移除 l0_skylight 记录后，默认恢复天光投射阴影。
+    let mut state: bevy::ecs::system::SystemState<(
+        Commands,
+        Res<crate::arena::SharedTerrainArena>,
+    )> = bevy::ecs::system::SystemState::new(&mut h.world);
+    let (mut cmds, arena) = state.get_mut(&mut h.world).unwrap();
+    h.sync.apply_stream_event(
+        WorldEvent::LightUnloaded(coord.coord),
+        &mut cmds,
+        Some(&arena),
+        None,
+    );
+    state.apply(&mut h.world);
+    assert!(h.sync.installed[&coord].casts_shadow);
+    assert!(h.sync.installed[&coord].slot_gpu.casts_shadow());
+    assert!(!h.world.entity(entity).contains::<NotShadowCaster>());
+    assert!(
+        h.world
+            .get::<TerrainChunkDraw>(entity)
+            .unwrap()
+            .casts_shadow
+    );
+
+    // 3. 泊入 GPU LRU 期间光照转为零天光 -> 恢复时必须同步关闭阴影与槽位标记。
+    h.sync.apply_world_event(WorldEvent::MeshUnloaded(coord));
+    h.step_ecs();
+    assert_eq!(h.sync.gpu_lru.entries.len(), 1);
+    h.apply_light_tile(&LightChunkUpdate {
+        coord: coord.coord,
+        has_skylight: false,
+        data: world::LightTileData::Uniform {
+            rgba: [0, 0, 0, 0],
+            valid: 0,
+        },
+    });
+    h.sync.apply_world_event(WorldEvent::MeshReady {
+        coord,
+        geometry: Arc::clone(&arc),
+    });
+    h.step_ecs();
+    assert!(!h.sync.installed[&coord].casts_shadow);
+    assert!(!h.sync.installed[&coord].slot_gpu.casts_shadow());
+    assert!(h.world.entity(entity).contains::<NotShadowCaster>());
+    assert!(
+        !h.world
+            .get::<TerrainChunkDraw>(entity)
+            .unwrap()
+            .casts_shadow
+    );
 }

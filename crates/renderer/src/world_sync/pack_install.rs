@@ -9,8 +9,9 @@ use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 use world::{LightChunkUpdate, LodCoord, MAX_LOD_LEVEL, WorldStreamer};
 
+use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
+use crate::arena_render::TerrainChunkDraw;
 use crate::light_volume::LightVolumeState;
-use crate::material::SharedTerrainMaterial;
 use crate::mesh_pack::{CHUNK_SIZE_METERS, MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
 
 use super::gpu_cache::{
@@ -153,7 +154,7 @@ impl WorldSyncState {
     fn despawn_gpu_lru_immediately(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
+        arena: &SharedTerrainArena,
         coord: LodCoord,
     ) {
         self.pending_hide.retain(|&(c, _)| c != coord);
@@ -175,7 +176,7 @@ impl WorldSyncState {
                 commands.entity(old.entity).despawn();
                 let after_despawn = Instant::now();
                 self.resident_gpu_bytes -= old.gpu_bytes;
-                meshes.remove(&old.mesh);
+                arena.with_bridge(|b| b.free_chunk(old.slot_id, old.alloc));
                 let after_remove = Instant::now();
                 self.frame_profile_accum.despawn_cmd_ns = self
                     .frame_profile_accum
@@ -194,7 +195,7 @@ impl WorldSyncState {
             } else {
                 commands.entity(old.entity).despawn();
                 self.resident_gpu_bytes -= old.gpu_bytes;
-                meshes.remove(&old.mesh);
+                arena.with_bridge(|b| b.free_chunk(old.slot_id, old.alloc));
             }
         }
     }
@@ -202,7 +203,7 @@ impl WorldSyncState {
     fn flush_overlapping_pending_retirements(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
+        arena: &SharedTerrainArena,
         coord: LodCoord,
     ) {
         if self.pending_hide.is_empty() && self.pending_despawn.is_empty() {
@@ -215,9 +216,26 @@ impl WorldSyncState {
             while idx < self.pending_hide.len() {
                 if lod_overlaps(self.pending_hide[idx].0, coord) {
                     let (hidden_coord, entity) = self.pending_hide.swap_remove(idx);
-                    if self.gpu_lru.contains_entity(hidden_coord, entity) {
+                    if let Some(entry) = self.gpu_lru.entries.get_mut(&hidden_coord)
+                        && entry.chunk.entity == entity
+                    {
                         let hide_t0 = profiling.then(Instant::now);
-                        commands.entity(entity).insert(Visibility::Hidden);
+                        entry.chunk.slot_gpu.flags &= !TerrainSlotGpu::FLAG_ACTIVE;
+                        arena.with_bridge(|b| {
+                            b.update_slot(entry.chunk.slot_id, entry.chunk.slot_gpu)
+                        });
+                        commands.entity(entity).insert((
+                            Visibility::Hidden,
+                            TerrainChunkDraw::from_alloc(
+                                entry.chunk.slot_id,
+                                entry.chunk.alloc,
+                                entry.chunk.casts_shadow,
+                                false,
+                                entry.chunk.slot_gpu.translation_scale.truncate(),
+                                entry.chunk.slot_gpu.translation_scale.w,
+                                entry.chunk.aabb,
+                            ),
+                        ));
                         if let Some(t0) = hide_t0 {
                             self.frame_profile_accum.hide_cmd_ns = self
                                 .frame_profile_accum
@@ -244,7 +262,7 @@ impl WorldSyncState {
                         commands.entity(old.entity).despawn();
                         let after_despawn = Instant::now();
                         self.resident_gpu_bytes -= old.gpu_bytes;
-                        meshes.remove(&old.mesh);
+                        arena.with_bridge(|b| b.free_chunk(old.slot_id, old.alloc));
                         let after_remove = Instant::now();
                         self.frame_profile_accum.despawn_cmd_ns =
                             self.frame_profile_accum.despawn_cmd_ns.saturating_add(
@@ -263,7 +281,7 @@ impl WorldSyncState {
                     } else {
                         commands.entity(old.entity).despawn();
                         self.resident_gpu_bytes -= old.gpu_bytes;
-                        meshes.remove(&old.mesh);
+                        arena.with_bridge(|b| b.free_chunk(old.slot_id, old.alloc));
                     }
                 } else {
                     self.pending_despawn.push_back(old);
@@ -281,14 +299,29 @@ impl WorldSyncState {
     pub(super) fn flush_pending_despawns(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
+        arena: &SharedTerrainArena,
         frame_start: Instant,
     ) {
         let profiling = self.detailed_profiling;
         for (coord, entity) in self.pending_hide.drain(..) {
-            if self.gpu_lru.contains_entity(coord, entity) {
+            if let Some(entry) = self.gpu_lru.entries.get_mut(&coord)
+                && entry.chunk.entity == entity
+            {
                 let hide_t0 = profiling.then(Instant::now);
-                commands.entity(entity).insert(Visibility::Hidden);
+                entry.chunk.slot_gpu.flags &= !TerrainSlotGpu::FLAG_ACTIVE;
+                arena.with_bridge(|b| b.update_slot(entry.chunk.slot_id, entry.chunk.slot_gpu));
+                commands.entity(entity).insert((
+                    Visibility::Hidden,
+                    TerrainChunkDraw::from_alloc(
+                        entry.chunk.slot_id,
+                        entry.chunk.alloc,
+                        entry.chunk.casts_shadow,
+                        false,
+                        entry.chunk.slot_gpu.translation_scale.truncate(),
+                        entry.chunk.slot_gpu.translation_scale.w,
+                        entry.chunk.aabb,
+                    ),
+                ));
                 if let Some(t0) = hide_t0 {
                     self.frame_profile_accum.hide_cmd_ns = self
                         .frame_profile_accum
@@ -316,7 +349,7 @@ impl WorldSyncState {
             self.push_raw_pending_despawn(dead_coord, old);
         }
 
-        // 先分帧释放离开视距的旧网格，让 GPU SlabAllocator 优先复用空闲槽位，同时严控主线程帧时间。
+        // 分帧释放离开视距的旧区块槽位与池区间，严控主线程帧时间。
         let despawn_cap = if self.burst_load_budget {
             usize::MAX
         } else if self.pending_despawn.len() > 96 {
@@ -340,7 +373,7 @@ impl WorldSyncState {
                 commands.entity(old.entity).despawn();
                 let after_despawn = Instant::now();
                 self.resident_gpu_bytes -= old.gpu_bytes;
-                meshes.remove(&old.mesh);
+                arena.with_bridge(|b| b.free_chunk(old.slot_id, old.alloc));
                 let after_remove = Instant::now();
                 self.frame_profile_accum.despawn_cmd_ns = self
                     .frame_profile_accum
@@ -359,7 +392,7 @@ impl WorldSyncState {
             } else {
                 commands.entity(old.entity).despawn();
                 self.resident_gpu_bytes -= old.gpu_bytes;
-                meshes.remove(&old.mesh);
+                arena.with_bridge(|b| b.free_chunk(old.slot_id, old.alloc));
             }
             despawned += 1;
         }
@@ -368,8 +401,7 @@ impl WorldSyncState {
     pub(super) fn install_ready_meshes(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        shared_mat: &SharedTerrainMaterial,
+        arena: &SharedTerrainArena,
         anchor: ChunkCoord,
         focus: ChunkCoord,
         frame_start: Instant,
@@ -430,8 +462,7 @@ impl WorldSyncState {
                         break;
                     }
                 }
-                let (count, bytes) =
-                    self.commit_swap_batch(swap_id, commands, meshes, shared_mat, anchor);
+                let (count, bytes) = self.commit_swap_batch(swap_id, commands, arena, anchor);
                 installed_this_frame += count;
                 installed_bytes += bytes;
             }
@@ -475,7 +506,7 @@ impl WorldSyncState {
                     continue;
                 };
                 installed_bytes += pending.upload_bytes();
-                self.install_pending_item(commands, meshes, shared_mat, anchor, coord, pending);
+                self.install_pending_item(commands, arena, anchor, coord, pending);
                 installed_this_frame += 1;
             }
 
@@ -493,8 +524,7 @@ impl WorldSyncState {
     pub(super) fn install_pending_item(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        shared_mat: &SharedTerrainMaterial,
+        arena: &SharedTerrainArena,
         anchor: ChunkCoord,
         coord: LodCoord,
         pending: PendingInstallItem,
@@ -504,21 +534,13 @@ impl WorldSyncState {
                 packed,
                 source_geom,
             } => {
-                self.install_single_mesh(
-                    commands,
-                    meshes,
-                    shared_mat,
-                    anchor,
-                    coord,
-                    *packed,
-                    source_geom,
-                );
+                self.install_single_mesh(commands, arena, anchor, coord, *packed, source_geom);
             }
-            PendingInstallItem::Restored(chunk) => {
+            PendingInstallItem::Restored(mut chunk) => {
                 if let Some(prev) = self.installed.remove(&coord) {
-                    self.despawn_chunk_immediately(commands, meshes, coord, prev);
+                    self.despawn_chunk_immediately(commands, arena, coord, prev);
                 }
-                self.flush_overlapping_pending_retirements(commands, meshes, coord);
+                self.flush_overlapping_pending_retirements(commands, arena, coord);
                 let level = coord.level;
                 let translation = Vec3::new(
                     ((coord.coord.x << level) - anchor.x) as f32 * CHUNK_SIZE_METERS,
@@ -526,10 +548,39 @@ impl WorldSyncState {
                     ((coord.coord.z << level) - anchor.z) as f32 * CHUNK_SIZE_METERS,
                 );
                 let scale = (1_u32 << level) as f32;
-                commands.entity(chunk.entity).insert((
+                let casts_shadow =
+                    self.resolve_chunk_casts_shadow(coord, chunk.enclosed_underground);
+                chunk.slot_gpu.translation_scale =
+                    Vec4::new(translation.x, translation.y, translation.z, scale);
+                chunk.slot_gpu.flags |= TerrainSlotGpu::FLAG_ACTIVE;
+                if casts_shadow {
+                    chunk.slot_gpu.flags |= TerrainSlotGpu::FLAG_CASTS_SHADOW;
+                } else {
+                    chunk.slot_gpu.flags &= !TerrainSlotGpu::FLAG_CASTS_SHADOW;
+                }
+                arena.with_bridge(|b| b.update_slot(chunk.slot_id, chunk.slot_gpu));
+                let mut ent = commands.entity(chunk.entity);
+                ent.insert((
                     Visibility::Inherited,
+                    TerrainChunkDraw::from_alloc(
+                        chunk.slot_id,
+                        chunk.alloc,
+                        casts_shadow,
+                        true,
+                        translation,
+                        scale,
+                        chunk.aabb,
+                    ),
                     Transform::from_translation(translation).with_scale(Vec3::splat(scale)),
                 ));
+                if casts_shadow != chunk.casts_shadow {
+                    if casts_shadow {
+                        ent.remove::<NotShadowCaster>();
+                    } else {
+                        ent.insert(NotShadowCaster);
+                    }
+                    chunk.casts_shadow = casts_shadow;
+                }
                 self.add_installed_chunk_stats(level, &chunk);
                 self.chunks_installed_total += 1;
                 self.gpu_lru_restores_total += 1;
@@ -544,24 +595,19 @@ impl WorldSyncState {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "单块网格安装需要对齐 ECS 命令、共享材质、锚点与零 ABA 源几何弱引用"
-    )]
     fn install_single_mesh(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        shared_mat: &SharedTerrainMaterial,
+        arena: &SharedTerrainArena,
         anchor: ChunkCoord,
         coord: LodCoord,
         packed: PackedTerrainMesh,
         source_geom: Weak<SurfaceGeometry>,
     ) {
         if let Some(prev) = self.installed.remove(&coord) {
-            self.despawn_chunk_immediately(commands, meshes, coord, prev);
+            self.despawn_chunk_immediately(commands, arena, coord, prev);
         }
-        self.flush_overlapping_pending_retirements(commands, meshes, coord);
+        self.flush_overlapping_pending_retirements(commands, arena, coord);
 
         let level = coord.level;
         let translation = Vec3::new(
@@ -570,16 +616,36 @@ impl WorldSyncState {
             ((coord.coord.z << level) - anchor.z) as f32 * CHUNK_SIZE_METERS,
         );
         let scale = (1_u32 << level) as f32;
+        let casts_shadow = self.resolve_chunk_casts_shadow(coord, packed.enclosed_underground);
         let spawn_t0 = self.detailed_profiling.then(Instant::now);
-        let handle = meshes.add(packed.mesh);
+        let (slot_id, alloc, slot_gpu) = arena.with_bridge(|b| {
+            b.upload_chunk(
+                packed.vertex_bytes,
+                packed.index_bytes,
+                packed.vertex_count,
+                packed.index_count,
+                packed.index_is_u32,
+                translation,
+                scale,
+                level,
+                casts_shadow,
+            )
+        });
+        let gpu_bytes = packed.stats.gpu_bytes;
         let mut entity_cmds = commands.spawn((
             TerrainChunk,
-            Mesh3d(handle.clone()),
-            MeshMaterial3d(shared_mat.0.clone()),
+            TerrainChunkDraw::from_alloc(
+                slot_id,
+                alloc,
+                casts_shadow,
+                true,
+                translation,
+                scale,
+                packed.aabb,
+            ),
             packed.aabb,
             Transform::from_translation(translation).with_scale(Vec3::splat(scale)),
         ));
-        let casts_shadow = self.resolve_chunk_casts_shadow(coord, packed.enclosed_underground);
         if !casts_shadow {
             entity_cmds.insert(NotShadowCaster);
         }
@@ -596,19 +662,23 @@ impl WorldSyncState {
         }
 
         self.add_installed_stats(level, &packed.stats);
-        self.resident_gpu_bytes += packed.stats.gpu_bytes;
+        self.resident_gpu_bytes += gpu_bytes;
         self.chunks_installed_total += 1;
 
         self.installed.insert(
             coord,
             InstalledChunk {
                 entity,
-                mesh: handle,
+                slot_id,
+                alloc,
+                slot_gpu,
+                aabb: packed.aabb,
+                enclosed_underground: packed.enclosed_underground,
                 source_geom,
                 input_vertices: packed.stats.input_vertices,
                 output_vertices: packed.stats.output_vertices,
                 triangles: packed.stats.triangle_count,
-                gpu_bytes: packed.stats.gpu_bytes,
+                gpu_bytes,
                 casts_shadow,
             },
         );
@@ -636,7 +706,7 @@ impl WorldSyncState {
     ///   不把远处常规流式 L0 拖入同步打包，且保留对在途 `pending_swaps` 的保守原子等待。
     #[expect(
         clippy::too_many_arguments,
-        reason = "编辑热路径需要同时传入光照、脏块集合与 ECS/资产/光照体上下文"
+        reason = "编辑热路径需要同时传入光照、脏块集合与 ECS/Arena/光照体上下文"
     )]
     pub fn apply_edit_immediately(
         &mut self,
@@ -644,13 +714,12 @@ impl WorldSyncState {
         updated_lights: &[LightChunkUpdate],
         dirty_chunks: &[ChunkCoord],
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        shared_mat: &SharedTerrainMaterial,
+        arena: &SharedTerrainArena,
         mut light_volume: Option<&mut LightVolumeState>,
         anchor: ChunkCoord,
     ) {
         for tile in updated_lights {
-            self.apply_light_tile_state(tile, commands, light_volume.as_deref_mut());
+            self.apply_light_tile_state(tile, commands, Some(arena), light_volume.as_deref_mut());
         }
 
         let mut events = std::mem::take(&mut self.events);
@@ -688,7 +757,7 @@ impl WorldSyncState {
                     _ => {}
                 }
             }
-            self.apply_stream_event(ev, commands, light_volume.as_deref_mut());
+            self.apply_stream_event(ev, commands, Some(arena), light_volume.as_deref_mut());
         }
         if let Some(lv) = light_volume {
             lv.flush_to_render_queue();
@@ -700,7 +769,7 @@ impl WorldSyncState {
         let mut touched_swaps = Vec::new();
         for (&coord, geometry) in &poll_dirty_geoms {
             self.cancel_pending_pack(coord);
-            self.despawn_gpu_lru_immediately(commands, meshes, coord);
+            self.despawn_gpu_lru_immediately(commands, arena, coord);
             if let Some(swap_id) = self.find_overlapping_ancestor_swap(coord) {
                 if !touched_swaps.contains(&swap_id) {
                     touched_swaps.push(swap_id);
@@ -725,7 +794,7 @@ impl WorldSyncState {
                 continue;
             }
             if geometry.is_empty() {
-                self.despawn_live_immediately(commands, meshes, coord);
+                self.despawn_live_immediately(commands, arena, coord);
             } else {
                 pack_targets.push((coord, geometry));
             }
@@ -765,15 +834,14 @@ impl WorldSyncState {
             if let Some(packed_mesh) = packed {
                 self.replace_or_install_immediate(
                     commands,
-                    meshes,
-                    shared_mat,
+                    arena,
                     anchor,
                     coord,
                     packed_mesh,
                     source_geom,
                 );
             } else {
-                self.despawn_live_immediately(commands, meshes, coord);
+                self.despawn_live_immediately(commands, arena, coord);
             }
         }
         // 若即时编辑令所属权威换挡批次全部打包就绪，当帧整批原子提交并退役旧网格（零重叠、零空洞）。
@@ -783,7 +851,7 @@ impl WorldSyncState {
                 .get(&swap_id)
                 .is_some_and(|b| b.remaining_packs == 0)
             {
-                let _ = self.commit_swap_batch(swap_id, commands, meshes, shared_mat, anchor);
+                let _ = self.commit_swap_batch(swap_id, commands, arena, anchor);
             }
         }
     }
@@ -791,37 +859,62 @@ impl WorldSyncState {
     pub(super) fn despawn_live_immediately(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
+        arena: &SharedTerrainArena,
         coord: LodCoord,
     ) {
         if let Some(prev) = self.installed.remove(&coord) {
-            self.despawn_chunk_immediately(commands, meshes, coord, prev);
+            self.despawn_chunk_immediately(commands, arena, coord, prev);
         }
-        self.flush_overlapping_pending_retirements(commands, meshes, coord);
+        self.flush_overlapping_pending_retirements(commands, arena, coord);
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "编辑原位热替需要对齐 ECS 命令、共享材质、锚点与源几何弱引用"
-    )]
     fn replace_or_install_immediate(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        shared_mat: &SharedTerrainMaterial,
+        arena: &SharedTerrainArena,
         anchor: ChunkCoord,
         coord: LodCoord,
         packed: PackedTerrainMesh,
         source_geom: Weak<SurfaceGeometry>,
     ) {
         if let Some(mut prev) = self.installed.remove(&coord) {
-            self.flush_overlapping_pending_retirements(commands, meshes, coord);
+            self.flush_overlapping_pending_retirements(commands, arena, coord);
             self.subtract_installed_stats(coord, &prev);
-            meshes.remove(&prev.mesh);
-            let handle = meshes.add(packed.mesh);
+            let level = coord.level;
+            let translation = Vec3::new(
+                ((coord.coord.x << level) - anchor.x) as f32 * CHUNK_SIZE_METERS,
+                ((coord.coord.y << level) - anchor.y) as f32 * CHUNK_SIZE_METERS,
+                ((coord.coord.z << level) - anchor.z) as f32 * CHUNK_SIZE_METERS,
+            );
+            let scale = (1_u32 << level) as f32;
             let casts_shadow = self.resolve_chunk_casts_shadow(coord, packed.enclosed_underground);
+            let (new_slot_id, new_alloc, new_slot_gpu) = arena.with_bridge(|b| {
+                b.free_chunk(prev.slot_id, prev.alloc);
+                b.upload_chunk(
+                    packed.vertex_bytes,
+                    packed.index_bytes,
+                    packed.vertex_count,
+                    packed.index_count,
+                    packed.index_is_u32,
+                    translation,
+                    scale,
+                    level,
+                    casts_shadow,
+                )
+            });
             let mut ent = commands.entity(prev.entity);
-            ent.insert((Mesh3d(handle.clone()), packed.aabb));
+            ent.insert((
+                TerrainChunkDraw::from_alloc(
+                    new_slot_id,
+                    new_alloc,
+                    casts_shadow,
+                    true,
+                    translation,
+                    scale,
+                    packed.aabb,
+                ),
+                packed.aabb,
+            ));
             if casts_shadow != prev.casts_shadow {
                 if casts_shadow {
                     ent.remove::<NotShadowCaster>();
@@ -833,7 +926,11 @@ impl WorldSyncState {
             self.add_installed_stats(coord.level, &packed.stats);
             self.resident_gpu_bytes =
                 self.resident_gpu_bytes - prev.gpu_bytes + packed.stats.gpu_bytes;
-            prev.mesh = handle;
+            prev.slot_id = new_slot_id;
+            prev.alloc = new_alloc;
+            prev.slot_gpu = new_slot_gpu;
+            prev.aabb = packed.aabb;
+            prev.enclosed_underground = packed.enclosed_underground;
             prev.source_geom = source_geom;
             prev.input_vertices = packed.stats.input_vertices;
             prev.output_vertices = packed.stats.output_vertices;
@@ -842,15 +939,7 @@ impl WorldSyncState {
             self.installed.insert(coord, prev);
             return;
         }
-        self.install_single_mesh(
-            commands,
-            meshes,
-            shared_mat,
-            anchor,
-            coord,
-            packed,
-            source_geom,
-        );
+        self.install_single_mesh(commands, arena, anchor, coord, packed, source_geom);
     }
 
     fn has_installed_ancestor(&self, lod: LodCoord) -> bool {
@@ -880,7 +969,9 @@ impl WorldSyncState {
         self.pending_despawn.push_back(PendingDespawn {
             coord,
             entity: prev.entity,
-            mesh: prev.mesh,
+            slot_id: prev.slot_id,
+            alloc: prev.alloc,
+            slot_gpu: prev.slot_gpu,
             gpu_bytes: prev.gpu_bytes,
         });
     }
@@ -888,7 +979,7 @@ impl WorldSyncState {
     pub(super) fn despawn_chunk_immediately(
         &mut self,
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
+        arena: &SharedTerrainArena,
         coord: LodCoord,
         prev: InstalledChunk,
     ) {
@@ -898,7 +989,7 @@ impl WorldSyncState {
             commands.entity(prev.entity).despawn();
             let after_despawn = Instant::now();
             self.resident_gpu_bytes -= prev.gpu_bytes;
-            meshes.remove(&prev.mesh);
+            arena.with_bridge(|b| b.free_chunk(prev.slot_id, prev.alloc));
             let after_remove = Instant::now();
             self.frame_profile_accum.despawn_cmd_ns = self
                 .frame_profile_accum
@@ -917,7 +1008,7 @@ impl WorldSyncState {
         } else {
             commands.entity(prev.entity).despawn();
             self.resident_gpu_bytes -= prev.gpu_bytes;
-            meshes.remove(&prev.mesh);
+            arena.with_bridge(|b| b.free_chunk(prev.slot_id, prev.alloc));
         }
     }
 
@@ -953,23 +1044,21 @@ impl WorldSyncState {
         &mut self,
         ready: &[(LodCoord, Arc<SurfaceGeometry>)],
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        shared_mat: &SharedTerrainMaterial,
+        arena: &SharedTerrainArena,
         anchor: ChunkCoord,
     ) {
         for (coord, geom) in ready {
             if let Some(packed) = pack_with_tls(geom) {
                 self.replace_or_install_immediate(
                     commands,
-                    meshes,
-                    shared_mat,
+                    arena,
                     anchor,
                     *coord,
                     packed,
                     Arc::downgrade(geom),
                 );
             } else {
-                self.despawn_live_immediately(commands, meshes, *coord);
+                self.despawn_live_immediately(commands, arena, *coord);
             }
         }
     }

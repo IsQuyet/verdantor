@@ -1137,12 +1137,12 @@ mod tests {
         press_key(&mut app, KeyCode::Escape);
 
         let target_cc = ChunkCoord::from_world_voxel(aim_coord[0], aim_coord[1], aim_coord[2]);
-        let mesh_ids_before: Vec<_> = {
+        let draw_ids_before: Vec<_> = {
             let world = app.world_mut();
             world
-                .query_filtered::<&Mesh3d, With<renderer::world_sync::TerrainChunk>>()
+                .query_filtered::<&renderer::arena_render::TerrainChunkDraw, With<renderer::world_sync::TerrainChunk>>()
                 .iter(world)
-                .map(|m| m.0.id())
+                .map(|d| (d.slot_id, d.first_index, d.index_count))
                 .collect()
         };
         let solid_before: usize = ChunkIndex::all()
@@ -1172,17 +1172,17 @@ mod tests {
             .reset_all();
 
         assert!(app.world().resource::<EditState>().last_edit_voxels > 0);
-        let mesh_ids_after: Vec<_> = {
+        let draw_ids_after: Vec<_> = {
             let world = app.world_mut();
             world
-                .query_filtered::<&Mesh3d, With<renderer::world_sync::TerrainChunk>>()
+                .query_filtered::<&renderer::arena_render::TerrainChunkDraw, With<renderer::world_sync::TerrainChunk>>()
                 .iter(world)
-                .map(|m| m.0.id())
+                .map(|d| (d.slot_id, d.first_index, d.index_count))
                 .collect()
         };
         assert_ne!(
-            mesh_ids_after, mesh_ids_before,
-            "sculpt must refresh chunk mesh handle in WorldSyncState"
+            draw_ids_after, draw_ids_before,
+            "sculpt must refresh chunk arena draw allocation in WorldSyncState"
         );
         let solid_after: usize = ChunkIndex::all()
             .filter(|&idx| {

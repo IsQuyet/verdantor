@@ -1,15 +1,46 @@
 import bevy_pbr::prepass::io as prepass_io;
-import bevy_pbr::render::{
-    mesh_functions,
-    view_transformations::position_world_to_clip,
-};
+import bevy_pbr::render::view_transformations::position_world_to_clip;
+@if(!TERRAIN_ARENA_PULLING)
+import bevy_pbr::render::mesh_functions;
+@if(MOTION_VECTOR_PREPASS)
+import bevy_pbr::prepass::bindings as prepass_bindings;
+@if(MOTION_VECTOR_PREPASS)
+import bevy_pbr::render::mesh_view_bindings::view;
 
 const PACKED_POS_MIN: f32 = -1.5;
 const PACKED_POS_SPAN: f32 = 20.0;
 const OCT_NORMAL_MAX: f32 = 2047.0;
 
+@if(TERRAIN_ARENA_PULLING)
+struct TerrainSlot {
+    translation_scale: vec4<f32>,
+    pool_ids: u32,
+    first_vertex: u32,
+    first_index: u32,
+    index_count: u32,
+    flags: u32,
+    lod_level: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+@if(TERRAIN_ARENA_PULLING)
+struct TerrainFrameUniform {
+    rebase_shift: vec4<f32>,
+}
+
+@if(TERRAIN_ARENA_PULLING)
+@group(2) @binding(0) var<storage, read> terrain_slots: array<TerrainSlot>;
+@if(TERRAIN_ARENA_PULLING)
+@group(2) @binding(1) var<storage, read> terrain_vertices: array<vec4<u32>>;
+@if(TERRAIN_ARENA_PULLING)
+@group(2) @binding(2) var<uniform> terrain_frame: TerrainFrameUniform;
+
 struct TerrainPrepassVertex {
     @builtin(instance_index) instance_index: u32,
+@if(TERRAIN_ARENA_PULLING)
+    @builtin(vertex_index) vertex_index: u32,
+@else
     @location(0) packed: vec4<u32>,
 }
 
@@ -36,6 +67,26 @@ fn decode_octahedral_normal(packed: vec4<u32>) -> vec3<f32> {
 @vertex
 fn vertex(in: TerrainPrepassVertex) -> prepass_io::VertexOutput {
     var out: prepass_io::VertexOutput;
+@if(TERRAIN_ARENA_PULLING) {
+    let slot = terrain_slots[in.instance_index];
+    let packed = terrain_vertices[slot.first_vertex + in.vertex_index];
+    let local_pos = unpack_local_pos(packed);
+    let world_pos = slot.translation_scale.xyz + local_pos * slot.translation_scale.w;
+    out.world_position = vec4<f32>(world_pos, 1.0);
+    out.position = position_world_to_clip(out.world_position.xyz);
+@if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {
+    out.unclipped_depth = out.position.z;
+    out.position.z = min(out.position.z, 1.0);
+}
+@if(NORMAL_PREPASS_OR_DEFERRED_PREPASS) {
+    out.world_normal = decode_octahedral_normal(packed);
+}
+@if(MOTION_VECTOR_PREPASS) {
+    // 地形区块在浮动原点之间静态驻留；重基准帧加上 terrain_frame.rebase_shift 还原至上一帧原点坐标，消除 TAA 假运动拖影。
+    out.previous_world_position = vec4<f32>(world_pos + terrain_frame.rebase_shift.xyz, 1.0);
+}
+}
+@if(!TERRAIN_ARENA_PULLING) {
     let local_pos = unpack_local_pos(in.packed);
     let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
     out.world_position = mesh_functions::mesh_position_local_to_world(
@@ -65,5 +116,26 @@ fn vertex(in: TerrainPrepassVertex) -> prepass_io::VertexOutput {
         in.instance_index,
         world_from_local[3],
     );
+}
+    return out;
+}
+
+@if(PREPASS_FRAGMENT)
+@fragment
+fn fragment(in: prepass_io::VertexOutput) -> prepass_io::FragmentOutput {
+    var out: prepass_io::FragmentOutput;
+@if(NORMAL_PREPASS) {
+    out.normal = vec4<f32>(in.world_normal * 0.5 + vec3<f32>(0.5), 1.0);
+}
+@if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {
+    out.frag_depth = in.unclipped_depth;
+}
+@if(TERRAIN_ARENA_PULLING && MOTION_VECTOR_PREPASS) {
+    let clip_t = view.unjittered_clip_from_world * in.world_position;
+    let clip_p = clip_t.xy / clip_t.w;
+    let prev_clip_t = prepass_bindings::previous_view_uniforms.unjittered_clip_from_world * in.previous_world_position;
+    let prev_clip_p = prev_clip_t.xy / prev_clip_t.w;
+    out.motion_vector = (clip_p - prev_clip_p) * vec2<f32>(0.5, -0.5);
+}
     return out;
 }

@@ -1,14 +1,21 @@
 import bevy_pbr::render::{
     forward_io,
-    mesh_functions,
     mesh_view_bindings::view,
     view_transformations::position_world_to_clip,
-    pbr_fragment::pbr_input_from_standard_material,
-    pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
+    pbr_functions::{alpha_discard, apply_pbr_lighting, calculate_view, main_pass_post_lighting_processing},
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 };
+import bevy_pbr::render::pbr_types;
+@if(TERRAIN_ARENA_PULLING)
+import bevy_pbr::render::mesh_types;
+@if(!TERRAIN_ARENA_PULLING)
+import bevy_pbr::render::{
+    mesh_functions,
+    pbr_fragment::pbr_input_from_standard_material,
+};
+@if(!TERRAIN_ARENA_PULLING)
 import bevy_pbr::decal::clustered::apply_decals;
-@if(VISIBILITY_RANGE_DITHER)
+@if(!TERRAIN_ARENA_PULLING && VISIBILITY_RANGE_DITHER)
 import bevy_pbr::render::pbr_functions::visibility_range_dither;
 
 struct TerrainUniform {
@@ -48,8 +55,29 @@ struct MaterialSlotMap {
 @group(constants::MATERIAL_BIND_GROUP) @binding(109) var light_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(110) var light_valid_volume: texture_3d<f32>;
 
+@if(TERRAIN_ARENA_PULLING)
+struct TerrainSlot {
+    translation_scale: vec4<f32>,
+    pool_ids: u32,
+    first_vertex: u32,
+    first_index: u32,
+    index_count: u32,
+    flags: u32,
+    lod_level: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+@if(TERRAIN_ARENA_PULLING)
+@group(2) @binding(0) var<storage, read> terrain_slots: array<TerrainSlot>;
+@if(TERRAIN_ARENA_PULLING)
+@group(2) @binding(1) var<storage, read> terrain_vertices: array<vec4<u32>>;
+
 struct TerrainVertex {
     @builtin(instance_index) instance_index: u32,
+@if(TERRAIN_ARENA_PULLING)
+    @builtin(vertex_index) vertex_index: u32,
+@else
     @location(0) packed: vec4<u32>,
 }
 
@@ -58,7 +86,7 @@ struct TerrainVertexOutput {
     @location(0) world_position: vec4<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(6) @interpolate(flat) instance_index: u32,
-    @if(VISIBILITY_RANGE_DITHER)
+@if(!TERRAIN_ARENA_PULLING && VISIBILITY_RANGE_DITHER)
     @location(7) @interpolate(flat) visibility_range_dither: i32,
     @location(8) @interpolate(flat) mat_ids: vec4<u32>,
     @location(9) mat_weights: vec4<f32>,
@@ -93,8 +121,41 @@ fn decode_octahedral_normal(packed: vec4<u32>) -> vec3<f32> {
 @vertex
 fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
     var out: TerrainVertexOutput;
-    let local_pos = unpack_local_pos(in.packed);
-    let local_normal = decode_octahedral_normal(in.packed);
+@if(TERRAIN_ARENA_PULLING) {
+    // 槽位在 draw_indexed(..., first_instance = slot_id) 中直传为 @builtin(instance_index)。
+    let slot = terrain_slots[in.instance_index];
+    let packed = terrain_vertices[slot.first_vertex + in.vertex_index];
+    let local_pos = unpack_local_pos(packed);
+    let local_normal = decode_octahedral_normal(packed);
+    let world_pos = slot.translation_scale.xyz + local_pos * slot.translation_scale.w;
+    out.world_position = vec4<f32>(world_pos, 1.0);
+    out.position = position_world_to_clip(out.world_position.xyz);
+    out.world_normal = local_normal;
+    out.instance_index = in.instance_index;
+    let is_block = (packed.y >> 30u) & 1u;
+    out.is_block = is_block;
+    if is_block != 0u {
+        out.mat_ids = vec4<u32>(packed.z, 0u, 0u, 0u);
+        out.mat_weights = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    } else {
+        let raw_ids = packed.z;
+        out.mat_ids = vec4<u32>(
+            raw_ids & 0xFFu,
+            (raw_ids >> 8u) & 0xFFu,
+            (raw_ids >> 16u) & 0xFFu,
+            (raw_ids >> 24u) & 0xFFu,
+        );
+        let w0 = (packed.y >> 16u) & MAT_WEIGHT_MAX_U32;
+        let w1 = (packed.y >> 23u) & MAT_WEIGHT_MAX_U32;
+        let w2 = (packed.w >> 24u) & MAT_WEIGHT_MAX_U32;
+        let w3 = MAT_WEIGHT_MAX_U32 - min(w0 + w1 + w2, MAT_WEIGHT_MAX_U32);
+        out.mat_weights = vec4<f32>(f32(w0), f32(w1), f32(w2), f32(w3)) / MAT_WEIGHT_MAX_F32;
+    }
+}
+@if(!TERRAIN_ARENA_PULLING) {
+    let packed = in.packed;
+    let local_pos = unpack_local_pos(packed);
+    let local_normal = decode_octahedral_normal(packed);
     let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
     out.world_position = mesh_functions::mesh_position_local_to_world(
         world_from_local,
@@ -108,25 +169,26 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
         in.instance_index,
         world_from_local[3],
     );
-    let is_block = (in.packed.y >> 30u) & 1u;
+    let is_block = (packed.y >> 30u) & 1u;
     out.is_block = is_block;
     if is_block != 0u {
-        out.mat_ids = vec4<u32>(in.packed.z, 0u, 0u, 0u);
+        out.mat_ids = vec4<u32>(packed.z, 0u, 0u, 0u);
         out.mat_weights = vec4<f32>(1.0, 0.0, 0.0, 0.0);
     } else {
-        let raw_ids = in.packed.z;
+        let raw_ids = packed.z;
         out.mat_ids = vec4<u32>(
             raw_ids & 0xFFu,
             (raw_ids >> 8u) & 0xFFu,
             (raw_ids >> 16u) & 0xFFu,
             (raw_ids >> 24u) & 0xFFu,
         );
-        let w0 = (in.packed.y >> 16u) & MAT_WEIGHT_MAX_U32;
-        let w1 = (in.packed.y >> 23u) & MAT_WEIGHT_MAX_U32;
-        let w2 = (in.packed.w >> 24u) & MAT_WEIGHT_MAX_U32;
+        let w0 = (packed.y >> 16u) & MAT_WEIGHT_MAX_U32;
+        let w1 = (packed.y >> 23u) & MAT_WEIGHT_MAX_U32;
+        let w2 = (packed.w >> 24u) & MAT_WEIGHT_MAX_U32;
         let w3 = MAT_WEIGHT_MAX_U32 - min(w0 + w1 + w2, MAT_WEIGHT_MAX_U32);
         out.mat_weights = vec4<f32>(f32(w0), f32(w1), f32(w2), f32(w3)) / MAT_WEIGHT_MAX_F32;
     }
+}
     return out;
 }
 
@@ -444,7 +506,7 @@ fn eval_material_triplanar(
 
 @fragment
 fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> forward_io::FragmentOutput {
-    @if(VISIBILITY_RANGE_DITHER)
+@if(!TERRAIN_ARENA_PULLING && VISIBILITY_RANGE_DITHER)
     visibility_range_dither(in.position, in.visibility_range_dither);
 
     let geom_n = normalize(in.world_normal);
@@ -567,6 +629,25 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
         }
     }
 
+    var pbr: pbr_types::PbrInput;
+@if(TERRAIN_ARENA_PULLING) {
+    // 1. Arena 路径下直接构建等价 PbrInput（@group(2) 为地形池，@group(3) 为全局 TerrainMaterial）。
+    pbr = pbr_types::pbr_input_new();
+    pbr.flags = mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT
+        | mesh_types::MESH_FLAGS_SIGN_DETERMINANT_MODEL_3X3_BIT;
+    pbr.is_orthographic = view.clip_from_view[3].w == 1.0;
+    pbr.V = calculate_view(in.world_position, pbr.is_orthographic);
+    pbr.frag_coord = in.position;
+    pbr.world_position = in.world_position;
+    pbr.world_normal = geom_n;
+    pbr.N = geom_n;
+    // TerrainMaterial 固定为前向不透明、受雾效影响的 StandardMaterial，避免依赖非 BINDLESS 材质绑定。
+    pbr.material.flags = pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE
+        | pbr_types::STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
+    pbr.material.alpha_cutoff = 0.5;
+    pbr.material.deferred_lighting_pass_id = 1u;
+}
+@if(!TERRAIN_ARENA_PULLING) {
     var standard: forward_io::VertexOutput;
     standard.position = in.position;
     standard.world_position = in.world_position;
@@ -574,8 +655,8 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
     standard.instance_index = in.instance_index;
     @if(VISIBILITY_RANGE_DITHER)
     standard.visibility_range_dither = in.visibility_range_dither;
-
-    var pbr = pbr_input_from_standard_material(standard, is_front);
+    pbr = pbr_input_from_standard_material(standard, is_front);
+}
     pbr.material.base_color = vec4<f32>(eval.albedo, 1.0);
     pbr.material.perceptual_roughness = clamp(eval.roughness, 0.089, 1.0);
     pbr.material.metallic = 0.0;
@@ -629,17 +710,27 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
         pbr.material.alpha_cutoff,
         pbr.material.base_color,
     );
+@if(!TERRAIN_ARENA_PULLING) {
     apply_decals(&pbr);
+}
 
     var out: forward_io::FragmentOutput;
     const DEBUG_VIEW_LOD: u32 = 1u;
     const DEBUG_VIEW_LIGHTING: u32 = 2u;
     let debug_view = u32(round(terrain_uniform.world_offset.w));
     if debug_view == DEBUG_VIEW_LOD {
-        // LOD & Chunk Map: 按实例缩放读取真实 LOD 层级（0 额外顶点开销），并沿地表绘制抗锯齿区块网格线。
+        // LOD & Chunk Map: 按槽位缩放或实例矩阵读取真实 LOD 层级（0 额外顶点开销），并沿地表绘制抗锯齿区块网格线。
+        var lod_scale: f32;
+        var lod_level: u32;
+@if(TERRAIN_ARENA_PULLING) {
+        lod_scale = max(terrain_slots[in.instance_index].translation_scale.w, 1.0);
+        lod_level = min(terrain_slots[in.instance_index].lod_level, 4u);
+}
+@if(!TERRAIN_ARENA_PULLING) {
         let m = mesh_functions::get_world_from_local(in.instance_index);
-        let lod_scale = max(length(m[0].xyz), 1.0);
-        let lod_level = u32(clamp(round(log2(lod_scale)), 0.0, 4.0));
+        lod_scale = max(length(m[0].xyz), 1.0);
+        lod_level = u32(clamp(round(log2(lod_scale)), 0.0, 4.0));
+}
         const LOD_COLORS = array<vec3<f32>, 5>(
             vec3<f32>(0.07, 0.68, 0.21), // L0: Green  (16m)
             vec3<f32>(0.04, 0.48, 0.86), // L1: Cyan   (32m)
