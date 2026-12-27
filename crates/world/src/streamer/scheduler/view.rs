@@ -458,7 +458,7 @@ impl WorldStreamer {
                     if cur.level > 0 {
                         changed_coarse.insert(cur);
                     }
-                    while cur.level < view.max_lod {
+                    while cur.level < MAX_LOD_LEVEL {
                         cur = cur.parent();
                         if !changed_coarse.insert(cur) {
                             break;

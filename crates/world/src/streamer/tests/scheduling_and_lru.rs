@@ -3534,10 +3534,21 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
         // 确定性等待并接收真实后台任务回包，仅统计通过版本与需求校验的有效完工（排除过期/撤销包）。
         if streamer.scheduling.has_in_flight_work() {
             let valid_before = streamer.scheduling.valid_worker_completions();
-            if let Ok(done) = streamer.done_rx.recv_timeout(Duration::from_millis(500)) {
-                streamer.handle_done(done);
-                while let Ok(more) = streamer.done_rx.try_recv() {
-                    streamer.handle_done(more);
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while streamer.scheduling.valid_worker_completions() == valid_before
+                && streamer.scheduling.has_in_flight_work()
+            {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                match streamer.done_rx.recv_timeout(rem) {
+                    Ok(done) => {
+                        streamer.handle_done(done);
+                        while let Ok(more) = streamer.done_rx.try_recv() {
+                            streamer.handle_done(more);
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
             let valid_delta = streamer.scheduling.valid_worker_completions() - valid_before;
@@ -3574,6 +3585,8 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
         gen_reheapifies <= focus_changes + 1,
         "活跃完工放槽下 pending_gen 重建次数 ({gen_reheapifies}) 必须受限于实际焦点跨越次数 ({focus_changes})"
     );
+    // 注：`pending_lod_reclassifies` 统计含 `regular` 在内的全队列重排次数；同焦点下的单节点或仅 `coarsen`
+    // 局部校准由 `reclassify_single` 增量完成，不触发全队列重分类。
     assert!(
         lod_reclassifies <= focus_changes + 1,
         "活跃完工放槽下 pending_lod 全队列重分类次数 ({lod_reclassifies}) 必须受限于实际焦点跨越次数 ({focus_changes})，不得在同焦点完工时反复全重排"
@@ -3621,10 +3634,21 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
         }
         if streamer.scheduling.has_in_flight_work() {
             let valid_before = streamer.scheduling.valid_worker_completions();
-            if let Ok(done) = streamer.done_rx.recv_timeout(Duration::from_millis(500)) {
-                streamer.handle_done(done);
-                while let Ok(more) = streamer.done_rx.try_recv() {
-                    streamer.handle_done(more);
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while streamer.scheduling.valid_worker_completions() == valid_before
+                && streamer.scheduling.has_in_flight_work()
+            {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                match streamer.done_rx.recv_timeout(rem) {
+                    Ok(done) => {
+                        streamer.handle_done(done);
+                        while let Ok(more) = streamer.done_rx.try_recv() {
+                            streamer.handle_done(more);
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
             let valid_delta = streamer.scheduling.valid_worker_completions() - valid_before;
@@ -3655,6 +3679,7 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     assert_eq!(streamer.delivery.stale_full_scans(), 0);
     assert_eq!(gen_full_retains_2, 0);
     assert_eq!(lod_full_retains_2, 0);
+    // 注：`pending_lod_reclassifies` 统计含 `regular` 在内的全队列重排次数；阶段 2 同样不因局部校准触发全重排。
     assert!(
         gen_reheapifies_2 <= focus_changes_2 + 1 && lod_reclassifies_2 <= focus_changes_2 + 1,
         "阶段 2 重建/重分类次数 (gen={gen_reheapifies_2}, lod={lod_reclassifies_2}) 必须受限于实际焦点跨越次数 ({focus_changes_2})"
@@ -3727,24 +3752,32 @@ fn refine_subtree_l0_to_l1_merge_non_adjacent_to_coarsen_root_matches_full_propa
         caves: false,
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(2, 4, 0));
-    let content = streamer.generator.content_bounds();
 
-    // C=L1(1,0,1) 在 R=L2(1,0,0) 左侧；
-    // R 内部邻接 C 的 L1(2,0,1) 在 v1/v2 均处于 L0 细化拆分态（不在 coarsening_priorities 中），
-    // 而远离 C 的对角叶 target_d=L1(3,0,0) 由 8 个 L0 合并而来（既不邻接 C 也不邻接原优先项）。
-    let make_view = |cam_z: f32| LodViewParams {
+    // 1. 先在 max_lod = 2 下交付高层祖先 R=L2(1,0,0) 与 C 内部 L0 子块，随后真实降档至 max_lod = 1：
+    //    C=L1(1,0,1) 位于 R 左侧，R 内部邻接 C 的 L1(2,0,1) 保持 L0 拆分态（不在旧 coarsening_priorities 中），
+    //    随后沿 +Z 增量移动使远离 C 的对角叶 target_d=L1(3,0,0) 由 8 个 L0 合并而来；
+    //    因为 R(L2) > view.max_lod(1)，若 changed_coarse 止于 view.max_lod 将漏过 stale R 并漏提优。
+    let make_view = |cam_z: f32, max_lod: u8| LodViewParams {
         camera_pos: [96.0, 4.0, cam_z],
         camera_forward: [0.0, 0.0, 1.0],
         fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
         viewport_height_px: 60.0,
-        max_lod: 2,
+        max_lod,
         quality: LodQuality::Medium,
         root_radius: 4,
         ..LodViewParams::default()
     };
 
-    let v_init = LodViewParams {
-        camera_pos: [8.0, 4.0, 8.0],
+    let coarsen_c = LodCoord::new(1, ChunkCoord::new(1, 0, 1));
+    let refine_r = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
+    let c_stale_l0 = LodCoord::l0(ChunkCoord::new(2, 0, 2));
+    let r_split_nb = LodCoord::new(1, ChunkCoord::new(2, 0, 1));
+    let target_d = LodCoord::new(1, ChunkCoord::new(3, 0, 0));
+
+    // v0: 在 max_lod = 2 下先交付 c_stale_l0；随后移至 v_mid 令 c_stale_l0 转为 stale 且交付期望高层 R=L2(1,0,0)。
+    streamer.set_in_flight_limits(0, 0);
+    let v0 = LodViewParams {
+        camera_pos: [40.0, 4.0, 40.0],
         camera_forward: [1.0, 0.0, 0.0],
         fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
         viewport_height_px: 60.0,
@@ -3753,29 +3786,33 @@ fn refine_subtree_l0_to_l1_merge_non_adjacent_to_coarsen_root_matches_full_propa
         root_radius: 4,
         ..LodViewParams::default()
     };
-    let _ =
-        streamer
-            .scheduling
-            .lod_tree_mut_for_test()
-            .update(v_init, content, |_, min_m, max_m| {
-                crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
-            });
-    streamer.scheduling.set_view(v_init);
-    streamer
-        .scheduling
-        .set_focus_chunk(ChunkCoord::new(0, 0, 0));
+    streamer.reconcile_view_inner(v0, false, false);
+    assert!(streamer.is_desired(c_stale_l0));
+    {
+        let key = DeliveryKey::L0Full {
+            input_rev: streamer.surface_input_rev(c_stale_l0.coord),
+        };
+        streamer.upsert_delivered(c_stale_l0, DeliveredNode::new(key, true));
+    }
 
-    let coarsen_c = LodCoord::new(1, ChunkCoord::new(1, 0, 1));
-    let refine_r = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
-    let c_stale_l0 = LodCoord::l0(ChunkCoord::new(2, 0, 2));
-    let r_split_nb = LodCoord::new(1, ChunkCoord::new(2, 0, 1));
-    let target_d = LodCoord::new(1, ChunkCoord::new(3, 0, 0));
+    let v_mid = LodViewParams {
+        camera_pos: [-16.0, 4.0, 40.0],
+        ..v0
+    };
+    streamer.reconcile_view_inner(v_mid, false, false);
+    assert!(streamer.delivery.is_stale(c_stale_l0));
+    assert!(streamer.is_desired(refine_r));
+    {
+        let key_r = streamer.desired_delivery_key(refine_r);
+        streamer.upsert_delivered(refine_r, DeliveredNode::new(key_r, true));
+    }
 
-    streamer.set_in_flight_limits(0, 0);
-    let v1 = make_view(24.0);
+    // 真实降档 max_lod: 2 -> 1，令高层 R=L2(1,0,0) 与 c_stale_l0 均处于 stale_delivered。
+    let v1 = make_view(24.0, 1);
     streamer.reconcile_view_inner(v1, false, false);
     assert!(streamer.is_desired(coarsen_c));
-    assert!(!streamer.is_desired(refine_r));
+    assert!(!streamer.is_desired(refine_r) && streamer.delivery.is_stale(refine_r));
+    assert!(streamer.delivery.is_stale(c_stale_l0));
     assert!(
         !streamer.is_desired(r_split_nb),
         "前置条件：v1 下 L1(2,0,1) 必须处于 L0 细化拆分态使 Deliver(C) 存在 1:2 过渡位"
@@ -3784,26 +3821,15 @@ fn refine_subtree_l0_to_l1_merge_non_adjacent_to_coarsen_root_matches_full_propa
         !streamer.is_desired(target_d),
         "前置条件：v1 下 D=L1(3,0,0) 必须处于 L0 细化拆分态"
     );
-    {
-        let key = DeliveryKey::L0Full {
-            input_rev: streamer.surface_input_rev(c_stale_l0.coord),
-        };
-        streamer.upsert_delivered(c_stale_l0, DeliveredNode::new(key, true));
-        streamer.delivery.insert_stale_raw(c_stale_l0);
-    }
-    {
-        let key_r = streamer.desired_delivery_key(refine_r);
-        streamer.upsert_delivered(refine_r, DeliveredNode::new(key_r, true));
-        streamer.delivery.insert_stale_raw(refine_r);
-    }
     streamer.refresh_coarsening_priorities();
     assert_eq!(streamer.coarsening_priority_level(coarsen_c), Some(1));
     assert!(!streamer.delivery.coarsening_priority_in_map(r_split_nb));
+    assert!(!streamer.delivery.coarsening_priority_in_map(target_d));
 
-    // 2. 沿 +Z 移至 v2=make_view(56.0)：R 内部 8 个 L0 合并为非邻接新叶 target_d=L1(3,0,0)，
-    //    而 C=L1(1,0,1) 保持期望且依赖 Refine(R)。
+    // 2. 保持 max_lod = 1 沿 +Z 增量移至 v2=make_view(56.0, 1)：
+    //    R 内部 8 个 L0 合并为非邻接新叶 target_d=L1(3,0,0)，而 C=L1(1,0,1) 保持期望且依赖 Refine(R)。
     streamer.delivery.reset_coarsening_priority_rebuilds();
-    streamer.reconcile_view_inner(make_view(56.0), false, false);
+    streamer.reconcile_view_inner(make_view(56.0, 1), false, false);
     assert!(streamer.is_desired(coarsen_c));
     assert!(!streamer.is_desired(r_split_nb));
     assert!(streamer.is_desired(target_d) && target_d.has_ancestor(refine_r));

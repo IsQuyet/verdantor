@@ -53,14 +53,19 @@ impl WorldStreamer {
                 if had_visual {
                     let auth_summary = if vdb_override { None } else { summary };
                     self.install_loaded_l0_chunk_folded(coord, auth_data, auth_summary);
+                    #[cfg(test)]
+                    self.scheduling.record_valid_worker_completion();
                 } else {
                     let is_clean = self.clean_uniform_baseline_chunk(coord).is_some();
-                    self.residency
+                    let _inserted = self
+                        .residency
                         .insert_supply_if_needed(coord, auth_data, is_clean);
                     self.wake_waiting_l0_meshes_for_data(coord);
+                    #[cfg(test)]
+                    if _inserted {
+                        self.scheduling.record_valid_worker_completion();
+                    }
                 }
-                #[cfg(test)]
-                self.scheduling.record_valid_worker_completion();
             }
             WorkerDone::Mesh {
                 coord,
