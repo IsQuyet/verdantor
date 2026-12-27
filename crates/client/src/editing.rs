@@ -430,7 +430,6 @@ struct EditUi<'w, 's> {
     reason = "Bevy 系统直接声明编辑所需输入、UI、网格同步与 Gizmo 参数"
 )]
 fn handle_editing(
-    mut commands: Commands,
     mut input: EditInput,
     _shared_mat: Res<SharedTerrainMaterial>,
     arena: Res<renderer::arena::SharedTerrainArena>,
@@ -656,10 +655,8 @@ fn handle_editing(
                 streamer,
                 &outcome.updated_lights,
                 &outcome.dirty_chunks,
-                &mut commands,
                 &arena,
                 light_volume.as_deref_mut(),
-                input.cam_state.anchor,
             );
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             edit_state.last_edit_voxels = outcome.modified_voxels;
@@ -684,10 +681,8 @@ fn handle_editing(
                 streamer,
                 &outcome.edit_outcome.updated_lights,
                 &outcome.edit_outcome.dirty_chunks,
-                &mut commands,
                 &arena,
                 light_volume.as_deref_mut(),
-                input.cam_state.anchor,
             );
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             edit_state.last_edit_voxels = outcome.modified_voxels;
@@ -723,10 +718,8 @@ fn handle_editing(
                     streamer,
                     &edit_outcome.updated_lights,
                     &edit_outcome.dirty_chunks,
-                    &mut commands,
                     &arena,
                     light_volume.as_deref_mut(),
-                    input.cam_state.anchor,
                 );
                 edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                 edit_state.last_edit_voxels = voxels_placed as usize;

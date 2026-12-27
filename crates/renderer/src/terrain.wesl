@@ -57,7 +57,10 @@ struct MaterialSlotMap {
 
 @if(TERRAIN_ARENA_PULLING)
 struct TerrainSlot {
-    translation_scale: vec4<f32>,
+    chunk_l0_lo: vec4<u32>,
+    chunk_l0_hi: vec4<i32>,
+    local_aabb_min: vec4<f32>,
+    local_aabb_max: vec4<f32>,
     pool_ids: u32,
     first_vertex: u32,
     first_index: u32,
@@ -69,9 +72,35 @@ struct TerrainSlot {
 }
 
 @if(TERRAIN_ARENA_PULLING)
+struct TerrainFrameUniform {
+    rebase_shift: vec4<f32>,
+    anchor_lo: vec4<u32>,
+    anchor_hi: vec4<i32>,
+}
+
+@if(TERRAIN_ARENA_PULLING)
 @group(2) @binding(0) var<storage, read> terrain_slots: array<TerrainSlot>;
 @if(TERRAIN_ARENA_PULLING)
 @group(2) @binding(1) var<storage, read> terrain_vertices: array<vec4<u32>>;
+@if(TERRAIN_ARENA_PULLING)
+@group(2) @binding(2) var<uniform> terrain_frame: TerrainFrameUniform;
+
+@if(TERRAIN_ARENA_PULLING)
+fn sub_i64_to_f32(a_lo: u32, a_hi: i32, b_lo: u32, b_hi: i32) -> f32 {
+    let diff_lo = a_lo - b_lo;
+    let borrow = select(0, 1, a_lo < b_lo);
+    let diff_hi = a_hi - b_hi - borrow;
+    let diff_hi_adj = diff_hi + select(0, 1, (diff_lo & 0x80000000u) != 0u);
+    return f32(diff_hi_adj) * 4294967296.0 + f32(bitcast<i32>(diff_lo));
+}
+
+@if(TERRAIN_ARENA_PULLING)
+fn slot_translation_rel_anchor(slot: TerrainSlot) -> vec3<f32> {
+    let rx = sub_i64_to_f32(slot.chunk_l0_lo.x, slot.chunk_l0_hi.x, terrain_frame.anchor_lo.x, terrain_frame.anchor_hi.x);
+    let ry = sub_i64_to_f32(slot.chunk_l0_lo.y, slot.chunk_l0_hi.y, terrain_frame.anchor_lo.y, terrain_frame.anchor_hi.y);
+    let rz = sub_i64_to_f32(slot.chunk_l0_lo.z, slot.chunk_l0_hi.z, terrain_frame.anchor_lo.z, terrain_frame.anchor_hi.z);
+    return vec3<f32>(rx, ry, rz) * 16.0;
+}
 
 struct TerrainVertex {
     @builtin(instance_index) instance_index: u32,
@@ -127,7 +156,7 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
     let packed = terrain_vertices[slot.first_vertex + in.vertex_index];
     let local_pos = unpack_local_pos(packed);
     let local_normal = decode_octahedral_normal(packed);
-    let world_pos = slot.translation_scale.xyz + local_pos * slot.translation_scale.w;
+    let world_pos = slot_translation_rel_anchor(slot) + local_pos * slot.local_aabb_min.w;
     out.world_position = vec4<f32>(world_pos, 1.0);
     out.position = position_world_to_clip(out.world_position.xyz);
     out.world_normal = local_normal;
@@ -723,7 +752,7 @@ fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> f
         var lod_scale: f32;
         var lod_level: u32;
 @if(TERRAIN_ARENA_PULLING) {
-        lod_scale = max(terrain_slots[in.instance_index].translation_scale.w, 1.0);
+        lod_scale = max(terrain_slots[in.instance_index].local_aabb_min.w, 1.0);
         lod_level = min(terrain_slots[in.instance_index].lod_level, 4u);
 }
 @if(!TERRAIN_ARENA_PULLING) {

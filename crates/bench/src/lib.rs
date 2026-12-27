@@ -52,8 +52,8 @@ use renderer::telemetry::{
     MainCpuFrameTimer, mark_main_cpu_start, mark_main_update_end, record_main_cpu_end,
 };
 use renderer::world_sync::{
-    InitialWorldSeed, SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncPlugin,
-    WorldSyncState, register_detailed_render_profiling,
+    InitialWorldSeed, SharedRenderTelemetry, StreamerHost, WorldSyncPlugin, WorldSyncState,
+    register_detailed_render_profiling,
 };
 
 #[cfg(test)]
@@ -949,15 +949,13 @@ type CameraMetaQuery<'w, 's> = Single<
 >;
 
 #[derive(SystemParam)]
-struct BenchWorldEnv<'w, 's> {
-    commands: Commands<'w, 's>,
+struct BenchWorldEnv<'w> {
     arena: Res<'w, renderer::arena::SharedTerrainArena>,
     sync: ResMut<'w, WorldSyncState>,
     streamer_host: Option<NonSendMut<'w, StreamerHost>>,
     cam_state: ResMut<'w, CameraState>,
     light_volume: Option<ResMut<'w, LightVolumeState>>,
     terrain_globals: Option<ResMut<'w, TerrainGlobals>>,
-    terrain_entities: Query<'w, 's, Entity, With<TerrainChunk>>,
 }
 
 #[derive(SystemParam)]

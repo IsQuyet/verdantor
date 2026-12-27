@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bevy::asset::{RenderAssetUsages, UntypedAssetId};
 use bevy::camera::Camera3d;
-use bevy::camera::primitives::Aabb;
 use bevy::core_pipeline::core_3d::{Opaque3d, Opaque3dBatchSetKey, Opaque3dBinKey};
 use bevy::core_pipeline::prepass::{
     Opaque3dPrepass, OpaqueNoLightmap3dBatchSetKey, OpaqueNoLightmap3dBinKey,
@@ -54,72 +53,17 @@ use bevy::render::view::{ExtractedView, RetainedViewEntity};
 use bevy::shader::ShaderDefVal;
 
 use crate::arena::{
-    ExtractedArenaDelta, GeometryAllocation, SharedTerrainArena, TerrainFrameUniform,
-    TerrainGpuPools, TerrainSlotGpu,
+    ExtractedArenaDelta, SharedTerrainArena, TerrainFrameUniform, TerrainGpuPools, TerrainSlotGpu,
 };
+use crate::camera::CameraState;
 use crate::material::{
     SharedTerrainMaterial, TerrainMaterial, terrain_prepass_shader_handle, terrain_shader_handle,
 };
+use crate::world_sync::WorldSyncState;
 
 /// 单个 `wgpu` `DrawIndexedIndirectArgs` 结构体字节大小（20 B）。
 pub const DRAW_INDEXED_INDIRECT_ARGS_BYTES: usize = 20;
 const INITIAL_INDIRECT_BUFFER_BYTES: u64 = 4096;
-
-/// 主世界侧挂在每个活跃地形区块上的渲染组件（完全替代 `Mesh3d`，携带世界 AABB 供逐视图裁剪）。
-#[derive(Component, Clone, Copy, Debug)]
-pub struct TerrainChunkDraw {
-    pub slot_id: u32,
-    pub vertex_pool: u16,
-    pub index_pool: u16,
-    pub first_index: u32,
-    pub index_count: u32,
-    pub index_is_u32: bool,
-    pub casts_shadow: bool,
-    pub visible: bool,
-    pub translation: Vec3,
-    pub scale: f32,
-    pub local_aabb: Aabb,
-}
-
-impl TerrainChunkDraw {
-    #[inline]
-    #[must_use]
-    pub const fn from_alloc(
-        slot_id: u32,
-        alloc: GeometryAllocation,
-        casts_shadow: bool,
-        visible: bool,
-        translation: Vec3,
-        scale: f32,
-        local_aabb: Aabb,
-    ) -> Self {
-        Self {
-            slot_id,
-            vertex_pool: alloc.vertex.pool_id,
-            index_pool: alloc.index.pool_id,
-            first_index: alloc.first_index(),
-            index_count: alloc.index_count,
-            index_is_u32: alloc.index_is_u32,
-            casts_shadow,
-            visible,
-            translation,
-            scale,
-            local_aabb,
-        }
-    }
-
-    /// 计算相对当前浮动原点的世界空间轴对齐包围盒（`scale > 0` 等比缩放 + 平移）。
-    #[inline]
-    #[must_use]
-    pub fn world_aabb(&self) -> (Vec3, Vec3) {
-        let min_local = Vec3::from(self.local_aabb.min());
-        let max_local = Vec3::from(self.local_aabb.max());
-        (
-            self.translation + min_local * self.scale,
-            self.translation + max_local * self.scale,
-        )
-    }
-}
 
 /// 渲染世界每帧提取的单个活跃地形区块描述符。
 #[derive(Clone, Copy, Debug)]
@@ -453,40 +397,39 @@ pub fn init_terrain_arena_layouts(
     });
 }
 
-/// 在 `ExtractSchedule` 提取主世界可见的 `TerrainChunkDraw` 及世界 AABB（零 `Mesh3d`、零 `MeshAllocator`）。
+/// 在 `ExtractSchedule` 直接从 `WorldSyncState` 轻量记录与当前浮动原点提取可见地形区块及世界 AABB
+/// （零每块 ECS `Entity`、零 `Transform`、零 `MeshAllocator`）。
 pub fn extract_terrain_draws(
-    chunks: bevy::render::Extract<Query<&TerrainChunkDraw>>,
+    sync: bevy::render::Extract<Option<Res<WorldSyncState>>>,
+    cam_state: bevy::render::Extract<Option<Res<CameraState>>>,
     shared_mat: bevy::render::Extract<Option<Res<SharedTerrainMaterial>>>,
     mut extracted: ResMut<ExtractedTerrainDraws>,
 ) {
     extracted.chunks.clear();
     extracted.material_asset_id = shared_mat.as_deref().map(|m| m.0.id());
 
-    for draw in &chunks {
-        if !draw.visible || draw.index_count == 0 {
-            continue;
-        }
-        let (world_min, world_max) = draw.world_aabb();
-        extracted.chunks.push(TerrainChunkInfo {
-            slot_id: draw.slot_id,
-            vertex_pool: draw.vertex_pool,
-            index_pool: draw.index_pool,
-            first_index: draw.first_index,
-            index_count: draw.index_count,
-            index_is_u32: draw.index_is_u32,
-            casts_shadow: draw.casts_shadow,
-            world_min,
-            world_max,
-        });
-    }
+    let Some(sync) = sync.as_deref() else {
+        return;
+    };
+    let anchor = cam_state
+        .as_deref()
+        .map_or_else(voxel::ChunkCoord::default, |c| c.anchor);
+    sync.write_extracted_draws(anchor, &mut extracted.chunks);
 }
 
-/// 在 `ExtractSchedule` 同步窗口一次性提取主世界本帧 Arena 增量快照与水位。
+/// 在 `ExtractSchedule` 同步窗口一次性提取主世界本帧 Arena 增量快照与当前浮动原点。
 pub fn extract_arena_delta(
     arena: Res<SharedTerrainArena>,
+    cam_state: bevy::render::Extract<Option<Res<CameraState>>>,
     mut out_delta: ResMut<ExtractedArenaDelta>,
 ) {
-    *out_delta = arena.with_bridge(crate::arena::TerrainArenaBridge::drain_frame_delta);
+    let cam_anchor = cam_state.as_deref().map(|c| c.anchor);
+    *out_delta = arena.with_bridge(|b| {
+        if let Some(a) = cam_anchor {
+            b.set_anchor(a);
+        }
+        b.drain_frame_delta()
+    });
 }
 
 /// 在 `RenderSystems::PrepareMeshes`（严格早于 `QueueMeshes`）仅消费 `ExtractSchedule` 提取的本帧快照，
@@ -1446,5 +1389,86 @@ mod tests {
         table.record_executed_batch(TERRAIN_PASS_SHADOW, 3);
         assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 5);
         assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn extract_terrain_draws_and_arena_delta_stay_synchronized_across_rebase() {
+        use bevy::render::{ExtractSchedule, MainWorld};
+        use mesher::{SurfaceGeometry, SurfaceVertex};
+        use voxel::{ChunkCoord, NaturalId};
+        use world::LodCoord;
+
+        let mut main_world = World::new();
+        let baseline_entities = main_world.entities().len();
+        let arena = SharedTerrainArena::default();
+        let mut sync = WorldSyncState::new(false);
+        let anchor = ChunkCoord::new(50_000_000, 0, -50_000_000);
+        let mut cam_state = CameraState::new(false);
+        cam_state.anchor = anchor;
+
+        let geom_lit = std::sync::Arc::new(SurfaceGeometry {
+            vertices: vec![
+                SurfaceVertex {
+                    position: [1.0, 1.0, 1.0],
+                    normal: [0.0, 1.0, 0.0],
+                    materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+                SurfaceVertex {
+                    position: [2.0, 1.0, 1.0],
+                    normal: [0.0, 1.0, 0.0],
+                    materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+                SurfaceVertex {
+                    position: [1.0, 1.0, 2.0],
+                    normal: [0.0, 1.0, 0.0],
+                    materials: [NaturalId(1), NaturalId(0), NaturalId(0), NaturalId(0)],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+            enclosed_underground: false,
+        });
+        let geom_dark = std::sync::Arc::new(SurfaceGeometry {
+            enclosed_underground: true,
+            ..(*geom_lit).clone()
+        });
+        let c_lit = LodCoord::l0(anchor);
+        let c_dark = LodCoord::new(1, ChunkCoord::new(anchor.x >> 1, -2, anchor.z >> 1));
+        sync.install_meshes_immediately_for_test(&[(c_lit, geom_lit), (c_dark, geom_dark)], &arena);
+        assert_eq!(main_world.entities().len(), baseline_entities);
+
+        main_world.insert_resource(arena.clone());
+        main_world.insert_resource(sync);
+        main_world.insert_resource(cam_state);
+
+        let mut mw = MainWorld::default();
+        *mw = main_world;
+        let mut render_world = World::new();
+        render_world.insert_resource(mw);
+        render_world.insert_resource(arena);
+        render_world.init_resource::<ExtractedTerrainDraws>();
+        render_world.init_resource::<ExtractedArenaDelta>();
+
+        let mut extract_sched = Schedule::new(ExtractSchedule);
+        extract_sched.add_systems((extract_arena_delta, extract_terrain_draws));
+        extract_sched.run(&mut render_world);
+
+        let extracted = render_world.resource::<ExtractedTerrainDraws>();
+        let delta = render_world.resource::<ExtractedArenaDelta>();
+        assert_eq!(extracted.chunks.len(), 2);
+        assert_eq!(delta.anchor, anchor);
+        assert_eq!(delta.added_chunks_this_frame, 2);
+        assert_eq!(
+            extracted.chunks.iter().filter(|c| c.casts_shadow).count(),
+            1
+        );
+        assert_eq!(
+            extracted.chunks.iter().filter(|c| !c.casts_shadow).count(),
+            1
+        );
+        let lit_info = extracted.chunks.iter().find(|c| c.casts_shadow).unwrap();
+        assert!(lit_info.world_min.x >= 0.0 && lit_info.world_max.x <= 16.0);
     }
 }

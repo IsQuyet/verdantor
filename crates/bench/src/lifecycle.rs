@@ -696,11 +696,7 @@ fn reset_world_for_stage(
         prev_streamer.shutdown_discard();
     }
 
-    world_env.sync.clear_all(
-        &mut world_env.commands,
-        &world_env.arena,
-        &world_env.terrain_entities,
-    );
+    world_env.sync.clear_all(&world_env.arena);
     if let Some(lv) = world_env.light_volume.as_deref_mut() {
         lv.reset_for_world_change();
     }

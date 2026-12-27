@@ -16,12 +16,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use bevy::math::{Mat4, Vec3};
+use bevy::math::Vec3;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Buffer, BufferDescriptor, BufferUsages, ShaderType};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
+use voxel::ChunkCoord;
 
-use crate::mesh_pack::TERRAIN_VERTEX_STRIDE_BYTES;
+use crate::mesh_pack::{CHUNK_SIZE_METERS, TERRAIN_VERTEX_STRIDE_BYTES};
 
 /// 跨硬件安全默认单池上限（128 MiB，匹配 WebGPU / Vulkan / DX12 / Metal 主流 `max_storage_buffer_binding_size`）。
 pub const DEFAULT_MAX_POOL_BYTES: u64 = 128 * 1024 * 1024;
@@ -66,12 +67,21 @@ impl TerrainIndexFormat {
     }
 }
 
-/// GPU 端单个地形区块的槽位描述符（严格 48 B / 16 B 对齐，供 StorageBuffer Vertex Pulling 与视锥剔除共用）。
+/// GPU 端单个地形区块的槽位描述符（96 B / 16 B 对齐，供 StorageBuffer Vertex Pulling 与后续 GPU 剔除共用）。
+///
+/// 存储固定的 L0 整数区块坐标（64 位拆分为 `chunk_l0_lo` + `chunk_l0_hi`）与局部 AABB，
+/// 配合 [`TerrainFrameUniform`] 中的当前浮动原点实现 O(1) 零逐块遍历重基准与大坐标 `f32` 精度安全。
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
 #[repr(C)]
 pub struct TerrainSlotGpu {
-    /// 局部到世界的平移 `xyz`（相对当前浮动原点）与等比缩放 `w`（`1 << lod_level`）。
-    pub translation_scale: Vec4,
+    /// L0 整数区块坐标低 32 位 `xyz`（`w` 保留对齐）。
+    pub chunk_l0_lo: UVec4,
+    /// L0 整数区块坐标高 32 位 `xyz`（`w` 保留对齐）。
+    pub chunk_l0_hi: IVec4,
+    /// 局部空间 AABB 最小点 `xyz` 与等比缩放 `w`（`1 << lod_level`）。
+    pub local_aabb_min: Vec4,
+    /// 局部空间 AABB 最大点 `xyz`（`w` 保留对齐）。
+    pub local_aabb_max: Vec4,
     /// 顶点池 ID（低 16 位）| 索引池 ID（高 16 位）。
     pub pool_ids: u32,
     /// 顶点起始元素索引（单位：16 B `vec4<u32>` 顶点，非字节）。
@@ -97,15 +107,40 @@ impl TerrainSlotGpu {
     pub const FLAG_INDEX_U32: u32 = 1 << 1;
     pub const FLAG_CASTS_SHADOW: u32 = 1 << 2;
 
+    #[inline]
+    #[must_use]
+    pub const fn split_i64_coord(coord: ChunkCoord) -> (UVec4, IVec4) {
+        (
+            UVec4::new(coord.x as u32, coord.y as u32, coord.z as u32, 0),
+            IVec4::new(
+                (coord.x >> 32) as i32,
+                (coord.y >> 32) as i32,
+                (coord.z >> 32) as i32,
+                0,
+            ),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn join_i64_coord(lo: UVec4, hi: IVec4) -> ChunkCoord {
+        ChunkCoord::new(
+            ((hi.x as i64) << 32) | (lo.x as i64),
+            ((hi.y as i64) << 32) | (lo.y as i64),
+            ((hi.z as i64) << 32) | (lo.z as i64),
+        )
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "构造 GPU 槽位描述符需一次写入变换、池 ID、顶点/索引范围及阴影标记"
+        reason = "构造 GPU 槽位描述符需一次写入 L0 坐标、局部 AABB、池 ID、顶点/索引范围及阴影标记"
     )]
     #[inline]
     #[must_use]
     pub const fn new_active(
-        translation: Vec3,
-        scale: f32,
+        l0_coord: ChunkCoord,
+        local_aabb_min: Vec3,
+        local_aabb_max: Vec3,
         lod_level: u8,
         vertex_pool: u16,
         index_pool: u16,
@@ -122,8 +157,13 @@ impl TerrainSlotGpu {
         if casts_shadow {
             flags |= Self::FLAG_CASTS_SHADOW;
         }
+        let (chunk_l0_lo, chunk_l0_hi) = Self::split_i64_coord(l0_coord);
+        let scale = (1_u32 << lod_level) as f32;
         Self {
-            translation_scale: Vec4::new(translation.x, translation.y, translation.z, scale),
+            chunk_l0_lo,
+            chunk_l0_hi,
+            local_aabb_min: Vec4::new(local_aabb_min.x, local_aabb_min.y, local_aabb_min.z, scale),
+            local_aabb_max: Vec4::new(local_aabb_max.x, local_aabb_max.y, local_aabb_max.z, 0.0),
             pool_ids: (vertex_pool as u32) | ((index_pool as u32) << 16),
             first_vertex,
             first_index,
@@ -137,11 +177,37 @@ impl TerrainSlotGpu {
 
     #[inline]
     #[must_use]
-    pub fn world_from_local(&self) -> Mat4 {
-        Mat4::from_scale_rotation_translation(
-            Vec3::splat(self.translation_scale.w),
-            Quat::IDENTITY,
-            self.translation_scale.truncate(),
+    pub const fn l0_coord(&self) -> ChunkCoord {
+        Self::join_i64_coord(self.chunk_l0_lo, self.chunk_l0_hi)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn scale(&self) -> f32 {
+        self.local_aabb_min.w
+    }
+
+    /// 精确计算相对当前浮动原点 `anchor` 的世界平移（米），全程使用 64 位整数差值后再转 `f32`。
+    #[inline]
+    #[must_use]
+    pub fn relative_translation(&self, anchor: ChunkCoord) -> Vec3 {
+        let l0 = self.l0_coord();
+        Vec3::new(
+            (l0.x - anchor.x) as f32 * CHUNK_SIZE_METERS,
+            (l0.y - anchor.y) as f32 * CHUNK_SIZE_METERS,
+            (l0.z - anchor.z) as f32 * CHUNK_SIZE_METERS,
+        )
+    }
+
+    /// 计算相对当前浮动原点 `anchor` 的世界空间轴对齐包围盒（供逐视图视锥裁剪使用）。
+    #[inline]
+    #[must_use]
+    pub fn world_aabb(&self, anchor: ChunkCoord) -> (Vec3, Vec3) {
+        let tr = self.relative_translation(anchor);
+        let scale = self.scale();
+        (
+            tr + self.local_aabb_min.truncate() * scale,
+            tr + self.local_aabb_max.truncate() * scale,
         )
     }
 
@@ -590,13 +656,30 @@ impl ArenaStatsSnapshot {
     }
 }
 
-/// 渲染世界单帧共享的轻量地形帧参数（16 B uniform，浮动原点重基准时同步补偿上一帧世界坐标）。
+/// 渲染世界单帧共享的轻量地形帧参数（48 B uniform：浮动原点锚点 + 重基准补偿向量）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
 #[repr(C)]
 pub struct TerrainFrameUniform {
     /// 当帧浮动原点重基准平移量（米）：`previous_world_position = world_position + rebase_shift`。
     /// 非重基准帧恒为 `Vec4::ZERO`。
     pub rebase_shift: Vec4,
+    /// 当前浮动原点区块坐标低 32 位 `xyz`（`w = 0`）。
+    pub anchor_lo: UVec4,
+    /// 当前浮动原点区块坐标高 32 位 `xyz`（`w = 0`）。
+    pub anchor_hi: IVec4,
+}
+
+impl TerrainFrameUniform {
+    #[inline]
+    #[must_use]
+    pub const fn from_anchor_and_shift(anchor: ChunkCoord, rebase_shift: Vec3) -> Self {
+        let (anchor_lo, anchor_hi) = TerrainSlotGpu::split_i64_coord(anchor);
+        Self {
+            rebase_shift: Vec4::new(rebase_shift.x, rebase_shift.y, rebase_shift.z, 0.0),
+            anchor_lo,
+            anchor_hi,
+        }
+    }
 }
 
 /// 槽位分配器（稳定 `u32` 槽位索引，延迟回收防飞行中 GPU 帧覆写，与 GPU `TerrainSlotGpu` 缓冲一一对应）。
@@ -736,8 +819,11 @@ pub struct ExtractedArenaDelta {
     pub index_writes: Vec<PendingBufferWrite>,
     pub dirty_slots: Vec<(u32, TerrainSlotGpu)>,
     pub needed_slots: usize,
+    pub anchor: ChunkCoord,
     pub rebase_shift: Vec3,
     pub stats: ArenaStatsSnapshot,
+    /// 本帧主世界调用 `upload_chunk` 新上传的唯一区块数（不跨帧累加）。
+    pub added_chunks_this_frame: u32,
     /// 本帧主世界调用 `free_chunk` 释放的唯一区块数（不按顶点/索引/槽位重复计算，不跨帧累加）。
     pub freed_chunks_this_frame: u32,
 }
@@ -754,8 +840,12 @@ pub struct TerrainArenaBridge {
     pub current_frame: u64,
     pub vertex_writes: Vec<PendingBufferWrite>,
     pub index_writes: Vec<PendingBufferWrite>,
+    /// 当前浮动原点区块坐标（O(1) 重基准时仅更新本字段与 [`pending_rebase_shift`]）。
+    pub anchor: ChunkCoord,
     /// 本帧累计的浮动原点重基准偏移（米），供 Prepass 还原上一帧世界坐标消除 TAA 拖影。
     pub pending_rebase_shift: Vec3,
+    /// 本帧累计调用 `upload_chunk` 的唯一区块数（提取快照时清零）。
+    pub added_chunks_this_frame: u32,
     /// 本帧累计调用 `free_chunk` 的唯一区块数（提取快照时清零）。
     pub freed_chunks_this_frame: u32,
     pub clear_requested: bool,
@@ -786,11 +876,26 @@ impl TerrainArenaBridge {
             current_frame: 0,
             vertex_writes: Vec::new(),
             index_writes: Vec::new(),
+            anchor: ChunkCoord::default(),
             pending_rebase_shift: Vec3::ZERO,
+            added_chunks_this_frame: 0,
             freed_chunks_this_frame: 0,
             clear_requested: false,
             last_stats: ArenaStatsSnapshot::default(),
         }
+    }
+
+    /// O(1) 记录本帧发生的浮动原点重基准：仅更新权威锚点与 TAA 重基准平移补偿向量。
+    #[inline]
+    pub fn record_rebase(&mut self, next_anchor: ChunkCoord, shift: Vec3) {
+        self.anchor = next_anchor;
+        self.pending_rebase_shift += shift;
+    }
+
+    /// 同步当前活动浮动原点锚点（不累计重基准运动矢量，用于初始大坐标落点或切世界同步）。
+    #[inline]
+    pub fn set_anchor(&mut self, anchor: ChunkCoord) {
+        self.anchor = anchor;
     }
 
     /// 累加主世界本帧发生的浮动原点重基准平移量（米）。
@@ -811,7 +916,7 @@ impl TerrainArenaBridge {
     /// 上传一段 packed 顶点（16 B × N）与索引（`u16` 或 `u32`）并分配槽位。
     #[expect(
         clippy::too_many_arguments,
-        reason = "地形区块入池需要顶点字节、索引字节、索引格式、空间变换与阴影标志"
+        reason = "地形区块入池需要顶点字节、索引字节、索引格式、L0 整数坐标、局部 AABB 与阴影标志"
     )]
     pub fn upload_chunk(
         &mut self,
@@ -820,8 +925,9 @@ impl TerrainArenaBridge {
         vertex_count: u32,
         index_count: u32,
         index_is_u32: bool,
-        translation: Vec3,
-        scale: f32,
+        l0_coord: ChunkCoord,
+        local_aabb_min: Vec3,
+        local_aabb_max: Vec3,
         lod_level: u8,
         casts_shadow: bool,
     ) -> (u32, GeometryAllocation, TerrainSlotGpu) {
@@ -841,8 +947,9 @@ impl TerrainArenaBridge {
             index_is_u32,
         };
         let slot_data = TerrainSlotGpu::new_active(
-            translation,
-            scale,
+            l0_coord,
+            local_aabb_min,
+            local_aabb_max,
             lod_level,
             vertex_slice.pool_id,
             index_slice.pool_id,
@@ -863,6 +970,7 @@ impl TerrainArenaBridge {
             offset: index_slice.offset,
             data: index_bytes,
         });
+        self.added_chunks_this_frame = self.added_chunks_this_frame.saturating_add(1);
         self.refresh_stats();
         (slot_id, alloc, slot_data)
     }
@@ -892,7 +1000,9 @@ impl TerrainArenaBridge {
         self.slots.clear();
         self.vertex_writes.clear();
         self.index_writes.clear();
+        self.anchor = ChunkCoord::default();
         self.pending_rebase_shift = Vec3::ZERO;
+        self.added_chunks_this_frame = 0;
         self.freed_chunks_this_frame = 0;
         self.vertex_alloc.clear_all();
         self.index_alloc.clear_all();
@@ -915,8 +1025,10 @@ impl TerrainArenaBridge {
             index_writes: std::mem::take(&mut self.index_writes),
             dirty_slots: self.slots.take_dirty(),
             needed_slots: self.slots.high_water() as usize,
+            anchor: self.anchor,
             rebase_shift: std::mem::take(&mut self.pending_rebase_shift),
             stats: self.last_stats,
+            added_chunks_this_frame: std::mem::take(&mut self.added_chunks_this_frame),
             freed_chunks_this_frame: std::mem::take(&mut self.freed_chunks_this_frame),
         };
         // 快照完成后再推进延迟回收：到期回收的空槽与空池将在下一帧提取周期同步至 GPU。
@@ -1002,11 +1114,12 @@ pub struct TerrainGpuPools {
     pub uploaded_geom_bytes: u64,
     pub uploaded_pool_count: u32,
     pub uploaded_capacity_bytes: u64,
-    pub uploaded_pending_frees: u32,
-    pub(crate) last_frame_shift: Option<Vec3>,
+    pub uploaded_added_chunks: u32,
+    pub uploaded_freed_chunks: u32,
+    pub(crate) last_frame_uniform: Option<TerrainFrameUniform>,
 }
 
-/// 将连续切片中的每个 [`TerrainSlotGpu`] 按严格 48 B 步长顺序编码为单一连续字节流。
+/// 将连续切片中的每个 [`TerrainSlotGpu`] 按严格 96 B 步长顺序编码为单一连续字节流。
 fn encode_slots_contiguous(slots: &[TerrainSlotGpu]) -> Vec<u8> {
     let stride = TerrainSlotGpu::min_size().get() as usize;
     let mut out = Vec::with_capacity(slots.len() * stride);
@@ -1054,7 +1167,7 @@ impl TerrainGpuPools {
             mapped_at_creation: false,
         });
         self.frame_uniform_buffer = Some(buffer);
-        self.last_frame_shift = None;
+        self.last_frame_uniform = None;
         self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
     }
 
@@ -1161,19 +1274,17 @@ impl TerrainGpuPools {
         }
 
         let rebase_shift = std::mem::take(&mut delta.rebase_shift);
-        if self.last_frame_shift != Some(rebase_shift)
+        let frame_uniform = TerrainFrameUniform::from_anchor_and_shift(delta.anchor, rebase_shift);
+        if self.last_frame_uniform != Some(frame_uniform)
             && let Some(frame_buf) = self.frame_uniform_buffer.as_ref()
         {
-            let uniform = TerrainFrameUniform {
-                rebase_shift: rebase_shift.extend(0.0),
-            };
             let mut enc = bevy::render::render_resource::encase::UniformBuffer::new(
                 Vec::with_capacity(TerrainFrameUniform::min_size().get() as usize),
             );
-            let _ = enc.write(&uniform);
+            let _ = enc.write(&frame_uniform);
             queue.write_buffer(frame_buf, 0, enc.as_ref());
             uploaded += enc.as_ref().len() as u64;
-            self.last_frame_shift = Some(rebase_shift);
+            self.last_frame_uniform = Some(frame_uniform);
         }
 
         let dirty_slots = std::mem::take(&mut delta.dirty_slots);
@@ -1185,7 +1296,7 @@ impl TerrainGpuPools {
             let stride = TerrainSlotGpu::min_size().get();
             if let Some(slot_buf) = self.slot_buffer.as_ref() {
                 if recreated {
-                    // 新建或扩容后的槽位表按严格 48 B 步长一次性写入全部存活槽位镜像，保留旧区块数据。
+                    // 新建或扩容后的槽位表按严格 96 B 步长一次性写入全部存活槽位镜像，保留旧区块数据。
                     if live_len > 0 {
                         let bytes = encode_slots_contiguous(&self.slots_shadow[..live_len]);
                         queue.write_buffer(slot_buf, 0, &bytes);
@@ -1215,7 +1326,8 @@ impl TerrainGpuPools {
         self.uploaded_capacity_bytes = delta.stats.vertex.capacity_bytes
             + delta.stats.index.capacity_bytes
             + actual_slot_bytes;
-        self.uploaded_pending_frees = std::mem::take(&mut delta.freed_chunks_this_frame);
+        self.uploaded_added_chunks = std::mem::take(&mut delta.added_chunks_this_frame);
+        self.uploaded_freed_chunks = std::mem::take(&mut delta.freed_chunks_this_frame);
 
         self.last_upload_bytes = uploaded;
         self.last_upload_ns = start.elapsed().as_nanos() as u64;
@@ -1226,17 +1338,34 @@ impl TerrainGpuPools {
 mod tests {
     use super::*;
 
+    /// 与 `terrain.wesl` / `terrain_prepass.wesl` 中 `sub_i64_to_f32` 完全同构的 WGSL 模拟函数。
+    fn wgsl_sub_i64_to_f32(a_lo: u32, a_hi: i32, b_lo: u32, b_hi: i32) -> f32 {
+        let diff_lo = a_lo.wrapping_sub(b_lo);
+        let borrow = if a_lo < b_lo { 1 } else { 0 };
+        let diff_hi = a_hi.wrapping_sub(b_hi).wrapping_sub(borrow);
+        let diff_hi_adj = diff_hi.wrapping_add(if (diff_lo & 0x8000_0000_u32) != 0 {
+            1
+        } else {
+            0
+        });
+        (diff_hi_adj as f32) * 4_294_967_296.0 + ((diff_lo as i32) as f32)
+    }
+
     #[test]
-    fn terrain_slot_gpu_layout_is_48_bytes_and_16_aligned() {
+    fn terrain_slot_gpu_layout_is_96_bytes_and_16_aligned() {
         use bevy::render::render_resource::ShaderSize;
 
-        assert_eq!(std::mem::size_of::<TerrainSlotGpu>(), 48);
-        assert_eq!(TerrainSlotGpu::SHADER_SIZE.get(), 48);
+        assert_eq!(std::mem::size_of::<TerrainSlotGpu>(), 96);
+        assert_eq!(TerrainSlotGpu::SHADER_SIZE.get(), 96);
         assert_eq!(TerrainSlotGpu::METADATA.alignment().get(), 16);
+        assert_eq!(std::mem::size_of::<TerrainFrameUniform>(), 48);
+        assert_eq!(TerrainFrameUniform::SHADER_SIZE.get(), 48);
 
+        let l0 = ChunkCoord::new(1_000_000_002, -4, -2_000_000_004);
         let slot = TerrainSlotGpu::new_active(
-            Vec3::new(16.0, 0.0, -32.0),
-            2.0,
+            l0,
+            Vec3::new(-1.0, 0.0, -1.0),
+            Vec3::new(17.0, 16.0, 17.0),
             1,
             3,
             5,
@@ -1248,6 +1377,8 @@ mod tests {
         );
         assert!(slot.is_active());
         assert!(!slot.casts_shadow());
+        assert_eq!(slot.l0_coord(), l0);
+        assert_eq!(slot.scale(), 2.0);
         assert_eq!(slot.vertex_pool(), 3);
         assert_eq!(slot.index_pool(), 5);
         assert_eq!(slot.first_vertex, 128);
@@ -1258,6 +1389,46 @@ mod tests {
             slot.flags & TerrainSlotGpu::FLAG_INDEX_U32,
             TerrainSlotGpu::FLAG_INDEX_U32
         );
+    }
+
+    #[test]
+    fn split_i64_sub_in_wgsl_preserves_exact_f32_precision_across_32bit_boundaries() {
+        let test_pairs: &[(i64, i64)] = &[
+            (0, 0),
+            (-1, 0),
+            (5, 10),
+            (-10, -15),
+            ((1_i64 << 31) + 3, (1_i64 << 31) - 2),
+            ((1_i64 << 31) - 2, (1_i64 << 31) + 3),
+            ((1_i64 << 32) + 3, (1_i64 << 32) - 2),
+            ((1_i64 << 32) - 2, (1_i64 << 32) + 3),
+            (-(1_i64 << 32) + 7, -(1_i64 << 32) - 9),
+            (100_000_000_000_i64 + 64, 100_000_000_000_i64),
+            (-100_000_000_000_i64 - 64, -100_000_000_000_i64),
+        ];
+        for &(a, b) in test_pairs {
+            let ca = ChunkCoord::new(a, a - 1, a + 1);
+            let cb = ChunkCoord::new(b, b - 1, b + 1);
+            let (a_lo, a_hi) = TerrainSlotGpu::split_i64_coord(ca);
+            let (b_lo, b_hi) = TerrainSlotGpu::split_i64_coord(cb);
+            let rx = wgsl_sub_i64_to_f32(a_lo.x, a_hi.x, b_lo.x, b_hi.x);
+            assert_eq!(rx, (a - b) as f32, "failed for a={a}, b={b}");
+
+            let slot = TerrainSlotGpu::new_active(
+                ca,
+                Vec3::ZERO,
+                Vec3::splat(16.0),
+                0,
+                0,
+                0,
+                0,
+                0,
+                3,
+                false,
+                true,
+            );
+            assert_eq!(slot.relative_translation(cb).x, rx * CHUNK_SIZE_METERS);
+        }
     }
 
     #[test]
@@ -1339,8 +1510,9 @@ mod tests {
             4,
             6,
             false,
+            ChunkCoord::new(0, 0, 0),
             Vec3::ZERO,
-            1.0,
+            Vec3::splat(16.0),
             0,
             true,
         );
@@ -1350,8 +1522,9 @@ mod tests {
             4,
             6,
             false,
-            Vec3::X * 16.0,
-            1.0,
+            ChunkCoord::new(1, 0, 0),
+            Vec3::ZERO,
+            Vec3::splat(16.0),
             0,
             false,
         );
@@ -1368,8 +1541,9 @@ mod tests {
             2,
             3,
             false,
-            Vec3::Z * 16.0,
-            1.0,
+            ChunkCoord::new(0, 0, 1),
+            Vec3::ZERO,
+            Vec3::splat(16.0),
             0,
             true,
         );
@@ -1386,8 +1560,9 @@ mod tests {
             2,
             3,
             false,
-            Vec3::Y * 16.0,
-            1.0,
+            ChunkCoord::new(0, 1, 0),
+            Vec3::ZERO,
+            Vec3::splat(16.0),
             0,
             true,
         );
@@ -1406,7 +1581,19 @@ mod tests {
     #[test]
     fn slot_allocator_defers_zeroing_and_reuse_until_delay_frames_expire() {
         let mut slots = SlotAllocator::new();
-        let val = TerrainSlotGpu::new_active(Vec3::X, 1.0, 0, 0, 0, 0, 0, 3, false, true);
+        let val = TerrainSlotGpu::new_active(
+            ChunkCoord::new(1, 0, 0),
+            Vec3::ZERO,
+            Vec3::splat(16.0),
+            0,
+            0,
+            0,
+            0,
+            0,
+            3,
+            false,
+            true,
+        );
         let id = slots.alloc(val);
         let _ = slots.take_dirty();
 
@@ -1436,8 +1623,9 @@ mod tests {
             3,
             3,
             false,
+            ChunkCoord::new(0, 0, 0),
             Vec3::ZERO,
-            1.0,
+            Vec3::splat(16.0),
             0,
             true,
         );
@@ -1453,8 +1641,9 @@ mod tests {
             4,
             3,
             true,
+            ChunkCoord::new(0, 0, 0),
             Vec3::ZERO,
-            1.0,
+            Vec3::splat(16.0),
             0,
             true,
         );
@@ -1471,8 +1660,9 @@ mod tests {
         let mut initial_dirty = Vec::with_capacity(INITIAL_SLOT_CAPACITY);
         for i in 0..INITIAL_SLOT_CAPACITY {
             let s = TerrainSlotGpu::new_active(
-                Vec3::new(i as f32, 0.0, -(i as f32)),
-                1.0,
+                ChunkCoord::new(i as i64, 0, -(i as i64)),
+                Vec3::ZERO,
+                Vec3::splat(16.0),
                 0,
                 0,
                 0,
@@ -1493,8 +1683,9 @@ mod tests {
                 (
                     i as u32,
                     TerrainSlotGpu::new_active(
-                        Vec3::new(9000.0 + i as f32, 1.0, -2.0),
-                        2.0,
+                        ChunkCoord::new(9000 + i as i64, 1, -2),
+                        Vec3::new(-0.5, 0.0, -0.5),
+                        Vec3::new(16.5, 16.0, 16.5),
                         1,
                         1,
                         1,
@@ -1521,21 +1712,30 @@ mod tests {
             } else {
                 extra_dirty[i - INITIAL_SLOT_CAPACITY].1
             };
-            let tx = f32::from_le_bytes(encoded[off..off + 4].try_into().unwrap());
-            let ty = f32::from_le_bytes(encoded[off + 4..off + 8].try_into().unwrap());
-            let tz = f32::from_le_bytes(encoded[off + 8..off + 12].try_into().unwrap());
-            let scale = f32::from_le_bytes(encoded[off + 12..off + 16].try_into().unwrap());
-            let pool_ids = u32::from_le_bytes(encoded[off + 16..off + 20].try_into().unwrap());
-            let first_v = u32::from_le_bytes(encoded[off + 20..off + 24].try_into().unwrap());
-            let first_i = u32::from_le_bytes(encoded[off + 24..off + 28].try_into().unwrap());
-            let idx_cnt = u32::from_le_bytes(encoded[off + 28..off + 32].try_into().unwrap());
-            let flags = u32::from_le_bytes(encoded[off + 32..off + 36].try_into().unwrap());
-            let lod = u32::from_le_bytes(encoded[off + 36..off + 40].try_into().unwrap());
+            let lo_x = u32::from_le_bytes(encoded[off..off + 4].try_into().unwrap());
+            let lo_y = u32::from_le_bytes(encoded[off + 4..off + 8].try_into().unwrap());
+            let lo_z = u32::from_le_bytes(encoded[off + 8..off + 12].try_into().unwrap());
+            let hi_x = i32::from_le_bytes(encoded[off + 16..off + 20].try_into().unwrap());
+            let hi_y = i32::from_le_bytes(encoded[off + 20..off + 24].try_into().unwrap());
+            let hi_z = i32::from_le_bytes(encoded[off + 24..off + 28].try_into().unwrap());
+            let scale = f32::from_le_bytes(encoded[off + 44..off + 48].try_into().unwrap());
+            let pool_ids = u32::from_le_bytes(encoded[off + 64..off + 68].try_into().unwrap());
+            let first_v = u32::from_le_bytes(encoded[off + 68..off + 72].try_into().unwrap());
+            let first_i = u32::from_le_bytes(encoded[off + 72..off + 76].try_into().unwrap());
+            let idx_cnt = u32::from_le_bytes(encoded[off + 76..off + 80].try_into().unwrap());
+            let flags = u32::from_le_bytes(encoded[off + 80..off + 84].try_into().unwrap());
+            let lod = u32::from_le_bytes(encoded[off + 84..off + 88].try_into().unwrap());
             assert_eq!(
-                Vec4::new(tx, ty, tz, scale),
-                expected.translation_scale,
+                UVec4::new(lo_x, lo_y, lo_z, 0),
+                expected.chunk_l0_lo,
                 "slot {i}"
             );
+            assert_eq!(
+                IVec4::new(hi_x, hi_y, hi_z, 0),
+                expected.chunk_l0_hi,
+                "slot {i}"
+            );
+            assert_eq!(scale, expected.scale(), "slot {i}");
             assert_eq!(pool_ids, expected.pool_ids, "slot {i}");
             assert_eq!(first_v, expected.first_vertex, "slot {i}");
             assert_eq!(first_i, expected.first_index, "slot {i}");
@@ -1554,8 +1754,9 @@ mod tests {
             4,
             8,
             false,
+            ChunkCoord::new(0, 0, 0),
             Vec3::ZERO,
-            1.0,
+            Vec3::splat(16.0),
             0,
             true,
         );
@@ -1578,8 +1779,9 @@ mod tests {
             2,
             4,
             false,
-            Vec3::Y,
-            1.0,
+            ChunkCoord::new(0, 1, 0),
+            Vec3::ZERO,
+            Vec3::splat(16.0),
             0,
             true,
         );
@@ -1597,25 +1799,28 @@ mod tests {
             4,
             3,
             false,
+            ChunkCoord::new(0, 0, 0),
             Vec3::ZERO,
-            1.0,
+            Vec3::splat(16.0),
             0,
             true,
         );
-        bridge.record_rebase_shift(Vec3::new(16.0, 0.0, 0.0));
+        bridge.record_rebase(ChunkCoord::new(1, 0, 0), Vec3::new(16.0, 0.0, 0.0));
         bridge.free_chunk(s0, a0);
 
-        // ExtractSchedule 提取帧 N 快照：单块释放计数必须为 1（不按顶点/索引/槽位计 3 次）。
+        // ExtractSchedule 提取帧 N 快照：单块新增与释放计数均应严格为 1（不跨帧累加）。
         let delta_n = bridge.drain_frame_delta();
+        assert_eq!(delta_n.anchor, ChunkCoord::new(1, 0, 0));
         assert_eq!(delta_n.rebase_shift, Vec3::new(16.0, 0.0, 0.0));
         assert!(!delta_n.clear_requested);
+        assert_eq!(delta_n.added_chunks_this_frame, 1);
         assert_eq!(delta_n.freed_chunks_this_frame, 1);
         assert_eq!(delta_n.stats.active_slots, 0);
         assert_eq!(delta_n.vertex_writes.len(), 1);
 
         // 模拟主世界 N+1 帧与渲染世界 N 帧并发执行 rebase + clear_all + 新上传：
         // 已提取的 delta_n 必须完全不受污染。
-        bridge.record_rebase_shift(Vec3::new(-32.0, 0.0, 0.0));
+        bridge.record_rebase(ChunkCoord::new(-1, 0, 0), Vec3::new(-32.0, 0.0, 0.0));
         bridge.clear_all();
         let (_, _, _) = bridge.upload_chunk(
             vec![3_u8; 32],
@@ -1623,23 +1828,32 @@ mod tests {
             2,
             3,
             false,
-            Vec3::Y,
-            1.0,
+            ChunkCoord::new(0, 1, 0),
+            Vec3::ZERO,
+            Vec3::splat(16.0),
             0,
             true,
         );
 
         assert_eq!(delta_n.rebase_shift, Vec3::new(16.0, 0.0, 0.0));
         assert!(!delta_n.clear_requested);
+        assert_eq!(delta_n.added_chunks_this_frame, 1);
         assert_eq!(delta_n.freed_chunks_this_frame, 1);
         assert_eq!(delta_n.stats.active_slots, 0);
 
         // N+1 帧提取必须拿到清场标记、新上传且不重复计入 N 帧的释放。
         let delta_n1 = bridge.drain_frame_delta();
         assert!(delta_n1.clear_requested);
+        assert_eq!(delta_n1.added_chunks_this_frame, 1);
         assert_eq!(delta_n1.freed_chunks_this_frame, 0);
         assert_eq!(delta_n1.stats.active_slots, 1);
         assert_eq!(delta_n1.vertex_writes.len(), 1);
+
+        // 稳态空帧：新增与释放计数均必须归零（严禁把存量槽位数当成每帧新增）。
+        let delta_n2 = bridge.drain_frame_delta();
+        assert_eq!(delta_n2.added_chunks_this_frame, 0);
+        assert_eq!(delta_n2.freed_chunks_this_frame, 0);
+        assert_eq!(delta_n2.stats.active_slots, 1);
     }
 
     #[test]
@@ -1656,8 +1870,9 @@ mod tests {
                 1,
                 3,
                 false,
-                Vec3::new(i as f32, 0.0, 0.0),
-                1.0,
+                ChunkCoord::new(i as i64, 0, 0),
+                Vec3::ZERO,
+                Vec3::splat(16.0),
                 0,
                 true,
             );

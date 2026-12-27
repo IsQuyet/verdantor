@@ -38,7 +38,7 @@ use renderer::material::{
     BasePbrAtlasSlots, SharedTerrainMaterial, TerrainGlobals, TerrainMaterial,
     refresh_terrain_material,
 };
-use renderer::world_sync::{SharedRenderTelemetry, StreamerHost, TerrainChunk, WorldSyncState};
+use renderer::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
 
 const WORLDS_PER_PAGE: usize = 5;
 const MAX_SEED_INPUT_CHARS: usize = 48;
@@ -776,7 +776,6 @@ fn spawn_title_button(
 
 #[derive(SystemParam)]
 struct WorldLifecycleParams<'w, 's> {
-    commands: Commands<'w, 's>,
     base_registry: Res<'w, BaseContentRegistry>,
     atlas_slots: Option<Res<'w, BasePbrAtlasSlots>>,
     data_paths: Res<'w, LocalDataPaths>,
@@ -794,7 +793,6 @@ struct WorldLifecycleParams<'w, 's> {
     arena: Res<'w, renderer::arena::SharedTerrainArena>,
     streamer_host: NonSendMut<'w, StreamerHost>,
     fly_cam: Query<'w, 's, &'static mut Transform, With<FlyCamera>>,
-    terrain_entities: Query<'w, 's, Entity, With<TerrainChunk>>,
     primary: Query<'w, 's, &'static mut Window, With<PrimaryWindow>>,
 }
 
@@ -1420,11 +1418,7 @@ fn release_active_world(lifecycle: &mut WorldLifecycleParams) {
 fn teardown_session_state(lifecycle: &mut WorldLifecycleParams) {
     lifecycle.inventory.reset();
 
-    lifecycle.sync.clear_all(
-        &mut lifecycle.commands,
-        &lifecycle.arena,
-        &lifecycle.terrain_entities,
-    );
+    lifecycle.sync.clear_all(&lifecycle.arena);
     if let Some(lv) = lifecycle.light_volume.as_deref_mut() {
         lv.reset_for_world_change();
     }
@@ -2074,9 +2068,9 @@ mod tests {
             assert!(world.non_send::<StreamerHost>().streamer.is_none());
             assert_eq!(
                 world
-                    .query_filtered::<Entity, With<TerrainChunk>>()
-                    .iter(world)
-                    .count(),
+                    .resource::<renderer::arena::SharedTerrainArena>()
+                    .stats_snapshot()
+                    .active_slots,
                 0
             );
             assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
@@ -2373,9 +2367,9 @@ mod tests {
             assert!(world.non_send::<StreamerHost>().streamer.is_none());
             assert_eq!(
                 world
-                    .query_filtered::<Entity, With<TerrainChunk>>()
-                    .iter(world)
-                    .count(),
+                    .resource::<renderer::arena::SharedTerrainArena>()
+                    .stats_snapshot()
+                    .active_slots,
                 0
             );
             assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
@@ -2721,10 +2715,9 @@ mod tests {
         let b_lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
 
         let terrain_count_before = app
-            .world_mut()
-            .query_filtered::<Entity, With<TerrainChunk>>()
-            .iter(app.world())
-            .count();
+            .world()
+            .resource::<WorldSyncState>()
+            .visible_mesh_count();
         assert!(terrain_count_before > 0);
 
         press_key(&mut app, KeyCode::Escape);
@@ -2753,10 +2746,7 @@ mod tests {
             assert_eq!(menu.page, UiPage::PauseMain);
             assert!(world.non_send::<StreamerHost>().streamer.is_some());
             assert_eq!(
-                world
-                    .query_filtered::<Entity, With<TerrainChunk>>()
-                    .iter(world)
-                    .count(),
+                world.resource::<WorldSyncState>().visible_mesh_count(),
                 terrain_count_before
             );
             assert_eq!(
@@ -2847,9 +2837,9 @@ mod tests {
             assert!(world.non_send::<StreamerHost>().streamer.is_none());
             assert_eq!(
                 world
-                    .query_filtered::<Entity, With<TerrainChunk>>()
-                    .iter(world)
-                    .count(),
+                    .resource::<renderer::arena::SharedTerrainArena>()
+                    .stats_snapshot()
+                    .active_slots,
                 0
             );
             assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
@@ -2937,9 +2927,9 @@ mod tests {
             assert!(world.non_send::<StreamerHost>().streamer.is_none());
             assert_eq!(
                 world
-                    .query_filtered::<Entity, With<TerrainChunk>>()
-                    .iter(world)
-                    .count(),
+                    .resource::<renderer::arena::SharedTerrainArena>()
+                    .stats_snapshot()
+                    .active_slots,
                 0
             );
             assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
@@ -3015,10 +3005,9 @@ mod tests {
         let b_cc = ChunkCoord::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
         let b_lp = LocalPos::from_world_voxel(edited_vox[0], edited_vox[1], edited_vox[2]);
         let terrain_count_before = app
-            .world_mut()
-            .query_filtered::<Entity, With<TerrainChunk>>()
-            .iter(app.world())
-            .count();
+            .world()
+            .resource::<WorldSyncState>()
+            .visible_mesh_count();
         assert!(terrain_count_before > 0);
 
         press_key(&mut app, KeyCode::Escape);
@@ -3042,10 +3031,7 @@ mod tests {
             assert!(world.non_send::<StreamerHost>().streamer.is_some());
             assert!(!world.resource::<PersistExitGuard>().is_flushed());
             assert_eq!(
-                world
-                    .query_filtered::<Entity, With<TerrainChunk>>()
-                    .iter(world)
-                    .count(),
+                world.resource::<WorldSyncState>().visible_mesh_count(),
                 terrain_count_before
             );
             assert_eq!(

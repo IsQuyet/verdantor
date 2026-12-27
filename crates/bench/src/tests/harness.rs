@@ -478,13 +478,8 @@ pub(super) fn seed_mock_probe_coverage(
         .update_published_metrics(|m| m.gpu_ready_meshes = visible);
 }
 
-/// 驱动真实 `WorldStreamer` 在无头单测中同步完成视图更新与真实 ECS 网格实体安装（无 GPU 渲染线程时）。
-#[expect(
-    clippy::too_many_arguments,
-    reason = "无头单测同步驱动真实 WorldStreamer 与 Bevy ECS 网格实体安装"
-)]
+/// 驱动真实 `WorldStreamer` 在无头单测中同步完成视图更新与 Arena 网格安装（无 GPU 渲染线程时）。
 fn drive_real_streamer_sync_test(
-    mut commands: Commands,
     arena: Res<SharedTerrainArena>,
     cam_state: Res<CameraState>,
     view_config: Res<ViewConfig>,
@@ -524,12 +519,7 @@ fn drive_real_streamer_sync_test(
             }
         }
         if !ready.is_empty() {
-            sync.install_meshes_immediately_for_test(
-                &ready,
-                &mut commands,
-                &arena,
-                cam_state.anchor,
-            );
+            sync.install_meshes_immediately_for_test(&ready, &arena);
         }
         sync.last_focus = Some(focus);
     }

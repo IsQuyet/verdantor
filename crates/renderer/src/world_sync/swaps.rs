@@ -2,13 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bevy::prelude::{Commands, Visibility};
 use mesher::SurfaceGeometry;
-use voxel::ChunkCoord;
 use world::{LodCoord, MAX_LOD_LEVEL, MeshSwapBatch};
 
 use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
-use crate::arena_render::TerrainChunkDraw;
 
 use super::WorldSyncState;
 use super::gpu_cache::{GpuMeshLru, PendingInstallItem};
@@ -31,7 +28,11 @@ pub(super) struct PendingSwapBatch {
 }
 
 impl WorldSyncState {
-    pub(super) fn apply_swap_batch(&mut self, batch: MeshSwapBatch) {
+    pub(super) fn apply_swap_batch(
+        &mut self,
+        batch: MeshSwapBatch,
+        arena: Option<&SharedTerrainArena>,
+    ) {
         let profiling = self.detailed_profiling;
         if profiling {
             self.frame_profile_accum.swap_batches_received = self
@@ -57,10 +58,10 @@ impl WorldSyncState {
             if let Some(SwapInstallSlot::Packing) = merged.installs.remove(&coord) {
                 merged.remaining_packs -= 1;
             }
-            self.cancel_pending_pack(coord);
+            self.cancel_pending_pack(coord, arena);
 
             if geometry.is_empty() {
-                self.evict_gpu_lru_to_despawn(coord);
+                self.evict_gpu_lru_to_despawn(coord, arena);
                 merged.installs.insert(coord, SwapInstallSlot::Empty);
             } else {
                 let mut evicted = Vec::new();
@@ -78,11 +79,11 @@ impl WorldSyncState {
                         .gpu_lru_evicted
                         .saturating_add(evicted.len() as u32);
                 }
-                for (ev_coord, old) in evicted {
-                    self.push_raw_pending_despawn(ev_coord, old);
+                for (_, old) in evicted {
+                    self.free_retired_chunk(arena, old);
                 }
                 if let Some(chunk) = hit {
-                    self.insert_pending_install(coord, PendingInstallItem::Restored(chunk));
+                    self.insert_pending_install(coord, PendingInstallItem::Restored(chunk), arena);
                     merged.installs.insert(coord, SwapInstallSlot::Ready);
                 } else {
                     self.insert_pending_pack(coord, geometry);
@@ -105,7 +106,7 @@ impl WorldSyncState {
             {
                 merged.remaining_packs -= 1;
             }
-            self.cancel_pending_pack(coord);
+            self.cancel_pending_pack(coord, arena);
             if self.installed.contains_key(&coord) {
                 if profiling {
                     self.frame_profile_accum.logical_unloads_installed = self
@@ -120,7 +121,7 @@ impl WorldSyncState {
         if merged.installs.is_empty() {
             for u in merged.unloads {
                 if let Some(chunk) = self.installed.remove(&u) {
-                    self.retire_to_cache_or_despawn(u, chunk);
+                    self.retire_to_cache_or_despawn(u, chunk, arena);
                 }
             }
         } else {
@@ -305,9 +306,7 @@ impl WorldSyncState {
     pub(super) fn commit_swap_batch(
         &mut self,
         swap_id: u64,
-        commands: &mut Commands,
         arena: &SharedTerrainArena,
-        anchor: ChunkCoord,
     ) -> (usize, usize) {
         let Some(batch) = self.take_swap_batch(swap_id) else {
             return (0, 0);
@@ -326,12 +325,12 @@ impl WorldSyncState {
                 SwapInstallSlot::Ready => {
                     if let Some(pending) = self.remove_pending_install(coord) {
                         installed_bytes += pending.upload_bytes();
-                        self.install_pending_item(commands, arena, anchor, coord, pending);
+                        self.install_pending_item(arena, coord, pending);
                         installed_count += 1;
                     }
                 }
                 SwapInstallSlot::Empty => {
-                    self.despawn_live_immediately(commands, arena, coord);
+                    self.retire_live_immediately(arena, coord);
                 }
                 SwapInstallSlot::Packing => {}
             }
@@ -343,25 +342,11 @@ impl WorldSyncState {
                     let hide_t0 = profiling.then(Instant::now);
                     old.slot_gpu.flags &= !TerrainSlotGpu::FLAG_ACTIVE;
                     arena.with_bridge(|b| b.update_slot(old.slot_id, old.slot_gpu));
-                    commands.entity(old.entity).insert((
-                        Visibility::Hidden,
-                        TerrainChunkDraw::from_alloc(
-                            old.slot_id,
-                            old.alloc,
-                            old.casts_shadow,
-                            false,
-                            old.slot_gpu.translation_scale.truncate(),
-                            old.slot_gpu.translation_scale.w,
-                            old.aabb,
-                        ),
-                    ));
                     if let Some(t0) = hide_t0 {
                         self.frame_profile_accum.hide_cmd_ns = self
                             .frame_profile_accum
                             .hide_cmd_ns
                             .saturating_add(t0.elapsed().as_nanos() as u64);
-                        self.frame_profile_accum.entities_hidden =
-                            self.frame_profile_accum.entities_hidden.saturating_add(1);
                     }
                     let mut evicted = Vec::new();
                     let lru_t0 = profiling.then(Instant::now);
@@ -378,11 +363,11 @@ impl WorldSyncState {
                             .gpu_lru_evicted
                             .saturating_add(evicted.len() as u32);
                     }
-                    for (ev_coord, ev) in evicted {
-                        self.push_raw_pending_despawn(ev_coord, ev);
+                    for (_, ev) in evicted {
+                        self.free_retired_chunk(Some(arena), ev);
                     }
                 } else {
-                    self.despawn_chunk_immediately(commands, arena, u, old);
+                    self.retire_installed_immediately(arena, u, old);
                 }
             }
         }
