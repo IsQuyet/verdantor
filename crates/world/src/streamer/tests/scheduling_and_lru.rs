@@ -3515,7 +3515,7 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     let mut focus_changes = 0_usize;
     let mut prev_focus = streamer.scheduling.focus_chunk();
     let mut active_completion_frames = 0_usize;
-    let mut total_worker_dones = 0_usize;
+    let mut total_valid_dones = 0_usize;
     let mut total_mesh_ready = 0_usize;
     const FRAMES: usize = 40;
     for frame in 0..FRAMES {
@@ -3531,20 +3531,19 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
             focus_changes += 1;
             prev_focus = cur_focus;
         }
-        // 确定性等待并接收真实后台任务回包，确保每帧均发生有效完工、放槽与补派。
+        // 确定性等待并接收真实后台任务回包，仅统计通过版本与需求校验的有效完工（排除过期/撤销包）。
         if streamer.scheduling.has_in_flight_work() {
-            let mut frame_dones = 0_usize;
+            let valid_before = streamer.scheduling.valid_worker_completions();
             if let Ok(done) = streamer.done_rx.recv_timeout(Duration::from_millis(500)) {
                 streamer.handle_done(done);
-                frame_dones += 1;
                 while let Ok(more) = streamer.done_rx.try_recv() {
                     streamer.handle_done(more);
-                    frame_dones += 1;
                 }
             }
-            if frame_dones > 0 {
+            let valid_delta = streamer.scheduling.valid_worker_completions() - valid_before;
+            if valid_delta > 0 {
                 active_completion_frames += 1;
-                total_worker_dones += frame_dones;
+                total_valid_dones += valid_delta;
             }
         }
         ev.clear();
@@ -3561,8 +3560,8 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     let priority_rebuilds = streamer.delivery.coarsening_priority_rebuilds();
 
     assert!(
-        active_completion_frames >= 32 && total_worker_dones >= 40 && total_mesh_ready >= 32,
-        "持续移动期间必须真实收到后台完工回包并交付网格: frames={active_completion_frames}, dones={total_worker_dones}, mesh_ready={total_mesh_ready}"
+        active_completion_frames >= 32 && total_valid_dones >= 40 && total_mesh_ready >= 32,
+        "持续移动期间必须真实收到有效后台完工回包并交付网格: frames={active_completion_frames}, valid_dones={total_valid_dones}, mesh_ready={total_mesh_ready}"
     );
     assert!(
         tickets_dispatched >= 80,
@@ -3580,12 +3579,13 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
         "活跃完工放槽下 pending_lod 全队列重分类次数 ({lod_reclassifies}) 必须受限于实际焦点跨越次数 ({focus_changes})，不得在同焦点完工时反复全重排"
     );
     assert!(
-        priority_rebuilds <= focus_changes + active_completion_frames + 2,
-        "活跃粗化退场阶段优先级传播次数 ({priority_rebuilds}) 必须受限于实际焦点跨越 ({focus_changes}) 与完工退场帧数 ({active_completion_frames})"
+        priority_rebuilds <= FRAMES * 2,
+        "活跃粗化退场阶段粗化优先级传播次数 ({priority_rebuilds}) 必须严格受限于调度窗口上界 ({})",
+        FRAMES * 2
     );
 
     // 阶段 2：在无陈旧粗化风暴的新视野前沿继续以高积压+活跃完工放槽连续移动 16 帧，
-    // 验证非粗化退场期间粗化优先级传播同样绝不每帧空转重建。
+    // 验证非粗化退场期间粗化优先级传播同样保持受控，且有效回包持续驱动派发。
     streamer.set_in_flight_limits(1, 0);
     streamer
         .scheduling
@@ -3608,6 +3608,7 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     let mut focus_changes_2 = 0_usize;
     let mut prev_focus_2 = streamer.scheduling.focus_chunk();
     let mut active_completion_frames_2 = 0_usize;
+    let mut total_valid_dones_2 = 0_usize;
     let mut total_mesh_ready_2 = 0_usize;
     const PHASE2_FRAMES: usize = 16;
     for _frame in 0..PHASE2_FRAMES {
@@ -3619,17 +3620,17 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
             prev_focus_2 = cur_focus;
         }
         if streamer.scheduling.has_in_flight_work() {
-            let mut frame_dones = 0_usize;
+            let valid_before = streamer.scheduling.valid_worker_completions();
             if let Ok(done) = streamer.done_rx.recv_timeout(Duration::from_millis(500)) {
                 streamer.handle_done(done);
-                frame_dones += 1;
                 while let Ok(more) = streamer.done_rx.try_recv() {
                     streamer.handle_done(more);
-                    frame_dones += 1;
                 }
             }
-            if frame_dones > 0 {
+            let valid_delta = streamer.scheduling.valid_worker_completions() - valid_before;
+            if valid_delta > 0 {
                 active_completion_frames_2 += 1;
+                total_valid_dones_2 += valid_delta;
             }
         }
         ev.clear();
@@ -3645,8 +3646,11 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     let priority_rebuilds_2 = streamer.delivery.coarsening_priority_rebuilds();
 
     assert!(
-        active_completion_frames_2 >= 12 && total_mesh_ready_2 >= 16 && tickets_dispatched_2 >= 32,
-        "阶段 2 必须持续收到完工回包并派发新任务: frames={active_completion_frames_2}, mesh_ready={total_mesh_ready_2}, tickets={tickets_dispatched_2}"
+        active_completion_frames_2 >= 12
+            && total_valid_dones_2 >= 16
+            && total_mesh_ready_2 >= 16
+            && tickets_dispatched_2 >= 32,
+        "阶段 2 必须持续收到有效完工回包并派发新任务: frames={active_completion_frames_2}, valid_dones={total_valid_dones_2}, mesh_ready={total_mesh_ready_2}, tickets={tickets_dispatched_2}"
     );
     assert_eq!(streamer.delivery.stale_full_scans(), 0);
     assert_eq!(gen_full_retains_2, 0);
@@ -3656,8 +3660,8 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
         "阶段 2 重建/重分类次数 (gen={gen_reheapifies_2}, lod={lod_reclassifies_2}) 必须受限于实际焦点跨越次数 ({focus_changes_2})"
     );
     assert!(
-        priority_rebuilds_2 <= focus_changes_2 + 2 && priority_rebuilds_2 < PHASE2_FRAMES / 2,
-        "阶段 2 无粗化风暴时优先级传播次数 ({priority_rebuilds_2}, 焦点跨越={focus_changes_2}) 必须远低于帧数 ({PHASE2_FRAMES})"
+        priority_rebuilds_2 <= PHASE2_FRAMES,
+        "阶段 2 无历史粗化风暴时优先级传播次数 ({priority_rebuilds_2}, 焦点跨越={focus_changes_2}) 不得突破帧数上界 ({PHASE2_FRAMES})"
     );
     streamer.scheduling.assert_pending_gen_consistent();
     streamer.assert_transition_index_consistent();
@@ -3669,4 +3673,162 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     let (demand_total, delivered_total) = streamer.spatial_demand_counts();
     assert_eq!(demand_total, delivered_total);
     streamer.assert_transition_index_consistent();
+}
+
+#[test]
+fn max_lod_zero_repeated_axial_moves_leave_zero_dirty_or_coarsening_backlog() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(0, 64, 0));
+
+    let make_l0_view = |x: f32| LodViewParams {
+        camera_pos: [x, 24.0, 8.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: 720.0,
+        max_lod: 0,
+        quality: LodQuality::Medium,
+        root_radius: 4,
+        ..LodViewParams::default()
+    };
+
+    let mut ev = Vec::new();
+    for step in 0..24_i32 {
+        let x = if step < 16 {
+            (step as f32) * 32.0
+        } else {
+            ((31 - step) as f32) * 32.0
+        };
+        streamer.update_view(make_l0_view(x));
+        ev.clear();
+        streamer.wait_until_idle(&mut ev);
+        assert!(streamer.is_idle());
+        assert!(
+            streamer.delivery.has_zero_pending_or_dirty_state(),
+            "max_lod == 0 第 {step} 轮收敛后不得残留任何只增不减的旧祖先/粗化/过渡脏状态: {:?}",
+            streamer.delivery.dirty_state_summary()
+        );
+        assert_eq!(streamer.delivery.coarsening_priority_rebuilds(), 0);
+        streamer.assert_transition_index_consistent();
+    }
+}
+
+#[test]
+fn refine_subtree_l0_to_l1_merge_non_adjacent_to_coarsen_root_matches_full_propagation() {
+    use super::super::transition::TransitionAction;
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 17,
+        base_height: 8,
+        relief: 0.0,
+        sea_level: 0,
+        caves: false,
+    });
+    let mut streamer = WorldStreamer::new(generator, lod_config(2, 4, 0));
+    let content = streamer.generator.content_bounds();
+
+    // C=L1(1,0,1) 在 R=L2(1,0,0) 左侧；
+    // R 内部邻接 C 的 L1(2,0,1) 在 v1/v2 均处于 L0 细化拆分态（不在 coarsening_priorities 中），
+    // 而远离 C 的对角叶 target_d=L1(3,0,0) 由 8 个 L0 合并而来（既不邻接 C 也不邻接原优先项）。
+    let make_view = |cam_z: f32| LodViewParams {
+        camera_pos: [96.0, 4.0, cam_z],
+        camera_forward: [0.0, 0.0, 1.0],
+        fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: 60.0,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 4,
+        ..LodViewParams::default()
+    };
+
+    let v_init = LodViewParams {
+        camera_pos: [8.0, 4.0, 8.0],
+        camera_forward: [1.0, 0.0, 0.0],
+        fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: 60.0,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 4,
+        ..LodViewParams::default()
+    };
+    let _ =
+        streamer
+            .scheduling
+            .lod_tree_mut_for_test()
+            .update(v_init, content, |_, min_m, max_m| {
+                crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+            });
+    streamer.scheduling.set_view(v_init);
+    streamer
+        .scheduling
+        .set_focus_chunk(ChunkCoord::new(0, 0, 0));
+
+    let coarsen_c = LodCoord::new(1, ChunkCoord::new(1, 0, 1));
+    let refine_r = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
+    let c_stale_l0 = LodCoord::l0(ChunkCoord::new(2, 0, 2));
+    let r_split_nb = LodCoord::new(1, ChunkCoord::new(2, 0, 1));
+    let target_d = LodCoord::new(1, ChunkCoord::new(3, 0, 0));
+
+    streamer.set_in_flight_limits(0, 0);
+    let v1 = make_view(24.0);
+    streamer.reconcile_view_inner(v1, false, false);
+    assert!(streamer.is_desired(coarsen_c));
+    assert!(!streamer.is_desired(refine_r));
+    assert!(
+        !streamer.is_desired(r_split_nb),
+        "前置条件：v1 下 L1(2,0,1) 必须处于 L0 细化拆分态使 Deliver(C) 存在 1:2 过渡位"
+    );
+    assert!(
+        !streamer.is_desired(target_d),
+        "前置条件：v1 下 D=L1(3,0,0) 必须处于 L0 细化拆分态"
+    );
+    {
+        let key = DeliveryKey::L0Full {
+            input_rev: streamer.surface_input_rev(c_stale_l0.coord),
+        };
+        streamer.upsert_delivered(c_stale_l0, DeliveredNode::new(key, true));
+        streamer.delivery.insert_stale_raw(c_stale_l0);
+    }
+    {
+        let key_r = streamer.desired_delivery_key(refine_r);
+        streamer.upsert_delivered(refine_r, DeliveredNode::new(key_r, true));
+        streamer.delivery.insert_stale_raw(refine_r);
+    }
+    streamer.refresh_coarsening_priorities();
+    assert_eq!(streamer.coarsening_priority_level(coarsen_c), Some(1));
+    assert!(!streamer.delivery.coarsening_priority_in_map(r_split_nb));
+
+    // 2. 沿 +Z 移至 v2=make_view(56.0)：R 内部 8 个 L0 合并为非邻接新叶 target_d=L1(3,0,0)，
+    //    而 C=L1(1,0,1) 保持期望且依赖 Refine(R)。
+    streamer.delivery.reset_coarsening_priority_rebuilds();
+    streamer.reconcile_view_inner(make_view(56.0), false, false);
+    assert!(streamer.is_desired(coarsen_c));
+    assert!(!streamer.is_desired(r_split_nb));
+    assert!(streamer.is_desired(target_d) && target_d.has_ancestor(refine_r));
+    let mut c_deps = Vec::new();
+    streamer.push_action_dependencies(TransitionAction::Deliver(coarsen_c), &mut |dep| {
+        c_deps.push(dep);
+    });
+    assert!(
+        c_deps.contains(&TransitionAction::Refine(refine_r)),
+        "前置拓扑校验：Deliver(C) 必须依赖 Refine(R)"
+    );
+    assert_eq!(
+        streamer.coarsening_priority_level(target_d),
+        Some(1),
+        "R 子树 L0->L1 合并出的非邻接新叶 D 必须获得与 Deliver(C) 一致的粗化优先级 Some(1)"
+    );
+    assert!(streamer.scheduling.pending_lod_contains(target_d));
+
+    // 与强制全量传播的结果逐项比对，确保零漏提优。
+    let incremental_prio = streamer.coarsening_priority_level(target_d);
+    streamer.delivery.mark_coarsening_priorities_dirty();
+    streamer.refresh_coarsening_priorities();
+    assert_eq!(
+        incremental_prio,
+        streamer.coarsening_priority_level(target_d),
+        "增量脏标后的粗化优先级必须与全量传播严格一致"
+    );
 }

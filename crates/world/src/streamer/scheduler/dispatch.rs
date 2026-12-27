@@ -59,6 +59,8 @@ impl WorldStreamer {
                         .insert_supply_if_needed(coord, auth_data, is_clean);
                     self.wake_waiting_l0_meshes_for_data(coord);
                 }
+                #[cfg(test)]
+                self.scheduling.record_valid_worker_completion();
             }
             WorkerDone::Mesh {
                 coord,
@@ -103,6 +105,8 @@ impl WorldStreamer {
                 let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                 let stamp = L0GeometryStamp::new(current_rev);
                 self.install_complete_l0_slot(coord, &geom, stamp, need_visual, need_physics);
+                #[cfg(test)]
+                self.scheduling.record_valid_worker_completion();
                 if need_visual {
                     self.stage_node(
                         lod,
@@ -153,6 +157,8 @@ impl WorldStreamer {
                     }
                     return;
                 }
+                #[cfg(test)]
+                self.scheduling.record_valid_worker_completion();
                 self.stage_node(coord, key, geom);
             }
         }

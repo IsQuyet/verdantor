@@ -459,6 +459,8 @@ pub(super) struct ViewScheduler {
     pending_lod_reclassifies: usize,
     #[cfg(test)]
     pending_lod_full_retains: usize,
+    #[cfg(test)]
+    valid_worker_completions: usize,
 }
 
 impl ViewScheduler {
@@ -493,6 +495,8 @@ impl ViewScheduler {
             pending_lod_reclassifies: 0,
             #[cfg(test)]
             pending_lod_full_retains: 0,
+            #[cfg(test)]
+            valid_worker_completions: 0,
         }
     }
 
@@ -962,6 +966,16 @@ impl ViewScheduler {
         self.pending_lod.reclassify_single(lod, new_level);
     }
 
+    pub(super) fn reclassify_pending_lod_coarsen_entries(
+        &mut self,
+        mut new_level_fn: impl FnMut(LodCoord) -> Option<u8>,
+    ) {
+        for lod in self.pending_lod.coarsen_coords() {
+            let new_level = new_level_fn(lod);
+            self.pending_lod.reclassify_single(lod, new_level);
+        }
+    }
+
     #[inline]
     pub(super) fn clear_pending_lod_reclassify(&mut self, focus_chunk: ChunkCoord) {
         self.pending_lod_sorted_focus = Some(focus_chunk);
@@ -1344,6 +1358,19 @@ impl ViewScheduler {
         self.pending_gen_full_retains = 0;
         self.pending_lod_reclassifies = 0;
         self.pending_lod_full_retains = 0;
+        self.valid_worker_completions = 0;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn record_valid_worker_completion(&mut self) {
+        self.valid_worker_completions += 1;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn valid_worker_completions(&self) -> usize {
+        self.valid_worker_completions
     }
 
     #[cfg(test)]

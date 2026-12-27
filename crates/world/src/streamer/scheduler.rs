@@ -357,6 +357,10 @@ impl PendingLodQueue {
         self.sort_all();
     }
 
+    pub(super) fn coarsen_coords(&self) -> Vec<LodCoord> {
+        self.coarsen.iter().map(|entry| entry.lod).collect()
+    }
+
     pub(super) fn reclassify_single(&mut self, lod: LodCoord, new_level: Option<u8>) {
         let Some(&(is_coarsen, idx)) = self.pos.get(&lod) else {
             return;
@@ -647,11 +651,11 @@ impl WorldStreamer {
         if self.delivery.stale_ancestor_counts_is_empty() {
             let scheduling = &self.scheduling;
             let mut changed_lods = Vec::new();
-            self.delivery.clear_coarsening_priorities_collecting(
+            let had_ancestor_flip = self.delivery.clear_coarsening_priorities_collecting(
                 |lod| scheduling.pending_lod_contains(lod),
                 &mut changed_lods,
             );
-            self.apply_coarsening_priority_updates(&changed_lods);
+            self.apply_coarsening_priority_updates(&changed_lods, had_ancestor_flip);
             return;
         }
         let mut best_act: crate::lod_tree::FastHashMap<TransitionAction, u8> =
@@ -721,16 +725,20 @@ impl WorldStreamer {
         }
         let scheduling = &self.scheduling;
         let mut changed_lods = Vec::new();
-        self.delivery.replace_coarsening_priorities_collecting(
+        let had_ancestor_flip = self.delivery.replace_coarsening_priorities_collecting(
             priorities,
             |lod| scheduling.pending_lod_contains(lod),
             &mut changed_lods,
         );
-        self.apply_coarsening_priority_updates(&changed_lods);
+        self.apply_coarsening_priority_updates(&changed_lods, had_ancestor_flip);
     }
 
-    fn apply_coarsening_priority_updates(&mut self, changed_lods: &[LodCoord]) {
-        if changed_lods.is_empty() {
+    fn apply_coarsening_priority_updates(
+        &mut self,
+        changed_lods: &[LodCoord],
+        had_ancestor_flip: bool,
+    ) {
+        if changed_lods.is_empty() && !had_ancestor_flip {
             return;
         }
         let focus = self.scheduling.focus_chunk();
@@ -741,6 +749,13 @@ impl WorldStreamer {
             let new_level = self.delivery.coarsening_priority_level(lod);
             self.scheduling
                 .reclassify_pending_lod_single(lod, new_level);
+        }
+        if had_ancestor_flip {
+            let delivery = &self.delivery;
+            self.scheduling
+                .reclassify_pending_lod_coarsen_entries(|lod| {
+                    delivery.coarsening_priority_level(lod)
+                });
         }
     }
 
