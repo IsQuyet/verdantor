@@ -462,12 +462,8 @@ fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_
     };
     assert!(expected_bytes > 76);
 
-    // 模拟真实 Draw Table：无 MDI 回退时主通道执行 5 次真实 draw_indexed，阴影 12 次。
-    let draw_table = crate::arena_render::TerrainViewDrawTable {
-        main_opaque_calls: 5,
-        shadow_calls: 12,
-        ..default()
-    };
+    // 模拟真实 Draw Table：先处于管线未就绪被 Skip（执行计数为 0），验证不得误报正地形批次数。
+    let draw_table = crate::arena_render::TerrainViewDrawTable::default();
 
     let telemetry = Arc::new(RenderTelemetry::default());
     telemetry.set_bench_inventory_active(true);
@@ -584,11 +580,27 @@ fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_
     mark_render_cpu_start_for_test(&mut render_world);
     sched.run(&mut render_world);
 
+    // 1. 管线未就绪被 Skip 时：地形绘制计数必须为 0，仅保留非地形 NonMesh (1)。
+    let skip_snap = telemetry.snapshot();
+    assert_eq!(skip_snap.gpu_ready_meshes, 1);
+    assert_eq!(skip_snap.gpu_geom_bytes, 76);
+    assert_eq!(skip_snap.main_opaque_batches, 1);
+    assert_eq!(skip_snap.shadow_batches, 0);
+
+    // 2. 实际发射绘制命令后记账（无 MDI 回退：主通道 5 次 / 阴影 12 次）。
+    {
+        let table = render_world.resource::<crate::arena_render::TerrainViewDrawTable>();
+        table.record_executed_batch(crate::arena_render::TERRAIN_PASS_OPAQUE, 5);
+        table.record_executed_batch(crate::arena_render::TERRAIN_PASS_SHADOW, 12);
+    }
+    mark_render_cpu_start_for_test(&mut render_world);
+    sched.run(&mut render_world);
+
     let snap = telemetry.snapshot();
     // 必须上报已上传 GPU 的真实水位（1 块 / 76 B），而非主世界提前入队的 2 块。
     assert_eq!(snap.gpu_ready_meshes, 1);
     assert_eq!(snap.gpu_geom_bytes, 76);
-    // 真实批次数 = 地形 draw_table (5) + 非地形 NonMesh (1) = 6，地形代理项不得重复计入。
+    // 真实批次数 = 实际发射的地形绘制 (5) + 非地形 NonMesh (1) = 6，地形代理项不得重复计入。
     assert_eq!(snap.main_opaque_batches, 6);
     assert_eq!(snap.shadow_views, 4);
     assert_eq!(snap.shadow_batches, 12);
@@ -597,13 +609,13 @@ fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_
 
     let mut samples = [RenderCpuSample::default(); RENDER_CPU_RING_CAP];
     let n = telemetry.drain_render_timing_samples(&mut samples);
-    assert_eq!(n, 1);
-    assert_eq!(samples[0].displaced_keys, 0);
-    assert_eq!(samples[0].slab_count, 2);
-    assert_eq!(samples[0].slabs_bytes, 1024);
-    assert_eq!(samples[0].extracted_mesh_adds, 1);
-    assert_eq!(samples[0].extracted_mesh_removes, 3);
-    assert_eq!(samples[0].gpu_geom_bytes, Some(76));
+    assert_eq!(n, 2);
+    assert_eq!(samples[1].displaced_keys, 0);
+    assert_eq!(samples[1].slab_count, 2);
+    assert_eq!(samples[1].slabs_bytes, 1024);
+    assert_eq!(samples[1].extracted_mesh_adds, 1);
+    assert_eq!(samples[1].extracted_mesh_removes, 3);
+    assert_eq!(samples[1].gpu_geom_bytes, Some(76));
 }
 
 fn mark_render_cpu_start_for_test(world: &mut World) {

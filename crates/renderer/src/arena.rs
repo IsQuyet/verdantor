@@ -709,10 +709,43 @@ pub struct PendingBufferWrite {
     pub data: Vec<u8>,
 }
 
+/// 计算槽位表 GPU 缓冲的实际 2 次幂容量（`refresh_stats` 与 `ensure_slot_buffer` 共用单一权威来源）。
+#[inline]
+#[must_use]
+pub const fn slot_table_capacity(needed_slots: usize) -> usize {
+    let min_cap = if needed_slots > INITIAL_SLOT_CAPACITY {
+        needed_slots
+    } else {
+        INITIAL_SLOT_CAPACITY
+    };
+    min_cap.next_power_of_two()
+}
+
+/// 在 `ExtractSchedule` 同步窗口内从共享桥一次性提取的单帧不可变增量快照。
+///
+/// 渲染世界 `PrepareMeshes` 仅消费本资源而不触碰 `SharedTerrainArena` 互斥锁，
+/// 彻底避免流水线渲染下主世界 `N+1` 帧并发执行的 `rebase` / `clear_all` / 水位污染渲染帧 `N`。
+#[derive(Resource, Default, Debug)]
+pub struct ExtractedArenaDelta {
+    pub clear_requested: bool,
+    pub vertex_created: Vec<(u16, u64)>,
+    pub vertex_retired: Vec<u16>,
+    pub index_created: Vec<(u16, u64)>,
+    pub index_retired: Vec<u16>,
+    pub vertex_writes: Vec<PendingBufferWrite>,
+    pub index_writes: Vec<PendingBufferWrite>,
+    pub dirty_slots: Vec<(u32, TerrainSlotGpu)>,
+    pub needed_slots: usize,
+    pub rebase_shift: Vec3,
+    pub stats: ArenaStatsSnapshot,
+    /// 本帧主世界调用 `free_chunk` 释放的唯一区块数（不按顶点/索引/槽位重复计算，不跨帧累加）。
+    pub freed_chunks_this_frame: u32,
+}
+
 /// 主世界与渲染世界共享的 Arena 分配与增量上传桥接状态。
 ///
-/// 全部几何字节在主世界安装阶段写入 `vertex_writes` / `index_writes`，
-/// 在渲染世界 `PrepareResources` 一次性消费，零 `Assets<Mesh>` 拷贝、零 `MeshAllocator` Slab 搬迁。
+/// 全部几何字节与增量事件在主世界写入本桥，并在 `ExtractSchedule` 同步窗口一次性提取为
+/// [`ExtractedArenaDelta`] 供渲染世界 `PrepareMeshes` 消费，零 `Assets<Mesh>` 拷贝、零 `MeshAllocator` Slab 搬迁。
 #[derive(Debug)]
 pub struct TerrainArenaBridge {
     pub vertex_alloc: MegaPoolAllocator,
@@ -723,6 +756,8 @@ pub struct TerrainArenaBridge {
     pub index_writes: Vec<PendingBufferWrite>,
     /// 本帧累计的浮动原点重基准偏移（米），供 Prepass 还原上一帧世界坐标消除 TAA 拖影。
     pub pending_rebase_shift: Vec3,
+    /// 本帧累计调用 `free_chunk` 的唯一区块数（提取快照时清零）。
+    pub freed_chunks_this_frame: u32,
     pub clear_requested: bool,
     pub last_stats: ArenaStatsSnapshot,
 }
@@ -752,6 +787,7 @@ impl TerrainArenaBridge {
             vertex_writes: Vec::new(),
             index_writes: Vec::new(),
             pending_rebase_shift: Vec3::ZERO,
+            freed_chunks_this_frame: 0,
             clear_requested: false,
             last_stats: ArenaStatsSnapshot::default(),
         }
@@ -847,6 +883,7 @@ impl TerrainArenaBridge {
         );
         self.index_alloc
             .free_deferred(alloc.index, self.current_frame, FREE_RECLAIM_DELAY_FRAMES);
+        self.freed_chunks_this_frame = self.freed_chunks_this_frame.saturating_add(1);
         self.refresh_stats();
     }
 
@@ -856,10 +893,35 @@ impl TerrainArenaBridge {
         self.vertex_writes.clear();
         self.index_writes.clear();
         self.pending_rebase_shift = Vec3::ZERO;
+        self.freed_chunks_this_frame = 0;
         self.vertex_alloc.clear_all();
         self.index_alloc.clear_all();
         self.clear_requested = true;
         self.refresh_stats();
+    }
+
+    /// 在 `ExtractSchedule` 同步窗口一次性提取本帧增量与水位快照，再推进延迟回收队列。
+    pub fn drain_frame_delta(&mut self) -> ExtractedArenaDelta {
+        self.refresh_stats();
+        let (vertex_created, vertex_retired) = self.vertex_alloc.take_lifecycle_events();
+        let (index_created, index_retired) = self.index_alloc.take_lifecycle_events();
+        let delta = ExtractedArenaDelta {
+            clear_requested: std::mem::take(&mut self.clear_requested),
+            vertex_created,
+            vertex_retired,
+            index_created,
+            index_retired,
+            vertex_writes: std::mem::take(&mut self.vertex_writes),
+            index_writes: std::mem::take(&mut self.index_writes),
+            dirty_slots: self.slots.take_dirty(),
+            needed_slots: self.slots.high_water() as usize,
+            rebase_shift: std::mem::take(&mut self.pending_rebase_shift),
+            stats: self.last_stats,
+            freed_chunks_this_frame: std::mem::take(&mut self.freed_chunks_this_frame),
+        };
+        // 快照完成后再推进延迟回收：到期回收的空槽与空池将在下一帧提取周期同步至 GPU。
+        self.advance_frame_and_reclaim();
+        delta
     }
 
     /// 推进渲染帧序号并回收过期的延迟释放块与槽位 ID。
@@ -873,7 +935,7 @@ impl TerrainArenaBridge {
 
     pub fn refresh_stats(&mut self) {
         let slot_stride = TerrainSlotGpu::min_size().get();
-        let slot_cap = (self.slots.high_water() as usize).max(INITIAL_SLOT_CAPACITY) as u32;
+        let slot_cap = slot_table_capacity(self.slots.high_water() as usize) as u32;
         self.last_stats = ArenaStatsSnapshot {
             vertex: self.vertex_alloc.pool_stats(),
             index: self.index_alloc.pool_stats(),
@@ -997,7 +1059,7 @@ impl TerrainGpuPools {
     }
 
     fn ensure_slot_buffer(&mut self, device: &RenderDevice, needed_slots: usize) -> bool {
-        let target = needed_slots.max(INITIAL_SLOT_CAPACITY).next_power_of_two();
+        let target = slot_table_capacity(needed_slots);
         if self.slot_buffer.is_some() && target <= self.slot_capacity {
             return false;
         }
@@ -1014,27 +1076,18 @@ impl TerrainGpuPools {
         true
     }
 
-    /// 消费桥接队列中新建/销毁的物理池与局部增量写入。
-    pub fn sync_from_bridge(
+    /// 仅消费 `ExtractSchedule` 提取的本帧快照 [`ExtractedArenaDelta`]，避免并发访问主世界共享桥。
+    pub fn sync_from_delta(
         &mut self,
         device: &RenderDevice,
         queue: &RenderQueue,
-        bridge: &mut TerrainArenaBridge,
+        delta: &mut ExtractedArenaDelta,
     ) {
         let start = std::time::Instant::now();
-        if !self.limits_applied {
-            let limits = device.limits();
-            bridge.apply_hardware_limits(
-                limits.max_storage_buffer_binding_size,
-                limits.max_buffer_size,
-            );
-            self.limits_applied = true;
-        }
-
         self.ensure_frame_uniform_buffer(device);
 
-        if bridge.clear_requested {
-            bridge.clear_requested = false;
+        if delta.clear_requested {
+            delta.clear_requested = false;
             self.vertex_buffers.clear();
             self.index_buffers.clear();
             self.slot_buffer = None;
@@ -1043,17 +1096,14 @@ impl TerrainGpuPools {
             self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
         }
 
-        let (v_created, v_retired) = bridge.vertex_alloc.take_lifecycle_events();
-        let (i_created, i_retired) = bridge.index_alloc.take_lifecycle_events();
-
-        for pool_id in v_retired {
+        for pool_id in delta.vertex_retired.drain(..) {
             if let Some(slot) = self.vertex_buffers.get_mut(pool_id as usize)
                 && slot.take().is_some()
             {
                 self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
             }
         }
-        for pool_id in i_retired {
+        for pool_id in delta.index_retired.drain(..) {
             if let Some(slot) = self.index_buffers.get_mut(pool_id as usize)
                 && slot.take().is_some()
             {
@@ -1061,7 +1111,7 @@ impl TerrainGpuPools {
             }
         }
 
-        for (pool_id, capacity) in v_created {
+        for (pool_id, capacity) in delta.vertex_created.drain(..) {
             let idx = pool_id as usize;
             if self.vertex_buffers.len() <= idx {
                 self.vertex_buffers.resize_with(idx + 1, || None);
@@ -1074,7 +1124,7 @@ impl TerrainGpuPools {
             }));
             self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
         }
-        for (pool_id, capacity) in i_created {
+        for (pool_id, capacity) in delta.index_created.drain(..) {
             let idx = pool_id as usize;
             if self.index_buffers.len() <= idx {
                 self.index_buffers.resize_with(idx + 1, || None);
@@ -1088,10 +1138,8 @@ impl TerrainGpuPools {
             self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
         }
 
-        // 当 `free_chunk` 入队但尚未超过延迟帧数时，对应池仍留在 `pools` 中等待回收；
-        // 此处按当前存活的物理缓冲句柄执行增量写入。
         let mut uploaded = 0_u64;
-        for w in bridge.vertex_writes.drain(..) {
+        for w in delta.vertex_writes.drain(..) {
             if let Some(buf) = self
                 .vertex_buffers
                 .get(w.pool_id as usize)
@@ -1101,7 +1149,7 @@ impl TerrainGpuPools {
                 uploaded += w.data.len() as u64;
             }
         }
-        for w in bridge.index_writes.drain(..) {
+        for w in delta.index_writes.drain(..) {
             if let Some(buf) = self
                 .index_buffers
                 .get(w.pool_id as usize)
@@ -1112,7 +1160,7 @@ impl TerrainGpuPools {
             }
         }
 
-        let rebase_shift = std::mem::take(&mut bridge.pending_rebase_shift);
+        let rebase_shift = std::mem::take(&mut delta.rebase_shift);
         if self.last_frame_shift != Some(rebase_shift)
             && let Some(frame_buf) = self.frame_uniform_buffer.as_ref()
         {
@@ -1128,8 +1176,8 @@ impl TerrainGpuPools {
             self.last_frame_shift = Some(rebase_shift);
         }
 
-        let dirty_slots = bridge.slots.take_dirty();
-        let needed_slots = bridge.slots.high_water() as usize;
+        let dirty_slots = std::mem::take(&mut delta.dirty_slots);
+        let needed_slots = delta.needed_slots;
         if !dirty_slots.is_empty() || self.slot_buffer.is_none() {
             let live_len =
                 apply_dirty_slots_to_shadow(&mut self.slots_shadow, &dirty_slots, needed_slots);
@@ -1158,17 +1206,17 @@ impl TerrainGpuPools {
             }
         }
 
-        // 先记录已完成 GPU 上传的真实水位快照，再推进延迟回收队列。
-        let uploaded_stats = bridge.last_stats;
-        self.uploaded_active_slots = uploaded_stats.active_slots;
-        self.uploaded_geom_bytes = uploaded_stats.total_allocated_bytes();
-        self.uploaded_pool_count = uploaded_stats.total_pool_count();
-        self.uploaded_capacity_bytes = uploaded_stats.total_capacity_bytes();
-        self.uploaded_pending_frees = uploaded_stats.vertex.pending_free_count
-            + uploaded_stats.index.pending_free_count
-            + bridge.slots.pending_free_count() as u32;
+        // 记录对应本帧快照已完成 queue.write_buffer 提交的真实 GPU 水位与精确缓冲容量。
+        let slot_stride = TerrainSlotGpu::min_size().get();
+        let actual_slot_bytes = self.slot_capacity as u64 * slot_stride;
+        self.uploaded_active_slots = delta.stats.active_slots;
+        self.uploaded_geom_bytes = delta.stats.total_allocated_bytes();
+        self.uploaded_pool_count = delta.stats.total_pool_count();
+        self.uploaded_capacity_bytes = delta.stats.vertex.capacity_bytes
+            + delta.stats.index.capacity_bytes
+            + actual_slot_bytes;
+        self.uploaded_pending_frees = std::mem::take(&mut delta.freed_chunks_this_frame);
 
-        bridge.advance_frame_and_reclaim();
         self.last_upload_bytes = uploaded;
         self.last_upload_ns = start.elapsed().as_nanos() as u64;
     }
@@ -1538,5 +1586,84 @@ mod tests {
         assert_eq!(s_next, 0);
         assert_eq!(a_next.vertex.pool_id, 0);
         assert_eq!(a_next.vertex.offset, 0);
+    }
+
+    #[test]
+    fn drain_frame_delta_isolates_frame_n_from_concurrent_frame_n_plus_1_and_dedups_frees() {
+        let mut bridge = TerrainArenaBridge::new(1024, 4096);
+        let (s0, a0, _) = bridge.upload_chunk(
+            vec![1_u8; 64],
+            vec![2_u8; 8],
+            4,
+            3,
+            false,
+            Vec3::ZERO,
+            1.0,
+            0,
+            true,
+        );
+        bridge.record_rebase_shift(Vec3::new(16.0, 0.0, 0.0));
+        bridge.free_chunk(s0, a0);
+
+        // ExtractSchedule 提取帧 N 快照：单块释放计数必须为 1（不按顶点/索引/槽位计 3 次）。
+        let delta_n = bridge.drain_frame_delta();
+        assert_eq!(delta_n.rebase_shift, Vec3::new(16.0, 0.0, 0.0));
+        assert!(!delta_n.clear_requested);
+        assert_eq!(delta_n.freed_chunks_this_frame, 1);
+        assert_eq!(delta_n.stats.active_slots, 0);
+        assert_eq!(delta_n.vertex_writes.len(), 1);
+
+        // 模拟主世界 N+1 帧与渲染世界 N 帧并发执行 rebase + clear_all + 新上传：
+        // 已提取的 delta_n 必须完全不受污染。
+        bridge.record_rebase_shift(Vec3::new(-32.0, 0.0, 0.0));
+        bridge.clear_all();
+        let (_, _, _) = bridge.upload_chunk(
+            vec![3_u8; 32],
+            vec![4_u8; 8],
+            2,
+            3,
+            false,
+            Vec3::Y,
+            1.0,
+            0,
+            true,
+        );
+
+        assert_eq!(delta_n.rebase_shift, Vec3::new(16.0, 0.0, 0.0));
+        assert!(!delta_n.clear_requested);
+        assert_eq!(delta_n.freed_chunks_this_frame, 1);
+        assert_eq!(delta_n.stats.active_slots, 0);
+
+        // N+1 帧提取必须拿到清场标记、新上传且不重复计入 N 帧的释放。
+        let delta_n1 = bridge.drain_frame_delta();
+        assert!(delta_n1.clear_requested);
+        assert_eq!(delta_n1.freed_chunks_this_frame, 0);
+        assert_eq!(delta_n1.stats.active_slots, 1);
+        assert_eq!(delta_n1.vertex_writes.len(), 1);
+    }
+
+    #[test]
+    fn slot_table_capacity_matches_gpu_allocation_bytes_at_1025_slots() {
+        assert_eq!(slot_table_capacity(0), INITIAL_SLOT_CAPACITY);
+        assert_eq!(slot_table_capacity(INITIAL_SLOT_CAPACITY), 1024);
+        assert_eq!(slot_table_capacity(INITIAL_SLOT_CAPACITY + 1), 2048);
+
+        let mut bridge = TerrainArenaBridge::new(64 * 1024, 128 * 1024);
+        for i in 0..=INITIAL_SLOT_CAPACITY {
+            let _ = bridge.upload_chunk(
+                vec![0_u8; 16],
+                vec![0_u8; 8],
+                1,
+                3,
+                false,
+                Vec3::new(i as f32, 0.0, 0.0),
+                1.0,
+                0,
+                true,
+            );
+        }
+        let stride = TerrainSlotGpu::min_size().get();
+        assert_eq!(bridge.last_stats.slot_capacity, 2048);
+        assert_eq!(bridge.last_stats.slot_table_bytes, 2048 * stride);
     }
 }

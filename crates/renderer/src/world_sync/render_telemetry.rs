@@ -385,8 +385,7 @@ pub(crate) fn mark_mesh_alloc_end(
         timer.slabs_bytes = stats.total_capacity_bytes();
         timer.displaced_keys = 0;
         timer.extracted_mesh_adds = stats.active_slots;
-        timer.extracted_mesh_removes =
-            stats.vertex.pending_free_count + stats.index.pending_free_count;
+        timer.extracted_mesh_removes = stats.vertex.pending_free_count;
     }
 }
 
@@ -602,10 +601,14 @@ pub(super) fn collect_render_metrics(
     };
 
     let terrain_type_id = TypeId::of::<TerrainMaterial>();
-    let terrain_main_calls = draw_table.as_deref().map_or(0, |t| t.main_opaque_calls);
-    let terrain_shadow_calls = draw_table.as_deref().map_or(0, |t| t.shadow_calls);
+    let terrain_main_calls = draw_table
+        .as_deref()
+        .map_or(0, |t| t.executed_main_calls.load(Ordering::Relaxed));
+    let terrain_shadow_calls = draw_table
+        .as_deref()
+        .map_or(0, |t| t.executed_shadow_calls.load(Ordering::Relaxed));
 
-    // 真实绘制批次数：非地形常规批次 + 地形真实 GPU Draw Call（MDI 每桶 1 次 / 无 MDI 时为真实逐块次数）。
+    // 真实绘制批次数：非地形常规批次 + 绘制命令实际发射后的地形 GPU Draw Call（被 Skip 时严格计 0）。
     let main_opaque_batches = if let Some(opaque_phases) = phases.opaque_phases {
         let mut batches = terrain_main_calls;
         for phase in opaque_phases.values() {
@@ -625,7 +628,7 @@ pub(super) fn collect_render_metrics(
         }
         Some(batches)
     } else {
-        draw_table.as_deref().map(|t| t.main_opaque_calls)
+        draw_table.as_deref().map(|_| terrain_main_calls)
     };
 
     let main_opaque_bins = phases.indirect_buffers.and_then(|indirect| {

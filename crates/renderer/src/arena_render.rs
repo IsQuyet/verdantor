@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bevy::asset::{RenderAssetUsages, UntypedAssetId};
 use bevy::camera::Camera3d;
@@ -53,7 +54,8 @@ use bevy::render::view::{ExtractedView, RetainedViewEntity};
 use bevy::shader::ShaderDefVal;
 
 use crate::arena::{
-    GeometryAllocation, SharedTerrainArena, TerrainFrameUniform, TerrainGpuPools, TerrainSlotGpu,
+    ExtractedArenaDelta, GeometryAllocation, SharedTerrainArena, TerrainFrameUniform,
+    TerrainGpuPools, TerrainSlotGpu,
 };
 use crate::material::{
     SharedTerrainMaterial, TerrainMaterial, terrain_prepass_shader_handle, terrain_shader_handle,
@@ -318,16 +320,31 @@ impl TerrainIndirectState {
     }
 }
 
-/// 本帧全部视图裁剪后的间接绘制表与真实 GPU Draw Call 计数（供 `DrawTerrainArenaPool` 与遥测共用）。
+/// `DrawTerrainArenaPool` 通道标识：用于在真正发射绘制命令后分别原子记账。
+pub const TERRAIN_PASS_OPAQUE: u8 = 0;
+pub const TERRAIN_PASS_PREPASS: u8 = 1;
+pub const TERRAIN_PASS_SHADOW: u8 = 2;
+
+/// 判定设备是否同时支持无模拟 MDI 与间接绘制中的非零 `first_instance`（用于传递 `slot_id`）。
+#[inline]
+#[must_use]
+pub fn supports_arena_mdi(features: WgpuFeatures) -> bool {
+    features
+        .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT | WgpuFeatures::INDIRECT_FIRST_INSTANCE)
+}
+
+/// 本帧全部视图裁剪后的间接绘制表与真实绘制后原子计数器（供 `DrawTerrainArenaPool` 与遥测共用）。
 #[derive(Resource, Default)]
 pub struct TerrainViewDrawTable {
     pub by_view_batch: HashMap<(RetainedViewEntity, u32), TerrainIndirectBatch>,
     pub fallback_args: Vec<DrawIndexedIndirectArgs>,
     pub supports_mdi: bool,
-    pub main_opaque_calls: usize,
-    pub shadow_calls: usize,
-    pub main_culled_chunks: usize,
-    pub shadow_culled_chunks: usize,
+    /// 仅在 `Render` 阶段实际发射 GPU 绘制命令后递增（若被 `SetItemPipeline` / 绑定组跳过则保持为 0）。
+    pub executed_main_calls: AtomicUsize,
+    pub executed_shadow_calls: AtomicUsize,
+    pub executed_prepass_calls: AtomicUsize,
+    pub executed_main_chunks: AtomicUsize,
+    pub executed_shadow_chunks: AtomicUsize,
 }
 
 impl TerrainViewDrawTable {
@@ -335,18 +352,37 @@ impl TerrainViewDrawTable {
         self.by_view_batch.clear();
         self.fallback_args.clear();
         self.supports_mdi = supports_mdi;
-        self.main_opaque_calls = 0;
-        self.shadow_calls = 0;
-        self.main_culled_chunks = 0;
-        self.shadow_culled_chunks = 0;
+        self.executed_main_calls.store(0, Ordering::Relaxed);
+        self.executed_shadow_calls.store(0, Ordering::Relaxed);
+        self.executed_prepass_calls.store(0, Ordering::Relaxed);
+        self.executed_main_chunks.store(0, Ordering::Relaxed);
+        self.executed_shadow_chunks.store(0, Ordering::Relaxed);
     }
 
     #[inline]
-    fn record_calls(&self, batch: &TerrainIndirectBatch) -> usize {
-        if self.supports_mdi {
+    pub fn record_executed_batch(&self, pass_kind: u8, chunk_count: u32) {
+        let calls = if self.supports_mdi {
             1
         } else {
-            batch.draw_count as usize
+            chunk_count as usize
+        };
+        match pass_kind {
+            TERRAIN_PASS_OPAQUE => {
+                self.executed_main_calls.fetch_add(calls, Ordering::Relaxed);
+                self.executed_main_chunks
+                    .fetch_add(chunk_count as usize, Ordering::Relaxed);
+            }
+            TERRAIN_PASS_PREPASS => {
+                self.executed_prepass_calls
+                    .fetch_add(calls, Ordering::Relaxed);
+            }
+            TERRAIN_PASS_SHADOW => {
+                self.executed_shadow_calls
+                    .fetch_add(calls, Ordering::Relaxed);
+                self.executed_shadow_chunks
+                    .fetch_add(chunk_count as usize, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 }
@@ -445,20 +481,26 @@ pub fn extract_terrain_draws(
     }
 }
 
-/// 在 `RenderSystems::PrepareMeshes`（严格早于 `QueueMeshes`）将增量上传队列刷入物理大池并重建 `Group(2)` 绑定组，
-/// 保证新创建的物理池与槽位在首帧即可参与裁剪与绘制。
+/// 在 `ExtractSchedule` 同步窗口一次性提取主世界本帧 Arena 增量快照与水位。
+pub fn extract_arena_delta(
+    arena: Res<SharedTerrainArena>,
+    mut out_delta: ResMut<ExtractedArenaDelta>,
+) {
+    *out_delta = arena.with_bridge(crate::arena::TerrainArenaBridge::drain_frame_delta);
+}
+
+/// 在 `RenderSystems::PrepareMeshes`（严格早于 `QueueMeshes`）仅消费 `ExtractSchedule` 提取的本帧快照，
+/// 刷新物理大池、槽位表与 `Group(2)` 绑定组，彻底消除与主世界 `N+1` 帧并发产生的错拍。
 pub fn prepare_terrain_arena_pools(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     pipeline_cache: Res<PipelineCache>,
-    arena: Res<SharedTerrainArena>,
+    mut delta: ResMut<ExtractedArenaDelta>,
     layouts: Res<TerrainArenaLayouts>,
     mut gpu_pools: ResMut<TerrainGpuPools>,
     mut bind_groups: ResMut<TerrainArenaBindGroups>,
 ) {
-    arena.with_bridge(|bridge| {
-        gpu_pools.sync_from_bridge(&render_device, &render_queue, bridge);
-    });
+    gpu_pools.sync_from_delta(&render_device, &render_queue, &mut delta);
 
     if bind_groups.generation == gpu_pools.bind_group_generation {
         return;
@@ -595,10 +637,7 @@ pub fn queue_terrain_arena_non_mesh(
         }
     }
 
-    let supports_mdi = res
-        .render_device
-        .features()
-        .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT);
+    let supports_mdi = supports_arena_mdi(res.render_device.features());
     arena_state.draw_table.clear(supports_mdi);
 
     if extracted.chunks.is_empty() || arena_state.gpu_pools.slot_buffer.is_none() {
@@ -646,7 +685,6 @@ pub fn queue_terrain_arena_non_mesh(
         }
         ensure_proxy_entities(&mut proxy_entities, ready_batches.len());
 
-        let mut queued_opaque = false;
         if let Some(mat_group_idx) = material_bind_group_index
             && let Some(view_key) = res.view_key_cache.get(&rve)
             && let Some(opaque_phase) = phases.opaque_phases.get_mut(&rve)
@@ -669,7 +707,6 @@ pub fn queue_terrain_arena_non_mesh(
                 }),
             };
             if let Some(pipe_id) = pipe_id {
-                queued_opaque = true;
                 for (batch_idx, batch) in ready_batches.iter().enumerate() {
                     let proxy = proxy_entities[batch_idx];
                     opaque_phase.add(
@@ -740,11 +777,6 @@ pub fn queue_terrain_arena_non_mesh(
         }
 
         for (batch_idx, batch) in ready_batches.into_iter().enumerate() {
-            if queued_opaque {
-                arena_state.draw_table.main_opaque_calls +=
-                    arena_state.draw_table.record_calls(&batch);
-                arena_state.draw_table.main_culled_chunks += batch.draw_count as usize;
-            }
             arena_state
                 .draw_table
                 .by_view_batch
@@ -819,8 +851,6 @@ pub fn queue_terrain_arena_non_mesh(
                 InputUniformIndex(batch_idx as u32),
                 BinnedRenderPhaseType::NonMesh,
             );
-            arena_state.draw_table.shadow_calls += arena_state.draw_table.record_calls(&batch);
-            arena_state.draw_table.shadow_culled_chunks += batch.draw_count as usize;
             arena_state
                 .draw_table
                 .by_view_batch
@@ -1019,9 +1049,10 @@ fn build_prepass_pipeline_descriptor(
     }
 }
 
-/// 绑定 `Group(2)` 地形 Arena 与对应索引大池并发射单次 `multi_draw_indexed_indirect`（无 MDI 特性时按真实列表回退）。
-pub struct DrawTerrainArenaPool;
-impl<P: PhaseItem> RenderCommand<P> for DrawTerrainArenaPool {
+/// 绑定 `Group(2)` 地形 Arena 与对应索引大池并发射单次 `multi_draw_indexed_indirect`（无双特性时回退 `draw_indexed`），
+/// 仅在真实发出绘制命令后向 [`TerrainViewDrawTable`] 原子记账。
+pub struct DrawTerrainArenaPool<const PASS_KIND: u8>;
+impl<P: PhaseItem, const PASS_KIND: u8> RenderCommand<P> for DrawTerrainArenaPool<PASS_KIND> {
     type Param = (
         SRes<TerrainGpuPools>,
         SRes<TerrainArenaBindGroups>,
@@ -1068,15 +1099,16 @@ impl<P: PhaseItem> RenderCommand<P> for DrawTerrainArenaPool {
         } else {
             IndexFormat::Uint16
         };
-        pass.set_bind_group(2, bg, &[]);
-        pass.set_index_buffer(ibuf.slice(..), fmt);
-
         if table.supports_mdi {
             let Some(indirect_buf) = indirect_state.into_inner().buffer.as_ref() else {
                 return RenderCommandResult::Skip;
             };
+            pass.set_bind_group(2, bg, &[]);
+            pass.set_index_buffer(ibuf.slice(..), fmt);
             pass.multi_draw_indexed_indirect(indirect_buf, batch.indirect_offset, batch.draw_count);
         } else {
+            pass.set_bind_group(2, bg, &[]);
+            pass.set_index_buffer(ibuf.slice(..), fmt);
             for args in &table.fallback_args[batch.fallback_range.clone()] {
                 pass.draw_indexed(
                     args.first_index..(args.first_index + args.index_count),
@@ -1085,6 +1117,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawTerrainArenaPool {
                 );
             }
         }
+        table.record_executed_batch(PASS_KIND, batch.draw_count);
         RenderCommandResult::Success
     }
 }
@@ -1094,21 +1127,21 @@ pub type DrawTerrainArenaOpaque = (
     bevy::pbr::SetMeshViewBindGroup<0>,
     bevy::pbr::SetMeshViewBindingArrayBindGroup<1>,
     SetTerrainMaterialBindGroup<3>,
-    DrawTerrainArenaPool,
+    DrawTerrainArenaPool<TERRAIN_PASS_OPAQUE>,
 );
 
 pub type DrawTerrainArenaPrepass = (
     SetItemPipeline,
     bevy::pbr::SetPrepassViewBindGroup<0>,
     bevy::pbr::SetPrepassViewEmptyBindGroup<1>,
-    DrawTerrainArenaPool,
+    DrawTerrainArenaPool<TERRAIN_PASS_PREPASS>,
 );
 
 pub type DrawTerrainArenaShadow = (
     SetItemPipeline,
     bevy::pbr::SetPrepassViewBindGroup<0>,
     bevy::pbr::SetPrepassViewEmptyBindGroup<1>,
-    DrawTerrainArenaPool,
+    DrawTerrainArenaPool<TERRAIN_PASS_SHADOW>,
 );
 
 /// 为主不透明 `NonMesh` 地形绘制绑定全局唯一的 `TerrainMaterial` 绑定组（`@group(3)`）。
@@ -1378,5 +1411,40 @@ mod tests {
         assert!(has_bool_def(&defs, "VIEW_PROJECTION_PERSPECTIVE"));
         assert!(has_bool_def(&defs, "MULTIPLE_LIGHTMAPS_IN_ARRAY"));
         assert!(has_bool_def(&defs, "METADATA_USE_UNIFORM_BUFFERS"));
+    }
+
+    #[test]
+    fn supports_arena_mdi_requires_both_indirect_count_and_first_instance() {
+        assert!(!supports_arena_mdi(WgpuFeatures::empty()));
+        assert!(!supports_arena_mdi(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT));
+        assert!(!supports_arena_mdi(WgpuFeatures::INDIRECT_FIRST_INSTANCE));
+        assert!(supports_arena_mdi(
+            WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT | WgpuFeatures::INDIRECT_FIRST_INSTANCE
+        ));
+    }
+
+    #[test]
+    fn executed_draw_counters_only_advance_after_draw_and_reset_on_clear() {
+        let mut table = TerrainViewDrawTable::default();
+        table.clear(true);
+        assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 0);
+
+        table.record_executed_batch(TERRAIN_PASS_OPAQUE, 42);
+        table.record_executed_batch(TERRAIN_PASS_PREPASS, 42);
+        table.record_executed_batch(TERRAIN_PASS_SHADOW, 17);
+        assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(table.executed_main_chunks.load(Ordering::Relaxed), 42);
+        assert_eq!(table.executed_prepass_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(table.executed_shadow_chunks.load(Ordering::Relaxed), 17);
+
+        table.clear(false);
+        assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 0);
+        table.record_executed_batch(TERRAIN_PASS_OPAQUE, 5);
+        table.record_executed_batch(TERRAIN_PASS_SHADOW, 3);
+        assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 5);
+        assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 3);
     }
 }

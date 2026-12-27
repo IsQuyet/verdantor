@@ -24,11 +24,12 @@ use world::{
 };
 
 use crate::arena::{
-    GeometryAllocation, PoolSlice, SharedTerrainArena, TerrainGpuPools, TerrainSlotGpu,
+    ExtractedArenaDelta, GeometryAllocation, PoolSlice, SharedTerrainArena, TerrainGpuPools,
+    TerrainSlotGpu,
 };
 use crate::arena_render::{
     ExtractedTerrainDraws, TerrainArenaBindGroups, TerrainIndirectState, TerrainPipelineCache,
-    TerrainViewDrawTable, extract_terrain_draws, init_terrain_arena_layouts,
+    TerrainViewDrawTable, extract_arena_delta, extract_terrain_draws, init_terrain_arena_layouts,
     init_terrain_material_layout_holder, prepare_terrain_arena_pools, queue_terrain_arena_non_mesh,
 };
 use crate::camera::ClientStep;
@@ -1078,6 +1079,7 @@ impl Plugin for WorldSyncPlugin {
                 .insert_resource(SharedRenderTelemetry(telemetry))
                 .insert_resource(shared_arena)
                 .init_resource::<TerrainGpuPools>()
+                .init_resource::<ExtractedArenaDelta>()
                 .init_resource::<TerrainIndirectState>()
                 .init_resource::<TerrainViewDrawTable>()
                 .init_resource::<ExtractedTerrainDraws>()
@@ -1095,16 +1097,25 @@ impl Plugin for WorldSyncPlugin {
                 .add_systems(First, mark_render_cpu_start)
                 .add_systems(
                     ExtractSchedule,
-                    (extract_terrain_meshes, extract_terrain_draws),
+                    (
+                        extract_arena_delta,
+                        extract_terrain_meshes,
+                        extract_terrain_draws,
+                    ),
                 )
                 .add_systems(
                     Render,
                     (
-                        // 必须在 PrepareMeshes（严格早于 CreateViews/QueueMeshes）刷入新池与绑定组，避免新池首帧被跳过。
+                        // 必须在 PrepareMeshes（严格早于 CreateViews/QueueMeshes）刷入本帧提取快照，避免新池首帧漏画或并发错拍。
                         prepare_terrain_arena_pools.in_set(RenderSystems::PrepareMeshes),
                         queue_terrain_arena_non_mesh.in_set(RenderSystems::QueueMeshes),
-                        collect_render_metrics.in_set(RenderSystems::PrepareBindGroups),
-                        (record_render_done, record_render_cpu_end)
+                        // 在 Render 阶段全部绘制命令实际发射后才统计并发布批次数（避免管线未就绪被 Skip 时误报正批次数）。
+                        (
+                            collect_render_metrics,
+                            record_render_done,
+                            record_render_cpu_end,
+                        )
+                            .chain()
                             .in_set(RenderSystems::PostCleanup),
                     ),
                 );

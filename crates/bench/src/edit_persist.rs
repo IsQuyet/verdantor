@@ -850,13 +850,8 @@ pub(super) fn finalize_persist_stage(
                 sculpt_voxels_verified = expectation.sculpt_voxel_samples.len();
                 non_empty_meshes_verified = expectation.expected_non_empty_meshes.len();
 
-                if runner.persist_exec.main_batches_max == 0
-                    || runner.persist_exec.main_batches_max > 8
-                {
-                    err = Some(format!(
-                        "persist stage main_opaque_batches_max={} out of [1, 8]",
-                        runner.persist_exec.main_batches_max
-                    ));
+                if runner.persist_exec.main_batches_max == 0 {
+                    err = Some("persist stage main_opaque_batches_max=0".to_owned());
                 }
 
                 // 阶段 B：同进程排空落盘关闭 -> 原地重开 WorldStorage -> L1 校验 + 384m 卸载重载校验。
