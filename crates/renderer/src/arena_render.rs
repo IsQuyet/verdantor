@@ -5,7 +5,9 @@ mod culling;
 
 use culling::IndirectMode;
 pub use culling::TerrainIndirectState;
-pub(crate) use culling::{dispatch_terrain_culling, init_terrain_culling};
+pub(crate) use culling::{
+    dispatch_terrain_culling, finish_terrain_depth, init_terrain_culling, retest_terrain,
+};
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -32,7 +34,7 @@ use bevy::render::render_phase::{
     RenderCommandResult, SetItemPipeline, TrackedRenderPass, ViewBinnedRenderPhases,
 };
 use bevy::render::render_resource::{
-    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
     CachedRenderPipelineId, CompareFunction, DepthBiasState, DepthStencilState, FragmentState,
     IndexFormat, MultisampleState, PipelineCache, PrimitiveState, RenderPipelineDescriptor,
     ShaderStages, ShaderType, SpecializedMeshPipeline, StencilFaceState, StencilState, VertexState,
@@ -72,6 +74,7 @@ pub struct TerrainChunkInfo {
 /// 地形材质与 CPU 兜底所需的区块列表。GPU 裁剪时 chunks 始终为空。
 #[derive(Resource, Default)]
 pub struct ExtractedTerrainDraws {
+    main_camera: Option<MainEntity>,
     pub chunks: Vec<TerrainChunkInfo>,
     pub material_asset_id: Option<AssetId<TerrainMaterial>>,
 }
@@ -343,12 +346,14 @@ pub fn init_terrain_arena_layouts(
 /// GPU 直接读取同一帧增量更新的槽位表，只有 CPU 兜底需要遍历已安装块。
 pub fn extract_terrain_draws(
     indirect: Res<TerrainIndirectState>,
+    camera: bevy::render::Extract<Query<Entity, With<crate::camera::FlyCamera>>>,
     sync: bevy::render::Extract<Option<Res<WorldSyncState>>>,
     cam_state: bevy::render::Extract<Option<Res<CameraState>>>,
     shared_mat: bevy::render::Extract<Option<Res<SharedTerrainMaterial>>>,
     mut extracted: ResMut<ExtractedTerrainDraws>,
 ) {
     extracted.chunks.clear();
+    extracted.main_camera = camera.single().ok().map(MainEntity::from);
     extracted.material_asset_id = shared_mat.as_deref().map(|m| m.0.id());
 
     if indirect.0.is_some() {
@@ -502,20 +507,13 @@ pub fn terrain_main_pipeline_key(view_key: MeshPipelineKey) -> MeshPipelineKey {
 impl TerrainQueueArenaState<'_> {
     fn queue_view(
         &mut self,
-        res: &TerrainQueueRes,
         chunks: &[TerrainChunkInfo],
         view: &ExtractedView,
         shadow: bool,
     ) -> Vec<TerrainIndirectBatch> {
         let frustum = ViewFrustumPlanes::from_extracted_view(view, shadow);
         let mut batches = if let Some(gpu) = &mut self.indirect_state.0 {
-            gpu.queue_view(
-                &self.gpu_pools,
-                &res.render_device,
-                &res.render_queue,
-                &frustum,
-                shadow,
-            )
+            gpu.queue_view(&self.gpu_pools, &frustum, shadow)
         } else {
             cull_chunks_for_view(chunks, &frustum, shadow, &mut self.draw_table.fallback_args)
         };
@@ -588,12 +586,17 @@ pub fn queue_terrain_arena_non_mesh(
         .and_then(|id| res.prepared_materials.get(id.untyped()))
         .map(|m| m.binding.group.0);
 
-    // 1. 主不透明通道与 DepthPrepass：每个相机只裁剪一次，共享同一份可见桶与间接缓冲区间。
-    for (_view_entity, extracted_view) in &views.views {
+    // 1. 主通道与预通道共享首遍命令。主相机额外复检，仅在主通道补画。
+    for (view_entity, extracted_view) in &views.views {
         let rve = extracted_view.retained_view_entity;
-        let ready_batches = arena_state.queue_view(&res, &extracted.chunks, extracted_view, false);
+        let ready_batches = arena_state.queue_view(&extracted.chunks, extracted_view, false);
         if ready_batches.is_empty() {
             continue;
+        }
+        if extracted.main_camera == Some(rve.main_entity)
+            && let Some(gpu) = &mut arena_state.indirect_state.0
+        {
+            gpu.main = Some((view_entity, ready_batches[0].view_index));
         }
         ensure_proxy_entities(&mut proxy_entities, ready_batches.len());
 
@@ -705,8 +708,7 @@ pub fn queue_terrain_arena_non_mesh(
         let Some(shadow_phase) = phases.shadow_phases.get_mut(&rve) else {
             continue;
         };
-        let ready_batches =
-            arena_state.queue_view(&res, &extracted.chunks, extracted_light_view, true);
+        let ready_batches = arena_state.queue_view(&extracted.chunks, extracted_light_view, true);
         if ready_batches.is_empty() {
             continue;
         }
@@ -993,7 +995,7 @@ impl<P: PhaseItem, const PASS_KIND: u8> RenderCommand<P> for DrawTerrainArenaPoo
             let Some((args, counts)) = gpu.buffers(batch.view_index) else {
                 return RenderCommandResult::Skip;
             };
-            match gpu.mode {
+            let mut draw = |args: &'w Buffer, counts: &'w Buffer| match gpu.mode {
                 IndirectMode::Count => pass.multi_draw_indexed_indirect_count(
                     args,
                     batch.indirect_offset,
@@ -1004,6 +1006,14 @@ impl<P: PhaseItem, const PASS_KIND: u8> RenderCommand<P> for DrawTerrainArenaPoo
                 IndirectMode::Fixed => {
                     pass.multi_draw_indexed_indirect(args, batch.indirect_offset, batch.draw_count)
                 }
+            };
+            draw(args, counts);
+            if PASS_KIND == TERRAIN_PASS_OPAQUE
+                && let Some((args, counts)) = gpu.late_buffers(batch.view_index)
+            {
+                draw(args, counts);
+                // 同一个池桶第二次发出 MDI。零可见命令仍是一次真实调用。
+                table.executed_main_calls.fetch_add(1, Ordering::Relaxed);
             }
         } else {
             for args in &table.fallback_args[batch.fallback_range.clone()] {

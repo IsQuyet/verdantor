@@ -57,8 +57,7 @@ pub struct CameraPostStartupSync;
 /// - 辅助合成相机 [`RenderScaleCompositeCamera`] 严禁挂载 `Hdr` / `Bloom` 或非 `Off` MSAA，避免 HUD 与设置面板文字发糊泛光。
 ///
 /// # Performance Overhead / Tradeoffs
-/// - 开启 `Hdr`（`Rgba16Float`）+ 半分辨率 Mip 链 `Bloom` 相比 LDR 直出略有带宽开销，但在 720p/1440p 下换取高光辉光且保持 `main=1 / shadow=4` 批次不变。
-/// - `DepthPrepass` 在 2K 开放体素地形实测提升约 +37% 帧率；保留不使用会引发 `Hi-Z` 双遍负优化的 `OcclusionCulling`。
+/// - 地形复用主深度附件构建 Hi-Z，预通道只画首遍可见块，复检通过的块在主通道补画。
 ///
 /// # High-level Mechanism
 /// 默认 100% 缩放下始终单相机直接输出到主窗口；`<100%` 渲染缩放下通过 [`RenderScalePresenter`] 切到 `Rgba8UnormSrgb` 离屏纹理再全屏合成。
@@ -573,10 +572,13 @@ fn setup_camera(
         .spawn((
             FlyCamera,
             ShadowLodOrigin,
-            Camera3d::default(),
+            Camera3d {
+                depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::TEXTURE_BINDING)
+                    .into(),
+                ..default()
+            },
             presenter.anti_aliasing.to_bevy_msaa(),
-            // DepthPrepass 配合 terrain_prepass.wesl 硬件 Early-Z 消除 Triplanar PBR 过度绘制（2K +37% FPS）；
-            // 实测 Bevy 0.20 原生两阶段 OcclusionCulling 在本开放地形场景下因 Hi-Z 金字塔降采样与双遍间接绘制开销反降帧 8%–22%，暂不启用。
             DepthPrepass,
             Hdr,
             Bloom {
