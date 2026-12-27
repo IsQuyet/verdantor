@@ -13,7 +13,7 @@ use super::{delivery_key::DeliveryKey, distance_sq, scheduler::PendingLodQueue};
 use crate::{
     lod::LodCoord,
     lod_tree::{
-        LodContentBounds, LodCutDiff, LodQuality, LodTree, LodViewParams, NodeEval, RegionClass,
+        LodContentBounds, LodCutDiff, LodQuality, LodTree, LodViewParams, RegionClass,
         RootGridBounds,
     },
     mesh_cache::{
@@ -67,11 +67,6 @@ struct NodeClassCache {
 }
 
 impl NodeClassCache {
-    #[inline]
-    fn evaluate_lod_node(&mut self, generator: &TerrainGenerator, node: LodCoord) -> NodeEval {
-        NodeEval::from_class(self.classify_lod_node(generator, node))
-    }
-
     #[inline]
     fn classify_lod_node(&mut self, generator: &TerrainGenerator, node: LodCoord) -> RegionClass {
         if let Some(&class) = self.hot.get(&node) {
@@ -574,12 +569,16 @@ impl ViewScheduler {
         view: LodViewParams,
         content: LodContentBounds,
         generator: &TerrainGenerator,
-        mut eval_override: impl FnMut(LodCoord, [f32; 3], [f32; 3]) -> Option<NodeEval>,
+        has_dirty: impl Fn(LodCoord) -> bool,
     ) -> LodCutDiff {
         let mut class_cache = self.node_class_cache.borrow_mut();
-        let diff = self.lod_tree.update(view, content, |node, min_m, max_m| {
-            eval_override(node, min_m, max_m)
-                .unwrap_or_else(|| class_cache.evaluate_lod_node(generator, node))
+        let diff = self.lod_tree.update(view, content, |node, _, _| {
+            // 编辑覆盖优先于程序化分类，且不写入静态地形缓存。
+            if has_dirty(node) {
+                RegionClass::MaybeSurface
+            } else {
+                class_cache.classify_lod_node(generator, node)
+            }
         });
         class_cache.sync_roots(self.lod_tree.root_bounds());
         drop(class_cache);

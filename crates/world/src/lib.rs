@@ -41,9 +41,8 @@ pub use lighting::{
 };
 pub use lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 pub use lod_tree::{
-    DEFAULT_ASPECT_RATIO, DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
-    FRUSTUM_GUARD_ANGLE_RAD, LodContentBounds, LodCutDiff, LodQuality, LodTree, LodViewParams,
-    MIN_GEOM_ERROR_SCALE, NEAR_OMNI_RADIUS_M, NodeEval, OFFSCREEN_TAU_MULTIPLIER, RegionClass,
+    DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodContentBounds, LodCutDiff, LodQuality,
+    LodTree, LodViewParams, RegionClass,
 };
 pub use placement::{
     DEFAULT_DOCK_SLOTS, DockEntry, DockSlotStatus, DockTarget, MAX_PLACEMENT_SIZE,

@@ -317,13 +317,11 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         // 1. 直接在粗视距加载：anc 作为非空 L1 交付并安装到客户端，且不提前生成任何 L0 块。
         let coarse_view = LodViewParams {
             camera_pos: [8.0, 40.0, 8.0],
-            camera_forward: [0.0, 0.0, -1.0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 1.0,
             max_lod: 1,
             quality: LodQuality::Low,
             root_radius: 2,
-            ..LodViewParams::default()
         };
         streamer.update_view(coarse_view);
         let mut ev = Vec::new();

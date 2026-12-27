@@ -24,7 +24,6 @@ fn sync_edit_clears_in_flight_mesh_without_permanent_stall() {
     let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
     streamer.update_view(view_params(
         [8.0, 16.0, 8.0],
-        [0.0, 0.0, -1.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         2,

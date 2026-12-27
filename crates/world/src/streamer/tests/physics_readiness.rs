@@ -16,13 +16,7 @@ use voxel::{CHUNK_EDGE, CHUNK_VOLUME, ChunkCoord, VoxelSample, WorldVoxel};
 fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_or_fault() {
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 8, 0));
-    let view = view_params(
-        [8.0, 12.0, 8.0],
-        [0.0, 1.0, 0.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        8,
-    );
+    let view = view_params([8.0, 12.0, 8.0], MAX_LOD_LEVEL, LodQuality::Medium, 8);
     streamer.update_view(view);
     let _ = wait_idle(&mut streamer);
 
@@ -80,7 +74,6 @@ fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swa
     // 1. 先停在远景让粗祖先 L4(0, 0, 0) [0..256m] 交付（d=2144m => SSE≈3.24 <= 3.5 保持 L4）。
     streamer.update_view(view_params(
         [2400.0, 16.0, 8.0],
-        [-1.0, 0.0, 0.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         10,
@@ -93,7 +86,6 @@ fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swa
     streamer.set_in_flight_limits(16, 16);
     streamer.update_view(view_params(
         [8.0, 16.0, 8.0],
-        [0.0, 0.0, -1.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         6,
@@ -137,7 +129,6 @@ fn staged_l0_refinement_shares_collider_immediately_without_premature_render_swa
     // 3. 若暂存态 L0 在祖先释放前被移出期望集卸载，必须同步清理对应碰撞体。
     streamer.update_view(view_params(
         [1400.0, 16.0, 8.0],
-        [-1.0, 0.0, 0.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         8,
@@ -347,13 +338,7 @@ fn walk_on_demand_collision_under_coarse_visual_loads_shared_l0_without_lod_spli
 
     // 视觉相机悬停在远方，确保目标地表块 (0, 0, 0) 严格处于粗视觉节点覆盖下（非 L0）。
     let target = ChunkCoord::new(0, 0, 0);
-    let coarse_view = view_params(
-        [240.0, 120.0, 240.0],
-        [-1.0, -0.5, -1.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        4,
-    );
+    let coarse_view = view_params([240.0, 120.0, 240.0], MAX_LOD_LEVEL, LodQuality::Medium, 4);
     streamer.update_view(coarse_view);
     let mut ev = wait_idle(&mut streamer);
     assert!(
@@ -561,7 +546,6 @@ fn visual_unload_preserves_walk_and_raycast_holds_independently_and_releases_whe
     // 1. 视觉先加载目标 L0 地表块，记录共享 Arc 指针。
     streamer.update_view(view_params(
         [8.0, 6.0, 8.0],
-        [0.0, -1.0, 0.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         2,
@@ -589,7 +573,6 @@ fn visual_unload_preserves_walk_and_raycast_holds_independently_and_releases_whe
     ev.clear();
     streamer.update_view(view_params(
         [400.0, 120.0, 400.0],
-        [0.0, -1.0, 0.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         2,

@@ -412,14 +412,7 @@ fn cold_edit_refreshes_retained_stale_delivered_and_invalidates_queued_lru_mesh_
     {
         let mut streamer =
             WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
-        let near_view = view_params_vh(
-            [8.0, 12.0, 8.0],
-            [0.0, 0.0, -1.0],
-            360.0,
-            1,
-            LodQuality::Low,
-            4,
-        );
+        let near_view = view_params_vh([8.0, 12.0, 8.0], 360.0, 1, LodQuality::Low, 4);
         let far_view = LodViewParams {
             camera_pos: [72.0, 12.0, 8.0],
             ..near_view
@@ -700,14 +693,7 @@ fn sync_edit_with_coverage_change_builds_new_version_strictly_once() {
     // WorldStreamer::new 会把初始 max_in_flight_mesh 钳位到 >= 1，须通过 set_in_flight_limits 真正冻结构网。
     streamer.set_in_flight_limits(16, 0);
 
-    let view = view_params_vh(
-        [8.0, 12.0, 8.0],
-        [0.0, 0.0, -1.0],
-        360.0,
-        1,
-        LodQuality::Low,
-        4,
-    );
+    let view = view_params_vh([8.0, 12.0, 8.0], 360.0, 1, LodQuality::Low, 4);
     let target = ChunkCoord::new(0, 0, 0);
     let target_lod = LodCoord::l0(target);
     streamer.update_view(view);
@@ -839,14 +825,7 @@ fn retained_stale_delivered_cold_edit_and_immediate_foldback_emits_fresh_visual_
     let mut streamer =
         WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
 
-    let near_view = view_params_vh(
-        [8.0, 12.0, 8.0],
-        [0.0, 0.0, -1.0],
-        360.0,
-        1,
-        LodQuality::Low,
-        4,
-    );
+    let near_view = view_params_vh([8.0, 12.0, 8.0], 360.0, 1, LodQuality::Low, 4);
     let far_view = LodViewParams {
         camera_pos: [72.0, 12.0, 8.0],
         ..near_view
@@ -937,7 +916,6 @@ fn visual_mesh_backpressure_allows_walk_and_raycast_on_demand_l0_without_visual_
     // 视觉相机悬停远处，确保 walk_target 与 ray_target 仅由粗视觉节点覆盖。
     streamer.update_view(view_params(
         [240.0, 120.0, 240.0],
-        [-1.0, -0.5, -1.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         4,
@@ -951,7 +929,6 @@ fn visual_mesh_backpressure_allows_walk_and_raycast_on_demand_l0_without_visual_
     streamer.set_in_flight_limits(16, 0);
     streamer.update_view(view_params(
         [272.0, 20.0, 240.0],
-        [-1.0, 0.0, 0.0],
         MAX_LOD_LEVEL,
         LodQuality::Medium,
         4,

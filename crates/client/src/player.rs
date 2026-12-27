@@ -282,7 +282,6 @@ mod tests {
     fn ready_streamer(
         config: TerrainConfig,
         camera_pos: [f32; 3],
-        camera_forward: [f32; 3],
         root_radius: i64,
     ) -> WorldStreamer {
         let mut streamer = WorldStreamer::new(
@@ -296,13 +295,11 @@ mod tests {
         );
         streamer.update_view(LodViewParams {
             camera_pos,
-            camera_forward,
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
             root_radius,
-            ..LodViewParams::default()
         });
         let mut ev = Vec::new();
         streamer.wait_until_idle(&mut ev);
@@ -330,12 +327,7 @@ mod tests {
     #[test]
     fn walk_open_air_fall_proceeds_when_local_air_is_ready() {
         // 高空 95m 处（下方超过 80m 才到地面）：局部空气已就绪时应立即自由下落，不得因向下 80m 无命中而冻结。
-        let streamer = ready_streamer(
-            TerrainConfig::default(),
-            [8.0, 96.5, 8.0],
-            [0.0, 1.0, 0.0],
-            2,
-        );
+        let streamer = ready_streamer(TerrainConfig::default(), [8.0, 96.5, 8.0], 2);
         let mut app = setup_walk_test_app(streamer, [8.0, 95.0, 8.0]);
         step_walk_app(&mut app, 10);
 
@@ -350,12 +342,7 @@ mod tests {
 
     #[test]
     fn walk_grounded_while_looking_up_and_across_chunk_boundary() {
-        let streamer = ready_streamer(
-            TerrainConfig::default(),
-            [8.0, 16.0, 8.0],
-            [0.0, 1.0, 0.0],
-            2,
-        );
+        let streamer = ready_streamer(TerrainConfig::default(), [8.0, 16.0, 8.0], 2);
         let hit = streamer
             .collider()
             .raycast([15.2, 28.0, 8.0], [0.0, -1.0, 0.0], 40.0)
@@ -363,7 +350,7 @@ mod tests {
         let start_feet = [15.2, hit.point_m[1] + 0.02, 8.0];
         let mut app = setup_walk_test_app(streamer, start_feet);
 
-        // 先稳态落地（仰角看天朝向 [0, 1, 0]，已无强制近身 L0 圈仍由局部碰撞担保）。
+        // 等待局部碰撞就绪并稳态落地。
         step_walk_app(&mut app, 10);
         assert!(app.world().resource::<PlayerState>().character.grounded);
 
@@ -395,7 +382,7 @@ mod tests {
             caves: false,
             ..TerrainConfig::default()
         };
-        let mut streamer = ready_streamer(flat_cfg, [8.0, 16.0, 8.0], [0.0, 0.0, -1.0], 2);
+        let mut streamer = ready_streamer(flat_cfg, [8.0, 16.0, 8.0], 2);
         let hit = streamer
             .collider()
             .raycast([8.0, 28.0, 8.0], [0.0, -1.0, 0.0], 40.0)
@@ -421,13 +408,11 @@ mod tests {
         streamer.set_in_flight_limits(1, 0);
         streamer.update_view(LodViewParams {
             camera_pos: [8.0, 16.0, 8.0],
-            camera_forward: [0.0, 1.0, 0.0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
             root_radius: 8,
-            ..LodViewParams::default()
         });
         assert!(!streamer.is_idle(), "远处大视距任务队列必须处于积压状态");
 
@@ -476,13 +461,11 @@ mod tests {
             s.set_in_flight_limits(64, 64);
             s.update_view(LodViewParams {
                 camera_pos: [2000.0, 16.0, 2000.0],
-                camera_forward: [0.0, 0.0, -1.0],
                 fov_y_rad: std::f32::consts::FRAC_PI_4,
                 viewport_height_px: 720.0,
                 max_lod: MAX_LOD_LEVEL,
                 quality: LodQuality::Medium,
                 root_radius: 2,
-                ..LodViewParams::default()
             });
             s.poll(&mut ev);
             // 视觉卸载不再回收步行保活块（M8.32），此处同步释放步行保活以模拟区块完整离开驻留集后再发生冷编辑。
@@ -502,13 +485,11 @@ mod tests {
             s.set_in_flight_limits(1, 0);
             s.update_view(LodViewParams {
                 camera_pos: [8.0, 16.0, 8.0],
-                camera_forward: [0.0, 0.0, -1.0],
                 fov_y_rad: std::f32::consts::FRAC_PI_4,
                 viewport_height_px: 720.0,
                 max_lod: MAX_LOD_LEVEL,
                 quality: LodQuality::Medium,
                 root_radius: 8,
-                ..LodViewParams::default()
             });
         }
 
@@ -602,13 +583,11 @@ mod tests {
         let mut ev = Vec::new();
         streamer.update_view(LodViewParams {
             camera_pos: [8.0, 12.0, 8.0],
-            camera_forward: [0.0, 0.0, -1.0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
             root_radius: 4,
-            ..LodViewParams::default()
         });
 
         let start_feet = [8.0, 12.0, 8.0];
@@ -733,13 +712,11 @@ mod tests {
         );
         streamer.update_view(LodViewParams {
             camera_pos: [240.0, 120.0, 240.0],
-            camera_forward: [-1.0, -0.5, -1.0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
             viewport_height_px: 720.0,
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
             root_radius: 4,
-            ..LodViewParams::default()
         });
         let mut ev = Vec::new();
         streamer.wait_until_idle(&mut ev);

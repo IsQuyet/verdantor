@@ -27,7 +27,7 @@ fn far_ln_edit_refreshes_coarse_mesh_without_l0_split_and_revert_folds_cleanly()
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(2, 16, 0)).with_content(content);
 
-    let view = view_params([8.0, 20.0, 8.0], [0.0, 0.0, 0.0], 2, LodQuality::Medium, 9);
+    let view = view_params([8.0, 20.0, 8.0], 2, LodQuality::Medium, 9);
     streamer.update_view(view);
     let mut ev = wait_idle(&mut streamer);
 
@@ -162,13 +162,7 @@ fn empty_sky_4000m_and_deep_rock_idle_have_zero_l0_and_walk_raycast_stay_respons
         WorldStreamer::new(generator, StreamerConfig::default()).with_content(Arc::clone(&content));
 
     // 1. +4000m 纯空高空闲置与移动：零多余 L0 块，步行与瞄准立即 Ready 不冻结。
-    let sky_view = view_params(
-        [8.0, 4_000.0, 8.0],
-        [0.0, -1.0, 0.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        4,
-    );
+    let sky_view = view_params([8.0, 4_000.0, 8.0], MAX_LOD_LEVEL, LodQuality::Medium, 4);
     let mut ev = Vec::new();
     for pos in [
         [8.0, 4_000.0, 8.0],
@@ -361,13 +355,7 @@ fn cleared_high_altitude_many_dirty_chunks_first_brick_delivers_in_single_frame(
     let mut streamer =
         WorldStreamer::with_storage(generator, StreamerConfig::default(), Arc::clone(&storage))
             .with_content(Arc::clone(&content));
-    let sky_view = view_params(
-        [8.0, 4_000.0, 8.0],
-        [0.0, -1.0, 0.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        4,
-    );
+    let sky_view = view_params([8.0, 4_000.0, 8.0], MAX_LOD_LEVEL, LodQuality::Medium, 4);
     streamer.update_view(sky_view);
     let mut ev = wait_idle(&mut streamer);
     assert_eq!(streamer.residency.persisted_dirty_len(), 270);
@@ -424,14 +412,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
     // 也严禁拿粗采样空网格代替精细无表面判定），空祖先禁止退场，保守走异步原子换挡等待。
     {
         let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-        let view = view_params_vh(
-            [-16.0, 8_008.0, 8.0],
-            [1.0, 0.0, 0.0],
-            90.0,
-            1,
-            LodQuality::Medium,
-            4,
-        );
+        let view = view_params_vh([-16.0, 8_008.0, 8.0], 90.0, 1, LodQuality::Medium, 4);
         streamer.update_view(view);
         let mut ev = wait_idle(&mut streamer);
 
@@ -479,14 +460,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
     // 子场景 B：仅共享棱角（neighbor_faces 变化）的非空接缝，空祖先禁止退场并保守走原子换挡。
     {
         let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-        let view = view_params_vh(
-            [-16.0, 8_008.0, 32.0],
-            [1.0, 0.0, 0.0],
-            90.0,
-            1,
-            LodQuality::Medium,
-            4,
-        );
+        let view = view_params_vh([-16.0, 8_008.0, 32.0], 90.0, 1, LodQuality::Medium, 4);
         streamer.update_view(view);
         let mut ev = wait_idle(&mut streamer);
 
@@ -534,14 +508,7 @@ fn non_empty_face_and_edge_seam_and_non_empty_ancestor_defer_conservatively() {
     // 子场景 C：旧非空粗祖先内直接编辑，严禁提前退场，保守走异步原子换挡等待。
     {
         let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-        let far_view = view_params_vh(
-            [-16.0, 8_008.0, 8.0],
-            [1.0, 0.0, 0.0],
-            90.0,
-            1,
-            LodQuality::Medium,
-            4,
-        );
+        let far_view = view_params_vh([-16.0, 8_008.0, 8.0], 90.0, 1, LodQuality::Medium, 4);
         streamer.update_view(far_view);
         let mut ev = wait_idle(&mut streamer);
 
@@ -599,14 +566,7 @@ fn back_to_back_edits_preserve_coarse_refresh_across_spec_promotion() {
     });
     let cfg = lod_config(1, 8, 0);
     let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-    let view = view_params_vh(
-        [-16.0, 8_008.0, 8.0],
-        [1.0, 0.0, 0.0],
-        90.0,
-        1,
-        LodQuality::Medium,
-        4,
-    );
+    let view = view_params_vh([-16.0, 8_008.0, 8.0], 90.0, 1, LodQuality::Medium, 4);
     streamer.update_view(view);
     let mut ev = wait_idle(&mut streamer);
 
@@ -700,14 +660,7 @@ fn clearing_non_empty_cross_boundary_seam_under_single_slot_swaps_atomically() {
     });
     let cfg = lod_config(1, 8, 0);
     let mut streamer = WorldStreamer::new(generator, cfg);
-    let view = view_params_vh(
-        [-16.0, 8_008.0, 8.0],
-        [1.0, 0.0, 0.0],
-        90.0,
-        1,
-        LodQuality::Medium,
-        4,
-    );
+    let view = view_params_vh([-16.0, 8_008.0, 8.0], 90.0, 1, LodQuality::Medium, 4);
     streamer.update_view(view);
     let mut ev = wait_idle(&mut streamer);
 
@@ -817,14 +770,7 @@ fn stale_delivered_coarse_node_returning_to_desired_preserves_refresh_with_secon
     });
     let cfg = lod_config(1, 8, 0);
     let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-    let base_view = view_params_vh(
-        [24.0, 8_008.0, 8.0],
-        [1.0, 0.0, 0.0],
-        25.0,
-        1,
-        LodQuality::Low,
-        4,
-    );
+    let base_view = view_params_vh([24.0, 8_008.0, 8.0], 25.0, 1, LodQuality::Low, 4);
     streamer.update_view(base_view);
     let mut ev = wait_idle(&mut streamer);
 
@@ -990,14 +936,7 @@ fn downscaled_max_lod_preserves_refresh_for_still_delivered_coarse_node() {
     });
     let cfg = lod_config(1, 8, 0);
     let mut streamer = WorldStreamer::new(generator, cfg).with_content(Arc::clone(&content));
-    let view = view_params_vh(
-        [24.0, 8_008.0, 8.0],
-        [1.0, 0.0, 0.0],
-        25.0,
-        1,
-        LodQuality::Low,
-        4,
-    );
+    let view = view_params_vh([24.0, 8_008.0, 8.0], 25.0, 1, LodQuality::Low, 4);
     streamer.update_view(view);
     let mut ev = wait_idle(&mut streamer);
 
@@ -1142,14 +1081,7 @@ fn odd_shared_face_natural_voxel_prevents_empty_ancestor_early_retire_and_half_s
     });
     let cfg = lod_config(1, 8, 0);
     let mut streamer = WorldStreamer::new(generator, cfg);
-    let far_view = view_params_vh(
-        [-48.0, 8_008.0, 8.0],
-        [1.0, 0.0, 0.0],
-        90.0,
-        1,
-        LodQuality::Medium,
-        4,
-    );
+    let far_view = view_params_vh([-48.0, 8_008.0, 8.0], 90.0, 1, LodQuality::Medium, 4);
     streamer.update_view(far_view);
     let mut ev = wait_idle(&mut streamer);
 
@@ -1276,14 +1208,7 @@ fn physics_retained_coarsening_l0_undo_does_not_emit_standalone_mesh_ready() {
     });
     let cfg = lod_config(1, 8, 0);
     let mut streamer = WorldStreamer::new(generator, cfg);
-    let view = view_params_vh(
-        [-16.0, 8_008.0, 8.0],
-        [1.0, 0.0, 0.0],
-        90.0,
-        1,
-        LodQuality::Medium,
-        4,
-    );
+    let view = view_params_vh([-16.0, 8_008.0, 8.0], 90.0, 1, LodQuality::Medium, 4);
     streamer.update_view(view);
     let mut ev = wait_idle(&mut streamer);
 

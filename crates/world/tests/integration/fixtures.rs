@@ -57,20 +57,17 @@ pub fn m1_config(max_in_flight: usize, unload_hysteresis: i64) -> StreamerConfig
 
 pub fn view_params(
     camera_pos: [f32; 3],
-    camera_forward: [f32; 3],
     max_lod: u8,
     quality: LodQuality,
     root_radius: i64,
 ) -> LodViewParams {
     LodViewParams {
         camera_pos,
-        camera_forward,
         fov_y_rad: std::f32::consts::FRAC_PI_4,
         viewport_height_px: 720.0,
         max_lod,
         quality,
         root_radius,
-        ..LodViewParams::default()
     }
 }
 

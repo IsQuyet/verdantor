@@ -7,10 +7,10 @@ use voxel::ChunkCoord;
 use super::MANHATTAN_2_OFFSETS;
 use crate::{
     lod::{LodCoord, MAX_LOD_LEVEL},
-    lod_tree::{LodContentBounds, LodViewParams, NodeEval, RegionClass, TRANSITION_FACE_DIRS},
+    lod_tree::{LodContentBounds, LodViewParams, TRANSITION_FACE_DIRS},
     streamer::{
-        CAMERA_ROOT_VERT_MARGIN_M, WorldStreamer, same_view_geometry, streamer_pool,
-        transition::TransitionAction, within_radius,
+        CAMERA_ROOT_VERT_MARGIN_M, WorldStreamer, streamer_pool, transition::TransitionAction,
+        within_radius,
     },
 };
 
@@ -69,13 +69,7 @@ impl WorldStreamer {
     ) {
         view.max_lod = view.max_lod.min(MAX_LOD_LEVEL);
         view.root_radius = view.root_radius.max(0);
-        if !force
-            && self
-                .scheduling
-                .view()
-                .is_some_and(|prev| same_view_geometry(prev, view))
-        {
-            self.scheduling.set_view(view);
+        if !force && self.scheduling.view() == Some(view) {
             return;
         }
 
@@ -123,14 +117,10 @@ impl WorldStreamer {
             }
             LodContentBounds::from_axes(active[0], active[1], active[2])
         };
-        let overlay = self.residency.lod_overlay();
-        let generator = &self.generator;
         let diff = self
             .scheduling
-            .update_lod_tree(view, content, generator, |node, _, _| {
-                overlay
-                    .has_dirty_in_node(node)
-                    .then_some(NodeEval::from_class(RegionClass::MaybeSurface))
+            .update_lod_tree(view, content, &self.generator, |node| {
+                self.residency.lod_overlay().has_dirty_in_node(node)
             });
         let cut_changed = !diff.is_empty();
         if !cut_changed && !force && prev_view.is_some() && prev_focus_chunk == focus_chunk {

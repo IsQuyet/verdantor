@@ -45,46 +45,11 @@ fn thread_budget_scales_without_oversubscription_across_topologies() {
 }
 
 #[test]
-fn incremental_reconcile_ignores_360_rotation_and_matches_full_desired_on_move() {
+fn incremental_reconcile_skips_same_view_and_matches_full_desired_on_move() {
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 16, 2));
-    let mut view = view_params(
-        [8.0, 15.5, 8.0],
-        [0.0, 0.0, -1.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        2,
-    );
-    streamer.update_view(view);
+    let mut view = view_params([8.0, 15.5, 8.0], MAX_LOD_LEVEL, LodQuality::Medium, 2);
     let mut live = HashSet::new();
-    let mut ev = Vec::new();
-    while !streamer.is_idle() {
-        ev.clear();
-        streamer.poll(&mut ev);
-        for event in ev.drain(..) {
-            match event {
-                WorldEvent::MeshReady { coord, .. } => {
-                    live.insert(coord);
-                }
-                WorldEvent::MeshUnloaded(coord) => {
-                    assert!(live.remove(&coord));
-                }
-                WorldEvent::MeshSwap(batch) => {
-                    for (coord, _) in batch.install {
-                        live.insert(coord);
-                    }
-                    for coord in batch.unload {
-                        assert!(live.remove(&coord));
-                    }
-                }
-                WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
-            }
-        }
-        if !streamer.is_idle() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     let apply_ev = |live: &mut HashSet<LodCoord>, events: &mut Vec<WorldEvent>| {
         for event in events.drain(..) {
             match event {
@@ -107,79 +72,17 @@ fn incremental_reconcile_ignores_360_rotation_and_matches_full_desired_on_move()
         }
     };
 
-    // 全向模式（camera_forward = 0）下，绕原点变 up 不触发重调度；
-    // 切换为有向视锥后原地 90°/180°/360° 转动朝向应正确按新视锥增量收敛且与冷启动一致。
-    let mut omni_view = view_params(
-        [8.0, 15.5, 8.0],
-        [0.0, 0.0, 0.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        2,
-    );
-    streamer.update_view(omni_view);
-    ev = wait_idle(&mut streamer);
-    apply_ev(&mut live, &mut ev);
-    assert_eq!(live, *streamer.scheduling.lod_tree().desired());
-
-    omni_view.camera_up = [0.0, 1.0, 0.0];
-    streamer.update_view(omni_view);
-    assert!(streamer.is_idle());
-
-    view.camera_forward = [0.0, 0.0, -1.0];
     streamer.update_view(view);
-    ev = wait_idle(&mut streamer);
-    apply_ev(&mut live, &mut ev);
+    apply_ev(&mut live, &mut wait_idle(&mut streamer));
     assert_eq!(live, *streamer.scheduling.lod_tree().desired());
-
-    for fwd in [
-        [1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [-1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-    ] {
-        view.camera_forward = fwd;
-        streamer.update_view(view);
-        while !streamer.is_idle() {
-            ev.clear();
-            streamer.poll(&mut ev);
-            apply_ev(&mut live, &mut ev);
-            if !streamer.is_idle() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        assert_eq!(live, *streamer.scheduling.lod_tree().desired());
-    }
+    streamer.update_view(view);
+    assert!(streamer.is_idle());
 
     // 连续位移增量协调，完成后已交付集合与 loaded L0 严格一致。
     for pos in [[32.0, 15.5, -24.0], [72.0, 22.0, -64.0], [16.0, 15.5, 8.0]] {
         view.camera_pos = pos;
         streamer.update_view(view);
-        while !streamer.is_idle() {
-            ev.clear();
-            streamer.poll(&mut ev);
-            for event in ev.drain(..) {
-                match event {
-                    WorldEvent::MeshReady { coord, .. } => {
-                        live.insert(coord);
-                    }
-                    WorldEvent::MeshUnloaded(coord) => {
-                        assert!(live.remove(&coord));
-                    }
-                    WorldEvent::MeshSwap(batch) => {
-                        for (coord, _) in batch.install {
-                            live.insert(coord);
-                        }
-                        for coord in batch.unload {
-                            assert!(live.remove(&coord));
-                        }
-                    }
-                    WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
-                }
-            }
-            if !streamer.is_idle() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
+        apply_ev(&mut live, &mut wait_idle(&mut streamer));
         assert_eq!(live, *streamer.scheduling.lod_tree().desired());
         assert_eq!(
             streamer.chunks().keys().copied().collect::<HashSet<_>>(),
@@ -328,8 +231,7 @@ fn boundary_pacing_reuses_mesh_lru_with_zero_inflation_and_invalidates_on_edit()
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let mut streamer =
         WorldStreamer::new(generator, m1_config(1, 0)).with_content(Arc::clone(&content));
-    let make_view =
-        |x: f32| view_params([x, 12.0, 8.0], [0.0, 0.0, -1.0], 1, LodQuality::Medium, 2);
+    let make_view = |x: f32| view_params([x, 12.0, 8.0], 1, LodQuality::Medium, 2);
 
     let mut ev = Vec::new();
     streamer.update_view(make_view(8.0));
@@ -555,13 +457,7 @@ fn streamer_o1_sky_island_at_4000m_and_deep_mine_at_minus_1000m() {
     let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
 
     // 1. 浮空岛 y = +4,000m (cy = 250): 垂直根栈不得向 0m 地表膨胀，且可直接就地建造并生成碰撞体。
-    let sky_view = view_params(
-        [8.0, 4_000.0, 8.0],
-        [0.0, -1.0, 0.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        4,
-    );
+    let sky_view = view_params([8.0, 4_000.0, 8.0], MAX_LOD_LEVEL, LodQuality::Medium, 4);
     streamer.update_view(sky_view);
     let mut ev = wait_idle(&mut streamer);
     let (sky_ry_min, sky_ry_max) = streamer.scheduling.lod_tree().root_y_span().unwrap();
@@ -723,13 +619,11 @@ fn undo_triggered_cut_shrink_does_not_cache_stale_l0_mesh_in_lru() {
     // 纯空天写入 [16, 8208, 16] 处 1 块砖并收敛：脏覆盖细化至 L0 并交付砖块网格与碰撞体。
     let far_view = LodViewParams {
         camera_pos: [8.0, 4167.0, 8.0],
-        camera_forward: [0.0, -1.0, 0.0],
         fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
         viewport_height_px: crate::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 1,
         quality: LodQuality::Medium,
         root_radius: 2,
-        ..LodViewParams::default()
     };
     streamer.update_view(far_view);
     let mut ev = wait_idle(&mut streamer);
@@ -841,7 +735,6 @@ fn coarsening_work_makes_progress_under_near_backlog_and_cold_load_stays_nearest
     // 1. 纯冷加载（无 stale_delivered 粗化滞留）时，LOD 队列必须严格保持由近及远顺序。
     let initial_view = view_params_vh(
         [8.0, 16.0, 8.0],
-        [1.0, 0.0, 0.0],
         720.0,
         MAX_LOD_LEVEL,
         LodQuality::Medium,
@@ -929,17 +822,10 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
     // 且表面穿共棱形成 Deliver(C) -> UpdateSpec(B) -> UpdateSpec(D)。
     let mut found = None;
     for vh in [120.0_f32, 160.0, 200.0, 240.0, 280.0] {
-        let view1 = view_params_vh(
-            [16.0, 4.0, 16.0],
-            [1.0, 0.0, 0.0],
-            vh,
-            1,
-            LodQuality::Medium,
-            3,
-        );
+        let view1 = view_params_vh([16.0, 4.0, 16.0], vh, 1, LodQuality::Medium, 3);
         let mut t1 = crate::lod_tree::LodTree::default();
         let _ = t1.update(view1, content, |_, min_m, max_m| {
-            crate::NodeEval::from_class(generator.classify_region(min_m, max_m))
+            generator.classify_region(min_m, max_m)
         });
         for dz in [16.0_f32, 24.0, 32.0, 48.0] {
             let view2 = LodViewParams {
@@ -948,7 +834,7 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
             };
             let mut t2 = crate::lod_tree::LodTree::default();
             let _ = t2.update(view2, content, |_, min_m, max_m| {
-                crate::NodeEval::from_class(generator.classify_region(min_m, max_m))
+                generator.classify_region(min_m, max_m)
             });
             for &c in t2.desired() {
                 if c.level != 1 || c.coord.y != 0 || t1.is_desired(c) {
@@ -1019,7 +905,7 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
             .scheduling
             .lod_tree_mut_for_test()
             .update(view1, content, |_, min_m, max_m| {
-                crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+                streamer.generator.classify_region(min_m, max_m)
             });
     streamer.scheduling.set_view(view1);
     streamer
@@ -1098,13 +984,11 @@ fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propa
 
     let make_view = |cam_x: f32| LodViewParams {
         camera_pos: [cam_x, 4.0, 16.0],
-        camera_forward: [1.0, 0.0, 0.0],
         fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
         viewport_height_px: 60.0,
         max_lod: 2,
         quality: LodQuality::Medium,
         root_radius: 3,
-        ..LodViewParams::default()
     };
 
     // 1. x=4 建切面，仅标记 L1(1,0,0) 与非空 R=L2(1,0,0) 已交付并填当前 spec。
@@ -1113,7 +997,7 @@ fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propa
         .scheduling
         .lod_tree_mut_for_test()
         .update(v0, content, |_, min_m, max_m| {
-            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+            streamer.generator.classify_region(min_m, max_m)
         });
     streamer.scheduling.set_view(v0);
     streamer
@@ -1200,7 +1084,6 @@ fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
 
     let initial_view = view_params_vh(
         [8.0, 16.0, 8.0],
-        [1.0, 0.0, 0.0],
         720.0,
         MAX_LOD_LEVEL,
         LodQuality::Medium,
@@ -1209,9 +1092,7 @@ fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         initial_view,
         content,
-        |_, min_m, max_m| {
-            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
-        },
+        |_, min_m, max_m| streamer.generator.classify_region(min_m, max_m),
     );
     streamer.scheduling.set_view(initial_view);
     streamer
@@ -1287,7 +1168,6 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
 
     let view = view_params_vh(
         [8.0, 16.0, 8.0],
-        [1.0, 0.0, 0.0],
         720.0,
         MAX_LOD_LEVEL,
         LodQuality::Medium,
@@ -1298,7 +1178,7 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
         .scheduling
         .lod_tree_mut_for_test()
         .update(view, content, |_, min_m, max_m| {
-            crate::NodeEval::from_class(streamer.generator.classify_region(min_m, max_m))
+            streamer.generator.classify_region(min_m, max_m)
         });
     streamer.scheduling.set_view(view);
     streamer
@@ -1519,14 +1399,7 @@ fn hysteresis_and_stale_delivered_foldback_rebuilds_after_edit_and_reuses_unchan
     // 必须立即判失效（不可报 Ready），折返后自动重载重建而非复用旧网格。
     let mut stale_s =
         WorldStreamer::new(generator, m1_config(16, 0)).with_content(Arc::clone(&content));
-    let near_view = view_params_vh(
-        [8.0, 12.0, 8.0],
-        [0.0, 0.0, -1.0],
-        360.0,
-        1,
-        LodQuality::Low,
-        4,
-    );
+    let near_view = view_params_vh([8.0, 12.0, 8.0], 360.0, 1, LodQuality::Low, 4);
     let far_view = LodViewParams {
         camera_pos: [72.0, 12.0, 8.0],
         ..near_view
@@ -2296,13 +2169,11 @@ fn turnaround_flight_converges_with_zero_undelivered_target_chunks() {
     );
     let make_view = |pos: [f32; 3]| LodViewParams {
         camera_pos: pos,
-        camera_forward: [0.2474, -0.2182, -0.9437],
         max_lod: 4,
         quality: LodQuality::Medium,
         root_radius: 8,
         viewport_height_px: 1440.0,
         fov_y_rad: 45.0_f32.to_radians(),
-        ..LodViewParams::default()
     };
     let mut events = Vec::new();
     let start = [8.0_f32, 15.5, 8.0];
@@ -2375,13 +2246,11 @@ fn out_of_view_undo_fold_never_delivers_or_emits_phantom_mesh() {
     );
     let view = LodViewParams {
         camera_pos: [72.0, 8.0, 8.0],
-        camera_forward: [0.0, 0.0, -1.0],
         max_lod: 2,
         quality: LodQuality::High,
         root_radius: 2,
         viewport_height_px: 2160.0,
         fov_y_rad: 30.0_f32.to_radians(),
-        ..LodViewParams::default()
     };
     let cold_coord = ChunkCoord::new(100, -10, 0);
     let cold_lod = LodCoord::l0(cold_coord);
@@ -2443,13 +2312,11 @@ fn cold_load_matching_in_flight_coarse_ticket_is_preserved_across_camera_move() 
     );
     let make_view = |cam_x: f32| LodViewParams {
         camera_pos: [cam_x, -1.0, 8.0],
-        camera_forward: [0.0, 0.0, -1.0],
         max_lod: 1,
         quality: LodQuality::Medium,
         root_radius: 3,
         viewport_height_px: 175.0,
         fov_y_rad: 90.0_f32.to_radians(),
-        ..LodViewParams::default()
     };
     let target = LodCoord::new(1, ChunkCoord::new(0, -1, 0));
 
@@ -2618,17 +2485,11 @@ fn node_class_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
     };
 
     // 预热初始视图，之后统计稳态 1.5m 移动/折返/降档恢复时的缓存命中率与 Cut/Diff 一致性。
-    let initial = view_params(
-        [8.0, 14.0, 8.0],
-        [1.0, 0.0, 0.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        4,
-    );
+    let initial = view_params([8.0, 14.0, 8.0], MAX_LOD_LEVEL, LodQuality::Medium, 4);
     streamer.update_view(initial);
     let init_content = build_content(&streamer, initial);
     let _ = uncached_tree.update(initial, init_content, |node, _, _| {
-        crate::lod_tree::NodeEval::from_class(generator.classify_lod_node(node))
+        generator.classify_lod_node(node)
     });
     assert_eq!(
         streamer.scheduling.lod_tree().desired(),
@@ -2653,11 +2514,11 @@ fn node_class_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
     positions.push(([pos[0] + 16.0, pos[1], pos[2]], MAX_LOD_LEVEL));
 
     for (cam, max_lod) in positions {
-        let view = view_params(cam, [1.0, 0.0, 0.0], max_lod, LodQuality::Medium, 4);
+        let view = view_params(cam, max_lod, LodQuality::Medium, 4);
         streamer.update_view(view);
         let content = build_content(&streamer, view);
         let uncached_diff = uncached_tree.update(view, content, |node, _, _| {
-            crate::lod_tree::NodeEval::from_class(generator.classify_lod_node(node))
+            generator.classify_lod_node(node)
         });
         assert_eq!(
             streamer.scheduling.lod_tree().desired(),
@@ -2753,7 +2614,7 @@ fn node_class_cache_never_masks_dynamic_edits_or_undo_collapse() {
                 l1_origin[1] as f32 * 0.5 + l1_node.size_meters() * 0.5,
                 l1_origin[2] as f32 * 0.5 + l1_node.size_meters() * 0.5,
             ];
-            let view = view_params_vh(center_m, [1.0, 0.0, 0.0], 1440.0, 1, LodQuality::High, 2);
+            let view = view_params_vh(center_m, 1440.0, 1, LodQuality::High, 2);
 
             let mut streamer = WorldStreamer::new(generator, lod_config(1, 16, 2));
             streamer.update_view(view);
@@ -2850,13 +2711,7 @@ fn node_class_cache_stays_strictly_bounded_across_long_one_way_travel() {
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 8, 2));
 
     let mut pos = [8.0_f32, 14.0, 8.0];
-    streamer.update_view(view_params(
-        pos,
-        [1.0, 0.0, 0.0],
-        MAX_LOD_LEVEL,
-        LodQuality::Medium,
-        2,
-    ));
+    streamer.update_view(view_params(pos, MAX_LOD_LEVEL, LodQuality::Medium, 2));
     let origin_probe = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
     let _ = streamer.classify_lod_node_cached(origin_probe);
     assert!(
@@ -2869,13 +2724,7 @@ fn node_class_cache_stays_strictly_bounded_across_long_one_way_travel() {
     // 单向行进 2048m（跨越 8 个 L4 根格），验证离窗条目被实时回收且缓存不随距离线性增长。
     for _ in 0..128 {
         pos[0] += 16.0;
-        streamer.update_view(view_params(
-            pos,
-            [1.0, 0.0, 0.0],
-            MAX_LOD_LEVEL,
-            LodQuality::Medium,
-            2,
-        ));
+        streamer.update_view(view_params(pos, MAX_LOD_LEVEL, LodQuality::Medium, 2));
         let cache_len = streamer.scheduling.node_class_cache_len();
         peak_len = peak_len.max(cache_len);
         assert!(cache_len <= ViewScheduler::NODE_CLASS_CACHE_CAP);
@@ -2924,13 +2773,12 @@ fn high_backlog_incremental_move_and_turnaround_avoid_full_scans_and_preserve_in
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 64, 0));
 
-    let make_2k_view = |pos: [f32; 3], fwd: [f32; 3]| {
-        view_params_vh(pos, fwd, 1440.0, MAX_LOD_LEVEL, LodQuality::Medium, 7)
-    };
+    let make_2k_view =
+        |pos: [f32; 3]| view_params_vh(pos, 1440.0, MAX_LOD_LEVEL, LodQuality::Medium, 7);
 
     // 1. 先加载起点 2K 视角到稳态，确保存在大量在屏 L0..L4 节点。
     let start_pos = [8.0_f32, 24.0, 8.0];
-    streamer.update_view(make_2k_view(start_pos, [1.0, -0.15, 0.0]));
+    streamer.update_view(make_2k_view(start_pos));
     let mut ev = wait_idle(&mut streamer);
     assert!(streamer.is_idle());
     assert!(streamer.delivery.delivered_all_coords().len() >= 100);
@@ -2941,7 +2789,7 @@ fn high_backlog_incremental_move_and_turnaround_avoid_full_scans_and_preserve_in
         .scheduling
         .insert_in_flight_gen(ChunkCoord::new(99_999, 0, 99_999), 999_999);
     let jump_pos = [512.0_f32, 24.0, 512.0];
-    streamer.update_view(make_2k_view(jump_pos, [1.0, -0.15, 0.0]));
+    streamer.update_view(make_2k_view(jump_pos));
 
     let pending_gen_n = streamer.scheduling.pending_gen_len();
     let pending_lod_n = streamer.scheduling.pending_lod().len();
@@ -2953,7 +2801,7 @@ fn high_backlog_incremental_move_and_turnaround_avoid_full_scans_and_preserve_in
     );
     streamer.assert_transition_index_consistent();
 
-    // 3. 在数千级积压下执行连续移动（跨多个区块边界）+ 180° 掉头：
+    // 3. 在数千级积压下执行连续移动（跨多个区块边界）+ 反向折返：
     //    增量更新期间严禁对积压队列执行任何全表扫描、无界重建或主线程同步混合光照摘要提取。
     streamer.scheduling.reset_backlog_scan_counters();
     streamer.delivery.reset_stale_full_scans();
@@ -2962,10 +2810,11 @@ fn high_backlog_incremental_move_and_turnaround_avoid_full_scans_and_preserve_in
     let mut pos = jump_pos;
     for _ in 0..8 {
         pos[0] += 20.0;
-        streamer.update_view(make_2k_view(pos, [1.0, -0.15, 0.0]));
+        streamer.update_view(make_2k_view(pos));
     }
-    // 180° 掉头
-    streamer.update_view(make_2k_view(pos, [-1.0, -0.15, 0.0]));
+    // 反向跨块折返
+    pos[0] -= 20.0;
+    streamer.update_view(make_2k_view(pos));
 
     // 注入一个未加载但存在于 l0_supply_chunks 的混合区块，验证切入其 L0 视野时不会在 reconcile_view 主线程同步 extract。
     let mut editor = ChunkData::uniform(VoxelSample::AIR).edit();
@@ -2998,7 +2847,7 @@ fn high_backlog_incremental_move_and_turnaround_avoid_full_scans_and_preserve_in
         supply_target.y as f32 * 16.0 + 8.0,
         supply_target.z as f32 * 16.0 + 8.0,
     ];
-    streamer.update_view(make_2k_view(shift_to_supply, [-1.0, -0.15, 0.0]));
+    streamer.update_view(make_2k_view(shift_to_supply));
     assert!(streamer.scheduling.lod_tree().contains_l0(supply_target));
     assert!(
         streamer.lighting.pending_summary_extract_len() >= 1,
@@ -3010,15 +2859,15 @@ fn high_backlog_incremental_move_and_turnaround_avoid_full_scans_and_preserve_in
     assert_eq!(
         streamer.delivery.stale_full_scans(),
         0,
-        "高积压增量移动与 180° 掉头严禁触发 stale_delivered 全表扫描"
+        "高积压增量移动与反向折返严禁触发 stale_delivered 全表扫描"
     );
     assert_eq!(
         gen_full_retains, 0,
-        "高积压增量移动与 180° 掉头严禁触发 pending_gen 全表 retain"
+        "高积压增量移动与反向折返严禁触发 pending_gen 全表 retain"
     );
     assert_eq!(
         lod_full_retains, 0,
-        "高积压增量移动与 180° 掉头严禁触发 pending_lod 全表 retain"
+        "高积压增量移动与反向折返严禁触发 pending_lod 全表 retain"
     );
     assert_eq!(
         gen_reheapifies, 0,
@@ -3035,16 +2884,17 @@ fn high_backlog_incremental_move_and_turnaround_avoid_full_scans_and_preserve_in
     );
     streamer.assert_transition_index_consistent();
 
-    // 4. 恢复真实并发上限并推进交互移动 + 180° 掉头（此时 lod_slots > 0），验证仍保持零全表扫且最终收敛无遗漏。
+    // 4. 恢复真实并发上限并推进交互移动 + 反向折返（此时 lod_slots > 0），验证仍保持零全表扫且最终收敛无遗漏。
     streamer.scheduling.in_flight_gen_clear_for_test();
     streamer.set_in_flight_limits(64, 64);
     streamer.scheduling.reset_backlog_scan_counters();
     streamer.delivery.reset_stale_full_scans();
 
     pos[0] -= 48.0;
-    streamer.update_view(make_2k_view(pos, [1.0, -0.15, 0.0]));
+    streamer.update_view(make_2k_view(pos));
     streamer.poll(&mut ev);
-    streamer.update_view(make_2k_view(pos, [-1.0, -0.15, 0.0]));
+    pos[0] += 48.0;
+    streamer.update_view(make_2k_view(pos));
 
     let (_, gen_full_retains2, _, lod_full_retains2) = streamer.scheduling.backlog_scan_counters();
     assert_eq!(streamer.delivery.stale_full_scans(), 0);
@@ -3072,7 +2922,6 @@ fn high_backlog_turnaround_with_edits_and_physics_hold_converges_consistently() 
 
     let view0 = view_params_vh(
         [8.0, 20.0, 8.0],
-        [1.0, -0.2, 0.0],
         1080.0,
         MAX_LOD_LEVEL,
         LodQuality::Medium,
@@ -3097,14 +2946,13 @@ fn high_backlog_turnaround_with_edits_and_physics_hold_converges_consistently() 
         .unwrap();
     assert!(out1.modified_voxels > 0);
 
-    // 冻结流式槽位，执行大步移动与 180° 掉头制造积压，同时在积压态下撤销编辑并再次移动
+    // 冻结流式槽位，执行大步移动与反向折返制造积压，同时在积压态下撤销编辑并再次移动
     streamer.set_in_flight_limits(1, 0);
     streamer
         .scheduling
         .insert_in_flight_gen(ChunkCoord::new(88_888, 0, 88_888), 888_888);
     let far_view = view_params_vh(
         [280.0, 20.0, 280.0],
-        [1.0, -0.2, 0.0],
         1080.0,
         MAX_LOD_LEVEL,
         LodQuality::Medium,
@@ -3115,7 +2963,7 @@ fn high_backlog_turnaround_with_edits_and_physics_hold_converges_consistently() 
     assert!(streamer.scheduling.pending_lod().len() > 100);
     streamer.assert_transition_index_consistent();
 
-    // 积压状态下保留物理需求、执行撤销并掉头
+    // 积压状态下保留物理需求、执行撤销并折返
     assert_eq!(
         streamer.chunk_collision_readiness(phys_coord),
         AabbCollisionReadiness::Ready
@@ -3126,7 +2974,7 @@ fn high_backlog_turnaround_with_edits_and_physics_hold_converges_consistently() 
         AabbCollisionReadiness::Ready
     );
     streamer.update_view(LodViewParams {
-        camera_forward: [-1.0, -0.2, 0.0],
+        camera_pos: [232.0, 20.0, 232.0],
         ..far_view
     });
     streamer.assert_transition_index_consistent();
@@ -3156,14 +3004,7 @@ fn downgraded_l2_stale_ancestor_moving_out_of_l0_coverage_unloads_cleanly() {
     let mut streamer = WorldStreamer::new(generator, lod_config(2, 64, 0));
 
     // 1. 先在 max_lod = 2 下交付非空 L2 节点。
-    let v_l2 = view_params_vh(
-        [100.0, 12.0, 100.0],
-        [1.0, 0.0, 0.0],
-        200.0,
-        2,
-        LodQuality::Low,
-        2,
-    );
+    let v_l2 = view_params_vh([100.0, 12.0, 100.0], 200.0, 2, LodQuality::Low, 2);
     streamer.update_view(v_l2);
     let mut ev = wait_idle(&mut streamer);
     let l2_anc = streamer
@@ -3331,7 +3172,6 @@ fn focus_roundtrip_a_b_a_under_backpressure_reorders_pending_queues_without_inve
         .insert_in_flight_gen(ChunkCoord::new(77_777, 0, 77_777), 777_777);
     let view_a = view_params_vh(
         [8.0, 24.0, 8.0],
-        [1.0, 0.0, 0.0],
         720.0,
         MAX_LOD_LEVEL,
         LodQuality::Medium,
@@ -3345,7 +3185,6 @@ fn focus_roundtrip_a_b_a_under_backpressure_reorders_pending_queues_without_inve
     streamer.set_in_flight_limits(1, 0);
     let view_b = view_params_vh(
         [400.0, 24.0, 400.0],
-        [1.0, 0.0, 0.0],
         720.0,
         MAX_LOD_LEVEL,
         LodQuality::Medium,
@@ -3488,11 +3327,10 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 64, 0));
 
-    let make_2k_view = |pos: [f32; 3], fwd: [f32; 3]| {
-        view_params_vh(pos, fwd, 1440.0, MAX_LOD_LEVEL, LodQuality::Medium, 7)
-    };
+    let make_2k_view =
+        |pos: [f32; 3]| view_params_vh(pos, 1440.0, MAX_LOD_LEVEL, LodQuality::Medium, 7);
 
-    streamer.update_view(make_2k_view([8.0, 24.0, 8.0], [1.0, -0.15, 0.0]));
+    streamer.update_view(make_2k_view([8.0, 24.0, 8.0]));
     let mut ev = wait_idle(&mut streamer);
 
     // 先以背压远跳建立数千级真实积压队列，随后开放真实活跃并发槽模拟边走边后台完工放槽。
@@ -3500,8 +3338,10 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     streamer
         .scheduling
         .insert_in_flight_gen(ChunkCoord::new(66_666, 0, 66_666), 666_666);
-    let mut pos = [512.0_f32, 24.0, 512.0];
-    streamer.update_view(make_2k_view(pos, [1.0, -0.15, 0.0]));
+    // 初始 L4 根网格的 +X 边界为 (7 + 1) × 256m。跨到边界后，旧区域仍需粗化换挡，
+    // 新区域则可直接交付 MeshReady，避免把等待整批 MeshSwap 的回包误判成没有交付。
+    let mut pos = [2048.0_f32, 24.0, 8.0];
+    streamer.update_view(make_2k_view(pos));
     assert!(streamer.scheduling.pending_gen_len() >= 1000);
     assert!(streamer.scheduling.pending_lod().len() >= 300);
 
@@ -3519,13 +3359,8 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     let mut total_mesh_ready = 0_usize;
     const FRAMES: usize = 40;
     for frame in 0..FRAMES {
-        pos[0] += 4.0;
-        let fwd = if frame < 30 {
-            [1.0, -0.15, 0.0]
-        } else {
-            [-1.0, -0.15, 0.0]
-        };
-        streamer.update_view(make_2k_view(pos, fwd));
+        pos[0] += if frame < 30 { 4.0 } else { -4.0 };
+        streamer.update_view(make_2k_view(pos));
         let cur_focus = streamer.scheduling.focus_chunk();
         if cur_focus != prev_focus {
             focus_changes += 1;
@@ -3604,7 +3439,7 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
         .scheduling
         .insert_in_flight_gen(ChunkCoord::new(88_888, 0, 88_888), 888_888);
     let mut far_pos = [4096.0_f32, 24.0, 4096.0];
-    streamer.update_view(make_2k_view(far_pos, [1.0, -0.15, 0.0]));
+    streamer.update_view(make_2k_view(far_pos));
     assert!(streamer.scheduling.pending_gen_len() >= 1000);
     assert!(streamer.scheduling.pending_lod().len() >= 300);
 
@@ -3626,7 +3461,7 @@ fn continuous_moving_with_active_worker_completions_keeps_total_scans_bounded() 
     const PHASE2_FRAMES: usize = 16;
     for _frame in 0..PHASE2_FRAMES {
         far_pos[0] += 4.0;
-        streamer.update_view(make_2k_view(far_pos, [1.0, -0.15, 0.0]));
+        streamer.update_view(make_2k_view(far_pos));
         let cur_focus = streamer.scheduling.focus_chunk();
         if cur_focus != prev_focus_2 {
             focus_changes_2 += 1;
@@ -3710,13 +3545,11 @@ fn max_lod_zero_repeated_axial_moves_leave_zero_dirty_or_coarsening_backlog() {
 
     let make_l0_view = |x: f32| LodViewParams {
         camera_pos: [x, 24.0, 8.0],
-        camera_forward: [1.0, 0.0, 0.0],
         fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
         viewport_height_px: 720.0,
         max_lod: 0,
         quality: LodQuality::Medium,
         root_radius: 4,
-        ..LodViewParams::default()
     };
 
     let mut ev = Vec::new();
@@ -3757,13 +3590,11 @@ fn refine_subtree_l0_to_l1_merge_non_adjacent_to_coarsen_root_matches_full_propa
 
     let make_view = |camera_pos: [f32; 3], max_lod: u8, root_radius: i64| LodViewParams {
         camera_pos,
-        camera_forward: [1.0, 0.0, 0.0],
         fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
         viewport_height_px: 26.0,
         max_lod,
         quality: LodQuality::Medium,
         root_radius,
-        ..LodViewParams::default()
     };
 
     let coarsen_c = LodCoord::new(1, ChunkCoord::new(-1, 20, 0));
