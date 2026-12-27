@@ -3744,62 +3744,45 @@ fn max_lod_zero_repeated_axial_moves_leave_zero_dirty_or_coarsening_backlog() {
 fn refine_subtree_l0_to_l1_merge_non_adjacent_to_coarsen_root_matches_full_propagation() {
     use super::super::transition::TransitionAction;
 
+    // 地表位于 y=672m（1344 体素 × 0.5m/体素），令 R=L2(0,10,0) 的上下两层 L1（y=20 覆盖 [640,672]m、
+    // y=21 覆盖 [672,704]m）均跨地表成为 MaybeSurface；26px / 45° / Medium 下 L1 分裂阈值约 8.97m。
     let generator = TerrainGenerator::new(TerrainConfig {
         seed: 17,
-        base_height: 8,
+        base_height: 1344,
         relief: 0.0,
         sea_level: 0,
         caves: false,
     });
-    let mut streamer = WorldStreamer::new(generator, lod_config(2, 4, 0));
+    let mut streamer = WorldStreamer::new(generator, lod_config(2, 1, 0));
 
-    // 1. 先在 max_lod = 2 下交付高层祖先 R=L2(1,0,0) 与 C 内部 L0 子块，随后真实降档至 max_lod = 1：
-    //    C=L1(1,0,1) 位于 R 左侧，R 内部邻接 C 的 L1(2,0,1) 保持 L0 拆分态（不在旧 coarsening_priorities 中），
-    //    随后沿 +Z 增量移动使远离 C 的对角叶 target_d=L1(3,0,0) 由 8 个 L0 合并而来；
-    //    因为 R(L2) > view.max_lod(1)，若 changed_coarse 止于 view.max_lod 将漏过 stale R 并漏提优。
-    let make_view = |cam_z: f32, max_lod: u8| LodViewParams {
-        camera_pos: [96.0, 4.0, cam_z],
-        camera_forward: [0.0, 0.0, 1.0],
-        fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: 60.0,
-        max_lod,
-        quality: LodQuality::Medium,
-        root_radius: 4,
-        ..LodViewParams::default()
-    };
-
-    let coarsen_c = LodCoord::new(1, ChunkCoord::new(1, 0, 1));
-    let refine_r = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
-    let c_stale_l0 = LodCoord::l0(ChunkCoord::new(2, 0, 2));
-    let r_split_nb = LodCoord::new(1, ChunkCoord::new(2, 0, 1));
-    let target_d = LodCoord::new(1, ChunkCoord::new(3, 0, 0));
-
-    // v0: 在 max_lod = 2 下先交付 c_stale_l0；随后移至 v_mid 令 c_stale_l0 转为 stale 且交付期望高层 R=L2(1,0,0)。
-    streamer.set_in_flight_limits(0, 0);
-    let v0 = LodViewParams {
-        camera_pos: [40.0, 4.0, 40.0],
+    let make_view = |camera_pos: [f32; 3], max_lod: u8, root_radius: i64| LodViewParams {
+        camera_pos,
         camera_forward: [1.0, 0.0, 0.0],
         fov_y_rad: crate::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: 60.0,
-        max_lod: 2,
+        viewport_height_px: 26.0,
+        max_lod,
         quality: LodQuality::Medium,
-        root_radius: 4,
+        root_radius,
         ..LodViewParams::default()
     };
-    streamer.reconcile_view_inner(v0, false, false);
+
+    let coarsen_c = LodCoord::new(1, ChunkCoord::new(-1, 20, 0));
+    let refine_r = LodCoord::new(2, ChunkCoord::new(0, 10, 0));
+    let c_stale_l0 = LodCoord::l0(ChunkCoord::new(-2, 41, 0));
+    let target_d = LodCoord::new(1, ChunkCoord::new(1, 20, 0));
+
+    // v0 (max_lod = 2, root_radius = 1): 相机在 (-20, 672, 16) 使 C 内部 L0 细分并交付 c_stale_l0；
+    // v_mid 移至 (-50, 672, 16) 令 c_stale_l0 转为 stale 且右侧 R=L2(0,10,0) 处于合法 L2 粗叶态并交付 R。
+    streamer.set_in_flight_limits(0, 0);
+    streamer.update_view(make_view([-20.0, 672.0, 16.0], 2, 1));
     assert!(streamer.is_desired(c_stale_l0));
     {
-        let key = DeliveryKey::L0Full {
+        let key_l0 = DeliveryKey::L0Full {
             input_rev: streamer.surface_input_rev(c_stale_l0.coord),
         };
-        streamer.upsert_delivered(c_stale_l0, DeliveredNode::new(key, true));
+        streamer.upsert_delivered(c_stale_l0, DeliveredNode::new(key_l0, true));
     }
-
-    let v_mid = LodViewParams {
-        camera_pos: [-16.0, 4.0, 40.0],
-        ..v0
-    };
-    streamer.reconcile_view_inner(v_mid, false, false);
+    streamer.update_view(make_view([-50.0, 672.0, 16.0], 2, 1));
     assert!(streamer.delivery.is_stale(c_stale_l0));
     assert!(streamer.is_desired(refine_r));
     {
@@ -3807,31 +3790,53 @@ fn refine_subtree_l0_to_l1_merge_non_adjacent_to_coarsen_root_matches_full_propa
         streamer.upsert_delivered(refine_r, DeliveredNode::new(key_r, true));
     }
 
-    // 真实降档 max_lod: 2 -> 1，令高层 R=L2(1,0,0) 与 c_stale_l0 均处于 stale_delivered。
-    let v1 = make_view(24.0, 1);
-    streamer.reconcile_view_inner(v1, false, false);
+    // v1 (真实经 update_view 降档 max_lod: 2 -> 1, root_radius = 2):
+    // 相机在 (24, 672, 32)，R 的 8 个 L1 子节点距相机均 <= 8m (< 8.97m) 全拆为 L0，
+    // 而 C=L1(-1,20,0) 距相机 24m 成为期望粗叶且覆盖 c_stale_l0；R(L2 > view.max_lod) 留在 stale_delivered。
+    streamer.update_view(make_view([24.0, 672.0, 32.0], 1, 2));
     assert!(streamer.is_desired(coarsen_c));
     assert!(!streamer.is_desired(refine_r) && streamer.delivery.is_stale(refine_r));
     assert!(streamer.delivery.is_stale(c_stale_l0));
-    assert!(
-        !streamer.is_desired(r_split_nb),
-        "前置条件：v1 下 L1(2,0,1) 必须处于 L0 细化拆分态使 Deliver(C) 存在 1:2 过渡位"
-    );
-    assert!(
-        !streamer.is_desired(target_d),
-        "前置条件：v1 下 D=L1(3,0,0) 必须处于 L0 细化拆分态"
-    );
+    for dx in 0..2 {
+        for dy in 0..2 {
+            for dz in 0..2 {
+                let child = LodCoord::new(1, ChunkCoord::new(dx, 20 + dy, dz));
+                assert!(
+                    !streamer.is_desired(child),
+                    "前置条件：v1 下 R 的 L1 子节点 {child:?} 必须全拆为 L0"
+                );
+            }
+        }
+    }
     streamer.refresh_coarsening_priorities();
     assert_eq!(streamer.coarsening_priority_level(coarsen_c), Some(1));
-    assert!(!streamer.delivery.coarsening_priority_in_map(r_split_nb));
     assert!(!streamer.delivery.coarsening_priority_in_map(target_d));
+    // 严格鉴别前置：target_d 及其 6 个同层邻居均不可命中任何旧粗化/stale 触发条件，
+    // 否则即便 changed_coarse 止于 view.max_lod 也会被同层邻居误触置脏而空过。
+    for (_, dir) in crate::lod_tree::TRANSITION_FACE_DIRS {
+        let nb = LodCoord::new(
+            target_d.level,
+            target_d
+                .coord
+                .offset(dir[0], dir[1], dir[2])
+                .expect("neighbor offset valid"),
+        );
+        assert!(
+            !streamer.delivery.coarsening_priority_in_map(nb)
+                && !streamer.delivery.is_stale(nb)
+                && !(streamer.is_desired(nb) && streamer.stale_ancestor_count(nb) > 0)
+                && !streamer.delivery.pending_spec_contains(nb),
+            "前置鉴别条件不满足：target_d 的同层邻居 {nb:?} 已命中旧粗化图/stale 触发"
+        );
+    }
 
-    // 2. 保持 max_lod = 1 沿 +Z 增量移至 v2=make_view(56.0, 1)：
-    //    R 内部 8 个 L0 合并为非邻接新叶 target_d=L1(3,0,0)，而 C=L1(1,0,1) 保持期望且依赖 Refine(R)。
+    // v2 (同焦点降档态平移至 (20, 672, 32)):
+    // R 远侧 x=1 的四个 L1 叶距相机由 8m 变为 12m (> 8.97m) 从 L0 合并回 L1，近侧 x=0 仍拆；
+    // C 保持期望且依赖 Refine(R)，此时仅凭 changed_coarse 追到 L2 的 stale R 才能置脏并给 target_d 提优 Some(1)。
     streamer.delivery.reset_coarsening_priority_rebuilds();
-    streamer.reconcile_view_inner(make_view(56.0, 1), false, false);
+    streamer.update_view(make_view([20.0, 672.0, 32.0], 1, 2));
     assert!(streamer.is_desired(coarsen_c));
-    assert!(!streamer.is_desired(r_split_nb));
+    assert!(!streamer.is_desired(LodCoord::new(1, ChunkCoord::new(0, 20, 0))));
     assert!(streamer.is_desired(target_d) && target_d.has_ancestor(refine_r));
     let mut c_deps = Vec::new();
     streamer.push_action_dependencies(TransitionAction::Deliver(coarsen_c), &mut |dep| {
@@ -3841,6 +3846,14 @@ fn refine_subtree_l0_to_l1_merge_non_adjacent_to_coarsen_root_matches_full_propa
         c_deps.contains(&TransitionAction::Refine(refine_r)),
         "前置拓扑校验：Deliver(C) 必须依赖 Refine(R)"
     );
+    assert!(
+        streamer.delivery.coarsening_priorities_dirty(),
+        "降档态下 R 子树合并出非邻接新叶 D 必须经 changed_coarse 追至高层 stale R 并置脏粗化优先级"
+    );
+    // 模拟有槽位派发时按需刷新（仅当 dirty == true 才重算），验证增量子树合并后 target_d 获得 Some(1)。
+    if streamer.delivery.coarsening_priorities_dirty() {
+        streamer.refresh_coarsening_priorities();
+    }
     assert_eq!(
         streamer.coarsening_priority_level(target_d),
         Some(1),
