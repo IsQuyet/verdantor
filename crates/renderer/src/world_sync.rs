@@ -23,10 +23,9 @@ use world::{
     WorldStorage, WorldStreamer,
 };
 
-use crate::arena::{
-    ExtractedArenaDelta, GeometryAllocation, PoolSlice, SharedTerrainArena, TerrainGpuPools,
-    TerrainSlotGpu,
-};
+use crate::arena::{ExtractedArenaDelta, SharedTerrainArena, TerrainGpuPools};
+#[cfg(any(test, feature = "test-support"))]
+use crate::arena::{GeometryAllocation, PoolSlice, TerrainSlotGpu};
 use crate::arena_render::{
     ExtractedTerrainDraws, TerrainArenaBindGroups, TerrainIndirectState, TerrainPipelineCache,
     TerrainViewDrawTable, extract_arena_delta, extract_terrain_draws, init_terrain_arena_layouts,
