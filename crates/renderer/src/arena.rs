@@ -747,16 +747,17 @@ impl SlotAllocator {
         self.dirty_slots.push((slot, value));
     }
 
-    /// 延迟回收槽位 ID：在途 GPU 帧读完之前既不复用 ID，也不清零 GPU 槽位内容。
+    /// 当前快照立即撤销可见性。旧帧的命令先于本帧写入提交，ID 与几何区间仍延迟复用。
     pub fn free_deferred(&mut self, slot: u32, current_frame: u64, delay_frames: u64) {
         debug_assert!(slot < self.high_water);
         debug_assert!(self.active_count > 0);
         self.active_count -= 1;
+        self.dirty_slots.push((slot, TerrainSlotGpu::default()));
         self.pending_frees
             .push_back((current_frame.saturating_add(delay_frames), slot));
     }
 
-    /// 回收已过延迟帧阈值的槽位 ID，并排队写入空槽位描述符。
+    /// 回收已过延迟帧阈值的槽位 ID。
     pub fn reclaim_deferred(&mut self, current_frame: u64) -> usize {
         let mut reclaimed = 0_usize;
         while let Some(&(ready_frame, _)) = self.pending_frees.front() {
@@ -764,7 +765,6 @@ impl SlotAllocator {
                 break;
             }
             let (_, slot) = self.pending_frees.pop_front().expect("checked front");
-            self.dirty_slots.push((slot, TerrainSlotGpu::default()));
             self.free_list.push(slot);
             reclaimed += 1;
         }
@@ -1105,6 +1105,8 @@ pub struct TerrainGpuPools {
     pub slot_capacity: usize,
     /// CPU 侧槽位表镜像：槽位表扩容新建 GPU 缓冲时一次性重传全部存活槽位，避免旧区块坐标归零丢失。
     pub slots_shadow: Vec<TerrainSlotGpu>,
+    /// 按 (pool_ids, flags & FLAG_INDEX_U32) 排序，值为该桶可绘制槽位数（含视锥外）。
+    pub(crate) draw_buckets: BTreeMap<(u32, u32), u32>,
     pub limits_applied: bool,
     pub bind_group_generation: u64,
     pub last_upload_bytes: u64,
@@ -1138,6 +1140,7 @@ fn encode_slots_contiguous(slots: &[TerrainSlotGpu]) -> Vec<u8> {
 /// 将本帧脏槽位合入 CPU 镜像，并返回当前需要保留的最小槽位长度。
 fn apply_dirty_slots_to_shadow(
     shadow: &mut Vec<TerrainSlotGpu>,
+    buckets: &mut BTreeMap<(u32, u32), u32>,
     dirty_slots: &[(u32, TerrainSlotGpu)],
     needed_slots: usize,
 ) -> usize {
@@ -1148,8 +1151,27 @@ fn apply_dirty_slots_to_shadow(
     if shadow.len() < required {
         shadow.resize(required, TerrainSlotGpu::default());
     }
+    // 同帧可连续隐藏、恢复或替换同一槽位，严格按 GPU 写入顺序合并。
+    let key = |s: TerrainSlotGpu| {
+        (s.is_active() && s.index_count != 0)
+            .then_some((s.pool_ids, s.flags & TerrainSlotGpu::FLAG_INDEX_U32))
+    };
     for &(slot_id, data) in dirty_slots {
-        shadow[slot_id as usize] = data;
+        let old = std::mem::replace(&mut shadow[slot_id as usize], data);
+        let (before, after) = (key(old), key(data));
+        if before == after {
+            continue;
+        }
+        if let Some(k) = before {
+            let count = buckets.get_mut(&k).expect("活跃槽位已有绘制桶");
+            *count -= 1;
+            if *count == 0 {
+                buckets.remove(&k);
+            }
+        }
+        if let Some(k) = after {
+            *buckets.entry(k).or_default() += 1;
+        }
     }
     required
 }
@@ -1206,6 +1228,7 @@ impl TerrainGpuPools {
             self.slot_buffer = None;
             self.slot_capacity = 0;
             self.slots_shadow.clear();
+            self.draw_buckets.clear();
             self.bind_group_generation = self.bind_group_generation.wrapping_add(1);
         }
 
@@ -1290,8 +1313,12 @@ impl TerrainGpuPools {
         let dirty_slots = std::mem::take(&mut delta.dirty_slots);
         let needed_slots = delta.needed_slots;
         if !dirty_slots.is_empty() || self.slot_buffer.is_none() {
-            let live_len =
-                apply_dirty_slots_to_shadow(&mut self.slots_shadow, &dirty_slots, needed_slots);
+            let live_len = apply_dirty_slots_to_shadow(
+                &mut self.slots_shadow,
+                &mut self.draw_buckets,
+                &dirty_slots,
+                needed_slots,
+            );
             let recreated = self.ensure_slot_buffer(device, live_len);
             let stride = TerrainSlotGpu::min_size().get();
             if let Some(slot_buf) = self.slot_buffer.as_ref() {
@@ -1579,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_allocator_defers_zeroing_and_reuse_until_delay_frames_expire() {
+    fn slot_allocator_hides_freed_slots_immediately_but_defers_reuse() {
         let mut slots = SlotAllocator::new();
         let val = TerrainSlotGpu::new_active(
             ChunkCoord::new(1, 0, 0),
@@ -1600,17 +1627,13 @@ mod tests {
         slots.free_deferred(id, 10, FREE_RECLAIM_DELAY_FRAMES);
         assert_eq!(slots.active_count(), 0);
         assert_eq!(slots.pending_free_count(), 1);
-        assert!(
-            slots.take_dirty().is_empty(),
-            "延迟期内不得提前清零 GPU 槽位描述符"
-        );
+        assert_eq!(slots.take_dirty(), vec![(id, TerrainSlotGpu::default())]);
         assert_eq!(slots.reclaim_deferred(12), 0);
         assert_eq!(slots.alloc(val), 1, "延迟到期前必须分配新槽位");
         let _ = slots.take_dirty();
 
         assert_eq!(slots.reclaim_deferred(13), 1);
-        let dirty = slots.take_dirty();
-        assert_eq!(dirty, vec![(id, TerrainSlotGpu::default())]);
+        assert!(slots.take_dirty().is_empty());
         assert_eq!(slots.alloc(val), id, "延迟到期后必须复用已回收槽位");
     }
 
@@ -1656,6 +1679,7 @@ mod tests {
     #[test]
     fn encode_slots_contiguous_preserves_every_slot_across_growth_past_1024() {
         let mut shadow = Vec::new();
+        let mut buckets = BTreeMap::new();
         let total = INITIAL_SLOT_CAPACITY + 5;
         let mut initial_dirty = Vec::with_capacity(INITIAL_SLOT_CAPACITY);
         for i in 0..INITIAL_SLOT_CAPACITY {
@@ -1674,8 +1698,12 @@ mod tests {
             );
             initial_dirty.push((i as u32, s));
         }
-        let live_1 =
-            apply_dirty_slots_to_shadow(&mut shadow, &initial_dirty, INITIAL_SLOT_CAPACITY);
+        let live_1 = apply_dirty_slots_to_shadow(
+            &mut shadow,
+            &mut buckets,
+            &initial_dirty,
+            INITIAL_SLOT_CAPACITY,
+        );
         assert_eq!(live_1, INITIAL_SLOT_CAPACITY);
 
         let extra_dirty: Vec<(u32, TerrainSlotGpu)> = (INITIAL_SLOT_CAPACITY..total)
@@ -1698,8 +1726,15 @@ mod tests {
                 )
             })
             .collect();
-        let live_2 = apply_dirty_slots_to_shadow(&mut shadow, &extra_dirty, total);
+        let live_2 = apply_dirty_slots_to_shadow(&mut shadow, &mut buckets, &extra_dirty, total);
         assert_eq!(live_2, total);
+        assert_eq!(
+            buckets,
+            BTreeMap::from([
+                ((0, 0), INITIAL_SLOT_CAPACITY as u32),
+                ((0x10001, TerrainSlotGpu::FLAG_INDEX_U32), 5)
+            ])
+        );
 
         let encoded = encode_slots_contiguous(&shadow[..live_2]);
         let stride = TerrainSlotGpu::min_size().get() as usize;
@@ -1743,6 +1778,49 @@ mod tests {
             assert_eq!(flags, expected.flags, "slot {i}");
             assert_eq!(lod, expected.lod_level, "slot {i}");
         }
+    }
+
+    #[test]
+    fn buckets_follow_ordered_slot_changes_even_when_high_water_stays_nonzero() {
+        let mut shadow = Vec::new();
+        let mut buckets = BTreeMap::new();
+        let a = TerrainSlotGpu::new_active(
+            ChunkCoord::default(),
+            Vec3::ZERO,
+            Vec3::ONE,
+            0,
+            u16::MAX,
+            3,
+            0,
+            0,
+            6,
+            true,
+            true,
+        );
+        let mut hidden = a;
+        hidden.flags &= !TerrainSlotGpu::FLAG_ACTIVE;
+        let empty = TerrainSlotGpu {
+            index_count: 0,
+            ..a
+        };
+        apply_dirty_slots_to_shadow(
+            &mut shadow,
+            &mut buckets,
+            &[(64, a), (64, hidden), (64, a), (0, empty)],
+            65,
+        );
+        assert_eq!(
+            buckets,
+            BTreeMap::from([((0x3ffff, TerrainSlotGpu::FLAG_INDEX_U32), 1)])
+        );
+        apply_dirty_slots_to_shadow(
+            &mut shadow,
+            &mut buckets,
+            &[(64, TerrainSlotGpu::default())],
+            65,
+        );
+        assert_eq!(shadow.len(), 65);
+        assert!(buckets.is_empty());
     }
 
     #[test]
