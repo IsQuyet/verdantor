@@ -22,6 +22,7 @@ use std::{
 use ::physics::{RaycastHit, WorldCollider};
 use content::ContentRegistry;
 use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch};
+use storage::{StorageStats, WorldMeta, WorldStorage};
 use voxel::{
     BlockId, ChunkCoord, ChunkData, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, MemoryBreakdown,
     RegionClass, UndoConflict, VdbVolume,
@@ -35,7 +36,6 @@ use self::{
 use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate},
     lod_tree::LodQuality,
-    storage::{StorageStats, WorldStorage},
 };
 
 /// 交互游玩期主线程光照消费默认毫秒预算（跨硬件按时间限流，不写死机型块数）。
@@ -639,7 +639,7 @@ impl WorldStreamer {
     /// 若当前无在途检查点且存储健康，将当前内存脏集与 `meta`/`player` 投递给后台单写者线程。
     pub fn try_submit_checkpoint(
         &mut self,
-        meta: crate::storage::WorldMeta,
+        meta: WorldMeta,
         player: Option<&crate::inventory::PlayerProfile>,
     ) -> bool {
         self.poll_checkpoint();
@@ -649,7 +649,7 @@ impl WorldStreamer {
     /// 阻塞等待任何在途检查点并合并回执，随后在单笔 `redb` ACID 事务内原子落盘全部剩余脏块、`meta` 与可选 `player`。
     pub fn save_snapshot(
         &mut self,
-        meta: crate::storage::WorldMeta,
+        meta: WorldMeta,
         player: Option<&crate::inventory::PlayerProfile>,
     ) -> std::io::Result<()> {
         let lighting = &mut self.lighting;

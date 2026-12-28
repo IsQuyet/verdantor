@@ -11,20 +11,15 @@ use redb::{
 };
 use voxel::ChunkCoord;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use super::codec::encode_chunk_key;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use super::meta::REDB_FILE;
 use super::{
     WorldStorage,
-    codec::{
-        decode_chunk_key, decode_player_record_toml, encode_player_record, validate_chunk_record,
-    },
+    codec::{decode_chunk_key, decode_player_record, encode_player_record, validate_chunk_record},
     meta::{META_FILE, WorldMeta, write_meta_atomic},
 };
-use content::ContentRegistry;
-
-use crate::inventory::PlayerProfile;
 
 pub(super) const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -158,16 +153,12 @@ fn validate_readable_schema(db: &impl ReadableDatabase) -> io::Result<WorldMeta>
             ),
             other => redb_err_to_io(other.into()),
         })?;
-    let player_val = player_table
+    if let Some(player_val) = player_table
         .get(PLAYER_STATE_KEY)
         .map_err(|e| redb_err_to_io(e.into()))?
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "existing world.redb is missing player_state record",
-            )
-        })?;
-    let _ = decode_player_record_toml(player_val.value())?;
+    {
+        let _ = decode_player_record(player_val.value())?;
+    }
     read_txn
         .open_table(CHUNK_DIFFS_TABLE)
         .map_err(|e| match e {
@@ -265,9 +256,13 @@ pub(super) fn load_existing_db_state(
     Ok((db_meta, instance_id, saved_coords))
 }
 
-pub(super) fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Result<[u8; 16]> {
+pub(super) fn init_new_db_tables(
+    db: &Database,
+    encoded_meta: &[u8],
+    initial_player_state: Option<&[u8]>,
+) -> io::Result<[u8; 16]> {
     let instance_id = generate_world_instance_id();
-    let encoded_player = encode_player_record(&PlayerProfile::default())?;
+    let encoded_player = initial_player_state.map(encode_player_record);
     let write_txn = db.begin_write().map_err(|e| redb_err_to_io(e.into()))?;
     {
         let mut meta_table = write_txn
@@ -282,9 +277,11 @@ pub(super) fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Resu
         let mut player_table = write_txn
             .open_table(PLAYER_STATE_TABLE)
             .map_err(|e| redb_err_to_io(e.into()))?;
-        player_table
-            .insert(PLAYER_STATE_KEY, encoded_player.as_slice())
-            .map_err(|e| redb_err_to_io(e.into()))?;
+        if let Some(player_bytes) = encoded_player.as_deref() {
+            player_table
+                .insert(PLAYER_STATE_KEY, player_bytes)
+                .map_err(|e| redb_err_to_io(e.into()))?;
+        }
         let _chunks_table = write_txn
             .open_table(CHUNK_DIFFS_TABLE)
             .map_err(|e| redb_err_to_io(e.into()))?;
@@ -293,10 +290,9 @@ pub(super) fn init_new_db_tables(db: &Database, encoded_meta: &[u8]) -> io::Resu
     Ok(instance_id)
 }
 
-pub(super) fn read_player_profile_from_db_inner(
+pub(super) fn read_player_state_from_db_inner(
     db: &impl ReadableDatabase,
-    content: &ContentRegistry,
-) -> Result<PlayerProfile, Result<redb::Error, io::Error>> {
+) -> Result<Option<Vec<u8>>, Result<redb::Error, io::Error>> {
     let read_txn = db.begin_read().map_err(|e| Ok(e.into()))?;
     let table = read_txn
         .open_table(PLAYER_STATE_TABLE)
@@ -307,26 +303,18 @@ pub(super) fn read_player_profile_from_db_inner(
             )),
             other => Ok(other.into()),
         })?;
-    let value = table
-        .get(PLAYER_STATE_KEY)
-        .map_err(|e| Ok(e.into()))?
-        .ok_or_else(|| {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing player_state record in world.redb",
-            ))
-        })?;
-    let text = decode_player_record_toml(value.value()).map_err(Err)?;
-    PlayerProfile::from_toml_str(text, content)
-        .map_err(|msg| Err(io::Error::new(io::ErrorKind::InvalidData, msg)))
+    let Some(value) = table.get(PLAYER_STATE_KEY).map_err(|e| Ok(e.into()))? else {
+        return Ok(None);
+    };
+    let payload = decode_player_record(value.value()).map_err(Err)?;
+    Ok(Some(payload.to_vec()))
 }
 
-pub(super) fn read_player_profile_from_readable(
+pub(super) fn read_player_state_from_readable(
     db: &impl ReadableDatabase,
-    content: &ContentRegistry,
-) -> io::Result<PlayerProfile> {
-    match read_player_profile_from_db_inner(db, content) {
-        Ok(profile) => Ok(profile),
+) -> io::Result<Option<Vec<u8>>> {
+    match read_player_state_from_db_inner(db) {
+        Ok(bytes) => Ok(bytes),
         Err(Ok(redb_err)) => Err(redb_err_to_io(redb_err)),
         Err(Err(io_err)) => Err(io_err),
     }
@@ -339,8 +327,9 @@ pub(super) fn compact_db(db_mut: &mut Database) -> Result<(), redb::Error> {
         .map_err(Into::into)
 }
 
-#[cfg(test)]
-pub(crate) fn inject_corrupt_chunk_record_for_test(dir: &Path, coord: ChunkCoord, raw: &[u8]) {
+/// 测试辅助：向指定世界目录的 `world.redb` 注入原始坏区块记录字节。
+#[cfg(any(test, feature = "test-support"))]
+pub fn inject_corrupt_chunk_record(dir: &Path, coord: ChunkCoord, raw: &[u8]) {
     let db = Database::open(dir.join(REDB_FILE)).expect("open redb for fault injection");
     let txn = db.begin_write().expect("begin write");
     {
@@ -352,11 +341,10 @@ pub(crate) fn inject_corrupt_chunk_record_for_test(dir: &Path, coord: ChunkCoord
     txn.commit().expect("commit fault injection");
 }
 
-#[cfg(test)]
-pub(crate) fn make_valid_crc_bad_payload_chunk_record_for_test(
-    coord: ChunkCoord,
-    bad_payload: &[u8],
-) -> Vec<u8> {
+/// 测试辅助：构造包头与 CRC32 合法但内部体素载荷非法的 `VDCK` 记录字节。
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn make_valid_crc_bad_payload_chunk_record(coord: ChunkCoord, bad_payload: &[u8]) -> Vec<u8> {
     let key = encode_chunk_key(coord);
     let mut out = Vec::with_capacity(8 + bad_payload.len());
     out.extend_from_slice(b"VDCK");
@@ -368,14 +356,14 @@ pub(crate) fn make_valid_crc_bad_payload_chunk_record_for_test(
 }
 
 /// 可在测试中按需注入真实 `io::Error` 的 `FileBackend` 包装器，用于验证 `redb 5.0.0` `PreviousIo` 丢句柄重开恢复。
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub(crate) struct ToggleableFileBackend {
     inner: redb::backends::FileBackend,
     fail_writes: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl ToggleableFileBackend {
     pub(crate) fn open_path(
         path: &Path,
@@ -397,7 +385,7 @@ impl ToggleableFileBackend {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl redb::StorageBackend for ToggleableFileBackend {
     fn len(&self) -> Result<u64, redb::BackendError> {
         self.inner.len()

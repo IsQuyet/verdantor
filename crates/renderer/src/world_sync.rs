@@ -14,6 +14,7 @@ use std::time::Instant;
 use bevy::prelude::*;
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 use mesher::SurfaceGeometry;
+use storage::{StorageStats, WorldStorage};
 use voxel::ChunkCoord;
 #[cfg(any(test, feature = "test-support"))]
 use world::MeshSwapBatch;
@@ -21,8 +22,8 @@ use world::MeshSwapBatch;
 use world::TerrainGenerator;
 use world::{
     ContentRegistry, LOD_LEVEL_COUNT, LodCoord, LodQuality, LodViewParams, MAX_LOD_LEVEL,
-    StorageStats, StreamerConfig, TerrainConfig, WorldEvent, WorldStats, WorldStorage,
-    WorldStreamer, terrain_generator_from_registry,
+    StreamerConfig, TerrainConfig, WorldEvent, WorldStats, WorldStreamer,
+    terrain_generator_from_registry,
 };
 
 use crate::arena::{ExtractedArenaDelta, SharedTerrainArena, TerrainGpuPools};

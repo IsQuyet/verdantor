@@ -7,16 +7,12 @@ use std::{
     },
 };
 
-use voxel::{BlockId, ChunkData, ChunkIndex};
+use voxel::{BlockId, ChunkData, ChunkIndex, VoxelSample};
 
 use super::super::META_FILE;
-use crate::ContentRegistry;
 
-pub(super) fn brick_id() -> BlockId {
-    ContentRegistry::builtin_core()
-        .block_id_by_name("core:brick")
-        .expect("core:brick")
-}
+pub(super) const TEST_BRICK: BlockId = BlockId(1);
+pub(super) const TEST_WOOD: BlockId = BlockId(2);
 
 pub(super) struct TempWorldDir {
     pub(super) path: PathBuf,
@@ -38,6 +34,10 @@ impl Drop for TempWorldDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+pub(super) fn sample_chunk() -> ChunkData {
+    ChunkData::uniform(VoxelSample::AIR)
 }
 
 pub(super) fn edit_single_block(

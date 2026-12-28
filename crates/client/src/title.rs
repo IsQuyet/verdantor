@@ -11,12 +11,13 @@ use bevy::prelude::*;
 use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::{Ime, PrimaryWindow};
-use voxel::ChunkCoord;
-use world::{
-    ContentRegistry, MAX_WORLD_DISPLAY_NAME_CHARS, PlayMode, WorldHealth, WorldStorage,
-    WorldSummary, create_world_dir, delete_world_dir, inspect_world_health, list_worlds,
-    next_default_world_name, normalize_world_display_name, parse_seed_input,
+use storage::{
+    MAX_WORLD_DISPLAY_NAME_CHARS, WorldHealth, WorldStorage, WorldSummary, create_world_dir,
+    delete_world_dir, inspect_world_health, list_worlds, next_default_world_name,
+    normalize_world_display_name, parse_seed_input,
 };
+use voxel::ChunkCoord;
+use world::{ContentRegistry, PlayMode, PlayerProfile};
 
 use crate::data_paths::LocalDataPaths;
 use crate::editing::EditState;
@@ -1265,11 +1266,20 @@ fn submit_new_world(
         }
     };
     let seed = parse_seed_input(&title.seed_input);
+    let default_player = match PlayerProfile::default().to_storage_bytes() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            title.error = Some(err);
+            return;
+        }
+    };
     let world_dir = match create_world_dir(
         &lifecycle.data_paths.saves_dir(),
         &valid_name,
         seed,
-        &lifecycle.base_registry.0,
+        lifecycle.base_registry.0.natural_palette(),
+        lifecycle.base_registry.0.block_palette(),
+        Some(&default_player),
     ) {
         Ok(dir) => dir,
         Err(err) => {
@@ -1300,7 +1310,7 @@ fn load_world(
     let (storage, meta, bound_registry) =
         open_world_storage(world_dir, &lifecycle.base_registry.0)?;
     let bound_arc = Arc::new(bound_registry);
-    let profile = storage.load_player_profile(&bound_arc).map_err(|err| {
+    let raw_player = storage.load_player_state().map_err(|err| {
         let confirmed_db_fault =
             WorldStorage::is_confirmed_db_fault_error(&err).then(|| format_db_fault_reason(&err));
         OpenWorldError {
@@ -1308,6 +1318,12 @@ fn load_world(
             confirmed_db_fault,
         }
     })?;
+    let profile = PlayerProfile::from_storage_bytes(raw_player.as_deref(), &bound_arc).map_err(
+        |message| OpenWorldError {
+            message: format!("Failed to load player profile from world.redb: {message}"),
+            confirmed_db_fault: None,
+        },
+    )?;
 
     let interactive = lifecycle.cam_state.interactive;
     let look_sensitivity = lifecycle.cam_state.look_sensitivity;
@@ -2177,11 +2193,27 @@ mod tests {
         );
     }
 
+    fn create_test_world(
+        root: &Path,
+        name: &str,
+        seed: u64,
+        reg: &ContentRegistry,
+    ) -> Result<PathBuf, String> {
+        create_world_dir(
+            root,
+            name,
+            seed,
+            reg.natural_palette(),
+            reg.block_palette(),
+            None,
+        )
+    }
+
     #[test]
     fn save_and_title_after_play_row_blocks_same_and_next_frame_click_through() {
         let guard = TempSavesGuard::new("anti_click_through");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
-        world::create_world_dir(&guard.0, "world-1", 42, &base_reg).unwrap();
+        create_test_world(&guard.0, "world-1", 42, &base_reg).unwrap();
         let (mut app, _) = setup_title_test_app(guard.0.clone());
 
         // 从世界列表 PlayRow(0) 进入世界，再按 Esc 打开暂停菜单。
@@ -2375,7 +2407,7 @@ mod tests {
             assert_eq!(world.resource::<Assets<Mesh>>().len(), 0);
             assert_eq!(world.resource::<WorldSyncState>().visible_mesh_count(), 0);
             let dir_a = &world.resource::<TitleState>().worlds[0];
-            assert!(world::is_date_crockford_world_dir_name(&dir_a.dir_name));
+            assert!(storage::is_date_crockford_world_dir_name(&dir_a.dir_name));
             assert_eq!(dir_a.display_name, "world-1");
             assert!(dir_a.is_healthy());
             assert!(
@@ -2447,7 +2479,7 @@ mod tests {
         let dir_b_name = app.world().resource::<TitleState>().worlds[row_world2]
             .dir_name
             .clone();
-        assert!(world::is_date_crockford_world_dir_name(&dir_b_name));
+        assert!(storage::is_date_crockford_world_dir_name(&dir_b_name));
         assert_ne!(dir_a_name, dir_b_name);
         click_title(&mut app, TitleAction::DeleteRow(row_world2));
         assert_eq!(
@@ -2508,14 +2540,14 @@ mod tests {
 
         let guard = TempSavesGuard::new("fault_ui");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
-        let healthy_dir = world::create_world_dir(&guard.0, "good-world", 123, &base_reg).unwrap();
+        let healthy_dir = create_test_world(&guard.0, "good-world", 123, &base_reg).unwrap();
         let healthy_dir_name = healthy_dir
             .file_name()
             .unwrap()
             .to_str()
             .unwrap()
             .to_owned();
-        assert!(world::is_date_crockford_world_dir_name(&healthy_dir_name));
+        assert!(storage::is_date_crockford_world_dir_name(&healthy_dir_name));
         let corrupt_dir = guard.0.join("bad-meta");
         fs::create_dir_all(&corrupt_dir).unwrap();
         fs::write(corrupt_dir.join("world.meta"), b"CORRUPT").unwrap();
@@ -2677,7 +2709,7 @@ mod tests {
         click_title(&mut app, TitleAction::CreateAndPlay);
         step_until_world_settled(&mut app);
 
-        let world_dir = world::list_worlds(&guard.0)
+        let world_dir = storage::list_worlds(&guard.0)
             .into_iter()
             .find(|w| w.display_name == "world-1")
             .unwrap()
@@ -2967,7 +2999,7 @@ mod tests {
         app.world_mut().resource_mut::<TitleState>().seed_input = "quit-retry".to_owned();
         click_title(&mut app, TitleAction::CreateAndPlay);
         step_until_world_settled(&mut app);
-        let world_dir = world::list_worlds(&guard.0)
+        let world_dir = storage::list_worlds(&guard.0)
             .into_iter()
             .find(|w| w.display_name == "world-1")
             .unwrap()
@@ -3084,7 +3116,11 @@ mod tests {
         assert!(meta.walk_mode);
         let loaded_chunk = reopened.load_chunk(b_cc).unwrap().unwrap();
         assert_eq!(loaded_chunk.get(b_lp.index()).block, brick_id);
-        let profile = reopened.load_player_profile(&bound).unwrap();
+        let profile = PlayerProfile::from_storage_bytes(
+            reopened.load_player_state().unwrap().as_deref(),
+            &bound,
+        )
+        .unwrap();
         assert_eq!(profile.play_mode, PlayMode::Creative);
         assert_eq!(profile.inventory.instances().len(), 1);
         assert_eq!(profile.inventory.instances()[0].count, 6);
@@ -3100,7 +3136,7 @@ mod tests {
         app.world_mut().resource_mut::<TitleState>().seed_input = "quit-discard".to_owned();
         click_title(&mut app, TitleAction::CreateAndPlay);
         step_until_world_settled(&mut app);
-        let world_dir = world::list_worlds(&guard.0)
+        let world_dir = storage::list_worlds(&guard.0)
             .into_iter()
             .find(|w| w.display_name == "world-1")
             .unwrap()
@@ -3160,12 +3196,14 @@ mod tests {
         assert!((meta.player_yaw_pitch[0] - initial_yaw).abs() < 1e-5);
         assert_eq!(reopened.saved_chunk_count(), 0);
         assert!(
-            reopened
-                .load_player_profile(&bound)
-                .unwrap()
-                .inventory
-                .instances()
-                .is_empty()
+            PlayerProfile::from_storage_bytes(
+                reopened.load_player_state().unwrap().as_deref(),
+                &bound
+            )
+            .unwrap()
+            .inventory
+            .instances()
+            .is_empty()
         );
         reopened.flush_and_shutdown().expect("shutdown");
     }
@@ -3181,7 +3219,7 @@ mod tests {
         app.world_mut().resource_mut::<TitleState>().seed_input = "title-autosave-gate".to_owned();
         click_title(&mut app, TitleAction::CreateAndPlay);
         step_until_world_settled(&mut app);
-        let world_dir = world::list_worlds(&guard.0)
+        let world_dir = storage::list_worlds(&guard.0)
             .into_iter()
             .find(|w| w.display_name == "world-1")
             .unwrap()
@@ -3297,23 +3335,33 @@ mod tests {
         assert!((meta.player_yaw_pitch[0] - initial_yaw).abs() < 1e-5);
         assert_eq!(reopened.saved_chunk_count(), 0);
         assert!(
-            reopened
-                .load_player_profile(&bound)
-                .unwrap()
-                .inventory
-                .instances()
-                .is_empty()
+            PlayerProfile::from_storage_bytes(
+                reopened.load_player_state().unwrap().as_deref(),
+                &bound
+            )
+            .unwrap()
+            .inventory
+            .instances()
+            .is_empty()
         );
         reopened.flush_and_shutdown().expect("shutdown");
     }
 
     #[test]
-    fn title_ui_marks_legacy_chunks_log_save_as_unsupported_unplayable_and_deletable() {
+    fn title_ui_marks_world_missing_redb_with_stray_log_as_faulted_and_deletable() {
         let guard = TempSavesGuard::new("legacy_ui");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
-        let legacy_dir = world::create_world_dir(&guard.0, "legacy-v0", 99, &base_reg).unwrap();
+        let legacy_dir = create_world_dir(
+            &guard.0,
+            "legacy-v0",
+            99,
+            base_reg.natural_palette(),
+            base_reg.block_palette(),
+            None,
+        )
+        .unwrap();
         let legacy_dir_name = legacy_dir.file_name().unwrap().to_str().unwrap().to_owned();
-        assert!(world::is_date_crockford_world_dir_name(&legacy_dir_name));
+        assert!(storage::is_date_crockford_world_dir_name(&legacy_dir_name));
         fs::remove_file(legacy_dir.join("world.redb")).unwrap();
         fs::write(legacy_dir.join("chunks.log"), b"VDRC_LEGACY").unwrap();
 
@@ -3324,8 +3372,8 @@ mod tests {
             let worlds = &world.resource::<TitleState>().worlds;
             assert_eq!(worlds.len(), 1);
             assert!(!worlds[0].is_healthy());
-            let reason = worlds[0].fault_reason().expect("legacy fault reason");
-            assert!(reason.is_ascii() && reason.contains("Unsupported legacy"));
+            let reason = worlds[0].fault_reason().expect("fault reason");
+            assert!(reason.is_ascii() && reason.contains("Missing world.redb"));
 
             let mut text_q = world.query::<(&TitleTextSlot, &Text)>();
             for (slot, text) in text_q.iter(world) {
@@ -3335,7 +3383,7 @@ mod tests {
                         assert_eq!(text.0, format!("[FAULT] {legacy_dir_name}"));
                     }
                     TitleTextSlot::RowInfo(0) => {
-                        assert!(text.0.contains("Unsupported legacy"));
+                        assert!(text.0.contains("Missing world.redb"));
                     }
                     _ => {}
                 }
@@ -3368,21 +3416,22 @@ mod tests {
     fn title_ui_rejects_world_missing_redb_even_if_deleted_after_listing_without_recreating_db() {
         let guard = TempSavesGuard::new("missing_redb_ui");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
-        let world_dir = world::create_world_dir(&guard.0, "vanished-db", 77, &base_reg).unwrap();
+        let world_dir = create_test_world(&guard.0, "vanished-db", 77, &base_reg).unwrap();
         let vanished_dir_name = world_dir.file_name().unwrap().to_str().unwrap().to_owned();
-        assert!(world::is_date_crockford_world_dir_name(&vanished_dir_name));
+        assert!(storage::is_date_crockford_world_dir_name(
+            &vanished_dir_name
+        ));
         assert!(!world_dir.join("player.toml").exists());
 
         // 1. 选档前已缺失 world.redb：标题列表必须直接标为 Faulted 且禁止游玩。
-        let pre_missing =
-            world::create_world_dir(&guard.0, "already-missing", 88, &base_reg).unwrap();
+        let pre_missing = create_test_world(&guard.0, "already-missing", 88, &base_reg).unwrap();
         let missing_dir_name = pre_missing
             .file_name()
             .unwrap()
             .to_str()
             .unwrap()
             .to_owned();
-        assert!(world::is_date_crockford_world_dir_name(&missing_dir_name));
+        assert!(storage::is_date_crockford_world_dir_name(&missing_dir_name));
         assert!(!pre_missing.join("player.toml").exists());
         fs::remove_file(pre_missing.join("world.redb")).unwrap();
 
@@ -3453,13 +3502,13 @@ mod tests {
         click_title(&mut app, TitleAction::CreateAndPlay);
         step_until_world_settled(&mut app);
 
-        let world_summary = world::list_worlds(&guard.0)
+        let world_summary = storage::list_worlds(&guard.0)
             .into_iter()
             .find(|w| w.display_name == "world-1")
             .unwrap();
         let world_dir = world_summary.path;
         let world_dir_name = world_summary.dir_name;
-        assert!(world::is_date_crockford_world_dir_name(&world_dir_name));
+        assert!(storage::is_date_crockford_world_dir_name(&world_dir_name));
         let (edited_vox, brick_id) = {
             let world = app.world_mut();
             let reg = Arc::clone(&world.resource::<BaseContentRegistry>().0);
@@ -3494,7 +3543,7 @@ mod tests {
         press_key(&mut app, KeyCode::Escape);
         click_menu(&mut app, MenuAction::SaveAndTitle);
         assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
-        let expected_meta = world::WorldStorage::read_meta(&world_dir).unwrap();
+        let expected_meta = storage::WorldStorage::read_meta(&world_dir).unwrap();
 
         // 2. 损坏 world.meta，刷新标题页：必须显示为 Recoverable，显示 Recover 按钮、隐藏 Play 按钮。
         fs::write(world_dir.join("world.meta"), b"CORRUPT_SUMMARY_BYTES").unwrap();
@@ -3600,7 +3649,7 @@ mod tests {
             assert_eq!(inv.profile.play_mode, PlayMode::Creative);
             assert_eq!(inv.profile.inventory.total_count("core:brick"), 9);
             assert_eq!(
-                world::WorldStorage::read_meta(&world_dir).unwrap(),
+                storage::WorldStorage::read_meta(&world_dir).unwrap(),
                 expected_meta
             );
         }
@@ -3701,7 +3750,7 @@ mod tests {
         let guard = TempSavesGuard::new("intact_meta_bad_id_ui");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
         let world_dir =
-            world::create_world_dir(&guard.0, "meta-ok-bad-id", 0xCAFE_1234, &base_reg).unwrap();
+            create_test_world(&guard.0, "meta-ok-bad-id", 0xCAFE_1234, &base_reg).unwrap();
         let world_dir_name = world_dir.file_name().unwrap().to_str().unwrap().to_owned();
         let meta_before = fs::read(world_dir.join("world.meta")).unwrap();
 
@@ -3868,7 +3917,7 @@ mod tests {
         assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
 
         // 6. 一般加载失败（如 world.redb 正被另一打开句柄锁占用）不得把完好世界误标为 Faulted。
-        let external_lock = world::WorldStorage::open_existing(&world_dir).unwrap();
+        let external_lock = storage::WorldStorage::open_existing(&world_dir).unwrap();
         click_title(&mut app, TitleAction::PlayRow(0));
         assert_eq!(
             app.world().resource::<PauseMenuState>().mode,
@@ -3930,7 +3979,7 @@ mod tests {
         let guard = TempSavesGuard::new("play_boundary_and_repair");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
         let world_dir =
-            world::create_world_dir(&guard.0, "stale-play-world", 0x2468_ACE0, &base_reg).unwrap();
+            create_test_world(&guard.0, "stale-play-world", 0x2468_ACE0, &base_reg).unwrap();
         let world_dir_name = world_dir.file_name().unwrap().to_str().unwrap().to_owned();
         let (mut app, _) = setup_title_test_app(guard.0.clone());
         assert!(app.world().resource::<TitleState>().worlds[0].is_healthy());
@@ -4047,7 +4096,7 @@ mod tests {
         );
         assert!(world_dir.join("world.meta").is_file());
         assert_eq!(
-            world::WorldStorage::read_meta(&world_dir).unwrap().seed,
+            storage::WorldStorage::read_meta(&world_dir).unwrap().seed,
             0x2468_ACE0
         );
     }
@@ -4058,7 +4107,7 @@ mod tests {
         let guard = TempSavesGuard::new("meta_dir_no_db_fault_cache");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
         let world_dir =
-            world::create_world_dir(&guard.0, "meta-dir-world", 0xBEEF_4321, &base_reg).unwrap();
+            create_test_world(&guard.0, "meta-dir-world", 0xBEEF_4321, &base_reg).unwrap();
         let world_dir_name = world_dir.file_name().unwrap().to_str().unwrap().to_owned();
         let redb_path = world_dir.join("world.redb");
 
@@ -4144,7 +4193,7 @@ mod tests {
         );
         assert!(world_dir.join("world.meta").is_file());
         assert_eq!(
-            world::WorldStorage::read_meta(&world_dir).unwrap().seed,
+            storage::WorldStorage::read_meta(&world_dir).unwrap().seed,
             0xBEEF_4321
         );
     }
@@ -4158,7 +4207,7 @@ mod tests {
         //    初列保持纯文件系统 Healthy；点击 Play 后真实打开的完整性校验返回 Corrupted，
         //    通过结构化错误直接写入 confirmed_db_faults，刷新后保持 Faulted 并隐藏 Play/Recover。
         let play_world =
-            world::create_world_dir(&guard.0, "tail-trunc-play", 0x1357_2468, &base_reg).unwrap();
+            create_test_world(&guard.0, "tail-trunc-play", 0x1357_2468, &base_reg).unwrap();
         let play_dir_name = play_world.file_name().unwrap().to_str().unwrap().to_owned();
         let play_redb = play_world.join("world.redb");
         let mut play_bytes = fs::read(&play_redb).unwrap();
@@ -4213,7 +4262,7 @@ mod tests {
         //    初列保持纯文件系统 Recoverable；点击 Recover 拒开后同样直接标为 Faulted、隐藏 Play/Recover，
         //    且再次 refresh_worlds 后仍保持 Faulted。
         let recover_guard = TempSavesGuard::new("tail_trunc_1b_recover_ui");
-        let recover_world = world::create_world_dir(
+        let recover_world = create_test_world(
             &recover_guard.0,
             "tail-trunc-recover",
             0x2468_1357,
@@ -4326,7 +4375,7 @@ mod tests {
                 assert_eq!(worlds.len(), 4);
                 for summary in worlds {
                     assert!(
-                        world::is_date_crockford_world_dir_name(&summary.dir_name),
+                        storage::is_date_crockford_world_dir_name(&summary.dir_name),
                         "unexpected dir_name={}",
                         summary.dir_name
                     );
@@ -4424,26 +4473,19 @@ mod tests {
         }
     }
 
-    fn test_crc32(bytes: &[u8]) -> u32 {
-        let mut crc = !0_u32;
-        for &b in bytes {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-
     #[test]
     fn title_ui_rejects_v1_world_as_faulted_blocks_play_and_allows_safe_delete() {
         let guard = TempSavesGuard::new("v1_reject_ui");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
-        let v1_dir = world::create_world_dir(&guard.0, "old-v1-save", 909, &base_reg).unwrap();
+        let v1_dir = create_world_dir(
+            &guard.0,
+            "old-v1-save",
+            909,
+            base_reg.natural_palette(),
+            base_reg.block_palette(),
+            None,
+        )
+        .unwrap();
         let v1_dir_name = v1_dir.file_name().unwrap().to_str().unwrap().to_owned();
 
         let mut v1_meta = vec![0_u8; 41];
@@ -4457,12 +4499,12 @@ mod tests {
             v1_meta[28 + i * 4..32 + i * 4].copy_from_slice(&val.to_le_bytes());
         }
         v1_meta[36] = 0;
-        let hdr_crc = test_crc32(&v1_meta[0..37]);
+        let hdr_crc = storage::crc32(&v1_meta[0..37]);
         v1_meta[37..41].copy_from_slice(&hdr_crc.to_le_bytes());
         v1_meta.extend_from_slice(b"VDPL");
         v1_meta.extend_from_slice(&0_u32.to_le_bytes());
         v1_meta.extend_from_slice(&0_u32.to_le_bytes());
-        let trl_crc = test_crc32(&v1_meta[41..]);
+        let trl_crc = storage::crc32(&v1_meta[41..]);
         v1_meta.extend_from_slice(&trl_crc.to_le_bytes());
 
         fs::write(v1_dir.join("world.meta"), &v1_meta).unwrap();
@@ -4554,7 +4596,7 @@ mod tests {
         assert!(!app.world().get::<Window>(window).unwrap().ime_enabled);
 
         // 诊断上下文持有无损 YYYY-MM-DD_XXXX 磁盘目录名，绝不传入有损 "????"。
-        let listed = world::list_worlds(&guard.0);
+        let listed = storage::list_worlds(&guard.0);
         assert_eq!(listed.len(), 1);
         let active_dir = app
             .world()
@@ -4562,7 +4604,7 @@ mod tests {
             .active_world_name()
             .expect("active world dir name")
             .to_owned();
-        assert!(world::is_date_crockford_world_dir_name(&active_dir));
+        assert!(storage::is_date_crockford_world_dir_name(&active_dir));
         assert_eq!(active_dir, listed[0].dir_name);
         let storage = app
             .world()
@@ -4581,10 +4623,10 @@ mod tests {
 
         // 1. 两个不同中文显示名经 ASCII 映射后同为 "????"，必须附带 [<dir_name>] 消除碰撞；
         //    同时覆盖本身含 "[...]" 后缀的显示名碰撞。
-        let dir_cn_a = world::create_world_dir(&guard.0, "世界甲", 11, &base_reg).unwrap();
-        let dir_cn_b = world::create_world_dir(&guard.0, "世界乙", 22, &base_reg).unwrap();
-        let dir_bracket_x = world::create_world_dir(&guard.0, "Alpha", 33, &base_reg).unwrap();
-        let dir_bracket_y = world::create_world_dir(&guard.0, "Alpha", 44, &base_reg).unwrap();
+        let dir_cn_a = create_test_world(&guard.0, "世界甲", 11, &base_reg).unwrap();
+        let dir_cn_b = create_test_world(&guard.0, "世界乙", 22, &base_reg).unwrap();
+        let dir_bracket_x = create_test_world(&guard.0, "Alpha", 33, &base_reg).unwrap();
+        let dir_bracket_y = create_test_world(&guard.0, "Alpha", 44, &base_reg).unwrap();
 
         let cn_a_name = dir_cn_a.file_name().unwrap().to_str().unwrap().to_owned();
         let cn_b_name = dir_cn_b.file_name().unwrap().to_str().unwrap().to_owned();
@@ -4601,8 +4643,7 @@ mod tests {
             .unwrap()
             .to_owned();
         let dir_literal =
-            world::create_world_dir(&guard.0, &format!("Alpha [{bx_name}]"), 55, &base_reg)
-                .unwrap();
+            create_test_world(&guard.0, &format!("Alpha [{bx_name}]"), 55, &base_reg).unwrap();
         let lit_name = dir_literal
             .file_name()
             .unwrap()
@@ -4611,7 +4652,7 @@ mod tests {
             .to_owned();
         for name in [&cn_a_name, &cn_b_name, &bx_name, &by_name, &lit_name] {
             assert!(
-                world::is_date_crockford_world_dir_name(name),
+                storage::is_date_crockford_world_dir_name(name),
                 "unexpected dir_name={name}"
             );
         }
@@ -4677,9 +4718,9 @@ mod tests {
         // 2. 运行时确认主库故障后，display_name 必须同步回退为 dir_name 并显示 [FAULT] <dir_name>。
         let fault_guard = TempSavesGuard::new("runtime_fault_display_reset");
         let fault_dir =
-            world::create_world_dir(&fault_guard.0, "My Custom World", 77, &base_reg).unwrap();
+            create_test_world(&fault_guard.0, "My Custom World", 77, &base_reg).unwrap();
         let fault_dir_name = fault_dir.file_name().unwrap().to_str().unwrap().to_owned();
-        assert!(world::is_date_crockford_world_dir_name(&fault_dir_name));
+        assert!(storage::is_date_crockford_world_dir_name(&fault_dir_name));
         let redb_path = fault_dir.join("world.redb");
         let mut bytes = fs::read(&redb_path).unwrap();
         bytes.pop();
@@ -4709,9 +4750,9 @@ mod tests {
     fn title_ui_confirm_delete_aborts_if_world_replaced_externally_during_confirmation() {
         let guard = TempSavesGuard::new("confirm_delete_race");
         let base_reg = Arc::clone(&BaseContentRegistry::default().0);
-        let world_dir = world::create_world_dir(&guard.0, "CON", 111, &base_reg).unwrap();
+        let world_dir = create_test_world(&guard.0, "CON", 111, &base_reg).unwrap();
         let world_dir_name = world_dir.file_name().unwrap().to_str().unwrap().to_owned();
-        assert!(world::is_date_crockford_world_dir_name(&world_dir_name));
+        assert!(storage::is_date_crockford_world_dir_name(&world_dir_name));
 
         let (mut app, _) = setup_title_test_app(guard.0.clone());
         click_title(&mut app, TitleAction::DeleteRow(0));
@@ -4726,7 +4767,7 @@ mod tests {
 
         // 待确认期间外部删掉原目录并用同一目录名替换为另一个显示名 "NUL" 的世界。
         fs::remove_dir_all(&world_dir).unwrap();
-        let mut replacement_meta = world::WorldMeta::with_seed(222);
+        let mut replacement_meta = storage::WorldMeta::with_seed(222);
         replacement_meta.display_name = "NUL".to_owned();
         replacement_meta.natural_palette = base_reg.natural_palette().to_vec();
         replacement_meta.block_palette = base_reg.block_palette().to_vec();

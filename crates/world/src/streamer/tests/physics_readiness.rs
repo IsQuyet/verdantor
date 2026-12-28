@@ -1,10 +1,11 @@
 use content::ContentRegistry;
+use storage::{WorldMeta, WorldStorage};
 
 use super::{
     super::{scheduling::InFlightL0Mesh, *},
     fixtures::{TempWorldDir, lod_config, m1_config, view_params, wait_idle},
 };
-use crate::{lod_tree::LodQuality, storage::WorldStorage};
+use crate::lod_tree::LodQuality;
 use std::{sync::Arc, time::Duration, time::Instant};
 use voxel::{
     CHUNK_EDGE, CHUNK_VOLUME, ChunkCoord, LodCoord, MAX_LOD_LEVEL, VoxelSample, WorldVoxel,
@@ -247,11 +248,8 @@ fn pure_water_and_cleared_air_are_ready_without_freeze_while_solid_stays_distinc
     let dir = TempWorldDir::new("m8_32_water_cleared_air");
 
     let storage = Arc::new(
-        WorldStorage::create_new(
-            dir.path(),
-            crate::WorldMeta::with_seed(ocean_gen.config().seed),
-        )
-        .unwrap(),
+        WorldStorage::create_new(dir.path(), WorldMeta::with_seed(ocean_gen.config().seed))
+            .unwrap(),
     );
     let content = ContentRegistry::builtin_core_arc();
     let brick = content.block_id_by_name("core:brick").unwrap();
@@ -719,11 +717,8 @@ fn reopen_with_liquid_only_mixed_neighbor_keeps_deep_water_walk_and_raycast_read
     // 1. 保存前：t_water 保持纯水，n_mixed_liq 仅清一格 liquid，t_cleared 整块清为空气；三者均无固体表面。
     {
         let storage = Arc::new(
-            WorldStorage::create_new(
-                dir.path(),
-                crate::WorldMeta::with_seed(ocean_gen.config().seed),
-            )
-            .unwrap(),
+            WorldStorage::create_new(dir.path(), WorldMeta::with_seed(ocean_gen.config().seed))
+                .unwrap(),
         );
         let mut streamer =
             WorldStreamer::with_storage(ocean_gen, StreamerConfig::default(), Arc::clone(&storage));

@@ -1098,8 +1098,8 @@ mod tests {
     use bevy::input::mouse::MouseWheel;
     use bevy::window::{CursorOptions, PresentMode, WindowFocused, WindowResolution};
     use bevy::winit::UpdateMode;
+    use storage::WorldStorage;
     use voxel::{BlockId, ChunkCoord, LocalPos};
-    use world::WorldStorage;
 
     use super::*;
     use crate::data_paths::LocalDataPaths;
@@ -1622,13 +1622,15 @@ mod tests {
         );
         let reg = Arc::clone(&app.world().resource::<BaseContentRegistry>().0);
         let saves_dir = LocalDataPaths::from_root(saves.0.clone()).saves_dir();
-        let world_a_dir = world::list_worlds(&saves_dir)
+        let world_a_dir = storage::list_worlds(&saves_dir)
             .into_iter()
             .find(|w| w.display_name == "world-1")
             .unwrap()
             .path;
         assert!(!world_a_dir.join("player.toml").exists());
-        let saved_a = WorldStorage::read_player_profile(&world_a_dir, &reg).unwrap();
+        let saved_a_raw = WorldStorage::read_player_state(&world_a_dir).unwrap();
+        let saved_a =
+            world::PlayerProfile::from_storage_bytes(saved_a_raw.as_deref(), &reg).unwrap();
         assert_eq!(saved_a.inventory.instances().len(), 1);
         assert_eq!(
             (

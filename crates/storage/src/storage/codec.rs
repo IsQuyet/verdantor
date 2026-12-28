@@ -3,7 +3,6 @@ use std::io;
 use voxel::{ChunkCoord, ChunkData};
 
 use super::redb_io::PLAYER_STATE_KEY;
-use crate::inventory::PlayerProfile;
 
 const CHUNK_RECORD_MAGIC: &[u8; 4] = b"VDCK";
 const CHUNK_RECORD_HEADER_SIZE: usize = 8;
@@ -43,16 +42,14 @@ pub(super) fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// 计算 IEEE 802.3 CRC32 校验和。
 #[inline]
-pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+pub fn crc32(bytes: &[u8]) -> u32 {
     crc32_update(0, bytes)
 }
 
-pub(super) fn encode_player_record(profile: &PlayerProfile) -> io::Result<Vec<u8>> {
-    let toml_text = profile
-        .to_toml_string()
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
-    let payload = toml_text.as_bytes();
+/// 将不透明玩家状态载荷封装为 `VDPR` 头 + 版本号 + CRC32 记录。
+pub(super) fn encode_player_record(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PLAYER_RECORD_HEADER_SIZE + payload.len());
     out.extend_from_slice(PLAYER_RECORD_MAGIC);
     out.extend_from_slice(&PLAYER_FORMAT_VERSION.to_le_bytes());
@@ -63,10 +60,11 @@ pub(super) fn encode_player_record(profile: &PlayerProfile) -> io::Result<Vec<u8
         payload,
     );
     out[8..12].copy_from_slice(&crc.to_le_bytes());
-    Ok(out)
+    out
 }
 
-pub(super) fn decode_player_record_toml(bytes: &[u8]) -> io::Result<&str> {
+/// 校验 `VDPR` 包头、版本号与 CRC32，返回内部不透明字节载荷引用。
+pub(super) fn decode_player_record(bytes: &[u8]) -> io::Result<&[u8]> {
     if bytes.len() < PLAYER_RECORD_HEADER_SIZE || &bytes[0..4] != PLAYER_RECORD_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -92,11 +90,7 @@ pub(super) fn decode_player_record_toml(bytes: &[u8]) -> io::Result<&str> {
             "player_state record CRC32 mismatch",
         ));
     }
-    let text = std::str::from_utf8(payload)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid player_state UTF-8"))?;
-    PlayerProfile::validate_raw_toml_str(text)
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-    Ok(text)
+    Ok(payload)
 }
 
 #[inline]
@@ -156,5 +150,26 @@ mod tests {
     #[test]
     fn crc32_matches_ieee_standard_vector() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn player_record_roundtrips_arbitrary_bytes_and_rejects_corruption() {
+        let raw = b"\x00\xFFhello\x01world";
+        let encoded = encode_player_record(raw);
+        assert_eq!(decode_player_record(&encoded).unwrap(), raw);
+
+        let mut bad_crc = encoded.clone();
+        *bad_crc.last_mut().unwrap() ^= 0x01;
+        assert_eq!(
+            decode_player_record(&bad_crc).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut bad_ver = encoded;
+        bad_ver[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(
+            decode_player_record(&bad_ver).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

@@ -8,10 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use storage::{WorldMeta, WorldStorage};
 use voxel::{BlockId, ChunkCoord};
 use world::{
     ContentRegistry, LodQuality, LodViewParams, StreamerConfig, TerrainGenerator, WorldEvent,
-    WorldMeta, WorldStorage, WorldStreamer,
+    WorldStreamer,
 };
 
 pub struct TempWorldDir {

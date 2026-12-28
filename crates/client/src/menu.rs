@@ -2009,7 +2009,8 @@ mod tests {
     use bevy::ui::update::propagate_ui_target_cameras;
     use bevy::ui::{ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale, UiSystems};
     use bevy::window::{CursorGrabMode, WindowResolution};
-    use world::{ContentRegistry, TerrainConfig, TerrainGenerator, WorldStorage, WorldStreamer};
+    use storage::WorldStorage;
+    use world::{ContentRegistry, TerrainConfig, TerrainGenerator, WorldStreamer};
 
     use super::*;
     use crate::editing::{CrosshairRoot, EditState, EditingPlugin};
@@ -3704,12 +3705,14 @@ mod tests {
         assert!((meta_discard.player_yaw_pitch[0] - CameraState::DEFAULT_YAW).abs() < 1e-6);
         assert_eq!(reopened_discard.saved_chunk_count(), 0);
         assert!(
-            reopened_discard
-                .load_player_profile(&bound_discard)
-                .unwrap()
-                .inventory
-                .instances()
-                .is_empty()
+            world::PlayerProfile::from_storage_bytes(
+                reopened_discard.load_player_state().unwrap().as_deref(),
+                &bound_discard
+            )
+            .unwrap()
+            .inventory
+            .instances()
+            .is_empty()
         );
         reopened_discard.flush_and_shutdown().expect("shutdown");
 
@@ -3823,11 +3826,13 @@ mod tests {
         assert!((meta_resume.player_yaw_pitch[0] - 0.61).abs() < 1e-6);
         assert_eq!(reopened_resume.saved_chunk_count(), 1);
         assert_eq!(
-            reopened_resume
-                .load_player_profile(&bound_resume)
-                .unwrap()
-                .inventory
-                .instances()[0]
+            world::PlayerProfile::from_storage_bytes(
+                reopened_resume.load_player_state().unwrap().as_deref(),
+                &bound_resume
+            )
+            .unwrap()
+            .inventory
+            .instances()[0]
                 .count,
             3
         );

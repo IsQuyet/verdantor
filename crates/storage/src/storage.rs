@@ -32,39 +32,33 @@ use self::{
         CHUNK_DIFFS_TABLE, META_RECORD_KEY, META_TABLE, PLAYER_STATE_KEY, PLAYER_STATE_TABLE,
         REDB_CACHE_BYTES, compact_db, init_new_db_tables, is_db_format_io_error, is_redb_io_latch,
         is_redb_schema_or_corrupt, load_existing_db_state, lock_poisoned,
-        open_validated_existing_db, read_existing_meta, read_player_profile_from_db_inner,
-        read_player_profile_from_readable, redb_err_to_io,
+        open_validated_existing_db, read_existing_meta, read_player_state_from_db_inner,
+        read_player_state_from_readable, redb_err_to_io,
     },
 };
-use content::ContentRegistry;
 
-use crate::inventory::PlayerProfile;
-
-#[cfg(test)]
-pub(crate) use codec::crc32 as crc32_for_test;
+pub use codec::crc32;
 pub use inspect::{ChunkRecordAnomaly, WorldStorageInspection, inspect_world_storage};
 #[cfg(test)]
 use meta::META_TMP_FILE;
-pub use meta::WorldMeta;
+pub use meta::{DEFAULT_WORLD_SEED, META_FILE, META_FORMAT_VERSION, REDB_FILE, WorldMeta};
 pub(crate) use meta::{
-    LEGACY_LOG_FILE, MAX_WORLD_DISPLAY_NAME_BYTES, META_FILE, META_FORMAT_VERSION, MetaReadOutcome,
-    REDB_FILE, WORLD_ARTIFACT_FILES, read_meta_outcome,
+    MAX_WORLD_DISPLAY_NAME_BYTES, MetaReadOutcome, WORLD_ARTIFACT_FILES, read_meta_outcome,
 };
-#[cfg(test)]
-pub(crate) use redb_io::{
-    ToggleableFileBackend, inject_corrupt_chunk_record_for_test,
-    make_valid_crc_bad_payload_chunk_record_for_test,
-};
+#[cfg(any(test, feature = "test-support"))]
+use redb_io::ToggleableFileBackend;
+#[cfg(any(test, feature = "test-support"))]
+pub use redb_io::{inject_corrupt_chunk_record, make_valid_crc_bad_payload_chunk_record};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type DbOpener = dyn Fn(&Path) -> io::Result<Database> + Send + Sync;
 
-/// 单次整世界原子检查点载荷：全部待落盘地形块、世界元数据与可选玩家档案。
+/// 单次整世界原子检查点载荷：全部待落盘地形块、世界元数据与可选玩家状态不透明字节载荷。
 #[derive(Debug, Clone)]
 pub struct SaveCheckpoint {
     pub chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
     pub meta: WorldMeta,
-    pub player: Option<PlayerProfile>,
+    pub player_state: Option<Vec<u8>>,
 }
 
 /// 后台检查点回执：成功返回本次已原子落盘的区块坐标；失败返回退回调用方的区块坐标与错误。
@@ -72,11 +66,11 @@ pub type CheckpointResult = Result<Vec<ChunkCoord>, (Vec<ChunkCoord>, io::Error)
 
 /// 启动期对持久化历史脏块只读窥探得到的单态摘要（不触发故障锁存与写盘）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PeekedUniformSummary {
+pub struct PeekedUniformSummary {
     /// 全三列均均匀一致时为 `Some(sample)`（用于完整脏索引折叠）。
-    pub(crate) full: Option<VoxelSample>,
+    pub full: Option<VoxelSample>,
     /// 自然列与方块列各自均匀一致时的 `(natural, block)`（忽略液体列，用于固体表面脏索引折叠）。
-    pub(crate) solid: (voxel::NaturalSample, voxel::BlockId),
+    pub solid: (voxel::NaturalSample, voxel::BlockId),
 }
 
 /// 持久化层只读统计信息（供调试 HUD 与测试读取）。
@@ -118,7 +112,7 @@ pub struct WorldStorage {
     authoritative_instance_id: [u8; 16],
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     db_opener: Option<Arc<DbOpener>>,
     closed: Arc<AtomicBool>,
     fatal_atomic: Arc<AtomicBool>,
@@ -129,11 +123,21 @@ pub struct WorldStorage {
 }
 
 impl WorldStorage {
-    /// 在全新世界目录中初始化 `world.redb` 与旁侧 `world.meta`。
+    /// 在全新世界目录中初始化 `world.redb` 与旁侧 `world.meta`（`player_state` 表初始为空）。
     pub fn create_new(dir: impl AsRef<Path>, meta: WorldMeta) -> io::Result<Self> {
+        Self::create_new_with_player(dir, meta, None)
+    }
+
+    /// 在全新世界目录中初始化 `world.redb`、`world.meta` 与可选初始 `player_state` 字节载荷。
+    pub fn create_new_with_player(
+        dir: impl AsRef<Path>,
+        meta: WorldMeta,
+        initial_player_state: Option<&[u8]>,
+    ) -> io::Result<Self> {
         Self::create_new_with(
             dir.as_ref(),
             meta,
+            initial_player_state,
             |file| {
                 redb::Builder::new()
                     .set_cache_size(REDB_CACHE_BYTES)
@@ -142,12 +146,12 @@ impl WorldStorage {
             },
             init_new_db_tables,
             write_initial_meta_exclusive,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             None,
         )
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn create_new_with_opener_for_test(
         dir: impl AsRef<Path>,
         meta: WorldMeta,
@@ -159,6 +163,7 @@ impl WorldStorage {
         Self::create_new_with(
             dir_ref,
             meta,
+            None,
             move |file| {
                 drop(file);
                 opener_for_create(&db_path)
@@ -172,20 +177,20 @@ impl WorldStorage {
     fn create_new_with<FOpen, FInit, FMeta>(
         dir: &Path,
         meta: WorldMeta,
+        initial_player_state: Option<&[u8]>,
         open_db: FOpen,
         init_db: FInit,
         write_meta: FMeta,
-        #[cfg(test)] db_opener: Option<Arc<DbOpener>>,
+        #[cfg(any(test, feature = "test-support"))] db_opener: Option<Arc<DbOpener>>,
     ) -> io::Result<Self>
     where
         FOpen: FnOnce(fs::File) -> io::Result<Database>,
-        FInit: FnOnce(&Database, &[u8]) -> io::Result<[u8; 16]>,
+        FInit: FnOnce(&Database, &[u8], Option<&[u8]>) -> io::Result<[u8; 16]>,
         FMeta: FnOnce(&Path, &[u8]) -> Result<(), (io::Error, bool)>,
     {
         let dir = dir.to_path_buf();
         let db_path = dir.join(REDB_FILE);
         let meta_path = dir.join(META_FILE);
-        let legacy_log_path = dir.join(LEGACY_LOG_FILE);
 
         let encoded = meta.encode()?;
 
@@ -194,16 +199,6 @@ impl WorldStorage {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "world.redb already exists in world directory",
-                ));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-        match fs::symlink_metadata(&legacy_log_path) {
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unsupported legacy chunks.log save format",
                 ));
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -228,7 +223,7 @@ impl WorldStorage {
             Err(err) => return Err(rollback_created_files(err, &db_path, None)),
         };
 
-        let instance_id = match init_db(&db, &encoded) {
+        let instance_id = match init_db(&db, &encoded, initial_player_state) {
             Ok(id) => id,
             Err(err) => {
                 drop(db);
@@ -252,7 +247,7 @@ impl WorldStorage {
             db,
             meta,
             HashSet::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             db_opener,
         ) {
             Ok(storage) => Ok(storage),
@@ -264,7 +259,6 @@ impl WorldStorage {
     pub fn open_existing(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let db_path = dir.join(REDB_FILE);
-        let legacy_log_path = dir.join(LEGACY_LOG_FILE);
 
         match fs::symlink_metadata(&db_path) {
             Ok(fs_meta) => {
@@ -276,12 +270,6 @@ impl WorldStorage {
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if fs::symlink_metadata(&legacy_log_path).is_ok() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unsupported legacy chunks.log save format",
-                    ));
-                }
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "missing world.redb in existing world directory",
@@ -300,7 +288,7 @@ impl WorldStorage {
             db,
             meta,
             saved_coords,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             None,
         )
     }
@@ -323,7 +311,7 @@ impl WorldStorage {
         db: Database,
         meta: WorldMeta,
         saved_coords: HashSet<ChunkCoord>,
-        #[cfg(test)] db_opener: Option<Arc<DbOpener>>,
+        #[cfg(any(test, feature = "test-support"))] db_opener: Option<Arc<DbOpener>>,
     ) -> io::Result<Self> {
         let db_bytes = fs::metadata(&db_path).map_or(0, |m| m.len());
         let meta_lock = Arc::new(Mutex::new(meta));
@@ -343,7 +331,7 @@ impl WorldStorage {
             authoritative_instance_id,
             meta: Arc::clone(&meta_lock),
             db: Arc::clone(&db_lock),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             db_opener: db_opener.clone(),
             closed: Arc::clone(&closed),
             fatal_atomic: Arc::clone(&fatal_atomic),
@@ -361,7 +349,7 @@ impl WorldStorage {
             authoritative_instance_id,
             meta: meta_lock,
             db: db_lock,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             db_opener,
             closed,
             fatal_atomic,
@@ -393,11 +381,8 @@ impl WorldStorage {
         WorldMeta::decode(&bytes)
     }
 
-    /// 以只读方式读取指定世界目录 `world.redb` 中的权威玩家状态。
-    pub fn read_player_profile(
-        dir: impl AsRef<Path>,
-        content: &ContentRegistry,
-    ) -> io::Result<PlayerProfile> {
+    /// 以只读方式读取指定世界目录 `world.redb` 中的权威玩家状态字节载荷（未写入过时返回 `Ok(None)`）。
+    pub fn read_player_state(dir: impl AsRef<Path>) -> io::Result<Option<Vec<u8>>> {
         let db_path = dir.as_ref().join(REDB_FILE);
         let fs_meta = fs::symlink_metadata(&db_path)?;
         if !fs_meta.is_file() || fs_meta.len() == 0 {
@@ -407,11 +392,11 @@ impl WorldStorage {
             ));
         }
         let db = ReadOnlyDatabase::open(&db_path).map_err(|e| redb_err_to_io(e.into()))?;
-        let res = read_player_profile_from_readable(&db, content);
+        let res = read_player_state_from_readable(&db);
         let close_res = db.close().map_err(|e| redb_err_to_io(e.into()));
-        let profile = res?;
+        let bytes = res?;
         close_res?;
-        Ok(profile)
+        Ok(bytes)
     }
 
     /// 在持有 `db` 读锁或写锁临界区内执行读取与必要的 `latch_fatal`，
@@ -447,7 +432,7 @@ impl WorldStorage {
             &self.shared,
             &self.cvar,
             &mut db_guard,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.db_opener.as_deref(),
         ) {
             return Err(map_and_latch(Err(io_err)));
@@ -458,18 +443,16 @@ impl WorldStorage {
         read_op(db).map_err(map_and_latch)
     }
 
-    /// 从当前已打开的 `world.redb` 加载权威玩家状态；损坏或不可读时在 `db` 锁内锁存 `fatal_error` 并报错。
-    pub fn load_player_profile(&self, content: &ContentRegistry) -> io::Result<PlayerProfile> {
+    /// 从当前已打开的 `world.redb` 加载权威玩家状态字节载荷（未写入过时返回 `Ok(None)`）；
+    /// 损坏或不可读时在 `db` 锁内锁存 `fatal_error` 并报错。
+    pub fn load_player_state(&self) -> io::Result<Option<Vec<u8>>> {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::other("world.redb closed"));
         }
-        self.with_open_db_read(
-            |db| read_player_profile_from_db_inner(db, content),
-            |err| match err {
-                Ok(_) => true,
-                Err(io_err) => is_db_format_io_error(io_err),
-            },
-        )
+        self.with_open_db_read(read_player_state_from_db_inner, |err| match err {
+            Ok(_) => true,
+            Err(io_err) => is_db_format_io_error(io_err),
+        })
     }
 
     /// 向后台单写者线程提交最多 1 个在途检查点；若已有在途任务、未收割回执、已进入 `fatal_error` 或已关闭，
@@ -550,7 +533,7 @@ impl WorldStorage {
             authoritative_instance_id: self.authoritative_instance_id,
             meta: Arc::clone(&self.meta),
             db: Arc::clone(&self.db),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             db_opener: self.db_opener.clone(),
             closed: Arc::clone(&self.closed),
             fatal_atomic: Arc::clone(&self.fatal_atomic),
@@ -575,7 +558,7 @@ impl WorldStorage {
         self.save_checkpoint_blocking(SaveCheckpoint {
             chunks: Vec::new(),
             meta,
-            player: None,
+            player_state: None,
         })
         .map(|_| ())
     }
@@ -662,7 +645,8 @@ impl WorldStorage {
     }
 
     /// 无副作用只读窥探一批已落盘历史脏块中当前为有效均匀单态或固体单态的记录。
-    pub(crate) fn peek_uniform_summary(
+    #[must_use]
+    pub fn peek_uniform_summary(
         &self,
         coords: &[ChunkCoord],
     ) -> HashMap<ChunkCoord, PeekedUniformSummary> {
@@ -758,7 +742,7 @@ impl WorldStorage {
                 &self.shared,
                 &self.cvar,
                 &mut db_guard,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 self.db_opener.as_deref(),
             )?;
             if let Some(db_mut) = db_guard.as_mut()
@@ -820,7 +804,7 @@ impl WorldStorage {
         self.close()
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) fn corrupt_live_chunk_for_test(&self, coord: ChunkCoord, raw: &[u8]) {
         let db_guard = self.db.write().expect("db write lock");
         let db = db_guard.as_ref().expect("db open");
@@ -852,13 +836,41 @@ impl Drop for WorldStorage {
     }
 }
 
+/// 测试辅助：创建可按需注入真实写盘 `io::Error` 并统计打开次数的 [`WorldStorage`]。
+#[cfg(feature = "test-support")]
+pub fn create_toggleable_storage(
+    dir: &Path,
+    meta: WorldMeta,
+    fail_writes: Arc<AtomicBool>,
+    open_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+) -> io::Result<WorldStorage> {
+    let opener = Arc::new(move |db_path: &Path| {
+        if let Some(counter) = open_count.as_ref() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        let backend = ToggleableFileBackend::open_path(db_path, Arc::clone(&fail_writes))?;
+        redb::Builder::new()
+            .set_cache_size(REDB_CACHE_BYTES)
+            .set_check_integrity_on_open(true)
+            .create_with_backend(backend)
+            .map_err(|e| redb_err_to_io(e.into()))
+    });
+    WorldStorage::create_new_with_opener_for_test(dir, meta, opener)
+}
+
+/// 测试辅助：向已打开的 `WorldStorage` 实时覆写指定区块记录原始字节。
+#[cfg(feature = "test-support")]
+pub fn corrupt_live_chunk(storage: &WorldStorage, coord: ChunkCoord, raw: &[u8]) {
+    storage.corrupt_live_chunk_for_test(coord, raw);
+}
+
 struct WriterCtx {
     dir: PathBuf,
     db_path: PathBuf,
     authoritative_instance_id: [u8; 16],
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     db_opener: Option<Arc<DbOpener>>,
     closed: Arc<AtomicBool>,
     fatal_atomic: Arc<AtomicBool>,
@@ -948,7 +960,7 @@ fn verify_reopened_identity(
 }
 
 #[cfg_attr(
-    test,
+    any(test, feature = "test-support"),
     expect(
         clippy::too_many_arguments,
         reason = "测试构建额外传入可选 db_opener 注入点以验证 PreviousIo 重开与身份校验"
@@ -962,7 +974,7 @@ fn reopen_db_locked(
     shared: &Mutex<WriterShared>,
     cvar: &Condvar,
     db_guard: &mut Option<Database>,
-    #[cfg(test)] db_opener: Option<&DbOpener>,
+    #[cfg(any(test, feature = "test-support"))] db_opener: Option<&DbOpener>,
 ) -> io::Result<()> {
     if closed.load(Ordering::Acquire) {
         return Err(io::Error::other("world.redb closed"));
@@ -1007,7 +1019,7 @@ fn reopen_db_locked(
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let open_res = match db_opener {
         Some(open_fn) => open_fn(db_path),
         None => redb::Builder::new()
@@ -1016,7 +1028,7 @@ fn reopen_db_locked(
             .open(db_path)
             .map_err(|e| redb_err_to_io(e.into())),
     };
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let open_res = redb::Builder::new()
         .set_cache_size(REDB_CACHE_BYTES)
         .set_check_integrity_on_open(true)
@@ -1089,16 +1101,7 @@ fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> Checkpoint
             return Err((coords, err));
         }
     };
-    let encoded_player = match cp.player.as_ref() {
-        Some(player) => match encode_player_record(player) {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                ctx.record_transient_error(err.to_string());
-                return Err((coords, err));
-            }
-        },
-        None => None,
-    };
+    let encoded_player = cp.player_state.as_deref().map(encode_player_record);
     let mut chunk_entries = Vec::with_capacity(cp.chunks.len());
     let mut chunk_buf = Vec::new();
     let mut scratch = Vec::new();
@@ -1128,7 +1131,7 @@ fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> Checkpoint
         &ctx.shared,
         &ctx.cvar,
         &mut db_guard,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         ctx.db_opener.as_deref(),
     ) {
         if !ctx.fatal_atomic.load(Ordering::Acquire) {

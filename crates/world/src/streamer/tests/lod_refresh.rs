@@ -1,4 +1,5 @@
 use content::ContentRegistry;
+use storage::{SaveCheckpoint, WorldMeta, WorldStorage};
 
 use super::{
     super::{transition::edited_voxels_touch_lod_halo, *},
@@ -7,7 +8,6 @@ use super::{
 use crate::{
     lod_overlay::LodOverlayJob,
     lod_tree::{LodQuality, LodViewParams},
-    storage::WorldStorage,
 };
 use mesher::{SurfaceGeometry, TransitionFace, TransitionSpec};
 use std::sync::Arc;
@@ -309,11 +309,8 @@ fn cleared_high_altitude_many_dirty_chunks_first_brick_delivers_in_single_frame(
     let brick = content.block_id_by_name("core:brick").unwrap();
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let storage = Arc::new(
-        WorldStorage::create_new(
-            dir.path(),
-            crate::WorldMeta::with_seed(generator.config().seed),
-        )
-        .unwrap(),
+        WorldStorage::create_new(dir.path(), WorldMeta::with_seed(generator.config().seed))
+            .unwrap(),
     );
 
     // 在 +4000m 高空批量制造 270 个（> MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH=256）历史脏块并全部清空落盘。
@@ -339,18 +336,18 @@ fn cleared_high_altitude_many_dirty_chunks_first_brick_delivers_in_single_frame(
         .map(|&c| (c, Arc::clone(&brick_arc)))
         .collect();
     storage
-        .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+        .save_checkpoint_blocking(SaveCheckpoint {
             chunks: dirty_batch,
             meta: storage.meta(),
-            player: None,
+            player_state: None,
         })
         .unwrap();
     let clear_batch: Vec<_> = coords.iter().map(|&c| (c, Arc::clone(&air_arc))).collect();
     storage
-        .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+        .save_checkpoint_blocking(SaveCheckpoint {
             chunks: clear_batch,
             meta: storage.meta(),
-            player: None,
+            player_state: None,
         })
         .unwrap();
 

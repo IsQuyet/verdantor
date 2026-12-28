@@ -1352,7 +1352,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use bevy::window::WindowResolution;
-    use world::list_worlds;
+    use storage::list_worlds;
 
     use super::*;
 

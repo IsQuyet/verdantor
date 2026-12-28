@@ -12,12 +12,15 @@ content = { path = "../content" }
 mesher = { path = "../mesher" }
 physics = { path = "../physics" }
 rayon.workspace = true
-redb.workspace = true
 serde.workspace = true
+storage = { path = "../storage" }
 thread-priority.workspace = true
 toml.workspace = true
 voxel = { path = "../voxel" }
 worldgen = { path = "../worldgen" }
+
+[dev-dependencies]
+storage = { path = "../storage", features = ["test-support"] }
 
 [lints]
 workspace = true

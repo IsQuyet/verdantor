@@ -1,4 +1,5 @@
 use content::ContentRegistry;
+use storage::{SaveCheckpoint, WorldMeta, WorldStorage};
 
 use super::{
     super::{delivery_key::DeliveredNode, scheduling::InFlightL0Mesh, *},
@@ -10,7 +11,6 @@ use super::{
 use crate::{
     lighting::ChunkLightSummary,
     lod_tree::{LodQuality, LodTree, LodViewParams},
-    storage::WorldStorage,
 };
 use mesher::SurfaceGeometry;
 use std::{collections::HashMap, collections::HashSet, sync::Arc, time::Duration};
@@ -375,10 +375,10 @@ fn shutdown_discard_stops_storage_writer_before_waiting_for_in_flight_tasks() {
     let mut writer_stopped = false;
     while std::time::Instant::now() < deadline {
         if storage
-            .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+            .save_checkpoint_blocking(SaveCheckpoint {
                 chunks: Vec::new(),
                 meta: storage.meta(),
-                player: None,
+                player_state: None,
             })
             .is_err_and(|e| e.to_string().contains("closed"))
         {
@@ -1834,11 +1834,8 @@ fn cold_start_boundary_emissive_under_dy2_roof_pushes_point_light_without_sky_le
     // 1. 预置贯通 (0,0,0)/(1,0,0)/(0,1,0)/(1,1,0) 的地下洞室（y=12..64 挖空，保留 y=64..70 完整地表封顶）。
     {
         let storage = Arc::new(
-            WorldStorage::create_new(
-                dir.path(),
-                crate::WorldMeta::with_seed(generator.config().seed),
-            )
-            .unwrap(),
+            WorldStorage::create_new(dir.path(), WorldMeta::with_seed(generator.config().seed))
+                .unwrap(),
         );
         let mut setup =
             WorldStreamer::with_storage(generator, StreamerConfig::default(), Arc::clone(&storage))

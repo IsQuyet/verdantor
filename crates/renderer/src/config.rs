@@ -2,8 +2,9 @@ use std::borrow::Cow;
 
 use bevy::app::{TaskPoolOptions, TaskPoolThreadAssignmentPolicy};
 use bevy::render::view::Msaa;
+use storage::parse_seed_input;
 use world::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use world::{LodQuality, ThreadBudget, parse_seed_input, toml};
+use world::{LodQuality, ThreadBudget, toml};
 
 pub const MIN_WINDOW_WIDTH: u32 = 320;
 pub const MAX_WINDOW_WIDTH: u32 = 7680;

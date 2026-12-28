@@ -4,14 +4,16 @@ use std::{
     time::Duration,
 };
 
-use voxel::ChunkCoord;
+use storage::WorldStorage;
+use voxel::{ChunkCoord, ChunkIndex, LocalPos, NaturalId};
 use world::{
-    ContentRegistry, LodCoord, LodQuality, MAX_LOD_LEVEL, StreamerConfig, TerrainConfig,
+    BLOCK_AIR, ContentRegistry, LodCoord, LodQuality, MAX_LOD_LEVEL, StreamerConfig, TerrainConfig,
     TerrainGenerator, WorldEvent, WorldStreamer,
 };
 
 use super::fixtures::{
-    drive_with_timeout, m1_config, view_params, wait_idle, within_chebyshev_radius,
+    TempWorldDir, brick_id, create_persisted_streamer, drive_with_timeout, m1_config, view_params,
+    wait_idle, within_chebyshev_radius,
 };
 
 #[test]
@@ -277,5 +279,214 @@ fn high_plateau_above_default_terrain_band_never_false_positives_as_open_sky() {
     assert!(
         !streamer.is_aabb_collision_ready([399.4, 298.0, 7.4], [400.6, 301.8, 8.6]),
         "远处粗节点覆盖的 300m 高地仍绝不得误判为空域放行穿地"
+    );
+}
+
+#[test]
+fn edits_persist_across_restart_with_matching_voxels_mesh_raycast_and_collision() {
+    let dir = TempWorldDir::new("restart");
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+
+    let (edited_coords, snapshots, brick_voxel, carve_center, before_brick_dist, carved_dist) = {
+        let (_storage, mut streamer) =
+            create_persisted_streamer(dir.path(), generator, m1_config(64, 1));
+        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+        let _ = wait_idle(&mut streamer);
+
+        let surface_hit = streamer
+            .collider()
+            .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+            .expect("初始地表命中");
+        let brick_voxel = surface_hit.place_voxel;
+        let brick_rx = brick_voxel[0] as f32 * 0.5 + 0.25;
+        let brick_rz = brick_voxel[2] as f32 * 0.5 + 0.25;
+        let before_brick = streamer
+            .collider()
+            .raycast([brick_rx, 24.0, brick_rz], [0.0, -1.0, 0.0], 32.0)
+            .expect("放置前地表命中");
+
+        let place_out = streamer.edit_block(brick_voxel, brick_id());
+        assert_eq!(place_out.modified_voxels, 1);
+        let mut place_ev = Vec::new();
+        streamer.poll(&mut place_ev);
+        assert!(place_ev.iter().any(|ev| match ev {
+            WorldEvent::MeshReady { geometry, .. } => !geometry.is_empty(),
+            WorldEvent::MeshSwap(b) => b.install.iter().any(|(_, g)| !g.is_empty()),
+            _ => false,
+        }));
+
+        let carve_hit = streamer
+            .collider()
+            .raycast([11.25, 24.0, 11.25], [0.0, -1.0, 0.0], 32.0)
+            .expect("挖坑位置地表命中");
+        let carve_center = [
+            carve_hit.point_m[0],
+            carve_hit.point_m[1] - 0.5,
+            carve_hit.point_m[2],
+        ];
+        let carve_out = streamer.edit_natural_sphere(carve_center, 1.5, 255, NaturalId(0));
+        assert!(carve_out.modified_voxels > 0);
+        let mut carve_ev = Vec::new();
+        streamer.poll(&mut carve_ev);
+        assert!(carve_ev.iter().any(|ev| match ev {
+            WorldEvent::MeshReady { geometry, .. } => !geometry.is_empty(),
+            WorldEvent::MeshSwap(b) => b.install.iter().any(|(_, g)| !g.is_empty()),
+            _ => false,
+        }));
+
+        let carved_hit = streamer
+            .collider()
+            .raycast([11.25, 24.0, 11.25], [0.0, -1.0, 0.0], 32.0)
+            .expect("挖坑后应命中坑底");
+        assert!(carved_hit.distance > carve_hit.distance + 0.8);
+
+        let brick_hit = streamer
+            .collider()
+            .raycast([brick_rx, 24.0, brick_rz], [0.0, -1.0, 0.0], 32.0)
+            .expect("放置后应命中硬砖");
+        assert!(brick_hit.is_block);
+        assert!(brick_hit.distance < before_brick.distance);
+
+        let mut coords = vec![ChunkCoord::from_world_voxel(
+            brick_voxel[0],
+            brick_voxel[1],
+            brick_voxel[2],
+        )];
+        for c in carve_out.dirty_chunks {
+            if !coords.contains(&c) {
+                coords.push(c);
+            }
+        }
+        let snaps: Vec<(ChunkCoord, Vec<_>)> = coords
+            .iter()
+            .filter_map(|&c| {
+                streamer.chunk(c).map(|chunk| {
+                    let voxels = ChunkIndex::all().map(|i| chunk.get(i)).collect();
+                    (c, voxels)
+                })
+            })
+            .collect();
+
+        streamer.shutdown_storage().expect("优雅关闭落盘");
+        assert_eq!(streamer.storage_stats().unwrap().pending_dirty, 0);
+        (
+            coords,
+            snaps,
+            brick_voxel,
+            carve_center,
+            brick_hit.distance,
+            carved_hit.distance,
+        )
+    };
+
+    let storage2 = Arc::new(WorldStorage::open_existing(dir.path()).expect("reopen storage"));
+    assert!(storage2.saved_chunk_count() >= 1);
+    assert_eq!(storage2.stats().pending_dirty, 0);
+
+    let gen2 = TerrainGenerator::new(TerrainConfig {
+        seed: storage2.meta().seed,
+        ..TerrainConfig::default()
+    });
+    let mut streamer2 = WorldStreamer::with_storage(gen2, m1_config(64, 1), storage2);
+    streamer2.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let events2 = wait_idle(&mut streamer2);
+
+    for (coord, expected_voxels) in &snapshots {
+        let reloaded = streamer2.chunk(*coord).expect("脏块应被重新加载");
+        for (idx, &expected) in ChunkIndex::all().zip(expected_voxels.iter()) {
+            assert_eq!(reloaded.get(idx), expected, "voxel mismatch in {coord:?}");
+        }
+        assert!(
+            events2.iter().any(|ev| matches!(
+                ev,
+                WorldEvent::MeshReady { coord: lod, geometry }
+                    if lod.level == 0 && lod.coord == *coord && !geometry.is_empty()
+            )),
+            "重载区块 {coord:?} 应生成非空网格"
+        );
+    }
+
+    let brick_rx = brick_voxel[0] as f32 * 0.5 + 0.25;
+    let brick_rz = brick_voxel[2] as f32 * 0.5 + 0.25;
+    let reloaded_brick = streamer2
+        .collider()
+        .raycast([brick_rx, 24.0, brick_rz], [0.0, -1.0, 0.0], 32.0)
+        .expect("重启后应继续命中硬砖");
+    assert!(reloaded_brick.is_block);
+    assert_eq!(reloaded_brick.hit_voxel, brick_voxel);
+    assert!((reloaded_brick.distance - before_brick_dist).abs() < 1e-4);
+
+    let reloaded_carve = streamer2
+        .collider()
+        .raycast([11.25, 24.0, 11.25], [0.0, -1.0, 0.0], 32.0)
+        .expect("重启后应继续命中坑底");
+    assert!(!reloaded_carve.is_block);
+    assert!((reloaded_carve.distance - carved_dist).abs() < 1e-4);
+
+    let (push, capsule_hit) = streamer2.collider().resolve_capsule_overlaps(
+        [brick_rx, reloaded_brick.point_m[1] + 0.15, brick_rz],
+        [brick_rx, reloaded_brick.point_m[1] + 0.95, brick_rz],
+        0.3,
+    );
+    assert!(capsule_hit.is_some());
+    assert!(push[1] > 0.0);
+    assert!(!edited_coords.is_empty());
+    let _ = carve_center;
+}
+
+#[test]
+fn edits_survive_immediate_unload_and_reload_before_and_after_flush() {
+    let dir = TempWorldDir::new("unload_reload");
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let (_storage, mut streamer) =
+        create_persisted_streamer(dir.path(), generator, m1_config(64, 0));
+
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let _ = wait_idle(&mut streamer);
+
+    let hit = streamer
+        .collider()
+        .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
+        .unwrap();
+    let target = hit.place_voxel;
+    let target_chunk = ChunkCoord::from_world_voxel(target[0], target[1], target[2]);
+    streamer.edit_block(target, brick_id());
+    streamer.update_focus(ChunkCoord::new(60, 0, 0), 1);
+    let _ = wait_idle(&mut streamer);
+    assert!(streamer.chunk(target_chunk).is_none());
+
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let _ = wait_idle(&mut streamer);
+    let reloaded_fast = streamer.chunk(target_chunk).expect("快速移回后应重载");
+    assert_eq!(
+        reloaded_fast
+            .get(LocalPos::from_world_voxel(target[0], target[1], target[2]).index())
+            .block,
+        brick_id()
+    );
+
+    streamer.edit_block(target, BLOCK_AIR);
+    let second = [target[0], target[1] + 1, target[2]];
+    streamer.edit_block(second, brick_id());
+    streamer.flush_storage().expect("显式刷盘");
+
+    streamer.update_focus(ChunkCoord::new(-60, 0, 0), 1);
+    let _ = wait_idle(&mut streamer);
+    assert!(streamer.chunk(target_chunk).is_none());
+
+    streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
+    let _ = wait_idle(&mut streamer);
+    let reloaded_disk = streamer.chunk(target_chunk).expect("刷盘卸载后应重载");
+    assert_eq!(
+        reloaded_disk
+            .get(LocalPos::from_world_voxel(target[0], target[1], target[2]).index())
+            .block,
+        BLOCK_AIR
+    );
+    assert_eq!(
+        reloaded_disk
+            .get(LocalPos::from_world_voxel(second[0], second[1], second[2]).index())
+            .block,
+        brick_id()
     );
 }

@@ -7,8 +7,8 @@ use voxel::ChunkCoord;
 
 use super::{
     WorldStorage,
-    codec::{decode_chunk_key, decode_chunk_record, decode_player_record_toml},
-    meta::{LEGACY_LOG_FILE, META_FILE, REDB_FILE, WorldMeta},
+    codec::{decode_chunk_key, decode_chunk_record, decode_player_record},
+    meta::{META_FILE, REDB_FILE, WorldMeta},
     redb_io::{
         CHUNK_DIFFS_TABLE, COARSE_LOD_CACHE_TABLE, META_RECORD_KEY, META_TABLE, PLAYER_STATE_KEY,
         PLAYER_STATE_TABLE, REGION_ENTITIES_TABLE, WORLD_INSTANCE_ID_KEY, WORLD_INSTANCE_ID_LEN,
@@ -44,21 +44,8 @@ pub struct WorldStorageInspection {
 pub fn inspect_world_storage(dir: impl AsRef<Path>) -> io::Result<WorldStorageInspection> {
     let dir = dir.as_ref();
     let db_path = dir.join(REDB_FILE);
-    let legacy_log_path = dir.join(LEGACY_LOG_FILE);
 
-    let fs_meta = match fs::symlink_metadata(&db_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if fs::symlink_metadata(&legacy_log_path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unsupported legacy chunks.log save format",
-                ));
-            }
-            return Err(err);
-        }
-        Err(err) => return Err(err),
-    };
+    let fs_meta = fs::symlink_metadata(&db_path)?;
     if !fs_meta.is_file() || fs_meta.len() == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -143,15 +130,14 @@ pub(super) fn inspect_readable_db(
     match read_txn.open_table(PLAYER_STATE_TABLE) {
         Ok(table) => {
             player_state_entries = table.len().map_err(|e| redb_err_to_io(e.into()))?;
-            match table
+            if let Some(val) = table
                 .get(PLAYER_STATE_KEY)
                 .map_err(|e| redb_err_to_io(e.into()))?
             {
-                Some(val) => match decode_player_record_toml(val.value()) {
+                match decode_player_record(val.value()) {
                     Ok(_) => valid_player_state = true,
                     Err(err) => anomalies.push(format!("corrupt db player_state record: {err}")),
-                },
-                None => anomalies.push("missing db player_state record".to_owned()),
+                }
             }
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {

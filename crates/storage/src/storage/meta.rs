@@ -7,30 +7,26 @@ use std::{
 use std::{thread, time::Duration};
 
 use super::codec::crc32;
-use worldgen::TerrainConfig;
 
-pub(crate) const META_FILE: &str = "world.meta";
+/// 持久化层默认世界种子（与 `worldgen::TerrainConfig::default().seed` 数值一致，避免反向依赖）。
+pub const DEFAULT_WORLD_SEED: u64 = 0x5645_5244_414E_5431;
+
+/// 旁侧快读元数据文件名。
+pub const META_FILE: &str = "world.meta";
 pub(super) const META_TMP_FILE: &str = "world.meta.tmp";
-pub(crate) const REDB_FILE: &str = "world.redb";
-pub(crate) const LEGACY_LOG_FILE: &str = "chunks.log";
-pub(crate) const WORLD_ARTIFACT_FILES: [&str; 7] = [
-    META_TMP_FILE,
-    LEGACY_LOG_FILE,
-    "chunks.log.tmp",
-    "player.toml",
-    "player.toml.tmp",
-    REDB_FILE,
-    "world.redb.tmp",
-];
+/// 主事务库文件名。
+pub const REDB_FILE: &str = "world.redb";
+pub(crate) const WORLD_ARTIFACT_FILES: [&str; 3] = [META_TMP_FILE, REDB_FILE, "world.redb.tmp"];
 
 const META_MAGIC: &[u8; 4] = b"VDMT";
 const PALETTE_MAGIC: &[u8; 4] = b"VDPL";
-pub(crate) const META_FORMAT_VERSION: u32 = 2;
+/// 当前 `world.meta` 与 `world_meta` 表格式版本号。
+pub const META_FORMAT_VERSION: u32 = 2;
 pub(super) const META_SIZE: usize = 41;
 pub(crate) const MAX_WORLD_DISPLAY_NAME_BYTES: usize = 256;
 const MIN_TRAILER_SIZE: usize = 18; // VDPL(4) + nat_count(4) + blk_count(4) + display_name_len(2) + crc32(4)
 
-/// 极简世界元数据（种子、玩家位置/朝向、移动模式、显示名与世界调色板）。
+/// 世界元数据（种子、玩家位置/朝向、移动模式、显示名与世界调色板）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldMeta {
     pub format_version: u32,
@@ -47,7 +43,7 @@ impl Default for WorldMeta {
     fn default() -> Self {
         Self {
             format_version: META_FORMAT_VERSION,
-            seed: TerrainConfig::default().seed,
+            seed: DEFAULT_WORLD_SEED,
             player_pos: [8.0, 15.5, 8.0],
             player_yaw_pitch: [-0.25, -0.22],
             walk_mode: false,

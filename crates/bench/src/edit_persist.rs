@@ -6,11 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
+use storage::{WorldMeta, WorldStorage};
 use voxel::{BlockId, ChunkCoord, LocalPos, NaturalId, NaturalSample};
 use world::{
     BLOCK_AIR, CHARACTER_EYE_HEIGHT, ContentRegistry, LodCoord, MAX_LOD_LEVEL, StreamerConfig,
-    TerrainConfig, VOXEL_SIZE_METERS, WorldEvent, WorldMeta, WorldStorage, WorldStreamer,
-    terrain_generator_from_registry, terrain_palette_from_registry,
+    TerrainConfig, VOXEL_SIZE_METERS, WorldEvent, WorldStreamer, terrain_generator_from_registry,
+    terrain_palette_from_registry,
 };
 
 use renderer::camera::{CameraState, FlyCamera};

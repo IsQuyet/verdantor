@@ -3,6 +3,5 @@
 mod integration {
     mod edits_vdb;
     mod fixtures;
-    mod storage;
     mod streaming;
 }

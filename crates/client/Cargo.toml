@@ -23,6 +23,7 @@ content = { path = "../content" }
 image.workspace = true
 mesher = { path = "../mesher" }
 renderer = { path = "../renderer" }
+storage = { path = "../storage" }
 voxel = { path = "../voxel" }
 world = { path = "../world" }
 

@@ -6,6 +6,7 @@ use std::{
 };
 
 use content::ContentRegistry;
+use storage::WorldStorage;
 use voxel::{ChunkCoord, ChunkData, VdbVolume};
 use worldgen::TerrainGenerator;
 
@@ -13,7 +14,6 @@ use super::{LIGHT_MICRO_BATCH_SEEDS, WorldEvent, distance_sq};
 use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod_overlay::LodOverlay,
-    storage::WorldStorage,
 };
 
 /// `relight_dirty_chunks` 所需的一组跨子系统只读体素视图。

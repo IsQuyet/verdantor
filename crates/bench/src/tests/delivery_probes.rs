@@ -3,7 +3,7 @@ use std::fs;
 use voxel::{BlockId, LocalPos};
 use world::{
     LodCoord, LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator,
-    WorldEvent, WorldStorage, WorldStreamer, toml,
+    WorldEvent, WorldStreamer, toml,
 };
 
 use renderer::world_sync::SpatialProbeStatus;
@@ -470,9 +470,9 @@ fn spatial_probe_respects_persisted_edit_in_uniform_sky_chunk_outside_desired() 
     assert!(generator.is_chunk_uniform_sky(sky_coord));
 
     let storage = Arc::new(
-        WorldStorage::create_new(
+        storage::WorldStorage::create_new(
             &dir.0,
-            world::WorldMeta::with_seed(TerrainConfig::default().seed),
+            storage::WorldMeta::with_seed(TerrainConfig::default().seed),
         )
         .unwrap(),
     );
@@ -480,10 +480,10 @@ fn spatial_probe_respects_persisted_edit_in_uniform_sky_chunk_outside_desired() 
     let local = LocalPos::new(4, 4, 4).unwrap();
     editor.set_block(local.index(), BlockId(1));
     storage
-        .save_checkpoint_blocking(world::SaveCheckpoint {
+        .save_checkpoint_blocking(storage::SaveCheckpoint {
             chunks: vec![(sky_coord, Arc::new(editor.finish()))],
             meta: storage.meta(),
-            player: None,
+            player_state: None,
         })
         .unwrap();
 

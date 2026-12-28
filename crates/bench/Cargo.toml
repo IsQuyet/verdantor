@@ -22,6 +22,7 @@ bevy_framepace.workspace = true
 content = { path = "../content" }
 mesher = { path = "../mesher" }
 renderer = { path = "../renderer" }
+storage = { path = "../storage" }
 voxel = { path = "../voxel" }
 world = { path = "../world" }
 

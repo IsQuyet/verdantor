@@ -3,11 +3,12 @@ use std::{collections::HashMap, fs, hint::black_box, path::PathBuf, sync::Arc, t
 use mesher::{
     ChunkNeighborhood, SurfaceGeometry, SurfaceScratch, TransitionSpec, extract_surface_into,
 };
+use storage::{SaveCheckpoint, WorldMeta, WorldStorage};
 use voxel::{BlockId, CHUNK_VOLUME, ChunkCoord, ChunkData, ChunkIndex, NaturalId};
 use world::{
     BLOCK_AIR, CharacterInput, CharacterState, ChunkCollider, ContentRegistry, LOD_LEVEL_COUNT,
-    LodCoord, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldMeta, WorldStorage,
-    WorldStreamer, WorldgenScratch, step_character,
+    LodCoord, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStreamer,
+    WorldgenScratch, step_character,
 };
 
 const WARMUP: usize = 10;
@@ -587,10 +588,10 @@ fn bench_m4_1(generator: &TerrainGenerator) {
 
         let t_flush = Instant::now();
         storage
-            .save_checkpoint_blocking(world::SaveCheckpoint {
+            .save_checkpoint_blocking(SaveCheckpoint {
                 chunks: batch,
                 meta: storage.meta(),
-                player: None,
+                player_state: None,
             })
             .unwrap();
         storage.flush_and_shutdown().unwrap();

@@ -1,6 +1,7 @@
 use std::{fs, sync::Arc, time::Duration};
 
 use mesher::SurfaceScratch;
+use storage::WorldStorage;
 use voxel::{
     CHUNK_EDGE, CHUNK_VOLUME, ChunkCoord, NaturalId, RegionState, RegionSummary, SummaryFlags,
     UndoConflict, VoxelSample, WorldVoxel,
@@ -9,9 +10,8 @@ use world::{
     BLOCK_AIR, ContentRegistry, LodCoord, MaterialForm, NaturalPlacementMode, PlacementContext,
     PlacementOutcome, PlacementRequest, PlacementShape, PlayMode, SculptMode, SpatialInventory,
     StreamerConfig, TerrainConfig, TerrainGenerator, VOXEL_SIZE_METERS, VdbUndoError, WorldEvent,
-    WorldStorage, WorldStreamer, WorldgenScratch, execute_placement_transaction,
-    execute_sdf_sculpt, pick_voxel, preview_placement, preview_sdf_sculpt,
-    sample_placement_candidates,
+    WorldStreamer, WorldgenScratch, execute_placement_transaction, execute_sdf_sculpt, pick_voxel,
+    preview_placement, preview_sdf_sculpt, sample_placement_candidates,
 };
 
 use super::fixtures::{

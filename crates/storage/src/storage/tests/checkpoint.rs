@@ -10,34 +10,28 @@ use voxel::{ChunkCoord, ChunkIndex};
 
 use super::{
     super::{
-        META_FILE, META_TMP_FILE, REDB_CACHE_BYTES, REDB_FILE, SaveCheckpoint,
-        ToggleableFileBackend, WorldMeta, WorldStorage, inject_corrupt_chunk_record_for_test,
-        make_valid_crc_bad_payload_chunk_record_for_test, redb_err_to_io,
+        DEFAULT_WORLD_SEED, META_FILE, META_TMP_FILE, REDB_CACHE_BYTES, REDB_FILE, SaveCheckpoint,
+        ToggleableFileBackend, WorldMeta, WorldStorage, inject_corrupt_chunk_record,
+        make_valid_crc_bad_payload_chunk_record, redb_err_to_io,
     },
-    fixtures::{TempWorldDir, brick_id, edit_single_block},
+    fixtures::{TEST_BRICK, TEST_WOOD, TempWorldDir, edit_single_block, sample_chunk},
 };
-use crate::{ContentRegistry, PlayMode, PlayerProfile, TerrainConfig, TerrainGenerator};
 
 #[test]
 fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_error() {
     let dir = TempWorldDir::new("checkpoint_atomic");
-    let reg = ContentRegistry::builtin_core();
-    let generator = TerrainGenerator::new(TerrainConfig::default());
     let coord = ChunkCoord::new(0, 0, 0);
     let idx = ChunkIndex::from_coords(4, 12, 6).unwrap();
-    let edited = edit_single_block(&generator.generate_chunk(coord), idx, brick_id());
+    let edited = edit_single_block(&sample_chunk(), idx, TEST_BRICK);
 
-    let mut meta = WorldMeta::with_seed(generator.config().seed);
+    let mut meta = WorldMeta::with_seed(DEFAULT_WORLD_SEED);
     meta.player_pos = [14.5, 29.0, -3.25];
     meta.walk_mode = true;
-
-    let mut profile = PlayerProfile {
-        play_mode: PlayMode::Creative,
-        ..PlayerProfile::default()
-    };
-    assert_eq!(profile.inventory.add_item("core:brick", 7, reg), 0);
+    let player1 = b"player_state_payload_v1".to_vec();
+    let player2 = b"\x00\x01binary_player_state_v2".to_vec();
 
     let storage = WorldStorage::create_new(&dir.path, WorldMeta::with_seed(meta.seed)).unwrap();
+    assert!(storage.load_player_state().unwrap().is_none());
 
     // 1. 瞬态失败（非有限坐标）在事务开启前返回错误并保留 last_save_error，不进入 fatal_error。
     let mut bad_meta = meta.clone();
@@ -46,7 +40,7 @@ fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_er
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&edited))],
             meta: bad_meta.clone(),
-            player: Some(profile.clone()),
+            player_state: Some(player1.clone()),
         })
         .expect_err("non-finite meta must fail checkpoint");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -60,7 +54,7 @@ fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_er
         storage.submit_checkpoint(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&edited))],
             meta: bad_meta,
-            player: Some(profile.clone()),
+            player_state: Some(player1.clone()),
         }),
         Ok(true)
     ));
@@ -79,7 +73,7 @@ fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_er
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&edited))],
             meta: meta.clone(),
-            player: Some(profile.clone()),
+            player_state: Some(player1),
         })
         .expect("retry checkpoint must succeed");
     assert_eq!(saved, vec![coord]);
@@ -87,29 +81,30 @@ fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_er
     assert_eq!(storage.saved_chunk_count(), 1);
     assert!(!dir.path.join("world.redb.bak").exists());
 
-    // 4. 空 chunks Checkpoint 仍须原子落盘最新 meta 与 player。
+    // 4. 空 chunks Checkpoint 仍须原子落盘最新 meta 与 player_state。
     let mut meta2 = meta.clone();
     meta2.player_pos = [31.0, 22.0, 9.0];
-    let mut profile2 = profile.clone();
-    assert_eq!(profile2.inventory.add_item("core:wood", 3, reg), 0);
     let saved_empty = storage
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: Vec::new(),
             meta: meta2.clone(),
-            player: Some(profile2.clone()),
+            player_state: Some(player2.clone()),
         })
-        .expect("empty chunks checkpoint must persist meta & player");
+        .expect("empty chunks checkpoint must persist meta & player_state");
     assert!(saved_empty.is_empty());
     storage.close().unwrap();
 
     let reopened = WorldStorage::open_existing(&dir.path).unwrap();
     assert_eq!(reopened.meta(), meta2);
-    assert_eq!(reopened.load_player_profile(reg).unwrap(), profile2);
+    assert_eq!(
+        reopened.load_player_state().unwrap().as_deref(),
+        Some(player2.as_slice())
+    );
     let loaded = reopened
         .load_chunk(coord)
         .unwrap()
         .expect("chunk persisted");
-    assert_eq!(loaded.get(idx).block, brick_id());
+    assert_eq!(loaded.get(idx).block, TEST_BRICK);
     assert!(
         reopened
             .load_chunk(ChunkCoord::new(9, 9, 9))
@@ -117,26 +112,27 @@ fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_er
             .is_none()
     );
     reopened.close().unwrap();
+
+    assert_eq!(
+        WorldStorage::read_player_state(&dir.path)
+            .unwrap()
+            .as_deref(),
+        Some(player2.as_slice())
+    );
 }
 
 #[test]
 fn sidecar_meta_failure_does_not_revert_committed_checkpoint_and_reopen_repairs_sidecar() {
     let dir = TempWorldDir::new("sidecar_decoupled");
-    let reg = ContentRegistry::builtin_core();
-    let generator = TerrainGenerator::new(TerrainConfig::default());
     let coord = ChunkCoord::new(0, 0, 0);
     let idx = ChunkIndex::from_coords(3, 14, 5).unwrap();
-    let edited = edit_single_block(&generator.generate_chunk(coord), idx, brick_id());
+    let edited = edit_single_block(&sample_chunk(), idx, TEST_BRICK);
 
-    let initial_meta = WorldMeta::with_seed(generator.config().seed);
+    let initial_meta = WorldMeta::with_seed(DEFAULT_WORLD_SEED);
     let mut updated_meta = initial_meta.clone();
     updated_meta.player_pos = [19.0, 33.5, -7.25];
     updated_meta.walk_mode = true;
-    let mut profile = PlayerProfile {
-        play_mode: PlayMode::Creative,
-        ..PlayerProfile::default()
-    };
-    assert_eq!(profile.inventory.add_item("core:brick", 4, reg), 0);
+    let player = b"creative-profile-bytes".to_vec();
 
     let storage = WorldStorage::create_new(&dir.path, initial_meta).unwrap();
     // 占位目录阻断旁侧 world.meta.tmp 写入，主库 commit() 仍必须返回成功且不退回坐标。
@@ -146,7 +142,7 @@ fn sidecar_meta_failure_does_not_revert_committed_checkpoint_and_reopen_repairs_
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&edited))],
             meta: updated_meta.clone(),
-            player: Some(profile.clone()),
+            player_state: Some(player.clone()),
         })
         .expect("main redb commit must succeed even if sidecar world.meta refresh fails");
     assert_eq!(saved, vec![coord]);
@@ -160,10 +156,13 @@ fn sidecar_meta_failure_does_not_revert_committed_checkpoint_and_reopen_repairs_
     let reopened = WorldStorage::open_existing(&dir.path).unwrap();
     assert_eq!(reopened.meta(), updated_meta);
     assert_eq!(WorldStorage::read_meta(&dir.path).unwrap(), updated_meta);
-    assert_eq!(reopened.load_player_profile(reg).unwrap(), profile);
+    assert_eq!(
+        reopened.load_player_state().unwrap().as_deref(),
+        Some(player.as_slice())
+    );
     assert_eq!(
         reopened.load_chunk(coord).unwrap().unwrap().get(idx).block,
-        brick_id()
+        TEST_BRICK
     );
     assert!(dir.path.join(META_FILE).is_file());
     reopened.close().unwrap();
@@ -172,11 +171,10 @@ fn sidecar_meta_failure_does_not_revert_committed_checkpoint_and_reopen_repairs_
 #[test]
 fn transient_redb_write_io_error_drops_latched_handle_and_recovers_on_reopen() {
     let dir = TempWorldDir::new("redb_previous_io_recover");
-    let generator = TerrainGenerator::new(TerrainConfig::default());
     let coord = ChunkCoord::new(2, 0, -1);
     let idx = ChunkIndex::from_coords(1, 9, 2).unwrap();
-    let edited = edit_single_block(&generator.generate_chunk(coord), idx, brick_id());
-    let meta = WorldMeta::with_seed(generator.config().seed);
+    let edited = edit_single_block(&sample_chunk(), idx, TEST_BRICK);
+    let meta = WorldMeta::with_seed(DEFAULT_WORLD_SEED);
 
     let fail_writes = Arc::new(AtomicBool::new(false));
     let open_count = Arc::new(AtomicUsize::new(0));
@@ -203,7 +201,7 @@ fn transient_redb_write_io_error_drops_latched_handle_and_recovers_on_reopen() {
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&edited))],
             meta: meta.clone(),
-            player: None,
+            player_state: None,
         })
         .expect_err("injected write io error must fail checkpoint");
     assert_eq!(err.kind(), io::ErrorKind::StorageFull);
@@ -219,7 +217,7 @@ fn transient_redb_write_io_error_drops_latched_handle_and_recovers_on_reopen() {
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&edited))],
             meta: updated_meta.clone(),
-            player: None,
+            player_state: None,
         })
         .expect("retry after transient redb io error must reopen and succeed");
     assert_eq!(saved, vec![coord]);
@@ -229,16 +227,15 @@ fn transient_redb_write_io_error_drops_latched_handle_and_recovers_on_reopen() {
     assert_eq!(storage.saved_chunk_count(), 1);
     assert_eq!(
         storage.load_chunk(coord).unwrap().unwrap().get(idx).block,
-        brick_id()
+        TEST_BRICK
     );
     storage.close().unwrap();
 
-    // 以标准 open_existing 重开核实磁盘一致性。
     let reopened = WorldStorage::open_existing(&dir.path).unwrap();
     assert_eq!(reopened.meta(), updated_meta);
     assert_eq!(
         reopened.load_chunk(coord).unwrap().unwrap().get(idx).block,
-        brick_id()
+        TEST_BRICK
     );
     reopened.close().unwrap();
 }
@@ -246,23 +243,22 @@ fn transient_redb_write_io_error_drops_latched_handle_and_recovers_on_reopen() {
 #[test]
 fn single_in_flight_limit_rejects_second_checkpoint_without_dropping_payload() {
     let dir = TempWorldDir::new("single_in_flight");
-    let generator = TerrainGenerator::new(TerrainConfig::default());
     let coord = ChunkCoord::new(1, 0, 0);
-    let chunk = Arc::new(generator.generate_chunk(coord));
-    let meta = WorldMeta::with_seed(generator.config().seed);
+    let chunk = Arc::new(sample_chunk());
+    let meta = WorldMeta::with_seed(DEFAULT_WORLD_SEED);
     let storage = WorldStorage::create_new(&dir.path, meta.clone()).unwrap();
 
     let cp1 = SaveCheckpoint {
         chunks: vec![(coord, Arc::clone(&chunk))],
         meta: meta.clone(),
-        player: None,
+        player_state: None,
     };
     assert!(storage.submit_checkpoint(cp1).is_ok());
 
     let cp2 = SaveCheckpoint {
         chunks: vec![(ChunkCoord::new(2, 0, 0), Arc::clone(&chunk))],
         meta,
-        player: None,
+        player_state: None,
     };
     let rejected = storage
         .submit_checkpoint(cp2)
@@ -281,10 +277,9 @@ fn single_in_flight_limit_rejects_second_checkpoint_without_dropping_payload() {
 
 #[test]
 fn open_rejects_corrupt_chunk_record_and_runtime_fatal_blocks_writes_and_compact() {
-    let generator = TerrainGenerator::new(TerrainConfig::default());
     let coord = ChunkCoord::new(0, 0, 0);
-    let chunk = Arc::new(generator.generate_chunk(coord));
-    let meta = WorldMeta::with_seed(generator.config().seed);
+    let chunk = Arc::new(sample_chunk());
+    let meta = WorldMeta::with_seed(DEFAULT_WORLD_SEED);
 
     // 1. 损坏 chunk_diffs 魔数/CRC32 记录必须在 open_existing 阶段直接拒载并判为确认主库故障。
     let bad_crc_dir = TempWorldDir::new("open_rejects_bad_crc");
@@ -293,12 +288,12 @@ fn open_rejects_corrupt_chunk_record_and_runtime_fatal_blocks_writes_and_compact
         s.save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&chunk))],
             meta: meta.clone(),
-            player: None,
+            player_state: None,
         })
         .unwrap();
         s.close().unwrap();
     }
-    inject_corrupt_chunk_record_for_test(&bad_crc_dir.path, coord, b"CORRUPT_VDCK_RECORD");
+    inject_corrupt_chunk_record(&bad_crc_dir.path, coord, b"CORRUPT_VDCK_RECORD");
     let open_err = WorldStorage::open_existing(&bad_crc_dir.path)
         .err()
         .expect("open_existing must reject corrupt VDCK header/CRC32");
@@ -329,13 +324,13 @@ fn open_rejects_corrupt_chunk_record_and_runtime_fatal_blocks_writes_and_compact
         s.save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&chunk))],
             meta: meta.clone(),
-            player: None,
+            player_state: None,
         })
         .unwrap();
         s.close().unwrap();
     }
-    let bad_payload = make_valid_crc_bad_payload_chunk_record_for_test(coord, b"BAD_PAYLOAD");
-    inject_corrupt_chunk_record_for_test(&runtime_fatal_dir.path, coord, &bad_payload);
+    let bad_payload = make_valid_crc_bad_payload_chunk_record(coord, b"BAD_PAYLOAD");
+    inject_corrupt_chunk_record(&runtime_fatal_dir.path, coord, &bad_payload);
 
     let storage = WorldStorage::open_existing(&runtime_fatal_dir.path).unwrap();
     assert!(storage.load_chunk(coord).is_err());
@@ -347,67 +342,52 @@ fn open_rejects_corrupt_chunk_record_and_runtime_fatal_blocks_writes_and_compact
             .submit_checkpoint(SaveCheckpoint {
                 chunks: vec![(ChunkCoord::new(3, 0, 0), Arc::clone(&chunk))],
                 meta: meta.clone(),
-                player: None,
+                player_state: None,
             })
-            .is_err(),
-        "fatal storage must reject submit_checkpoint"
+            .is_err()
     );
     assert!(
         storage
             .save_checkpoint_blocking(SaveCheckpoint {
                 chunks: vec![(ChunkCoord::new(3, 0, 0), chunk)],
                 meta: meta.clone(),
-                player: None,
+                player_state: None,
             })
-            .is_err(),
-        "fatal storage must reject save_checkpoint_blocking"
+            .is_err()
     );
-    assert!(
-        storage.save_meta(meta).is_err(),
-        "fatal storage must reject save_meta"
-    );
-    assert!(
-        storage.compact().is_err(),
-        "fatal storage must reject compact"
-    );
+    assert!(storage.save_meta(meta).is_err());
+    assert!(storage.compact().is_err());
     assert_eq!(storage.saved_chunk_count(), 1);
     storage.close().unwrap();
 }
 
 #[test]
 fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
-    let reg = ContentRegistry::builtin_core();
-    let generator = TerrainGenerator::new(TerrainConfig::default());
-    let seed = generator.config().seed;
+    let seed = DEFAULT_WORLD_SEED;
     let meta = WorldMeta::with_seed(seed);
     let coord_a = ChunkCoord::new(0, 0, 0);
     let coord_b = ChunkCoord::new(4, 0, 2);
     let idx = ChunkIndex::from_coords(2, 10, 2).unwrap();
-    let brick = brick_id();
-    let wood = reg.block_id_by_name("core:wood").unwrap();
-    let chunk_brick = edit_single_block(&generator.generate_chunk(coord_a), idx, brick);
-    let chunk_wood = edit_single_block(&generator.generate_chunk(coord_a), idx, wood);
+    let chunk_brick = edit_single_block(&sample_chunk(), idx, TEST_BRICK);
+    let chunk_wood = edit_single_block(&sample_chunk(), idx, TEST_WOOD);
 
-    // 准备另一个同 seed 但不同 world_instance_id 的世界文件。
     let dir_other = TempWorldDir::new("reopen_swap_other");
     let mut other_meta = meta.clone();
     other_meta.player_pos = [99.0, 40.0, -55.0];
-    let mut other_profile = PlayerProfile::default();
-    assert_eq!(other_profile.inventory.add_item("core:wood", 9, reg), 0);
+    let other_player = b"other-world-player".to_vec();
     {
         let other = WorldStorage::create_new(&dir_other.path, meta.clone()).unwrap();
         other
             .save_checkpoint_blocking(SaveCheckpoint {
                 chunks: vec![(coord_a, Arc::clone(&chunk_wood))],
                 meta: other_meta.clone(),
-                player: Some(other_profile.clone()),
+                player_state: Some(other_player.clone()),
             })
             .unwrap();
         other.close().unwrap();
     }
     let other_db_bytes = fs::read(dir_other.path.join(REDB_FILE)).unwrap();
 
-    // 世界 1：写盘瞬态失败丢弃旧句柄后，将 world.redb 替换为世界 2。
     let dir_main = TempWorldDir::new("reopen_swap_main");
     let fail_writes = Arc::new(AtomicBool::new(false));
     let fail_clone = Arc::clone(&fail_writes);
@@ -426,7 +406,7 @@ fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord_a, Arc::clone(&chunk_brick))],
             meta: meta.clone(),
-            player: None,
+            player_state: None,
         })
         .unwrap();
 
@@ -435,7 +415,7 @@ fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord_b, Arc::clone(&chunk_brick))],
             meta: meta.clone(),
-            player: None,
+            player_state: None,
         })
         .expect_err("transient write error must fail and drop handle");
     assert_eq!(write_err.kind(), io::ErrorKind::StorageFull);
@@ -444,27 +424,20 @@ fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
     fs::write(dir_main.path.join(REDB_FILE), &other_db_bytes).unwrap();
     fail_writes.store(false, Ordering::SeqCst);
 
-    // 重试写入必须拦截串档并锁存 fatal_error。
     let mut poisoned_meta = meta.clone();
     poisoned_meta.player_pos = [1.0, 2.0, 3.0];
     let swap_write_err = storage
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord_b, Arc::clone(&chunk_brick))],
             meta: poisoned_meta,
-            player: Some(PlayerProfile {
-                play_mode: PlayMode::Creative,
-                ..PlayerProfile::default()
-            }),
+            player_state: Some(b"poisoned".to_vec()),
         })
         .expect_err("swapped world_instance_id must be rejected on reopen write");
     assert_eq!(swap_write_err.kind(), io::ErrorKind::InvalidData);
     assert!(storage.is_fatal());
-
-    // 读盘同样被 fatal_error 拦截。
     assert!(storage.load_chunk(coord_a).is_err());
     storage.close().unwrap();
 
-    // 验证被替换进来的新世界三表零污染。
     assert_eq!(
         fs::read(dir_main.path.join(REDB_FILE)).unwrap(),
         other_db_bytes
@@ -472,8 +445,8 @@ fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
     let verify_other = WorldStorage::open_existing(&dir_main.path).unwrap();
     assert_eq!(verify_other.meta(), other_meta);
     assert_eq!(
-        verify_other.load_player_profile(reg).unwrap(),
-        other_profile
+        verify_other.load_player_state().unwrap().as_deref(),
+        Some(other_player.as_slice())
     );
     assert!(verify_other.load_chunk(coord_b).unwrap().is_none());
     assert_eq!(
@@ -483,20 +456,18 @@ fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
             .unwrap()
             .get(idx)
             .block,
-        wood
+        TEST_WOOD
     );
     verify_other.close().unwrap();
 }
 
 #[test]
 fn save_meta_changing_seed_still_reopens_after_transient_write_io_error() {
-    let generator = TerrainGenerator::new(TerrainConfig::default());
-    let initial_seed = generator.config().seed;
+    let initial_seed = DEFAULT_WORLD_SEED;
     let updated_seed = initial_seed ^ 0xA5A5_5A5A_1234_5678;
     let coord = ChunkCoord::new(3, 0, -2);
     let idx = ChunkIndex::from_coords(2, 10, 4).unwrap();
-    let brick = brick_id();
-    let edited = edit_single_block(&generator.generate_chunk(coord), idx, brick);
+    let edited = edit_single_block(&sample_chunk(), idx, TEST_BRICK);
 
     let dir = TempWorldDir::new("seed_change_reopen_ok");
     let fail_writes = Arc::new(AtomicBool::new(false));
@@ -523,25 +494,23 @@ fn save_meta_changing_seed_still_reopens_after_transient_write_io_error() {
     updated_meta.seed = updated_seed;
     storage.save_meta(updated_meta.clone()).unwrap();
 
-    // 合法修改 seed 后遭遇写盘瞬态错并丢弃旧句柄。
     fail_writes.store(true, Ordering::SeqCst);
     let err = storage
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&edited))],
             meta: updated_meta.clone(),
-            player: None,
+            player_state: None,
         })
         .expect_err("transient write failure must drop handle");
     assert_eq!(err.kind(), io::ErrorKind::StorageFull);
     assert!(!storage.is_fatal());
 
-    // 故障解除后透明重开仅核对不可变 world_instance_id，必须成功恢复落盘。
     fail_writes.store(false, Ordering::SeqCst);
     let saved = storage
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord, Arc::clone(&edited))],
             meta: updated_meta.clone(),
-            player: None,
+            player_state: None,
         })
         .expect("reopen after legitimate seed change must succeed");
     assert_eq!(saved, vec![coord]);
@@ -554,21 +523,19 @@ fn save_meta_changing_seed_still_reopens_after_transient_write_io_error() {
     assert_eq!(reopened.meta(), updated_meta);
     assert_eq!(
         reopened.load_chunk(coord).unwrap().unwrap().get(idx).block,
-        brick
+        TEST_BRICK
     );
     reopened.close().unwrap();
 }
 
 #[test]
 fn cold_saved_chunk_reopen_io_error_latches_fatal_and_preserves_history() {
-    let generator = TerrainGenerator::new(TerrainConfig::default());
-    let meta = WorldMeta::with_seed(generator.config().seed);
+    let meta = WorldMeta::with_seed(DEFAULT_WORLD_SEED);
     let coord_a = ChunkCoord::new(1, 0, 1);
     let coord_b = ChunkCoord::new(2, 0, 2);
     let idx = ChunkIndex::from_coords(5, 11, 5).unwrap();
-    let brick = brick_id();
-    let edited_a = edit_single_block(&generator.generate_chunk(coord_a), idx, brick);
-    let edited_b = edit_single_block(&generator.generate_chunk(coord_b), idx, brick);
+    let edited_a = edit_single_block(&sample_chunk(), idx, TEST_BRICK);
+    let edited_b = edit_single_block(&sample_chunk(), idx, TEST_BRICK);
 
     let dir = TempWorldDir::new("cold_chunk_reopen_io_fatal");
     let fail_writes = Arc::new(AtomicBool::new(false));
@@ -592,53 +559,45 @@ fn cold_saved_chunk_reopen_io_error_latches_fatal_and_preserves_history() {
 
     let storage =
         WorldStorage::create_new_with_opener_for_test(&dir.path, meta.clone(), opener).unwrap();
-    // 先将冷块 A 的历史编辑落盘。
     storage
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord_a, Arc::clone(&edited_a))],
             meta: meta.clone(),
-            player: None,
+            player_state: None,
         })
         .unwrap();
 
-    // 写盘瞬态失败丢弃旧句柄，并保持后续重开持续失败（模拟文件被占用/权限或 I/O 故障）。
     fail_writes.store(true, Ordering::SeqCst);
     let write_err = storage
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord_b, Arc::clone(&edited_b))],
             meta: meta.clone(),
-            player: None,
+            player_state: None,
         })
         .expect_err("transient write failure must drop handle");
     assert_eq!(write_err.kind(), io::ErrorKind::StorageFull);
     assert!(!storage.is_fatal());
 
     fail_reopen.store(true, Ordering::SeqCst);
-    // 读取已知已落盘冷块 A 遭遇非格式类重开错误：必须立即锁存 fatal_error 停止后续写入。
     let load_err = storage
         .load_chunk(coord_a)
         .expect_err("reopen failure on saved chunk must fail");
     assert_eq!(load_err.kind(), io::ErrorKind::PermissionDenied);
-    assert!(
-        storage.is_fatal(),
-        "已知冷块重开/读取失败必须锁存 fatal_error 停写以防覆盖历史数据"
-    );
+    assert!(storage.is_fatal());
 
     fail_reopen.store(false, Ordering::SeqCst);
     fail_writes.store(false, Ordering::SeqCst);
     assert!(
         storage
             .save_checkpoint_blocking(SaveCheckpoint {
-                chunks: vec![(coord_a, Arc::new(generator.generate_chunk(coord_a)))],
+                chunks: vec![(coord_a, Arc::new(sample_chunk()))],
                 meta,
-                player: None,
+                player_state: None,
             })
-            .is_err(),
-        "fatal 锁存后绝不可覆写历史冷块"
+            .is_err()
     );
     storage.close().unwrap();
 
-    // 解除故障后重开新实例：磁盘上冷块 A 的原有历史编辑必须完好无损。
     let reopened = WorldStorage::open_existing(&dir.path).unwrap();
     assert_eq!(
         reopened
@@ -647,7 +606,7 @@ fn cold_saved_chunk_reopen_io_error_latches_fatal_and_preserves_history() {
             .unwrap()
             .get(idx)
             .block,
-        brick
+        TEST_BRICK
     );
     assert!(reopened.load_chunk(coord_b).unwrap().is_none());
     reopened.close().unwrap();

@@ -143,8 +143,9 @@ fn auto_freeze_burst_coalescing_queue_disk_caps_and_write_failure_isolation() {
         let world_dir = LocalDataPaths::from_root(dir_fail.path().to_path_buf())
             .saves_dir()
             .join("world-save-check");
-        let storage = world::WorldStorage::create_new(&world_dir, world::WorldMeta::with_seed(42))
-            .expect("create world storage");
+        let storage =
+            storage::WorldStorage::create_new(&world_dir, storage::WorldMeta::with_seed(42))
+                .expect("create world storage");
         let meta = storage.meta();
         storage.save_meta(meta).expect("save world.meta unaffected");
         storage.close().expect("close world storage unaffected");

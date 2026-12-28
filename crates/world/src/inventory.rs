@@ -568,11 +568,6 @@ fn parse_and_validate_raw(text: &str) -> Result<RawPlayerProfile, String> {
 }
 
 impl PlayerProfile {
-    /// 不依赖 `ContentRegistry` 的快速结构校验（供 `world.redb` 开库预检与只读诊断复用）。
-    pub(crate) fn validate_raw_toml_str(text: &str) -> Result<(), String> {
-        parse_and_validate_raw(text).map(|_| ())
-    }
-
     /// 从 TOML 载荷解析并校验背包坐标、堆叠上限与非重叠不变量。
     pub fn from_toml_str(text: &str, content: &ContentRegistry) -> Result<Self, String> {
         let raw = parse_and_validate_raw(text)?;
@@ -607,6 +602,24 @@ impl PlayerProfile {
             inventory: inv,
             dock: raw.dock,
         })
+    }
+
+    /// 将玩家状态编码为 `storage::SaveCheckpoint::player_state` 使用的 UTF-8 TOML 字节载荷。
+    pub fn to_storage_bytes(&self) -> Result<Vec<u8>, String> {
+        self.to_toml_string().map(String::into_bytes)
+    }
+
+    /// 从 `storage` 返回的可选不透明字节载荷解码玩家状态（未初始化记录 `None` 返回默认值）。
+    pub fn from_storage_bytes(
+        bytes: Option<&[u8]>,
+        content: &ContentRegistry,
+    ) -> Result<Self, String> {
+        let Some(bytes) = bytes else {
+            return Ok(Self::default());
+        };
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| "invalid player_state UTF-8 payload".to_owned())?;
+        Self::from_toml_str(text, content)
     }
 
     /// 序列化为 `world.redb` 权威玩家状态载荷（TOML 编码文本）。
@@ -678,7 +691,7 @@ mod tests {
     use content::MaterialForm;
 
     use super::*;
-    use crate::storage::{WorldMeta, WorldStorage};
+    use storage::{SaveCheckpoint, WorldMeta, WorldStorage};
 
     struct TempDir(PathBuf);
 
@@ -925,12 +938,13 @@ mod tests {
         let reg = ContentRegistry::builtin_core();
         let dir = TempDir::new("player_redb");
 
-        // 1. 新建 world.redb 时自动在库内初始化默认空 10x8 Survival 档案，绝不生成独立 player.toml。
+        // 1. 新建 world.redb 时 `player_state` 表初始为空，解码为默认空 10x8 Survival 档案，绝不生成独立 player.toml。
         let storage =
             WorldStorage::create_new(&dir.0, WorldMeta::with_seed(42)).expect("create storage");
         assert!(!dir.0.join("player.toml").exists());
-        let initial = storage
-            .load_player_profile(reg)
+        let raw_initial = storage.load_player_state().expect("initial player state");
+        assert!(raw_initial.is_none());
+        let initial = PlayerProfile::from_storage_bytes(raw_initial.as_deref(), reg)
             .expect("initial player profile");
         assert_eq!(initial.play_mode, PlayMode::Survival);
         assert_eq!(initial.inventory.width(), 10);
@@ -952,16 +966,18 @@ mod tests {
         profile.inventory.add_item("core:stone_pick", 1, reg);
         let meta = storage.meta();
         storage
-            .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+            .save_checkpoint_blocking(SaveCheckpoint {
                 chunks: Vec::new(),
                 meta,
-                player: Some(profile.clone()),
+                player_state: Some(profile.to_storage_bytes().expect("encode profile")),
             })
             .expect("commit player profile to world.redb");
         storage.flush_and_shutdown().expect("shutdown");
         assert!(!dir.0.join("player.toml").exists());
 
-        let reloaded = WorldStorage::read_player_profile(&dir.0, reg).expect("reload profile");
+        let reloaded_raw = WorldStorage::read_player_state(&dir.0).expect("reload bytes");
+        let reloaded = PlayerProfile::from_storage_bytes(reloaded_raw.as_deref(), reg)
+            .expect("reload profile");
         assert_eq!(reloaded, profile);
 
         // 3. 损坏/越界/重叠载荷必须严格拒绝。

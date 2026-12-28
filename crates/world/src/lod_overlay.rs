@@ -14,7 +14,9 @@ use voxel::{
 };
 use worldgen::{MaterialVoteCounter, ProceduralL0Sampler, TerrainGenerator, WorldgenScratch};
 
-use crate::{storage::WorldStorage, terrain_bridge};
+use storage::WorldStorage;
+
+use crate::terrain_bridge;
 
 const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
 const BRICK_EDGE2_USIZE: usize = BRICK_EDGE_USIZE * BRICK_EDGE_USIZE;
@@ -1189,7 +1191,7 @@ mod tests {
 
         let (tower_chunk, tower_base_v, pit_center_m) = {
             let storage = Arc::new(
-                WorldStorage::create_new(&dir.path, crate::WorldMeta::with_seed(seed))
+                WorldStorage::create_new(&dir.path, storage::WorldMeta::with_seed(seed))
                     .expect("create storage"),
             );
             let mut streamer = WorldStreamer::with_storage(generator, cfg, Arc::clone(&storage));

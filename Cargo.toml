@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/voxel", "crates/mesher", "crates/worldgen", "crates/physics", "crates/content", "crates/world", "crates/renderer", "crates/client", "crates/bench"]
+members = ["crates/voxel", "crates/mesher", "crates/worldgen", "crates/physics", "crates/content", "crates/storage", "crates/world", "crates/renderer", "crates/client", "crates/bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -52,6 +52,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.content]
+opt-level = 2
+
+[profile.dev.package.storage]
 opt-level = 2
 
 [profile.dev.package.world]

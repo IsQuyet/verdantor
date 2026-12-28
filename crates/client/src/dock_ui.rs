@@ -1654,8 +1654,9 @@ mod tests {
     use bevy::input::keyboard::KeyboardInput;
     use bevy::input::mouse::MouseWheel;
     use bevy::window::{CursorOptions, PresentMode, WindowFocused, WindowResolution};
+    use storage::WorldStorage;
     use voxel::{BlockId, ChunkCoord, LocalPos};
-    use world::{CharacterState, VOXEL_SIZE_METERS, WorldStorage};
+    use world::{CharacterState, VOXEL_SIZE_METERS};
 
     use super::*;
     use crate::data_paths::LocalDataPaths;
@@ -2169,13 +2170,14 @@ mod tests {
         click_title_or_menu(&mut app, None, Some(MenuAction::SaveAndTitle));
         let reg = Arc::clone(&app.world().resource::<BaseContentRegistry>().0);
         let saves_dir = LocalDataPaths::from_root(saves.0.clone()).saves_dir();
-        let world_dir = world::list_worlds(&saves_dir)
+        let world_dir = storage::list_worlds(&saves_dir)
             .into_iter()
             .find(|w| w.display_name == "world-1")
             .unwrap()
             .path;
         assert!(!world_dir.join("player.toml").exists());
-        let saved = WorldStorage::read_player_profile(&world_dir, &reg).unwrap();
+        let saved_raw = WorldStorage::read_player_state(&world_dir).unwrap();
+        let saved = world::PlayerProfile::from_storage_bytes(saved_raw.as_deref(), &reg).unwrap();
         assert_eq!(saved.dock.active_slot(), 1);
         assert_eq!(
             saved.dock.entry(0).unwrap().context,

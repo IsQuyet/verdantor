@@ -7,12 +7,11 @@ use std::{
     },
 };
 
+use storage::{SaveCheckpoint, WorldMeta, WorldStorage};
 use voxel::{BlockId, ChunkCoord};
 
 use super::super::{StreamerConfig, WorldEvent, WorldStreamer};
-use crate::{
-    ContentRegistry, LodQuality, LodViewParams, TerrainGenerator, WorldMeta, WorldStorage,
-};
+use crate::{ContentRegistry, LodQuality, LodViewParams, TerrainGenerator};
 
 pub(super) struct TempWorldDir {
     path: PathBuf,
@@ -123,15 +122,15 @@ pub(super) fn seed_corrupt_chunk_storage(
         let storage = WorldStorage::create_new(dir, WorldMeta::with_seed(generator.config().seed))
             .expect("create storage");
         storage
-            .save_checkpoint_blocking(crate::storage::SaveCheckpoint {
+            .save_checkpoint_blocking(SaveCheckpoint {
                 chunks: vec![(bad_coord, Arc::new(generator.generate_chunk(bad_coord)))],
                 meta: storage.meta(),
-                player: None,
+                player_state: None,
             })
             .unwrap();
         storage.close().unwrap();
     }
-    crate::storage::inject_corrupt_chunk_record_for_test(dir, bad_coord, corrupt_payload);
+    storage::test_support::inject_corrupt_chunk_record(dir, bad_coord, corrupt_payload);
     Arc::new(WorldStorage::open_existing(dir).expect("reopen storage"))
 }
 
@@ -140,7 +139,7 @@ pub(super) fn seed_runtime_corrupt_chunk_storage(
     generator: TerrainGenerator,
     bad_coord: ChunkCoord,
 ) -> Arc<WorldStorage> {
-    let raw = crate::storage::make_valid_crc_bad_payload_chunk_record_for_test(
+    let raw = storage::test_support::make_valid_crc_bad_payload_chunk_record(
         bad_coord,
         b"INVALID_CHUNK_PAYLOAD",
     );

@@ -9,10 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::prelude::*;
+use storage::{WorldMeta, WorldStorage};
 #[cfg(test)]
 use voxel::BlockId;
 use voxel::ChunkCoord;
-use world::{ContentRegistry, PlayerProfile, WorldMeta, WorldStorage, WorldStreamer};
+use world::{ContentRegistry, PlayerProfile, WorldStreamer};
 
 use crate::inventory_ui::PlayerInventory;
 use crate::menu::PauseSaveError;
@@ -841,9 +842,14 @@ uv_scale = 1.0
         assert!(saved_meta.walk_mode);
         let loaded_chunk = reopened.load_chunk(cc).unwrap().unwrap();
         assert_eq!(loaded_chunk.get(lp.index()).block, brick);
-        let saved_profile = reopened
-            .load_player_profile(&bound_reopen)
-            .expect("load profile from world.redb");
+        let saved_profile = PlayerProfile::from_storage_bytes(
+            reopened
+                .load_player_state()
+                .expect("load profile bytes")
+                .as_deref(),
+            &bound_reopen,
+        )
+        .expect("load profile from world.redb");
         assert_eq!(saved_profile, profile);
         reopened.flush_and_shutdown().expect("shutdown reopened");
     }
@@ -927,7 +933,11 @@ uv_scale = 1.0
         assert!(reopened.load_chunk(edited_chunk).unwrap().is_none());
         assert_eq!(restored_meta, initial_meta);
         assert_eq!(
-            reopened.load_player_profile(&bound_reopen).unwrap(),
+            PlayerProfile::from_storage_bytes(
+                reopened.load_player_state().unwrap().as_deref(),
+                &bound_reopen
+            )
+            .unwrap(),
             PlayerProfile::default()
         );
 
@@ -973,9 +983,14 @@ uv_scale = 1.0
         assert_eq!(verified_meta.player_pos, updated_meta.player_pos);
         assert_eq!(verified_meta.walk_mode, updated_meta.walk_mode);
         assert_eq!(
-            verified
-                .load_player_profile(&bound_verified)
-                .expect("profile after retry"),
+            PlayerProfile::from_storage_bytes(
+                verified
+                    .load_player_state()
+                    .expect("profile bytes after retry")
+                    .as_deref(),
+                &bound_verified
+            )
+            .expect("profile after retry"),
             profile
         );
         verified.flush_and_shutdown().expect("shutdown verified");
@@ -1155,11 +1170,13 @@ uv_scale = 1.0
             open_world_storage(world_dir.path(), base_reg).unwrap();
         assert_eq!(reopened_meta.player_pos, [4.0, 20.0, 4.0]);
         assert_eq!(
-            reopened
-                .load_player_profile(&bound_reopen)
-                .unwrap()
-                .inventory
-                .instances()[0]
+            PlayerProfile::from_storage_bytes(
+                reopened.load_player_state().unwrap().as_deref(),
+                &bound_reopen
+            )
+            .unwrap()
+            .inventory
+            .instances()[0]
                 .count,
             2
         );
@@ -1215,27 +1232,17 @@ uv_scale = 1.0
             "1-byte tail truncated world.redb must report confirmed_db_fault: {tail_err:?}"
         );
 
-        // 2. 旧版 chunks.log 目录必须拒绝打开，且绝不生成 world.redb 或破坏 chunks.log。
-        let legacy_dir = TempWorldDir::prepare().expect("temp legacy dir");
-        let world_sub =
-            world::create_world_dir(legacy_dir.path(), "legacy-save", 77, base_reg).unwrap();
-        fs::remove_file(world_sub.join("world.redb")).unwrap();
-        let legacy_bytes = b"VDRC_OLD_FORMAT".to_vec();
-        fs::write(world_sub.join("chunks.log"), &legacy_bytes).unwrap();
-        let legacy_err = open_world_storage(&world_sub, base_reg)
-            .err()
-            .expect("legacy chunks.log must fail open_world_storage");
-        assert!(legacy_err.confirmed_db_fault.is_none());
-        assert!(!world_sub.join("world.redb").exists());
-        assert_eq!(
-            fs::read(world_sub.join("chunks.log")).unwrap(),
-            legacy_bytes
-        );
-
-        // 3. 完整 world.meta + 遗留 player.toml 但缺失 world.redb：必须判为 Faulted、拒开报错、且绝不新建空 world.redb。
+        // 2. 完整 world.meta + 遗留 player.toml 但缺失 world.redb：必须判为 Faulted、拒开报错、且绝不新建空 world.redb。
         let missing_dir = TempWorldDir::prepare().expect("temp missing redb dir");
-        let missing_world =
-            world::create_world_dir(missing_dir.path(), "missing-redb", 88, base_reg).unwrap();
+        let missing_world = storage::create_world_dir(
+            missing_dir.path(),
+            "missing-redb",
+            88,
+            base_reg.natural_palette(),
+            base_reg.block_palette(),
+            None,
+        )
+        .unwrap();
         fs::write(
             missing_world.join("player.toml"),
             b"play_mode = \"survival\"\n",
@@ -1245,7 +1252,7 @@ uv_scale = 1.0
         let player_before = fs::read(missing_world.join("player.toml")).unwrap();
         fs::remove_file(missing_world.join("world.redb")).unwrap();
 
-        let listed = world::list_worlds(missing_dir.path());
+        let listed = storage::list_worlds(missing_dir.path());
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].is_healthy());
         assert_eq!(listed[0].fault_reason(), Some("Missing world.redb"));

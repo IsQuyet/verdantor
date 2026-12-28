@@ -13,9 +13,11 @@ use super::{
         wait_idle,
     },
 };
+use storage::{WorldMeta, WorldStorage};
+
 use crate::{
     ContentRegistry, LodCoord, LodQuality, MAX_LOD_LEVEL, TerrainConfig, TerrainGenerator,
-    WorldMeta, WorldStorage, lighting::ChunkLightSummary,
+    lighting::ChunkLightSummary,
 };
 
 #[test]
@@ -301,21 +303,12 @@ fn checkpoint_failure_merges_flushing_back_to_dirty_and_recovers_on_retry() {
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let brick = brick_id();
     let fail_writes = Arc::new(AtomicBool::new(false));
-    let fail_clone = Arc::clone(&fail_writes);
-    let opener = Arc::new(move |db_path: &std::path::Path| {
-        let backend =
-            crate::storage::ToggleableFileBackend::open_path(db_path, Arc::clone(&fail_clone))?;
-        redb::Builder::new()
-            .set_cache_size(32 * 1024 * 1024)
-            .set_check_integrity_on_open(true)
-            .create_with_backend(backend)
-            .map_err(|e| std::io::Error::other(e.to_string()))
-    });
     let storage = Arc::new(
-        WorldStorage::create_new_with_opener_for_test(
+        storage::test_support::create_toggleable_storage(
             dir.path(),
             WorldMeta::with_seed(generator.config().seed),
-            opener,
+            Arc::clone(&fail_writes),
+            None,
         )
         .unwrap(),
     );
@@ -459,11 +452,11 @@ fn cold_corrupt_chunk_aborts_vdb_edits_and_undo_with_zero_mutation() {
         .unwrap();
     assert!(!undo_streamer.residency.vdb_contains(bad_cc));
     assert_eq!(undo_streamer.pending_dirty_chunks(), 0);
-    let bad_record = crate::storage::make_valid_crc_bad_payload_chunk_record_for_test(
+    let bad_record = storage::test_support::make_valid_crc_bad_payload_chunk_record(
         bad_cc,
         b"INVALID_CHUNK_PAYLOAD",
     );
-    undo_storage.corrupt_live_chunk_for_test(bad_cc, &bad_record);
+    storage::test_support::corrupt_live_chunk(&undo_storage, bad_cc, &bad_record);
     assert!(!undo_streamer.is_storage_fatal());
     assert!(matches!(
         undo_streamer.apply_vdb_undo(undo),
@@ -565,21 +558,14 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
         let initial_meta = WorldMeta::with_seed(generator.config().seed);
         let fail_writes = Arc::new(AtomicBool::new(false));
         let open_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let fail_clone = Arc::clone(&fail_writes);
-        let count_clone = Arc::clone(&open_count);
-        let opener = Arc::new(move |db_path: &std::path::Path| {
-            count_clone.fetch_add(1, Ordering::SeqCst);
-            let backend =
-                crate::storage::ToggleableFileBackend::open_path(db_path, Arc::clone(&fail_clone))?;
-            redb::Builder::new()
-                .set_cache_size(32 * 1024 * 1024)
-                .set_check_integrity_on_open(true)
-                .create_with_backend(backend)
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        });
         let storage = Arc::new(
-            WorldStorage::create_new_with_opener_for_test(dir.path(), initial_meta.clone(), opener)
-                .unwrap(),
+            storage::test_support::create_toggleable_storage(
+                dir.path(),
+                initial_meta.clone(),
+                Arc::clone(&fail_writes),
+                Some(Arc::clone(&open_count)),
+            )
+            .unwrap(),
         );
         let streamer =
             WorldStreamer::with_storage(generator, m1_config(16, 0), Arc::clone(&storage));
@@ -617,12 +603,14 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     assert_eq!(reopened.meta(), initial_meta);
     assert!(reopened.load_chunk(cc).unwrap().is_none());
     assert!(
-        reopened
-            .load_player_profile(reg)
-            .unwrap()
-            .inventory
-            .instances()
-            .is_empty()
+        crate::PlayerProfile::from_storage_bytes(
+            reopened.load_player_state().unwrap().as_deref(),
+            reg
+        )
+        .unwrap()
+        .inventory
+        .instances()
+        .is_empty()
     );
     reopened.close().unwrap();
 
@@ -678,7 +666,14 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
         .expect("shutdown after explicit save_snapshot must succeed");
     let reopened4 = WorldStorage::open_existing(dir_polled.path()).unwrap();
     assert_eq!(reopened4.meta(), meta4);
-    assert_eq!(reopened4.load_player_profile(reg).unwrap(), profile);
+    assert_eq!(
+        crate::PlayerProfile::from_storage_bytes(
+            reopened4.load_player_state().unwrap().as_deref(),
+            reg
+        )
+        .unwrap(),
+        profile
+    );
     assert_eq!(
         reopened4
             .load_chunk(cc)
@@ -709,12 +704,14 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     assert_eq!(reopened5.meta(), initial_meta5);
     assert!(reopened5.load_chunk(cc).unwrap().is_none());
     assert!(
-        reopened5
-            .load_player_profile(reg)
-            .unwrap()
-            .inventory
-            .instances()
-            .is_empty()
+        crate::PlayerProfile::from_storage_bytes(
+            reopened5.load_player_state().unwrap().as_deref(),
+            reg
+        )
+        .unwrap()
+        .inventory
+        .instances()
+        .is_empty()
     );
     reopened5.close().unwrap();
 }

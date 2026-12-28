@@ -1,0 +1,19 @@
+[package]
+name = "storage"
+description = "Verdantor 纯持久化能力库（world.redb ACID 检查点、world.meta 旁侧快读与世界目录健康扫描）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+redb.workspace = true
+voxel = { path = "../voxel" }
+
+[lints]
+workspace = true
