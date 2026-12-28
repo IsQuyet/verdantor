@@ -343,6 +343,7 @@ fn classify_top_level_gpu_pass(pass: &str) -> GpuPassBucket {
     match pass {
         "main_opaque_pass_3d" => GpuPassBucket::MainOpaque3d,
         "early prepass"
+        | crate::arena_render::LATE_PREPASS_LABEL
         | "late prepass"
         | "early deferred prepass"
         | "late deferred prepass"

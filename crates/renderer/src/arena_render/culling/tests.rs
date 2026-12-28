@@ -9,6 +9,8 @@ use bevy::render::render_resource::{
 use bevy::render::renderer::initialize_renderer;
 use voxel::ChunkCoord;
 
+mod prepass;
+
 #[test]
 fn backend_requires_indirect_instances_and_guards_dx12_count() {
     let flags = DownlevelFlags::COMPUTE_SHADERS | DownlevelFlags::INDIRECT_EXECUTION;
@@ -235,7 +237,9 @@ fn depth_target(device: &RenderDevice, width: u32, samples: u32) -> CachedTextur
         sample_count: samples,
         dimension: TextureDimension::D2,
         format: TextureFormat::Depth32Float,
-        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        usage: TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     CachedTexture {
@@ -320,6 +324,13 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
     eprintln!("GPU {:?} {}", resources.2.backend, resources.2.name);
     // 90°、近面 1 的 Reverse-Z 投影，clip = (x, y, 1, -z)。
     let projection = Mat4::from_cols(Vec4::X, Vec4::Y, -Vec4::W, Vec4::Z);
+    let native_mode = indirect_mode(
+        resources.2.backend.into(),
+        device.features(),
+        resources.3.get_downlevel_capabilities().flags,
+    )
+    .unwrap();
+    eprintln!("预通道实际提交模式 {native_mode:?}");
     let origin = ChunkCoord::default();
     let next = ChunkCoord::new(1, 0, 0);
     let shift = Vec3::X * 16.;
@@ -337,7 +348,7 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
         ] {
             bridge.upload_chunk(
                 vec![0; 48],
-                vec![0; 6],
+                vec![0, 0, 1, 0, 2, 0],
                 3,
                 3,
                 false,
@@ -392,7 +403,10 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
             gpu.encode(&mut encoder);
             draw_wall(device, &mut encoder, &depth, hole);
             gpu.retest(&mut encoder);
-            // 主通道补齐深度，下一帧仍应将 1 归入复检候选。
+            // 两种模式都核对命令布局，真实提交遵循设备选择（DX12 禁用 Count）。
+            let probe = (hole && mode == native_mode)
+                .then(|| prepass::draw(device, &mut encoder, &depth, &gpu, &pools, step == 1));
+            // 主通道结束时深度已完整，下一帧仍应将 1 归入复检候选。
             draw_wall(device, &mut encoder, &depth, false);
             gpu.finish_depth(&mut encoder);
             assert_eq!(gpu.late_buffers(0).is_some(), valid);
@@ -412,6 +426,9 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
                 encoder.copy_buffer_to_buffer(args, 0, &staging, i as u64 * stride + 4, 80);
             }
             queue.submit([encoder.finish()]);
+            if let Some(probe) = probe {
+                prepass::verify(device, probe);
+            }
             let slice = staging.slice(..);
             slice.map_async(MapMode::Read, |r| r.unwrap());
             device.poll(PollType::wait_indefinitely()).unwrap();

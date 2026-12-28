@@ -568,6 +568,12 @@ fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_
     assert_eq!(skip_snap.gpu_ready_meshes, 1);
     assert_eq!(skip_snap.gpu_geom_bytes, 76);
     assert_eq!(skip_snap.main_opaque_batches, 1);
+    assert_eq!(
+        telemetry
+            .published_metrics_snapshot()
+            .terrain_prepass_batches,
+        0
+    );
     assert_eq!(skip_snap.main_opaque_bins, 0);
     assert_eq!(skip_snap.shadow_batches, 0);
 
@@ -603,16 +609,27 @@ fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_
     assert_eq!(samples[1].extracted_mesh_removes, 3);
     assert_eq!(samples[1].gpu_geom_bytes, Some(76));
 
-    // 3. 真 MDI 单池多块场景：1 次 MDI 桶绘制 42 块 -> 地形绘制 1 次、真实桶数 1（不显示为 42 bins）。
+    // 3. 单池双阶段：主通道与预通道各提交两次，主通道仍然只有一个地形桶。
     {
         let mut table = render_world.resource_mut::<crate::arena_render::TerrainViewDrawTable>();
         table.clear(true);
         table.record_executed_batch(crate::arena_render::TERRAIN_PASS_OPAQUE, 42);
+        table
+            .executed_main_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        table.record_executed_batch(crate::arena_render::TERRAIN_PASS_PREPASS, 42);
+        table.record_executed_batch(crate::arena_render::TERRAIN_PASS_PREPASS, 42);
     }
     mark_render_cpu_start_for_test(&mut render_world);
     sched.run(&mut render_world);
     let mdi_snap = telemetry.snapshot();
-    assert_eq!(mdi_snap.main_opaque_batches, 2);
+    assert_eq!(mdi_snap.main_opaque_batches, 3);
+    assert_eq!(
+        telemetry
+            .published_metrics_snapshot()
+            .terrain_prepass_batches,
+        2
+    );
     assert_eq!(mdi_snap.main_opaque_bins, 1);
 }
 

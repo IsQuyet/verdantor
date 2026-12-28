@@ -2,6 +2,11 @@
 //! GPU 路径在根渲染图派发 Compute，CPU 兜底按可见块提交 draw_indexed。
 
 mod culling;
+mod late_prepass;
+
+#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
+pub(crate) use late_prepass::LATE_PREPASS_LABEL;
+pub(crate) use late_prepass::draw_late_prepass;
 
 use culling::IndirectMode;
 pub use culling::TerrainIndirectState;
@@ -226,6 +231,7 @@ pub fn cull_chunks_for_view(
 pub const TERRAIN_PASS_OPAQUE: u8 = 0;
 pub const TERRAIN_PASS_PREPASS: u8 = 1;
 pub const TERRAIN_PASS_SHADOW: u8 = 2;
+const TERRAIN_PASS_LATE_PREPASS: u8 = 3;
 
 /// 本帧全部视图裁剪后的间接绘制表与真实绘制后原子计数器（供 `DrawTerrainArenaPool` 与遥测共用）。
 #[derive(Resource, Default)]
@@ -264,7 +270,7 @@ impl TerrainViewDrawTable {
                 self.executed_main_calls.fetch_add(calls, Ordering::Relaxed);
                 self.executed_main_bins.fetch_add(1, Ordering::Relaxed);
             }
-            TERRAIN_PASS_PREPASS => {
+            TERRAIN_PASS_PREPASS | TERRAIN_PASS_LATE_PREPASS => {
                 self.executed_prepass_calls
                     .fetch_add(calls, Ordering::Relaxed);
             }
@@ -586,7 +592,7 @@ pub fn queue_terrain_arena_non_mesh(
         .and_then(|id| res.prepared_materials.get(id.untyped()))
         .map(|m| m.binding.group.0);
 
-    // 1. 主通道与预通道共享首遍命令。主相机额外复检，仅在主通道补画。
+    // 1. 主相机预通道和主通道共享首遍及复检命令。补画沿用这里登记的地形桶。
     for (view_entity, extracted_view) in &views.views {
         let rve = extracted_view.retained_view_entity;
         let ready_batches = arena_state.queue_view(&extracted.chunks, extracted_view, false);
@@ -940,7 +946,30 @@ fn build_prepass_pipeline_descriptor(
     }
 }
 
-/// 每桶提交一次间接调用，CPU 兜底逐块绘制。仅在命令实际发出后记账。
+impl TerrainIndirectBatch {
+    fn draw_indirect<'w>(
+        &self,
+        pass: &mut TrackedRenderPass<'w>,
+        mode: IndirectMode,
+        (args, counts): (&'w Buffer, &'w Buffer),
+    ) {
+        match mode {
+            IndirectMode::Count => pass.multi_draw_indexed_indirect_count(
+                args,
+                self.indirect_offset,
+                counts,
+                self.count_offset,
+                self.draw_count,
+            ),
+            IndirectMode::Fixed => {
+                pass.multi_draw_indexed_indirect(args, self.indirect_offset, self.draw_count)
+            }
+        }
+    }
+}
+
+/// 主视图的预通道和主通道按桶分别提交首遍及可用的复检命令，阴影每桶只提交首遍。
+/// CPU 兜底逐块绘制。仅在命令实际发出后记账。
 pub struct DrawTerrainArenaPool<const PASS_KIND: u8>;
 impl<P: PhaseItem, const PASS_KIND: u8> RenderCommand<P> for DrawTerrainArenaPool<PASS_KIND> {
     type Param = (
@@ -992,29 +1021,24 @@ impl<P: PhaseItem, const PASS_KIND: u8> RenderCommand<P> for DrawTerrainArenaPoo
         pass.set_bind_group(2, bg, &[]);
         pass.set_index_buffer(ibuf.slice(..), fmt);
         if let Some(gpu) = &indirect_state.into_inner().0 {
-            let Some((args, counts)) = gpu.buffers(batch.view_index) else {
+            let commands = if PASS_KIND == TERRAIN_PASS_LATE_PREPASS {
+                gpu.late_buffers(batch.view_index)
+            } else {
+                gpu.buffers(batch.view_index)
+            };
+            let Some(commands) = commands else {
                 return RenderCommandResult::Skip;
             };
-            let mut draw = |args: &'w Buffer, counts: &'w Buffer| match gpu.mode {
-                IndirectMode::Count => pass.multi_draw_indexed_indirect_count(
-                    args,
-                    batch.indirect_offset,
-                    counts,
-                    batch.count_offset,
-                    batch.draw_count,
-                ),
-                IndirectMode::Fixed => {
-                    pass.multi_draw_indexed_indirect(args, batch.indirect_offset, batch.draw_count)
-                }
-            };
-            draw(args, counts);
+            batch.draw_indirect(pass, gpu.mode, commands);
             if PASS_KIND == TERRAIN_PASS_OPAQUE
-                && let Some((args, counts)) = gpu.late_buffers(batch.view_index)
+                && let Some(late) = gpu.late_buffers(batch.view_index)
             {
-                draw(args, counts);
+                batch.draw_indirect(pass, gpu.mode, late);
                 // 同一个池桶第二次发出 MDI。零可见命令仍是一次真实调用。
                 table.executed_main_calls.fetch_add(1, Ordering::Relaxed);
             }
+        } else if PASS_KIND == TERRAIN_PASS_LATE_PREPASS {
+            return RenderCommandResult::Skip;
         } else {
             for args in &table.fallback_args[batch.fallback_range.clone()] {
                 pass.draw_indexed(
@@ -1037,19 +1061,16 @@ pub type DrawTerrainArenaOpaque = (
     DrawTerrainArenaPool<TERRAIN_PASS_OPAQUE>,
 );
 
-pub type DrawTerrainArenaPrepass = (
+type DrawTerrainArenaDepth<const PASS_KIND: u8> = (
     SetItemPipeline,
     bevy::pbr::SetPrepassViewBindGroup<0>,
     bevy::pbr::SetPrepassViewEmptyBindGroup<1>,
-    DrawTerrainArenaPool<TERRAIN_PASS_PREPASS>,
+    DrawTerrainArenaPool<PASS_KIND>,
 );
 
-pub type DrawTerrainArenaShadow = (
-    SetItemPipeline,
-    bevy::pbr::SetPrepassViewBindGroup<0>,
-    bevy::pbr::SetPrepassViewEmptyBindGroup<1>,
-    DrawTerrainArenaPool<TERRAIN_PASS_SHADOW>,
-);
+pub type DrawTerrainArenaPrepass = DrawTerrainArenaDepth<TERRAIN_PASS_PREPASS>;
+pub(crate) type DrawTerrainArenaLatePrepass = DrawTerrainArenaDepth<TERRAIN_PASS_LATE_PREPASS>;
+pub type DrawTerrainArenaShadow = DrawTerrainArenaDepth<TERRAIN_PASS_SHADOW>;
 
 /// 为主不透明 `NonMesh` 地形绘制绑定全局唯一的 `TerrainMaterial` 绑定组（`@group(3)`）。
 pub struct SetTerrainMaterialBindGroup<const I: usize>;
@@ -1330,13 +1351,15 @@ mod tests {
 
         table.record_executed_batch(TERRAIN_PASS_OPAQUE, 42);
         table.record_executed_batch(TERRAIN_PASS_PREPASS, 42);
+        table.record_executed_batch(TERRAIN_PASS_LATE_PREPASS, 42);
         table.record_executed_batch(TERRAIN_PASS_SHADOW, 17);
         assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 1);
         assert_eq!(table.executed_main_bins.load(Ordering::Relaxed), 1);
-        assert_eq!(table.executed_prepass_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(table.executed_prepass_calls.load(Ordering::Relaxed), 2);
         assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 1);
 
         table.clear(false);
+        assert_eq!(table.executed_prepass_calls.load(Ordering::Relaxed), 0);
         assert_eq!(table.executed_main_calls.load(Ordering::Relaxed), 0);
         assert_eq!(table.executed_main_bins.load(Ordering::Relaxed), 0);
         assert_eq!(table.executed_shadow_calls.load(Ordering::Relaxed), 0);

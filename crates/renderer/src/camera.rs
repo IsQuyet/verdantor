@@ -57,7 +57,7 @@ pub struct CameraPostStartupSync;
 /// - 辅助合成相机 [`RenderScaleCompositeCamera`] 严禁挂载 `Hdr` / `Bloom` 或非 `Off` MSAA，避免 HUD 与设置面板文字发糊泛光。
 ///
 /// # Performance Overhead / Tradeoffs
-/// - 地形复用主深度附件构建 Hi-Z，预通道只画首遍可见块，复检通过的块在主通道补画。
+/// - 地形复用主深度附件构建 Hi-Z，复检通过的块在进入主通道前补写深度和已启用的预通道附件。
 ///
 /// # High-level Mechanism
 /// 默认 100% 缩放下始终单相机直接输出到主窗口；`<100%` 渲染缩放下通过 [`RenderScalePresenter`] 切到 `Rgba8UnormSrgb` 离屏纹理再全屏合成。
