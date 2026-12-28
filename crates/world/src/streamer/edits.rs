@@ -8,8 +8,8 @@ use std::{
 use mesher::SurfaceGeometry;
 use rayon::prelude::*;
 use voxel::{
-    BlockId, CHUNK_EDGE, ChunkCoord, ChunkData, EditUndo, LocalPos, NaturalId, RegionState,
-    RegionSummary, SummaryFlags, UndoConflict, VoxelSample, WorldVoxel,
+    BlockId, CHUNK_EDGE, ChunkCoord, ChunkData, EditUndo, LocalPos, LodCoord, MAX_LOD_LEVEL,
+    NaturalId, RegionState, RegionSummary, SummaryFlags, UndoConflict, VoxelSample, WorldVoxel,
 };
 
 use super::{
@@ -21,7 +21,6 @@ use crate::{
     content::ContentRegistry,
     edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
     lighting::ChunkLightSummary,
-    lod::{LodCoord, MAX_LOD_LEVEL},
     mesh_cache::L0GeometryStamp,
 };
 
@@ -771,7 +770,7 @@ impl WorldStreamer {
 
     /// 直接依据碰撞层命中形态（`hit.is_block`）经唯一权威体素只读路径定位破坏目标格与外侧放置格。
     #[must_use]
-    pub fn pick_voxel_from_hit(&self, hit: crate::collision::RaycastHit) -> Option<PickedVoxel> {
+    pub fn pick_voxel_from_hit(&self, hit: physics::RaycastHit) -> Option<PickedVoxel> {
         let mut cold_cache = None;
         edit::pick_voxel_from_hit_with(|v| self.sample_voxel_with_cache(v, &mut cold_cache), hit)
     }

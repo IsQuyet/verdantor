@@ -7,10 +7,7 @@ use std::{
 use mesher::{SurfaceGeometry, is_block_material};
 use voxel::{CHUNK_EDGE, ChunkCoord};
 
-/// 单个体素边长（米，32³ Chunk 精确对应 16 米立方）。
-pub const VOXEL_SIZE_METERS: f32 = 0.5;
-/// 单个 L0 Chunk 边长（米）。
-pub const CHUNK_SIZE_METERS: f32 = CHUNK_EDGE as f32 * VOXEL_SIZE_METERS;
+pub use voxel::{CHUNK_SIZE_METERS, VOXEL_SIZE_METERS};
 
 const INV_VOXEL_SIZE: f32 = 1.0 / VOXEL_SIZE_METERS;
 const OVERHANG_METERS: f32 = 0.26;
@@ -409,7 +406,7 @@ impl WorldCollider {
             .and_then(|slot| slot.bvh.into_inner())
     }
 
-    pub(crate) fn remove_geometry(&mut self, coord: ChunkCoord) -> Option<Arc<SurfaceGeometry>> {
+    pub fn remove_geometry(&mut self, coord: ChunkCoord) -> Option<Arc<SurfaceGeometry>> {
         self.chunks.remove(&coord).map(|slot| slot.geometry)
     }
 
@@ -542,7 +539,7 @@ impl WorldCollider {
 
     /// 针对单个 L0 区块执行膨胀盒粗剔 + 共享 BVH 射线求交（与 `raycast` 共用同一权威求交逻辑）。
     #[must_use]
-    pub(crate) fn raycast_chunk(
+    pub fn raycast_chunk(
         &self,
         coord: ChunkCoord,
         origin_m: [f32; 3],
@@ -910,7 +907,7 @@ fn build_bvh_node(
 }
 
 #[inline]
-pub(crate) fn aabb_overhang_chunk_bounds(qmin: [f32; 3], qmax: [f32; 3]) -> ([i64; 3], [i64; 3]) {
+pub fn aabb_overhang_chunk_bounds(qmin: [f32; 3], qmax: [f32; 3]) -> ([i64; 3], [i64; 3]) {
     let min_c = [
         ((f64::from(qmin[0]) - f64::from(OVERHANG_METERS)) / f64::from(CHUNK_SIZE_METERS)).floor()
             as i64,
@@ -932,7 +929,7 @@ pub(crate) fn aabb_overhang_chunk_bounds(qmin: [f32; 3], qmax: [f32; 3]) -> ([i6
 
 /// 规范化射线参数（单位方向与安全倒数）；非法输入返回 `None`。
 #[inline]
-pub(crate) fn normalize_ray(
+pub fn normalize_ray(
     origin_m: [f32; 3],
     dir: [f32; 3],
     max_dist_m: f32,
@@ -971,7 +968,7 @@ pub(crate) fn normalize_ray(
 
 /// 枚举射线 `[0, max_dist_m]` 与各 L0 区块膨胀悬挑包围盒相交的 `(t_enter_m, ChunkCoord)`，
 /// 按进入距离由近到远确定性排序（与 `WorldCollider::raycast` 共用同一膨胀边界）。
-pub(crate) fn collect_ray_overhang_chunks(
+pub fn collect_ray_overhang_chunks(
     origin_m: [f32; 3],
     norm_dir: [f32; 3],
     inv_dir: [f32; 3],

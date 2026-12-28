@@ -792,7 +792,7 @@ fn extreme_i64_coordinate_edits_and_worldgen_caves_never_overflow() {
     let mut ms = SurfaceScratch::default();
     let max_l1 = LodCoord::new(1, ChunkCoord::new(i64::MAX >> 6, 0, i64::MAX >> 6));
     let min_l1 = LodCoord::new(1, ChunkCoord::new(i64::MIN >> 6, 0, i64::MIN >> 6));
-    let _ = generator.fill_lod_halo(max_l1, &mut gs, &mut ms);
-    let _ = generator.fill_lod_halo(min_l1, &mut gs, &mut ms);
+    let _ = world::fill_lod_halo(&generator, max_l1, &mut gs, &mut ms);
+    let _ = world::fill_lod_halo(&generator, min_l1, &mut gs, &mut ms);
     let _ = generator.classify_region([1e18, -32.0, 1e18], [1e18 + 64.0, 32.0, 1e18 + 64.0]);
 }

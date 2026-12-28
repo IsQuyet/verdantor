@@ -8,7 +8,8 @@ use std::{
 use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 
-use crate::{collision::WorldCollider, mesh_cache::L0GeometryStamp};
+use crate::mesh_cache::L0GeometryStamp;
+use physics::WorldCollider;
 
 /// 单个 `L0` 区块的跨消费者共享几何槽位（仅存放完整 `3×3×3` 健康邻域认证通过的有效 `Arc<SurfaceGeometry>`，
 /// 与 `WorldCollider` 严格 1:1 对齐；故障降级视觉绝不进入本表）。

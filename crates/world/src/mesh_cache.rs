@@ -14,9 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use mesher::{SurfaceGeometry, TransitionSpec};
-use voxel::ChunkCoord;
-
-use crate::lod::LodCoord;
+use voxel::{ChunkCoord, LodCoord};
 
 pub(crate) const DEFAULT_MESH_LRU_MAX_ENTRIES: usize = 512;
 pub(crate) const DEFAULT_MESH_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;

@@ -7,7 +7,7 @@ use bevy::window::{PresentMode, WindowMode, WindowResolution};
 use voxel::ChunkCoord;
 use world::{
     LodCoord, LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator,
-    WorldEvent, WorldStreamer, toml,
+    WorldEvent, WorldStreamer, terrain_generator_from_registry, toml,
 };
 
 use super::super::*;
@@ -331,7 +331,7 @@ pub(super) fn build_headless_bench_app(
 
 pub(super) fn attach_real_streamer_sync(app: &mut App, max_lod: u8) {
     let content = ContentRegistry::builtin_core_arc();
-    let generator = TerrainGenerator::from_registry(TerrainConfig::default(), &content).unwrap();
+    let generator = terrain_generator_from_registry(TerrainConfig::default(), &content).unwrap();
     let streamer = WorldStreamer::new(
         generator,
         StreamerConfig {

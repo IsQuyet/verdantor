@@ -314,8 +314,7 @@ fn incremental_diff_matches_desired_across_multi_step_moves() {
 
 #[test]
 fn terrain_band_pruning_stops_deep_rock_subdivision_at_l4() {
-    let generator =
-        crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
+    let generator = worldgen::TerrainGenerator::new(worldgen::TerrainConfig::default());
     let (gen_min_y, gen_max_y) = generator.non_uniform_y_bounds_m();
     let content = LodContentBounds::y_band(gen_min_y, gen_max_y);
     let view = LodViewParams {
@@ -363,9 +362,8 @@ fn terrain_band_pruning_stops_deep_rock_subdivision_at_l4() {
 
 #[test]
 fn dirty_chunks_use_uniform_1x_sse_and_bypass_terrain_band_pruning() {
-    let generator =
-        crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
-    let content = generator.content_bounds();
+    let generator = worldgen::TerrainGenerator::new(worldgen::TerrainConfig::default());
+    let content = crate::terrain_bridge::terrain_content_bounds(&generator);
     // (a) 生成器非均匀带内：节点 L1(0, 0, -10) 在 z ∈ [-320, -288]，距相机 z=8 为 d=296m；
     // 无论干净还是含脏块均按统一 1.0x SSE (≈ 2.94 <= 3.5) 保持 L1；近距节点也遵循同一 1.0x 阈值。
     let far_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -10));
@@ -501,9 +499,8 @@ fn from_focus_preserves_explicit_projection_without_fabricating_from_radius() {
 
 #[test]
 fn wide_fov_maintains_2_to_1_balance_and_transition_spec_matches_finer_neighbors() {
-    let generator =
-        crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
-    let content = generator.content_bounds();
+    let generator = worldgen::TerrainGenerator::new(worldgen::TerrainConfig::default());
+    let content = crate::terrain_bridge::terrain_content_bounds(&generator);
     let mut tree = LodTree::default();
     let view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
@@ -581,8 +578,7 @@ fn o1_altitude_parity_at_4000m_and_minus_1000m_matches_ground_without_root_bloat
     };
 
     // 1. 相同编辑浮岛/地堡结构分别置于 y=+15.5m、y=+4111.5m（默认地表在 0m 之外）、y=-1008.5m：
-    let default_gen =
-        crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
+    let default_gen = worldgen::TerrainGenerator::new(worldgen::TerrainConfig::default());
     let island_l0_base = [
         ChunkCoord::new(0, 0, 0),
         ChunkCoord::new(1, 0, 0),
@@ -1237,9 +1233,8 @@ fn cascade_2_to_1_balance_converges_across_l4_to_l1_and_corner_wraps() {
 
 #[test]
 fn patrol_max_lod_3_and_4_motion_retraction_and_cold_start_equivalence() {
-    let generator =
-        crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
-    let bounded_content = generator.content_bounds();
+    let generator = worldgen::TerrainGenerator::new(worldgen::TerrainConfig::default());
+    let bounded_content = crate::terrain_bridge::terrain_content_bounds(&generator);
 
     // 生成包含连续平移、跨多级边界、快速折返、远距离场再回归、近身逼近的位姿轨迹。
     let mut poses = Vec::new();
@@ -1542,9 +1537,8 @@ fn balanced_tau_split_px_and_2k_vs_720p_projection_difference() {
 
 #[test]
 fn projection_and_lod_changes_match_cold_start_and_preserve_face_balance() {
-    let generator =
-        crate::worldgen::TerrainGenerator::new(crate::worldgen::TerrainConfig::default());
-    let content = generator.content_bounds();
+    let generator = worldgen::TerrainGenerator::new(worldgen::TerrainConfig::default());
+    let content = crate::terrain_bridge::terrain_content_bounds(&generator);
     let mut classify = |node, _, _| generator.classify_lod_node(node);
     let mut inc = LodTree::default();
     let base = LodViewParams {

@@ -10,7 +10,8 @@ use std::sync::Arc;
 use mesher::{SurfaceGeometry, TransitionSpec};
 
 use super::WorldStreamer;
-use crate::{lod::LodCoord, mesh_cache::L0GeometryStamp};
+use crate::mesh_cache::L0GeometryStamp;
+use voxel::LodCoord;
 
 /// 单个 LOD 节点（视觉 `L0` 或粗尺度 `L1..=L4`）的不可分割视觉交付版本键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

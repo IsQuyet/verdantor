@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use mesher::{SurfaceGeometry, SurfaceScratch};
-use voxel::ChunkCoord;
+use voxel::{ChunkCoord, LodCoord};
+use worldgen::WorldgenScratch;
 
 use crate::{
     lighting::ChunkLightSummary,
-    lod::LodCoord,
     lod_overlay::LodOverlayJob,
     mesh_cache::L0GeometryStamp,
     streamer::{
@@ -18,7 +18,6 @@ use crate::{
         scheduling::{InFlightL0Mesh, InFlightLodMesh},
         streamer_pool,
     },
-    worldgen::WorldgenScratch,
 };
 
 impl WorldStreamer {

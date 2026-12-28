@@ -3,10 +3,10 @@
 use std::{collections::HashSet, sync::Arc};
 
 use mesher::{SurfaceGeometry, TransitionSpec};
+use voxel::LodCoord;
 
 use super::{ClusterAttempt, ClusterScratch, LocalReadiness, TransitionAction, opposite_face};
 use crate::{
-    lod::LodCoord,
     lod_tree::TRANSITION_FACE_DIRS,
     streamer::{MeshSwapBatch, WorldEvent, WorldStreamer, delivery_key::DeliveredNode},
 };

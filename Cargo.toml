@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/voxel", "crates/mesher", "crates/world", "crates/renderer", "crates/client", "crates/bench"]
+members = ["crates/voxel", "crates/mesher", "crates/worldgen", "crates/physics", "crates/world", "crates/renderer", "crates/client", "crates/bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -43,6 +43,12 @@ debug = false
 opt-level = 2
 
 [profile.dev.package.mesher]
+opt-level = 2
+
+[profile.dev.package.worldgen]
+opt-level = 2
+
+[profile.dev.package.physics]
 opt-level = 2
 
 [profile.dev.package.world]

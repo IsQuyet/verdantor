@@ -7,7 +7,7 @@ use std::{
 use std::{thread, time::Duration};
 
 use super::codec::crc32;
-use crate::worldgen::TerrainConfig;
+use worldgen::TerrainConfig;
 
 pub(crate) const META_FILE: &str = "world.meta";
 pub(super) const META_TMP_FILE: &str = "world.meta.tmp";

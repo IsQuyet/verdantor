@@ -10,13 +10,13 @@ use std::{
 };
 
 use rayon::prelude::*;
-use voxel::ChunkCoord;
+use voxel::{ChunkCoord, LodCoord};
 
 use super::{
     DEFAULT_INTERACTIVE_LIGHT_BUDGET, INTERACTIVE_GEN_LIMIT_THRESHOLD, LIGHT_MICRO_BATCH_SEEDS,
     WorldEvent, WorldStreamer, streamer_pool, transition::TransitionAction, world_distance_sq,
 };
-use crate::{lighting::ChunkLightSummary, lod::LodCoord};
+use crate::lighting::ChunkLightSummary;
 
 /// 粗节点 `TransitionSpec` 依赖半径（同层曼哈顿距离 `<= 2`）的全部 25 个偏移量。
 const MANHATTAN_2_OFFSETS: [[i64; 3]; 25] = [
@@ -651,7 +651,7 @@ impl WorldStreamer {
         let mut best_act: crate::lod_tree::FastHashMap<TransitionAction, u8> =
             crate::lod_tree::FastHashMap::default();
         // 按层级从高到低分桶出队，保证每个动作至多被最高优先级展开一次（消除跨层级重复回访）。
-        let mut buckets: [Vec<TransitionAction>; crate::lod::LOD_LEVEL_COUNT] = Default::default();
+        let mut buckets: [Vec<TransitionAction>; voxel::LOD_LEVEL_COUNT] = Default::default();
         for anc in self.delivery.stale_ancestor_counts_iter() {
             if anc.level > 0 && self.is_desired(anc) && !self.is_delivered(anc) {
                 let root = TransitionAction::Deliver(anc);
@@ -673,7 +673,7 @@ impl WorldStreamer {
         let include_l0_leaves = !self.delivery.pending_spec_updates_is_empty();
         let mut memo = super::transition::PriorityDepMemo::default();
         let mut priorities: HashMap<LodCoord, u8> = HashMap::new();
-        for prio in (1..crate::lod::LOD_LEVEL_COUNT).rev() {
+        for prio in (1..voxel::LOD_LEVEL_COUNT).rev() {
             let prio_u8 = prio as u8;
             while let Some(act) = buckets[prio].pop() {
                 if best_act.get(&act).copied().unwrap_or(0) > prio_u8 {

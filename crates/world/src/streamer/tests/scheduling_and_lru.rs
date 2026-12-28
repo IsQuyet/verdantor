@@ -8,14 +8,16 @@ use super::{
 use crate::{
     content::ContentRegistry,
     lighting::ChunkLightSummary,
-    lod::{LodCoord, MAX_LOD_LEVEL},
     lod_tree::{LodQuality, LodTree, LodViewParams},
     storage::WorldStorage,
-    worldgen::{TerrainConfig, TerrainGenerator},
 };
 use mesher::SurfaceGeometry;
 use std::{collections::HashMap, collections::HashSet, sync::Arc, time::Duration};
-use voxel::{ChunkCoord, ChunkData, LocalPos, RegionSummary, VoxelSample, WorldVoxel};
+use voxel::{
+    ChunkCoord, ChunkData, LocalPos, LodCoord, MAX_LOD_LEVEL, RegionSummary, VoxelSample,
+    WorldVoxel,
+};
+use worldgen::{TerrainConfig, TerrainGenerator};
 
 #[test]
 fn thread_budget_scales_without_oversubscription_across_topologies() {
@@ -816,7 +818,7 @@ fn coarsening_transitive_two_hop_spec_dependency_is_promoted_over_near_backlog()
         caves: false,
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(1, 4, 0));
-    let content = streamer.generator.content_bounds();
+    let content = crate::terrain_bridge::terrain_content_bounds(&streamer.generator);
 
     // 探测真实 2-hop 粗化方格场景：C 粗化，直接邻块 B 失过渡面，二跳邻块 D 仅失 neighbor_faces 位
     // 且表面穿共棱形成 Deliver(C) -> UpdateSpec(B) -> UpdateSpec(D)。
@@ -980,7 +982,7 @@ fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propa
         caves: false,
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(2, 4, 0));
-    let content = streamer.generator.content_bounds();
+    let content = crate::terrain_bridge::terrain_content_bounds(&streamer.generator);
 
     let make_view = |cam_x: f32| LodViewParams {
         camera_pos: [cam_x, 4.0, 16.0],
@@ -1080,7 +1082,7 @@ fn refine_subtree_leaf_swap_refreshes_coarsening_priority_and_matches_full_propa
 fn single_lod_slot_alternates_coarsen_and_regular_without_starvation() {
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 4, 2));
-    let content = streamer.generator.content_bounds();
+    let content = crate::terrain_bridge::terrain_content_bounds(&streamer.generator);
 
     let initial_view = view_params_vh(
         [8.0, 16.0, 8.0],
@@ -1173,7 +1175,7 @@ fn lod_reserve_maintains_in_flight_lod_under_steady_l0_slot_trickle() {
         LodQuality::Medium,
         2,
     );
-    let content = streamer.generator.content_bounds();
+    let content = crate::terrain_bridge::terrain_content_bounds(&streamer.generator);
     let _ = streamer
         .scheduling
         .lod_tree_mut_for_test()
@@ -2453,8 +2455,8 @@ fn node_class_cache_hits_on_incremental_moves_and_matches_uncached_cut_and_diff(
         if view.max_lod == 0 {
             return LodContentBounds::unbounded();
         }
-        let root_size_m = crate::collision::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
-        let gen_bounds = s.generator.content_bounds();
+        let root_size_m = voxel::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
+        let gen_bounds = crate::terrain_bridge::terrain_content_bounds(&s.generator);
         let mut active = [None; 3];
         for (axis, slot) in active.iter_mut().enumerate() {
             let Some(gen_interval) = gen_bounds.axis(axis) else {

@@ -8,18 +8,17 @@ use std::{
 };
 
 use voxel::{
-    CHUNK_VOLUME, ChunkCoord, ChunkData, EditUndo, MemoryBreakdown, RegionSummary, UndoConflict,
-    VdbVolume, VoxelSample, WorldVoxel,
+    CHUNK_VOLUME, ChunkCoord, ChunkData, EditUndo, LodCoord, MemoryBreakdown, RegionSummary,
+    UndoConflict, VdbVolume, VoxelSample, WorldVoxel,
 };
+use worldgen::TerrainGenerator;
 
 use super::lighting_state::SkyOcclusionContext;
 use crate::{
     inventory::PlayerProfile,
     lighting::ChunkLightSummary,
-    lod::LodCoord,
     lod_overlay::{LodOverlay, LodOverlayJob},
     storage::{CheckpointResult, SaveCheckpoint, StorageStats, WorldMeta, WorldStorage},
-    worldgen::TerrainGenerator,
 };
 
 type DirtyChunks = Vec<(ChunkCoord, Arc<ChunkData>)>;

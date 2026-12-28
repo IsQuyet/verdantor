@@ -4,14 +4,15 @@ use super::{
 };
 use crate::{
     content::ContentRegistry,
-    lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
     lod_overlay::LodOverlayJob,
     lod_tree::{LodQuality, LodViewParams, TRANSITION_FACE_DIRS},
-    worldgen::{TerrainConfig, TerrainGenerator},
 };
 use mesher::{SurfaceGeometry, TransitionSpec};
 use std::{collections::HashMap, collections::HashSet, sync::Arc, time::Duration, time::Instant};
-use voxel::{ChunkCoord, NaturalId, VoxelSample, WorldVoxel};
+use voxel::{
+    ChunkCoord, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, NaturalId, VoxelSample, WorldVoxel,
+};
+use worldgen::{TerrainConfig, TerrainGenerator};
 
 #[test]
 fn cascaded_focus_shift_performs_atomic_parent_child_swaps_with_no_overlap_or_holes() {
@@ -748,7 +749,7 @@ fn blocked_cluster_memoization_prevents_quadratic_flush_and_preserves_independen
 
     let coarse_view = view_params_vh([8.0, 8.0, 8.0], 1.0, 3, LodQuality::Low, 4);
     // 直接把粗视距 Cut 标为已交付，省去测试内昂贵的后台生成。
-    let content = streamer.generator.content_bounds();
+    let content = crate::terrain_bridge::terrain_content_bounds(&streamer.generator);
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         coarse_view,
         content,
@@ -1584,7 +1585,7 @@ fn staged_refine_invalidated_by_l1_neighbor_edit_preserves_refresh_geometry() {
 fn incremental_transition_flush_skips_full_scans_while_blocked_and_wakes_atomically() {
     let generator = TerrainGenerator::new(TerrainConfig::default());
     let mut streamer = WorldStreamer::new(generator, lod_config(MAX_LOD_LEVEL, 4, 2));
-    let content = streamer.generator.content_bounds();
+    let content = crate::terrain_bridge::terrain_content_bounds(&streamer.generator);
 
     let coarse_view = view_params_vh([8.0, 16.0, 8.0], 180.0, MAX_LOD_LEVEL, LodQuality::Low, 2);
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
@@ -1822,7 +1823,7 @@ fn branch_blackened_refine_retains_waiter_edge_and_wakes_when_shared_neighbor_su
         caves: false,
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(1, 4, 0));
-    let content = streamer.generator.content_bounds();
+    let content = crate::terrain_bridge::terrain_content_bounds(&streamer.generator);
 
     // 探测真实 L1/L0 切面：存在未细分 L1 节点 P 至少在两个正交面上邻接已细分的 L1 节点 S、R，
     // 且向 P 靠近后的 view2 会细分 P，同时保持 R 与 S 仍处于 L0 细分态（R 的切面完全不变）。
@@ -2057,7 +2058,7 @@ fn staged_cleanup_never_publishes_mismatched_spec_on_same_spec_delivered_node() 
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(2, 4, 0));
     let view = view_params_vh([8.0, 8.0, 8.0], 360.0, 2, LodQuality::Medium, 3);
-    let content_bounds = streamer.generator.content_bounds();
+    let content_bounds = crate::terrain_bridge::terrain_content_bounds(&streamer.generator);
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         view,
         content_bounds,
@@ -2613,7 +2614,7 @@ fn coarse_delivery_key_monotonic_content_rev_never_accepts_older_rev() {
     });
     let mut streamer = WorldStreamer::new(generator, lod_config(2, 4, 0));
     let view = view_params_vh([8.0, 8.0, 8.0], 360.0, 2, LodQuality::Medium, 3);
-    let content_bounds = streamer.generator.content_bounds();
+    let content_bounds = crate::terrain_bridge::terrain_content_bounds(&streamer.generator);
     let _ = streamer.scheduling.lod_tree_mut_for_test().update(
         view,
         content_bounds,

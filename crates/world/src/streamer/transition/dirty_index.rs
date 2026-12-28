@@ -5,13 +5,10 @@ use std::sync::Arc;
 use mesher::SurfaceGeometry;
 #[cfg(test)]
 use mesher::TransitionSpec;
-use voxel::ChunkCoord;
+use voxel::{ChunkCoord, LodCoord};
 
 use super::TransitionAction;
-use crate::{
-    lod::LodCoord,
-    streamer::{WorldStreamer, delivery_key::DeliveryKey},
-};
+use crate::streamer::{WorldStreamer, delivery_key::DeliveryKey};
 
 impl WorldStreamer {
     #[inline]

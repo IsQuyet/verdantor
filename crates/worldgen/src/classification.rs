@@ -1,13 +1,9 @@
-use voxel::{CHUNK_EDGE, ChunkCoord, VoxelSample};
+use voxel::{CHUNK_EDGE, ChunkCoord, LodCoord, RegionClass, VOXEL_SIZE_METERS, VoxelSample};
 
 use super::{
     TerrainGenerator,
     noise::{CAVE_MAX_REL_Y, CAVE_MIN_REL_Y, HEIGHT_OCTAVES},
     water_sample,
-};
-use crate::{
-    lod::LodCoord,
-    lod_tree::{LodContentBounds, RegionClass},
 };
 
 impl TerrainGenerator {
@@ -38,20 +34,13 @@ impl TerrainGenerator {
         };
         let surface_max_v = base + max_relief + 2.5 * max_norm;
         let max_v = surface_max_v.max(sea + 1.0);
-        let voxel_m = f64::from(crate::collision::VOXEL_SIZE_METERS);
+        let voxel_m = f64::from(VOXEL_SIZE_METERS);
         let min_m = round_f64_down_to_f32(min_v * voxel_m);
         let mut max_m = round_f64_up_to_f32(max_v * voxel_m);
         if min_m.is_finite() && max_m.is_finite() && max_m <= min_m {
             max_m = min_m.next_up();
         }
         (min_m, max_m)
-    }
-
-    /// 返回当前程序化地形生成器的 3D 每轴内容边界（水平 X/Z 无界，垂直 Y 收缩到解析非均匀带）。
-    #[must_use]
-    pub fn content_bounds(&self) -> LodContentBounds {
-        let (min_y, max_y) = self.non_uniform_y_bounds_m();
-        LodContentBounds::y_band(min_y, max_y)
     }
 
     /// 将单态分类结果映射为对应的确定性均匀体素样本；[`RegionClass::MaybeSurface`] 返回 `None`。
@@ -79,7 +68,7 @@ impl TerrainGenerator {
 
     /// 直接按精确整数体素坐标对任意 LOD 节点执行保守单态/表面分类（含构网 Halo 边带）。
     #[must_use]
-    pub(crate) fn classify_lod_node(&self, node: LodCoord) -> RegionClass {
+    pub fn classify_lod_node(&self, node: LodCoord) -> RegionClass {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
             return RegionClass::MaybeSurface;
         };
@@ -89,7 +78,7 @@ impl TerrainGenerator {
     /// 尝试仅凭全局高度包络 O(1) 解析判定节点分类（无需 5×5 噪声求值与缓存驻留）。
     #[inline]
     #[must_use]
-    pub(crate) fn try_classify_lod_node_analytic(&self, node: LodCoord) -> Option<RegionClass> {
+    pub fn try_classify_lod_node_analytic(&self, node: LodCoord) -> Option<RegionClass> {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
             return Some(RegionClass::MaybeSurface);
         };
@@ -99,7 +88,7 @@ impl TerrainGenerator {
 
     /// 在已排除 O(1) 解析早退后执行局部 5×5 高度包络分类（供分类缓存未命中路径复用）。
     #[must_use]
-    pub(crate) fn classify_lod_node_local(&self, node: LodCoord) -> RegionClass {
+    pub fn classify_lod_node_local(&self, node: LodCoord) -> RegionClass {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
             return RegionClass::MaybeSurface;
         };
@@ -109,7 +98,7 @@ impl TerrainGenerator {
 
     /// 直接按精确整数体素半开包围盒 `[min_voxel, max_excl_voxel)` 执行保守单态/表面分类（含构网 Halo 边带）。
     #[must_use]
-    pub(crate) fn classify_voxel_box(
+    pub fn classify_voxel_box(
         &self,
         min_voxel: [i128; 3],
         max_excl_voxel: [i128; 3],
@@ -453,11 +442,7 @@ impl TerrainGenerator {
 
     /// 无边带 O(1) 全局高度区间均匀单态快检：仅在 `[min_y, max_incl_y]` 保证全为纯空、纯水或深岩时返回确定性样本。
     #[inline]
-    pub(crate) fn coarse_uniform_y_range(
-        &self,
-        min_y: i64,
-        max_incl_y: i64,
-    ) -> Option<VoxelSample> {
+    pub fn coarse_uniform_y_range(&self, min_y: i64, max_incl_y: i64) -> Option<VoxelSample> {
         if min_y > max_incl_y {
             return None;
         }
@@ -530,7 +515,7 @@ fn meters_box_to_exact_voxels(min_m: [f32; 3], max_m: [f32; 3]) -> Option<([i128
         min_m[2].max(max_m[2]),
     ];
 
-    let inv_voxel = 1.0_f32 / crate::collision::VOXEL_SIZE_METERS;
+    let inv_voxel = 1.0_f32 / VOXEL_SIZE_METERS;
     let vx0_f = (lo_m[0] * inv_voxel).floor();
     let vx1_f = (hi_m[0] * inv_voxel).ceil();
     let vy0_f = (lo_m[1] * inv_voxel).floor();

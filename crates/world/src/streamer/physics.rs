@@ -3,21 +3,15 @@
 use std::{collections::HashSet, sync::Arc};
 
 use mesher::SurfaceGeometry;
-use voxel::ChunkCoord;
+use physics::{RaycastHit, aabb_overhang_chunk_bounds, collect_ray_overhang_chunks, normalize_ray};
+use voxel::{ChunkCoord, LodCoord, RegionClass};
 
 use super::{
     AabbCollisionReadiness, AimRaycastOutcome, PHYSICS_HOLD_MANUAL, PHYSICS_HOLD_RAYCAST,
     PHYSICS_HOLD_WALK, WorldStreamer, delivery_key::DeliveryKey,
     physics_retention::VisualReleaseOutcome,
 };
-use crate::{
-    collision::{
-        RaycastHit, aabb_overhang_chunk_bounds, collect_ray_overhang_chunks, normalize_ray,
-    },
-    lod::LodCoord,
-    lod_tree::RegionClass,
-    mesh_cache::L0GeometryStamp,
-};
+use crate::mesh_cache::L0GeometryStamp;
 
 impl WorldStreamer {
     /// 只读访问当前仍满足完整权威有效性的 `L0` 共享几何（渲染与碰撞同源 `Arc<SurfaceGeometry>`）。

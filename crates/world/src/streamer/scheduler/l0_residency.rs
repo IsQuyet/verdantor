@@ -2,11 +2,10 @@
 
 use std::sync::Arc;
 
-use voxel::{ChunkCoord, ChunkData, VoxelSample};
+use voxel::{ChunkCoord, ChunkData, LodCoord, MAX_LOD_LEVEL, VoxelSample};
 
 use crate::{
     lighting::ChunkLightSummary,
-    lod::{LodCoord, MAX_LOD_LEVEL},
     mesh_cache::L0GeometryStamp,
     streamer::{
         L0NeighborSlots, WorldStreamer,

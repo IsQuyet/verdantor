@@ -4,13 +4,12 @@ use super::{
 };
 use crate::{
     content::ContentRegistry,
-    lod::{LodCoord, MAX_LOD_LEVEL},
     lod_tree::{LodQuality, LodViewParams},
-    worldgen::{TerrainConfig, TerrainGenerator},
 };
 use mesher::SurfaceGeometry;
 use std::{sync::Arc, time::Duration};
-use voxel::{ChunkCoord, VoxelSample, WorldVoxel};
+use voxel::{ChunkCoord, LodCoord, MAX_LOD_LEVEL, VoxelSample, WorldVoxel};
+use worldgen::{TerrainConfig, TerrainGenerator};
 
 #[test]
 fn cross_consumer_physics_retention_shares_arc_across_visual_unload_and_invalidates_on_edit() {
@@ -1150,9 +1149,9 @@ fn orphan_physics_producers_remain_bounded_under_visual_backpressure_and_reattac
     streamer.set_in_flight_limits(16, 0);
 
     let aim_at = |s: &mut WorldStreamer, cc: ChunkCoord| -> AimRaycastOutcome {
-        let cx = cc.x as f32 * crate::collision::CHUNK_SIZE_METERS + 8.25;
-        let cy = cc.y as f32 * crate::collision::CHUNK_SIZE_METERS + 11.0;
-        let cz = cc.z as f32 * crate::collision::CHUNK_SIZE_METERS + 8.25;
+        let cx = cc.x as f32 * crate::CHUNK_SIZE_METERS + 8.25;
+        let cy = cc.y as f32 * crate::CHUNK_SIZE_METERS + 11.0;
+        let cz = cc.z as f32 * crate::CHUNK_SIZE_METERS + 8.25;
         s.raycast_aim([cx, cy, cz], [0.0, -1.0, 0.0], 12.0)
     };
 

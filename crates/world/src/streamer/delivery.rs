@@ -6,13 +6,12 @@ use std::{
 };
 
 use mesher::{SurfaceGeometry, TransitionSpec};
-use voxel::ChunkCoord;
+use voxel::{ChunkCoord, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 
 use super::{
     delivery_key::{DeliveredNode, DeliveryKey, StagedNode},
     transition::{ClusterAttempt, ClusterScratch, TransitionAction, TransitionDirtyState},
 };
-use crate::lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 
 /// 视觉交付表、暂存换挡表与增量过渡状态机（全部字段严格私有）。
 pub(super) struct VisualDelivery {

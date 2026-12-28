@@ -5,8 +5,8 @@ use mesher::{
     TRANSITION_SLAB_UV_EDGE, TRANSITION_SLAB_W_LAYERS, TransitionFace, TransitionSpec,
     extract_mc_transvoxel_into, transition_slab_index,
 };
+use physics::{CharacterInput, CharacterState, WorldCollider, step_character};
 use voxel::{BlockId, ChunkCoord, ChunkData, NaturalId, NaturalSample, VoxelSample};
-use world::{CharacterInput, CharacterState, WorldCollider, step_character};
 
 #[test]
 fn mc_transvoxel_works_seamlessly_with_world_collider() {

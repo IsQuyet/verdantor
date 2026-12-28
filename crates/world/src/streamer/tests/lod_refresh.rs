@@ -4,15 +4,17 @@ use super::{
 };
 use crate::{
     content::ContentRegistry,
-    lod::{LodCoord, MAX_LOD_LEVEL},
     lod_overlay::LodOverlayJob,
     lod_tree::{LodQuality, LodViewParams},
     storage::WorldStorage,
-    worldgen::{TerrainConfig, TerrainGenerator},
 };
 use mesher::{SurfaceGeometry, TransitionFace, TransitionSpec};
 use std::sync::Arc;
-use voxel::{ChunkCoord, ChunkData, LocalPos, NaturalId, NaturalSample, VoxelSample, WorldVoxel};
+use voxel::{
+    ChunkCoord, ChunkData, LocalPos, LodCoord, MAX_LOD_LEVEL, NaturalId, NaturalSample,
+    VoxelSample, WorldVoxel,
+};
+use worldgen::{TerrainConfig, TerrainGenerator};
 
 #[test]
 fn far_ln_edit_refreshes_coarse_mesh_without_l0_split_and_revert_folds_cleanly() {

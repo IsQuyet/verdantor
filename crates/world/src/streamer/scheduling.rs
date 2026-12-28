@@ -7,19 +7,15 @@ use std::{
 };
 
 use mesher::{SurfaceGeometry, TransitionSpec};
-use voxel::ChunkCoord;
+use voxel::{ChunkCoord, LodCoord, RegionClass};
+use worldgen::TerrainGenerator;
 
 use super::{delivery_key::DeliveryKey, distance_sq, scheduler::PendingLodQueue};
 use crate::{
-    lod::LodCoord,
-    lod_tree::{
-        LodContentBounds, LodCutDiff, LodQuality, LodTree, LodViewParams, RegionClass,
-        RootGridBounds,
-    },
+    lod_tree::{LodContentBounds, LodCutDiff, LodQuality, LodTree, LodViewParams, RootGridBounds},
     mesh_cache::{
         DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, L0GeometryStamp, MeshLruCache,
     },
-    worldgen::TerrainGenerator,
 };
 
 /// 正在后台执行的 `L0` 单飞构网任务凭证（纯计算，数据闭包在派发前已由 `Gen` 层完整齐备）。

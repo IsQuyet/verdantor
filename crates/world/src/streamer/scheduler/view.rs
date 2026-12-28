@@ -2,11 +2,10 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use voxel::ChunkCoord;
+use voxel::{ChunkCoord, LodCoord, MAX_LOD_LEVEL};
 
 use super::MANHATTAN_2_OFFSETS;
 use crate::{
-    lod::{LodCoord, MAX_LOD_LEVEL},
     lod_tree::{LodContentBounds, LodViewParams, TRANSITION_FACE_DIRS},
     streamer::{
         CAMERA_ROOT_VERT_MARGIN_M, WorldStreamer, streamer_pool, transition::TransitionAction,
@@ -83,8 +82,8 @@ impl WorldStreamer {
         let content = if view.max_lod == 0 {
             LodContentBounds::unbounded()
         } else {
-            let root_size_m = crate::collision::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
-            let gen_bounds = self.generator.content_bounds();
+            let root_size_m = voxel::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
+            let gen_bounds = crate::terrain_bridge::terrain_content_bounds(&self.generator);
             let mut active = [None; 3];
             for (axis, slot) in active.iter_mut().enumerate() {
                 let Some(gen_interval) = gen_bounds.axis(axis) else {

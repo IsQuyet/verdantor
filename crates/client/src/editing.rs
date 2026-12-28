@@ -1058,7 +1058,7 @@ mod tests {
             .insert_resource(EditState::from_registry(Arc::clone(&registry)));
 
         let generator =
-            TerrainGenerator::from_registry(TerrainConfig::default(), &registry).unwrap();
+            world::terrain_generator_from_registry(TerrainConfig::default(), &registry).unwrap();
         let mut streamer = WorldStreamer::new(
             generator,
             StreamerConfig {

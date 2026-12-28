@@ -9,14 +9,12 @@ use mesher::{
 };
 use voxel::{
     BRICK_EDGE, BRICK_VOLUME, BRICKS_PER_AXIS, BlockId, BrickIndex, BrickView, ChunkCoord,
-    ChunkData, ColumnKind, LocalPos, NaturalId, NaturalSample, VoxelSample,
+    ChunkData, ColumnKind, LocalPos, LodCoord, MAX_LOD_LEVEL, NaturalId, NaturalSample,
+    VoxelSample,
 };
+use worldgen::{MaterialVoteCounter, ProceduralL0Sampler, TerrainGenerator, WorldgenScratch};
 
-use crate::{
-    lod::{LodCoord, MAX_LOD_LEVEL},
-    storage::WorldStorage,
-    worldgen::{MaterialVoteCounter, ProceduralL0Sampler, TerrainGenerator, WorldgenScratch},
-};
+use crate::{storage::WorldStorage, terrain_bridge};
 
 const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
 const BRICK_EDGE2_USIZE: usize = BRICK_EDGE_USIZE * BRICK_EDGE_USIZE;
@@ -243,7 +241,7 @@ impl LodOverlay {
         if coords.is_empty() || !min_m.is_finite() || !max_m.is_finite() || max_m <= min_m {
             return None;
         }
-        let chunk_m = crate::collision::CHUNK_SIZE_METERS;
+        let chunk_m = voxel::CHUNK_SIZE_METERS;
         let win_min_c = (min_m / chunk_m).floor() as i64;
         let win_max_c = ((max_m / chunk_m).ceil() as i64)
             .saturating_sub(1)
@@ -340,7 +338,14 @@ impl LodOverlayJob {
                 job.generate_into(generator, gen_scratch, surf_scratch, spec, out);
             }
             None => {
-                generator.generate_lod_mesh_into(coord, gen_scratch, surf_scratch, spec, out);
+                terrain_bridge::generate_lod_mesh_into(
+                    generator,
+                    coord,
+                    gen_scratch,
+                    surf_scratch,
+                    spec,
+                    out,
+                );
             }
         }
     }
@@ -373,12 +378,19 @@ impl LodOverlayJob {
             }
         }
         if resolved.is_empty() {
-            generator.generate_lod_mesh_into(self.coord, gen_scratch, surf_scratch, spec, out);
+            terrain_bridge::generate_lod_mesh_into(
+                generator,
+                self.coord,
+                gen_scratch,
+                surf_scratch,
+                spec,
+                out,
+            );
             return;
         }
         resolved.sort_unstable_by_key(|(c, _)| (c.x, c.y, c.z));
 
-        generator.fill_lod_halo_full(self.coord, gen_scratch, surf_scratch);
+        terrain_bridge::fill_lod_halo_full(generator, self.coord, gen_scratch, surf_scratch);
 
         let any_blocks = resolved
             .iter()
@@ -1027,7 +1039,8 @@ mod tests {
             .unwrap_or_else(|| panic!("L{level} 砖塔粗块 {tower_lod:?} 必须存在"));
         assert_valid_geom(edited_tower);
         let mut base_tower = SurfaceGeometry::default();
-        generator.generate_lod_mesh_into(
+        terrain_bridge::generate_lod_mesh_into(
+            generator,
             tower_lod,
             &mut gs,
             &mut ss,
@@ -1094,7 +1107,14 @@ mod tests {
                 }
             }
             let mut bg = SurfaceGeometry::default();
-            generator.generate_lod_mesh_into(lod, &mut gs, &mut ss, TransitionSpec::NONE, &mut bg);
+            terrain_bridge::generate_lod_mesh_into(
+                generator,
+                lod,
+                &mut gs,
+                &mut ss,
+                TransitionSpec::NONE,
+                &mut bg,
+            );
             for v in &bg.vertices {
                 let p = world_pos(lod, v.position);
                 let dx = p[0] - pit_center_m[0];
@@ -1135,7 +1155,8 @@ mod tests {
 
         let mut base = SurfaceGeometry::default();
         let mut fast = SurfaceGeometry::default();
-        generator.generate_lod_mesh_into(
+        terrain_bridge::generate_lod_mesh_into(
+            &generator,
             untouched_l1,
             &mut gs,
             &mut ss,
@@ -1493,7 +1514,14 @@ mod tests {
                 TransitionSpec::NONE
             };
             let mut base_geom = SurfaceGeometry::default();
-            generator.generate_lod_mesh_into(lod, &mut gs, &mut ss, spec, &mut base_geom);
+            terrain_bridge::generate_lod_mesh_into(
+                &generator,
+                lod,
+                &mut gs,
+                &mut ss,
+                spec,
+                &mut base_geom,
+            );
             let mut overlay_geom = SurfaceGeometry::default();
             LodOverlayJob::run_or_procedural(
                 overlay_clean.prepare_lod_job(lod, None),
@@ -1856,7 +1884,8 @@ mod tests {
                 TransitionSpec::uniform(TransitionFace::PosY.bit()),
             ] {
                 let mut proc_geom = SurfaceGeometry::default();
-                generator.generate_lod_mesh_into(
+                terrain_bridge::generate_lod_mesh_into(
+                    &generator,
                     l1_coord,
                     &mut gs,
                     &mut ss_proc,

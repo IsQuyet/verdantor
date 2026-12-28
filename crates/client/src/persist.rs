@@ -467,7 +467,7 @@ fn flush_and_save_on_exit(
 #[cfg(test)]
 mod tests {
     use voxel::LocalPos;
-    use world::{StreamerConfig, TerrainConfig, TerrainGenerator};
+    use world::{StreamerConfig, TerrainConfig, terrain_generator_from_registry};
 
     use renderer::mesh_pack::CHUNK_SIZE_METERS;
 
@@ -538,7 +538,7 @@ mod tests {
             assert_eq!(brick_id, BlockId(5));
             assert_eq!(wood_id, BlockId(7));
 
-            let generator = TerrainGenerator::from_registry(
+            let generator = terrain_generator_from_registry(
                 TerrainConfig {
                     seed: meta.seed,
                     ..TerrainConfig::default()
@@ -671,7 +671,7 @@ uv_scale = 1.0
         assert_eq!(bound_v2.block(BlockId(7)).unwrap().id, "core:wood");
         assert_eq!(bound_v2.block(copper_id).unwrap().id, "core:copper");
 
-        let gen2 = TerrainGenerator::from_registry(
+        let gen2 = terrain_generator_from_registry(
             TerrainConfig {
                 seed: meta2.seed,
                 ..TerrainConfig::default()
@@ -752,7 +752,7 @@ uv_scale = 1.0
         let (storage, meta, bound) =
             create_world_storage(world_dir.path(), TerrainConfig::default().seed, base_reg)
                 .expect("create");
-        let generator = TerrainGenerator::from_registry(
+        let generator = terrain_generator_from_registry(
             TerrainConfig {
                 seed: meta.seed,
                 ..TerrainConfig::default()
@@ -858,7 +858,7 @@ uv_scale = 1.0
         let (storage, initial_meta, bound) =
             create_world_storage(world_dir.path(), TerrainConfig::default().seed, base_reg)
                 .expect("create");
-        let generator = TerrainGenerator::from_registry(
+        let generator = terrain_generator_from_registry(
             TerrainConfig {
                 seed: initial_meta.seed,
                 ..TerrainConfig::default()
@@ -931,7 +931,7 @@ uv_scale = 1.0
             PlayerProfile::default()
         );
 
-        let retry_gen = TerrainGenerator::from_registry(
+        let retry_gen = terrain_generator_from_registry(
             TerrainConfig {
                 seed: restored_meta.seed,
                 ..TerrainConfig::default()
@@ -988,7 +988,7 @@ uv_scale = 1.0
         let (storage, initial_meta, bound) =
             create_world_storage(world_dir.path(), TerrainConfig::default().seed, base_reg)
                 .expect("create");
-        let generator = TerrainGenerator::from_registry(
+        let generator = terrain_generator_from_registry(
             TerrainConfig {
                 seed: initial_meta.seed,
                 ..TerrainConfig::default()

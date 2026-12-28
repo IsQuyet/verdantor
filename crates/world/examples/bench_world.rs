@@ -84,7 +84,8 @@ fn bench_single_lod_gen_mesh(generator: &TerrainGenerator) -> [f64; LOD_LEVEL_CO
     for (level, slot) in medians.iter_mut().enumerate().skip(1) {
         let coord = LodCoord::new(level as u8, ChunkCoord::new(0, 0, 0));
         for _ in 0..WARMUP {
-            generator.generate_lod_mesh_into(
+            world::generate_lod_mesh_into(
+                generator,
                 black_box(coord),
                 &mut gen_scratch,
                 &mut surf_scratch,
@@ -96,7 +97,8 @@ fn bench_single_lod_gen_mesh(generator: &TerrainGenerator) -> [f64; LOD_LEVEL_CO
         let mut times = Vec::with_capacity(SAMPLES);
         for _ in 0..SAMPLES {
             let start = Instant::now();
-            generator.generate_lod_mesh_into(
+            world::generate_lod_mesh_into(
+                generator,
                 black_box(coord),
                 &mut gen_scratch,
                 &mut surf_scratch,

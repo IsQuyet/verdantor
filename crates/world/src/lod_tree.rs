@@ -2,53 +2,13 @@ use std::collections::{HashMap, HashSet};
 
 use mesher::{TransitionFace, TransitionFaceMask, TransitionSpec};
 use serde::{Deserialize, Serialize};
-use voxel::ChunkCoord;
-
-use crate::{
-    collision::{CHUNK_SIZE_METERS, VOXEL_SIZE_METERS},
-    lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
+use voxel::{
+    CHUNK_SIZE_METERS, ChunkCoord, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, RegionClass,
+    VOXEL_SIZE_METERS,
 };
 
 pub const DEFAULT_FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_4;
 pub const DEFAULT_SSE_VIEWPORT_HEIGHT_PX: f32 = 720.0;
-/// 3D 轴对齐盒 `[min_m, max_m)` 的保守单态/表面分类结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RegionClass {
-    /// 区域内（含构网边带）保证全为均匀空气，绝无表面几何。
-    AlwaysAir,
-    /// 区域内（含构网边带）保证全为均匀纯水体（非实心岩，含液体活跃语义），绝无实体表面几何。
-    AlwaysWater,
-    /// 区域内（含构网边带）保证全为均匀实心岩体（无液体），绝无表面几何。
-    AlwaysSolid,
-    /// 区域内可能包含等值面、材质边界、液体表面、洞穴或玩家编辑。
-    MaybeSurface,
-}
-
-impl RegionClass {
-    #[inline]
-    #[must_use]
-    pub const fn may_have_surface(self) -> bool {
-        matches!(self, Self::MaybeSurface)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_air(self) -> bool {
-        matches!(self, Self::AlwaysAir)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_water(self) -> bool {
-        matches!(self, Self::AlwaysWater)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_solid(self) -> bool {
-        matches!(self, Self::AlwaysSolid)
-    }
-}
 
 /// 驱动 `LodTree` 3D 对称根范围的每轴可选内容边界（零硬编码海拔带与轴向特权）。
 ///

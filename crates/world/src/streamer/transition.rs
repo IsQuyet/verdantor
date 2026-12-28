@@ -6,10 +6,10 @@ mod dirty_index;
 use std::collections::{HashMap, HashSet};
 
 use mesher::TransitionFace;
-use voxel::CHUNK_EDGE;
+use voxel::{CHUNK_EDGE, LodCoord};
 
 pub(super) use self::cluster::PriorityDepMemo;
-use crate::{lod::LodCoord, streamer::EditedVoxels};
+use crate::streamer::EditedVoxels;
 
 #[inline]
 pub(super) const fn opposite_face(face: TransitionFace) -> TransitionFace {

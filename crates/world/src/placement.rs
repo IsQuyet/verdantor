@@ -4,12 +4,14 @@ use std::{
     sync::Arc,
 };
 
+use physics::{CHARACTER_HEIGHT, CHARACTER_RADIUS, CharacterState};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use voxel::{BlockId, ChunkCoord, ChunkData, LocalPos, NaturalId, NaturalSample, VoxelSample};
+use voxel::{
+    BlockId, ChunkCoord, ChunkData, LocalPos, NaturalId, NaturalSample, VOXEL_SIZE_METERS,
+    VoxelSample,
+};
 
 use crate::{
-    character::{CHARACTER_HEIGHT, CHARACTER_RADIUS, CharacterState},
-    collision::VOXEL_SIZE_METERS,
     content::{ContentRegistry, ItemDef, MaterialForm},
     edit::{BLOCK_AIR, EditOutcome, block_dirty_chunks, natural_dirty_chunks},
     inventory::{ItemInstance, PlayMode, SpatialInventory},

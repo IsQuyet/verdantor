@@ -2,15 +2,12 @@ use super::{
     super::{scheduling::InFlightL0Mesh, *},
     fixtures::{TempWorldDir, lod_config, m1_config, view_params, wait_idle},
 };
-use crate::{
-    content::ContentRegistry,
-    lod::{LodCoord, MAX_LOD_LEVEL},
-    lod_tree::LodQuality,
-    storage::WorldStorage,
-    worldgen::{TerrainConfig, TerrainGenerator},
-};
+use crate::{content::ContentRegistry, lod_tree::LodQuality, storage::WorldStorage};
 use std::{sync::Arc, time::Duration, time::Instant};
-use voxel::{CHUNK_EDGE, CHUNK_VOLUME, ChunkCoord, VoxelSample, WorldVoxel};
+use voxel::{
+    CHUNK_EDGE, CHUNK_VOLUME, ChunkCoord, LodCoord, MAX_LOD_LEVEL, VoxelSample, WorldVoxel,
+};
+use worldgen::{TerrainConfig, TerrainGenerator};
 
 #[test]
 fn local_collision_readiness_ignores_distant_backlog_and_blocks_on_local_remesh_or_fault() {

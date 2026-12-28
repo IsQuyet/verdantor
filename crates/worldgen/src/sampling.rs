@@ -1,20 +1,16 @@
-use mesher::{
-    FIELD_EDGE, FIELD_EDGE2, SurfaceGeometry, SurfaceScratch, TransitionFace, TransitionSpec,
-};
 use voxel::{
-    CHUNK_EDGE, CHUNK_EDGE_USIZE, ChunkCoord, ChunkData, LiquidId, NaturalId, NaturalSample,
-    VoxelSample,
+    CHUNK_EDGE, CHUNK_EDGE_USIZE, ChunkCoord, ChunkData, LiquidId, LodCoord, NaturalId,
+    NaturalSample, VoxelSample,
 };
 
 use super::{
-    COARSE_EDGE, COARSE_STEP, TerrainGenerator, WATER_ID, WorldgenScratch, classify_material,
-    encode_distance_f32,
+    COARSE_EDGE, COARSE_STEP, FIELD_EDGE, FIELD_EDGE2, TerrainGenerator, WATER_ID, WorldgenScratch,
+    classify_material, encode_distance_f32,
     noise::{
         CAVE_MAX_REL_Y, CAVE_MIN_REL_Y, eval_cave_raw, sample_coarse_trilinear, sample_l0_cave_grid,
     },
     water_sample,
 };
-use crate::lod::LodCoord;
 
 #[derive(Clone, Copy)]
 struct CaveGridView<'a> {
@@ -50,8 +46,9 @@ impl CaveGridView<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct CaveGridMeta {
+/// 预计算的 4 格对齐 L0 洞穴缓存切片元信息（供 `ProceduralL0Sampler` 与构网过渡面二分复用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaveGridMeta {
     cx0: i128,
     cy0: i128,
     cz0: i128,
@@ -61,7 +58,7 @@ struct CaveGridMeta {
 }
 
 /// 轻量栈上程序化 L0 采样器（含 1-slot 高度列与 1-slot 4×4×4 洞穴格缓存，与 `sample_l0_voxel` 逐位一致）。
-pub(crate) struct ProceduralL0Sampler<'a> {
+pub struct ProceduralL0Sampler<'a> {
     generator: &'a TerrainGenerator,
     cached_col: Option<(i128, i128, f32, f32)>,
     cave_grid: Option<CaveGridView<'a>>,
@@ -70,8 +67,29 @@ pub(crate) struct ProceduralL0Sampler<'a> {
 
 impl<'a> ProceduralL0Sampler<'a> {
     #[inline]
-    pub(crate) fn new(generator: &'a TerrainGenerator) -> Self {
+    #[must_use]
+    pub fn new(generator: &'a TerrainGenerator) -> Self {
         Self::with_cave_grid(generator, None)
+    }
+
+    /// 绑定 `fill_lod_halo_into` 已预建的 4 格对齐洞穴缓存，避免过渡板条与粗边二分重复求值。
+    #[inline]
+    #[must_use]
+    pub fn with_cave_cache(
+        generator: &'a TerrainGenerator,
+        scratch: &'a WorldgenScratch,
+        cave_meta: Option<CaveGridMeta>,
+    ) -> Self {
+        let view = cave_meta.map(|meta| CaveGridView {
+            grid: &scratch.cave_l0_grid,
+            cx0: meta.cx0,
+            cy0: meta.cy0,
+            cz0: meta.cz0,
+            nx: meta.nx,
+            ny: meta.ny,
+            nz: meta.nz,
+        });
+        Self::with_cave_grid(generator, view)
     }
 
     #[inline]
@@ -88,7 +106,7 @@ impl<'a> ProceduralL0Sampler<'a> {
     }
 
     #[inline]
-    pub(crate) fn sample_natural(&mut self, wx: i128, wy: i128, wz: i128) -> NaturalSample {
+    pub fn sample_natural(&mut self, wx: i128, wy: i128, wz: i128) -> NaturalSample {
         let base_i = i128::from(self.generator.config.base_height);
         let sea_i = i128::from(self.generator.config.sea_level);
         let rel_y = (wy - base_i) as f32 + 0.5;
@@ -205,11 +223,16 @@ impl<'a> ProceduralL0Sampler<'a> {
     }
 }
 
+/// `36³` 有效 L0 边带填充分类结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LodHaloFill {
+pub enum LodHaloFill {
+    /// 纯天空/深岩解析或高度柱早退（当 `fill_uniform == false` 时未写入缓冲）。
     EmptyNoBuffers,
+    /// 已写入 `36³` 缓冲但整块无符号穿越；布尔值为粗块侧是否为空气（`true` 为纯空气）。
     EmptyWithBuffers(bool),
+    /// 包含表面且未完整埋藏于地表以下（需参与天光与阴影投射）。
     SunlitSurface,
+    /// 包含表面且完整埋藏于程序化地表高程带以下（零天光地下洞穴块）。
     EnclosedUnderground,
 }
 
@@ -345,53 +368,35 @@ impl TerrainGenerator {
         })
     }
 
-    /// 按 LOD 步长直接填充 `SurfaceScratch` 的 36³ 有效 L0 密度与材料边带（纯天空/深岩 O(1) 早退，零 `ChunkData` 分配）。
-    pub fn fill_lod_halo(
-        &self,
-        lod: LodCoord,
-        scratch: &mut WorldgenScratch,
-        surf_scratch: &mut SurfaceScratch,
-    ) -> bool {
-        !matches!(
-            self.fill_lod_halo_impl(lod, scratch, surf_scratch, false, false)
-                .0,
-            LodHaloFill::EmptyNoBuffers | LodHaloFill::EmptyWithBuffers(_)
-        )
-    }
-
-    /// 始终将 36³ 密度与材料边带填充为确定性程序化有效 L0 基线（即使处于纯天空/深岩早退区也会写入均匀值，供稀疏脏块覆写）。
-    pub(crate) fn fill_lod_halo_full(
-        &self,
-        lod: LodCoord,
-        scratch: &mut WorldgenScratch,
-        surf_scratch: &mut SurfaceScratch,
-    ) {
-        let _ = self.fill_lod_halo_impl(lod, scratch, surf_scratch, true, false);
-    }
-
-    /// 统一填充 `L0..=L4` 的 `36³` 共享有效 L0 符号边带（彻底移除 27-tap 滤波与 `73³` 半步长滚动缓冲）。
+    /// 统一填充 `L0..=L4` 的 `36³` 共享有效 L0 符号边带（供构网层与脏块叠加层直接消费，零 `mesher` 依赖）。
     ///
     /// 每个格点 `(fx, fy, fz)` 直接取世界 L0 整数坐标 `origin + (f - 2) * step` 的精确程序化 L0 样本，
-    /// 从源头保证跨层级共享角点逐位同号且与 `LodOverlay` 编辑覆写路径同源。
-    fn fill_lod_halo_impl(
+    /// 从源头保证跨层级共享角点逐位同号且与编辑覆写路径同源。
+    pub fn fill_lod_halo_into(
         &self,
         lod: LodCoord,
         scratch: &mut WorldgenScratch,
-        surf_scratch: &mut SurfaceScratch,
+        densities: &mut [u8],
+        materials: &mut [NaturalId],
         fill_uniform: bool,
         has_transitions: bool,
     ) -> (LodHaloFill, Option<CaveGridMeta>) {
-        let fill_uniform_state = |surf: &mut SurfaceScratch, density: u8, mat: NaturalId| {
-            if fill_uniform {
-                let (densities, materials) = surf.halo_buffers_mut();
-                densities.fill(density);
-                materials.fill(mat);
-            }
-            (LodHaloFill::EmptyNoBuffers, None)
-        };
+        let vol = FIELD_EDGE2 * FIELD_EDGE;
+        assert!(
+            densities.len() >= vol && materials.len() >= vol,
+            "36³ Halo 缓冲容量不足"
+        );
+        let fill_uniform_state =
+            |dens: &mut [u8], mats: &mut [NaturalId], density: u8, mat: NaturalId| {
+                if fill_uniform {
+                    dens[..vol].fill(density);
+                    mats[..vol].fill(mat);
+                }
+                (LodHaloFill::EmptyNoBuffers, None)
+            };
 
         let Some([ox, oy, oz]) = lod.origin_voxel() else {
-            return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
+            return fill_uniform_state(densities, materials, u8::MAX, NaturalId(0));
         };
         let step = i128::from(lod.step());
         let half_voxel = 0.5_f32;
@@ -414,11 +419,11 @@ impl TerrainGenerator {
 
         // 1. 解析全局高度早退：全部采用相对 base_height 的 i128 差值，消除大绝对高度下 f32 舍入失真。
         if rel_min_y >= self.max_relief + air_margin {
-            return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
+            return fill_uniform_state(densities, materials, u8::MAX, NaturalId(0));
         }
         let deep_below_surface = rel_max_y <= -self.max_relief - rock_margin;
         if !in_cave_band && deep_below_surface {
-            return fill_uniform_state(surf_scratch, 0, mat_rock);
+            return fill_uniform_state(densities, materials, 0, mat_rock);
         }
 
         // 2. 局部 36×36 高度柱早退：若激活 1:2 过渡面，额外计入半步长最大斜率余量以防漏检细面中间点。
@@ -436,10 +441,10 @@ impl TerrainGenerator {
             let (min_rel_h, max_rel_h, max_norm) = self
                 .eval_height_columns_grid(halo_ox, halo_oz, step, half_voxel, FIELD_EDGE, scratch);
             if rel_min_y >= max_rel_h + 2.5 * max_norm + sub_margin {
-                return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
+                return fill_uniform_state(densities, materials, u8::MAX, NaturalId(0));
             }
             if !in_cave_band && rel_max_y <= min_rel_h - 4.0 * max_norm - sub_margin {
-                return fill_uniform_state(surf_scratch, 0, mat_rock);
+                return fill_uniform_state(densities, materials, 0, mat_rock);
             }
             min_rel_h
         };
@@ -490,10 +495,10 @@ impl TerrainGenerator {
                     }
                     if deep_below_surface || rel_max_y <= min_rel_h - rock_margin - sub_margin {
                         if c_max <= -2.2 {
-                            return fill_uniform_state(surf_scratch, 0, mat_rock);
+                            return fill_uniform_state(densities, materials, 0, mat_rock);
                         }
                         if c_min >= 2.2 {
-                            return fill_uniform_state(surf_scratch, u8::MAX, NaturalId(0));
+                            return fill_uniform_state(densities, materials, u8::MAX, NaturalId(0));
                         }
                     }
                     cave_active = c_max > -2.2;
@@ -511,7 +516,6 @@ impl TerrainGenerator {
             }
         }
 
-        let (densities, materials) = surf_scratch.halo_buffers_mut();
         let seed = self.config.seed;
         let mut or_acc = 0_u8;
         let mut and_acc = u8::MAX;
@@ -608,7 +612,7 @@ impl TerrainGenerator {
 
     #[inline]
     #[must_use]
-    pub(crate) fn sample_l0_voxel_i128(&self, wx: i128, wy: i128, wz: i128) -> VoxelSample {
+    pub fn sample_l0_voxel_i128(&self, wx: i128, wy: i128, wz: i128) -> VoxelSample {
         let base_i = i128::from(self.config.base_height);
         let sea_i = i128::from(self.config.sea_level);
         let rel_y = (wy - base_i) as f32 + 0.5;
@@ -646,98 +650,6 @@ impl TerrainGenerator {
             natural,
             liquid,
             ..VoxelSample::AIR
-        }
-    }
-
-    /// 生成指定 LOD 区块的自然曲面网格（共享有效 L0 符号 + 异号粗边 1:2 二分定位）。
-    ///
-    /// 对完整埋藏于程序化地表高程带以下的未编辑地下粗块（`EnclosedUnderground`），将 `enclosed_underground` 置 `true`，
-    /// 使其与 L0 零天光块统一走物理完备的零天光免阴影投射路径。
-    pub fn generate_lod_mesh_into(
-        &self,
-        lod: LodCoord,
-        gen_scratch: &mut WorldgenScratch,
-        surf_scratch: &mut SurfaceScratch,
-        spec: TransitionSpec,
-        out: &mut SurfaceGeometry,
-    ) {
-        out.vertices.clear();
-        out.indices.clear();
-        out.enclosed_underground = false;
-        let Some([ox, oy, oz]) = lod.origin_voxel() else {
-            return;
-        };
-        let origin_l0 = [i128::from(ox), i128::from(oy), i128::from(oz)];
-        let has_transitions = lod.level > 0 && spec.faces != 0;
-
-        let (fill, cave_meta) =
-            self.fill_lod_halo_impl(lod, gen_scratch, surf_scratch, false, has_transitions);
-        let cave_view = cave_meta.map(|meta| CaveGridView {
-            grid: &gen_scratch.cave_l0_grid,
-            cx0: meta.cx0,
-            cy0: meta.cy0,
-            cz0: meta.cz0,
-            nx: meta.nx,
-            ny: meta.ny,
-            nz: meta.nz,
-        });
-        let mut sampler = ProceduralL0Sampler::with_cave_grid(self, cave_view);
-
-        let fill_slabs = |surf: &mut SurfaceScratch, sampler: &mut ProceduralL0Sampler<'_>| {
-            if has_transitions {
-                let fine_level = lod.level - 1;
-                let fine_step = 1_i128 << fine_level;
-                for face in TransitionFace::ALL {
-                    if (spec.faces & face.bit()) != 0 {
-                        surf.fill_transition_slab_shared_l0(face, fine_level, |dx, dy, dz| {
-                            let wx = origin_l0[0] + i128::from(dx) * fine_step;
-                            let wy = origin_l0[1] + i128::from(dy) * fine_step;
-                            let wz = origin_l0[2] + i128::from(dz) * fine_step;
-                            sampler.sample_natural(wx, wy, wz)
-                        });
-                    }
-                }
-            }
-        };
-
-        match fill {
-            LodHaloFill::EmptyNoBuffers => {}
-            LodHaloFill::EmptyWithBuffers(coarse_side_is_air) => {
-                if has_transitions {
-                    fill_slabs(surf_scratch, &mut sampler);
-                    if surf_scratch.any_transition_slab_has_surface(spec.faces, coarse_side_is_air)
-                    {
-                        surf_scratch.extract_mc_transvoxel_bisected(
-                            lod.level,
-                            origin_l0,
-                            spec,
-                            |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
-                            out,
-                        );
-                    }
-                }
-            }
-            LodHaloFill::SunlitSurface => {
-                fill_slabs(surf_scratch, &mut sampler);
-                surf_scratch.extract_mc_transvoxel_bisected(
-                    lod.level,
-                    origin_l0,
-                    spec,
-                    |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
-                    out,
-                );
-            }
-            LodHaloFill::EnclosedUnderground => {
-                fill_slabs(surf_scratch, &mut sampler);
-                surf_scratch.extract_mc_transvoxel_bisected(
-                    lod.level,
-                    origin_l0,
-                    spec,
-                    |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
-                    out,
-                );
-                out.enclosed_underground = true;
-            }
         }
     }
 }

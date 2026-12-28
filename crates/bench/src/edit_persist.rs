@@ -9,8 +9,8 @@ use bevy::prelude::*;
 use voxel::{BlockId, ChunkCoord, LocalPos, NaturalId, NaturalSample};
 use world::{
     BLOCK_AIR, CHARACTER_EYE_HEIGHT, ContentRegistry, LodCoord, MAX_LOD_LEVEL, StreamerConfig,
-    TerrainConfig, TerrainGenerator, TerrainPalette, VOXEL_SIZE_METERS, WorldEvent, WorldMeta,
-    WorldStorage, WorldStreamer,
+    TerrainConfig, VOXEL_SIZE_METERS, WorldEvent, WorldMeta, WorldStorage, WorldStreamer,
+    terrain_generator_from_registry, terrain_palette_from_registry,
 };
 
 use renderer::camera::{CameraState, FlyCamera};
@@ -632,7 +632,7 @@ fn prepare_edit_stage_ops(
     let wood = content
         .block_id_by_name("core:wood")
         .ok_or_else(|| "内容包缺少 core:wood".to_owned())?;
-    let rock = TerrainPalette::from_registry(content)?.rock;
+    let rock = terrain_palette_from_registry(content)?.rock;
 
     let block_ops = vec![
         ([vx - 1, col_y[0], vz], brick),
@@ -1087,14 +1087,14 @@ fn verify_persist_stage_b_in_process(
         ));
     }
 
-    let generator = TerrainGenerator::from_registry(
+    let generator = terrain_generator_from_registry(
         TerrainConfig {
             seed: recovered_meta.seed,
             ..TerrainConfig::default()
         },
         &bound_registry,
     )?;
-    let _ = TerrainPalette::from_registry(&bound_registry)?;
+    let _ = terrain_palette_from_registry(&bound_registry)?;
     let mut streamer = WorldStreamer::with_storage(
         generator,
         StreamerConfig {

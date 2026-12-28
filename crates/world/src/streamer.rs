@@ -19,21 +19,23 @@ use std::{
     time::Duration,
 };
 
+use ::physics::{RaycastHit, WorldCollider};
 use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch};
-use voxel::{BlockId, ChunkCoord, ChunkData, MemoryBreakdown, UndoConflict, VdbVolume};
+use voxel::{
+    BlockId, ChunkCoord, ChunkData, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, MemoryBreakdown,
+    RegionClass, UndoConflict, VdbVolume,
+};
+use worldgen::{TerrainGenerator, WorldgenScratch};
 
 use self::{
     delivery::VisualDelivery, delivery_key::DeliveryKey, lighting_state::LightingScheduler,
     physics_retention::PhysicsRetention, residency::VoxelResidency, scheduling::ViewScheduler,
 };
 use crate::{
-    collision::{RaycastHit, WorldCollider},
     content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate},
-    lod::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL},
-    lod_tree::{LodQuality, RegionClass},
+    lod_tree::LodQuality,
     storage::{StorageStats, WorldStorage},
-    worldgen::{TerrainGenerator, WorldgenScratch},
 };
 
 /// 交互游玩期主线程光照消费默认毫秒预算（跨硬件按时间限流，不写死机型块数）。
@@ -873,9 +875,9 @@ impl WorldStreamer {
         &self,
         world_pos_m: [f32; 3],
     ) -> (Option<LodCoord>, bool, bool, usize, bool) {
-        let vx = (world_pos_m[0] / crate::collision::VOXEL_SIZE_METERS).floor() as i64;
-        let vy = (world_pos_m[1] / crate::collision::VOXEL_SIZE_METERS).floor() as i64;
-        let vz = (world_pos_m[2] / crate::collision::VOXEL_SIZE_METERS).floor() as i64;
+        let vx = (world_pos_m[0] / voxel::VOXEL_SIZE_METERS).floor() as i64;
+        let vy = (world_pos_m[1] / voxel::VOXEL_SIZE_METERS).floor() as i64;
+        let vz = (world_pos_m[2] / voxel::VOXEL_SIZE_METERS).floor() as i64;
         let l0_coord = ChunkCoord::from_world_voxel(vx, vy, vz);
         let l0 = LodCoord::l0(l0_coord);
         let desired = self.desired_covering_node(l0);

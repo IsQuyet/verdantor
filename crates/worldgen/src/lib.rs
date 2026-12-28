@@ -1,3 +1,5 @@
+//! Verdantor 确定性基础地形生成、保守单态/表面分类与 36³ 有效 L0 采样核（零构网、零内容包依赖）。
+
 mod classification;
 mod noise;
 mod sampling;
@@ -7,14 +9,29 @@ mod tests;
 
 use std::num::NonZeroU16;
 
-use mesher::FIELD_EDGE;
 use voxel::{CHUNK_EDGE_USIZE, LiquidId, NaturalId, NaturalSample, VoxelSample};
 
 use self::noise::HEIGHT_OCTAVES;
-pub(crate) use self::sampling::ProceduralL0Sampler;
-use crate::content::ContentRegistry;
+pub use self::sampling::{CaveGridMeta, LodHaloFill, ProceduralL0Sampler};
 
-/// 地形生成阶段从 `ContentRegistry` 一次性解析出的紧凑自然材质编号表（热路径零查找开销）。
+/// 自然曲面构网所需的单侧 Halo 宽度（与 2 格自然 Halo 契约一致）。
+pub const FIELD_HALO: usize = 2;
+/// 含双侧 2 格自然 Halo 的采样场边长（`32 + 2 * 2 = 36`）。
+pub const FIELD_EDGE: usize = CHUNK_EDGE_USIZE + 2 * FIELD_HALO;
+/// 采样场单层切片格点数（`36 * 36`）。
+pub const FIELD_EDGE2: usize = FIELD_EDGE * FIELD_EDGE;
+/// 采样场总格点数（`36³`）。
+pub const FIELD_VOLUME: usize = FIELD_EDGE * FIELD_EDGE * FIELD_EDGE;
+
+/// 程序化海平面以下水体使用的默认液体槽位 ID。
+pub const WATER_ID: LiquidId = LiquidId(1);
+
+const COARSE_STEP: usize = 4;
+const COARSE_EDGE: usize = CHUNK_EDGE_USIZE / COARSE_STEP + 1; // 9
+const LOD_CAVE_EDGE: usize = FIELD_EDGE / COARSE_STEP + 1; // 10
+const LOD_CAVE_VOLUME: usize = LOD_CAVE_EDGE * LOD_CAVE_EDGE * LOD_CAVE_EDGE; // 1000
+
+/// 地形生成所需的紧凑自然材质编号表（初始化期一次性解析，热路径零查找开销）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerrainPalette {
     pub grass: NaturalId,
@@ -24,20 +41,18 @@ pub struct TerrainPalette {
 }
 
 impl TerrainPalette {
-    /// 初始化期从只读 [`ContentRegistry`] 解析地形所需的 4 种基础自然材质。
-    pub fn from_registry(registry: &ContentRegistry) -> Result<Self, String> {
-        let resolve = |name: &str| -> Result<NaturalId, String> {
-            registry
-                .natural_id_by_name(name)
-                .filter(|id| id.0 != 0)
-                .ok_or_else(|| format!("内容包缺少地形必需自然材质 '{name}'"))
-        };
-        Ok(Self {
-            grass: resolve("core:grass")?,
-            soil: resolve("core:soil")?,
-            rock: resolve("core:rock")?,
-            sand: resolve("core:sand")?,
-        })
+    /// 与内置 `core` 内容包槽位一致的默认自然材质表。
+    pub const CORE_DEFAULT: Self = Self {
+        grass: NaturalId(1),
+        soil: NaturalId(2),
+        rock: NaturalId(3),
+        sand: NaturalId(4),
+    };
+}
+
+impl Default for TerrainPalette {
+    fn default() -> Self {
+        Self::CORE_DEFAULT
     }
 }
 
@@ -63,16 +78,9 @@ impl TerrainNz {
     }
 }
 
-pub(crate) const WATER_ID: LiquidId = LiquidId(1);
-const FIELD_AREA: usize = FIELD_EDGE * FIELD_EDGE;
-const COARSE_STEP: usize = 4;
-const COARSE_EDGE: usize = CHUNK_EDGE_USIZE / COARSE_STEP + 1; // 9
-const LOD_CAVE_EDGE: usize = FIELD_EDGE / COARSE_STEP + 1; // 10
-const LOD_CAVE_VOLUME: usize = LOD_CAVE_EDGE * LOD_CAVE_EDGE * LOD_CAVE_EDGE; // 1000
-
 /// 支持超过 16 种材质且与遍历顺序无关的确定性材质计票器（供硬方块粗层多数投票使用）。
 #[derive(Default)]
-pub(crate) struct MaterialVoteCounter {
+pub struct MaterialVoteCounter {
     inline: [(u16, u32); 16],
     inline_len: usize,
     overflow: Vec<(u16, u32)>,
@@ -80,13 +88,13 @@ pub(crate) struct MaterialVoteCounter {
 
 impl MaterialVoteCounter {
     #[inline]
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.inline_len = 0;
         self.overflow.clear();
     }
 
     #[inline]
-    pub(crate) fn add_weighted(&mut self, id: u16, weight: u32) {
+    pub fn add_weighted(&mut self, id: u16, weight: u32) {
         if id == 0 || weight == 0 {
             return;
         }
@@ -111,12 +119,13 @@ impl MaterialVoteCounter {
     }
 
     #[inline]
-    pub(crate) fn add(&mut self, id: u16) {
+    pub fn add(&mut self, id: u16) {
         self.add_weighted(id, 1);
     }
 
     #[inline]
-    pub(crate) fn majority_id(&self) -> u16 {
+    #[must_use]
+    pub fn majority_id(&self) -> u16 {
         let mut best_id = 0_u16;
         let mut best_cnt = 0_u32;
         for &(id, cnt) in self.inline[..self.inline_len]
@@ -157,10 +166,10 @@ impl Default for TerrainConfig {
 /// 可跨 Chunk 复用的地形生成工作缓冲（热路径零重复堆分配）。
 #[derive(Debug)]
 pub struct WorldgenScratch {
-    heights: [f32; FIELD_AREA],
-    inv_normals: [f32; FIELD_AREA],
-    grad_x: [f32; FIELD_AREA],
-    grad_z: [f32; FIELD_AREA],
+    heights: [f32; FIELD_EDGE2],
+    inv_normals: [f32; FIELD_EDGE2],
+    grad_x: [f32; FIELD_EDGE2],
+    grad_z: [f32; FIELD_EDGE2],
     cave_coarse: [f32; LOD_CAVE_VOLUME],
     /// L0/L1 对齐 4 格洞穴缓存（供 36³ 边带填充与粗边二分复用，按需扩容）。
     cave_l0_grid: Vec<f32>,
@@ -169,10 +178,10 @@ pub struct WorldgenScratch {
 impl Default for WorldgenScratch {
     fn default() -> Self {
         Self {
-            heights: [0.0; FIELD_AREA],
-            inv_normals: [1.0; FIELD_AREA],
-            grad_x: [0.0; FIELD_AREA],
-            grad_z: [0.0; FIELD_AREA],
+            heights: [0.0; FIELD_EDGE2],
+            inv_normals: [1.0; FIELD_EDGE2],
+            grad_x: [0.0; FIELD_EDGE2],
+            grad_z: [0.0; FIELD_EDGE2],
             cave_coarse: [-16.0; LOD_CAVE_VOLUME],
             cave_l0_grid: Vec::new(),
         }
@@ -192,17 +201,8 @@ pub struct TerrainGenerator {
 impl TerrainGenerator {
     #[must_use]
     pub fn new(config: TerrainConfig) -> Self {
-        Self::from_registry(config, ContentRegistry::builtin_core())
-            .expect("内置官方 core 内容包必包含地形基础自然材质")
-    }
-
-    /// 从指定 [`ContentRegistry`] 一次性解析地形材质调色板并构造生成器。
-    pub fn from_registry(
-        config: TerrainConfig,
-        registry: &ContentRegistry,
-    ) -> Result<Self, String> {
-        let palette = TerrainPalette::from_registry(registry)?;
-        Self::with_palette(config, palette)
+        Self::with_palette(config, TerrainPalette::default())
+            .expect("默认内置 core 地形自然材质槽位均非零")
     }
 
     /// 使用显式解析后的 [`TerrainPalette`] 构造生成器（热路径零字符串/哈希查询）。
@@ -238,7 +238,8 @@ impl TerrainGenerator {
     }
 
     #[inline]
-    pub(crate) const fn rock_sample(&self) -> VoxelSample {
+    #[must_use]
+    pub const fn rock_sample(&self) -> VoxelSample {
         rock_sample(self.palette.rock)
     }
 }

@@ -17,10 +17,12 @@ use mesher::SurfaceGeometry;
 use voxel::ChunkCoord;
 #[cfg(any(test, feature = "test-support"))]
 use world::MeshSwapBatch;
+#[cfg(test)]
+use world::TerrainGenerator;
 use world::{
     ContentRegistry, LOD_LEVEL_COUNT, LodCoord, LodQuality, LodViewParams, MAX_LOD_LEVEL,
-    StorageStats, StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStats,
-    WorldStorage, WorldStreamer,
+    StorageStats, StreamerConfig, TerrainConfig, WorldEvent, WorldStats, WorldStorage,
+    WorldStreamer, terrain_generator_from_registry,
 };
 
 use crate::arena::{ExtractedArenaDelta, SharedTerrainArena, TerrainGpuPools};
@@ -219,7 +221,7 @@ fn build_world_streamer(
         || seed_override.unwrap_or_else(|| TerrainConfig::default().seed),
         |s| s.meta().seed,
     );
-    let generator = TerrainGenerator::from_registry(
+    let generator = terrain_generator_from_registry(
         TerrainConfig {
             seed,
             ..TerrainConfig::default()

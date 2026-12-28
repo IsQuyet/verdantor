@@ -4,13 +4,13 @@ use std::num::NonZeroU16;
 #[cfg(test)]
 use std::sync::Arc;
 
+use physics::RaycastHit;
 use voxel::{
     BRICK_EDGE, BRICK_VOLUME, BlockId, BrickIndex, BrickView, BrickVoxel, CHUNK_EDGE, ChunkCoord,
-    ChunkData, LocalPos, NaturalId, NaturalSample, VoxelSample,
+    ChunkData, LocalPos, NaturalId, NaturalSample, VOXEL_SIZE_METERS, VoxelSample,
 };
 
 use crate::{
-    collision::{RaycastHit, VOXEL_SIZE_METERS},
     content::{ContentRegistry, MaterialForm},
     lighting::LightChunkUpdate,
 };
