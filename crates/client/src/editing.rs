@@ -644,12 +644,8 @@ fn handle_editing(
                 && let Some(m) = mined
                 && let Some(mat) = reg.material(m.material_index as u16)
             {
-                let _ = input.inventory.profile.inventory.add_item(&mat.id, 1, &reg);
-                let _ = input
-                    .inventory
-                    .profile
-                    .dock
-                    .auto_bind_default(&mat.id, None, &reg);
+                let profile = &mut input.inventory.profile;
+                collect_mined_material(&mut profile.inventory, &mut profile.dock, &mat.id, &reg);
             }
             sync.apply_edit_immediately(
                 streamer,
@@ -749,6 +745,17 @@ fn handle_editing(
         place_state
             .map(|(ctx, insuff, _, _)| (ctx.surface, &edit_state.preview_cache.preview, insuff)),
     );
+}
+
+fn collect_mined_material(
+    inventory: &mut world::SpatialInventory,
+    dock: &mut world::QuickAccessBar,
+    item_id: &str,
+    registry: &ContentRegistry,
+) {
+    if inventory.add_item(item_id, 1, registry) == 0 {
+        let _ = dock.auto_bind_default(item_id, None, registry);
+    }
 }
 
 fn sync_mining_bar(progress: f32, active: bool, ui: &mut EditUi) {
@@ -1359,6 +1366,22 @@ mod tests {
             registry.block_id_by_name(&active_slot_item),
             Some(block_id_1)
         );
+    }
+
+    #[test]
+    fn mined_material_only_auto_binds_after_successful_inventory_insert() {
+        let registry = ContentRegistry::builtin_core();
+        let mut full_inventory = world::SpatialInventory::new(1, 1);
+        assert_eq!(full_inventory.add_item("core:rock", 1, registry), 0);
+        let mut dock = world::QuickAccessBar::default();
+
+        collect_mined_material(&mut full_inventory, &mut dock, "core:sand", registry);
+        assert!(dock.active_entry().is_none());
+
+        let mut available_inventory = world::SpatialInventory::new(1, 1);
+        collect_mined_material(&mut available_inventory, &mut dock, "core:sand", registry);
+        assert_eq!(available_inventory.total_count("core:sand"), 1);
+        assert_eq!(dock.active_entry().unwrap().target.item_id(), "core:sand");
     }
 
     #[test]
