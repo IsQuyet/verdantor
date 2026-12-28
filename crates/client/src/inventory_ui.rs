@@ -1629,8 +1629,7 @@ mod tests {
             .path;
         assert!(!world_a_dir.join("player.toml").exists());
         let saved_a_raw = WorldStorage::read_player_state(&world_a_dir).unwrap();
-        let saved_a =
-            world::PlayerProfile::from_storage_bytes(saved_a_raw.as_deref(), &reg).unwrap();
+        let saved_a = world::PlayerProfile::from_persisted(saved_a_raw.as_ref(), &reg).unwrap();
         assert_eq!(saved_a.inventory.instances().len(), 1);
         assert_eq!(
             (

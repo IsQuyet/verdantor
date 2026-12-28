@@ -12,7 +12,10 @@ default = []
 test-support = []
 
 [dependencies]
+content = { path = "../content" }
 redb.workspace = true
+serde.workspace = true
+toml.workspace = true
 voxel = { path = "../voxel" }
 
 [lints]

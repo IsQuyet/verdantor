@@ -53,12 +53,14 @@ pub use redb_io::{inject_corrupt_chunk_record, make_valid_crc_bad_payload_chunk_
 #[cfg(any(test, feature = "test-support"))]
 type DbOpener = dyn Fn(&Path) -> io::Result<Database> + Send + Sync;
 
-/// 单次整世界原子检查点载荷：全部待落盘地形块、世界元数据与可选玩家状态不透明字节载荷。
+use crate::player_state::PersistedPlayerState;
+
+/// 单次整世界原子检查点载荷：全部待落盘地形块、世界元数据与可选结构化玩家状态。
 #[derive(Debug, Clone)]
 pub struct SaveCheckpoint {
     pub chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
     pub meta: WorldMeta,
-    pub player_state: Option<Vec<u8>>,
+    pub player_state: Option<PersistedPlayerState>,
 }
 
 /// 后台检查点回执：成功返回本次已原子落盘的区块坐标；失败返回退回调用方的区块坐标与错误。
@@ -128,11 +130,11 @@ impl WorldStorage {
         Self::create_new_with_player(dir, meta, None)
     }
 
-    /// 在全新世界目录中初始化 `world.redb`、`world.meta` 与可选初始 `player_state` 字节载荷。
+    /// 在全新世界目录中初始化 `world.redb`、`world.meta` 与可选初始结构化玩家状态。
     pub fn create_new_with_player(
         dir: impl AsRef<Path>,
         meta: WorldMeta,
-        initial_player_state: Option<&[u8]>,
+        initial_player_state: Option<&PersistedPlayerState>,
     ) -> io::Result<Self> {
         Self::create_new_with(
             dir.as_ref(),
@@ -177,7 +179,7 @@ impl WorldStorage {
     fn create_new_with<FOpen, FInit, FMeta>(
         dir: &Path,
         meta: WorldMeta,
-        initial_player_state: Option<&[u8]>,
+        initial_player_state: Option<&PersistedPlayerState>,
         open_db: FOpen,
         init_db: FInit,
         write_meta: FMeta,
@@ -185,7 +187,7 @@ impl WorldStorage {
     ) -> io::Result<Self>
     where
         FOpen: FnOnce(fs::File) -> io::Result<Database>,
-        FInit: FnOnce(&Database, &[u8], Option<&[u8]>) -> io::Result<[u8; 16]>,
+        FInit: FnOnce(&Database, &[u8], Option<&PersistedPlayerState>) -> io::Result<[u8; 16]>,
         FMeta: FnOnce(&Path, &[u8]) -> Result<(), (io::Error, bool)>,
     {
         let dir = dir.to_path_buf();
@@ -381,8 +383,8 @@ impl WorldStorage {
         WorldMeta::decode(&bytes)
     }
 
-    /// 以只读方式读取指定世界目录 `world.redb` 中的权威玩家状态字节载荷（未写入过时返回 `Ok(None)`）。
-    pub fn read_player_state(dir: impl AsRef<Path>) -> io::Result<Option<Vec<u8>>> {
+    /// 以只读方式读取指定世界目录 `world.redb` 中的结构化权威玩家状态（未写入过时返回 `Ok(None)`）。
+    pub fn read_player_state(dir: impl AsRef<Path>) -> io::Result<Option<PersistedPlayerState>> {
         let db_path = dir.as_ref().join(REDB_FILE);
         let fs_meta = fs::symlink_metadata(&db_path)?;
         if !fs_meta.is_file() || fs_meta.len() == 0 {
@@ -394,9 +396,9 @@ impl WorldStorage {
         let db = ReadOnlyDatabase::open(&db_path).map_err(|e| redb_err_to_io(e.into()))?;
         let res = read_player_state_from_readable(&db);
         let close_res = db.close().map_err(|e| redb_err_to_io(e.into()));
-        let bytes = res?;
+        let state = res?;
         close_res?;
-        Ok(bytes)
+        Ok(state)
     }
 
     /// 在持有 `db` 读锁或写锁临界区内执行读取与必要的 `latch_fatal`，
@@ -443,9 +445,9 @@ impl WorldStorage {
         read_op(db).map_err(map_and_latch)
     }
 
-    /// 从当前已打开的 `world.redb` 加载权威玩家状态字节载荷（未写入过时返回 `Ok(None)`）；
+    /// 从当前已打开的 `world.redb` 加载结构化权威玩家状态（未写入过时返回 `Ok(None)`）；
     /// 损坏或不可读时在 `db` 锁内锁存 `fatal_error` 并报错。
-    pub fn load_player_state(&self) -> io::Result<Option<Vec<u8>>> {
+    pub fn load_player_state(&self) -> io::Result<Option<PersistedPlayerState>> {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::other("world.redb closed"));
         }
@@ -1101,7 +1103,18 @@ fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> Checkpoint
             return Err((coords, err));
         }
     };
-    let encoded_player = cp.player_state.as_deref().map(encode_player_record);
+    let encoded_player = match cp
+        .player_state
+        .as_ref()
+        .map(encode_player_record)
+        .transpose()
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            ctx.record_transient_error(err.to_string());
+            return Err((coords, err));
+        }
+    };
     let mut chunk_entries = Vec::with_capacity(cp.chunks.len());
     let mut chunk_buf = Vec::new();
     let mut scratch = Vec::new();

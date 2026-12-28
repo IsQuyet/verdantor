@@ -7,9 +7,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::storage::{
-    MAX_WORLD_DISPLAY_NAME_BYTES, META_FILE as WORLD_META_FILE, META_FORMAT_VERSION,
-    MetaReadOutcome, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta, WorldStorage, read_meta_outcome,
+use crate::{
+    player_state::PersistedPlayerState,
+    storage::{
+        MAX_WORLD_DISPLAY_NAME_BYTES, META_FILE as WORLD_META_FILE, META_FORMAT_VERSION,
+        MetaReadOutcome, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta, WorldStorage,
+        read_meta_outcome,
+    },
 };
 
 pub const MAX_WORLD_DISPLAY_NAME_CHARS: usize = 64;
@@ -235,7 +239,7 @@ struct WorldCreateSpec<'a> {
     seed: u64,
     natural_palette: &'a [(u16, String)],
     block_palette: &'a [(u16, String)],
-    initial_player_state: Option<&'a [u8]>,
+    initial_player_state: Option<&'a PersistedPlayerState>,
 }
 
 /// 安全创建世界目录：先对 `saves_root` 下单一持久锁文件 `.creating.lock` 获取 OS 内核阻塞排他锁，
@@ -247,7 +251,7 @@ pub fn create_world_dir(
     seed: u64,
     natural_palette: &[(u16, String)],
     block_palette: &[(u16, String)],
-    initial_player_state: Option<&[u8]>,
+    initial_player_state: Option<&PersistedPlayerState>,
 ) -> Result<PathBuf, String> {
     let spec = WorldCreateSpec {
         seed,
@@ -282,7 +286,7 @@ fn create_world_dir_with_options<F>(
     init_staging: F,
 ) -> Result<PathBuf, String>
 where
-    F: FnOnce(&Path, WorldMeta, Option<&[u8]>) -> io::Result<()>,
+    F: FnOnce(&Path, WorldMeta, Option<&PersistedPlayerState>) -> io::Result<()>,
 {
     let display_name = normalize_world_display_name(name)?;
     fs::create_dir_all(saves_root).map_err(|e| {
@@ -924,7 +928,8 @@ mod tests {
     fn create_test_world(root: &Path, name: &str, seed: u64) -> Result<PathBuf, String> {
         let nat = test_nat_palette();
         let blk = test_blk_palette();
-        create_world_dir(root, name, seed, &nat, &blk, Some(b"player_state=ok"))
+        let player = PersistedPlayerState::default();
+        create_world_dir(root, name, seed, &nat, &blk, Some(&player))
     }
 
     struct TempSavesDir(PathBuf);
@@ -1308,13 +1313,17 @@ mod tests {
         let root = TempSavesDir::new("create_complete");
         let nat = test_nat_palette();
         let blk = test_blk_palette();
+        let initial_player = PersistedPlayerState {
+            play_mode: crate::PersistedPlayMode::Creative,
+            ..PersistedPlayerState::default()
+        };
         let world_dir = create_world_dir(
             &root.0,
             "fresh-world",
             0xABCD_1234,
             &nat,
             &blk,
-            Some(b"initial-player"),
+            Some(&initial_player),
         )
         .unwrap();
         assert!(world_dir.join(WORLD_META_FILE).is_file());
@@ -1346,7 +1355,7 @@ mod tests {
         assert_eq!(storage.meta().block_palette, blk);
         assert_eq!(
             storage.load_player_state().expect("initial player"),
-            Some(b"initial-player".to_vec())
+            Some(initial_player)
         );
         storage.flush_and_shutdown().unwrap();
     }

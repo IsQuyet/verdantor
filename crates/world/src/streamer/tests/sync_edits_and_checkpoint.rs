@@ -603,14 +603,11 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     assert_eq!(reopened.meta(), initial_meta);
     assert!(reopened.load_chunk(cc).unwrap().is_none());
     assert!(
-        crate::PlayerProfile::from_storage_bytes(
-            reopened.load_player_state().unwrap().as_deref(),
-            reg
-        )
-        .unwrap()
-        .inventory
-        .instances()
-        .is_empty()
+        crate::PlayerProfile::from_persisted(reopened.load_player_state().unwrap().as_ref(), reg)
+            .unwrap()
+            .inventory
+            .instances()
+            .is_empty()
     );
     reopened.close().unwrap();
 
@@ -667,11 +664,8 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     let reopened4 = WorldStorage::open_existing(dir_polled.path()).unwrap();
     assert_eq!(reopened4.meta(), meta4);
     assert_eq!(
-        crate::PlayerProfile::from_storage_bytes(
-            reopened4.load_player_state().unwrap().as_deref(),
-            reg
-        )
-        .unwrap(),
+        crate::PlayerProfile::from_persisted(reopened4.load_player_state().unwrap().as_ref(), reg)
+            .unwrap(),
         profile
     );
     assert_eq!(
@@ -704,14 +698,11 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     assert_eq!(reopened5.meta(), initial_meta5);
     assert!(reopened5.load_chunk(cc).unwrap().is_none());
     assert!(
-        crate::PlayerProfile::from_storage_bytes(
-            reopened5.load_player_state().unwrap().as_deref(),
-            reg
-        )
-        .unwrap()
-        .inventory
-        .instances()
-        .is_empty()
+        crate::PlayerProfile::from_persisted(reopened5.load_player_state().unwrap().as_ref(), reg)
+            .unwrap()
+            .inventory
+            .instances()
+            .is_empty()
     );
     reopened5.close().unwrap();
 }

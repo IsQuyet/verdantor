@@ -604,22 +604,219 @@ impl PlayerProfile {
         })
     }
 
-    /// 将玩家状态编码为 `storage::SaveCheckpoint::player_state` 使用的 UTF-8 TOML 字节载荷。
-    pub fn to_storage_bytes(&self) -> Result<Vec<u8>, String> {
-        self.to_toml_string().map(String::into_bytes)
+    /// 转换为 `storage::PersistedPlayerState`（结构化持久化模型）。
+    #[must_use]
+    pub fn to_persisted(&self) -> storage::PersistedPlayerState {
+        let play_mode = match self.play_mode {
+            PlayMode::Survival => storage::PersistedPlayMode::Survival,
+            PlayMode::Creative => storage::PersistedPlayMode::Creative,
+        };
+        let instances = self
+            .inventory
+            .instances
+            .iter()
+            .map(|inst| storage::PersistedItemInstance {
+                instance_id: inst.instance_id,
+                item_id: inst.item_id.clone(),
+                count: inst.count,
+                x: inst.x,
+                y: inst.y,
+                rotated: inst.rotated,
+            })
+            .collect();
+        let entries = self
+            .dock
+            .slots()
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                let entry = entry.as_ref()?;
+                let target = match &entry.target {
+                    crate::placement::DockTarget::ItemType { item_id } => {
+                        storage::PersistedDockTarget::ItemType {
+                            item_id: item_id.clone(),
+                        }
+                    }
+                    crate::placement::DockTarget::Instance {
+                        instance_id,
+                        item_id,
+                    } => storage::PersistedDockTarget::Instance {
+                        instance_id: *instance_id,
+                        item_id: item_id.clone(),
+                    },
+                };
+                let shape = match entry.context.shape {
+                    crate::placement::PlacementShape::Single => {
+                        storage::PersistedPlacementShape::Single
+                    }
+                    crate::placement::PlacementShape::Wall => {
+                        storage::PersistedPlacementShape::Wall
+                    }
+                    crate::placement::PlacementShape::Slab => {
+                        storage::PersistedPlacementShape::Slab
+                    }
+                    crate::placement::PlacementShape::Sphere => {
+                        storage::PersistedPlacementShape::Sphere
+                    }
+                };
+                let natural_mode = match entry.context.natural_mode {
+                    crate::placement::NaturalPlacementMode::Standard => {
+                        storage::PersistedNaturalPlacementMode::Standard
+                    }
+                    crate::placement::NaturalPlacementMode::Adaptive => {
+                        storage::PersistedNaturalPlacementMode::Adaptive
+                    }
+                    crate::placement::NaturalPlacementMode::Flatten => {
+                        storage::PersistedNaturalPlacementMode::Flatten
+                    }
+                };
+                let sculpt_mode = match entry.sculpt.mode {
+                    crate::sculpt::SculptMode::Smooth => storage::PersistedSculptMode::Smooth,
+                    crate::sculpt::SculptMode::Sharpen => storage::PersistedSculptMode::Sharpen,
+                };
+                Some(storage::PersistedDockEntry {
+                    slot: slot as u8,
+                    target,
+                    context: storage::PersistedPlacementContext {
+                        surface: entry.context.surface,
+                        shape,
+                        size: entry.context.effective_size(),
+                        rotation: entry.context.rotation % 4,
+                        natural_mode,
+                    },
+                    sculpt: storage::PersistedSculptContext {
+                        mode: sculpt_mode,
+                        radius: entry
+                            .sculpt
+                            .effective_radius(crate::sculpt::MAX_SCULPT_RADIUS),
+                        strength: entry.sculpt.strength_level(),
+                    },
+                })
+            })
+            .collect();
+        storage::PersistedPlayerState {
+            play_mode,
+            inventory_width: self.inventory.width,
+            inventory_height: self.inventory.height,
+            next_instance_id: self.inventory.next_instance_id.max(1),
+            instances,
+            dock: storage::PersistedDockState {
+                active_slot: self
+                    .dock
+                    .active_slot()
+                    .min(self.dock.slot_count().saturating_sub(1))
+                    as u8,
+                entries,
+            },
+        }
     }
 
-    /// 从 `storage` 返回的可选不透明字节载荷解码玩家状态（未初始化记录 `None` 返回默认值）。
-    pub fn from_storage_bytes(
-        bytes: Option<&[u8]>,
+    /// 从 `storage::PersistedPlayerState` 校验并还原运行时玩家状态（`None` 返回默认值）。
+    pub fn from_persisted(
+        state: Option<&storage::PersistedPlayerState>,
         content: &ContentRegistry,
     ) -> Result<Self, String> {
-        let Some(bytes) = bytes else {
+        let Some(state) = state else {
             return Ok(Self::default());
         };
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| "invalid player_state UTF-8 payload".to_owned())?;
-        Self::from_toml_str(text, content)
+        state
+            .validate(std::io::ErrorKind::InvalidData)
+            .map_err(|e| e.to_string())?;
+        let play_mode = match state.play_mode {
+            storage::PersistedPlayMode::Survival => PlayMode::Survival,
+            storage::PersistedPlayMode::Creative => PlayMode::Creative,
+        };
+        let mut inv = SpatialInventory::new(state.inventory_width, state.inventory_height);
+        inv.next_instance_id = state.next_instance_id;
+        for inst in &state.instances {
+            let (w, h) = match content.item_by_id(&inst.item_id) {
+                Some(def) => {
+                    if inst.count > def.stack_limit {
+                        return Err(format!(
+                            "player profile instance {} ('{}') count {} exceeds limit {}",
+                            inst.instance_id, inst.item_id, inst.count, def.stack_limit
+                        ));
+                    }
+                    rotated_dims(def, inst.rotated)
+                }
+                None => (1, 1),
+            };
+            if !inv.can_place_rect(inst.x, inst.y, w, h, None, content) {
+                return Err(format!(
+                    "player profile instance {} ('{}') at ({}, {}) size {}x{} is out of bounds or overlaps",
+                    inst.instance_id, inst.item_id, inst.x, inst.y, w, h
+                ));
+            }
+            inv.instances.push(ItemInstance {
+                instance_id: inst.instance_id,
+                item_id: inst.item_id.clone(),
+                count: inst.count,
+                x: inst.x,
+                y: inst.y,
+                rotated: inst.rotated,
+            });
+        }
+        let mut dock = QuickAccessBar::default();
+        let _ = dock.select(usize::from(state.dock.active_slot));
+        for entry in &state.dock.entries {
+            let shape = match entry.context.shape {
+                storage::PersistedPlacementShape::Single => {
+                    crate::placement::PlacementShape::Single
+                }
+                storage::PersistedPlacementShape::Wall => crate::placement::PlacementShape::Wall,
+                storage::PersistedPlacementShape::Slab => crate::placement::PlacementShape::Slab,
+                storage::PersistedPlacementShape::Sphere => {
+                    crate::placement::PlacementShape::Sphere
+                }
+            };
+            let natural_mode = match entry.context.natural_mode {
+                storage::PersistedNaturalPlacementMode::Standard => {
+                    crate::placement::NaturalPlacementMode::Standard
+                }
+                storage::PersistedNaturalPlacementMode::Adaptive => {
+                    crate::placement::NaturalPlacementMode::Adaptive
+                }
+                storage::PersistedNaturalPlacementMode::Flatten => {
+                    crate::placement::NaturalPlacementMode::Flatten
+                }
+            };
+            let sculpt_mode = match entry.sculpt.mode {
+                storage::PersistedSculptMode::Smooth => crate::sculpt::SculptMode::Smooth,
+                storage::PersistedSculptMode::Sharpen => crate::sculpt::SculptMode::Sharpen,
+            };
+            let context = crate::placement::PlacementContext::new(
+                entry.context.surface,
+                shape,
+                entry.context.size,
+                entry.context.rotation,
+            )
+            .with_natural_mode(natural_mode);
+            let sculpt = crate::sculpt::SculptContext::new(
+                sculpt_mode,
+                entry.sculpt.radius,
+                entry.sculpt.strength,
+            );
+            let slot = usize::from(entry.slot);
+            match &entry.target {
+                storage::PersistedDockTarget::ItemType { item_id } => {
+                    let _ = dock.bind_type(slot, item_id.clone(), context);
+                }
+                storage::PersistedDockTarget::Instance {
+                    instance_id,
+                    item_id,
+                } => {
+                    let _ = dock.bind_instance(slot, *instance_id, item_id.clone(), context);
+                }
+            }
+            if let Some(slot_entry) = dock.entry_mut(slot) {
+                slot_entry.sculpt = sculpt;
+            }
+        }
+        Ok(Self {
+            play_mode,
+            inventory: inv,
+            dock,
+        })
     }
 
     /// 序列化为 `world.redb` 权威玩家状态载荷（TOML 编码文本）。
@@ -944,7 +1141,7 @@ mod tests {
         assert!(!dir.0.join("player.toml").exists());
         let raw_initial = storage.load_player_state().expect("initial player state");
         assert!(raw_initial.is_none());
-        let initial = PlayerProfile::from_storage_bytes(raw_initial.as_deref(), reg)
+        let initial = PlayerProfile::from_persisted(raw_initial.as_ref(), reg)
             .expect("initial player profile");
         assert_eq!(initial.play_mode, PlayMode::Survival);
         assert_eq!(initial.inventory.width(), 10);
@@ -969,15 +1166,15 @@ mod tests {
             .save_checkpoint_blocking(SaveCheckpoint {
                 chunks: Vec::new(),
                 meta,
-                player_state: Some(profile.to_storage_bytes().expect("encode profile")),
+                player_state: Some(profile.to_persisted()),
             })
             .expect("commit player profile to world.redb");
         storage.flush_and_shutdown().expect("shutdown");
         assert!(!dir.0.join("player.toml").exists());
 
         let reloaded_raw = WorldStorage::read_player_state(&dir.0).expect("reload bytes");
-        let reloaded = PlayerProfile::from_storage_bytes(reloaded_raw.as_deref(), reg)
-            .expect("reload profile");
+        let reloaded =
+            PlayerProfile::from_persisted(reloaded_raw.as_ref(), reg).expect("reload profile");
         assert_eq!(reloaded, profile);
 
         // 3. 损坏/越界/重叠载荷必须严格拒绝。

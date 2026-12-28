@@ -1,8 +1,18 @@
 //! Verdantor 纯持久化能力库：单文件 ACID `world.redb`、旁侧 `world.meta` 快读（双 CRC32）、
 //! `world_instance_id` 防串档、原子临时文件替换、坏档诊断隔离与无锁世界目录健康扫描。
 
+mod player_state;
 mod saves;
 mod storage;
+
+pub use player_state::{
+    DEFAULT_PERSISTED_INVENTORY_HEIGHT, DEFAULT_PERSISTED_INVENTORY_WIDTH,
+    MAX_PERSISTED_INVENTORY_DIM, MAX_PERSISTED_PLACEMENT_SIZE, MAX_PERSISTED_SCULPT_RADIUS,
+    MAX_PERSISTED_SCULPT_STRENGTH, PERSISTED_DOCK_SLOTS, PersistedDockEntry, PersistedDockState,
+    PersistedDockTarget, PersistedItemInstance, PersistedNaturalPlacementMode,
+    PersistedPlacementContext, PersistedPlacementShape, PersistedPlayMode, PersistedPlayerState,
+    PersistedSculptContext, PersistedSculptMode,
+};
 
 pub use saves::{
     MAX_WORLD_DISPLAY_NAME_CHARS, WorldHealth, WorldSummary, create_world_dir, delete_world_dir,

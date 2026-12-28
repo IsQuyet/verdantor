@@ -302,13 +302,7 @@ impl VoxelResidency {
         {
             return false;
         }
-        let player_state = match player {
-            Some(profile) => match profile.to_storage_bytes() {
-                Ok(bytes) => Some(bytes),
-                Err(_) => return false,
-            },
-            None => None,
-        };
+        let player_state = player.map(PlayerProfile::to_persisted);
         let chunks = self.collect_dirty_payload();
         let submitted_coords: Vec<ChunkCoord> = chunks.iter().map(|(c, _)| *c).collect();
         for &coord in &submitted_coords {
@@ -351,14 +345,7 @@ impl VoxelResidency {
                     .unwrap_or_else(|| "storage fatal error".to_owned()),
             ));
         }
-        let player_state = match player {
-            Some(profile) => Some(
-                profile
-                    .to_storage_bytes()
-                    .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
-            ),
-            None => None,
-        };
+        let player_state = player.map(PlayerProfile::to_persisted);
         let chunks = self.collect_dirty_payload();
         let saved_coords = storage.save_checkpoint_blocking(SaveCheckpoint {
             chunks,

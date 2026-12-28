@@ -842,11 +842,8 @@ uv_scale = 1.0
         assert!(saved_meta.walk_mode);
         let loaded_chunk = reopened.load_chunk(cc).unwrap().unwrap();
         assert_eq!(loaded_chunk.get(lp.index()).block, brick);
-        let saved_profile = PlayerProfile::from_storage_bytes(
-            reopened
-                .load_player_state()
-                .expect("load profile bytes")
-                .as_deref(),
+        let saved_profile = PlayerProfile::from_persisted(
+            reopened.load_player_state().expect("load profile").as_ref(),
             &bound_reopen,
         )
         .expect("load profile from world.redb");
@@ -933,8 +930,8 @@ uv_scale = 1.0
         assert!(reopened.load_chunk(edited_chunk).unwrap().is_none());
         assert_eq!(restored_meta, initial_meta);
         assert_eq!(
-            PlayerProfile::from_storage_bytes(
-                reopened.load_player_state().unwrap().as_deref(),
+            PlayerProfile::from_persisted(
+                reopened.load_player_state().unwrap().as_ref(),
                 &bound_reopen
             )
             .unwrap(),
@@ -983,11 +980,11 @@ uv_scale = 1.0
         assert_eq!(verified_meta.player_pos, updated_meta.player_pos);
         assert_eq!(verified_meta.walk_mode, updated_meta.walk_mode);
         assert_eq!(
-            PlayerProfile::from_storage_bytes(
+            PlayerProfile::from_persisted(
                 verified
                     .load_player_state()
-                    .expect("profile bytes after retry")
-                    .as_deref(),
+                    .expect("profile after retry")
+                    .as_ref(),
                 &bound_verified
             )
             .expect("profile after retry"),
@@ -1170,8 +1167,8 @@ uv_scale = 1.0
             open_world_storage(world_dir.path(), base_reg).unwrap();
         assert_eq!(reopened_meta.player_pos, [4.0, 20.0, 4.0]);
         assert_eq!(
-            PlayerProfile::from_storage_bytes(
-                reopened.load_player_state().unwrap().as_deref(),
+            PlayerProfile::from_persisted(
+                reopened.load_player_state().unwrap().as_ref(),
                 &bound_reopen
             )
             .unwrap()

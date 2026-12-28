@@ -259,10 +259,10 @@ pub(super) fn load_existing_db_state(
 pub(super) fn init_new_db_tables(
     db: &Database,
     encoded_meta: &[u8],
-    initial_player_state: Option<&[u8]>,
+    initial_player_state: Option<&crate::PersistedPlayerState>,
 ) -> io::Result<[u8; 16]> {
     let instance_id = generate_world_instance_id();
-    let encoded_player = initial_player_state.map(encode_player_record);
+    let encoded_player = initial_player_state.map(encode_player_record).transpose()?;
     let write_txn = db.begin_write().map_err(|e| redb_err_to_io(e.into()))?;
     {
         let mut meta_table = write_txn
@@ -292,7 +292,7 @@ pub(super) fn init_new_db_tables(
 
 pub(super) fn read_player_state_from_db_inner(
     db: &impl ReadableDatabase,
-) -> Result<Option<Vec<u8>>, Result<redb::Error, io::Error>> {
+) -> Result<Option<crate::PersistedPlayerState>, Result<redb::Error, io::Error>> {
     let read_txn = db.begin_read().map_err(|e| Ok(e.into()))?;
     let table = read_txn
         .open_table(PLAYER_STATE_TABLE)
@@ -306,15 +306,15 @@ pub(super) fn read_player_state_from_db_inner(
     let Some(value) = table.get(PLAYER_STATE_KEY).map_err(|e| Ok(e.into()))? else {
         return Ok(None);
     };
-    let payload = decode_player_record(value.value()).map_err(Err)?;
-    Ok(Some(payload.to_vec()))
+    let state = decode_player_record(value.value()).map_err(Err)?;
+    Ok(Some(state))
 }
 
 pub(super) fn read_player_state_from_readable(
     db: &impl ReadableDatabase,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Option<crate::PersistedPlayerState>> {
     match read_player_state_from_db_inner(db) {
-        Ok(bytes) => Ok(bytes),
+        Ok(state) => Ok(state),
         Err(Ok(redb_err)) => Err(redb_err_to_io(redb_err)),
         Err(Err(io_err)) => Err(io_err),
     }

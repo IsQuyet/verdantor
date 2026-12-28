@@ -3705,8 +3705,8 @@ mod tests {
         assert!((meta_discard.player_yaw_pitch[0] - CameraState::DEFAULT_YAW).abs() < 1e-6);
         assert_eq!(reopened_discard.saved_chunk_count(), 0);
         assert!(
-            world::PlayerProfile::from_storage_bytes(
-                reopened_discard.load_player_state().unwrap().as_deref(),
+            world::PlayerProfile::from_persisted(
+                reopened_discard.load_player_state().unwrap().as_ref(),
                 &bound_discard
             )
             .unwrap()
@@ -3826,8 +3826,8 @@ mod tests {
         assert!((meta_resume.player_yaw_pitch[0] - 0.61).abs() < 1e-6);
         assert_eq!(reopened_resume.saved_chunk_count(), 1);
         assert_eq!(
-            world::PlayerProfile::from_storage_bytes(
-                reopened_resume.load_player_state().unwrap().as_deref(),
+            world::PlayerProfile::from_persisted(
+                reopened_resume.load_player_state().unwrap().as_ref(),
                 &bound_resume
             )
             .unwrap()

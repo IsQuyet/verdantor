@@ -1266,13 +1266,7 @@ fn submit_new_world(
         }
     };
     let seed = parse_seed_input(&title.seed_input);
-    let default_player = match PlayerProfile::default().to_storage_bytes() {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            title.error = Some(err);
-            return;
-        }
-    };
+    let default_player = PlayerProfile::default().to_persisted();
     let world_dir = match create_world_dir(
         &lifecycle.data_paths.saves_dir(),
         &valid_name,
@@ -1318,12 +1312,13 @@ fn load_world(
             confirmed_db_fault,
         }
     })?;
-    let profile = PlayerProfile::from_storage_bytes(raw_player.as_deref(), &bound_arc).map_err(
-        |message| OpenWorldError {
-            message: format!("Failed to load player profile from world.redb: {message}"),
-            confirmed_db_fault: None,
-        },
-    )?;
+    let profile =
+        PlayerProfile::from_persisted(raw_player.as_ref(), &bound_arc).map_err(|message| {
+            OpenWorldError {
+                message: format!("Failed to load player profile from world.redb: {message}"),
+                confirmed_db_fault: None,
+            }
+        })?;
 
     let interactive = lifecycle.cam_state.interactive;
     let look_sensitivity = lifecycle.cam_state.look_sensitivity;
@@ -3116,11 +3111,9 @@ mod tests {
         assert!(meta.walk_mode);
         let loaded_chunk = reopened.load_chunk(b_cc).unwrap().unwrap();
         assert_eq!(loaded_chunk.get(b_lp.index()).block, brick_id);
-        let profile = PlayerProfile::from_storage_bytes(
-            reopened.load_player_state().unwrap().as_deref(),
-            &bound,
-        )
-        .unwrap();
+        let profile =
+            PlayerProfile::from_persisted(reopened.load_player_state().unwrap().as_ref(), &bound)
+                .unwrap();
         assert_eq!(profile.play_mode, PlayMode::Creative);
         assert_eq!(profile.inventory.instances().len(), 1);
         assert_eq!(profile.inventory.instances()[0].count, 6);
@@ -3196,14 +3189,11 @@ mod tests {
         assert!((meta.player_yaw_pitch[0] - initial_yaw).abs() < 1e-5);
         assert_eq!(reopened.saved_chunk_count(), 0);
         assert!(
-            PlayerProfile::from_storage_bytes(
-                reopened.load_player_state().unwrap().as_deref(),
-                &bound
-            )
-            .unwrap()
-            .inventory
-            .instances()
-            .is_empty()
+            PlayerProfile::from_persisted(reopened.load_player_state().unwrap().as_ref(), &bound)
+                .unwrap()
+                .inventory
+                .instances()
+                .is_empty()
         );
         reopened.flush_and_shutdown().expect("shutdown");
     }
@@ -3335,14 +3325,11 @@ mod tests {
         assert!((meta.player_yaw_pitch[0] - initial_yaw).abs() < 1e-5);
         assert_eq!(reopened.saved_chunk_count(), 0);
         assert!(
-            PlayerProfile::from_storage_bytes(
-                reopened.load_player_state().unwrap().as_deref(),
-                &bound
-            )
-            .unwrap()
-            .inventory
-            .instances()
-            .is_empty()
+            PlayerProfile::from_persisted(reopened.load_player_state().unwrap().as_ref(), &bound)
+                .unwrap()
+                .inventory
+                .instances()
+                .is_empty()
         );
         reopened.flush_and_shutdown().expect("shutdown");
     }

@@ -1648,15 +1648,15 @@ rotated = false
                 .save_checkpoint_blocking(SaveCheckpoint {
                     chunks: Vec::new(),
                     meta,
-                    player_state: Some(profile.to_storage_bytes().expect("encode dock")),
+                    player_state: Some(profile.to_persisted()),
                 })
                 .expect("save with dock");
             storage.flush_and_shutdown().expect("shutdown");
         }
         assert!(!dir.join("player.toml").exists());
         let reloaded_raw = WorldStorage::read_player_state(&dir).expect("reload dock bytes");
-        let reloaded = PlayerProfile::from_storage_bytes(reloaded_raw.as_deref(), reg)
-            .expect("reload with dock");
+        let reloaded =
+            PlayerProfile::from_persisted(reloaded_raw.as_ref(), reg).expect("reload with dock");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(reloaded, profile);
 
@@ -1728,7 +1728,7 @@ rotation = 1
                 .save_checkpoint_blocking(SaveCheckpoint {
                     chunks: Vec::new(),
                     meta,
-                    player_state: Some(profile_c.to_storage_bytes().expect("encode m63c")),
+                    player_state: Some(profile_c.to_persisted()),
                 })
                 .expect("save m63c");
             storage.flush_and_shutdown().expect("shutdown m63c");
@@ -1736,7 +1736,7 @@ rotation = 1
         assert!(!dir.join("player.toml").exists());
         let reloaded_c_raw = WorldStorage::read_player_state(&dir).expect("reload m63c bytes");
         let reloaded_c =
-            PlayerProfile::from_storage_bytes(reloaded_c_raw.as_deref(), reg).expect("reload m63c");
+            PlayerProfile::from_persisted(reloaded_c_raw.as_ref(), reg).expect("reload m63c");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(reloaded_c, profile_c);
 

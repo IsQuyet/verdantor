@@ -12,8 +12,8 @@ use std::{
 };
 
 use storage::{
-    DEFAULT_WORLD_SEED, SaveCheckpoint, WorldHealth, WorldMeta, WorldStorage, create_world_dir,
-    inspect_world_storage, list_worlds,
+    DEFAULT_WORLD_SEED, PersistedPlayMode, PersistedPlayerState, SaveCheckpoint, WorldHealth,
+    WorldMeta, WorldStorage, create_world_dir, inspect_world_storage, list_worlds,
 };
 use voxel::{BlockId, ChunkCoord, ChunkData, ChunkIndex, VoxelSample};
 
@@ -216,13 +216,14 @@ fn corrupt_or_deleted_world_meta_recovers_from_intact_redb_preserving_terrain_an
     let nat = vec![(1, "core:grass".to_owned()), (2, "core:rock".to_owned())];
     let blk = vec![(1, "core:brick".to_owned())];
     let seed = 0x5EED_CAFE_1234_5678;
+    let initial_player = PersistedPlayerState::default();
     let world_dir = create_world_dir(
         saves_root.path(),
         "recover-world",
         seed,
         &nat,
         &blk,
-        Some(b"initial-player"),
+        Some(&initial_player),
     )
     .unwrap();
 
@@ -242,7 +243,10 @@ fn corrupt_or_deleted_world_meta_recovers_from_intact_redb_preserving_terrain_an
         block_palette: blk,
         ..WorldMeta::default()
     };
-    let expected_player = b"creative-inventory-payload".to_vec();
+    let expected_player = PersistedPlayerState {
+        play_mode: PersistedPlayMode::Creative,
+        ..PersistedPlayerState::default()
+    };
 
     {
         let storage = WorldStorage::open_existing(&world_dir).unwrap();
@@ -283,8 +287,8 @@ fn corrupt_or_deleted_world_meta_recovers_from_intact_redb_preserving_terrain_an
         assert_eq!(recovered.meta(), expected_meta);
         assert_eq!(WorldStorage::read_meta(&world_dir).unwrap(), expected_meta);
         assert_eq!(
-            recovered.load_player_state().unwrap().as_deref(),
-            Some(expected_player.as_slice())
+            recovered.load_player_state().unwrap().as_ref(),
+            Some(&expected_player)
         );
         let loaded = recovered
             .load_chunk(coord)
@@ -314,8 +318,8 @@ fn corrupt_or_deleted_world_meta_recovers_from_intact_redb_preserving_terrain_an
         assert_eq!(recovered.meta(), expected_meta);
         assert_eq!(WorldStorage::read_meta(&world_dir).unwrap(), expected_meta);
         assert_eq!(
-            recovered.load_player_state().unwrap().as_deref(),
-            Some(expected_player.as_slice())
+            recovered.load_player_state().unwrap().as_ref(),
+            Some(&expected_player)
         );
         let loaded = recovered
             .load_chunk(coord)

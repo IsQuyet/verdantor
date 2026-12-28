@@ -48,8 +48,23 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     crc32_update(0, bytes)
 }
 
-/// 将不透明玩家状态载荷封装为 `VDPR` 头 + 版本号 + CRC32 记录。
-pub(super) fn encode_player_record(payload: &[u8]) -> Vec<u8> {
+/// 将结构化玩家状态编码为 `VDPR` 头 + 版本号 + CRC32 + TOML 字节记录。
+pub(super) fn encode_player_record(state: &crate::PersistedPlayerState) -> io::Result<Vec<u8>> {
+    let payload = state.encode_toml()?;
+    Ok(wrap_player_record_bytes(&payload))
+}
+
+#[cfg(test)]
+pub(super) fn wrap_player_record_bytes(payload: &[u8]) -> Vec<u8> {
+    wrap_player_record_bytes_inner(payload)
+}
+
+#[cfg(not(test))]
+fn wrap_player_record_bytes(payload: &[u8]) -> Vec<u8> {
+    wrap_player_record_bytes_inner(payload)
+}
+
+fn wrap_player_record_bytes_inner(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PLAYER_RECORD_HEADER_SIZE + payload.len());
     out.extend_from_slice(PLAYER_RECORD_MAGIC);
     out.extend_from_slice(&PLAYER_FORMAT_VERSION.to_le_bytes());
@@ -63,8 +78,8 @@ pub(super) fn encode_player_record(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// 校验 `VDPR` 包头、版本号与 CRC32，返回内部不透明字节载荷引用。
-pub(super) fn decode_player_record(bytes: &[u8]) -> io::Result<&[u8]> {
+/// 校验 `VDPR` 包头、版本号与 CRC32，并解码校验结构化玩家状态模型。
+pub(super) fn decode_player_record(bytes: &[u8]) -> io::Result<crate::PersistedPlayerState> {
     if bytes.len() < PLAYER_RECORD_HEADER_SIZE || &bytes[0..4] != PLAYER_RECORD_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -90,7 +105,7 @@ pub(super) fn decode_player_record(bytes: &[u8]) -> io::Result<&[u8]> {
             "player_state record CRC32 mismatch",
         ));
     }
-    Ok(payload)
+    crate::PersistedPlayerState::decode_toml(payload)
 }
 
 #[inline]
@@ -153,10 +168,22 @@ mod tests {
     }
 
     #[test]
-    fn player_record_roundtrips_arbitrary_bytes_and_rejects_corruption() {
-        let raw = b"\x00\xFFhello\x01world";
-        let encoded = encode_player_record(raw);
-        assert_eq!(decode_player_record(&encoded).unwrap(), raw);
+    fn player_record_roundtrips_structured_state_and_rejects_corruption() {
+        let state = crate::PersistedPlayerState {
+            play_mode: crate::PersistedPlayMode::Creative,
+            next_instance_id: 2,
+            instances: vec![crate::PersistedItemInstance {
+                instance_id: 1,
+                item_id: "core:rock".to_owned(),
+                count: 5,
+                x: 1,
+                y: 2,
+                rotated: false,
+            }],
+            ..crate::PersistedPlayerState::default()
+        };
+        let encoded = encode_player_record(&state).unwrap();
+        assert_eq!(decode_player_record(&encoded).unwrap(), state);
 
         let mut bad_crc = encoded.clone();
         *bad_crc.last_mut().unwrap() ^= 0x01;
@@ -169,6 +196,12 @@ mod tests {
         bad_ver[4..8].copy_from_slice(&2_u32.to_le_bytes());
         assert_eq!(
             decode_player_record(&bad_ver).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let bad_toml = wrap_player_record_bytes(b"not valid player_state");
+        assert_eq!(
+            decode_player_record(&bad_toml).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }

@@ -6,6 +6,11 @@ use std::{
     },
 };
 
+use crate::{
+    PersistedDockEntry, PersistedDockState, PersistedDockTarget, PersistedItemInstance,
+    PersistedNaturalPlacementMode, PersistedPlacementContext, PersistedPlacementShape,
+    PersistedPlayMode, PersistedPlayerState, PersistedSculptContext, PersistedSculptMode,
+};
 use voxel::{ChunkCoord, ChunkIndex};
 
 use super::{
@@ -27,8 +32,64 @@ fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_er
     let mut meta = WorldMeta::with_seed(DEFAULT_WORLD_SEED);
     meta.player_pos = [14.5, 29.0, -3.25];
     meta.walk_mode = true;
-    let player1 = b"player_state_payload_v1".to_vec();
-    let player2 = b"\x00\x01binary_player_state_v2".to_vec();
+    let player1 = PersistedPlayerState {
+        play_mode: PersistedPlayMode::Survival,
+        next_instance_id: 2,
+        instances: vec![PersistedItemInstance {
+            instance_id: 1,
+            item_id: "core:rock".to_owned(),
+            count: 25,
+            x: 0,
+            y: 0,
+            rotated: false,
+        }],
+        ..PersistedPlayerState::default()
+    };
+    let player2 = PersistedPlayerState {
+        play_mode: PersistedPlayMode::Creative,
+        next_instance_id: 3,
+        instances: vec![
+            PersistedItemInstance {
+                instance_id: 1,
+                item_id: "core:brick".to_owned(),
+                count: 12,
+                x: 4,
+                y: 2,
+                rotated: true,
+            },
+            PersistedItemInstance {
+                instance_id: 2,
+                item_id: "core:terrain_shaper".to_owned(),
+                count: 1,
+                x: 1,
+                y: 1,
+                rotated: false,
+            },
+        ],
+        dock: PersistedDockState {
+            active_slot: 3,
+            entries: vec![PersistedDockEntry {
+                slot: 3,
+                target: PersistedDockTarget::Instance {
+                    instance_id: 2,
+                    item_id: "core:terrain_shaper".to_owned(),
+                },
+                context: PersistedPlacementContext {
+                    surface: content::MaterialForm::Natural,
+                    shape: PersistedPlacementShape::Sphere,
+                    size: 2,
+                    rotation: 1,
+                    natural_mode: PersistedNaturalPlacementMode::Adaptive,
+                },
+                sculpt: PersistedSculptContext {
+                    mode: PersistedSculptMode::Sharpen,
+                    radius: 2,
+                    strength: 2,
+                },
+            }],
+        },
+        ..PersistedPlayerState::default()
+    };
 
     let storage = WorldStorage::create_new(&dir.path, WorldMeta::with_seed(meta.seed)).unwrap();
     assert!(storage.load_player_state().unwrap().is_none());
@@ -68,6 +129,21 @@ fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_er
     assert!(storage.last_save_error().is_some());
     assert_eq!(storage.saved_chunk_count(), 0);
 
+    // 2b. 非法结构化玩家状态在事务开启前返回 InvalidInput 并记录 last_save_error，不进入 fatal_error。
+    let mut bad_player = player1.clone();
+    bad_player.inventory_width = 0;
+    let bad_player_err = storage
+        .save_checkpoint_blocking(SaveCheckpoint {
+            chunks: vec![(coord, Arc::clone(&edited))],
+            meta: meta.clone(),
+            player_state: Some(bad_player),
+        })
+        .expect_err("invalid player_state must fail before commit");
+    assert_eq!(bad_player_err.kind(), io::ErrorKind::InvalidInput);
+    assert!(!storage.is_fatal());
+    assert!(storage.last_save_error().is_some());
+    assert_eq!(storage.saved_chunk_count(), 0);
+
     // 3. 再次提交成功，自动清除 last_save_error 且同时原子落盘三表（不生成任何 .bak 文件）。
     let saved = storage
         .save_checkpoint_blocking(SaveCheckpoint {
@@ -97,8 +173,8 @@ fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_er
     let reopened = WorldStorage::open_existing(&dir.path).unwrap();
     assert_eq!(reopened.meta(), meta2);
     assert_eq!(
-        reopened.load_player_state().unwrap().as_deref(),
-        Some(player2.as_slice())
+        reopened.load_player_state().unwrap().as_ref(),
+        Some(&player2)
     );
     let loaded = reopened
         .load_chunk(coord)
@@ -114,10 +190,8 @@ fn checkpoint_atomically_persists_chunks_meta_and_player_and_clears_transient_er
     reopened.close().unwrap();
 
     assert_eq!(
-        WorldStorage::read_player_state(&dir.path)
-            .unwrap()
-            .as_deref(),
-        Some(player2.as_slice())
+        WorldStorage::read_player_state(&dir.path).unwrap().as_ref(),
+        Some(&player2)
     );
 }
 
@@ -132,7 +206,10 @@ fn sidecar_meta_failure_does_not_revert_committed_checkpoint_and_reopen_repairs_
     let mut updated_meta = initial_meta.clone();
     updated_meta.player_pos = [19.0, 33.5, -7.25];
     updated_meta.walk_mode = true;
-    let player = b"creative-profile-bytes".to_vec();
+    let player = PersistedPlayerState {
+        play_mode: PersistedPlayMode::Creative,
+        ..PersistedPlayerState::default()
+    };
 
     let storage = WorldStorage::create_new(&dir.path, initial_meta).unwrap();
     // 占位目录阻断旁侧 world.meta.tmp 写入，主库 commit() 仍必须返回成功且不退回坐标。
@@ -157,8 +234,8 @@ fn sidecar_meta_failure_does_not_revert_committed_checkpoint_and_reopen_repairs_
     assert_eq!(reopened.meta(), updated_meta);
     assert_eq!(WorldStorage::read_meta(&dir.path).unwrap(), updated_meta);
     assert_eq!(
-        reopened.load_player_state().unwrap().as_deref(),
-        Some(player.as_slice())
+        reopened.load_player_state().unwrap().as_ref(),
+        Some(&player)
     );
     assert_eq!(
         reopened.load_chunk(coord).unwrap().unwrap().get(idx).block,
@@ -374,7 +451,19 @@ fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
     let dir_other = TempWorldDir::new("reopen_swap_other");
     let mut other_meta = meta.clone();
     other_meta.player_pos = [99.0, 40.0, -55.0];
-    let other_player = b"other-world-player".to_vec();
+    let other_player = PersistedPlayerState {
+        play_mode: PersistedPlayMode::Creative,
+        next_instance_id: 2,
+        instances: vec![PersistedItemInstance {
+            instance_id: 1,
+            item_id: "core:soil".to_owned(),
+            count: 9,
+            x: 2,
+            y: 3,
+            rotated: false,
+        }],
+        ..PersistedPlayerState::default()
+    };
     {
         let other = WorldStorage::create_new(&dir_other.path, meta.clone()).unwrap();
         other
@@ -430,7 +519,19 @@ fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
         .save_checkpoint_blocking(SaveCheckpoint {
             chunks: vec![(coord_b, Arc::clone(&chunk_brick))],
             meta: poisoned_meta,
-            player_state: Some(b"poisoned".to_vec()),
+            player_state: Some(PersistedPlayerState {
+                play_mode: PersistedPlayMode::Creative,
+                next_instance_id: 2,
+                instances: vec![PersistedItemInstance {
+                    instance_id: 1,
+                    item_id: "core:sand".to_owned(),
+                    count: 1,
+                    x: 0,
+                    y: 0,
+                    rotated: false,
+                }],
+                ..PersistedPlayerState::default()
+            }),
         })
         .expect_err("swapped world_instance_id must be rejected on reopen write");
     assert_eq!(swap_write_err.kind(), io::ErrorKind::InvalidData);
@@ -445,8 +546,8 @@ fn reopen_rejects_swapped_world_with_same_seed_and_different_instance_id() {
     let verify_other = WorldStorage::open_existing(&dir_main.path).unwrap();
     assert_eq!(verify_other.meta(), other_meta);
     assert_eq!(
-        verify_other.load_player_state().unwrap().as_deref(),
-        Some(other_player.as_slice())
+        verify_other.load_player_state().unwrap().as_ref(),
+        Some(&other_player)
     );
     assert!(verify_other.load_chunk(coord_b).unwrap().is_none());
     assert_eq!(
@@ -610,4 +711,60 @@ fn cold_saved_chunk_reopen_io_error_latches_fatal_and_preserves_history() {
     );
     assert!(reopened.load_chunk(coord_b).unwrap().is_none());
     reopened.close().unwrap();
+}
+
+#[test]
+fn open_existing_and_inspect_reject_corrupt_structured_player_state_record() {
+    use redb::Database;
+
+    use super::super::{
+        codec::wrap_player_record_bytes,
+        inspect::inspect_world_storage,
+        redb_io::{PLAYER_STATE_KEY, PLAYER_STATE_TABLE},
+    };
+
+    let dir = TempWorldDir::new("corrupt_player_state_record");
+    let storage =
+        WorldStorage::create_new(&dir.path, WorldMeta::with_seed(DEFAULT_WORLD_SEED)).unwrap();
+    storage.close().unwrap();
+
+    // 有效 VDPR 头与 CRC32，但内部 TOML 结构非法（未知字段）。
+    let bad_record = wrap_player_record_bytes(
+        br#"play_mode = "survival"
+inventory_width = 10
+inventory_height = 8
+next_instance_id = 1
+instances = []
+unknown_extra = 123
+[dock]
+active_slot = 0
+entries = []
+"#,
+    );
+    {
+        let db = Database::open(dir.path.join(REDB_FILE)).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(PLAYER_STATE_TABLE).unwrap();
+            table
+                .insert(PLAYER_STATE_KEY, bad_record.as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let inspection = inspect_world_storage(&dir.path).unwrap();
+    assert!(!inspection.valid_player_state);
+    assert!(
+        inspection
+            .anomalies
+            .iter()
+            .any(|a| a.contains("corrupt db player_state record"))
+    );
+
+    let err = WorldStorage::open_existing(&dir.path)
+        .err()
+        .expect("open_existing must reject structurally invalid player_state");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(WorldStorage::is_confirmed_db_fault_error(&err));
 }
