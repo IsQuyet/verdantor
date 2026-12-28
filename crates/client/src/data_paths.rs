@@ -1,6 +1,6 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +70,25 @@ impl LocalDataPaths {
     #[must_use]
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join(LOGS_SUBDIR)
+    }
+
+    /// 获取数据根目录的进程级排他锁；文件句柄存活期间锁由操作系统持有。
+    pub fn lock_instance(&self) -> Result<File, String> {
+        let lock_path = self.root.join(".instance.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| format!("无法打开客户端实例锁文件: {err}"))?;
+        file.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => {
+                "此数据目录已被另一个 Verdantor 客户端使用；请使用独立的 --data-dir 启动第二个客户端".to_owned()
+            }
+            std::fs::TryLockError::Error(err) => format!("无法取得客户端实例锁: {err}"),
+        })?;
+        Ok(file)
     }
 
     #[cfg_attr(
@@ -262,6 +281,63 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn instance_lock_excludes_same_root_allows_other_roots_and_releases_after_process_exit() {
+        const CHILD_ROOT_ENV: &str = "VERDANTOR_TEST_INSTANCE_LOCK_CHILD_ROOT";
+        if let Some(root) = env::var_os(CHILD_ROOT_ENV) {
+            let paths = LocalDataPaths::from_root(PathBuf::from(root));
+            let _lock = paths
+                .lock_instance()
+                .expect("child must acquire instance lock");
+            // 模拟进程异常退出：不运行析构，验证锁由内核随进程关闭而释放。
+            std::process::exit(0);
+        }
+
+        let temp = TempDir::new("instance_lock");
+        let first_root = temp.0.join("first");
+        let second_root = temp.0.join("second");
+        fs::create_dir_all(&first_root).expect("create first root");
+        fs::create_dir_all(&second_root).expect("create second root");
+        let first_paths = LocalDataPaths::from_root(first_root.clone());
+        let second_paths = LocalDataPaths::from_root(second_root);
+
+        let first_lock = first_paths
+            .lock_instance()
+            .expect("first instance locks root");
+        let error = first_paths
+            .lock_instance()
+            .expect_err("second instance must be rejected");
+        assert!(error.contains("--data-dir"), "unexpected error: {error}");
+        let other_lock = second_paths
+            .lock_instance()
+            .expect("independent data root may be locked");
+        drop(other_lock);
+
+        let lock_path = first_root.join(".instance.lock");
+        assert!(lock_path.exists(), "lock file may remain after unlock");
+        drop(first_lock);
+        let reopened = first_paths
+            .lock_instance()
+            .expect("kernel releases lock even when file remains");
+        drop(reopened);
+
+        let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg(format!(
+                "{}::instance_lock_excludes_same_root_allows_other_roots_and_releases_after_process_exit",
+                module_path!()
+            ))
+            .arg("--nocapture")
+            .env(CHILD_ROOT_ENV, &first_root)
+            .status()
+            .expect("launch isolated lock-holder child");
+        assert!(child.success(), "lock-holder child failed: {child}");
+        let after_process_exit = first_paths
+            .lock_instance()
+            .expect("kernel releases lock after process exits without destructors");
+        drop(after_process_exit);
     }
 
     #[test]

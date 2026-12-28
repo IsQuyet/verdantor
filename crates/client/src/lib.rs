@@ -407,6 +407,13 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let _instance_lock = match data_paths.lock_instance() {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     install_panic_diagnostic_hook(Some(&data_paths));
 
     let mut startup_warnings = Vec::new();
