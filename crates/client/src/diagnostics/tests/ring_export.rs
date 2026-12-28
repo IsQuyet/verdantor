@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
 
 use super::super::*;
 use super::harness::{
@@ -348,37 +347,38 @@ fn diagnostic_snapshot_serializes_clean_toml_and_writes_to_disk() {
 fn f10_exports_toml_and_ring_csv_with_three_tier_timings_and_400ms_spike() {
     let dir = TempDiagDir::new("ring_f10_test");
     let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
-    let busy_work = Arc::new(AtomicBool::new(false));
-    let busy_flag = Arc::clone(&busy_work);
 
-    let mut app = build_plugin_diag_app(Some(dir.path()), Arc::clone(&telemetry), false, None);
-    app.add_systems(
-        Update,
-        (move || {
-            if busy_flag.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        })
-        .before(sample_frame_diagnostics),
+    let mut app = build_minimal_diag_app(
+        dir.path(),
+        WorldSyncState::new(false),
+        Arc::clone(&telemetry),
     );
+    app.init_resource::<MainCpuFrameTimer>();
+
+    let mut clock_ns = 10_000_000_u64;
+    let step_explicit =
+        |app: &mut App, clock_ns: &mut u64, interval_ns: u64, main_cpu_ns: u64, real_ms: u64| {
+            app.world_mut()
+                .resource_mut::<MainCpuFrameTimer>()
+                .begin_frame_at_ns(*clock_ns, 0);
+            advance_real_and_virtual(app, real_ms, real_ms);
+            app.world_mut()
+                .resource_mut::<MainCpuFrameTimer>()
+                .end_frame_at_ns(*clock_ns + main_cpu_ns, 0);
+            *clock_ns += interval_ns;
+        };
 
     // 1. 预热阶段（Frame 1 先建立基线跳过，随后 61 帧入环）：未收到 RenderApp 与 GPU 批次时，
     //    render_cpu_ms 与 gpu_pass_ms 均应保留 None（CSV 为空单元格）。
     for _ in 0..=(SPIKE_WARMUP_FRAMES + 1) {
-        advance_real_and_virtual(&mut app, 6, 6);
+        step_explicit(&mut app, &mut clock_ns, 6_000_000, 1_000_000, 6);
     }
 
-    // 在尖刺帧打开真实工作负载以验证 First -> Last 实际测得正值 main_cpu_ms。
-    busy_work.store(true, Ordering::Relaxed);
-    advance_real_and_virtual(&mut app, 6, 6);
+    // 尖刺帧注入确定性 2.5ms 主线程耗时，并拉长至下一帧的单调时钟间隔为 400ms
+    // （同时故意让 Time<Real> 仅推进 6ms 以模拟 Bevy TimeSender 2-slot FIFO 滞后），
+    // 验证 400ms 尖刺与 2.5ms main_cpu_ms 仍严格绑定在 seq_spike 上。
+    step_explicit(&mut app, &mut clock_ns, 400_000_000, 2_500_000, 6);
     let seq_spike = app.world().resource::<MainCpuFrameTimer>().current_seq();
-    busy_work.store(false, Ordering::Relaxed);
-
-    // 模拟主线程 400ms 真实主循环间隔卡顿（同时故意让 Time<Real> 仅推进 6ms 以模拟 Bevy TimeSender 2-slot FIFO 滞后），
-    // 验证 400ms 尖刺仍严格绑定在 seq_spike 上而不是错位到 seq_spike + 1！
-    app.world_mut()
-        .resource_mut::<MainCpuFrameTimer>()
-        .rewind_prev_first(Duration::from_millis(400));
 
     // 在尖刺汇报帧到达一批硬件 GPU Pass 时间戳（携带 seq_spike 的 lo/hi 帧序号标签；gpu-timing 下按帧精确回填，默认构建保持零开销跳过）。
     let mut store = DiagnosticsStore::default();
@@ -395,7 +395,7 @@ fn f10_exports_toml_and_ring_csv_with_three_tier_timings_and_400ms_spike() {
     add_gpu_seq_tags(&mut store, now, seq_spike);
     app.insert_resource(store);
 
-    advance_real_and_virtual(&mut app, 6, 6);
+    step_explicit(&mut app, &mut clock_ns, 6_000_000, 1_000_000, 6);
     let seq_post = app
         .world()
         .resource::<MainCpuFrameTimer>()
@@ -412,7 +412,7 @@ fn f10_exports_toml_and_ring_csv_with_three_tier_timings_and_400ms_spike() {
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(KeyCode::F10);
-    advance_real_and_virtual(&mut app, 7, 7);
+    step_explicit(&mut app, &mut clock_ns, 7_000_000, 1_000_000, 7);
 
     let diag = app.world().resource::<FrameDiagnostics>();
     assert_eq!(diag.total_spikes(), 1);

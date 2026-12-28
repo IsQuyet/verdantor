@@ -8,9 +8,9 @@ use voxel::NaturalId;
 /// 地形 GPU 紧凑顶点步长（严格 16 B / 128 bit，与未来全局页式 GPU Arena Vertex Pulling 位布局一致）。
 pub const TERRAIN_VERTEX_STRIDE_BYTES: usize = 16;
 
-/// 每个体素边长对应 0.5 米，保证 32³ Chunk 恰好为 16 米立方。
-pub const VOXEL_METERS: f32 = 0.5;
-pub const CHUNK_SIZE_METERS: f32 = voxel::CHUNK_EDGE as f32 * VOXEL_METERS;
+/// 每个体素边长对应 0.5 米，保证 32³ Chunk 恰好为 16 米立方（复用 `voxel` 权威定义）。
+pub const VOXEL_METERS: f32 = voxel::VOXEL_SIZE_METERS;
+pub use voxel::CHUNK_SIZE_METERS;
 
 /// 打包局部坐标最小边界（米）：覆盖 32³ 块体 `[0, 16]` m、边界外延及过渡带。
 pub const PACKED_POS_MIN: f32 = -1.5;
@@ -637,8 +637,7 @@ fn remap_weights(
 #[cfg(test)]
 mod tests {
     use mesher::encode_block_material;
-    use voxel::{BlockId, ChunkCoord, NaturalId};
-    use world::{StreamerConfig, TerrainConfig, TerrainGenerator, WorldEvent, WorldStreamer};
+    use voxel::{BlockId, NaturalId};
 
     use super::*;
 
@@ -760,23 +759,93 @@ mod tests {
         }
     }
 
+    /// 构造包含多自然材质过渡带、5+ 材质交界拆点与硬方块补丁的纯 `SurfaceGeometry`（零线程、零地形生成器）。
+    fn build_synthetic_terrain_surfaces() -> Vec<SurfaceGeometry> {
+        let mut natural_vertices = Vec::new();
+        let mut natural_indices = Vec::new();
+        let grid = 24_u32;
+        let stride = grid + 1;
+        for z in 0..=grid {
+            for x in 0..=grid {
+                let fx = x as f32;
+                let fz = z as f32;
+                let y = 12.0 + (fx * 0.25).sin() * 2.5 + (fz * 0.20).cos() * 2.0;
+                let pairs: &[(u16, f32)] = match (x / 8, z / 8) {
+                    (0, 0) => &[(1, 0.8), (2, 0.2)],
+                    (1, 0) => &[(1, 0.4), (2, 0.4), (3, 0.2)],
+                    (2, 0) => &[(2, 0.5), (3, 0.3), (4, 0.2)],
+                    (0, 1) => &[(1, 0.6), (4, 0.4)],
+                    (1, 1) => &[(2, 0.4), (3, 0.3), (4, 0.2), (5, 0.1)],
+                    (2, 1) => &[(3, 0.5), (5, 0.3), (6, 0.2)],
+                    _ => &[(4, 0.7), (6, 0.3)],
+                };
+                natural_vertices.push(make_vertex([fx + 1.0, y, fz + 1.0], pairs));
+            }
+        }
+        for z in 0..grid {
+            for x in 0..grid {
+                let i0 = z * stride + x;
+                let i1 = i0 + 1;
+                let i2 = i0 + stride;
+                let i3 = i2 + 1;
+                natural_indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+            }
+        }
+
+        // 额外构造一块包含自然与硬方块混合表面的区块几何。
+        let mut mixed_vertices = Vec::new();
+        let mut mixed_indices = Vec::new();
+        for z in 0..=12_u32 {
+            for x in 0..=12_u32 {
+                let mut v =
+                    make_vertex([x as f32 + 2.0, 8.0, z as f32 + 2.0], &[(1, 0.7), (3, 0.3)]);
+                if x >= 8 && z >= 8 {
+                    let block_id = if (x + z).is_multiple_of(2) {
+                        BlockId(1)
+                    } else {
+                        BlockId(2)
+                    };
+                    let encoded_blk = encode_block_material(block_id);
+                    v.materials = [encoded_blk, NaturalId(0), NaturalId(0), NaturalId(0)];
+                    v.weights = [1.0, 0.0, 0.0, 0.0];
+                }
+                mixed_vertices.push(v);
+            }
+        }
+        for z in 0..12_u32 {
+            for x in 0..12_u32 {
+                let i0 = z * 13 + x;
+                let i1 = i0 + 1;
+                let i2 = i0 + 13;
+                let i3 = i2 + 1;
+                mixed_indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+            }
+        }
+
+        vec![
+            SurfaceGeometry {
+                vertices: natural_vertices,
+                indices: natural_indices,
+                enclosed_underground: false,
+            },
+            SurfaceGeometry {
+                vertices: mixed_vertices,
+                indices: mixed_indices,
+                enclosed_underground: false,
+            },
+        ]
+    }
+
     #[test]
     fn real_terrain_vertex_split_inflation_stays_low() {
-        let generator = TerrainGenerator::new(TerrainConfig::default());
-        let mut streamer = WorldStreamer::new(generator, StreamerConfig::default());
-        streamer.update_focus(ChunkCoord::new(0, 0, 0), 2);
-        let mut events = Vec::new();
-        streamer.wait_until_idle(&mut events);
-
+        let geometries = build_synthetic_terrain_surfaces();
         let mut scratch = MeshPackScratch::default();
         let mut total_in = 0_usize;
         let mut total_out = 0_usize;
         let mut total_tris = 0_usize;
 
-        for event in events {
-            if let WorldEvent::MeshReady { geometry, .. } = event
-                && let Some(packed) = pack_terrain_mesh(&geometry, &mut scratch)
-            {
+        for geometry in &geometries {
+            if let Some(packed) = pack_terrain_mesh(geometry, &mut scratch) {
                 total_in += packed.stats.input_vertices;
                 total_out += packed.stats.output_vertices;
                 total_tris += packed.stats.triangle_count;

@@ -392,6 +392,7 @@ pub struct MegaPoolAllocator {
     pub free_ops: u64,
     pub pools_created_total: u64,
     pub pools_reclaimed_total: u64,
+    active_pools: u32,
 }
 
 impl MegaPoolAllocator {
@@ -415,6 +416,7 @@ impl MegaPoolAllocator {
             free_ops: 0,
             pools_created_total: 0,
             pools_reclaimed_total: 0,
+            active_pools: 0,
         }
     }
 
@@ -435,8 +437,8 @@ impl MegaPoolAllocator {
 
     #[inline]
     #[must_use]
-    pub fn active_pool_count(&self) -> usize {
-        self.pools.iter().filter(|p| p.is_some()).count()
+    pub const fn active_pool_count(&self) -> usize {
+        self.active_pools as usize
     }
 
     /// 跨硬件更新单池安全上限（仅影响后续新建的物理池）。
@@ -510,6 +512,7 @@ impl MegaPoolAllocator {
             }
         };
         self.pools[pool_id as usize] = Some(PoolMeta::new(pool_id, capacity));
+        self.active_pools += 1;
         self.total_capacity_bytes += capacity;
         self.peak_capacity_bytes = self.peak_capacity_bytes.max(self.total_capacity_bytes);
         self.pools_created_total += 1;
@@ -537,6 +540,7 @@ impl MegaPoolAllocator {
                 .expect("pool was just checked Some")
                 .capacity;
             self.total_capacity_bytes -= cap;
+            self.active_pools -= 1;
             self.pools_reclaimed_total += 1;
             self.retired_pools.push(slice.pool_id);
         }
@@ -574,6 +578,7 @@ impl MegaPoolAllocator {
         self.created_pools.clear();
         self.total_allocated_bytes = 0;
         self.total_capacity_bytes = 0;
+        self.active_pools = 0;
     }
 
     /// 检查给定池是否仍有未消费的延迟释放引用。
@@ -588,39 +593,51 @@ impl MegaPoolAllocator {
         )
     }
 
+    /// 返回 O(1) 实时池容量与计数快照（零遍历，安全用于热路径 [`TerrainArenaBridge::refresh_stats`]）。
+    #[inline]
     #[must_use]
     pub fn pool_stats(&self) -> PoolAllocatorStats {
-        let mut active_pools = 0_u32;
-        let mut free_fragments = 0_u32;
-        let mut largest_free_bytes = 0_u64;
-        for pool in self.pools.iter().flatten() {
-            active_pools += 1;
-            free_fragments += pool.free_by_offset.len() as u32;
-            largest_free_bytes = largest_free_bytes.max(pool.largest_free_block());
-        }
         PoolAllocatorStats {
-            active_pools,
+            active_pools: self.active_pools,
             allocated_bytes: self.total_allocated_bytes,
             capacity_bytes: self.total_capacity_bytes,
             peak_capacity_bytes: self.peak_capacity_bytes,
-            free_fragments,
-            largest_free_bytes,
             pending_free_count: self.pending_frees.len() as u32,
             pools_created_total: self.pools_created_total,
             pools_reclaimed_total: self.pools_reclaimed_total,
         }
     }
+
+    /// 按需扫描全部物理池空闲表计算碎片数与最大连续空闲块（仅用于显式诊断或单测，禁止热路径调用）。
+    #[must_use]
+    pub fn compute_fragmentation_stats(&self) -> PoolFragmentationStats {
+        let mut free_fragments = 0_u32;
+        let mut largest_free_bytes = 0_u64;
+        for pool in self.pools.iter().flatten() {
+            free_fragments += pool.free_by_offset.len() as u32;
+            largest_free_bytes = largest_free_bytes.max(pool.largest_free_block());
+        }
+        PoolFragmentationStats {
+            free_fragments,
+            largest_free_bytes,
+        }
+    }
 }
 
-/// 单类型（顶点/索引）物理池实时状态快照。
+/// 单类型（顶点/索引）物理池的按需空闲碎片诊断结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolFragmentationStats {
+    pub free_fragments: u32,
+    pub largest_free_bytes: u64,
+}
+
+/// 单类型（顶点/索引）物理池 O(1) 实时状态快照。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolAllocatorStats {
     pub active_pools: u32,
     pub allocated_bytes: u64,
     pub capacity_bytes: u64,
     pub peak_capacity_bytes: u64,
-    pub free_fragments: u32,
-    pub largest_free_bytes: u64,
     pub pending_free_count: u32,
     pub pools_created_total: u64,
     pub pools_reclaimed_total: u64,
@@ -1475,8 +1492,12 @@ mod tests {
         alloc.free_immediate(a);
         alloc.free_immediate(b);
         let stats = alloc.pool_stats();
-        assert_eq!(stats.free_fragments, 1);
-        assert_eq!(stats.largest_free_bytes, 64);
+        assert_eq!(stats.active_pools, 1);
+        assert_eq!(stats.allocated_bytes, 64);
+        assert_eq!(stats.capacity_bytes, 128);
+        let frag = alloc.compute_fragmentation_stats();
+        assert_eq!(frag.free_fragments, 1);
+        assert_eq!(frag.largest_free_bytes, 64);
 
         // Best-Fit 应原地复用合并后的 64 B，不新建第二池。
         let reused = alloc.allocate(64);

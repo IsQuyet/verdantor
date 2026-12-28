@@ -13,11 +13,14 @@ use crate::world_sync::SharedRenderTelemetry;
 /// 主循环单帧 CPU 耗时与单调帧序号计时器（`First -> Last`）。
 ///
 /// 供 `world_sync` 渲染提取、`diagnostics` 自动冻结/环形缓冲与基准测试共用。
+/// 核心状态推进通过显式单调纳秒时间戳方法（[`Self::begin_frame_at_ns`]、
+/// [`Self::mark_update_end_at_ns`]、[`Self::end_frame_at_ns`]）驱动；生产系统仅负责读取
+/// `Instant::now()` 转为单调纳秒喂入，测试可直接注入确定性纳秒值。
 #[derive(Resource)]
 pub struct MainCpuFrameTimer {
     clock_epoch: Instant,
-    frame_start: Option<Instant>,
-    update_end: Option<Instant>,
+    frame_start_ns: Option<u64>,
+    update_end_ns: Option<u64>,
     prev_first_ns: Option<u64>,
     last_interval_ms: Option<f32>,
     last_completed_mono_ms: f64,
@@ -28,6 +31,8 @@ pub struct MainCpuFrameTimer {
     last_completed_post_update_ms: Option<f32>,
     last_main_end_telemetry_ns: u64,
     last_first_next_telemetry_ns: u64,
+    // 仅保留供范围外既有测试夹具（diagnostics/tests/harness.rs 与 bench/tests/telemetry_and_gpu.rs）编译兼容；
+    // 新测试应直接调用 begin_frame_at_ns / end_frame_at_ns 注入确定性单调时间戳。
     #[cfg(any(test, feature = "test-support"))]
     test_clock_offset_ns: u64,
 }
@@ -36,8 +41,8 @@ impl Default for MainCpuFrameTimer {
     fn default() -> Self {
         Self {
             clock_epoch: Instant::now(),
-            frame_start: None,
-            update_end: None,
+            frame_start_ns: None,
+            update_end_ns: None,
             prev_first_ns: None,
             last_interval_ms: None,
             last_completed_mono_ms: 0.0,
@@ -55,9 +60,13 @@ impl Default for MainCpuFrameTimer {
 }
 
 impl MainCpuFrameTimer {
+    /// 将当前墙钟读取为相对本计时器起点的单调纳秒时间戳。
     #[inline]
-    fn monotonic_ns_from(&self, now: Instant) -> u64 {
-        let base = now.duration_since(self.clock_epoch).as_nanos() as u64;
+    #[must_use]
+    pub fn monotonic_now_ns(&self) -> u64 {
+        let base = Instant::now()
+            .saturating_duration_since(self.clock_epoch)
+            .as_nanos() as u64;
         #[cfg(any(test, feature = "test-support"))]
         {
             base.saturating_add(self.test_clock_offset_ns)
@@ -65,6 +74,44 @@ impl MainCpuFrameTimer {
         #[cfg(not(any(test, feature = "test-support")))]
         {
             base
+        }
+    }
+
+    /// 使用显式单调纳秒时间戳标记主循环帧起点、计算帧间隔并递增单调帧序号。
+    pub fn begin_frame_at_ns(&mut self, now_ns: u64, telemetry_ns: u64) {
+        self.last_interval_ms = self
+            .prev_first_ns
+            .map(|prev| (now_ns.saturating_sub(prev) as f64 / 1_000_000.0) as f32);
+        self.prev_first_ns = Some(now_ns);
+        self.last_completed_mono_ms = now_ns as f64 / 1_000_000.0;
+        self.last_first_next_telemetry_ns = telemetry_ns;
+        self.frame_start_ns = Some(now_ns);
+        self.update_end_ns = None;
+        self.current_seq = self.current_seq.wrapping_add(1).max(1);
+    }
+
+    /// 使用显式单调纳秒时间戳记录 `Update` 阶段尾部时间点。
+    #[inline]
+    pub fn mark_update_end_at_ns(&mut self, now_ns: u64) {
+        self.update_end_ns = Some(now_ns);
+    }
+
+    /// 使用显式单调纳秒时间戳收口本帧主世界 CPU 耗时与可选 `Update`/`PostUpdate` 分段耗时。
+    pub fn end_frame_at_ns(&mut self, now_ns: u64, telemetry_ns: u64) {
+        if let Some(start_ns) = self.frame_start_ns.take() {
+            let total_ms = (now_ns.saturating_sub(start_ns) as f64 / 1_000_000.0) as f32;
+            let (update_ms, post_update_ms) = match self.update_end_ns.take() {
+                Some(upd_ns) => (
+                    Some((upd_ns.saturating_sub(start_ns) as f64 / 1_000_000.0) as f32),
+                    Some((now_ns.saturating_sub(upd_ns) as f64 / 1_000_000.0) as f32),
+                ),
+                None => (None, None),
+            };
+            self.last_completed_ms = total_ms;
+            self.last_completed_update_ms = update_ms;
+            self.last_completed_post_update_ms = post_update_ms;
+            self.last_main_end_telemetry_ns = telemetry_ns;
+            self.last_completed_seq = Some(self.current_seq);
         }
     }
 
@@ -137,26 +184,19 @@ pub fn mark_main_cpu_start(
     mut timer: ResMut<MainCpuFrameTimer>,
     telemetry: Option<Res<SharedRenderTelemetry>>,
 ) {
-    let now = Instant::now();
-    let now_ns = timer.monotonic_ns_from(now);
-    timer.last_interval_ms = timer
-        .prev_first_ns
-        .map(|prev| (now_ns.saturating_sub(prev) as f64 / 1_000_000.0) as f32);
-    timer.prev_first_ns = Some(now_ns);
-    timer.last_completed_mono_ms = now_ns as f64 / 1_000_000.0;
-    timer.last_first_next_telemetry_ns = telemetry
+    let now_ns = timer.monotonic_now_ns();
+    let telemetry_ns = telemetry
         .as_deref()
         .filter(|t| t.0.detailed_profiling_active())
         .map_or(0, |t| t.0.elapsed_ns());
-    timer.frame_start = Some(now);
-    timer.update_end = None;
-    timer.current_seq = timer.current_seq.wrapping_add(1).max(1);
+    timer.begin_frame_at_ns(now_ns, telemetry_ns);
 }
 
 /// 仅在基准/精细剖析启用时挂载，用于在 `Update` 尾部记录分段时间戳。
 pub fn mark_main_update_end(timer: Option<ResMut<MainCpuFrameTimer>>) {
     if let Some(mut timer) = timer {
-        timer.update_end = Some(Instant::now());
+        let now_ns = timer.monotonic_now_ns();
+        timer.mark_update_end_at_ns(now_ns);
     }
 }
 
@@ -165,25 +205,12 @@ pub fn record_main_cpu_end(
     mut timer: ResMut<MainCpuFrameTimer>,
     telemetry: Option<Res<SharedRenderTelemetry>>,
 ) {
-    if let Some(start) = timer.frame_start.take() {
-        let end = Instant::now();
-        let total_ms = (end.saturating_duration_since(start).as_secs_f64() * 1000.0) as f32;
-        let (update_ms, post_update_ms) = match timer.update_end.take() {
-            Some(upd) => (
-                Some((upd.saturating_duration_since(start).as_secs_f64() * 1000.0) as f32),
-                Some((end.saturating_duration_since(upd).as_secs_f64() * 1000.0) as f32),
-            ),
-            None => (None, None),
-        };
-        timer.last_completed_ms = total_ms;
-        timer.last_completed_update_ms = update_ms;
-        timer.last_completed_post_update_ms = post_update_ms;
-        timer.last_main_end_telemetry_ns = telemetry
-            .as_deref()
-            .filter(|t| t.0.detailed_profiling_active())
-            .map_or(0, |t| t.0.elapsed_ns());
-        timer.last_completed_seq = Some(timer.current_seq);
-    }
+    let now_ns = timer.monotonic_now_ns();
+    let telemetry_ns = telemetry
+        .as_deref()
+        .filter(|t| t.0.detailed_profiling_active())
+        .map_or(0, |t| t.0.elapsed_ns());
+    timer.end_frame_at_ns(now_ns, telemetry_ns);
 }
 
 #[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
@@ -640,4 +667,44 @@ pub fn collect_fresh_gpu_pass_samples(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_monotonic_timestamps_drive_frame_intervals_and_sub_timings() {
+        let mut timer = MainCpuFrameTimer::default();
+        assert_eq!(timer.current_seq(), 0);
+        assert_eq!(timer.last_completed_seq(), None);
+        assert_eq!(timer.last_interval_ms(), None);
+
+        // 第 1 帧：t = 10ms 起跑，Update 结束于 12.5ms，Last 结束于 14.0ms。
+        timer.begin_frame_at_ns(10_000_000, 100);
+        assert_eq!(timer.current_seq(), 1);
+        assert_eq!(timer.last_interval_ms(), None);
+        assert!((timer.last_completed_mono_ms() - 10.0).abs() < 1e-6);
+        assert_eq!(timer.last_first_next_telemetry_ns(), 100);
+
+        timer.mark_update_end_at_ns(12_500_000);
+        timer.end_frame_at_ns(14_000_000, 200);
+        assert_eq!(timer.last_completed_seq(), Some(1));
+        assert!((timer.last_completed_ms() - 4.0).abs() < 1e-5);
+        assert!((timer.last_completed_update_ms().unwrap() - 2.5).abs() < 1e-5);
+        assert!((timer.last_completed_post_update_ms().unwrap() - 1.5).abs() < 1e-5);
+        assert_eq!(timer.last_main_end_telemetry_ns(), 200);
+
+        // 第 2 帧：隔 594ms 启动（t = 604ms），精确量度 First[1] -> First[2] = 594ms。
+        timer.begin_frame_at_ns(604_000_000, 300);
+        assert_eq!(timer.current_seq(), 2);
+        assert!((timer.last_interval_ms().unwrap() - 594.0).abs() < 1e-4);
+        assert!((timer.last_completed_mono_ms() - 604.0).abs() < 1e-6);
+        // 第 2 帧未调用 mark_update_end_at_ns 时分段耗时必须为 None，不沿用上一帧旧值。
+        timer.end_frame_at_ns(606_250_000, 400);
+        assert_eq!(timer.last_completed_seq(), Some(2));
+        assert!((timer.last_completed_ms() - 2.25).abs() < 1e-5);
+        assert_eq!(timer.last_completed_update_ms(), None);
+        assert_eq!(timer.last_completed_post_update_ms(), None);
+    }
 }
