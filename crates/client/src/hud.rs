@@ -5,9 +5,8 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::FontSize;
 
-use world::{
-    DockSlotStatus, LOD_LEVEL_COUNT, MaterialForm, NaturalPlacementMode, PlacementShape, SculptMode,
-};
+use simulation::{DockSlotStatus, NaturalPlacementMode, PlacementShape, SculptMode};
+use world::{LOD_LEVEL_COUNT, MaterialForm};
 
 use crate::diagnostics::{DebugViewMode, FrameDiagnostics, SPARKLINE_BARS};
 use crate::editing::EditState;

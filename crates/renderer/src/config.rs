@@ -2,9 +2,9 @@ use std::borrow::Cow;
 
 use bevy::app::{TaskPoolOptions, TaskPoolThreadAssignmentPolicy};
 use bevy::render::view::Msaa;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use storage::parse_seed_input;
-use world::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use world::{LodQuality, ThreadBudget, toml};
+use world::{LodQuality, ThreadBudget};
 
 pub const MIN_WINDOW_WIDTH: u32 = 320;
 pub const MAX_WINDOW_WIDTH: u32 = 7680;
@@ -22,7 +22,7 @@ pub const MAX_MAX_FPS: u32 = 1000;
 /// 交互模式默认 `Auto`（自明亮上午 `phase = 0.34` 平滑推进 12 分钟完整昼夜循环）；
 /// 独立基准二进制固定锁定 `Day`（正午 `phase = 0.50`）以保证帧率与画质 100% 可复现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(crate = "world::serde", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum TimeMode {
     #[default]
     Auto,
@@ -188,7 +188,6 @@ pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
 
 /// 3D 抗锯齿模式（`Off` / `SMAA High` / `TAA + RCAS (0.6)` / `MSAA 2x` / `MSAA 4x`，默认 `SMAA High`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-#[serde(crate = "world::serde")]
 pub enum AntiAliasing {
     #[serde(rename = "off")]
     Off,

@@ -13,11 +13,12 @@ use voxel::{
 };
 use worldgen::TerrainGenerator;
 
-use storage::{CheckpointResult, SaveCheckpoint, StorageStats, WorldMeta, WorldStorage};
+use storage::{
+    CheckpointResult, PersistedPlayerState, SaveCheckpoint, StorageStats, WorldMeta, WorldStorage,
+};
 
 use super::lighting_state::SkyOcclusionContext;
 use crate::{
-    inventory::PlayerProfile,
     lighting::ChunkLightSummary,
     lod_overlay::{LodOverlay, LodOverlayJob},
 };
@@ -291,7 +292,7 @@ impl VoxelResidency {
     pub(super) fn try_submit_checkpoint(
         &mut self,
         meta: WorldMeta,
-        player: Option<&PlayerProfile>,
+        player: Option<&PersistedPlayerState>,
     ) -> bool {
         let Some(storage) = self.storage.as_ref().map(Arc::clone) else {
             return false;
@@ -302,7 +303,7 @@ impl VoxelResidency {
         {
             return false;
         }
-        let player_state = player.map(PlayerProfile::to_persisted);
+        let player_state = player.cloned();
         let chunks = self.collect_dirty_payload();
         let submitted_coords: Vec<ChunkCoord> = chunks.iter().map(|(c, _)| *c).collect();
         for &coord in &submitted_coords {
@@ -328,7 +329,7 @@ impl VoxelResidency {
     pub(super) fn save_snapshot(
         &mut self,
         meta: WorldMeta,
-        player: Option<&PlayerProfile>,
+        player: Option<&PersistedPlayerState>,
         mut cache_sky: impl FnMut(ChunkCoord, Box<dyn FnOnce() -> [u64; 4] + '_>),
     ) -> io::Result<()> {
         let Some(storage) = self.storage.as_ref().map(Arc::clone) else {
@@ -345,7 +346,7 @@ impl VoxelResidency {
                     .unwrap_or_else(|| "storage fatal error".to_owned()),
             ));
         }
-        let player_state = player.map(PlayerProfile::to_persisted);
+        let player_state = player.cloned();
         let chunks = self.collect_dirty_payload();
         let saved_coords = storage.save_checkpoint_blocking(SaveCheckpoint {
             chunks,

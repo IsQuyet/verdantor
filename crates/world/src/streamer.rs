@@ -640,7 +640,7 @@ impl WorldStreamer {
     pub fn try_submit_checkpoint(
         &mut self,
         meta: WorldMeta,
-        player: Option<&crate::inventory::PlayerProfile>,
+        player: Option<&storage::PersistedPlayerState>,
     ) -> bool {
         self.poll_checkpoint();
         self.residency.try_submit_checkpoint(meta, player)
@@ -650,7 +650,7 @@ impl WorldStreamer {
     pub fn save_snapshot(
         &mut self,
         meta: WorldMeta,
-        player: Option<&crate::inventory::PlayerProfile>,
+        player: Option<&storage::PersistedPlayerState>,
     ) -> std::io::Result<()> {
         let lighting = &mut self.lighting;
         self.residency

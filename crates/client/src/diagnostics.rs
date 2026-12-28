@@ -46,9 +46,8 @@ use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::diagnostic::DiagnosticsStore;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use serde::Serialize;
 use voxel::ChunkCoord;
-use world::serde::Serialize;
-use world::toml;
 use world::{LOD_LEVEL_COUNT, TerrainConfig};
 
 use crate::data_paths::LocalDataPaths;
@@ -235,7 +234,6 @@ impl DebugViewMode {
 
 /// 单次高耗时尖刺（`>= 20ms`）的瞬时黑匣子快照。
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub struct SpikeEvent {
     pub frame_index: u64,
     pub frame_ms: f32,
@@ -309,7 +307,6 @@ impl FrameContextTag {
 
 /// 已被识别并排除在自动冻结告警之外的预期长间隔计数（按来源分类留痕）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct ExpectedPauseCounts {
     pub(crate) paused: u64,
     pub(crate) title: u64,
@@ -1037,7 +1034,6 @@ struct CrashState {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(crate = "world::serde")]
 struct CrashContext {
     diagnostics_dir: String,
     gpu_adapter: String,
@@ -1071,7 +1067,6 @@ fn serialize_crash_report(
     context: &CrashContext,
 ) -> Result<String, toml::ser::Error> {
     #[derive(Serialize)]
-    #[serde(crate = "world::serde")]
     struct CrashReport<'a> {
         schema_version: u32,
         timestamp_unix_secs: u64,
@@ -1125,7 +1120,6 @@ impl ExportStamp {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 struct CoalescedStallSummary {
     frame_seq: u64,
     mono_ms: f64,
@@ -1134,7 +1128,6 @@ struct CoalescedStallSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 struct CaptureSection {
     event_id: String,
     trigger: String,
@@ -1161,7 +1154,6 @@ struct CaptureSection {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
-#[serde(crate = "world::serde")]
 struct FrameQueueSnapshot {
     frame_seq: u64,
     mono_ms: f64,
@@ -1199,7 +1191,6 @@ impl FrameQueueSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 struct DiagnosticSnapshot {
     schema_version: u32,
     timestamp_unix_secs: u64,
@@ -1214,7 +1205,6 @@ struct DiagnosticSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 struct BuildSection {
     version: String,
     os: String,
@@ -1223,7 +1213,6 @@ struct BuildSection {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 struct HardwareSection {
     gpu_adapter: String,
     backend: String,
@@ -1233,7 +1222,6 @@ struct HardwareSection {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 struct SettingsSection {
     display_mode: String,
     window_physical: [u32; 2],
@@ -1248,7 +1236,6 @@ struct SettingsSection {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 struct WorldSection {
     world_name: String,
     seed_hex: String,
@@ -1262,7 +1249,6 @@ struct WorldSection {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 struct PerfSection {
     frame_seq: u64,
     mono_ms: f64,
@@ -1288,7 +1274,6 @@ struct PerfSection {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 struct MemorySection {
     snapshot_frame_seq: u64,
     snapshot_scope: String,

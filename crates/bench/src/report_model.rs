@@ -1,5 +1,5 @@
+use serde::Serialize;
 use world::LOD_LEVEL_COUNT;
-use world::serde::Serialize;
 
 use renderer::world_sync::{
     RenderCpuSample, SpatialDemandSnapshot, SyncFrameProfile, SyncQueueSnapshot, WorldSyncState,
@@ -74,7 +74,6 @@ impl SamplePhase {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct PipelineEndSnapshot {
     pub(crate) pending_gen: usize,
     pub(crate) in_flight_gen: usize,
@@ -122,7 +121,6 @@ impl PipelineEndSnapshot {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct SpatialProbeSummary {
     pub(crate) total_points: usize,
     pub(crate) target_precision_ready: usize,
@@ -140,7 +138,6 @@ impl SpatialProbeSummary {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct DeliveryLegSnapshot {
     pub(crate) unfinished_work_total: usize,
     // TOML requires tables after primitive fields.
@@ -150,7 +147,6 @@ pub(crate) struct DeliveryLegSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct StreamingDeliveryProbeReport {
     pub(crate) stage_kind: BenchStage,
     pub(crate) coverage_recovery_ms: Option<f64>,
@@ -169,7 +165,6 @@ pub(crate) struct StreamingDeliveryProbeReport {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct ColdLoadReport {
     pub(crate) wall_ms: f64,
     pub(crate) chunks_installed: u64,
@@ -204,7 +199,6 @@ pub(crate) struct ColdLoadReport {
 ///   （图后尾段：含 Bevy 读回、二次 `queue.submit` 与交换链呈现）为 `RenderApp` 内关键检查点子区间，
 ///   彼此之和不等于 `render_cpu_ms`。
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct SevereFrame {
     pub(crate) frame_seq: u64,
     pub(crate) timestamp_ns: u64,
@@ -228,7 +222,6 @@ pub(crate) struct SevereFrame {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct FrameSummary {
     pub(crate) samples: usize,
     pub(crate) mean_ms: f64,
@@ -241,7 +234,6 @@ pub(crate) struct FrameSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct LatencySummary {
     pub(crate) samples: usize,
     pub(crate) mean_ms: f64,
@@ -273,7 +265,6 @@ pub(crate) struct EditBenchSample {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct EditGroupMetrics {
     pub(crate) ops: usize,
     // TOML requires tables after primitive fields.
@@ -297,7 +288,6 @@ impl EditGroupMetrics {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct MovingRouteMetrics {
     pub(crate) target_lap_distance_m: f32,
     pub(crate) laps_completed: usize,
@@ -315,7 +305,6 @@ pub(crate) struct MovingRouteMetrics {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct GpuPassSummary {
     pub(crate) samples: usize,
     pub(crate) mean_ms: f64,
@@ -327,7 +316,6 @@ pub(crate) struct GpuPassSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct PhaseGpuPassMetrics {
     pub(crate) available: bool,
     pub(crate) missing_reason: Option<&'static str>,
@@ -366,7 +354,6 @@ impl PhaseGpuPassMetrics {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct PhaseMetrics {
     pub(crate) frames: usize,
     pub(crate) wall_ms: f64,
@@ -393,7 +380,6 @@ pub(crate) struct PhaseMetrics {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct WarmupStageReport {
     pub(crate) world_reset_before_stage: bool,
     pub(crate) cold_load_kind: &'static str,
@@ -404,7 +390,6 @@ pub(crate) struct WarmupStageReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct SteadyStageReport {
     pub(crate) world_reset_before_stage: bool,
     pub(crate) cold_load_kind: &'static str,
@@ -415,7 +400,6 @@ pub(crate) struct SteadyStageReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct StraightStageReport {
     pub(crate) world_reset_before_stage: bool,
     pub(crate) cold_load_kind: &'static str,
@@ -430,7 +414,6 @@ pub(crate) struct StraightStageReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct TurnaroundStageReport {
     pub(crate) world_reset_before_stage: bool,
     pub(crate) cold_load_kind: &'static str,
@@ -449,7 +432,6 @@ pub(crate) struct TurnaroundStageReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct RootJitterStageReport {
     pub(crate) world_reset_before_stage: bool,
     pub(crate) cold_load_kind: &'static str,
@@ -466,7 +448,6 @@ pub(crate) struct RootJitterStageReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct ExploreSegmentMetrics {
     pub(crate) index: usize,
     pub(crate) start_distance_m: f32,
@@ -495,7 +476,6 @@ pub(crate) struct ExploreSegmentMetrics {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct ExploreDecaySummary {
     pub(crate) target_segments: usize,
     pub(crate) populated_segments: usize,
@@ -529,7 +509,6 @@ pub(crate) struct ExploreDecaySummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct ExploreStageReport {
     pub(crate) world_reset_before_stage: bool,
     pub(crate) cold_load_kind: &'static str,
@@ -552,7 +531,6 @@ pub(crate) struct ExploreStageReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct EditStageReport {
     pub(crate) world_reset_before_stage: bool,
     pub(crate) cold_load_kind: &'static str,
@@ -576,7 +554,6 @@ pub(crate) struct EditStageReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct PersistStageReport {
     pub(crate) world_reset_before_stage: bool,
     pub(crate) cold_load_kind: &'static str,
@@ -607,7 +584,6 @@ pub(crate) struct PersistStageReport {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct StagesReport {
     pub(crate) warmup: Option<WarmupStageReport>,
     pub(crate) steady: Option<SteadyStageReport>,
@@ -620,7 +596,6 @@ pub(crate) struct StagesReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct BenchMeta {
     pub(crate) seed_requested: String,
     pub(crate) seed_effective: String,
@@ -697,7 +672,6 @@ pub(crate) struct BenchMeta {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct ValidityReport {
     pub(crate) is_valid: bool,
     pub(crate) acceptance_eligible: bool,
@@ -713,7 +687,6 @@ pub(crate) struct ValidityReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(crate = "world::serde")]
 pub(crate) struct BenchReport {
     pub(crate) schema_version: u32,
     pub(crate) suite: String,

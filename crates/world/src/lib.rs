@@ -1,13 +1,10 @@
 //! Verdantor 确定性基础地形生成、单一权威流式调度与共享几何碰撞编辑内核。
 
 mod edit;
-mod inventory;
 mod lighting;
 mod lod_overlay;
 mod lod_tree;
 mod mesh_cache;
-mod placement;
-mod sculpt;
 mod streamer;
 mod terrain_bridge;
 
@@ -16,11 +13,7 @@ pub use content::{
     MaterialForm, MineCapability, PackMeta, PlaceCapability, RecipeDef, RecipeIngredient,
     ShapeCapability,
 };
-pub use edit::{BLOCK_AIR, EditOutcome, MinedVoxel, PickedVoxel, pick_voxel, pick_voxel_from_hit};
-pub use inventory::{
-    DEFAULT_INVENTORY_HEIGHT, DEFAULT_INVENTORY_WIDTH, ItemInstance, MoveOutcome, PlayMode,
-    PlayerProfile, SpatialInventory, rotated_dims,
-};
+pub use edit::{BLOCK_AIR, EditOutcome, block_dirty_chunks, natural_dirty_chunks};
 pub use lighting::{
     ChunkLight, ChunkLightSummary, LIGHT_EDGE, LightChunkUpdate, LightTileData, LightWorld,
     OpaqueMask,
@@ -34,16 +27,6 @@ pub use physics::{
     CapsuleHit, CharacterInput, CharacterState, ChunkCollider, MAX_SLOPE_ANGLE_DEG, MAX_STEP_UP,
     RaycastHit, VOXEL_SIZE_METERS, WorldCollider, character_sweep_aabb, step_character,
 };
-pub use placement::{
-    DEFAULT_DOCK_SLOTS, DockEntry, DockSlotStatus, DockTarget, MAX_PLACEMENT_SIZE,
-    NaturalPlacementMode, PlacementContext, PlacementOutcome, PlacementPreview, PlacementRequest,
-    PlacementShape, PlayerAabb, QuickAccessBar, ResolvedDockSlot, execute_placement_transaction,
-    generate_shape_voxels, preview_placement, sample_placement_candidates,
-};
-pub use sculpt::{
-    MAX_SCULPT_RADIUS, MAX_SCULPT_STRENGTH_LEVEL, SCULPT_STRENGTH_VALUES, SculptContext,
-    SculptMode, SculptOutcome, execute_sdf_sculpt, preview_sdf_sculpt,
-};
 pub use streamer::{
     AabbCollisionReadiness, AimRaycastOutcome, MeshSwapBatch, StreamerConfig, ThreadBudget,
     VdbUndoError, WorldEvent, WorldStats, WorldStreamer, active_thread_budget,
@@ -55,6 +38,3 @@ pub use terrain_bridge::{
 };
 pub use voxel::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, RegionClass};
 pub use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette, WorldgenScratch};
-
-#[doc(hidden)]
-pub use {serde, toml};

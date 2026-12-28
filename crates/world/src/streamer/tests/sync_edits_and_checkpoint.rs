@@ -548,7 +548,6 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let generator = TerrainGenerator::new(TerrainConfig::default());
-    let reg = crate::ContentRegistry::builtin_core();
     let brick = brick_id();
     let v = [10, 28, 10];
     let cc = ChunkCoord::from_world_voxel(v[0], v[1], v[2]);
@@ -586,8 +585,18 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     assert_eq!(streamer.edit_block(v, brick).modified_voxels, 1);
     let mut newer_meta = initial_meta.clone();
     newer_meta.player_pos = [33.0, 26.0, -9.0];
-    let mut profile = crate::PlayerProfile::default();
-    assert_eq!(profile.inventory.add_item("core:brick", 6, reg), 0);
+    let profile = storage::PersistedPlayerState {
+        next_instance_id: 2,
+        instances: vec![storage::PersistedItemInstance {
+            instance_id: 1,
+            item_id: "core:brick".to_owned(),
+            count: 6,
+            x: 0,
+            y: 0,
+            rotated: false,
+        }],
+        ..storage::PersistedPlayerState::default()
+    };
     fail_writes.store(true, Ordering::SeqCst);
     assert!(streamer.try_submit_checkpoint(newer_meta, Some(&profile)));
     assert!(streamer.flush_storage().is_err());
@@ -602,13 +611,7 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     let reopened = WorldStorage::open_existing(dir_terrain.path()).unwrap();
     assert_eq!(reopened.meta(), initial_meta);
     assert!(reopened.load_chunk(cc).unwrap().is_none());
-    assert!(
-        crate::PlayerProfile::from_persisted(reopened.load_player_state().unwrap().as_ref(), reg)
-            .unwrap()
-            .inventory
-            .instances()
-            .is_empty()
-    );
+    assert!(reopened.load_player_state().unwrap().is_none());
     reopened.close().unwrap();
 
     // 2. 零地形 + 背包/位姿的在途 Checkpoint 失败：flush_storage 与 shutdown 均必须返回 Err，绝不误报 Ok(())。
@@ -664,9 +667,8 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     let reopened4 = WorldStorage::open_existing(dir_polled.path()).unwrap();
     assert_eq!(reopened4.meta(), meta4);
     assert_eq!(
-        crate::PlayerProfile::from_persisted(reopened4.load_player_state().unwrap().as_ref(), reg)
-            .unwrap(),
-        profile
+        reopened4.load_player_state().unwrap().as_ref(),
+        Some(&profile)
     );
     assert_eq!(
         reopened4
@@ -697,13 +699,7 @@ fn flush_storage_and_shutdown_propagate_in_flight_failure_without_partial_write(
     let reopened5 = WorldStorage::open_existing(dir_polled_sd.path()).unwrap();
     assert_eq!(reopened5.meta(), initial_meta5);
     assert!(reopened5.load_chunk(cc).unwrap().is_none());
-    assert!(
-        crate::PlayerProfile::from_persisted(reopened5.load_player_state().unwrap().as_ref(), reg)
-            .unwrap()
-            .inventory
-            .instances()
-            .is_empty()
-    );
+    assert!(reopened5.load_player_state().unwrap().is_none());
     reopened5.close().unwrap();
 }
 

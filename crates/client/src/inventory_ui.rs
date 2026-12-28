@@ -5,11 +5,11 @@ use bevy::prelude::*;
 use bevy::text::FontSize;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
-use world::{
-    CHARACTER_EYE_HEIGHT, CharacterState, ContentRegistry, DEFAULT_INVENTORY_HEIGHT,
-    DEFAULT_INVENTORY_WIDTH, MoveOutcome, PlacementContext, PlayMode, PlayerProfile, RecipeDef,
-    rotated_dims,
+use simulation::{
+    DEFAULT_INVENTORY_HEIGHT, DEFAULT_INVENTORY_WIDTH, MoveOutcome, PlacementContext, PlayMode,
+    PlayerProfile, rotated_dims,
 };
+use world::{CHARACTER_EYE_HEIGHT, CharacterState, ContentRegistry, RecipeDef};
 
 use crate::editing::EditState;
 use crate::menu::{
@@ -1523,7 +1523,7 @@ mod tests {
                 .collider()
                 .raycast(origin, [fwd.x, fwd.y, fwd.z], 12.0)
                 .unwrap();
-            s.pick_voxel_from_hit(h).unwrap().place_coord
+            simulation::pick_voxel_from_hit(s, h).unwrap().place_coord
         };
         {
             let world = app.world_mut();
@@ -1629,7 +1629,7 @@ mod tests {
             .path;
         assert!(!world_a_dir.join("player.toml").exists());
         let saved_a_raw = WorldStorage::read_player_state(&world_a_dir).unwrap();
-        let saved_a = world::PlayerProfile::from_persisted(saved_a_raw.as_ref(), &reg).unwrap();
+        let saved_a = crate::persist::persisted_to_profile(saved_a_raw.as_ref(), &reg).unwrap();
         assert_eq!(saved_a.inventory.instances().len(), 1);
         assert_eq!(
             (

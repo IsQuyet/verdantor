@@ -7,10 +7,11 @@ use bevy::prelude::*;
 use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
-use world::{
-    DEFAULT_DOCK_SLOTS, DockSlotStatus, MaterialForm, NaturalPlacementMode, PlacementShape,
-    ResolvedDockSlot, SculptMode,
+use simulation::{
+    DEFAULT_DOCK_SLOTS, DockSlotStatus, NaturalPlacementMode, PlacementShape, ResolvedDockSlot,
+    SculptMode,
 };
+use world::MaterialForm;
 
 use crate::dock_ui::{
     SLOT_ACTIVE_BG, SLOT_DEPLETED_BG, SLOT_HOVER_BG, SLOT_IDLE_BG, SLOT_IDLE_BORDER,
@@ -654,8 +655,9 @@ mod tests {
     use bevy::input::mouse::MouseWheel;
     use bevy::window::{CursorOptions, PresentMode, WindowFocused, WindowResolution};
     use bevy::winit::UpdateMode;
+    use simulation::{PlacementContext, PlacementShape, SculptContext};
     use voxel::{ChunkCoord, ChunkIndex};
-    use world::{CharacterState, MaterialForm, PlacementContext, PlacementShape, SculptContext};
+    use world::{CharacterState, MaterialForm};
 
     use super::*;
     use crate::data_paths::LocalDataPaths;
@@ -1047,7 +1049,7 @@ mod tests {
                     .collider()
                     .raycast([8.25, 24.0, 6.25], [0.0, -1.0, 0.0], 32.0)
                     .unwrap();
-                let picked = s.pick_voxel_from_hit(aim).unwrap();
+                let picked = simulation::pick_voxel_from_hit(s, aim).unwrap();
                 assert!(!picked.is_block);
                 (stand, aim, picked)
             };
@@ -1120,7 +1122,7 @@ mod tests {
         );
         click_ctx(
             &mut app,
-            ItemContextAction::SetSculptMode(world::SculptMode::Sharpen),
+            ItemContextAction::SetSculptMode(simulation::SculptMode::Sharpen),
         );
         click_ctx(&mut app, ItemContextAction::SetSculptRadius(2));
         click_ctx(&mut app, ItemContextAction::SetSculptStrength(2));
@@ -1132,7 +1134,7 @@ mod tests {
                 .entry(2)
                 .unwrap()
                 .sculpt,
-            SculptContext::new(world::SculptMode::Sharpen, 2, 2)
+            SculptContext::new(simulation::SculptMode::Sharpen, 2, 2)
         );
         press_key(&mut app, KeyCode::Escape);
 

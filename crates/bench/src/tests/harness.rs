@@ -7,7 +7,7 @@ use bevy::window::{PresentMode, WindowMode, WindowResolution};
 use voxel::ChunkCoord;
 use world::{
     LodCoord, LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator,
-    WorldEvent, WorldStreamer, terrain_generator_from_registry, toml,
+    WorldEvent, WorldStreamer, terrain_generator_from_registry,
 };
 
 use super::super::*;

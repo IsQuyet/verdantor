@@ -9,7 +9,8 @@ use bevy::window::{
     CursorOptions, Monitor, OnMonitor, PresentMode, PrimaryMonitor, PrimaryWindow, WindowFocused,
 };
 use bevy::winit::{UpdateMode, WinitSettings};
-use world::{LodQuality, PlayMode};
+use simulation::PlayMode;
+use world::LodQuality;
 
 use crate::inventory_ui::{PlayerInventory, set_play_mode};
 use crate::persist::{
@@ -3705,7 +3706,7 @@ mod tests {
         assert!((meta_discard.player_yaw_pitch[0] - CameraState::DEFAULT_YAW).abs() < 1e-6);
         assert_eq!(reopened_discard.saved_chunk_count(), 0);
         assert!(
-            world::PlayerProfile::from_persisted(
+            crate::persist::persisted_to_profile(
                 reopened_discard.load_player_state().unwrap().as_ref(),
                 &bound_discard
             )
@@ -3826,7 +3827,7 @@ mod tests {
         assert!((meta_resume.player_yaw_pitch[0] - 0.61).abs() < 1e-6);
         assert_eq!(reopened_resume.saved_chunk_count(), 1);
         assert_eq!(
-            world::PlayerProfile::from_persisted(
+            crate::persist::persisted_to_profile(
                 reopened_resume.load_player_state().unwrap().as_ref(),
                 &bound_resume
             )

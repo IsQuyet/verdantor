@@ -12,15 +12,13 @@ use voxel::{
     NaturalId, RegionState, RegionSummary, SummaryFlags, UndoConflict, VoxelSample, WorldVoxel,
 };
 
-use content::ContentRegistry;
-
 use super::{
     EditedVoxels, GEN_SCRATCH, L0NeighborSlots, VdbUndoError, WorldStreamer, build_l0_mesh,
     delivery_key::DeliveryKey, is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
     transition::edited_voxels_touch_lod_halo,
 };
 use crate::{
-    edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
+    edit::{self, EditOutcome},
     lighting::ChunkLightSummary,
     mesh_cache::L0GeometryStamp,
 };
@@ -35,7 +33,9 @@ impl WorldStreamer {
         self.sample_voxel_with_cache(world_voxel, &mut cold_cache)
     }
 
-    pub(crate) fn sample_voxel_with_cache(
+    /// 带单块局部冷缓存的权威体素只读采样（供外部模拟层批量邻居采样复用）。
+    #[must_use]
+    pub fn sample_voxel_with_cache(
         &self,
         world_voxel: [i64; 3],
         cold_cache: &mut Option<(ChunkCoord, Option<Arc<ChunkData>>)>,
@@ -549,7 +549,7 @@ impl WorldStreamer {
     }
 
     /// 经由唯一权威体素目录读取或按需生成任意有效 3D 区块用于编辑（与当前 `LodTree` 视觉 L0 切分解耦）。
-    pub(crate) fn resolve_chunk_for_edit(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+    pub fn resolve_chunk_for_edit(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
         if self.is_storage_fatal() {
             return None;
         }
@@ -769,30 +769,6 @@ impl WorldStreamer {
         }
     }
 
-    /// 直接依据碰撞层命中形态（`hit.is_block`）经唯一权威体素只读路径定位破坏目标格与外侧放置格。
-    #[must_use]
-    pub fn pick_voxel_from_hit(&self, hit: physics::RaycastHit) -> Option<PickedVoxel> {
-        let mut cold_cache = None;
-        edit::pick_voxel_from_hit_with(|v| self.sample_voxel_with_cache(v, &mut cold_cache), hit)
-    }
-
-    /// 按已确认的命中形态（`is_block`）经唯一权威体素只读路径定位射线命中点的破坏目标格与外侧空气放置格。
-    #[must_use]
-    pub fn pick_voxel(
-        &self,
-        hit_point: [f32; 3],
-        hit_normal: [f32; 3],
-        is_block: bool,
-    ) -> Option<PickedVoxel> {
-        let mut cold_cache = None;
-        edit::pick_voxel_with(
-            |v| self.sample_voxel_with_cache(v, &mut cold_cache),
-            hit_point,
-            hit_normal,
-            is_block,
-        )
-    }
-
     /// 直接权威 COW 编辑任意有效 3D 坐标的单格硬方块（解耦于 `LodTree` 视觉 L0 切分，按需同步 L0 或刷新远距 `Ln`）。
     pub fn edit_block(&mut self, world_voxel: [i64; 3], block: BlockId) -> EditOutcome {
         if self.is_storage_fatal() {
@@ -850,59 +826,6 @@ impl WorldStreamer {
         )
     }
 
-    fn commit_prepared_break(
-        &mut self,
-        world_voxel: [i64; 3],
-        prepare: impl FnOnce(
-            &ChunkData,
-            ChunkCoord,
-            LocalPos,
-        ) -> Option<(ChunkData, MinedVoxel, Vec<ChunkCoord>)>,
-    ) -> (EditOutcome, Option<MinedVoxel>) {
-        if self.is_storage_fatal() {
-            return (EditOutcome::default(), None);
-        }
-        let center = ChunkCoord::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
-        let local = LocalPos::from_world_voxel(world_voxel[0], world_voxel[1], world_voxel[2]);
-        let Some(chunk) = self.resolve_chunk_for_edit(center) else {
-            return (EditOutcome::default(), None);
-        };
-        let Some((updated, mined, dirty)) = prepare(&chunk, center, local) else {
-            return (EditOutcome::default(), None);
-        };
-        let dirty_set = dirty.into_iter().collect();
-        let edited_points = [world_voxel];
-        let outcome = self.commit_chunk_batch(
-            vec![(center, Arc::new(updated))],
-            dirty_set,
-            1,
-            EditedVoxels::Points(&edited_points),
-        );
-        (outcome, Some(mined))
-    }
-
-    /// 单格自然体素原子破坏（检查 `diggable`，推回空气并更新受影响块，返回 `MinedVoxel`）。
-    pub fn break_natural_voxel(
-        &mut self,
-        world_voxel: [i64; 3],
-        registry: &ContentRegistry,
-    ) -> (EditOutcome, Option<MinedVoxel>) {
-        self.commit_prepared_break(world_voxel, |chunk, center, local| {
-            edit::prepare_single_natural_break(chunk, center, local, world_voxel, registry)
-        })
-    }
-
-    /// 统一体素格原子破坏入口（硬方块优先，否则破坏自然体素格并返回 `MinedVoxel`）。
-    pub fn break_voxel(
-        &mut self,
-        world_voxel: [i64; 3],
-        registry: &ContentRegistry,
-    ) -> (EditOutcome, Option<MinedVoxel>) {
-        self.commit_prepared_break(world_voxel, |chunk, center, local| {
-            edit::prepare_single_voxel_break(chunk, center, local, world_voxel, registry)
-        })
-    }
-
     /// 直接权威 COW 球形雕刻/填充任意有效 3D 坐标的自然地形（解耦于视觉 L0 切分，按需同步 L0 或刷新远距 `Ln`）。
     pub fn edit_natural_sphere(
         &mut self,
@@ -958,6 +881,22 @@ impl WorldStreamer {
             dirty_set,
             modified_voxels,
             EditedVoxels::Points(&edited_points),
+        )
+    }
+
+    /// 原子提交一批由外部权威模拟规则生成的 L0 区块变更与受影响体素坐标集合。
+    pub fn commit_chunk_batch_points(
+        &mut self,
+        modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
+        dirty_set: HashSet<ChunkCoord>,
+        modified_voxels: usize,
+        edited_points: &[[i64; 3]],
+    ) -> EditOutcome {
+        self.commit_chunk_batch(
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            EditedVoxels::Points(edited_points),
         )
     }
 

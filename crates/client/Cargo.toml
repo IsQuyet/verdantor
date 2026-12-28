@@ -23,7 +23,10 @@ content = { path = "../content" }
 image.workspace = true
 mesher = { path = "../mesher" }
 renderer = { path = "../renderer" }
+serde.workspace = true
+simulation = { path = "../simulation" }
 storage = { path = "../storage" }
+toml.workspace = true
 voxel = { path = "../voxel" }
 world = { path = "../world" }
 

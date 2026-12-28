@@ -16,8 +16,7 @@ use bevy::window::{
     WindowPosition,
 };
 use bevy_framepace::{FramepaceSettings, FrametimeLimit, Limiter};
-use world::serde::{Deserialize, Serialize};
-use world::toml;
+use serde::{Deserialize, Serialize};
 use world::{LodQuality, MAX_LOD_LEVEL};
 
 use crate::data_paths::LocalDataPaths;
@@ -40,7 +39,7 @@ pub const MIN_ADAPTIVE_UI_SCALE: f32 = 0.55;
 
 /// 客户端显示模式（持久化至 `<data_root>/settings.toml`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(crate = "world::serde", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum DisplayMode {
     Windowed,
     #[default]
@@ -129,7 +128,7 @@ where
 
 /// 跨世界全局用户设置（持久化至 `<data_root>/settings.toml`，加载时自动限幅）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(crate = "world::serde", default)]
+#[serde(default)]
 pub struct UserSettings {
     pub display_mode: DisplayMode,
     pub window_width: u32,

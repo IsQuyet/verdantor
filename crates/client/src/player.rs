@@ -233,10 +233,11 @@ fn horizontal_wish_xz(keys: &ButtonInput<KeyCode>, yaw: f32) -> [f32; 2] {
 mod tests {
     use std::time::Duration;
 
+    use simulation::{PlayMode, PlayerProfile};
     use voxel::ChunkCoord;
     use world::{
-        LodQuality, LodViewParams, MAX_LOD_LEVEL, PlayMode, PlayerProfile, StreamerConfig,
-        TerrainConfig, TerrainGenerator, WorldEvent, WorldStreamer,
+        LodQuality, LodViewParams, MAX_LOD_LEVEL, StreamerConfig, TerrainConfig, TerrainGenerator,
+        WorldEvent, WorldStreamer,
     };
 
     use super::*;

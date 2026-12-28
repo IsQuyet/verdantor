@@ -3,7 +3,7 @@ use std::fs;
 use voxel::{BlockId, LocalPos};
 use world::{
     LodCoord, LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator,
-    WorldEvent, WorldStreamer, toml,
+    WorldEvent, WorldStreamer,
 };
 
 use renderer::world_sync::SpatialProbeStatus;

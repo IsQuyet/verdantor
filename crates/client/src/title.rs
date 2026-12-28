@@ -11,13 +11,14 @@ use bevy::prelude::*;
 use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::{Ime, PrimaryWindow};
+use simulation::{PlayMode, PlayerProfile};
 use storage::{
     MAX_WORLD_DISPLAY_NAME_CHARS, WorldHealth, WorldStorage, WorldSummary, create_world_dir,
     delete_world_dir, inspect_world_health, list_worlds, next_default_world_name,
     normalize_world_display_name, parse_seed_input,
 };
 use voxel::ChunkCoord;
-use world::{ContentRegistry, PlayMode, PlayerProfile};
+use world::ContentRegistry;
 
 use crate::data_paths::LocalDataPaths;
 use crate::editing::EditState;
@@ -1266,7 +1267,7 @@ fn submit_new_world(
         }
     };
     let seed = parse_seed_input(&title.seed_input);
-    let default_player = PlayerProfile::default().to_persisted();
+    let default_player = crate::persist::profile_to_persisted(&PlayerProfile::default());
     let world_dir = match create_world_dir(
         &lifecycle.data_paths.saves_dir(),
         &valid_name,
@@ -1312,13 +1313,12 @@ fn load_world(
             confirmed_db_fault,
         }
     })?;
-    let profile =
-        PlayerProfile::from_persisted(raw_player.as_ref(), &bound_arc).map_err(|message| {
-            OpenWorldError {
-                message: format!("Failed to load player profile from world.redb: {message}"),
-                confirmed_db_fault: None,
-            }
-        })?;
+    let profile = crate::persist::persisted_to_profile(raw_player.as_ref(), &bound_arc).map_err(
+        |message| OpenWorldError {
+            message: format!("Failed to load player profile from world.redb: {message}"),
+            confirmed_db_fault: None,
+        },
+    )?;
 
     let interactive = lifecycle.cam_state.interactive;
     let look_sensitivity = lifecycle.cam_state.look_sensitivity;
@@ -2321,9 +2321,9 @@ mod tests {
             let _ = inv.profile.dock.bind_type(
                 0,
                 "core:grass",
-                world::PlacementContext::new(
+                simulation::PlacementContext::new(
                     world::MaterialForm::Block,
-                    world::PlacementShape::Single,
+                    simulation::PlacementShape::Single,
                     1,
                     0,
                 ),
@@ -2331,9 +2331,9 @@ mod tests {
             let _ = inv.profile.dock.bind_type(
                 2,
                 "core:brick",
-                world::PlacementContext::new(
+                simulation::PlacementContext::new(
                     world::MaterialForm::Block,
-                    world::PlacementShape::Wall,
+                    simulation::PlacementShape::Wall,
                     2,
                     1,
                 ),
@@ -2518,9 +2518,9 @@ mod tests {
         assert_eq!(restored_profile.inventory.total_count("core:brick"), 14);
         assert_eq!(
             restored_profile.dock.entry(2).unwrap().context,
-            world::PlacementContext::new(
+            simulation::PlacementContext::new(
                 world::MaterialForm::Block,
-                world::PlacementShape::Wall,
+                simulation::PlacementShape::Wall,
                 2,
                 1,
             )
@@ -3111,9 +3111,11 @@ mod tests {
         assert!(meta.walk_mode);
         let loaded_chunk = reopened.load_chunk(b_cc).unwrap().unwrap();
         assert_eq!(loaded_chunk.get(b_lp.index()).block, brick_id);
-        let profile =
-            PlayerProfile::from_persisted(reopened.load_player_state().unwrap().as_ref(), &bound)
-                .unwrap();
+        let profile = crate::persist::persisted_to_profile(
+            reopened.load_player_state().unwrap().as_ref(),
+            &bound,
+        )
+        .unwrap();
         assert_eq!(profile.play_mode, PlayMode::Creative);
         assert_eq!(profile.inventory.instances().len(), 1);
         assert_eq!(profile.inventory.instances()[0].count, 6);
@@ -3189,11 +3191,14 @@ mod tests {
         assert!((meta.player_yaw_pitch[0] - initial_yaw).abs() < 1e-5);
         assert_eq!(reopened.saved_chunk_count(), 0);
         assert!(
-            PlayerProfile::from_persisted(reopened.load_player_state().unwrap().as_ref(), &bound)
-                .unwrap()
-                .inventory
-                .instances()
-                .is_empty()
+            crate::persist::persisted_to_profile(
+                reopened.load_player_state().unwrap().as_ref(),
+                &bound
+            )
+            .unwrap()
+            .inventory
+            .instances()
+            .is_empty()
         );
         reopened.flush_and_shutdown().expect("shutdown");
     }
@@ -3325,11 +3330,14 @@ mod tests {
         assert!((meta.player_yaw_pitch[0] - initial_yaw).abs() < 1e-5);
         assert_eq!(reopened.saved_chunk_count(), 0);
         assert!(
-            PlayerProfile::from_persisted(reopened.load_player_state().unwrap().as_ref(), &bound)
-                .unwrap()
-                .inventory
-                .instances()
-                .is_empty()
+            crate::persist::persisted_to_profile(
+                reopened.load_player_state().unwrap().as_ref(),
+                &bound
+            )
+            .unwrap()
+            .inventory
+            .instances()
+            .is_empty()
         );
         reopened.flush_and_shutdown().expect("shutdown");
     }

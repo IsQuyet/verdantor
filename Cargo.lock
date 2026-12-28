@@ -361,7 +361,9 @@ dependencies = [
  "content",
  "mesher",
  "renderer",
+ "serde",
  "storage",
+ "toml",
  "voxel",
  "world",
 ]
@@ -1789,7 +1791,10 @@ dependencies = [
  "mesher",
  "redb",
  "renderer",
+ "serde",
+ "simulation",
  "storage",
+ "toml",
  "voxel",
  "world",
 ]
@@ -3907,7 +3912,9 @@ dependencies = [
  "bevy",
  "image",
  "mesher",
+ "serde",
  "storage",
+ "toml",
  "voxel",
  "world",
 ]
@@ -4091,6 +4098,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "simulation"
+version = "0.1.0"
+dependencies = [
+ "content",
+ "physics",
+ "voxel",
+ "world",
+]
+
+[[package]]
 name = "skrifa"
 version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4182,7 +4199,10 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "storage"
 version = "0.1.0"
 dependencies = [
+ "content",
  "redb",
+ "serde",
+ "toml",
  "voxel",
 ]
 
@@ -5231,7 +5251,6 @@ dependencies = [
  "serde",
  "storage",
  "thread-priority",
- "toml",
  "voxel",
  "worldgen",
 ]

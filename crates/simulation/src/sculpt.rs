@@ -1,17 +1,19 @@
+//! 独立零套利 SDF 几何塑形规则与参数上下文。
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
-use serde::{Deserialize, Serialize};
-use voxel::{ChunkCoord, ChunkData, LocalPos, NaturalSample, VoxelSample};
-
-use crate::{
-    edit::{BLOCK_AIR, CARDINAL_OFFSETS, EditOutcome, natural_dirty_chunks},
-    streamer::WorldStreamer,
-};
 use content::ContentRegistry;
 pub use content::MAX_SCULPT_RADIUS;
+use voxel::{ChunkCoord, ChunkData, LocalPos, NaturalSample, VoxelSample};
+use world::{BLOCK_AIR, EditOutcome, natural_dirty_chunks};
+
+use crate::{
+    interaction::{CARDINAL_OFFSETS, checked_add_voxel},
+    world_access::SimulationWorld,
+};
 
 /// SDF 塑形强度档位上限（`0 = Low`, `1 = Med`, `2 = High`）。
 pub const MAX_SCULPT_STRENGTH_LEVEL: u8 = 2;
@@ -22,31 +24,19 @@ const DEFAULT_SCULPT_RADIUS: u8 = 1;
 const DEFAULT_SCULPT_STRENGTH: u8 = 1;
 
 /// 独立 SDF 几何塑形模式（纯保号密度演化，零离散体素增减）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SculptMode {
     #[default]
     Smooth,
     Sharpen,
 }
 
-/// 绑定到 Dock 条目的塑形工具参数预设（向后兼容旧版玩家档案默认反序列化）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// 绑定到快捷栏条目的塑形工具参数预设。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SculptContext {
-    #[serde(default)]
     pub mode: SculptMode,
-    #[serde(default = "default_sculpt_radius")]
     pub radius: u8,
-    #[serde(default = "default_sculpt_strength")]
     pub strength: u8,
-}
-
-pub(crate) const fn default_sculpt_radius() -> u8 {
-    DEFAULT_SCULPT_RADIUS
-}
-
-pub(crate) const fn default_sculpt_strength() -> u8 {
-    DEFAULT_SCULPT_STRENGTH
 }
 
 impl Default for SculptContext {
@@ -152,10 +142,10 @@ pub struct SculptOutcome {
     pub edit_outcome: EditOutcome,
 }
 
-/// 经唯一权威体素只读路径计算 SDF 几何塑形的候选自然体素变更（与视觉 `L0` 驻留表解耦）。
+/// 经唯一权威体素只读路径计算 SDF 几何塑形的候选自然体素变更。
 #[must_use]
 pub fn preview_sdf_sculpt(
-    streamer: &WorldStreamer,
+    world: &impl SimulationWorld,
     center: [i64; 3],
     mode: SculptMode,
     radius: u8,
@@ -176,17 +166,17 @@ pub fn preview_sdf_sculpt(
                 if dx * dx + dy * dy + dz * dz > r2 {
                     continue;
                 }
-                let Some(coord) = crate::edit::checked_add_voxel(center, [dx, dy, dz]) else {
+                let Some(coord) = checked_add_voxel(center, [dx, dy, dz]) else {
                     continue;
                 };
-                let Some(old) = streamer.sample_voxel_with_cache(coord, &mut cold_cache) else {
+                let Some(old) = world.sample_voxel_cached(coord, &mut cold_cache) else {
                     continue;
                 };
                 if old.block != BLOCK_AIR {
                     continue;
                 }
                 let Some(new_nat) = compute_sculpted_sample(
-                    |c| streamer.sample_voxel_with_cache(c, &mut cold_cache),
+                    |c| world.sample_voxel_cached(c, &mut cold_cache),
                     coord,
                     old.natural,
                     mode,
@@ -203,32 +193,31 @@ pub fn preview_sdf_sculpt(
     edits
 }
 
-/// 执行独立零套利 SDF 几何塑形：严格保持所有格点 `is_inside()`、`NaturalId` 与 `BlockId` 100% 不变，
-/// 直接写入权威 `VdbVolume`（不再受当前视觉 L0 渲染切分约束）。
+/// 执行独立零套利 SDF 几何塑形：严格保持所有格点 `is_inside()`、`NaturalId` 与 `BlockId` 100% 不变。
 pub fn execute_sdf_sculpt(
-    streamer: &mut WorldStreamer,
+    world: &mut impl SimulationWorld,
     center: [i64; 3],
     mode: SculptMode,
     radius: u8,
     strength: f32,
 ) -> SculptOutcome {
-    if streamer.is_storage_fatal() {
+    if world.is_readonly() {
         return SculptOutcome::default();
     }
-    let edits = preview_sdf_sculpt(streamer, center, mode, radius, strength);
+    let edits = preview_sdf_sculpt(world, center, mode, radius, strength);
     if edits.is_empty() {
         return SculptOutcome::default();
     }
 
-    let Some(prepared) = apply_natural_density_edits(streamer, &edits) else {
+    let Some(prepared) = apply_natural_density_edits(world, &edits) else {
         return SculptOutcome::default();
     };
     let edited_points: Vec<[i64; 3]> = edits.iter().map(|&(coord, _)| coord).collect();
-    let edit_outcome = streamer.commit_chunk_batch(
+    let edit_outcome = world.commit_chunk_batch(
         prepared.modified_chunks,
         prepared.dirty_set,
         prepared.modified_voxels,
-        crate::streamer::EditedVoxels::Points(&edited_points),
+        &edited_points,
     );
     SculptOutcome {
         modified_voxels: edit_outcome.modified_voxels,
@@ -249,7 +238,7 @@ fn compute_sculpted_sample(
             let mut sum = 0_u32;
             let mut count = 0_u32;
             for delta in CARDINAL_OFFSETS {
-                if let Some(nb) = crate::edit::checked_add_voxel(coord, delta)
+                if let Some(nb) = checked_add_voxel(coord, delta)
                     && let Some(ns) = sample(nb)
                     && ns.block == BLOCK_AIR
                 {
@@ -288,7 +277,7 @@ struct PreparedDensityEdits {
 }
 
 fn apply_natural_density_edits(
-    streamer: &mut WorldStreamer,
+    world: &mut impl SimulationWorld,
     edits: &[([i64; 3], NaturalSample)],
 ) -> Option<PreparedDensityEdits> {
     let mut grouped: HashMap<ChunkCoord, Vec<(LocalPos, NaturalSample)>> = HashMap::new();
@@ -307,7 +296,7 @@ fn apply_natural_density_edits(
     let mut brick_edits = Vec::new();
 
     for cc in coords {
-        let chunk = streamer.resolve_chunk_for_edit(cc)?;
+        let chunk = world.resolve_chunk_for_edit(cc)?;
         let mut locals = grouped.remove(&cc).unwrap_or_default();
         locals.sort_unstable_by_key(|(lp, _)| lp.index().linear());
 
@@ -351,29 +340,12 @@ fn apply_natural_density_edits(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU16;
+
     use voxel::{BlockId, ChunkIndex, NaturalId};
 
     use super::*;
-    use crate::edit::sample_at;
-    use crate::{
-        MaterialForm, PlacementContext, PlacementRequest, PlacementShape, PlayMode,
-        SpatialInventory, StreamerConfig, TerrainConfig, TerrainGenerator, VOXEL_SIZE_METERS,
-        execute_placement_transaction,
-    };
-
-    fn setup_l0_streamer() -> WorldStreamer {
-        let mut streamer = WorldStreamer::new(
-            TerrainGenerator::new(TerrainConfig::default()),
-            StreamerConfig {
-                max_lod: 0,
-                ..StreamerConfig::default()
-            },
-        );
-        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
-        let mut ev = Vec::new();
-        streamer.wait_until_idle(&mut ev);
-        streamer
-    }
+    use crate::world_access::test_world::MemoryWorld;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct VoxelInvariantSnapshot {
@@ -383,171 +355,97 @@ mod tests {
         density: u8,
     }
 
-    fn capture_world_invariants(
-        streamer: &WorldStreamer,
-        coords: &[ChunkCoord],
-    ) -> (Vec<(ChunkCoord, ChunkIndex, VoxelInvariantSnapshot)>, usize) {
+    fn capture_invariants(
+        world: &MemoryWorld,
+        coord: ChunkCoord,
+    ) -> (Vec<(ChunkIndex, VoxelInvariantSnapshot)>, usize) {
+        let chunk = world.chunk(coord).expect("chunk must stay loaded");
         let mut out = Vec::new();
-        let mut solid_count = 0_usize;
-        for &cc in coords {
-            let chunk = streamer.chunk(cc).expect("chunk must stay loaded");
-            for idx in ChunkIndex::all() {
-                let s = chunk.get(idx);
-                if s.natural.is_inside() {
-                    solid_count += 1;
-                }
-                out.push((
-                    cc,
-                    idx,
-                    VoxelInvariantSnapshot {
-                        inside: s.natural.is_inside(),
-                        natural_id: s.natural.material(),
-                        block_id: s.block,
-                        density: s.natural.density(),
-                    },
-                ));
+        let mut solid = 0_usize;
+        for idx in ChunkIndex::all() {
+            let s = chunk.get(idx);
+            if s.natural.is_inside() {
+                solid += 1;
             }
+            out.push((
+                idx,
+                VoxelInvariantSnapshot {
+                    inside: s.natural.is_inside(),
+                    natural_id: s.natural.material(),
+                    block_id: s.block,
+                    density: s.natural.density(),
+                },
+            ));
         }
-        (out, solid_count)
+        (out, solid)
     }
 
     #[test]
-    fn sdf_sculpt_20_passes_smooth_and_sharpen_preserves_sign_ids_and_updates_meshes() {
+    fn sdf_sculpt_20_passes_smooth_and_sharpen_preserves_sign_and_ids() {
         let reg = ContentRegistry::builtin_core();
-        let mut streamer = setup_l0_streamer();
         let grass_id = reg.natural_id_by_name("core:grass").unwrap();
+        let rock_id = reg.natural_id_by_name("core:rock").unwrap();
         let brick_id = reg.block_id_by_name("core:brick").unwrap();
 
-        let (picked, hit_normal) = (4..28)
-            .filter_map(|ix| {
-                let rx = (ix as f32 + 0.5) * VOXEL_SIZE_METERS;
-                let hit = streamer
-                    .collider()
-                    .raycast([rx, 24.0, 12.25], [0.0, -1.0, 0.0], 32.0)?;
-                let p = streamer.pick_voxel_from_hit(hit)?;
-                let s = sample_at(streamer.chunks(), p.break_coord)?;
-                (s.natural.material() == grass_id).then_some((p, hit.normal))
-            })
-            .next()
-            .expect("地形中必须存在草坡命中点");
-
-        // 先放一处饱和岩土凸起与 1 格相邻硬方块，验证 Smooth/Sharpen 既有丰富梯度变化又绝对跳过硬方块。
-        let mut inv = SpatialInventory::default();
-        assert_eq!(inv.add_item("core:rock", 32, reg), 0);
-        let mound_req = PlacementRequest {
-            item_id: "core:rock".to_owned(),
-            anchor: picked.place_coord,
-            place_normal: hit_normal,
-            context: PlacementContext::new(MaterialForm::Natural, PlacementShape::Sphere, 1, 0),
-        };
-        let _ = execute_placement_transaction(
-            &mut inv,
-            PlayMode::Survival,
-            &mut streamer,
-            None,
-            reg,
-            &mound_req,
-        );
-        let block_guard = [
-            picked.place_coord[0] + 1,
-            picked.place_coord[1],
-            picked.place_coord[2],
-        ];
-        assert_eq!(
-            streamer.edit_block(block_guard, brick_id).modified_voxels,
-            1
+        let mut world = MemoryWorld::default();
+        let cc = ChunkCoord::new(0, 0, 0);
+        let chunk = ChunkData::from_fn(|idx| {
+            let [lx, ly, _] = idx.coords();
+            if ly <= 10 {
+                let d = if ly == 10 { 80 } else { 0 };
+                VoxelSample {
+                    natural: NaturalSample::from_density(d, NonZeroU16::new(grass_id.0).unwrap()),
+                    ..VoxelSample::AIR
+                }
+            } else if ly == 11 && lx == 12 {
+                VoxelSample {
+                    natural: NaturalSample::saturated(rock_id),
+                    ..VoxelSample::AIR
+                }
+            } else {
+                VoxelSample::AIR
+            }
+        });
+        world.insert_chunk(cc, chunk);
+        let block_guard = [13, 11, 12];
+        world.set_voxel(
+            block_guard,
+            VoxelSample {
+                block: brick_id,
+                ..VoxelSample::AIR
+            },
         );
 
-        let mut loaded_coords: Vec<ChunkCoord> = streamer.chunks().keys().copied().collect();
-        loaded_coords.sort_unstable_by_key(|c| (c.z, c.y, c.x));
-        let (baseline, baseline_solid_count) = capture_world_invariants(&streamer, &loaded_coords);
-        let sculpt_center = picked.place_coord;
+        let (baseline, baseline_solid) = capture_invariants(&world, cc);
+        let center = [12, 11, 12];
+        let mut smooth_changes = 0_usize;
+        let mut sharpen_changes = 0_usize;
 
-        // 连续执行 10 次 Smooth + 10 次 Sharpen（共 20 次塑形）。
-        let mut smooth_density_changes = 0_usize;
-        let mut sharpen_density_changes = 0_usize;
         for step in 0..20 {
             let mode = if step < 10 {
                 SculptMode::Smooth
             } else {
                 SculptMode::Sharpen
             };
-            let out = execute_sdf_sculpt(&mut streamer, sculpt_center, mode, 2, 0.60);
-            if step == 0 || step == 10 {
-                assert!(
-                    out.modified_voxels > 0,
-                    "initial step {step} ({mode:?}) should refine surface densities"
-                );
-            }
+            let out = execute_sdf_sculpt(&mut world, center, mode, 2, 0.60);
             if mode == SculptMode::Smooth {
-                smooth_density_changes += out.modified_voxels;
+                smooth_changes += out.modified_voxels;
             } else {
-                sharpen_density_changes += out.modified_voxels;
+                sharpen_changes += out.modified_voxels;
             }
-            if out.modified_voxels > 0 {
-                let mut step_ev = Vec::new();
-                streamer.poll(&mut step_ev);
-                let step_geoms: Vec<_> = step_ev
-                    .iter()
-                    .flat_map(|e| match e {
-                        crate::streamer::WorldEvent::MeshReady { coord, geometry } => {
-                            vec![(*coord, geometry)]
-                        }
-                        crate::streamer::WorldEvent::MeshSwap(b) => {
-                            b.install.iter().map(|(c, g)| (*c, g)).collect()
-                        }
-                        _ => Vec::new(),
-                    })
-                    .collect();
-                assert!(
-                    step_geoms.iter().any(|(_, geom)| !geom.is_empty()),
-                    "step {step} must produce valid updated surface meshes via poll()"
-                );
-                for (_, geom) in step_geoms {
-                    for v in &geom.vertices {
-                        assert!(v.position.iter().all(|c| c.is_finite()));
-                        assert!(v.normal.iter().all(|c| c.is_finite()));
-                    }
-                    for &idx in &geom.indices {
-                        assert!((idx as usize) < geom.vertices.len());
-                    }
-                }
-            }
-
-            let (after_step, solid_after) = capture_world_invariants(&streamer, &loaded_coords);
-            assert_eq!(solid_after, baseline_solid_count);
-            for (b, a) in baseline.iter().zip(after_step.iter()) {
+            let (after, solid_after) = capture_invariants(&world, cc);
+            assert_eq!(solid_after, baseline_solid);
+            for (b, a) in baseline.iter().zip(after.iter()) {
                 assert_eq!(b.0, a.0);
-                assert_eq!(b.1, a.1);
-                assert_eq!(
-                    b.2.inside, a.2.inside,
-                    "sign changed at {:?} {:?} on step {step}",
-                    a.0, a.1
-                );
-                assert_eq!(
-                    b.2.natural_id, a.2.natural_id,
-                    "NaturalId mutated on step {step}"
-                );
-                assert_eq!(b.2.block_id, a.2.block_id, "BlockId mutated on step {step}");
+                assert_eq!(b.1.inside, a.1.inside);
+                assert_eq!(b.1.natural_id, a.1.natural_id);
+                assert_eq!(b.1.block_id, a.1.block_id);
             }
         }
 
-        assert!(smooth_density_changes > 0);
-        assert!(sharpen_density_changes > 0);
-        let (final_state, _) = capture_world_invariants(&streamer, &loaded_coords);
-        let changed_densities = baseline
-            .iter()
-            .zip(final_state.iter())
-            .filter(|(b, a)| b.2.density != a.2.density)
-            .count();
-        assert!(
-            changed_densities > 0,
-            "20 passes must refine near-surface SDF densities"
-        );
-        assert_eq!(
-            sample_at(streamer.chunks(), block_guard).unwrap().block,
-            brick_id
-        );
+        assert!(smooth_changes > 0);
+        assert!(sharpen_changes > 0);
+        assert_eq!(world.sample_voxel(block_guard).unwrap().block, brick_id);
     }
 
     #[test]
@@ -564,26 +462,22 @@ mod tests {
         assert!((clamped.strength_f32() - 0.85).abs() < 1e-6);
         assert_eq!(clamped.strength_label(), "High");
 
-        let mut streamer = setup_l0_streamer();
+        let mut world = MemoryWorld::default();
         assert_eq!(
-            execute_sdf_sculpt(&mut streamer, [8, 10, 8], SculptMode::Smooth, 0, 0.60)
+            execute_sdf_sculpt(&mut world, [8, 10, 8], SculptMode::Smooth, 0, 0.60).modified_voxels,
+            0
+        );
+        assert_eq!(
+            execute_sdf_sculpt(&mut world, [8, 10, 8], SculptMode::Smooth, 2, 0.0).modified_voxels,
+            0
+        );
+        assert_eq!(
+            execute_sdf_sculpt(&mut world, [8, 10, 8], SculptMode::Smooth, 2, f32::NAN)
                 .modified_voxels,
             0
         );
         assert_eq!(
-            execute_sdf_sculpt(&mut streamer, [8, 10, 8], SculptMode::Smooth, 2, 0.0)
-                .modified_voxels,
-            0
-        );
-        assert_eq!(
-            execute_sdf_sculpt(&mut streamer, [8, 10, 8], SculptMode::Smooth, 2, f32::NAN)
-                .modified_voxels,
-            0
-        );
-        // 深空区域全 255 空气无渐变，塑形 0 修改。
-        assert_eq!(
-            execute_sdf_sculpt(&mut streamer, [8, 30, 8], SculptMode::Smooth, 2, 0.85)
-                .modified_voxels,
+            execute_sdf_sculpt(&mut world, [8, 30, 8], SculptMode::Smooth, 2, 0.85).modified_voxels,
             0
         );
     }

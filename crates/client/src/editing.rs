@@ -5,13 +5,13 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use voxel::{CHUNK_EDGE, ChunkCoord};
-use world::{
-    ContentRegistry, DockSlotStatus, MaterialForm, MinedVoxel, PickedVoxel, PlacementContext,
-    PlacementOutcome, PlacementPreview, PlacementRequest, PlayerAabb, SculptContext, SculptMode,
-    VOXEL_SIZE_METERS, WorldStreamer, execute_placement_transaction, execute_sdf_sculpt,
-    preview_placement,
+use simulation::{
+    DockSlotStatus, MinedVoxel, PickedVoxel, PlacementContext, PlacementOutcome, PlacementPreview,
+    PlacementRequest, PlayerAabb, SculptContext, SculptMode, break_natural_voxel, break_voxel,
+    execute_placement_transaction, execute_sdf_sculpt, pick_voxel_from_hit, preview_placement,
 };
+use voxel::{CHUNK_EDGE, ChunkCoord};
+use world::{ContentRegistry, MaterialForm, VOXEL_SIZE_METERS, WorldStreamer};
 
 use crate::inventory_ui::PlayerInventory;
 use crate::menu::PauseMenuState;
@@ -511,7 +511,7 @@ fn handle_editing(
     );
     let picked = aim
         .hit
-        .and_then(|h| streamer.pick_voxel_from_hit(h).map(|p| (h.normal, p)));
+        .and_then(|h| pick_voxel_from_hit(streamer, h).map(|p| (h.normal, p)));
 
     let Some((hit_normal, target)) = picked else {
         edit_state.mining.reset();
@@ -635,9 +635,9 @@ fn handle_editing(
     if should_break {
         let reg = Arc::clone(&edit_state.registry);
         let (outcome, mined) = if target.is_block {
-            streamer.break_voxel(target.break_coord, &reg)
+            break_voxel(streamer, target.break_coord, &reg)
         } else {
-            streamer.break_natural_voxel(target.break_coord, &reg)
+            break_natural_voxel(streamer, target.break_coord, &reg)
         };
         if outcome.modified_voxels > 0 {
             if !is_creative
@@ -748,8 +748,8 @@ fn handle_editing(
 }
 
 fn collect_mined_material(
-    inventory: &mut world::SpatialInventory,
-    dock: &mut world::QuickAccessBar,
+    inventory: &mut simulation::SpatialInventory,
+    dock: &mut simulation::QuickAccessBar,
     item_id: &str,
     registry: &ContentRegistry,
 ) {
@@ -915,11 +915,9 @@ mod tests {
     use bevy::input::touch::TouchPhase;
     use bevy::window::{CursorOptions, WindowResolution};
     use mesher::decode_block_material;
+    use simulation::PlacementShape;
     use voxel::{BlockId, ChunkCoord, LocalPos};
-    use world::{
-        CharacterState, PlacementShape, StreamerConfig, TerrainConfig, TerrainGenerator,
-        WorldStreamer,
-    };
+    use world::{CharacterState, StreamerConfig, TerrainConfig, TerrainGenerator, WorldStreamer};
 
     use super::*;
     use crate::player::{ColliderHoldState, PlayerPlugin, PlayerState};
@@ -1122,8 +1120,7 @@ mod tests {
                 .collider()
                 .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
                 .expect("初始地表必须存在");
-            let place_coord = streamer
-                .pick_voxel_from_hit(ground_hit)
+            let place_coord = pick_voxel_from_hit(streamer, ground_hit)
                 .unwrap()
                 .place_coord;
             (ground_hit.point_m, place_coord)
@@ -1371,14 +1368,14 @@ mod tests {
     #[test]
     fn mined_material_only_auto_binds_after_successful_inventory_insert() {
         let registry = ContentRegistry::builtin_core();
-        let mut full_inventory = world::SpatialInventory::new(1, 1);
+        let mut full_inventory = simulation::SpatialInventory::new(1, 1);
         assert_eq!(full_inventory.add_item("core:rock", 1, registry), 0);
-        let mut dock = world::QuickAccessBar::default();
+        let mut dock = simulation::QuickAccessBar::default();
 
         collect_mined_material(&mut full_inventory, &mut dock, "core:sand", registry);
         assert!(dock.active_entry().is_none());
 
-        let mut available_inventory = world::SpatialInventory::new(1, 1);
+        let mut available_inventory = simulation::SpatialInventory::new(1, 1);
         collect_mined_material(&mut available_inventory, &mut dock, "core:sand", registry);
         assert_eq!(available_inventory.total_count("core:sand"), 1);
         assert_eq!(dock.active_entry().unwrap().target.item_id(), "core:sand");
@@ -1441,7 +1438,7 @@ mod tests {
         // 1. 创造模式下 Dock 槽绑定并选中 Lantern Stone -> 光源目标与 PointLight 同步点亮。
         {
             let mut inv = app.world_mut().resource_mut::<PlayerInventory>();
-            inv.profile.play_mode = world::PlayMode::Creative;
+            inv.profile.play_mode = simulation::PlayMode::Creative;
             assert!(inv.profile.dock.bind_type(
                 0,
                 "core:lantern_stone",
@@ -1469,7 +1466,7 @@ mod tests {
         app.world_mut()
             .resource_mut::<PlayerInventory>()
             .profile
-            .play_mode = world::PlayMode::Survival;
+            .play_mode = simulation::PlayMode::Survival;
         app.update();
         assert_eq!(
             app.world().resource::<HandheldLightTarget>().emissive,

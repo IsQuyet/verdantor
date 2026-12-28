@@ -1,7 +1,6 @@
-use std::collections::HashSet;
+//! 纯运行时二维网格空间背包与玩家状态模型（零持久化、零 serde 依赖）。
 
 use content::{ContentRegistry, ItemDef, RecipeDef};
-use serde::{Deserialize, Serialize};
 
 use crate::placement::QuickAccessBar;
 
@@ -10,19 +9,16 @@ pub const DEFAULT_INVENTORY_WIDTH: u8 = 10;
 /// 默认空间背包行数（纵向格数）。
 pub const DEFAULT_INVENTORY_HEIGHT: u8 = 8;
 
-const MAX_PERSISTED_DIM: u8 = 32;
-
-/// 单世界游玩模式（持久化至 `world.redb` 的 `player_state` 表，切换回 `Survival` 保留原 10×8 背包）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// 单世界游玩模式（切换回 `Survival` 保留原 10×8 背包）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlayMode {
     #[default]
     Survival,
     Creative,
 }
 
-/// 10×8 空间背包中的单个占用实例（`instance_id` 单调递增，供 M6.3b Dock 直接引用）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 二维网格空间背包中的单个占用实例（`instance_id` 单调递增，供快捷栏直接引用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemInstance {
     pub instance_id: u64,
     pub item_id: String,
@@ -80,6 +76,68 @@ impl SpatialInventory {
             next_instance_id: 1,
             instances: Vec::new(),
         }
+    }
+
+    /// 从经外部校验的持久化记录还原背包，逐项复核堆叠上限与非重叠不变量。
+    pub fn from_parts(
+        width: u8,
+        height: u8,
+        next_instance_id: u64,
+        instances: Vec<ItemInstance>,
+        content: &ContentRegistry,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!("Invalid inventory dimensions {width}x{height}"));
+        }
+        if next_instance_id == 0 {
+            return Err("Inventory next_instance_id must be non-zero".to_owned());
+        }
+        let mut inv = Self::new(width, height);
+        inv.next_instance_id = next_instance_id;
+        for inst in instances {
+            if inst.instance_id == 0 || inst.instance_id >= next_instance_id {
+                return Err(format!(
+                    "Inventory instance ID {} out of range 1..{next_instance_id}",
+                    inst.instance_id
+                ));
+            }
+            if inv
+                .instances
+                .iter()
+                .any(|existing| existing.instance_id == inst.instance_id)
+            {
+                return Err(format!(
+                    "Duplicate inventory instance ID {}",
+                    inst.instance_id
+                ));
+            }
+            if inst.item_id.trim().is_empty() || inst.count == 0 {
+                return Err(format!(
+                    "Inventory instance {} has empty item_id or zero count",
+                    inst.instance_id
+                ));
+            }
+            let (w, h) = match content.item_by_id(&inst.item_id) {
+                Some(def) => {
+                    if inst.count > def.stack_limit {
+                        return Err(format!(
+                            "Inventory instance {} ('{}') count {} exceeds limit {}",
+                            inst.instance_id, inst.item_id, inst.count, def.stack_limit
+                        ));
+                    }
+                    rotated_dims(def, inst.rotated)
+                }
+                None => (1, 1),
+            };
+            if !inv.can_place_rect(inst.x, inst.y, w, h, None, content) {
+                return Err(format!(
+                    "Inventory instance {} ('{}') at ({}, {}) size {}x{} is out of bounds or overlaps",
+                    inst.instance_id, inst.item_id, inst.x, inst.y, w, h
+                ));
+            }
+            inv.instances.push(inst);
+        }
+        Ok(inv)
     }
 
     #[inline]
@@ -499,348 +557,12 @@ impl SpatialInventory {
     }
 }
 
-/// 单个世界绑定的玩家状态（持久化于 `world.redb` 的 `player_state` 表，与地形脏块单笔 ACID 提交）。
+/// 单个世界绑定的纯运行时玩家模拟状态（与存储模型解耦，由调用层显式转换落盘）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlayerProfile {
     pub play_mode: PlayMode,
     pub inventory: SpatialInventory,
     pub dock: QuickAccessBar,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawPlayerProfile {
-    play_mode: PlayMode,
-    width: u8,
-    height: u8,
-    next_instance_id: u64,
-    #[serde(default)]
-    instances: Vec<ItemInstance>,
-    #[serde(default)]
-    dock: QuickAccessBar,
-}
-
-fn parse_and_validate_raw(text: &str) -> Result<RawPlayerProfile, String> {
-    let raw: RawPlayerProfile =
-        toml::from_str(text).map_err(|e| format!("Failed to parse player profile: {e}"))?;
-    if raw.width == 0
-        || raw.height == 0
-        || raw.width > MAX_PERSISTED_DIM
-        || raw.height > MAX_PERSISTED_DIM
-    {
-        return Err(format!(
-            "Invalid player profile inventory dimensions {}x{}",
-            raw.width, raw.height
-        ));
-    }
-    if raw.next_instance_id == 0 {
-        return Err("player profile next_instance_id must be non-zero".to_owned());
-    }
-
-    let mut seen_ids = HashSet::with_capacity(raw.instances.len());
-    for inst in &raw.instances {
-        if inst.instance_id == 0 || inst.instance_id >= raw.next_instance_id {
-            return Err(format!(
-                "player profile instance ID {} out of range 1..{}",
-                inst.instance_id, raw.next_instance_id
-            ));
-        }
-        if !seen_ids.insert(inst.instance_id) {
-            return Err(format!(
-                "Duplicate instance ID {} in player profile",
-                inst.instance_id
-            ));
-        }
-        if inst.item_id.trim().is_empty() || inst.count == 0 {
-            return Err(format!(
-                "player profile instance {} has empty item_id or zero count",
-                inst.instance_id
-            ));
-        }
-        if inst.x >= raw.width || inst.y >= raw.height {
-            return Err(format!(
-                "player profile instance {} ('{}') origin ({}, {}) out of bounds {}x{}",
-                inst.instance_id, inst.item_id, inst.x, inst.y, raw.width, raw.height
-            ));
-        }
-    }
-    Ok(raw)
-}
-
-impl PlayerProfile {
-    /// 从 TOML 载荷解析并校验背包坐标、堆叠上限与非重叠不变量。
-    pub fn from_toml_str(text: &str, content: &ContentRegistry) -> Result<Self, String> {
-        let raw = parse_and_validate_raw(text)?;
-
-        let mut inv = SpatialInventory::new(raw.width, raw.height);
-        inv.next_instance_id = raw.next_instance_id;
-
-        for inst in raw.instances {
-            let (w, h) = match content.item_by_id(&inst.item_id) {
-                Some(def) => {
-                    if inst.count > def.stack_limit {
-                        return Err(format!(
-                            "player profile instance {} ('{}') count {} exceeds limit {}",
-                            inst.instance_id, inst.item_id, inst.count, def.stack_limit
-                        ));
-                    }
-                    rotated_dims(def, inst.rotated)
-                }
-                None => (1, 1),
-            };
-            if !inv.can_place_rect(inst.x, inst.y, w, h, None, content) {
-                return Err(format!(
-                    "player profile instance {} ('{}') at ({}, {}) size {}x{} is out of bounds or overlaps",
-                    inst.instance_id, inst.item_id, inst.x, inst.y, w, h
-                ));
-            }
-            inv.instances.push(inst);
-        }
-
-        Ok(Self {
-            play_mode: raw.play_mode,
-            inventory: inv,
-            dock: raw.dock,
-        })
-    }
-
-    /// 转换为 `storage::PersistedPlayerState`（结构化持久化模型）。
-    #[must_use]
-    pub fn to_persisted(&self) -> storage::PersistedPlayerState {
-        let play_mode = match self.play_mode {
-            PlayMode::Survival => storage::PersistedPlayMode::Survival,
-            PlayMode::Creative => storage::PersistedPlayMode::Creative,
-        };
-        let instances = self
-            .inventory
-            .instances
-            .iter()
-            .map(|inst| storage::PersistedItemInstance {
-                instance_id: inst.instance_id,
-                item_id: inst.item_id.clone(),
-                count: inst.count,
-                x: inst.x,
-                y: inst.y,
-                rotated: inst.rotated,
-            })
-            .collect();
-        let entries = self
-            .dock
-            .slots()
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, entry)| {
-                let entry = entry.as_ref()?;
-                let target = match &entry.target {
-                    crate::placement::DockTarget::ItemType { item_id } => {
-                        storage::PersistedDockTarget::ItemType {
-                            item_id: item_id.clone(),
-                        }
-                    }
-                    crate::placement::DockTarget::Instance {
-                        instance_id,
-                        item_id,
-                    } => storage::PersistedDockTarget::Instance {
-                        instance_id: *instance_id,
-                        item_id: item_id.clone(),
-                    },
-                };
-                let shape = match entry.context.shape {
-                    crate::placement::PlacementShape::Single => {
-                        storage::PersistedPlacementShape::Single
-                    }
-                    crate::placement::PlacementShape::Wall => {
-                        storage::PersistedPlacementShape::Wall
-                    }
-                    crate::placement::PlacementShape::Slab => {
-                        storage::PersistedPlacementShape::Slab
-                    }
-                    crate::placement::PlacementShape::Sphere => {
-                        storage::PersistedPlacementShape::Sphere
-                    }
-                };
-                let natural_mode = match entry.context.natural_mode {
-                    crate::placement::NaturalPlacementMode::Standard => {
-                        storage::PersistedNaturalPlacementMode::Standard
-                    }
-                    crate::placement::NaturalPlacementMode::Adaptive => {
-                        storage::PersistedNaturalPlacementMode::Adaptive
-                    }
-                    crate::placement::NaturalPlacementMode::Flatten => {
-                        storage::PersistedNaturalPlacementMode::Flatten
-                    }
-                };
-                let sculpt_mode = match entry.sculpt.mode {
-                    crate::sculpt::SculptMode::Smooth => storage::PersistedSculptMode::Smooth,
-                    crate::sculpt::SculptMode::Sharpen => storage::PersistedSculptMode::Sharpen,
-                };
-                Some(storage::PersistedDockEntry {
-                    slot: slot as u8,
-                    target,
-                    context: storage::PersistedPlacementContext {
-                        surface: entry.context.surface,
-                        shape,
-                        size: entry.context.effective_size(),
-                        rotation: entry.context.rotation % 4,
-                        natural_mode,
-                    },
-                    sculpt: storage::PersistedSculptContext {
-                        mode: sculpt_mode,
-                        radius: entry
-                            .sculpt
-                            .effective_radius(crate::sculpt::MAX_SCULPT_RADIUS),
-                        strength: entry.sculpt.strength_level(),
-                    },
-                })
-            })
-            .collect();
-        storage::PersistedPlayerState {
-            play_mode,
-            inventory_width: self.inventory.width,
-            inventory_height: self.inventory.height,
-            next_instance_id: self.inventory.next_instance_id.max(1),
-            instances,
-            dock: storage::PersistedDockState {
-                active_slot: self
-                    .dock
-                    .active_slot()
-                    .min(self.dock.slot_count().saturating_sub(1))
-                    as u8,
-                entries,
-            },
-        }
-    }
-
-    /// 从 `storage::PersistedPlayerState` 校验并还原运行时玩家状态（`None` 返回默认值）。
-    pub fn from_persisted(
-        state: Option<&storage::PersistedPlayerState>,
-        content: &ContentRegistry,
-    ) -> Result<Self, String> {
-        let Some(state) = state else {
-            return Ok(Self::default());
-        };
-        state
-            .validate(std::io::ErrorKind::InvalidData)
-            .map_err(|e| e.to_string())?;
-        let play_mode = match state.play_mode {
-            storage::PersistedPlayMode::Survival => PlayMode::Survival,
-            storage::PersistedPlayMode::Creative => PlayMode::Creative,
-        };
-        let mut inv = SpatialInventory::new(state.inventory_width, state.inventory_height);
-        inv.next_instance_id = state.next_instance_id;
-        for inst in &state.instances {
-            let (w, h) = match content.item_by_id(&inst.item_id) {
-                Some(def) => {
-                    if inst.count > def.stack_limit {
-                        return Err(format!(
-                            "player profile instance {} ('{}') count {} exceeds limit {}",
-                            inst.instance_id, inst.item_id, inst.count, def.stack_limit
-                        ));
-                    }
-                    rotated_dims(def, inst.rotated)
-                }
-                None => (1, 1),
-            };
-            if !inv.can_place_rect(inst.x, inst.y, w, h, None, content) {
-                return Err(format!(
-                    "player profile instance {} ('{}') at ({}, {}) size {}x{} is out of bounds or overlaps",
-                    inst.instance_id, inst.item_id, inst.x, inst.y, w, h
-                ));
-            }
-            inv.instances.push(ItemInstance {
-                instance_id: inst.instance_id,
-                item_id: inst.item_id.clone(),
-                count: inst.count,
-                x: inst.x,
-                y: inst.y,
-                rotated: inst.rotated,
-            });
-        }
-        let mut dock = QuickAccessBar::default();
-        let _ = dock.select(usize::from(state.dock.active_slot));
-        for entry in &state.dock.entries {
-            let shape = match entry.context.shape {
-                storage::PersistedPlacementShape::Single => {
-                    crate::placement::PlacementShape::Single
-                }
-                storage::PersistedPlacementShape::Wall => crate::placement::PlacementShape::Wall,
-                storage::PersistedPlacementShape::Slab => crate::placement::PlacementShape::Slab,
-                storage::PersistedPlacementShape::Sphere => {
-                    crate::placement::PlacementShape::Sphere
-                }
-            };
-            let natural_mode = match entry.context.natural_mode {
-                storage::PersistedNaturalPlacementMode::Standard => {
-                    crate::placement::NaturalPlacementMode::Standard
-                }
-                storage::PersistedNaturalPlacementMode::Adaptive => {
-                    crate::placement::NaturalPlacementMode::Adaptive
-                }
-                storage::PersistedNaturalPlacementMode::Flatten => {
-                    crate::placement::NaturalPlacementMode::Flatten
-                }
-            };
-            let sculpt_mode = match entry.sculpt.mode {
-                storage::PersistedSculptMode::Smooth => crate::sculpt::SculptMode::Smooth,
-                storage::PersistedSculptMode::Sharpen => crate::sculpt::SculptMode::Sharpen,
-            };
-            let context = crate::placement::PlacementContext::new(
-                entry.context.surface,
-                shape,
-                entry.context.size,
-                entry.context.rotation,
-            )
-            .with_natural_mode(natural_mode);
-            let sculpt = crate::sculpt::SculptContext::new(
-                sculpt_mode,
-                entry.sculpt.radius,
-                entry.sculpt.strength,
-            );
-            let slot = usize::from(entry.slot);
-            match &entry.target {
-                storage::PersistedDockTarget::ItemType { item_id } => {
-                    let _ = dock.bind_type(slot, item_id.clone(), context);
-                }
-                storage::PersistedDockTarget::Instance {
-                    instance_id,
-                    item_id,
-                } => {
-                    let _ = dock.bind_instance(slot, *instance_id, item_id.clone(), context);
-                }
-            }
-            if let Some(slot_entry) = dock.entry_mut(slot) {
-                slot_entry.sculpt = sculpt;
-            }
-        }
-        Ok(Self {
-            play_mode,
-            inventory: inv,
-            dock,
-        })
-    }
-
-    /// 序列化为 `world.redb` 权威玩家状态载荷（TOML 编码文本）。
-    pub fn to_toml_string(&self) -> Result<String, String> {
-        if self.inventory.width == 0
-            || self.inventory.height == 0
-            || self.inventory.width > MAX_PERSISTED_DIM
-            || self.inventory.height > MAX_PERSISTED_DIM
-        {
-            return Err(format!(
-                "Invalid player profile inventory dimensions {}x{}",
-                self.inventory.width, self.inventory.height
-            ));
-        }
-        let raw = RawPlayerProfile {
-            play_mode: self.play_mode,
-            width: self.inventory.width,
-            height: self.inventory.height,
-            next_instance_id: self.inventory.next_instance_id.max(1),
-            instances: self.inventory.instances.clone(),
-            dock: self.dock.clone(),
-        };
-        toml::to_string_pretty(&raw).map_err(|e| format!("Failed to serialize player profile: {e}"))
-    }
 }
 
 #[inline]
@@ -879,38 +601,9 @@ const fn rects_overlap(a: [u8; 4], b: [u8; 4]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
     use content::MaterialForm;
 
     use super::*;
-    use storage::{SaveCheckpoint, WorldMeta, WorldStorage};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "verdantor_inv_test_{tag}_{}_{id}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn spatial_placement_auto_rotate_bounds_and_unified_material_stacking() {
@@ -921,7 +614,6 @@ mod tests {
         assert_eq!(inv.total_cells(), 80);
         assert_eq!(inv.occupied_cells(reg), 0);
 
-        // 1. 统一物质模型：core:rock（自然或硬质同一 item_id）直接合并进同一 1x1 堆叠，直到 stack_limit=100。
         assert_eq!(inv.add_item("core:rock", 40, reg), 0);
         assert_eq!(inv.add_item("core:rock", 70, reg), 0);
         assert_eq!(inv.total_count("core:rock"), 110);
@@ -935,14 +627,12 @@ mod tests {
         );
         assert_eq!(inv.instance_at(10, 0, reg), None);
 
-        // 验证核心包中自然物质均支持双形态。
         for mat_id in ["core:grass", "core:soil", "core:rock", "core:sand"] {
             let place = reg.item_by_id(mat_id).unwrap().place.as_ref().unwrap();
             assert!(place.supports(MaterialForm::Natural));
             assert!(place.supports(MaterialForm::Block));
         }
 
-        // 2. 在只剩最右侧 1x2 竖条空位时添加 2x1 砖块 -> 必须自动旋转 90° (1x2) 放入，再加满后准确返回余量。
         let mut narrow = SpatialInventory::new(3, 2);
         for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
             let id = narrow.alloc_instance_id();
@@ -970,17 +660,15 @@ mod tests {
     fn move_rotate_merge_overflow_and_atomic_split_and_consume() {
         let reg = ContentRegistry::builtin_core();
         let mut inv = SpatialInventory::new(4, 3);
-        assert_eq!(inv.add_item("core:brick", 150, reg), 0); // id=1 @ (0,0) 2x1
+        assert_eq!(inv.add_item("core:brick", 150, reg), 0);
         let id1 = inv.instances()[0].instance_id;
 
-        // 越界移动必须拒绝且原坐标不变。
         assert_eq!(
             inv.move_or_merge(id1, 3, 0, false, reg),
             MoveOutcome::Rejected
         );
         assert_eq!(inv.instance(id1).unwrap().x, 0);
 
-        // 旋转 90° 放在 (3, 0) (占 1x2: (3,0)-(3,1))。
         assert_eq!(inv.move_or_merge(id1, 3, 0, true, reg), MoveOutcome::Moved);
         assert_eq!(
             inv.effective_size(inv.instance(id1).unwrap(), reg),
@@ -988,13 +676,11 @@ mod tests {
         );
         assert_eq!(inv.instance_at(3, 1, reg), Some(id1));
 
-        // 对半拆分 -> id2 数量 75, id1 数量 75。
         let id2 = inv.split_stack(id1, 75, reg).expect("split half");
         assert_eq!(inv.instance(id1).unwrap().count, 75);
         assert_eq!(inv.instance(id2).unwrap().count, 75);
         assert_eq!(inv.total_count("core:brick"), 150);
 
-        // 添加至 2x2 测试合并溢出：放第三堆叠 150 个，向 75 堆叠合并时目标满 200、余量 25 留原位。
         assert_eq!(inv.move_or_merge(id2, 0, 0, false, reg), MoveOutcome::Moved);
         let _id3 = inv.split_stack(id1, 25, reg).expect("split 25");
         assert_eq!(inv.instance(id1).unwrap().count, 50);
@@ -1009,11 +695,9 @@ mod tests {
         assert!(inv.instance(id1).is_none());
         assert_eq!(inv.instance(id2).unwrap().count, 125);
 
-        // 再合并 id3(25) + 另一满堆或溢出：先加满一格后合并，验证余量留原位。
-        assert_eq!(inv.add_item("core:brick", 120, reg), 0); // id2 满 200, id3 增至 70
-        let id4_count = inv.total_count("core:brick");
-        assert_eq!(id4_count, 270);
-        // 新建一个小堆 80 合并到 id3(70) (stack_limit=200) -> 全部并入；再试跨界多碰撞拒绝。
+        assert_eq!(inv.add_item("core:brick", 120, reg), 0);
+        assert_eq!(inv.total_count("core:brick"), 270);
+
         let mut merge_inv = SpatialInventory::new(4, 2);
         let a = merge_inv.alloc_instance_id();
         merge_inv.instances.push(ItemInstance {
@@ -1042,14 +726,12 @@ mod tests {
             y: 1,
             rotated: false,
         });
-        // 同时重叠 b 与 c（2 个实例）-> 必须拒绝且数量与坐标零变化。
         assert_eq!(
             merge_inv.move_or_merge(a, 1, 0, true, reg),
             MoveOutcome::Rejected
         );
         assert_eq!(merge_inv.instance(a).unwrap().count, 150);
         assert_eq!(merge_inv.instance(b).unwrap().count, 100);
-        // 仅重叠 b -> 合并 100 至 b(200)，余量 50 留原位 a(0,0)。
         assert_eq!(
             merge_inv.move_or_merge(a, 2, 0, false, reg),
             MoveOutcome::Merged {
@@ -1061,14 +743,12 @@ mod tests {
         assert_eq!(merge_inv.instance(a).unwrap().count, 50);
         assert_eq!(merge_inv.instance(b).unwrap().count, 200);
 
-        // 满包拆分必须拒绝且不丢物。
         let mut full = SpatialInventory::new(1, 1);
         full.add_item("core:rock", 10, reg);
         let r_id = full.instances()[0].instance_id;
         assert_eq!(full.split_stack(r_id, 5, reg), None);
         assert_eq!(full.total_count("core:rock"), 10);
 
-        // 跨堆叠扣减：不足原子拒绝，足够时按需跨堆扣减并释放归零实例。
         assert!(!merge_inv.consume_item("core:brick", 251));
         assert_eq!(merge_inv.total_count("core:brick"), 250);
         assert!(merge_inv.consume_item("core:brick", 60));
@@ -1083,7 +763,6 @@ mod tests {
         let stone_recipe = reg.recipe_by_id("core:stone_from_rock").unwrap();
         let pick_recipe = reg.recipe_by_id("core:stone_pick").unwrap();
 
-        // 1. 恰好 2x1 满格背包放 2 堆叠 core:rock x1 -> 扣料后腾出 2x1 格子刚好容纳 core:stone x2 (2x1)！
         let mut tight = SpatialInventory::new(2, 1);
         let id1 = tight.alloc_instance_id();
         tight.instances.push(ItemInstance {
@@ -1109,18 +788,14 @@ mod tests {
         assert_eq!(tight.total_count("core:stone"), 2);
         assert_eq!(tight.occupied_cells(reg), 2);
 
-        // 2. 1x2? 若 2x1 格子装了 core:rock x3，无法放下 stone_pick(1x2) 且不旋转...
-        // 注意 1x2 旋转 90° 可成 2x1；故改用 3x1 装 core:rock x3 + 2x1 阻挡：
-        // 在 3x1 背包放入 (0,0) rock x1, (1,0) rock x3 (仅消耗一部分时未释放格子!) -> 只腾出 1 格，放不下 2x1 stone_pick!
         let mut blocked = SpatialInventory::new(3, 1);
-        blocked.add_item("core:grass", 1, reg); // (0,0)
-        blocked.add_item("core:soil", 1, reg); // (1,0)
-        blocked.add_item("core:rock", 5, reg); // (2,0) 占 1 格，消耗 3 后剩余 2 仍占 (2,0) -> 0 空位！
+        blocked.add_item("core:grass", 1, reg);
+        blocked.add_item("core:soil", 1, reg);
+        blocked.add_item("core:rock", 5, reg);
         assert!(!blocked.can_craft(pick_recipe, reg));
         assert!(!blocked.craft(pick_recipe, reg));
-        assert_eq!(blocked.total_count("core:rock"), 5); // 绝不吞料！
+        assert_eq!(blocked.total_count("core:rock"), 5);
 
-        // 3. 合成 core:stone_pick 成功后最佳挖矿倍率自动提升至 2.5x。
         let mut bag = SpatialInventory::default();
         assert!((bag.best_mining_speed(reg) - 1.0).abs() < 1e-6);
         bag.add_item("core:rock", 3, reg);
@@ -1131,73 +806,36 @@ mod tests {
     }
 
     #[test]
-    fn player_profile_redb_roundtrip_initial_default_and_corruption_rejection() {
+    fn from_parts_rejects_overlap_duplicate_ids_and_stack_overflow() {
         let reg = ContentRegistry::builtin_core();
-        let dir = TempDir::new("player_redb");
+        let bad_overlap = vec![
+            ItemInstance {
+                instance_id: 1,
+                item_id: "core:brick".to_owned(),
+                count: 5,
+                x: 0,
+                y: 0,
+                rotated: false,
+            },
+            ItemInstance {
+                instance_id: 2,
+                item_id: "core:rock".to_owned(),
+                count: 1,
+                x: 1,
+                y: 0,
+                rotated: false,
+            },
+        ];
+        assert!(SpatialInventory::from_parts(4, 4, 3, bad_overlap, reg).is_err());
 
-        // 1. 新建 world.redb 时 `player_state` 表初始为空，解码为默认空 10x8 Survival 档案，绝不生成独立 player.toml。
-        let storage =
-            WorldStorage::create_new(&dir.0, WorldMeta::with_seed(42)).expect("create storage");
-        assert!(!dir.0.join("player.toml").exists());
-        let raw_initial = storage.load_player_state().expect("initial player state");
-        assert!(raw_initial.is_none());
-        let initial = PlayerProfile::from_persisted(raw_initial.as_ref(), reg)
-            .expect("initial player profile");
-        assert_eq!(initial.play_mode, PlayMode::Survival);
-        assert_eq!(initial.inventory.width(), 10);
-        assert_eq!(initial.inventory.height(), 8);
-        assert!(initial.inventory.instances().is_empty());
-
-        // 2. 写入非默认位置、旋转、数量与 Creative 模式，单笔事务落盘后重载完全一致且零 player.toml。
-        let mut profile = PlayerProfile {
-            play_mode: PlayMode::Creative,
-            inventory: SpatialInventory::default(),
-            dock: QuickAccessBar::default(),
-        };
-        profile.inventory.add_item("core:brick", 12, reg);
-        let id = profile.inventory.instances()[0].instance_id;
-        assert_eq!(
-            profile.inventory.move_or_merge(id, 7, 4, true, reg),
-            MoveOutcome::Moved
-        );
-        profile.inventory.add_item("core:stone_pick", 1, reg);
-        let meta = storage.meta();
-        storage
-            .save_checkpoint_blocking(SaveCheckpoint {
-                chunks: Vec::new(),
-                meta,
-                player_state: Some(profile.to_persisted()),
-            })
-            .expect("commit player profile to world.redb");
-        storage.flush_and_shutdown().expect("shutdown");
-        assert!(!dir.0.join("player.toml").exists());
-
-        let reloaded_raw = WorldStorage::read_player_state(&dir.0).expect("reload bytes");
-        let reloaded =
-            PlayerProfile::from_persisted(reloaded_raw.as_ref(), reg).expect("reload profile");
-        assert_eq!(reloaded, profile);
-
-        // 3. 损坏/越界/重叠载荷必须严格拒绝。
-        let bad_overlap = r#"
-play_mode = "survival"
-width = 4
-height = 4
-next_instance_id = 3
-[[instances]]
-instance_id = 1
-item_id = "core:brick"
-count = 5
-x = 0
-y = 0
-rotated = false
-[[instances]]
-instance_id = 2
-item_id = "core:rock"
-count = 1
-x = 1
-y = 0
-rotated = false
-"#;
-        assert!(PlayerProfile::from_toml_str(bad_overlap, reg).is_err());
+        let overflow = vec![ItemInstance {
+            instance_id: 1,
+            item_id: "core:rock".to_owned(),
+            count: 999,
+            x: 0,
+            y: 0,
+            rotated: false,
+        }];
+        assert!(SpatialInventory::from_parts(4, 4, 2, overflow, reg).is_err());
     }
 }

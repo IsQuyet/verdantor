@@ -3,8 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use world::toml;
-
 use super::report_model::{
     BenchReport, PhaseMetrics, RawFrameSample, StreamingDeliveryProbeReport,
 };

@@ -17,7 +17,9 @@ test-support = []
 bevy.workspace = true
 image.workspace = true
 mesher = { path = "../mesher" }
+serde.workspace = true
 storage = { path = "../storage" }
+toml.workspace = true
 voxel = { path = "../voxel" }
 world = { path = "../world" }
 

@@ -9,11 +9,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::prelude::*;
-use storage::{WorldMeta, WorldStorage};
+use simulation::{
+    DockTarget, NaturalPlacementMode, PlacementContext, PlacementShape, PlayMode, PlayerProfile,
+    SculptContext, SculptMode, SpatialInventory,
+};
+use storage::{
+    PersistedDockEntry, PersistedDockState, PersistedDockTarget, PersistedItemInstance,
+    PersistedNaturalPlacementMode, PersistedPlacementContext, PersistedPlacementShape,
+    PersistedPlayMode, PersistedPlayerState, PersistedSculptContext, PersistedSculptMode,
+    WorldMeta, WorldStorage,
+};
 #[cfg(test)]
 use voxel::BlockId;
 use voxel::ChunkCoord;
-use world::{ContentRegistry, PlayerProfile, WorldStreamer};
+use world::{ContentRegistry, WorldStreamer};
 
 use crate::inventory_ui::PlayerInventory;
 use crate::menu::PauseSaveError;
@@ -306,9 +315,12 @@ fn autosave_world_checkpoint(
     }
 
     let meta = updated_meta.unwrap_or_else(|| storage.meta());
-    let profile = ctx.inventory.as_deref().map(|inv| &inv.profile);
+    let player_state = ctx
+        .inventory
+        .as_deref()
+        .map(|inv| profile_to_persisted(&inv.profile));
     let target_profile_rev = guard.profile_rev;
-    if streamer.try_submit_checkpoint(meta, profile) {
+    if streamer.try_submit_checkpoint(meta, player_state.as_ref()) {
         // 投递瞬间不推进 saved_profile_rev 与 last_pose；仅在确认成功回执后提交已保存状态。
         guard.pending_autosave = Some(PendingAutosave {
             expected_seq: completed_seq.wrapping_add(1),
@@ -358,6 +370,177 @@ pub(crate) fn build_updated_meta(
     }
 }
 
+/// 将运行时 `simulation::PlayerProfile` 显式映射为持久化层 `storage::PersistedPlayerState`。
+#[must_use]
+pub(crate) fn profile_to_persisted(profile: &PlayerProfile) -> PersistedPlayerState {
+    let play_mode = match profile.play_mode {
+        PlayMode::Survival => PersistedPlayMode::Survival,
+        PlayMode::Creative => PersistedPlayMode::Creative,
+    };
+    let instances = profile
+        .inventory
+        .instances()
+        .iter()
+        .map(|inst| PersistedItemInstance {
+            instance_id: inst.instance_id,
+            item_id: inst.item_id.clone(),
+            count: inst.count,
+            x: inst.x,
+            y: inst.y,
+            rotated: inst.rotated,
+        })
+        .collect();
+    let entries = profile
+        .dock
+        .slots()
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, entry)| {
+            let entry = entry.as_ref()?;
+            let target = match &entry.target {
+                DockTarget::ItemType { item_id } => PersistedDockTarget::ItemType {
+                    item_id: item_id.clone(),
+                },
+                DockTarget::Instance {
+                    instance_id,
+                    item_id,
+                } => PersistedDockTarget::Instance {
+                    instance_id: *instance_id,
+                    item_id: item_id.clone(),
+                },
+            };
+            let shape = match entry.context.shape {
+                PlacementShape::Single => PersistedPlacementShape::Single,
+                PlacementShape::Wall => PersistedPlacementShape::Wall,
+                PlacementShape::Slab => PersistedPlacementShape::Slab,
+                PlacementShape::Sphere => PersistedPlacementShape::Sphere,
+            };
+            let natural_mode = match entry.context.natural_mode {
+                NaturalPlacementMode::Standard => PersistedNaturalPlacementMode::Standard,
+                NaturalPlacementMode::Adaptive => PersistedNaturalPlacementMode::Adaptive,
+                NaturalPlacementMode::Flatten => PersistedNaturalPlacementMode::Flatten,
+            };
+            let sculpt_mode = match entry.sculpt.mode {
+                SculptMode::Smooth => PersistedSculptMode::Smooth,
+                SculptMode::Sharpen => PersistedSculptMode::Sharpen,
+            };
+            Some(PersistedDockEntry {
+                slot: slot as u8,
+                target,
+                context: PersistedPlacementContext {
+                    surface: entry.context.surface,
+                    shape,
+                    size: entry.context.effective_size(),
+                    rotation: entry.context.rotation % 4,
+                    natural_mode,
+                },
+                sculpt: PersistedSculptContext {
+                    mode: sculpt_mode,
+                    radius: entry.sculpt.effective_radius(simulation::MAX_SCULPT_RADIUS),
+                    strength: entry.sculpt.strength_level(),
+                },
+            })
+        })
+        .collect();
+    PersistedPlayerState {
+        play_mode,
+        inventory_width: profile.inventory.width(),
+        inventory_height: profile.inventory.height(),
+        next_instance_id: profile.inventory.next_instance_id().max(1),
+        instances,
+        dock: PersistedDockState {
+            active_slot: profile
+                .dock
+                .active_slot()
+                .min(profile.dock.slot_count().saturating_sub(1)) as u8,
+            entries,
+        },
+    }
+}
+
+/// 将持久化层 `storage::PersistedPlayerState` 校验并还原为运行时 `simulation::PlayerProfile`。
+pub(crate) fn persisted_to_profile(
+    state: Option<&PersistedPlayerState>,
+    content: &ContentRegistry,
+) -> Result<PlayerProfile, String> {
+    let Some(state) = state else {
+        return Ok(PlayerProfile::default());
+    };
+    state
+        .validate(io::ErrorKind::InvalidData)
+        .map_err(|e| e.to_string())?;
+    let play_mode = match state.play_mode {
+        PersistedPlayMode::Survival => PlayMode::Survival,
+        PersistedPlayMode::Creative => PlayMode::Creative,
+    };
+    let instances = state
+        .instances
+        .iter()
+        .map(|inst| simulation::ItemInstance {
+            instance_id: inst.instance_id,
+            item_id: inst.item_id.clone(),
+            count: inst.count,
+            x: inst.x,
+            y: inst.y,
+            rotated: inst.rotated,
+        })
+        .collect();
+    let inventory = SpatialInventory::from_parts(
+        state.inventory_width,
+        state.inventory_height,
+        state.next_instance_id,
+        instances,
+        content,
+    )?;
+    let mut dock = simulation::QuickAccessBar::default();
+    let _ = dock.select(usize::from(state.dock.active_slot));
+    for entry in &state.dock.entries {
+        let shape = match entry.context.shape {
+            PersistedPlacementShape::Single => PlacementShape::Single,
+            PersistedPlacementShape::Wall => PlacementShape::Wall,
+            PersistedPlacementShape::Slab => PlacementShape::Slab,
+            PersistedPlacementShape::Sphere => PlacementShape::Sphere,
+        };
+        let natural_mode = match entry.context.natural_mode {
+            PersistedNaturalPlacementMode::Standard => NaturalPlacementMode::Standard,
+            PersistedNaturalPlacementMode::Adaptive => NaturalPlacementMode::Adaptive,
+            PersistedNaturalPlacementMode::Flatten => NaturalPlacementMode::Flatten,
+        };
+        let sculpt_mode = match entry.sculpt.mode {
+            PersistedSculptMode::Smooth => SculptMode::Smooth,
+            PersistedSculptMode::Sharpen => SculptMode::Sharpen,
+        };
+        let context = PlacementContext::new(
+            entry.context.surface,
+            shape,
+            entry.context.size,
+            entry.context.rotation,
+        )
+        .with_natural_mode(natural_mode);
+        let sculpt = SculptContext::new(sculpt_mode, entry.sculpt.radius, entry.sculpt.strength);
+        let slot = usize::from(entry.slot);
+        match &entry.target {
+            PersistedDockTarget::ItemType { item_id } => {
+                let _ = dock.bind_type(slot, item_id.clone(), context);
+            }
+            PersistedDockTarget::Instance {
+                instance_id,
+                item_id,
+            } => {
+                let _ = dock.bind_instance(slot, *instance_id, item_id.clone(), context);
+            }
+        }
+        if let Some(slot_entry) = dock.entry_mut(slot) {
+            slot_entry.sculpt = sculpt;
+        }
+    }
+    Ok(PlayerProfile {
+        play_mode,
+        inventory,
+        dock,
+    })
+}
+
 /// Phase 1 of two-phase Save & Return / Save & Quit: atomically commit dirty terrain chunks,
 /// `WorldMeta` (player pose/orientation/move mode), and `PlayerProfile` (play mode/inventory/dock)
 /// inside a single `world.redb` ACID transaction while keeping `WorldStreamer` intact.
@@ -372,8 +555,9 @@ pub(crate) fn save_active_world(
         return Ok(());
     };
     let updated_meta = build_updated_meta(storage, cam_state, player, camera_tf);
+    let persisted = profile.map(profile_to_persisted);
     streamer
-        .save_snapshot(updated_meta, profile)
+        .save_snapshot(updated_meta, persisted.as_ref())
         .map_err(|err| format_io_save_error("Failed to save world state", &err))
 }
 
@@ -417,8 +601,9 @@ pub(crate) fn save_and_shutdown_streamer(
 ) -> Result<(), String> {
     let commit_res = if let Some(storage) = streamer.storage() {
         let updated_meta = build_updated_meta(storage, cam_state, player, camera_tf);
+        let persisted = profile.map(profile_to_persisted);
         streamer
-            .save_snapshot(updated_meta, profile)
+            .save_snapshot(updated_meta, persisted.as_ref())
             .map_err(|err| format_io_save_error("Failed to save world state", &err))
     } else {
         Ok(())
@@ -745,7 +930,8 @@ uv_scale = 1.0
 
     #[test]
     fn save_active_world_preserves_streamer_on_write_failure_and_recovers_on_retry() {
-        use world::{MaterialForm, PlacementContext, PlacementShape, PlayMode};
+        use simulation::{PlacementContext, PlacementShape, PlayMode};
+        use world::MaterialForm;
 
         let world_dir = TempWorldDir::prepare().expect("temp world dir");
         let base_reg = ContentRegistry::builtin_core();
@@ -842,7 +1028,7 @@ uv_scale = 1.0
         assert!(saved_meta.walk_mode);
         let loaded_chunk = reopened.load_chunk(cc).unwrap().unwrap();
         assert_eq!(loaded_chunk.get(lp.index()).block, brick);
-        let saved_profile = PlayerProfile::from_persisted(
+        let saved_profile = persisted_to_profile(
             reopened.load_player_state().expect("load profile").as_ref(),
             &bound_reopen,
         )
@@ -853,7 +1039,7 @@ uv_scale = 1.0
 
     #[test]
     fn save_and_shutdown_streamer_rolls_back_chunks_meta_and_profile_atomically_on_failure() {
-        use world::PlayMode;
+        use simulation::PlayMode;
 
         let world_dir = TempWorldDir::prepare().expect("temp world dir");
         let base_reg = ContentRegistry::builtin_core();
@@ -930,7 +1116,7 @@ uv_scale = 1.0
         assert!(reopened.load_chunk(edited_chunk).unwrap().is_none());
         assert_eq!(restored_meta, initial_meta);
         assert_eq!(
-            PlayerProfile::from_persisted(
+            persisted_to_profile(
                 reopened.load_player_state().unwrap().as_ref(),
                 &bound_reopen
             )
@@ -980,7 +1166,7 @@ uv_scale = 1.0
         assert_eq!(verified_meta.player_pos, updated_meta.player_pos);
         assert_eq!(verified_meta.walk_mode, updated_meta.walk_mode);
         assert_eq!(
-            PlayerProfile::from_persisted(
+            persisted_to_profile(
                 verified
                     .load_player_state()
                     .expect("profile after retry")
@@ -1167,7 +1353,7 @@ uv_scale = 1.0
             open_world_storage(world_dir.path(), base_reg).unwrap();
         assert_eq!(reopened_meta.player_pos, [4.0, 20.0, 4.0]);
         assert_eq!(
-            PlayerProfile::from_persisted(
+            persisted_to_profile(
                 reopened.load_player_state().unwrap().as_ref(),
                 &bound_reopen
             )

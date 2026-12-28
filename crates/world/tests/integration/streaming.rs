@@ -206,8 +206,8 @@ fn placing_and_breaking_lantern_stone_updates_neighbor_light_tiles_without_remes
         "邻块 (1, 1, 0) 边界格点应获得非零暖光"
     );
 
-    let (break_out, mined) = streamer.break_voxel(lantern_pos, &content);
-    assert!(mined.is_some());
+    let break_out = streamer.edit_block(lantern_pos, world::BLOCK_AIR);
+    assert_eq!(break_out.modified_voxels, 1);
     assert!(
         break_out.updated_lights.iter().any(|t| t.coord == neighbor),
         "拆除灯笼石应同帧产出邻块光照归零切片"

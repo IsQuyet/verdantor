@@ -1563,12 +1563,7 @@ mod tests {
             .collider()
             .raycast([4.25, 28.0, 4.25], [0.0, -1.0, 0.0], 40.0)
             .expect("地表必命中");
-        let picked = streamer
-            .pick_voxel_from_hit(hit)
-            .expect("拾取空位用于放置自然石柱");
-        let vx = picked.place_coord[0];
-        let vy0 = picked.place_coord[1];
-        let vz = picked.place_coord[2];
+        let [vx, vy0, vz] = hit.place_voxel;
         for dy in 0..10_i64 {
             for dz in 0..2_i64 {
                 for dx in 0..2_i64 {

@@ -6,11 +6,11 @@ use bevy::prelude::*;
 use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
-use world::{
-    ContentRegistry, DEFAULT_DOCK_SLOTS, DockSlotStatus, MAX_PLACEMENT_SIZE, MAX_SCULPT_RADIUS,
-    MaterialForm, NaturalPlacementMode, PlacementContext, PlacementShape, ResolvedDockSlot,
-    SculptMode,
+use simulation::{
+    DEFAULT_DOCK_SLOTS, DockSlotStatus, MAX_PLACEMENT_SIZE, MAX_SCULPT_RADIUS,
+    NaturalPlacementMode, PlacementContext, PlacementShape, ResolvedDockSlot, SculptMode,
 };
+use world::{ContentRegistry, MaterialForm};
 
 use crate::editing::EditState;
 use crate::inventory_ui::{InventoryCell, InventoryUiState, PlayerInventory};
@@ -1920,7 +1920,7 @@ mod tests {
             assert_eq!(dock.entry(1).unwrap().target.item_id(), "core:rock");
             assert!(matches!(
                 dock.entry(2).unwrap().target,
-                world::DockTarget::Instance { ref item_id, .. } if item_id == "core:stone_pick"
+                simulation::DockTarget::Instance { ref item_id, .. } if item_id == "core:stone_pick"
             ));
             assert!(dock.entry(3).is_none());
         }
@@ -2133,7 +2133,7 @@ mod tests {
                 .collider()
                 .raycast(origin, [fwd.x, fwd.y, fwd.z], 12.0)
                 .unwrap();
-            s.pick_voxel_from_hit(h).unwrap().place_coord
+            simulation::pick_voxel_from_hit(s, h).unwrap().place_coord
         };
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
@@ -2177,7 +2177,7 @@ mod tests {
             .path;
         assert!(!world_dir.join("player.toml").exists());
         let saved_raw = WorldStorage::read_player_state(&world_dir).unwrap();
-        let saved = world::PlayerProfile::from_persisted(saved_raw.as_ref(), &reg).unwrap();
+        let saved = crate::persist::persisted_to_profile(saved_raw.as_ref(), &reg).unwrap();
         assert_eq!(saved.dock.active_slot(), 1);
         assert_eq!(
             saved.dock.entry(0).unwrap().context,

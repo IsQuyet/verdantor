@@ -146,8 +146,7 @@ pub enum SpatialProbeStatus {
 }
 
 /// 基准阶段边界的唯一空间需求与目标交付对账快照（绝不进入生产热路径）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, world::serde::Serialize)]
-#[serde(crate = "world::serde")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SpatialDemandSnapshot {
     pub desired_chunks: usize,
     pub streamer_delivered_target_chunks: usize,

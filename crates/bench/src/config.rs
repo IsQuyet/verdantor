@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use bevy_framepace::Limiter;
-use world::serde::Serialize;
+use serde::Serialize;
 
 use renderer::camera::{CameraState, ViewConfig};
 use renderer::config::{AntiAliasing, MaxFps, RenderScale};
@@ -50,7 +50,7 @@ pub(super) const EDIT_EXPECTED_SCULPT_OPS: usize = 6;
 
 /// 基准单进程管线中的标准执行阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(crate = "world::serde", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum BenchStage {
     Warmup,
     Steady,
@@ -165,7 +165,7 @@ impl BenchStage {
 
 /// 命名基准套件（通过缩减覆盖阶段范围而非降低单阶段质量实现日常快速反馈）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-#[serde(crate = "world::serde", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum BenchSuite {
     #[default]
     Render,
@@ -310,7 +310,6 @@ pub(super) const fn stage_requires_world_reset(
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-#[serde(crate = "world::serde")]
 pub struct RunnerIdentity {
     pub git_commit: String,
     pub git_dirty: bool,
@@ -480,7 +479,7 @@ impl BenchConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(crate = "world::serde", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum TerminationStatus {
     Completed,
     ControlledTimeout,
