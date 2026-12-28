@@ -1177,8 +1177,12 @@ impl Plugin for WorldSyncPlugin {
     }
 
     fn finish(&self, app: &mut App) {
+        use crate::arena_render::{draw_late_prepass, finish_terrain_depth, retest_terrain};
         use bevy::core_pipeline::core_3d::Opaque3d;
+        use bevy::core_pipeline::core_3d::{main_opaque_pass_3d, main_transparent_pass_3d};
+        use bevy::core_pipeline::deferred::node::late_deferred_prepass;
         use bevy::core_pipeline::prepass::Opaque3dPrepass;
+        use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
         use bevy::pbr::Shadow;
         use bevy::render::render_phase::{AddRenderCommand, DrawFunctions};
         use bevy::render::renderer::{RenderGraph, RenderGraphSystems};
@@ -1193,6 +1197,21 @@ impl Plugin for WorldSyncPlugin {
                         .before(RenderGraphSystems::Render),
                 );
             }
+            if render_app.get_schedule(Core3d).is_some() {
+                render_app.add_systems(
+                    Core3d,
+                    (
+                        // 同属 Prepass，确保所有 after(Prepass) 的屏幕空间效果读到完整附件。
+                        (retest_terrain, draw_late_prepass)
+                            .chain()
+                            .after(late_deferred_prepass)
+                            .in_set(Core3dSystems::Prepass),
+                        finish_terrain_depth
+                            .after(main_opaque_pass_3d)
+                            .before(main_transparent_pass_3d),
+                    ),
+                );
+            }
             if render_app
                 .world()
                 .contains_resource::<DrawFunctions<Opaque3d>>()
@@ -1205,7 +1224,8 @@ impl Plugin for WorldSyncPlugin {
                 .contains_resource::<DrawFunctions<Opaque3dPrepass>>()
             {
                 render_app
-                    .add_render_command::<Opaque3dPrepass, crate::arena_render::DrawTerrainArenaPrepass>();
+                    .add_render_command::<Opaque3dPrepass, crate::arena_render::DrawTerrainArenaPrepass>()
+                    .add_render_command::<Opaque3dPrepass, crate::arena_render::DrawTerrainArenaLatePrepass>();
             }
             if render_app
                 .world()

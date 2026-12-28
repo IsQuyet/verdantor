@@ -104,6 +104,8 @@ pub struct PublishedRenderMetrics {
     pub gpu_geom_bytes: usize,
     pub main_opaque_batches: usize,
     pub main_opaque_bins: usize,
+    /// 地形首遍和复检预通道的实际 API 绘制调用数。
+    pub terrain_prepass_batches: usize,
     pub shadow_batches: usize,
     pub shadow_views: usize,
     pub metrics_frame_seq: u64,
@@ -613,8 +615,11 @@ pub(super) fn collect_render_metrics(
         .as_deref()
         .map_or(0, |t| t.executed_shadow_calls.load(Ordering::Relaxed));
 
-    // 地形按实际提交的 API 调用记账。间接绘制每桶一次（可见数可能为零），
-    // CPU 兜底每可见块一次。Skip 不计，避免同步读回 GPU 计数。
+    // 主视图每桶分别统计首遍与复检的预通道、主通道调用，主通道桶数只计一次。
+    // 阴影视图每桶单遍。间接命令可见数可能为零，CPU 兜底逐块计数，Skip 不计，无需 GPU 回读。
+    let terrain_prepass_batches = draw_table
+        .as_deref()
+        .map_or(0, |t| t.executed_prepass_calls.load(Ordering::Relaxed));
     let main_opaque_batches = if let Some(opaque_phases) = phases.opaque_phases {
         let mut batches = terrain_main_calls;
         for phase in opaque_phases.values() {
@@ -684,6 +689,7 @@ pub(super) fn collect_render_metrics(
         if let Some(batches) = main_opaque_batches {
             m.main_opaque_batches = batches;
         }
+        m.terrain_prepass_batches = terrain_prepass_batches;
         if let Some(bins) = main_opaque_bins {
             m.main_opaque_bins = bins;
         }
