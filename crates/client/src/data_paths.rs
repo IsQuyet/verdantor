@@ -1,6 +1,6 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +70,25 @@ impl LocalDataPaths {
     #[must_use]
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join(LOGS_SUBDIR)
+    }
+
+    /// 获取数据根目录的进程级排他锁；文件句柄存活期间锁由操作系统持有。
+    pub fn lock_instance(&self) -> Result<File, String> {
+        let lock_path = self.root.join(".instance.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| format!("无法打开客户端实例锁文件: {err}"))?;
+        file.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => {
+                "此数据目录已被另一个 Verdantor 客户端使用；请使用独立的 --data-dir 启动第二个客户端".to_owned()
+            }
+            std::fs::TryLockError::Error(err) => format!("无法取得客户端实例锁: {err}"),
+        })?;
+        Ok(file)
     }
 
     #[cfg_attr(
@@ -262,6 +281,124 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn instance_lock_excludes_same_root_allows_other_roots_and_releases_after_process_exit() {
+        const CHILD_ROOT_ENV: &str = "VERDANTOR_TEST_INSTANCE_LOCK_CHILD_ROOT";
+        const CHILD_OTHER_ROOT_ENV: &str = "VERDANTOR_TEST_INSTANCE_LOCK_CHILD_OTHER_ROOT";
+        const CHILD_READY_ENV: &str = "VERDANTOR_TEST_INSTANCE_LOCK_CHILD_READY";
+        const CHILD_RELEASE_ENV: &str = "VERDANTOR_TEST_INSTANCE_LOCK_CHILD_RELEASE";
+        if let Some(root) = env::var_os(CHILD_ROOT_ENV) {
+            let root = LocalDataPaths::from_root(PathBuf::from(root));
+            let root_error = root
+                .lock_instance()
+                .expect_err("different process must be excluded from held root");
+            assert!(
+                root_error.contains("--data-dir"),
+                "unexpected error: {root_error}"
+            );
+
+            let other_root = LocalDataPaths::from_root(PathBuf::from(
+                env::var_os(CHILD_OTHER_ROOT_ENV).expect("child other root"),
+            ));
+            let _other_lock = other_root
+                .lock_instance()
+                .expect("different process may lock an independent root");
+            let ready = PathBuf::from(env::var_os(CHILD_READY_ENV).expect("child ready path"));
+            fs::write(&ready, b"child acquired independent root")
+                .expect("publish child lock evidence");
+            println!("INSTANCE_LOCK_CHILD_EXECUTED: same-root rejected; independent-root acquired");
+            use std::io::Write as _;
+            std::io::stdout().flush().expect("flush child evidence");
+
+            let release =
+                PathBuf::from(env::var_os(CHILD_RELEASE_ENV).expect("child release path"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !release.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "parent did not release child"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // 模拟异常退出，不运行析构；由进程终止关闭内核锁句柄。
+            std::process::exit(0);
+        }
+
+        let temp = TempDir::new("instance_lock");
+        let first_root = temp.0.join("first");
+        let second_root = temp.0.join("second");
+        fs::create_dir_all(&first_root).expect("create first root");
+        fs::create_dir_all(&second_root).expect("create second root");
+        let first_paths = LocalDataPaths::from_root(first_root.clone());
+        let second_paths = LocalDataPaths::from_root(second_root.clone());
+        let first_lock = first_paths
+            .lock_instance()
+            .expect("parent locks first root");
+
+        let ready = temp.0.join("child.ready");
+        let release = temp.0.join("child.release");
+        let child_test_name = "data_paths::tests::instance_lock_excludes_same_root_allows_other_roots_and_releases_after_process_exit";
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .arg("--exact")
+                .arg(child_test_name)
+                .arg("--nocapture")
+                .env(CHILD_ROOT_ENV, &first_root)
+                .env(CHILD_OTHER_ROOT_ENV, &second_root)
+                .env(CHILD_READY_ENV, &ready)
+                .env(CHILD_RELEASE_ENV, &release)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("launch lock contender process");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            if let Some(status) = child.try_wait().expect("check child status") {
+                panic!("child exited before publishing evidence: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not publish readiness evidence"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            second_paths.lock_instance().is_err(),
+            "parent must be excluded while child holds independent root"
+        );
+        fs::write(&release, b"release").expect("release child process");
+        let output = child
+            .wait_with_output()
+            .expect("wait for lock contender process");
+        assert!(
+            output.status.success(),
+            "child process failed: {}",
+            output.status
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(
+                "INSTANCE_LOCK_CHILD_EXECUTED: same-root rejected; independent-root acquired"
+            ),
+            "child execution evidence missing; stdout was: {stdout}"
+        );
+        print!("{stdout}");
+        assert!(
+            first_root.join(".instance.lock").exists(),
+            "lock file remains after child exit"
+        );
+
+        drop(first_lock);
+        let first_reopened = first_paths
+            .lock_instance()
+            .expect("parent can reacquire first root after holder release");
+        drop(first_reopened);
+        let second_reopened = second_paths
+            .lock_instance()
+            .expect("parent can reacquire second root after child exits without destructors");
+        drop(second_reopened);
     }
 
     #[test]
