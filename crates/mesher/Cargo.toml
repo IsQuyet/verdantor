@@ -1,6 +1,6 @@
 [package]
 name = "mesher"
-description = "Verdantor 唯一自然曲面构网核（SurfaceNets）"
+description = "Verdantor 唯一表面重建核（Marching Cubes + Transvoxel + BlockMesh + ContactSurface）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

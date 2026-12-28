@@ -12,6 +12,11 @@ pub const CHUNK_VOLUME: usize = 1 << (3 * CHUNK_SHIFT);
 pub const BRICKS_PER_AXIS: u8 = CHUNK_EDGE / BRICK_EDGE;
 pub const BRICKS_PER_CHUNK: usize = 1 << (3 * (CHUNK_SHIFT - BRICK_SHIFT));
 
+/// 单个体素边长（米，32³ Chunk 精确对应 16 米立方）。
+pub const VOXEL_SIZE_METERS: f32 = 0.5;
+/// 单个 L0 Chunk 边长（米）。
+pub const CHUNK_SIZE_METERS: f32 = CHUNK_EDGE as f32 * VOXEL_SIZE_METERS;
+
 /// 世界中的 Chunk 坐标（固定 24 字节）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ChunkCoord {
