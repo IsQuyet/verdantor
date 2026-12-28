@@ -1,5 +1,6 @@
 //! `worldgen`（零构网、零内容包依赖）与 `ContentRegistry` / `mesher` / `LodContentBounds` 之间的薄适配桥。
 
+use content::ContentRegistry;
 use mesher::{SurfaceGeometry, SurfaceScratch, TransitionFace, TransitionSpec};
 use voxel::{LodCoord, NaturalId};
 use worldgen::{
@@ -7,7 +8,7 @@ use worldgen::{
     WorldgenScratch,
 };
 
-use crate::{content::ContentRegistry, lod_tree::LodContentBounds};
+use crate::lod_tree::LodContentBounds;
 
 const _: () = assert!(worldgen::FIELD_HALO == mesher::HALO);
 const _: () = assert!(worldgen::FIELD_EDGE == mesher::FIELD_EDGE);

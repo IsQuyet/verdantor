@@ -1,8 +1,10 @@
+use content::ContentRegistry;
+
 use super::{
     super::{scheduling::InFlightL0Mesh, *},
     fixtures::{TempWorldDir, lod_config, m1_config, view_params, wait_idle},
 };
-use crate::{content::ContentRegistry, lod_tree::LodQuality, storage::WorldStorage};
+use crate::{lod_tree::LodQuality, storage::WorldStorage};
 use std::{sync::Arc, time::Duration, time::Instant};
 use voxel::{
     CHUNK_EDGE, CHUNK_VOLUME, ChunkCoord, LodCoord, MAX_LOD_LEVEL, VoxelSample, WorldVoxel,

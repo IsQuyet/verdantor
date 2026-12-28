@@ -19,6 +19,7 @@ profile-tracy = ["gpu-timing", "renderer/profile-tracy", "bevy/trace", "bevy/tra
 [dependencies]
 bevy.workspace = true
 bevy_framepace.workspace = true
+content = { path = "../content" }
 mesher = { path = "../mesher" }
 renderer = { path = "../renderer" }
 voxel = { path = "../voxel" }

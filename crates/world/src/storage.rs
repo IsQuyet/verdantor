@@ -36,7 +36,9 @@ use self::{
         read_player_profile_from_readable, redb_err_to_io,
     },
 };
-use crate::{content::ContentRegistry, inventory::PlayerProfile};
+use content::ContentRegistry;
+
+use crate::inventory::PlayerProfile;
 
 #[cfg(test)]
 pub(crate) use codec::crc32 as crc32_for_test;

@@ -4,16 +4,14 @@ use std::num::NonZeroU16;
 #[cfg(test)]
 use std::sync::Arc;
 
+use content::{ContentRegistry, MaterialForm};
 use physics::RaycastHit;
 use voxel::{
     BRICK_EDGE, BRICK_VOLUME, BlockId, BrickIndex, BrickView, BrickVoxel, CHUNK_EDGE, ChunkCoord,
     ChunkData, LocalPos, NaturalId, NaturalSample, VOXEL_SIZE_METERS, VoxelSample,
 };
 
-use crate::{
-    content::{ContentRegistry, MaterialForm},
-    lighting::LightChunkUpdate,
-};
+use crate::lighting::LightChunkUpdate;
 
 /// 空方块（空气）。
 pub const BLOCK_AIR: BlockId = BlockId(0);

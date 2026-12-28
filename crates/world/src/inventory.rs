@@ -1,11 +1,9 @@
 use std::collections::HashSet;
 
+use content::{ContentRegistry, ItemDef, RecipeDef};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    content::{ContentRegistry, ItemDef, RecipeDef},
-    placement::QuickAccessBar,
-};
+use crate::placement::QuickAccessBar;
 
 /// 默认空间背包列数（横向格数）。
 pub const DEFAULT_INVENTORY_WIDTH: u8 = 10;
@@ -677,11 +675,10 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
 
+    use content::MaterialForm;
+
     use super::*;
-    use crate::{
-        content::MaterialForm,
-        storage::{WorldMeta, WorldStorage},
-    };
+    use crate::storage::{WorldMeta, WorldStorage};
 
     struct TempDir(PathBuf);
 

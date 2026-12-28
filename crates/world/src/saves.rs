@@ -7,7 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::content::ContentRegistry;
+use content::ContentRegistry;
+
 use crate::storage::{
     LEGACY_LOG_FILE, MAX_WORLD_DISPLAY_NAME_BYTES, META_FILE as WORLD_META_FILE,
     META_FORMAT_VERSION, MetaReadOutcome, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta, WorldStorage,

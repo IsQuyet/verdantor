@@ -7,13 +7,12 @@ use serde::{Deserialize, Serialize};
 use voxel::{ChunkCoord, ChunkData, LocalPos, NaturalSample, VoxelSample};
 
 use crate::{
-    content::ContentRegistry,
     edit::{BLOCK_AIR, CARDINAL_OFFSETS, EditOutcome, natural_dirty_chunks},
     streamer::WorldStreamer,
 };
+use content::ContentRegistry;
+pub use content::MAX_SCULPT_RADIUS;
 
-/// SDF 塑形工具允许的最大离散体素半径（`1..=2`）。
-pub const MAX_SCULPT_RADIUS: u8 = 2;
 /// SDF 塑形强度档位上限（`0 = Low`, `1 = Med`, `2 = High`）。
 pub const MAX_SCULPT_STRENGTH_LEVEL: u8 = 2;
 /// 塑形强度三档映射系数（Low / Med / High）。

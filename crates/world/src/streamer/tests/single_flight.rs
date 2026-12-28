@@ -1,11 +1,10 @@
+use content::ContentRegistry;
+
 use super::{
     super::{scheduling::InFlightL0Mesh, *},
     fixtures::{lod_config, m1_config, view_params, view_params_vh, wait_idle},
 };
-use crate::{
-    content::ContentRegistry,
-    lod_tree::{LodQuality, LodViewParams},
-};
+use crate::lod_tree::{LodQuality, LodViewParams};
 use mesher::SurfaceGeometry;
 use std::{sync::Arc, time::Duration};
 use voxel::{ChunkCoord, LodCoord, MAX_LOD_LEVEL, VoxelSample, WorldVoxel};

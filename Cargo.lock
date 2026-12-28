@@ -358,6 +358,7 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "bevy_framepace",
+ "content",
  "mesher",
  "renderer",
  "voxel",
@@ -1782,6 +1783,7 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "bevy_framepace",
+ "content",
  "image",
  "mesher",
  "redb",
@@ -1869,6 +1871,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1aaf9b65849a68662ac6c0810c8893a765c960b907dd7cfab9c4a50bf764fbc"
 dependencies = [
  "const_soft_float",
+]
+
+[[package]]
+name = "content"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "serde",
+ "toml",
+ "voxel",
 ]
 
 [[package]]
@@ -5201,6 +5213,7 @@ dependencies = [
 name = "world"
 version = "0.1.0"
 dependencies = [
+ "content",
  "mesher",
  "physics",
  "rayon",

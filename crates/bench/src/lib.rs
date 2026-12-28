@@ -32,6 +32,7 @@ use bevy::window::{
 };
 use bevy::winit::WinitSettings;
 use bevy_framepace::{FramepacePlugin, FramepaceSettings, Limiter};
+use content::core_pack::{is_blank_os, load_base_content};
 use voxel::ChunkCoord;
 use world::{ContentRegistry, LodQuality, MAX_LOD_LEVEL, active_thread_budget};
 
@@ -43,7 +44,6 @@ use renderer::config::{
     parse_anti_aliasing_arg, parse_cli_seed_arg, parse_max_fps_arg, parse_render_scale_arg,
     parse_repro_pose_arg, parse_resolution_arg,
 };
-use renderer::core_pack::{is_blank_os, load_base_content};
 use renderer::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use renderer::light_volume::LightVolumeState;
 use renderer::material::{TerrainGlobals, TerrainPlugin};

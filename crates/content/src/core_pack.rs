@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use world::ContentRegistry;
+use crate::ContentRegistry;
 
 const PACKS_SUBDIR: &str = "packs";
 const CORE_PACK_SUBDIR: &str = "core";
@@ -272,8 +272,6 @@ mod tests {
 
     use image::{ImageBuffer, Luma, Rgb};
 
-    use crate::pbr_atlas::{DEFAULT_MAX_TEXTURE_SIZE, build_pbr_atlas};
-
     use super::*;
 
     struct TempDir(PathBuf);
@@ -354,10 +352,11 @@ ao_map = "textures/rock_ao.png"
                 .expect("load dist core pack");
         assert!(warning.is_none());
         assert_eq!(reg.pack_dir(), Some(dist_pack.as_path()));
-        let atlas = build_pbr_atlas(&reg, DEFAULT_MAX_TEXTURE_SIZE, None);
-        assert!(atlas.stats.from_pack_dir);
-        assert_eq!(atlas.stats.loaded_maps, 4);
-        assert_eq!(atlas.stats.expected_maps, 4);
+        let rock = reg.material_by_name("core:rock").expect("core:rock");
+        assert_eq!(rock.albedo, "textures/rock_albedo.png");
+        assert_eq!(rock.normal, "textures/rock_normal.png");
+        assert_eq!(rock.roughness_map, "textures/rock_rough.png");
+        assert_eq!(rock.ao_map, "textures/rock_ao.png");
 
         // 2. macOS App Bundle 布局：<app>/Contents/MacOS/verdantor -> <app>/Contents/Resources/packs/core。
         let mac_contents = temp.0.join("Verdantor.app").join("Contents");

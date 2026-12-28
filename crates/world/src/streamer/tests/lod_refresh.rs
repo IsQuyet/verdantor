@@ -1,9 +1,10 @@
+use content::ContentRegistry;
+
 use super::{
     super::{transition::edited_voxels_touch_lod_halo, *},
     fixtures::{TempWorldDir, lod_config, view_params, view_params_vh, wait_idle},
 };
 use crate::{
-    content::ContentRegistry,
     lod_overlay::LodOverlayJob,
     lod_tree::{LodQuality, LodViewParams},
     storage::WorldStorage,

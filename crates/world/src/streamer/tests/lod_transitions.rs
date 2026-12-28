@@ -1,9 +1,10 @@
+use content::ContentRegistry;
+
 use super::{
     super::{delivery_key::DeliveredNode, transition::opposite_face, *},
     fixtures::{brick_id, lod_config, m1_config, view_params, view_params_vh, wait_idle},
 };
 use crate::{
-    content::ContentRegistry,
     lod_overlay::LodOverlayJob,
     lod_tree::{LodQuality, LodViewParams, TRANSITION_FACE_DIRS},
 };

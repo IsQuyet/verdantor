@@ -8,14 +8,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use voxel::{BlockId, EmissiveRules, NaturalId};
 
-use crate::sculpt::MAX_SCULPT_RADIUS;
-
 /// 自然材质槽位上限（0 保留给空气/无材质，对应 GPU 查找表 1..=255）。
 pub const MAX_NATURAL_ID: usize = 255;
 /// 硬方块逻辑 ID 上限（0 保留给空气，对应 `BlockId(u16)` 非零值域 1..=65535）。
 pub const MAX_BLOCK_ID: usize = u16::MAX as usize;
 /// 物品在背包网格中允许占用的最大单边尺寸。
 pub const MAX_ITEM_GRID_SIZE: u8 = 8;
+/// SDF 塑形工具允许的最大离散体素半径（`1..=2`）。
+pub const MAX_SCULPT_RADIUS: u8 = 2;
 
 const BUILTIN_PACK_TOML: &str = include_str!("../../../packs/core/pack.toml");
 const BUILTIN_MATERIALS_TOML: &str = include_str!("../../../packs/core/materials.toml");

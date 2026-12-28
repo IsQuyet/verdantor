@@ -12,13 +12,14 @@ use voxel::{
     NaturalId, RegionState, RegionSummary, SummaryFlags, UndoConflict, VoxelSample, WorldVoxel,
 };
 
+use content::ContentRegistry;
+
 use super::{
     EditedVoxels, GEN_SCRATCH, L0NeighborSlots, VdbUndoError, WorldStreamer, build_l0_mesh,
     delivery_key::DeliveryKey, is_guaranteed_empty_l0, load_or_generate_chunk, streamer_pool,
     transition::edited_voxels_touch_lod_halo,
 };
 use crate::{
-    content::ContentRegistry,
     edit::{self, EditOutcome, MinedVoxel, PickedVoxel},
     lighting::ChunkLightSummary,
     mesh_cache::L0GeometryStamp,

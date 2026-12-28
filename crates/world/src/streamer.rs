@@ -20,6 +20,7 @@ use std::{
 };
 
 use ::physics::{RaycastHit, WorldCollider};
+use content::ContentRegistry;
 use mesher::{ChunkNeighborhood, SurfaceGeometry, SurfaceScratch};
 use voxel::{
     BlockId, ChunkCoord, ChunkData, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, MemoryBreakdown,
@@ -32,7 +33,6 @@ use self::{
     physics_retention::PhysicsRetention, residency::VoxelResidency, scheduling::ViewScheduler,
 };
 use crate::{
-    content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate},
     lod_tree::LodQuality,
     storage::{StorageStats, WorldStorage},

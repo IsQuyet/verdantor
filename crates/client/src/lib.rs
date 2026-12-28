@@ -24,9 +24,10 @@ use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy_framepace::{FramepacePlugin, FramepaceSettings};
+use content::core_pack::{is_blank_os, load_base_content};
 use world::{LodQuality, MAX_LOD_LEVEL, active_thread_budget};
 
-use crate::data_paths::{LocalDataPaths, is_blank_os, load_base_content};
+use crate::data_paths::LocalDataPaths;
 use crate::diagnostics::{
     DiagnosticsPlugin, ReproPose, default_world_seed, install_panic_diagnostic_hook,
     parse_repro_pose_arg,

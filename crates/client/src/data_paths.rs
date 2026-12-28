@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::Resource;
-pub use renderer::core_pack::{OsPlatform as DataDirPlatform, is_blank_os, load_base_content};
+pub use content::core_pack::{OsPlatform as DataDirPlatform, is_blank_os};
 
 /// 覆盖本地游戏数据根目录的环境变量名（优先级低于 `--data-dir`，高于 OS 标准应用数据目录）。
 pub const DATA_DIR_ENV: &str = "VERDANTOR_DATA_DIR";

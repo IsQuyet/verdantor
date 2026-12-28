@@ -4,6 +4,7 @@ use std::{
     sync::Arc,
 };
 
+use content::{ContentRegistry, ItemDef, MaterialForm};
 use physics::{CHARACTER_HEIGHT, CHARACTER_RADIUS, CharacterState};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use voxel::{
@@ -12,7 +13,6 @@ use voxel::{
 };
 
 use crate::{
-    content::{ContentRegistry, ItemDef, MaterialForm},
     edit::{BLOCK_AIR, EditOutcome, block_dirty_chunks, natural_dirty_chunks},
     inventory::{ItemInstance, PlayMode, SpatialInventory},
     sculpt::{SculptContext, SculptMode, default_sculpt_radius, default_sculpt_strength},

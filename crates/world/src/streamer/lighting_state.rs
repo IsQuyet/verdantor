@@ -5,12 +5,12 @@ use std::{
     sync::Arc,
 };
 
+use content::ContentRegistry;
 use voxel::{ChunkCoord, ChunkData, VdbVolume};
 use worldgen::TerrainGenerator;
 
 use super::{LIGHT_MICRO_BATCH_SEEDS, WorldEvent, distance_sq};
 use crate::{
-    content::ContentRegistry,
     lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld},
     lod_overlay::LodOverlay,
     storage::WorldStorage,

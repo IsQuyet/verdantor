@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+content = { path = "../content" }
 mesher = { path = "../mesher" }
 physics = { path = "../physics" }
 rayon.workspace = true

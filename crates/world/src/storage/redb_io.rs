@@ -22,7 +22,9 @@ use super::{
     },
     meta::{META_FILE, WorldMeta, write_meta_atomic},
 };
-use crate::{content::ContentRegistry, inventory::PlayerProfile};
+use content::ContentRegistry;
+
+use crate::inventory::PlayerProfile;
 
 pub(super) const REDB_CACHE_BYTES: usize = 32 * 1024 * 1024;
 

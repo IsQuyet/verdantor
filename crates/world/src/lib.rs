@@ -1,6 +1,5 @@
 //! Verdantor 确定性基础地形生成、单一权威流式调度与共享几何碰撞编辑内核。
 
-mod content;
 mod edit;
 mod inventory;
 mod lighting;

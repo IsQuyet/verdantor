@@ -1,3 +1,5 @@
+use content::ContentRegistry;
+
 use super::{
     super::{delivery_key::DeliveredNode, scheduling::InFlightL0Mesh, *},
     fixtures::{
@@ -6,7 +8,6 @@ use super::{
     },
 };
 use crate::{
-    content::ContentRegistry,
     lighting::ChunkLightSummary,
     lod_tree::{LodQuality, LodTree, LodViewParams},
     storage::WorldStorage,

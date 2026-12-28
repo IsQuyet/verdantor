@@ -8,12 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use content::ContentRegistry;
 use mesher::{
     LIGHT_CELL_EDGE, LIGHT_CELL_EDGE2, LIGHT_CELL_VOLUME, pack_light_u16, unpack_light_u16,
 };
 use voxel::{BRICK_VOLUME, BlockId, BrickIndex, BrickView, ChunkCoord, ChunkData, NaturalSample};
-
-use crate::content::ContentRegistry;
 
 pub const LIGHT_EDGE: usize = LIGHT_CELL_EDGE;
 pub const LIGHT_EDGE2: usize = LIGHT_CELL_EDGE2;

@@ -806,6 +806,7 @@ mod tests {
         assert_eq!(atlas.stats.height, 1);
         assert_eq!(atlas.stats.layer_count, 1);
         assert_eq!(atlas.stats.mip_level_count, 1);
+        assert!(!atlas.stats.from_pack_dir);
         assert_eq!(atlas.stats.loaded_maps, 0);
         assert_eq!(atlas.stats.vram_bytes, 12);
 
@@ -927,7 +928,9 @@ uv_scale = 1.0
         assert_eq!(atlas.stats.height, 16);
         assert_eq!(atlas.stats.layer_count, 1); // 仅 0=test:rock（test:solid 无贴图且 map_flags=0，不烘焙占位空层）
         assert_eq!(atlas.stats.mip_level_count, 5); // 16, 8, 4, 2, 1
+        assert!(atlas.stats.from_pack_dir);
         assert_eq!(atlas.stats.loaded_maps, 3);
+        assert_eq!(atlas.stats.expected_maps, 3);
 
         let expected_layer_bytes = (16 * 16 + 8 * 8 + 4 * 4 + 2 * 2 + 1) * 4;
         let expected_array_bytes = expected_layer_bytes;
@@ -1004,6 +1007,7 @@ uv_scale = 1.0
         assert_eq!(atlas.stats.width, 1);
         assert_eq!(atlas.stats.height, 1);
         assert_eq!(atlas.stats.layer_count, 1);
+        assert!(atlas.stats.from_pack_dir);
         assert_eq!(atlas.stats.loaded_maps, 0);
         assert!(
             atlas
