@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use bevy::app::AppExit;
 use bevy::prelude::{MessageReader, ResMut};
-use world::toml;
 
 use super::{
     AUTO_COALESCED_MAX_EVENTS, AUTO_FREEZE_SUBDIR, AUTO_RENDER_ACK_WAIT_FRAMES,
@@ -405,35 +404,11 @@ pub(super) enum FreezeBudgetOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FreezeBudgetReport {
     pub(super) outcome: FreezeBudgetOutcome,
-    #[cfg(test)]
-    pub(super) remaining_bytes: u64,
-    #[cfg(test)]
-    pub(super) remaining_files: usize,
-    #[cfg(test)]
-    pub(super) evicted_files: usize,
-    #[cfg(test)]
-    pub(super) failed_removals: usize,
 }
 
 impl FreezeBudgetReport {
-    fn new(
-        outcome: FreezeBudgetOutcome,
-        #[cfg(test)] remaining_bytes: u64,
-        #[cfg(test)] remaining_files: usize,
-        #[cfg(test)] evicted_files: usize,
-        #[cfg(test)] failed_removals: usize,
-    ) -> Self {
-        Self {
-            outcome,
-            #[cfg(test)]
-            remaining_bytes,
-            #[cfg(test)]
-            remaining_files,
-            #[cfg(test)]
-            evicted_files,
-            #[cfg(test)]
-            failed_removals,
-        }
+    const fn new(outcome: FreezeBudgetOutcome) -> Self {
+        Self { outcome }
     }
 }
 
@@ -553,48 +528,17 @@ where
     I: IntoIterator<Item = std::io::Result<ScannedFreezeEntry>>,
 {
     if needed_bytes > limits.disk_budget_bytes || limits.disk_max_files < 2 {
-        return FreezeBudgetReport::new(
-            FreezeBudgetOutcome::QuotaExceeded,
-            #[cfg(test)]
-            0,
-            #[cfg(test)]
-            0,
-            #[cfg(test)]
-            0,
-            #[cfg(test)]
-            0,
-        );
+        return FreezeBudgetReport::new(FreezeBudgetOutcome::QuotaExceeded);
     }
     if let Err(err) = validate_existing_auto_freeze_dir(dir) {
-        return FreezeBudgetReport::new(
-            FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(err),
-            #[cfg(test)]
-            0,
-            #[cfg(test)]
-            0,
-            #[cfg(test)]
-            0,
-            #[cfg(test)]
-            0,
-        );
+        return FreezeBudgetReport::new(FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(err));
     }
     let scanned = match open_dir(dir) {
         Ok(scanned) => scanned,
         Err(err) => {
-            return FreezeBudgetReport::new(
-                FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(format!(
-                    "read_dir failed on {}: {err}",
-                    dir.display()
-                )),
-                #[cfg(test)]
-                0,
-                #[cfg(test)]
-                0,
-                #[cfg(test)]
-                0,
-                #[cfg(test)]
-                0,
-            );
+            return FreezeBudgetReport::new(FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(
+                format!("read_dir failed on {}: {err}", dir.display()),
+            ));
         }
     };
 
@@ -615,17 +559,7 @@ pub(super) fn enforce_freeze_disk_budget_from_entries(
     mut remove_file: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> FreezeBudgetReport {
     if needed_bytes > limits.disk_budget_bytes || limits.disk_max_files < 2 {
-        return FreezeBudgetReport::new(
-            FreezeBudgetOutcome::QuotaExceeded,
-            #[cfg(test)]
-            0,
-            #[cfg(test)]
-            0,
-            #[cfg(test)]
-            0,
-            #[cfg(test)]
-            0,
-        );
+        return FreezeBudgetReport::new(FreezeBudgetOutcome::QuotaExceeded);
     }
 
     let mut bundles: BTreeMap<String, FreezeBundleEntry> = BTreeMap::new();
@@ -636,19 +570,9 @@ pub(super) fn enforce_freeze_disk_budget_from_entries(
         let entry = match entry_res {
             Ok(entry) => entry,
             Err(err) => {
-                return FreezeBudgetReport::new(
-                    FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(format!(
-                        "read_dir entry error during quota scan: {err}"
-                    )),
-                    #[cfg(test)]
-                    total_bytes,
-                    #[cfg(test)]
-                    total_files,
-                    #[cfg(test)]
-                    0,
-                    #[cfg(test)]
-                    0,
-                );
+                return FreezeBudgetReport::new(FreezeBudgetOutcome::RejectedUnsafeOrIncomplete(
+                    format!("read_dir entry error during quota scan: {err}"),
+                ));
             }
         };
         let Some(stem) = entry
@@ -685,11 +609,6 @@ pub(super) fn enforce_freeze_disk_budget_from_entries(
         total_files = total_files.saturating_add(1);
     }
 
-    #[cfg(test)]
-    let mut evicted_files = 0_usize;
-    #[cfg(test)]
-    let mut failed_removals = 0_usize;
-
     while total_bytes.saturating_add(needed_bytes) > limits.disk_budget_bytes
         || total_files.saturating_add(2) > limits.disk_max_files
     {
@@ -703,17 +622,7 @@ pub(super) fn enforce_freeze_disk_budget_from_entries(
                     .flatten()
             });
         let Some(key) = victim_key else {
-            return FreezeBudgetReport::new(
-                FreezeBudgetOutcome::QuotaExceeded,
-                #[cfg(test)]
-                total_bytes,
-                #[cfg(test)]
-                total_files,
-                #[cfg(test)]
-                evicted_files,
-                #[cfg(test)]
-                failed_removals,
-            );
+            return FreezeBudgetReport::new(FreezeBudgetOutcome::QuotaExceeded);
         };
         if let Some(bundle) = bundles.remove(&key) {
             for (path, size) in bundle.files {
@@ -721,16 +630,8 @@ pub(super) fn enforce_freeze_disk_budget_from_entries(
                     Ok(()) => {
                         total_bytes = total_bytes.saturating_sub(size);
                         total_files = total_files.saturating_sub(1);
-                        #[cfg(test)]
-                        {
-                            evicted_files += 1;
-                        }
                     }
                     Err(err) => {
-                        #[cfg(test)]
-                        {
-                            failed_removals += 1;
-                        }
                         eprintln!(
                             "[Verdantor] Auto-freeze quota eviction failed to remove {}: {err}",
                             path.display()
@@ -740,17 +641,7 @@ pub(super) fn enforce_freeze_disk_budget_from_entries(
             }
         }
     }
-    FreezeBudgetReport::new(
-        FreezeBudgetOutcome::Admitted,
-        #[cfg(test)]
-        total_bytes,
-        #[cfg(test)]
-        total_files,
-        #[cfg(test)]
-        evicted_files,
-        #[cfg(test)]
-        failed_removals,
-    )
+    FreezeBudgetReport::new(FreezeBudgetOutcome::Admitted)
 }
 
 pub(super) fn compute_post_covered_ms(event_row: &TraceRow, post_rows: &[TraceRow]) -> f64 {

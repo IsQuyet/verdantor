@@ -172,16 +172,53 @@ pub(super) fn advance_real_and_virtual(app: &mut App, real_ms: u64, virtual_ms: 
     app.update();
 }
 
+#[derive(Resource)]
+struct SyntheticMainClockNs(u64);
+
+fn ensure_synthetic_main_timer(app: &mut App) -> u64 {
+    if let Some(clock) = app.world().get_resource::<SyntheticMainClockNs>() {
+        return clock.0;
+    }
+    let mut schedules = app
+        .world_mut()
+        .remove_resource::<Schedules>()
+        .expect("Schedules installed");
+    let _ = schedules.remove_systems_in_set(
+        First,
+        mark_main_cpu_start,
+        app.world_mut(),
+        bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly,
+    );
+    let _ = schedules.remove_systems_in_set(
+        Last,
+        record_main_cpu_end,
+        app.world_mut(),
+        bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly,
+    );
+    app.world_mut().insert_resource(schedules);
+    let init_ns = 10_000_000_u64;
+    app.insert_resource(SyntheticMainClockNs(init_ns));
+    init_ns
+}
+
 pub(super) fn step_synthetic_frame(app: &mut App, dt_us: u64) {
+    let dt_ns = dt_us.saturating_mul(1_000);
     let delta = Duration::from_micros(dt_us);
+    let prev_ns = ensure_synthetic_main_timer(app);
+    let now_ns = prev_ns.saturating_add(dt_ns);
+    app.world_mut().resource_mut::<SyntheticMainClockNs>().0 = now_ns;
+
     app.world_mut()
         .resource_mut::<MainCpuFrameTimer>()
-        .rewind_prev_first(delta);
+        .begin_frame_at_ns(now_ns, 0);
     app.world_mut()
         .resource_mut::<Time<Real>>()
         .advance_by(delta);
     app.world_mut().resource_mut::<Time<()>>().advance_by(delta);
     app.update();
+    let mut timer = app.world_mut().resource_mut::<MainCpuFrameTimer>();
+    timer.mark_update_end_at_ns(now_ns.saturating_add(300_000));
+    timer.end_frame_at_ns(now_ns.saturating_add(500_000), 0);
 }
 
 pub(super) fn step_synthetic_frames(app: &mut App, count: usize, dt_us: u64) {

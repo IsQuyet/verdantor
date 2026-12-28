@@ -1,5 +1,3 @@
-#[cfg(any(test, feature = "test-support"))]
-use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
@@ -31,10 +29,6 @@ pub struct MainCpuFrameTimer {
     last_completed_post_update_ms: Option<f32>,
     last_main_end_telemetry_ns: u64,
     last_first_next_telemetry_ns: u64,
-    // 仅保留供范围外既有测试夹具（diagnostics/tests/harness.rs 与 bench/tests/telemetry_and_gpu.rs）编译兼容；
-    // 新测试应直接调用 begin_frame_at_ns / end_frame_at_ns 注入确定性单调时间戳。
-    #[cfg(any(test, feature = "test-support"))]
-    test_clock_offset_ns: u64,
 }
 
 impl Default for MainCpuFrameTimer {
@@ -53,8 +47,6 @@ impl Default for MainCpuFrameTimer {
             last_completed_post_update_ms: None,
             last_main_end_telemetry_ns: 0,
             last_first_next_telemetry_ns: 0,
-            #[cfg(any(test, feature = "test-support"))]
-            test_clock_offset_ns: 0,
         }
     }
 }
@@ -64,17 +56,9 @@ impl MainCpuFrameTimer {
     #[inline]
     #[must_use]
     pub fn monotonic_now_ns(&self) -> u64 {
-        let base = Instant::now()
+        Instant::now()
             .saturating_duration_since(self.clock_epoch)
-            .as_nanos() as u64;
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            base.saturating_add(self.test_clock_offset_ns)
-        }
-        #[cfg(not(any(test, feature = "test-support")))]
-        {
-            base
-        }
+            .as_nanos() as u64
     }
 
     /// 使用显式单调纳秒时间戳标记主循环帧起点、计算帧间隔并递增单调帧序号。
@@ -167,15 +151,6 @@ impl MainCpuFrameTimer {
     #[must_use]
     pub const fn last_completed_mono_ms(&self) -> f64 {
         self.last_completed_mono_ms
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn rewind_prev_first(&mut self, delta: Duration) {
-        if self.prev_first_ns.is_some() {
-            self.test_clock_offset_ns = self
-                .test_clock_offset_ns
-                .saturating_add(delta.as_nanos() as u64);
-        }
     }
 }
 

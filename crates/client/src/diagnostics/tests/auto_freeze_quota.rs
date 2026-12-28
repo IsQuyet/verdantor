@@ -5,6 +5,31 @@ use super::harness::{
     wait_auto_freeze_idle,
 };
 
+fn freeze_dir_inventory(dir: &Path) -> (usize, u64, Vec<PathBuf>) {
+    let mut files = Vec::new();
+    let mut total_bytes = 0_u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0, files);
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("freeze-") || !(name.ends_with(".toml") || name.ends_with(".csv")) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_file()
+        {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            files.push(path);
+        }
+    }
+    files.sort();
+    (files.len(), total_bytes, files)
+}
+
 #[test]
 fn auto_freeze_burst_coalescing_queue_disk_caps_and_write_failure_isolation() {
     // 1. 尾段内连发停顿合并与优先级升级（150ms -> 410ms 合并为单个 priority_freeze）。
@@ -230,6 +255,8 @@ fn auto_freeze_quota_accounting_preserves_usage_on_delete_failure_without_infini
 
     // 1. 部分删除失败：第 1 组 .csv 无法删除（700B 不得被虚扣），算法自动推进至第 2 组且不重复重试失败文件。
     let mut attempts_partial: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut evicted_partial = 0_usize;
+    let mut failed_partial = 0_usize;
     let limits_partial = AutoFreezeLimits {
         disk_budget_bytes: 2_500,
         disk_max_files: 6,
@@ -243,28 +270,40 @@ fn auto_freeze_quota_accounting_preserves_usage_on_delete_failure_without_infini
         |path| {
             *attempts_partial.entry(path.to_path_buf()).or_insert(0) += 1;
             if path == locked_csv.as_path() {
+                failed_partial += 1;
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "simulated locked file",
                 ))
             } else {
+                evicted_partial += 1;
                 fs::remove_file(path)
             }
         },
     );
     assert_eq!(report_partial.outcome, FreezeBudgetOutcome::Admitted);
     // 剩余：locked_csv (700B) + 第 3 组 (300B + 700B) = 1,700B / 3 文件。
-    assert_eq!(report_partial.remaining_bytes, 1_700);
-    assert_eq!(report_partial.remaining_files, 3);
-    assert_eq!(report_partial.evicted_files, 3);
-    assert_eq!(report_partial.failed_removals, 1);
+    let (rem_files_partial, rem_bytes_partial, rem_paths_partial) =
+        freeze_dir_inventory(&freeze_dir);
+    assert_eq!(rem_bytes_partial, 1_700);
+    assert_eq!(rem_files_partial, 3);
+    assert_eq!(
+        rem_paths_partial,
+        vec![
+            locked_csv.clone(),
+            freeze_dir.join("freeze-3000-s0003-a.csv"),
+            freeze_dir.join("freeze-3000-s0003-a.toml"),
+        ]
+    );
+    assert_eq!(evicted_partial, 3);
+    assert_eq!(failed_partial, 1);
     assert!(locked_csv.exists());
     assert!(
         attempts_partial.values().all(|&n| n == 1),
         "every candidate file must be attempted at most once (no infinite retry): {attempts_partial:?}"
     );
 
-    // 2. 全部删除失败：剩余字节/文件数保持原值（零虚扣），安全返回 admitted = false 且不死循环。
+    // 2. 全部删除失败：剩余字节/文件数保持原值（零虚扣），安全返回 QuotaExceeded 且不死循环。
     let mut attempts_all_fail: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let limits_tight = AutoFreezeLimits {
         disk_budget_bytes: 1_800,
@@ -285,10 +324,11 @@ fn auto_freeze_quota_accounting_preserves_usage_on_delete_failure_without_infini
         },
     );
     assert_eq!(report_denied.outcome, FreezeBudgetOutcome::QuotaExceeded);
-    assert_eq!(report_denied.remaining_bytes, 1_700);
-    assert_eq!(report_denied.remaining_files, 3);
-    assert_eq!(report_denied.evicted_files, 0);
-    assert_eq!(report_denied.failed_removals, 3);
+    let (rem_files_denied, rem_bytes_denied, rem_paths_denied) = freeze_dir_inventory(&freeze_dir);
+    assert_eq!(rem_bytes_denied, 1_700);
+    assert_eq!(rem_files_denied, 3);
+    assert_eq!(rem_paths_denied, rem_paths_partial);
+    assert_eq!(attempts_all_fail.len(), 3);
     assert!(
         attempts_all_fail.values().all(|&n| n == 1),
         "undeletable files must never cause infinite retry loops: {attempts_all_fail:?}"
@@ -514,18 +554,42 @@ fn auto_freeze_quota_fails_closed_on_incomplete_scan_and_counts_metadata_failure
         scanned_meta_err_entry("freeze-1000-s0001-p.csv", "simulated metadata() failure"),
         scanned_file_entry("freeze-2000-s0002-p.toml", 300),
     ];
-    // disk_max_files = 4，共 3 个 -p 文件（含 1 个 metadata 失败文件）-> 3 + 2 = 5 > 4，AutoPreserve 不可淘汰 -p -> 必须拒绝！
+    // disk_max_files = 4，共 3 个 -p 文件（含 1 个 metadata 失败文件）-> 3 + 2 = 5 > 4，AutoPreserve 不可淘汰 -p -> 必须拒绝且零淘汰！
+    let mut evicted_meta_fail = Vec::new();
     let report_meta_fail = enforce_freeze_disk_budget_from_entries(
         entries_meta_fail,
         FreezeSeverity::AutoPreserve,
         500,
         limits,
-        |_| Ok(()),
+        |path| {
+            evicted_meta_fail.push(path.to_path_buf());
+            Ok(())
+        },
     );
     assert_eq!(report_meta_fail.outcome, FreezeBudgetOutcome::QuotaExceeded);
-    assert_eq!(report_meta_fail.remaining_files, 3);
-    assert_eq!(report_meta_fail.remaining_bytes, 600);
-    assert_eq!(report_meta_fail.evicted_files, 0);
+    assert!(evicted_meta_fail.is_empty());
+
+    // 已知字节总和（600B）同样不得因某文件 metadata() 失败而被清零：600 + 500 > 1000 -> 必须拒绝！
+    let entries_meta_fail_bytes = vec![
+        scanned_file_entry("freeze-1000-s0001-p.toml", 300),
+        scanned_meta_err_entry("freeze-1000-s0001-p.csv", "simulated metadata() failure"),
+        scanned_file_entry("freeze-2000-s0002-p.toml", 300),
+    ];
+    let report_meta_fail_bytes = enforce_freeze_disk_budget_from_entries(
+        entries_meta_fail_bytes,
+        FreezeSeverity::AutoPreserve,
+        500,
+        AutoFreezeLimits {
+            disk_budget_bytes: 1_000,
+            disk_max_files: 8,
+            ..AutoFreezeLimits::default()
+        },
+        |_| Ok(()),
+    );
+    assert_eq!(
+        report_meta_fail_bytes.outcome,
+        FreezeBudgetOutcome::QuotaExceeded
+    );
 
     // 4. metadata() 失败的可淘汰文件若同时 remove_file 失败：文件计数不虚扣且只尝试一次（无死循环）。
     let entries_unstat_undeletable = vec![
@@ -533,14 +597,14 @@ fn auto_freeze_quota_fails_closed_on_incomplete_scan_and_counts_metadata_failure
         scanned_file_entry("freeze-2000-s0002-p.toml", 300),
         scanned_file_entry("freeze-2000-s0002-p.csv", 400),
     ];
-    let mut attempts = 0_usize;
+    let mut attempted_undeletable = Vec::new();
     let report_undeletable = enforce_freeze_disk_budget_from_entries(
         entries_unstat_undeletable,
         FreezeSeverity::AutoPreserve,
         500,
         limits,
-        |_| {
-            attempts += 1;
+        |path| {
+            attempted_undeletable.push(path.to_path_buf());
             Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "remove denied",
@@ -551,9 +615,10 @@ fn auto_freeze_quota_fails_closed_on_incomplete_scan_and_counts_metadata_failure
         report_undeletable.outcome,
         FreezeBudgetOutcome::QuotaExceeded
     );
-    assert_eq!(attempts, 1);
-    assert_eq!(report_undeletable.remaining_files, 3);
-    assert_eq!(report_undeletable.failed_removals, 1);
+    assert_eq!(
+        attempted_undeletable,
+        vec![PathBuf::from("freeze-1000-s0001-a.toml")]
+    );
 }
 
 #[test]
@@ -605,7 +670,9 @@ fn auto_freeze_quota_fails_closed_when_read_dir_fails_after_valid_dir_precheck()
         report.outcome
     );
     assert!(evicted.is_empty());
-    assert_eq!(report.evicted_files, 0);
+    let (rem_files, rem_bytes, _) = freeze_dir_inventory(&freeze_dir);
+    assert_eq!(rem_files, 2);
+    assert_eq!(rem_bytes, 1_000);
     assert!(existing_toml.exists());
     assert!(existing_csv.exists());
 }

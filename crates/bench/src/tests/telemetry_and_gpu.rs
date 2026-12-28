@@ -11,6 +11,69 @@ use super::harness::{
     step_dt,
 };
 
+#[derive(Resource)]
+struct ExplicitMainTimerClockNs(u64);
+
+fn ensure_explicit_main_timer(app: &mut App) -> u64 {
+    if let Some(clock) = app.world().get_resource::<ExplicitMainTimerClockNs>() {
+        return clock.0;
+    }
+    let mut schedules = app
+        .world_mut()
+        .remove_resource::<Schedules>()
+        .expect("Schedules installed");
+    schedules
+        .remove_systems_in_set(
+            First,
+            mark_main_cpu_start,
+            app.world_mut(),
+            bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly,
+        )
+        .expect("detach mark_main_cpu_start");
+    schedules
+        .remove_systems_in_set(
+            Update,
+            mark_main_update_end,
+            app.world_mut(),
+            bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly,
+        )
+        .expect("detach mark_main_update_end");
+    schedules
+        .remove_systems_in_set(
+            Last,
+            record_main_cpu_end,
+            app.world_mut(),
+            bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly,
+        )
+        .expect("detach record_main_cpu_end");
+    app.world_mut().insert_resource(schedules);
+    let init_ns = 10_000_000_u64;
+    app.insert_resource(ExplicitMainTimerClockNs(init_ns));
+    init_ns
+}
+
+fn step_dt_explicit(app: &mut App, dt_ns: u64) {
+    let prev_ns = ensure_explicit_main_timer(app);
+    let now_ns = prev_ns.saturating_add(dt_ns);
+    app.world_mut().resource_mut::<ExplicitMainTimerClockNs>().0 = now_ns;
+    app.world_mut()
+        .resource_mut::<MainCpuFrameTimer>()
+        .begin_frame_at_ns(now_ns, 0);
+    step_dt(app, dt_ns);
+    let mut timer = app.world_mut().resource_mut::<MainCpuFrameTimer>();
+    timer.mark_update_end_at_ns(now_ns.saturating_add(400_000));
+    timer.end_frame_at_ns(now_ns.saturating_add(600_000), 0);
+}
+
+fn run_until_done_explicit(app: &mut App, dt_ns: u64, max_steps: usize) {
+    for _ in 0..max_steps {
+        if app.world().resource::<BenchRunner>().phase == BenchPhase::Done {
+            break;
+        }
+        step_dt_explicit(app, dt_ns);
+    }
+}
+
 #[test]
 fn diag_spike_seq_aligns_with_frame_diagnostics_and_destination_waits_for_render_ack() {
     let dir = TempBenchDir::new("diag_align");
@@ -34,10 +97,7 @@ fn diag_spike_seq_aligns_with_frame_diagnostics_and_destination_waits_for_render
             break;
         }
         if phase == BenchPhase::MovingMeasure && !injected_spike && moving_samples >= 65 {
-            app.world_mut()
-                .resource_mut::<MainCpuFrameTimer>()
-                .rewind_prev_first(Duration::from_millis(65));
-            step_dt(&mut app, 65_000_000);
+            step_dt_explicit(&mut app, 65_000_000);
             injected_spike = true;
             continue;
         }
@@ -54,8 +114,8 @@ fn diag_spike_seq_aligns_with_frame_diagnostics_and_destination_waits_for_render
             app.world_mut()
                 .resource_mut::<WorldSyncState>()
                 .chunks_installed_total += 3;
-            step_dt(&mut app, DT_60);
-            step_dt(&mut app, DT_60);
+            step_dt_explicit(&mut app, DT_60);
+            step_dt_explicit(&mut app, DT_60);
             let r_wait = app.world().resource::<BenchRunner>();
             assert_eq!(r_wait.phase, BenchPhase::SettlingDestination);
             assert_eq!(
@@ -70,7 +130,7 @@ fn diag_spike_seq_aligns_with_frame_diagnostics_and_destination_waits_for_render
                 .0
                 .push_render_cpu_sample(seq, 4_200_000);
         }
-        step_dt(&mut app, DT_60);
+        step_dt_explicit(&mut app, DT_60);
     }
     assert!(injected_spike && waited_ack);
     assert!(outcome.lock().unwrap().take().unwrap().is_valid);
@@ -787,7 +847,7 @@ fn render_stage_timings_backfill_current_and_prev_frame_into_csv_and_severe_fram
         .expect("severe frame recorded for 55ms stall");
     assert!(
         hit.get("diag_first_interval_ms")
-            .and_then(world::toml::Value::as_float)
+            .and_then(toml::Value::as_float)
             .is_some(),
         "severe_long_frames must expose First->First diag_first_interval_ms alongside Move->Move frame_ms"
     );
@@ -878,7 +938,7 @@ fn spike_warmup_excludes_cold_load_exit_frame_and_triggers_on_61st_focused_inter
         if app.world().resource::<BenchRunner>().phase != BenchPhase::ColdLoad {
             break;
         }
-        step_dt(&mut app, DT_60);
+        step_dt_explicit(&mut app, DT_60);
     }
     assert_eq!(
         app.world().resource::<BenchRunner>().phase,
@@ -887,10 +947,7 @@ fn spike_warmup_excludes_cold_load_exit_frame_and_triggers_on_61st_focused_inter
     assert_eq!(app.world().resource::<BenchRunner>().spike_active_frames, 0);
 
     // 切入 Anchor 首帧的已完成序号仍属于冷载末帧，绝不计为第 1 个有效聚焦间隔。
-    app.world_mut()
-        .resource_mut::<MainCpuFrameTimer>()
-        .rewind_prev_first(Duration::from_millis(65));
-    step_dt(&mut app, 65_000_000);
+    step_dt_explicit(&mut app, 65_000_000);
     {
         let r = app.world().resource::<BenchRunner>();
         let cold_exit_seq = r.current_diag_seq;
@@ -900,7 +957,7 @@ fn spike_warmup_excludes_cold_load_exit_frame_and_triggers_on_61st_focused_inter
     }
 
     for _ in 0..59 {
-        step_dt(&mut app, DT_60);
+        step_dt_explicit(&mut app, DT_60);
     }
     assert_eq!(
         app.world().resource::<BenchRunner>().spike_active_frames,
@@ -908,10 +965,7 @@ fn spike_warmup_excludes_cold_load_exit_frame_and_triggers_on_61st_focused_inter
     );
 
     // 第 60 个有效聚焦间隔（65ms）仍在预热窗内，不记录 diag_spike_seq。
-    app.world_mut()
-        .resource_mut::<MainCpuFrameTimer>()
-        .rewind_prev_first(Duration::from_millis(65));
-    step_dt(&mut app, 65_000_000);
+    step_dt_explicit(&mut app, 65_000_000);
     let seq_60 = {
         let r = app.world().resource::<BenchRunner>();
         assert_eq!(r.spike_active_frames, 60);
@@ -920,10 +974,7 @@ fn spike_warmup_excludes_cold_load_exit_frame_and_triggers_on_61st_focused_inter
     };
 
     // 第 61 个有效聚焦间隔（65ms）起判定为尖刺并记录 diag_spike_seq。
-    app.world_mut()
-        .resource_mut::<MainCpuFrameTimer>()
-        .rewind_prev_first(Duration::from_millis(65));
-    step_dt(&mut app, 65_000_000);
+    step_dt_explicit(&mut app, 65_000_000);
     let seq_61 = {
         let r = app.world().resource::<BenchRunner>();
         assert_eq!(r.spike_active_frames, 61);
@@ -935,7 +986,7 @@ fn spike_warmup_excludes_cold_load_exit_frame_and_triggers_on_61st_focused_inter
         .resource_mut::<BenchRunner>()
         .config
         .steady_secs = 0.0;
-    run_until_done(&mut app, DT_60, 64);
+    run_until_done_explicit(&mut app, DT_60, 64);
 
     let parsed = parse_toml(&report_path);
     let severe = parsed["stages"]["steady"]["metrics"]["severe_long_frames"]
@@ -970,7 +1021,7 @@ fn unfocused_long_frame_and_refocus_boundary_do_not_record_diag_spike_seq() {
     let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
 
     for _ in 0..70 {
-        step_dt(&mut app, DT_60);
+        step_dt_explicit(&mut app, DT_60);
     }
     assert!(app.world().resource::<BenchRunner>().spike_active_frames > 60);
 
@@ -980,10 +1031,7 @@ fn unfocused_long_frame_and_refocus_boundary_do_not_record_diag_spike_seq() {
         .single_mut(app.world_mut())
         .expect("primary window")
         .focused = false;
-    app.world_mut()
-        .resource_mut::<MainCpuFrameTimer>()
-        .rewind_prev_first(Duration::from_millis(65));
-    step_dt(&mut app, 65_000_000);
+    step_dt_explicit(&mut app, 65_000_000);
     let seq_unfocused = {
         let r = app.world().resource::<BenchRunner>();
         assert_eq!(r.spike_active_frames, 0);
@@ -997,10 +1045,7 @@ fn unfocused_long_frame_and_refocus_boundary_do_not_record_diag_spike_seq() {
         .single_mut(app.world_mut())
         .expect("primary window")
         .focused = true;
-    app.world_mut()
-        .resource_mut::<MainCpuFrameTimer>()
-        .rewind_prev_first(Duration::from_millis(65));
-    step_dt(&mut app, 65_000_000);
+    step_dt_explicit(&mut app, 65_000_000);
     let seq_refocus = {
         let r = app.world().resource::<BenchRunner>();
         assert_eq!(r.spike_active_frames, 0);
@@ -1012,7 +1057,7 @@ fn unfocused_long_frame_and_refocus_boundary_do_not_record_diag_spike_seq() {
         .resource_mut::<BenchRunner>()
         .config
         .steady_secs = 0.0;
-    run_until_done(&mut app, DT_60, 64);
+    run_until_done_explicit(&mut app, DT_60, 64);
 
     let parsed = parse_toml(&report_path);
     let severe = parsed["stages"]["steady"]["metrics"]["severe_long_frames"]
