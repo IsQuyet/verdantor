@@ -159,7 +159,7 @@ pub(crate) fn run(opts: CliOptions) -> ExitCode {
     };
 
     let content = Arc::new(base_registry.clone());
-    let is_repro = opts.repro_pose.is_some() || opts.seed.is_some();
+    let is_repro = opts.repro_pose.is_some() || opts.seed.is_some() || opts.world_preset.is_some();
     let data_paths = match LocalDataPaths::resolve_for_startup(opts.data_dir.as_deref()) {
         Ok(paths) => paths,
         Err(err) => {
@@ -262,7 +262,8 @@ pub(crate) fn run(opts: CliOptions) -> ExitCode {
         PlayerState::default()
     };
     let initial_seed = opts.seed.unwrap_or_else(default_world_seed);
-    let mut world_runtime = WorldRuntime::new(initial_seed);
+    let initial_preset = opts.world_preset.unwrap_or_default();
+    let mut world_runtime = WorldRuntime::new_with_preset(initial_seed, initial_preset);
 
     let mut menu_state = PauseMenuState::for_mode(initial_game_mode);
     menu_state.sensitivity_scale = resolved.effective.sensitivity_scale;
@@ -328,6 +329,7 @@ pub(crate) fn run(opts: CliOptions) -> ExitCode {
             None,
             None,
             initial_seed,
+            initial_preset,
             lod_max,
             &content,
         ) {

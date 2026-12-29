@@ -14,6 +14,7 @@ use content::core_pack::is_blank_os;
 use renderer::LodQuality;
 use renderer::config::parse_lod_quality_str;
 use voxel::MAX_LOD_LEVEL;
+use worldgen::TerrainPreset;
 
 use crate::app::runtime::parse_cli_seed_arg;
 use crate::diagnostics::{ReproPose, parse_repro_pose_arg};
@@ -36,6 +37,7 @@ pub(crate) struct CliOptions {
     pub(crate) render_scale: Option<RenderScale>,
     pub(crate) anti_aliasing: Option<AntiAliasing>,
     pub(crate) seed: Option<u64>,
+    pub(crate) world_preset: Option<TerrainPreset>,
     pub(crate) repro_pose: Option<ReproPose>,
 }
 
@@ -88,6 +90,7 @@ where
     let mut render_scale = None;
     let mut anti_aliasing = None;
     let mut seed = None;
+    let mut world_preset = None;
     let mut repro_pose = None;
 
     let mut args = args.into_iter().map(Into::into);
@@ -102,7 +105,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--data-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud]\n\
+                     用法: verdantor [--data-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--world-preset <preset>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud]\n\
                      --data-dir <dir>          覆盖本地游戏数据根目录（优先于 VERDANTOR_DATA_DIR；默认使用系统标准应用数据目录）\n\
                      --pack <dir>              覆盖官方内容包目录（默认按 CARGO_MANIFEST_DIR、可执行文件目录及 Linux XDG_DATA_DIRS 探测 packs/core，缺失则告警并回退内嵌核心包）\n\
                      --texture-size <px>       覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
@@ -115,6 +118,7 @@ where
                      --render-scale <pct>      覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀）\n\
                      --aa <mode>               覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 smaa）\n\
                      --seed <seed>             指定可复现内存世界种子（支持 0x 十六进制、十进制或文本）\n\
+                     --world-preset <preset>   指定内存世界地形预设（classic_hills | alpine_canyons | sky_islands | cavern_labyrinth | canopy_pillars）\n\
                      --repro-pose <...>        直接空投至诊断快照坐标与视角（x,y,z,yaw,pitch；不修改本地存档）\n\
                      --no-hud                  启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）"
                 );
@@ -200,6 +204,14 @@ where
                 let val = next_utf8_arg(&mut args, "--seed", "--seed 缺少世界种子参数")?;
                 seed = Some(parse_cli_seed_arg(&val)?);
             }
+            "--world-preset" => {
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--world-preset",
+                    "--world-preset 缺少地形预设参数",
+                )?;
+                world_preset = Some(val.parse::<TerrainPreset>()?);
+            }
             "--repro-pose" => {
                 let val = next_utf8_arg(
                     &mut args,
@@ -256,6 +268,7 @@ where
         render_scale,
         anti_aliasing,
         seed,
+        world_preset,
         repro_pose,
     }))
 }
@@ -439,6 +452,12 @@ mod tests {
             })
         );
         assert!(parse_args_from(["--seed", "0xZZ"]).is_err());
+
+        let with_preset = parse_args_from(["--world-preset", "sky_islands"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(with_preset.world_preset, Some(TerrainPreset::SkyIslands));
+        assert!(parse_args_from(["--world-preset", "bogus"]).is_err());
         assert!(parse_args_from(["--repro-pose", "1,2,3"]).is_err());
     }
 
@@ -478,12 +497,21 @@ mod tests {
         ];
 
         for (seed, pos, yaw_pitch, view_cfg, scale_pct, aa, expected_chunk) in cases {
-            let cmd = format_repro_command(seed, pos, yaw_pitch, view_cfg, scale_pct, aa.cli_tag());
+            let cmd = format_repro_command(
+                seed,
+                TerrainPreset::SkyIslands,
+                pos,
+                yaw_pitch,
+                view_cfg,
+                scale_pct,
+                aa.cli_tag(),
+            );
             let tokens: Vec<&str> = cmd.split_whitespace().skip(1).collect();
             let parsed = parse_args_from(tokens)
                 .expect("导出命令必须能被真实 CLI 解析器接收")
                 .expect("导出命令不应触发 --help");
             assert_eq!(parsed.seed, Some(seed));
+            assert_eq!(parsed.world_preset, Some(TerrainPreset::SkyIslands));
             assert_eq!(parsed.lod_max, Some(view_cfg.lod_max));
             assert_eq!(parsed.lod_quality, Some(view_cfg.lod_quality));
             assert_eq!(parsed.radius_chunks, view_cfg.radius_chunks);

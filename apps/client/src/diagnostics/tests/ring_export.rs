@@ -69,6 +69,7 @@ fn parse_repro_pose_and_format_repro_command_roundtrip() {
 
     let cmd = format_repro_command(
         0x0123_4567_89ab_cdef,
+        worldgen::TerrainPreset::ClassicHills,
         [-155.25, 7.5, 34.0],
         [0.42, -0.18],
         ViewConfig::default(),

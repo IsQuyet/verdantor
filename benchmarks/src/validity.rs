@@ -93,6 +93,10 @@ fn build_meta(
         .runtime
         .as_deref()
         .map_or(cfg.world_seed_requested, |r| r.active_seed);
+    let active_preset = world_env
+        .runtime
+        .as_deref()
+        .map_or(cfg.world_preset_requested, |r| r.active_preset);
     let max_fps_effective = audit_env
         .framepace
         .as_deref()
@@ -118,6 +122,9 @@ fn build_meta(
         seed_requested: cfg.world_seed_requested.to_string(),
         seed_effective: active_seed.to_string(),
         seed_hex: format!("0x{active_seed:016x}"),
+        world_preset_requested: cfg.world_preset_requested.as_str().to_owned(),
+        world_preset_effective: active_preset.as_str().to_owned(),
+        generator_version: worldgen::GENERATOR_VERSION,
         pack_dir_requested: cfg.pack_dir_requested.clone(),
         lod_max: audit_env.view_config.lod_max,
         lod_quality: audit_env.view_config.lod_quality.label().to_owned(),

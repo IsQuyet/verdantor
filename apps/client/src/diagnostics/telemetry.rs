@@ -245,6 +245,10 @@ pub(super) fn sample_frame_diagnostics(
             ctx.p99_ms = perf.p99_ms;
             ctx.repro_command = format_repro_command(
                 seed,
+                sources
+                    .runtime
+                    .as_deref()
+                    .map_or(worldgen::TerrainPreset::ClassicHills, |r| r.active_preset()),
                 cur.pos,
                 cur.yaw_pitch,
                 *sources.view_config,

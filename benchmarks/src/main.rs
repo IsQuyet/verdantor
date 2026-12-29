@@ -158,6 +158,7 @@ struct CliOptions {
     render_scale: Option<RenderScale>,
     anti_aliasing: Option<AntiAliasing>,
     seed: Option<u64>,
+    world_preset: Option<worldgen::TerrainPreset>,
     repro_pose: Option<ReproPose>,
 }
 
@@ -220,6 +221,7 @@ where
     let mut render_scale = None;
     let mut anti_aliasing = None;
     let mut seed = None;
+    let mut world_preset = None;
     let mut repro_pose = None;
 
     let mut args = args.into_iter().map(Into::into);
@@ -260,6 +262,7 @@ where
                      --render-scale <pct>      覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀）\n\
                      --aa <mode>               覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 smaa）\n\
                      --seed <seed>             指定可复现内存世界种子（支持 0x 十六进制、十进制或文本）\n\
+                     --world-preset <preset>   指定测试世界地形预设（classic_hills | alpine_canyons | sky_islands | cavern_labyrinth | canopy_pillars，默认 classic_hills）\n\
                      --repro-pose <...>        指定起始相机位姿（x,y,z,yaw,pitch）"
                 );
                 return Ok(None);
@@ -341,6 +344,14 @@ where
             "--seed" => {
                 let val = next_utf8_arg(&mut args, "--seed", "--seed 缺少世界种子参数")?;
                 seed = Some(parse_cli_seed_arg(&val)?);
+            }
+            "--world-preset" => {
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--world-preset",
+                    "--world-preset 缺少地形预设参数",
+                )?;
+                world_preset = Some(val.parse::<worldgen::TerrainPreset>()?);
             }
             "--repro-pose" => {
                 let val = next_utf8_arg(
@@ -569,6 +580,7 @@ where
         render_scale,
         anti_aliasing,
         seed,
+        world_preset,
         repro_pose,
     }))
 }
@@ -733,7 +745,8 @@ fn run() -> ExitCode {
     let requested_seed = opts
         .seed
         .unwrap_or_else(|| worldgen::TerrainConfig::default().seed);
-    let mut bench_runtime = BenchWorldRuntime::new(requested_seed);
+    let requested_preset = opts.world_preset.unwrap_or_default();
+    let mut bench_runtime = BenchWorldRuntime::new_with_preset(requested_seed, requested_preset);
 
     app.insert_resource(ClearColor(sample_lighting(initial_time.phase).sky_color))
         .insert_resource(GlobalAmbientLight {
@@ -768,6 +781,7 @@ fn run() -> ExitCode {
             &mut sync_state,
             None,
             requested_seed,
+            requested_preset,
             lod_max,
             &content,
         ) {
@@ -811,6 +825,7 @@ fn run() -> ExitCode {
     cfg.max_fps_requested = resolve_bench_max_fps(opts.max_fps);
     cfg.pack_dir_requested = opts.pack_dir.as_ref().map(|p| p.display().to_string());
     cfg.world_seed_requested = active_seed;
+    cfg.world_preset_requested = requested_preset;
     cfg.start_pos_override = opts.repro_pose.map(|p| p.pos);
     cfg.start_yaw = cam_initial_yaw;
     cfg.start_pitch = cam_initial_pitch;

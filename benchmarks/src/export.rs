@@ -253,8 +253,10 @@ pub(super) fn format_human_summary(report: &BenchReport, report_path: Option<&Pa
     }
     let _ = writeln!(
         out,
-        "env         : seed={} | lod={} ({:.0}m, {}) | win={:?} internal={:?} ({}%) aa={} | max_fps={:?} present={:?}->{} capped={} | budget={} | resets={} | adapter={:?} | pbr_ok={} | focus={:?}",
+        "env         : seed={} preset={} (v{}) | lod={} ({:.0}m, {}) | win={:?} internal={:?} ({}%) aa={} | max_fps={:?} present={:?}->{} capped={} | budget={} | resets={} | adapter={:?} | pbr_ok={} | focus={:?}",
         m.seed_hex,
+        m.world_preset_effective,
+        m.generator_version,
         m.lod_max,
         m.effective_radius_m,
         m.lod_quality,

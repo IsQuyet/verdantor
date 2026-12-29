@@ -714,6 +714,7 @@ fn reset_world_for_stage(
             let (storage, meta, bound_content) = create_bench_world_storage(
                 temp_dir.path(),
                 runner.config.world_seed_requested,
+                runner.config.world_preset_requested,
                 &runner.content,
             )?;
             runtime.attach_world(
@@ -722,6 +723,7 @@ fn reset_world_for_stage(
                 &mut world_env.sync,
                 Some(storage),
                 meta.seed,
+                runner.config.world_preset_requested,
                 audit_env.view_config.lod_max,
                 &std::sync::Arc::new(bound_content),
             )?;
@@ -733,6 +735,7 @@ fn reset_world_for_stage(
                 &mut world_env.sync,
                 None,
                 runner.config.world_seed_requested,
+                runner.config.world_preset_requested,
                 audit_env.view_config.lod_max,
                 &runner.content,
             )?;

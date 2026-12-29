@@ -17,7 +17,7 @@ use storage::{
 };
 use voxel::{ChunkCoord, ChunkData, MAX_LOD_LEVEL};
 use world::{ChunkUniformSummary, ColdChunkSource, VoxelWorld};
-use worldgen::TerrainConfig;
+use worldgen::{GENERATOR_VERSION, TerrainConfig, TerrainPreset};
 
 /// 解析 CLI `--seed <seed>` 参数（支持 `0x` 十六进制、十进制或文本）。
 pub(crate) fn parse_cli_seed_arg(raw: &str) -> Result<u64, String> {
@@ -81,6 +81,7 @@ pub(crate) struct WorldRuntime {
     pub(crate) physics: PhysicsWorld,
     pub(crate) storage: Option<Arc<WorldStorage>>,
     active_seed: u64,
+    active_preset: TerrainPreset,
     active_world_name: Option<String>,
     last_save_error: Option<String>,
     storage_fatal_reason: Option<String>,
@@ -98,10 +99,16 @@ impl Default for WorldRuntime {
 impl WorldRuntime {
     #[must_use]
     pub(crate) fn new(seed: u64) -> Self {
+        Self::new_with_preset(seed, TerrainPreset::ClassicHills)
+    }
+
+    #[must_use]
+    pub(crate) fn new_with_preset(seed: u64, preset: TerrainPreset) -> Self {
         Self {
             physics: PhysicsWorld::new(),
             storage: None,
             active_seed: seed,
+            active_preset: preset,
             active_world_name: None,
             last_save_error: None,
             storage_fatal_reason: None,
@@ -115,6 +122,12 @@ impl WorldRuntime {
     #[must_use]
     pub(crate) const fn active_seed(&self) -> u64 {
         self.active_seed
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn active_preset(&self) -> TerrainPreset {
+        self.active_preset
     }
 
     #[inline]
@@ -191,15 +204,27 @@ impl WorldRuntime {
         storage: Option<Arc<WorldStorage>>,
         world_name: Option<String>,
         seed: u64,
+        preset: TerrainPreset,
         lod_max: u8,
         content: &Arc<ContentRegistry>,
     ) -> Result<(), String> {
-        let effective_seed = storage.as_ref().map_or(seed, |s| s.meta().seed);
+        let (effective_seed, effective_preset) = match storage.as_ref() {
+            Some(s) => {
+                let meta = s.meta();
+                if meta.generator_version != GENERATOR_VERSION {
+                    return Err(format!(
+                        "不支持的地形生成器版本 v{}（当前支持 v{GENERATOR_VERSION}）",
+                        meta.generator_version
+                    ));
+                }
+                let parsed_preset = TerrainPreset::parse(&meta.generator_preset)
+                    .ok_or_else(|| format!("未知存档地形预设 '{}'", meta.generator_preset))?;
+                (meta.seed, parsed_preset)
+            }
+            None => (seed, preset),
+        };
         let generator = terrain_generator_from_registry(
-            TerrainConfig {
-                seed: effective_seed,
-                ..TerrainConfig::default()
-            },
+            TerrainConfig::with_preset(effective_seed, effective_preset),
             content,
         )?;
         let emissive = content.emissive_rules();
@@ -221,6 +246,7 @@ impl WorldRuntime {
         self.physics.clear();
         self.storage = storage;
         self.active_seed = effective_seed;
+        self.active_preset = effective_preset;
         self.active_world_name = world_name;
         self.last_save_error = None;
         self.storage_fatal_reason = None;

@@ -63,6 +63,8 @@ fn bench_cli_parses_suites_stages_flags_and_rejects_invalid_combinations() {
         "1920x1080",
         "--seed",
         "0x0123456789abcdef",
+        "--world-preset",
+        "alpine_canyons",
         "--repro-pose",
         "12.5,34.0,-56.25,0.5,-0.25",
         "--speed",
@@ -94,6 +96,11 @@ fn bench_cli_parses_suites_stages_flags_and_rejects_invalid_combinations() {
     assert_eq!(full.anti_aliasing, Some(AntiAliasing::Taa));
     assert_eq!(full.resolution, Some((1920, 1080)));
     assert_eq!(full.seed, Some(0x0123_4567_89ab_cdef));
+    assert_eq!(
+        full.world_preset,
+        Some(worldgen::TerrainPreset::AlpineCanyons)
+    );
+    assert!(parse_args_from(["--bench-scene", "--world-preset", "bogus"]).is_err());
     assert_eq!(
         full.repro_pose,
         Some(ReproPose {

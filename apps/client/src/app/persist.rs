@@ -859,4 +859,116 @@ mod tests {
         assert_eq!(chunk.get(idx).block, brick);
         reopened.flush_and_shutdown().expect("shutdown");
     }
+
+    #[test]
+    fn attach_world_restores_persisted_preset_and_rejects_unknown_or_mismatched_version() {
+        use crate::app::runtime::WorldRuntime;
+        use renderer::world_sync::WorldSyncState;
+        use worldgen::{GENERATOR_VERSION, TerrainPreset};
+
+        let saves_root = TempWorldDir::prepare().expect("temp preset dir");
+        let base_reg = ContentRegistry::builtin_core();
+        let world_dir = storage::create_world_dir_with_generator(
+            saves_root.path(),
+            "sky-test",
+            0xABCD_1234,
+            TerrainPreset::SkyIslands.as_str(),
+            GENERATOR_VERSION,
+            base_reg.natural_palette(),
+            base_reg.block_palette(),
+            None,
+        )
+        .expect("create sky_islands world");
+
+        let (storage, meta, bound) = open_world_storage(&world_dir, base_reg).expect("open");
+        assert_eq!(meta.generator_preset, "sky_islands");
+        assert_eq!(meta.generator_version, GENERATOR_VERSION);
+
+        let mut runtime = WorldRuntime::new(1);
+        let mut vworld_slot = ActiveVoxelWorld(None);
+        let mut visual_host = VisualHost::default();
+        let mut sync = WorldSyncState::new(false);
+        runtime
+            .attach_world(
+                &mut vworld_slot,
+                &mut visual_host,
+                &mut sync,
+                Some(Arc::clone(&storage)),
+                Some("sky-test".to_owned()),
+                1,
+                TerrainPreset::ClassicHills,
+                0,
+                &Arc::new(bound.clone()),
+            )
+            .expect("attach sky_islands save");
+        assert_eq!(runtime.active_preset(), TerrainPreset::SkyIslands);
+        assert_eq!(
+            vworld_slot.0.as_ref().unwrap().generator().config().preset,
+            TerrainPreset::SkyIslands
+        );
+        if let Some(s) = visual_host.take() {
+            s.shutdown();
+        }
+        runtime.storage.take();
+        storage.flush_and_shutdown().expect("shutdown");
+
+        // 未知预设与不匹配生成器版本必须显式拒绝，禁止静默回退 ClassicHills。
+        let bad_preset_dir = storage::create_world_dir_with_generator(
+            saves_root.path(),
+            "bad-preset",
+            42,
+            "future_unknown_preset",
+            GENERATOR_VERSION,
+            base_reg.natural_palette(),
+            base_reg.block_palette(),
+            None,
+        )
+        .expect("create unknown preset world");
+        let (bad_storage, _, bad_bound) =
+            open_world_storage(&bad_preset_dir, base_reg).expect("open unknown preset");
+        let err = runtime
+            .attach_world(
+                &mut vworld_slot,
+                &mut visual_host,
+                &mut sync,
+                Some(Arc::clone(&bad_storage)),
+                None,
+                42,
+                TerrainPreset::ClassicHills,
+                0,
+                &Arc::new(bad_bound),
+            )
+            .unwrap_err();
+        assert!(err.contains("future_unknown_preset"), "err={err}");
+        bad_storage.flush_and_shutdown().expect("shutdown");
+
+        let bad_ver_dir = storage::create_world_dir_with_generator(
+            saves_root.path(),
+            "bad-ver",
+            42,
+            TerrainPreset::AlpineCanyons.as_str(),
+            GENERATOR_VERSION + 99,
+            base_reg.natural_palette(),
+            base_reg.block_palette(),
+            None,
+        )
+        .expect("create future version world");
+        let (ver_storage, _, ver_bound) =
+            open_world_storage(&bad_ver_dir, base_reg).expect("open future version");
+        let ver_err = runtime
+            .attach_world(
+                &mut vworld_slot,
+                &mut visual_host,
+                &mut sync,
+                Some(Arc::clone(&ver_storage)),
+                None,
+                42,
+                TerrainPreset::ClassicHills,
+                0,
+                &Arc::new(ver_bound),
+            )
+            .unwrap_err();
+        assert!(ver_err.contains("v100"), "err={ver_err}");
+        ver_storage.flush_and_shutdown().expect("shutdown");
+    }
 }

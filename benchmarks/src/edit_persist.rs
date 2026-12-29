@@ -148,9 +148,11 @@ struct PersistExpectation {
 pub(super) fn create_bench_world_storage(
     dir: &Path,
     seed: u64,
+    preset: worldgen::TerrainPreset,
     base_registry: &ContentRegistry,
 ) -> Result<(Arc<WorldStorage>, WorldMeta, ContentRegistry), String> {
-    let mut meta = WorldMeta::with_seed(seed);
+    let mut meta =
+        WorldMeta::with_seed_and_preset(seed, preset.as_str(), worldgen::GENERATOR_VERSION);
     meta.natural_palette = base_registry.natural_palette().to_vec();
     meta.block_palette = base_registry.block_palette().to_vec();
     let storage = WorldStorage::create_new(dir, meta)

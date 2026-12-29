@@ -12,7 +12,7 @@ use renderer::world_sync::{ActiveVoxelWorld, VisualHost, WorldSyncState};
 use storage::{SaveCheckpoint, WorldMeta, WorldStorage, parse_seed_input};
 use voxel::{ChunkCoord, ChunkData, MAX_LOD_LEVEL};
 use world::{ChunkUniformSummary, ColdChunkSource, VoxelWorld};
-use worldgen::TerrainConfig;
+use worldgen::{GENERATOR_VERSION, TerrainConfig, TerrainPreset};
 
 /// 解析 CLI `--seed <seed>` 参数（支持 `0x` 十六进制、十进制或文本）。
 pub(crate) fn parse_cli_seed_arg(raw: &str) -> Result<u64, String> {
@@ -76,6 +76,7 @@ pub(crate) struct BenchWorldRuntime {
     pub(crate) physics: PhysicsWorld,
     pub(crate) storage: Option<Arc<WorldStorage>>,
     pub(crate) active_seed: u64,
+    pub(crate) active_preset: TerrainPreset,
 }
 
 impl Default for BenchWorldRuntime {
@@ -87,10 +88,16 @@ impl Default for BenchWorldRuntime {
 impl BenchWorldRuntime {
     #[must_use]
     pub(crate) fn new(seed: u64) -> Self {
+        Self::new_with_preset(seed, TerrainPreset::ClassicHills)
+    }
+
+    #[must_use]
+    pub(crate) fn new_with_preset(seed: u64, preset: TerrainPreset) -> Self {
         Self {
             physics: PhysicsWorld::new(),
             storage: None,
             active_seed: seed,
+            active_preset: preset,
         }
     }
 
@@ -106,15 +113,27 @@ impl BenchWorldRuntime {
         sync: &mut WorldSyncState,
         storage: Option<Arc<WorldStorage>>,
         seed: u64,
+        preset: TerrainPreset,
         lod_max: u8,
         content: &Arc<ContentRegistry>,
     ) -> Result<(), String> {
-        let effective_seed = storage.as_ref().map_or(seed, |s| s.meta().seed);
+        let (effective_seed, effective_preset) = match storage.as_ref() {
+            Some(s) => {
+                let meta = s.meta();
+                if meta.generator_version != GENERATOR_VERSION {
+                    return Err(format!(
+                        "不支持的地形生成器版本 v{}（当前支持 v{GENERATOR_VERSION}）",
+                        meta.generator_version
+                    ));
+                }
+                let parsed_preset = TerrainPreset::parse(&meta.generator_preset)
+                    .ok_or_else(|| format!("未知存档地形预设 '{}'", meta.generator_preset))?;
+                (meta.seed, parsed_preset)
+            }
+            None => (seed, preset),
+        };
         let generator = terrain_generator_from_registry(
-            TerrainConfig {
-                seed: effective_seed,
-                ..TerrainConfig::default()
-            },
+            TerrainConfig::with_preset(effective_seed, effective_preset),
             content,
         )?;
         let emissive = content.emissive_rules();
@@ -137,6 +156,7 @@ impl BenchWorldRuntime {
         self.physics.clear();
         self.storage = storage;
         self.active_seed = effective_seed;
+        self.active_preset = effective_preset;
         voxel_world_slot.0 = Some(vworld);
         visual_host.attach(streamer);
         sync.bump_world_epoch();

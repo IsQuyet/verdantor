@@ -1329,6 +1329,7 @@ struct MemorySection {
 #[must_use]
 pub(crate) fn format_repro_command(
     seed: u64,
+    preset: worldgen::TerrainPreset,
     pos: [f64; 3],
     yaw_pitch: [f32; 2],
     view_config: ViewConfig,
@@ -1340,8 +1341,13 @@ pub(crate) fn format_repro_command(
         LodQuality::Medium => "med",
         LodQuality::High => "high",
     };
+    let preset_flag = if preset == worldgen::TerrainPreset::ClassicHills {
+        String::new()
+    } else {
+        format!(" --world-preset {}", preset.as_str())
+    };
     format!(
-        "verdantor --seed 0x{seed:016x} --repro-pose {:.4},{:.4},{:.4},{:.3},{:.3} --lod-max {} --lod-quality {quality} --radius {} --render-scale {render_scale_pct} --aa {aa_cli}",
+        "verdantor --seed 0x{seed:016x}{preset_flag} --repro-pose {:.4},{:.4},{:.4},{:.3},{:.3} --lod-max {} --lod-quality {quality} --radius {} --render-scale {render_scale_pct} --aa {aa_cli}",
         pos[0],
         pos[1],
         pos[2],
@@ -1714,6 +1720,10 @@ fn build_diagnostic_snapshot(
             chunk: [chunk.x, chunk.y, chunk.z],
             repro_command: format_repro_command(
                 seed,
+                sources
+                    .runtime
+                    .as_deref()
+                    .map_or(worldgen::TerrainPreset::ClassicHills, |r| r.active_preset()),
                 pos,
                 yaw_pitch,
                 *sources.view_config,

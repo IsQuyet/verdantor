@@ -14,11 +14,12 @@ use bevy::window::{Ime, PrimaryWindow};
 use content::ContentRegistry;
 use simulation::{PlayMode, PlayerProfile};
 use storage::{
-    MAX_WORLD_DISPLAY_NAME_CHARS, WorldHealth, WorldStorage, WorldSummary, create_world_dir,
-    delete_world_dir, inspect_world_health, list_worlds, next_default_world_name,
-    normalize_world_display_name, parse_seed_input,
+    MAX_WORLD_DISPLAY_NAME_CHARS, WorldHealth, WorldStorage, WorldSummary,
+    create_world_dir_with_generator, delete_world_dir, inspect_world_health, list_worlds,
+    next_default_world_name, normalize_world_display_name, parse_seed_input,
 };
 use voxel::ChunkCoord;
+use worldgen::{GENERATOR_VERSION, TerrainPreset};
 
 use crate::app::data_paths::LocalDataPaths;
 use crate::app::persist::{
@@ -92,6 +93,7 @@ pub(crate) struct TitleState {
     pub(crate) focused_field: InputField,
     pub(crate) name_input: String,
     pub(crate) seed_input: String,
+    pub(crate) preset: TerrainPreset,
     pub(crate) error: Option<String>,
     confirmed_db_faults: HashMap<PathBuf, ConfirmedDbFault>,
 }
@@ -105,6 +107,7 @@ impl TitleState {
             focused_field: InputField::Name,
             name_input: String::new(),
             seed_input: String::new(),
+            preset: TerrainPreset::default(),
             error: None,
             confirmed_db_faults: HashMap::new(),
         }
@@ -204,6 +207,7 @@ impl TitleState {
         self.focused_field = InputField::Name;
         self.name_input = next_default_world_name(saves_root);
         self.seed_input.clear();
+        self.preset = TerrainPreset::default();
         self.pending_delete = None;
         self.error = None;
     }
@@ -229,6 +233,7 @@ pub(crate) enum TitleAction {
     OpenSettings,
     Quit,
     FocusField(InputField),
+    CyclePreset,
     CreateAndPlay,
     BackToList,
 }
@@ -259,6 +264,7 @@ enum TitleTextSlot {
     DeletePrompt,
     NameField,
     SeedField,
+    PresetField,
     ErrorText,
 }
 
@@ -671,6 +677,41 @@ fn spawn_new_world_page(card: &mut ChildSpawnerCommands, show_new_world: bool) {
             TitleTextSlot::SeedField,
             "Random (time-based)",
         );
+
+        nw.spawn(Node {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            row_gap: Val::Px(6.0),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Text::new("Terrain Preset"),
+                TextFont::from_font_size(FontSize::Px(13.0)),
+                TextColor(TEXT_MUTED),
+            ));
+            row.spawn((
+                TitleButton(TitleAction::CyclePreset),
+                RelativeCursorPosition::default(),
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Px(38.0),
+                    padding: UiRect::horizontal(Val::Px(12.0)),
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(6.0)),
+                    ..default()
+                },
+                BackgroundColor(BTN_BG),
+                BorderColor::all(BTN_BORDER),
+            ))
+            .with_child((
+                TitleTextSlot::PresetField,
+                Text::new(TerrainPreset::default().label()),
+                TextFont::from_font_size(FontSize::Px(14.0)),
+                TextColor(TEXT_PRIMARY),
+            ));
+        });
 
         nw.spawn(Node {
             flex_direction: FlexDirection::Row,
@@ -1245,6 +1286,9 @@ fn apply_title_action(
         TitleAction::FocusField(field) => {
             title.focused_field = field;
         }
+        TitleAction::CyclePreset => {
+            title.preset = title.preset.next();
+        }
         TitleAction::CreateAndPlay => {
             submit_new_world(title, menu, lifecycle, left_held);
         }
@@ -1271,10 +1315,12 @@ fn submit_new_world(
     };
     let seed = parse_seed_input(&title.seed_input);
     let default_player = crate::app::persist::profile_to_persisted(&PlayerProfile::default());
-    let world_dir = match create_world_dir(
+    let world_dir = match create_world_dir_with_generator(
         &lifecycle.data_paths.saves_dir(),
         &valid_name,
         seed,
+        title.preset.as_str(),
+        GENERATOR_VERSION,
         lifecycle.base_registry.0.natural_palette(),
         lifecycle.base_registry.0.block_palette(),
         Some(&default_player),
@@ -1379,6 +1425,7 @@ fn load_world(
             Some(storage),
             world_name,
             meta.seed,
+            TerrainPreset::default(),
             lifecycle.view_config.lod_max,
             &bound_arc,
         )
@@ -1514,13 +1561,17 @@ fn title_action_visible(page: UiPage, title: &TitleState, action: TitleAction) -
                 title.pending_delete.is_some()
             }
             TitleAction::OpenNewWorld | TitleAction::OpenSettings | TitleAction::Quit => true,
-            TitleAction::FocusField(_) | TitleAction::CreateAndPlay | TitleAction::BackToList => {
-                false
-            }
+            TitleAction::FocusField(_)
+            | TitleAction::CyclePreset
+            | TitleAction::CreateAndPlay
+            | TitleAction::BackToList => false,
         },
         UiPage::TitleNewWorld => matches!(
             action,
-            TitleAction::FocusField(_) | TitleAction::CreateAndPlay | TitleAction::BackToList
+            TitleAction::FocusField(_)
+                | TitleAction::CyclePreset
+                | TitleAction::CreateAndPlay
+                | TitleAction::BackToList
         ),
         UiPage::PauseMain
         | UiPage::Settings
@@ -1678,6 +1729,10 @@ fn sync_title_ui(
                         set_text(&mut text, &title.seed_input);
                         color.0 = TEXT_PRIMARY;
                     }
+                }
+                TitleTextSlot::PresetField => {
+                    set_text(&mut text, title.preset.label());
+                    color.0 = TEXT_PRIMARY;
                 }
                 TitleTextSlot::ErrorText => {
                     if let Some(ref err) = title.error {
