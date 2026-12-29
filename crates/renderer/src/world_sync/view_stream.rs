@@ -5,22 +5,24 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 use bevy::window::PrimaryWindow;
-use voxel::ChunkCoord;
-use world::{
-    DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LightChunkUpdate, LodCoord, LodViewParams,
-    MAX_LOD_LEVEL, MeshSwapBatch, WorldEvent, WorldStreamer, world_worker_threads,
-};
+use voxel::{ChunkCoord, LodCoord, MAX_LOD_LEVEL};
+use world::VoxelWorld;
 
 use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
 use crate::camera::{CameraState, FlyCamera, RenderScalePresenter, ViewConfig, should_rebase};
 use crate::config::scaled_3d_size;
 use crate::light_volume::LightVolumeState;
+use crate::lighting::LightChunkUpdate;
+use crate::lod_tree::{DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodViewParams};
 use crate::material::TerrainGlobals;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
+use crate::visual_streamer::{
+    VisualEvent, VisualStreamer, VisualSwapBatch, visual_worker_threads,
+};
 
 use super::gpu_cache::{PendingInstallItem, chunk_casts_shadow, lod_dist_sq};
 use super::pack_install::{PackDone, pack_with_tls};
-use super::{StreamerHost, SyncFrameProfile, SyncFrameProfileAccum, WorldSyncState};
+use super::{ActiveVoxelWorld, SyncFrameProfile, SyncFrameProfileAccum, VisualHost, WorldSyncState};
 
 const INTERACTIVE_LIGHT_BUDGET: Duration = Duration::from_micros(1_500);
 const INTERACTIVE_LIGHT_MIN_BUDGET: Duration = Duration::from_micros(400);
@@ -44,7 +46,8 @@ pub(super) fn streaming_in_flight_limits(
     } else {
         let interactive = worker_threads.max(2);
         if pack_backlog >= INTERACTIVE_MAX_PENDING_INSTALL {
-            (interactive, 0)
+            // 保留少量构网槽位给高优粗化与加急更新，避免背压 24 彻底锁死换挡。
+            (interactive, interactive.min(2))
         } else {
             (interactive, interactive)
         }
@@ -67,13 +70,13 @@ pub(super) struct RebaseGlobals<'w> {
 }
 
 pub(super) fn rebase_world_origin(
-    streamer_host: NonSend<StreamerHost>,
+    visual_host: NonSend<VisualHost>,
     mut state: ResMut<CameraState>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
     mut globals: RebaseGlobals,
     mut sync: ResMut<WorldSyncState>,
 ) {
-    if streamer_host.streamer.is_none() {
+    if visual_host.streamer.is_none() {
         return;
     }
     let Some([dx, dy, dz]) = should_rebase(camera.translation) else {
@@ -117,15 +120,16 @@ pub(super) struct StreamingEnv<'w, 's> {
 pub(super) fn drive_world_streaming(
     mut env: StreamingEnv,
     arena: Res<SharedTerrainArena>,
-    mut streamer_host: NonSendMut<StreamerHost>,
+    voxel_world: NonSend<ActiveVoxelWorld>,
+    mut visual_host: NonSendMut<VisualHost>,
     mut sync: ResMut<WorldSyncState>,
 ) {
-    let StreamerHost {
+    let VisualHost {
         streamer,
         pack_tx,
         pack_rx,
-    } = &mut *streamer_host;
-    let Some(streamer) = streamer.as_mut() else {
+    } = &mut *visual_host;
+    let (Some(world), Some(streamer)) = (voxel_world.0.as_ref(), streamer.as_mut()) else {
         while pack_rx.try_recv().is_ok() {}
         return;
     };
@@ -140,7 +144,7 @@ pub(super) fn drive_world_streaming(
     let pack_backlog =
         sync.pending_pack.len() + sync.in_flight_pack.len() + sync.pending_install.len();
     let (gen_limit, mesh_limit) =
-        streaming_in_flight_limits(world_worker_threads(), sync.burst_load_budget, pack_backlog);
+        streaming_in_flight_limits(visual_worker_threads(), sync.burst_load_budget, pack_backlog);
     streamer.set_in_flight_limits(gen_limit, mesh_limit);
 
     let (cam_tf, cam_proj) = *env.camera;
@@ -169,26 +173,22 @@ pub(super) fn drive_world_streaming(
         quality: env.view_config.lod_quality,
         root_radius: env.view_config.radius_chunks.max(0),
     };
-    sync.sync_streamer_view_at(streamer, focus, view, Instant::now());
+    sync.sync_streamer_view_at(world, streamer, focus, view, Instant::now());
     let after_view = Instant::now();
     sync.last_stream_view_ms = after_view.duration_since(frame_start).as_secs_f32() * 1000.0;
 
     let mut events = std::mem::take(&mut sync.events);
     events.clear();
     let light_budget = if sync.burst_load_budget {
-        None
+        Duration::MAX
     } else {
         let spent = after_view.duration_since(frame_start);
-        Some(
-            INTERACTIVE_LIGHT_BUDGET
-                .saturating_sub(spent)
-                .max(INTERACTIVE_LIGHT_MIN_BUDGET),
-        )
+        INTERACTIVE_LIGHT_BUDGET
+            .saturating_sub(spent)
+            .max(INTERACTIVE_LIGHT_MIN_BUDGET)
     };
-    streamer.poll_with_budget(&mut events, light_budget);
+    streamer.poll_with_budget(world, light_budget, &mut events);
     sync.last_stats = streamer.stats();
-    sync.last_storage_stats = streamer.storage_stats();
-    let _ = sync.sync_storage_status(streamer);
     sync.streamer_idle = streamer.is_idle();
     let poll_streamer_ms = if profiling {
         Instant::now().duration_since(after_view).as_secs_f32() * 1000.0
@@ -361,7 +361,8 @@ pub(super) fn drive_world_streaming(
 impl WorldSyncState {
     pub(super) fn sync_streamer_view_at(
         &mut self,
-        streamer: &mut WorldStreamer,
+        world: &VoxelWorld,
+        streamer: &mut VisualStreamer,
         focus: ChunkCoord,
         mut view: LodViewParams,
         now: Instant,
@@ -402,17 +403,21 @@ impl WorldSyncState {
         self.last_focus = Some(focus);
         self.last_view = Some(view);
         self.last_view_sync_at = Some(now);
-        streamer.update_view(view);
+        streamer.update_view(world, view);
     }
 
-    pub(super) fn apply_world_event(&mut self, ev: WorldEvent, arena: Option<&SharedTerrainArena>) {
+    pub(super) fn apply_visual_event(
+        &mut self,
+        ev: VisualEvent,
+        arena: Option<&SharedTerrainArena>,
+    ) {
         let profiling = self.detailed_profiling;
         match ev {
-            WorldEvent::MeshReady { coord, geometry } => {
+            VisualEvent::MeshReady { coord, geometry } => {
                 let ev_t0 = profiling.then(Instant::now);
                 if self.has_overlapping_pending_swap_profiled(coord) {
                     self.apply_swap_batch(
-                        MeshSwapBatch {
+                        VisualSwapBatch {
                             install: vec![(coord, geometry)],
                             unload: Vec::new(),
                         },
@@ -466,11 +471,11 @@ impl WorldSyncState {
                         .saturating_add(t0.elapsed().as_nanos() as u64);
                 }
             }
-            WorldEvent::MeshUnloaded(coord) => {
+            VisualEvent::MeshUnloaded(coord) => {
                 let ev_t0 = profiling.then(Instant::now);
                 if self.has_overlapping_pending_swap_profiled(coord) {
                     self.apply_swap_batch(
-                        MeshSwapBatch {
+                        VisualSwapBatch {
                             install: Vec::new(),
                             unload: vec![coord],
                         },
@@ -508,7 +513,7 @@ impl WorldSyncState {
                         .saturating_add(t0.elapsed().as_nanos() as u64);
                 }
             }
-            WorldEvent::MeshSwap(batch) => {
+            VisualEvent::MeshSwap(batch) => {
                 let swap_t0 = profiling.then(Instant::now);
                 self.apply_swap_batch(batch, arena);
                 if let Some(t0) = swap_t0 {
@@ -518,30 +523,30 @@ impl WorldSyncState {
                         .saturating_add(t0.elapsed().as_nanos() as u64);
                 }
             }
-            WorldEvent::LightUpdated(tile) => {
+            VisualEvent::LightUpdated(tile) => {
                 self.l0_skylight.insert(tile.coord, tile.has_skylight);
             }
-            WorldEvent::LightUnloaded(coord) => {
+            VisualEvent::LightUnloaded(coord) => {
                 self.l0_skylight.remove(&coord);
             }
         }
     }
 
-    /// 统一消费单条 `WorldStreamer` 流式事件（常规流式同步与编辑当帧加急通道共用同一套底层分发）。
+    /// 统一消费单条 `VisualStreamer` 流式事件（常规流式同步与编辑当帧加急通道共用同一套底层分发）。
     ///
     /// 返回该事件是否属于光照状态更新/卸载，供常规路径精准统计光照耗时。
     pub(super) fn apply_stream_event(
         &mut self,
-        ev: WorldEvent,
+        ev: VisualEvent,
         arena: Option<&SharedTerrainArena>,
         light_volume: Option<&mut LightVolumeState>,
     ) -> bool {
         match ev {
-            WorldEvent::LightUpdated(tile) => {
+            VisualEvent::LightUpdated(tile) => {
                 self.apply_light_tile_state(&tile, arena, light_volume);
                 true
             }
-            WorldEvent::LightUnloaded(coord) => {
+            VisualEvent::LightUnloaded(coord) => {
                 self.l0_skylight.remove(&coord);
                 if let Some(lv) = light_volume {
                     lv.apply_light_unload(coord);
@@ -554,7 +559,7 @@ impl WorldSyncState {
                 true
             }
             other => {
-                self.apply_world_event(other, arena);
+                self.apply_visual_event(other, arena);
                 false
             }
         }

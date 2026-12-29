@@ -10,7 +10,7 @@ use bevy::render::render_resource::{
     TextureViewDescriptor, TextureViewDimension,
 };
 use image::{GrayImage, RgbaImage, imageops::FilterType};
-use world::{ContentRegistry, MaterialDef};
+use content::{ContentRegistry, MaterialDef};
 
 /// 默认自适应贴图数组单边分辨率上限（像素）。
 pub const DEFAULT_MAX_TEXTURE_SIZE: u32 = 1024;

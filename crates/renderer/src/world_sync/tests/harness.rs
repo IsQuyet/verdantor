@@ -1,44 +1,68 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use content::ContentRegistry;
 use mesher::SurfaceVertex;
-use voxel::NaturalId;
-use world::LightChunkUpdate;
+use voxel::{ChunkCoord, ChunkData, LodCoord, MAX_LOD_LEVEL, NaturalId};
+use world::{ChunkUniformSummary, ColdChunkSource, VoxelWorld};
+use worldgen::{TerrainConfig, TerrainGenerator};
 
 use crate::arena::SharedTerrainArena;
+use crate::lighting::LightChunkUpdate;
+use crate::lod_tree::{LodQuality, LodViewParams};
 use crate::mesh_pack::{MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
+use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig};
 
 use super::super::gpu_cache::lod_overlaps;
 use super::super::pack_install::pack_with_tls;
 use super::super::*;
 
-pub(super) struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    pub(super) fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "verdantor_{tag}_{}_{nanos}_{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    pub(super) fn path(&self) -> &Path {
-        &self.0
-    }
+/// 内存态只读冷块源（替代原 `WorldStorage` 单测替身，保持 `renderer` 零 `storage` 依赖）。
+#[derive(Default)]
+pub(super) struct InMemoryColdSource {
+    pub(super) chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
 }
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl ColdChunkSource for InMemoryColdSource {
+    fn load_chunk(&self, coord: ChunkCoord) -> io::Result<Option<Arc<ChunkData>>> {
+        Ok(self.chunks.get(&coord).cloned())
+    }
+
+    fn saved_chunk_coords(&self) -> Vec<ChunkCoord> {
+        let mut coords: Vec<ChunkCoord> = self.chunks.keys().copied().collect();
+        coords.sort_unstable();
+        coords
+    }
+
+    fn peek_uniform_summary(
+        &self,
+        coords: &[ChunkCoord],
+    ) -> HashMap<ChunkCoord, ChunkUniformSummary> {
+        let mut out = HashMap::new();
+        for &coord in coords {
+            if let Some(chunk) = self.chunks.get(&coord)
+                && (chunk.uniform_value().is_some() || chunk.solid_uniform_value().is_some())
+            {
+                out.insert(
+                    coord,
+                    ChunkUniformSummary {
+                        full: chunk.uniform_value(),
+                        solid: chunk.solid_uniform_value(),
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    fn is_readonly(&self) -> bool {
+        false
+    }
+
+    fn readonly_reason(&self) -> Option<String> {
+        None
     }
 }
 
@@ -78,17 +102,45 @@ pub(super) fn sample_enclosed_packed() -> PackedTerrainMesh {
     pack_geom(&geom)
 }
 
-pub(super) fn make_lod1_streamer(content: &Arc<ContentRegistry>) -> WorldStreamer {
-    WorldStreamer::new(
-        TerrainGenerator::new(TerrainConfig::default()),
-        StreamerConfig {
+pub(super) fn make_lod1_pair(content: &Arc<ContentRegistry>) -> (VoxelWorld, VisualStreamer) {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let world = VoxelWorld::new(generator, content.emissive_rules());
+    let streamer = VisualStreamer::new(
+        generator,
+        Arc::clone(content),
+        VisualStreamerConfig {
             max_in_flight_gen: 16,
             max_in_flight_mesh: 16,
             unload_hysteresis: 0,
             max_lod: 1,
         },
-    )
-    .with_content(Arc::clone(content))
+    );
+    (world, streamer)
+}
+
+pub(super) fn make_default_pair(content: &Arc<ContentRegistry>) -> (VoxelWorld, VisualStreamer) {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let world = VoxelWorld::new(generator, content.emissive_rules());
+    let streamer = VisualStreamer::new(
+        generator,
+        Arc::clone(content),
+        VisualStreamerConfig::default(),
+    );
+    (world, streamer)
+}
+
+pub(super) fn make_l0_pair(content: &Arc<ContentRegistry>) -> (VoxelWorld, VisualStreamer) {
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let world = VoxelWorld::new(generator, content.emissive_rules());
+    let streamer = VisualStreamer::new(
+        generator,
+        Arc::clone(content),
+        VisualStreamerConfig {
+            max_lod: 0,
+            ..VisualStreamerConfig::default()
+        },
+    );
+    (world, streamer)
 }
 
 pub(super) fn coarse_lod1_view() -> LodViewParams {
@@ -145,9 +197,9 @@ impl SyncHarness {
         self.world.resource::<SharedTerrainArena>().clone()
     }
 
-    pub(super) fn apply_event(&mut self, ev: WorldEvent) {
+    pub(super) fn apply_event(&mut self, ev: VisualEvent) {
         let arena = self.arena();
-        self.sync.apply_world_event(ev, Some(&arena));
+        self.sync.apply_visual_event(ev, Some(&arena));
     }
 
     pub(super) fn step_ecs(&mut self) {
@@ -234,23 +286,17 @@ impl SyncHarness {
         }
     }
 
-    pub(super) fn apply_edit_immediately(
-        &mut self,
-        streamer: &mut WorldStreamer,
-        dirty_chunks: &[ChunkCoord],
-    ) {
-        self.apply_edit_full_immediately(streamer, &[], dirty_chunks, None);
-    }
-
     pub(super) fn apply_edit_full_immediately(
         &mut self,
-        streamer: &mut WorldStreamer,
+        voxel_world: &VoxelWorld,
+        streamer: &mut VisualStreamer,
         updated_lights: &[LightChunkUpdate],
         dirty_chunks: &[ChunkCoord],
         light_volume: Option<&mut crate::light_volume::LightVolumeState>,
     ) {
         let arena = self.arena();
         self.sync.apply_edit_immediately(
+            voxel_world,
             streamer,
             updated_lights,
             dirty_chunks,

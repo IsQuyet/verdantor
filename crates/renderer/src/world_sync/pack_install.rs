@@ -5,12 +5,14 @@ use std::time::Instant;
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 use mesher::SurfaceGeometry;
-use voxel::ChunkCoord;
-use world::{LightChunkUpdate, LodCoord, MAX_LOD_LEVEL, WorldStreamer};
+use voxel::{ChunkCoord, LodCoord, MAX_LOD_LEVEL};
+use world::VoxelWorld;
 
 use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
 use crate::light_volume::LightVolumeState;
+use crate::lighting::LightChunkUpdate;
 use crate::mesh_pack::{MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
+use crate::visual_streamer::{VisualEvent, VisualStreamer};
 
 use super::WorldSyncState;
 use super::gpu_cache::{GpuMeshLru, InstalledChunk, PendingInstallItem, lod_dist_sq};
@@ -19,7 +21,6 @@ use super::swaps::SwapInstallSlot;
 const INTERACTIVE_INSTALL_COUNT_BUDGET: usize = 3;
 const INTERACTIVE_INSTALL_BYTES_BUDGET: usize = 480 * 1024;
 const INTERACTIVE_FRAME_BUDGET_MS: f64 = 1.2;
-const INTERACTIVE_HARD_BUDGET_MS: f64 = 1.5;
 const COLD_LOAD_INSTALL_BATCH: usize = 128;
 
 thread_local! {
@@ -203,11 +204,7 @@ impl WorldSyncState {
         if self.pending_install.is_empty() && self.pending_swaps.is_empty() {
             return;
         }
-        if !self.burst_load_budget
-            && frame_start.elapsed().as_secs_f64() * 1000.0 >= INTERACTIVE_HARD_BUDGET_MS
-        {
-            return;
-        }
+        // 不设前置 1.5ms 早退：即使前半帧 view/poll 超时，也保证每帧至少安装 1 个最高优就绪块/批次。
 
         let max_count = if self.burst_load_budget {
             COLD_LOAD_INSTALL_BATCH
@@ -445,7 +442,8 @@ impl WorldSyncState {
     ///   不把远处常规流式 L0 拖入同步打包，且保留对在途 `pending_swaps` 的保守原子等待。
     pub fn apply_edit_immediately(
         &mut self,
-        streamer: &mut WorldStreamer,
+        world: &VoxelWorld,
+        streamer: &mut VisualStreamer,
         updated_lights: &[LightChunkUpdate],
         dirty_chunks: &[ChunkCoord],
         arena: &SharedTerrainArena,
@@ -457,22 +455,20 @@ impl WorldSyncState {
 
         let mut events = std::mem::take(&mut self.events);
         events.clear();
-        streamer.poll(&mut events);
+        streamer.poll(world, &mut events);
         self.last_stats = streamer.stats();
-        self.last_storage_stats = streamer.storage_stats();
-        let _ = self.sync_storage_status(streamer);
         self.streamer_idle = streamer.is_idle();
         let mut poll_dirty_geoms: std::collections::HashMap<LodCoord, Arc<SurfaceGeometry>> =
             std::collections::HashMap::new();
         for ev in events.drain(..) {
             if !dirty_chunks.is_empty() {
                 match &ev {
-                    world::WorldEvent::MeshReady { coord, geometry }
+                    VisualEvent::MeshReady { coord, geometry }
                         if coord.level == 0 && dirty_chunks.contains(&coord.coord) =>
                     {
                         poll_dirty_geoms.insert(*coord, Arc::clone(geometry));
                     }
-                    world::WorldEvent::MeshSwap(batch) => {
+                    VisualEvent::MeshSwap(batch) => {
                         for (coord, geometry) in &batch.install {
                             if coord.level == 0 && dirty_chunks.contains(&coord.coord) {
                                 poll_dirty_geoms.insert(*coord, Arc::clone(geometry));
@@ -484,7 +480,7 @@ impl WorldSyncState {
                             }
                         }
                     }
-                    world::WorldEvent::MeshUnloaded(coord) if coord.level == 0 => {
+                    VisualEvent::MeshUnloaded(coord) if coord.level == 0 => {
                         poll_dirty_geoms.remove(coord);
                     }
                     _ => {}
@@ -729,8 +725,8 @@ impl WorldSyncState {
         Some(item)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn install_meshes_immediately_for_test(
+    #[cfg(test)]
+    pub(crate) fn install_meshes_for_test(
         &mut self,
         ready: &[(LodCoord, Arc<SurfaceGeometry>)],
         arena: &SharedTerrainArena,

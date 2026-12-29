@@ -22,6 +22,7 @@ bevy_framepace.workspace = true
 content = { path = "../content" }
 image.workspace = true
 mesher = { path = "../mesher" }
+physics = { path = "../physics" }
 renderer = { path = "../renderer" }
 serde.workspace = true
 simulation = { path = "../simulation" }
@@ -29,10 +30,10 @@ storage = { path = "../storage" }
 toml.workspace = true
 voxel = { path = "../voxel" }
 world = { path = "../world" }
+worldgen = { path = "../worldgen" }
 
 [dev-dependencies]
 redb.workspace = true
-renderer = { path = "../renderer", features = ["test-support"] }
 
 [lints]
 workspace = true

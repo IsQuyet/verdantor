@@ -349,7 +349,7 @@ pub struct PackedTerrainMesh {
 
 impl PackedTerrainMesh {
     /// 按 16 B 步长读取原始打包顶点词（`[u32; 4]`）。
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[must_use]
     pub fn vertex_words(&self) -> Vec<[u32; 4]> {
         self.vertex_bytes
@@ -366,7 +366,7 @@ impl PackedTerrainMesh {
     }
 
     /// 读取真实有效索引值（忽略末尾用于 4 B 对齐的补零字节）。
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[must_use]
     pub fn index_values(&self) -> Vec<u32> {
         let count = self.index_count as usize;

@@ -228,7 +228,6 @@ impl RenderTelemetry {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     pub fn mesh_inventory_passes(&self) -> usize {
         self.mesh_inventory_passes.load(Ordering::Relaxed)
@@ -244,7 +243,6 @@ impl RenderTelemetry {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     pub fn push_render_cpu_sample(&self, frame_seq: u64, render_cpu_ns: u64) {
         self.push_render_timing_sample(RenderCpuSample {
@@ -264,7 +262,6 @@ impl RenderTelemetry {
             .map_or(0, |mut ring| ring.drain_into(out))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     pub fn drain_render_cpu_samples(&self, out: &mut [(u64, u64); RENDER_CPU_RING_CAP]) -> usize {
         let mut samples = [RenderCpuSample::default(); RENDER_CPU_RING_CAP];

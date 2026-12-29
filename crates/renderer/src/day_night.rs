@@ -763,12 +763,12 @@ mod tests {
         let l0_256m = spawn_and_read_max_bound(ViewConfig {
             radius_chunks: 16,
             lod_max: 0,
-            lod_quality: world::LodQuality::Medium,
+            lod_quality: crate::lod_tree::LodQuality::Medium,
         });
         let l1_256m = spawn_and_read_max_bound(ViewConfig {
             radius_chunks: 8,
             lod_max: 1,
-            lod_quality: world::LodQuality::Medium,
+            lod_quality: crate::lod_tree::LodQuality::Medium,
         });
         assert_eq!(l0_256m, l1_256m);
 
@@ -777,7 +777,7 @@ mod tests {
         app.insert_resource(ViewConfig {
             radius_chunks: 8,
             lod_max: 0,
-            lod_quality: world::LodQuality::Medium,
+            lod_quality: crate::lod_tree::LodQuality::Medium,
         })
         .insert_resource(TimeOfDay::new(TimeMode::Day))
         .add_systems(Startup, setup_lighting)

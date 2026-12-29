@@ -3,8 +3,8 @@ use std::borrow::Cow;
 use bevy::app::{TaskPoolOptions, TaskPoolThreadAssignmentPolicy};
 use bevy::render::view::Msaa;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use storage::parse_seed_input;
-use world::{LodQuality, ThreadBudget};
+use crate::lod_tree::LodQuality;
+use crate::visual_streamer::ThreadBudget;
 
 pub const MIN_WINDOW_WIDTH: u32 = 320;
 pub const MAX_WINDOW_WIDTH: u32 = 7680;
@@ -560,22 +560,6 @@ pub fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
         yaw: vals[3],
         pitch: vals[4].clamp(-1.55, 1.55),
     })
-}
-
-/// 解析 CLI `--seed <seed>` 参数（支持 `0x` 十六进制、十进制或文本）。
-pub fn parse_cli_seed_arg(raw: &str) -> Result<u64, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("--seed 不能为空".to_owned());
-    }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        return u64::from_str_radix(hex, 16)
-            .map_err(|e| format!("--seed 十六进制参数 '{raw}' 无效: {e}"));
-    }
-    Ok(parse_seed_input(trimmed))
 }
 
 /// 将统一线程预算转换为 Bevy `TaskPoolOptions`（客户端与独立基准共享同一配额契约）。

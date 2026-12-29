@@ -1,6 +1,6 @@
 [package]
 name = "renderer"
-description = "Verdantor 独立 3D 渲染层、着色器与流式网格同步库"
+description = "Verdantor 独立 3D 渲染层、着色器与纯视觉流式网格同步库"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,6 @@ publish.workspace = true
 default = []
 gpu-timing = []
 profile-tracy = ["gpu-timing", "bevy/trace", "bevy/trace_tracy"]
-test-support = []
 
 [dependencies]
 bevy.workspace = true
@@ -20,7 +19,6 @@ image.workspace = true
 mesher = { path = "../mesher" }
 rayon.workspace = true
 serde.workspace = true
-storage = { path = "../storage" }
 thread-priority.workspace = true
 toml.workspace = true
 voxel = { path = "../voxel" }

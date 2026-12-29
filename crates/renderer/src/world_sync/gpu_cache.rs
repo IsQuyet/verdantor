@@ -2,8 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
 use mesher::SurfaceGeometry;
-use voxel::ChunkCoord;
-use world::LodCoord;
+use voxel::{ChunkCoord, LodCoord};
 
 use crate::arena::{GeometryAllocation, TerrainSlotGpu};
 use crate::mesh_pack::PackedTerrainMesh;
@@ -50,9 +49,8 @@ pub(super) struct GpuLruEntry {
 /// 固定条目与显存预算的 GPU 实体/网格 LRU 驻留缓存（通过 `Weak<SurfaceGeometry>` 零 ABA 校验）。
 ///
 /// # Why / Purpose
-/// 与 `world::MeshLruCache` 配套承接 LOD 边界踱步防抖：离开规范 Render Cut 的网格隐藏（`Visibility::Hidden`）
-/// 泊入本缓存；若折返时上游返回同一 `Arc<SurfaceGeometry>`，直接 `O(1)` 切回 `Visibility::Inherited` 并刷新
-/// `Transform`，零重新打包、零 GPU 上传。若上游已淘汰或编辑失效（`strong_count() == 0`），自动回落正常销毁路径。
+/// 与 [`crate::mesh_cache::MeshLruCache`] 配套承接 LOD 边界踱步防抖：离开规范 Render Cut 的网格隐藏
+/// 泊入本缓存；若折返时上游返回同一 `Arc<SurfaceGeometry>`，直接 `O(1)` 复用原槽位，零重新打包与上传。
 #[derive(Default)]
 pub(super) struct GpuMeshLru {
     pub(super) entries: HashMap<LodCoord, GpuLruEntry>,

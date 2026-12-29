@@ -23,9 +23,9 @@ use bevy::render::renderer::RenderQueue;
 use bevy::render::texture::GpuImage;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use voxel::ChunkCoord;
-use world::{LIGHT_EDGE, LightChunkUpdate, LightTileData, WorldStreamer};
-
+use crate::lighting::{LIGHT_EDGE, LightChunkUpdate, LightTileData};
 use crate::mesh_pack::CHUNK_SIZE_METERS;
+use crate::visual_streamer::VisualStreamer;
 
 pub const LIGHT_VOL_CHUNKS_XZ: i64 = 16;
 pub const LIGHT_VOL_CHUNKS_Y: i64 = 12;
@@ -122,7 +122,7 @@ impl LightVolumeState {
     }
 
     /// 以相机当前聚焦 L0 区块为中心滚动 3D 环形窗口，仅对新滑入的区块拉取已加载光照或清空脏旧槽位。
-    pub fn sync_window(&mut self, focus: ChunkCoord, streamer: &WorldStreamer) {
+    pub fn sync_window(&mut self, focus: ChunkCoord, streamer: &VisualStreamer) {
         let target_origin = window_origin_for_focus(focus);
         if self.origin_chunk == Some(target_origin) {
             return;
@@ -504,7 +504,11 @@ fn upload_light_volume_tiles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use world::{StreamerConfig, TerrainConfig, TerrainGenerator, WorldStreamer};
+    use crate::lod_tree::{LodQuality, LodViewParams};
+    use crate::visual_streamer::VisualStreamerConfig;
+    use content::ContentRegistry;
+    use world::VoxelWorld;
+    use worldgen::{TerrainConfig, TerrainGenerator};
 
     #[test]
     fn toroidal_uvw_matches_chunk_texel_center_at_negative_and_distant_anchors() {
@@ -591,19 +595,22 @@ mod tests {
     fn sliding_window_pulls_loaded_tiles_and_clears_evicted_toroidal_slots() {
         let queue = Arc::new(Mutex::new(Vec::new()));
         let mut state = LightVolumeState::new(Arc::clone(&queue));
+        let content = ContentRegistry::builtin_core_arc();
         let generator = TerrainGenerator::new(TerrainConfig::default());
-        let mut streamer = WorldStreamer::new(
+        let world = VoxelWorld::new(generator, content.emissive_rules());
+        let mut streamer = VisualStreamer::new(
             generator,
-            StreamerConfig {
+            content,
+            VisualStreamerConfig {
                 max_in_flight_gen: 8,
                 max_in_flight_mesh: 8,
                 unload_hysteresis: 0,
                 max_lod: 0,
             },
         );
-        streamer.update_focus(ChunkCoord::new(0, 0, 0), 0);
+        streamer.update_focus(&world, ChunkCoord::new(0, 0, 0), 0);
         let mut ev = Vec::new();
-        streamer.wait_until_idle(&mut ev);
+        streamer.wait_until_idle(&world, &mut ev);
 
         state.sync_window(ChunkCoord::new(0, 0, 0), &streamer);
         assert!(
@@ -652,7 +659,7 @@ mod tests {
 
     #[test]
     fn cold_start_deep_rock_and_boundary_emissive_edit_tiles_overwrite_toroidal_gpu_slots() {
-        let content = world::ContentRegistry::builtin_core_arc();
+        let content = ContentRegistry::builtin_core_arc();
         let lantern = content.block_id_by_name("core:lantern_stone").unwrap();
         let stone = content.block_id_by_name("core:stone").unwrap();
         let generator = TerrainGenerator::new(TerrainConfig {
@@ -662,28 +669,32 @@ mod tests {
             sea_level: 0,
             caves: false,
         });
-        let mut streamer = WorldStreamer::new(
+        let mut world = VoxelWorld::new(generator, content.emissive_rules());
+        let mut streamer = VisualStreamer::new(
             generator,
-            StreamerConfig {
+            content,
+            VisualStreamerConfig {
                 max_in_flight_gen: 8,
                 max_in_flight_mesh: 8,
                 unload_hysteresis: 0,
                 max_lod: 4,
             },
-        )
-        .with_content(content);
+        );
 
-        // 冷启动设置视图但尚未 poll（chunks 为空），环形 GPU 光照体窗口初始化为默认满天光槽位。
+        // 冷启动设置视图但尚未 poll（驻留为空），环形 GPU 光照体窗口初始化为默认满天光槽位。
         let focus = ChunkCoord::new(0, 0, 0);
-        streamer.update_view(world::LodViewParams::from_focus(
-            focus,
-            2,
-            std::f32::consts::FRAC_PI_4,
-            720.0,
-            4,
-            world::LodQuality::Medium,
-        ));
-        assert!(streamer.chunks().is_empty());
+        streamer.update_view(
+            &world,
+            LodViewParams::from_focus(
+                focus,
+                2,
+                std::f32::consts::FRAC_PI_4,
+                720.0,
+                4,
+                LodQuality::Medium,
+            ),
+        );
+        assert_eq!(streamer.stats().loaded_chunks, 0);
 
         let queue = Arc::new(Mutex::new(Vec::new()));
         let mut lv = LightVolumeState::new(Arc::clone(&queue));
@@ -692,8 +703,9 @@ mod tests {
         queue.lock().unwrap().clear();
 
         // 1. 首次在 (0,0,0) 边界 x=28 放灯笼：必须同步产出 (0,0,0) 与 +X 邻块 (1,0,0) 含点光切片并入队。
-        let lantern_out = streamer.edit_block([28, 20, 16], lantern);
-        for tile in &lantern_out.updated_lights {
+        let lantern_rep = world.edit_block([28, 20, 16], lantern).unwrap();
+        let lantern_lights = streamer.notify_world_edits(&world, &lantern_rep);
+        for tile in &lantern_lights {
             lv.apply_light_update(tile);
         }
         let nb = ChunkCoord::new(1, 0, 0);
@@ -717,11 +729,14 @@ mod tests {
         // 2. 首次修改深岩块 (0, -3, 0)：必须产出全暗切片覆盖环形槽位默认的 DEFAULT_SKY_TILE。
         let deep = ChunkCoord::new(0, -3, 0);
         let deep_orig = deep.origin_voxel().unwrap();
-        let deep_out = streamer.edit_block(
-            [deep_orig[0] + 8, deep_orig[1] + 8, deep_orig[2] + 8],
-            stone,
-        );
-        for tile in &deep_out.updated_lights {
+        let deep_rep = world
+            .edit_block(
+                [deep_orig[0] + 8, deep_orig[1] + 8, deep_orig[2] + 8],
+                stone,
+            )
+            .unwrap();
+        let deep_lights = streamer.notify_world_edits(&world, &deep_rep);
+        for tile in &deep_lights {
             lv.apply_light_update(tile);
         }
         assert_eq!(

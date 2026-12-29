@@ -21,7 +21,7 @@ use bevy::ui::widget::NodeImageMode;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowRef};
 use voxel::ChunkCoord;
 
-use world::LodQuality;
+use crate::lod_tree::LodQuality;
 
 use crate::config::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RenderScale, scaled_3d_size,
@@ -221,7 +221,7 @@ impl Default for ViewConfig {
     fn default() -> Self {
         Self {
             radius_chunks: 8,
-            lod_max: world::MAX_LOD_LEVEL,
+            lod_max: voxel::MAX_LOD_LEVEL,
             lod_quality: LodQuality::Medium,
         }
     }

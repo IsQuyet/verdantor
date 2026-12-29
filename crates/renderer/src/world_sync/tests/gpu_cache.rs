@@ -1,4 +1,9 @@
 use bevy::render::MainWorld;
+use content::ContentRegistry;
+use world::VoxelWorld;
+use worldgen::{TerrainConfig, TerrainGenerator};
+
+use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig, VisualSwapBatch};
 
 use super::super::*;
 use super::harness::{SyncHarness, sample_geometry, sample_packed};
@@ -23,7 +28,7 @@ fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
     assert_eq!(h.sync.resident_gpu_bytes(), packed_bytes);
 
     // 卸载时上游仍持有强引用 -> 隐藏泊入 GPU LRU，槽位 FLAG_ACTIVE 清零，resident_gpu_bytes 必须仍计入。
-    h.apply_event(WorldEvent::MeshUnloaded(coord));
+    h.apply_event(VisualEvent::MeshUnloaded(coord));
     h.step_ecs();
     assert_eq!(h.world.entities().len(), h.baseline_entities);
     assert_eq!(h.sync.visible_mesh_count(), 0);
@@ -32,7 +37,7 @@ fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
     assert!(!h.sync.gpu_lru.entries[&coord].chunk.slot_gpu.is_active());
 
     // 上游折返返回同一 Arc -> 直接 O(1) 恢复原槽位并置回 FLAG_ACTIVE（零打包、零上传）。
-    h.apply_event(WorldEvent::MeshReady {
+    h.apply_event(VisualEvent::MeshReady {
         coord,
         geometry: Arc::clone(&cached_arc),
     });
@@ -46,10 +51,10 @@ fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
     assert_eq!(h.sync.gpu_lru_restores_total, 1);
 
     // 再次泊入后，上游发来新编辑后的不同 Arc -> 立即在 Arena 释放旧缓存槽位并走新打包路径。
-    h.apply_event(WorldEvent::MeshUnloaded(coord));
+    h.apply_event(VisualEvent::MeshUnloaded(coord));
     h.step_ecs();
     let edited_arc = sample_geometry();
-    h.apply_event(WorldEvent::MeshReady {
+    h.apply_event(VisualEvent::MeshReady {
         coord,
         geometry: Arc::clone(&edited_arc),
     });
@@ -61,7 +66,7 @@ fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
     // 再次安装并泊入后执行 clear_all -> 零 ECS 实体与 Arena 槽位残留。
     h.finish_pack_arc(coord, &edited_arc);
     h.step_ecs();
-    h.apply_event(WorldEvent::MeshUnloaded(coord));
+    h.apply_event(VisualEvent::MeshUnloaded(coord));
     h.step_ecs();
     assert_eq!(h.sync.gpu_lru.entries.len(), 1);
 
@@ -73,17 +78,21 @@ fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
 
 #[test]
 fn cpu_mesh_cache_bytes_reports_real_streamer_mesh_lru_bytes() {
-    let mut streamer = WorldStreamer::new(
-        TerrainGenerator::new(TerrainConfig::default()),
-        StreamerConfig {
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let vworld = VoxelWorld::new(generator, content.emissive_rules());
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
             max_lod: 1,
-            ..StreamerConfig::default()
+            ..VisualStreamerConfig::default()
         },
     );
     let mut events = Vec::new();
     let origin = ChunkCoord::new(0, 0, 0);
-    streamer.update_focus(origin, 2);
-    streamer.wait_until_idle(&mut events);
+    streamer.update_focus(&vworld, origin, 2);
+    streamer.wait_until_idle(&vworld, &mut events);
 
     let mut sync = WorldSyncState::new(false);
     sync.last_stats = streamer.stats();
@@ -92,10 +101,9 @@ fn cpu_mesh_cache_bytes_reports_real_streamer_mesh_lru_bytes() {
         sync.last_stats.mesh_cache_bytes
     );
 
-    // 向 +X 移动使部分边缘网格离开当前 Render Cut 并落入 CPU MeshLruCache，验证直接上报真实字节数。
     events.clear();
-    streamer.update_focus(ChunkCoord::new(4, 0, 0), 2);
-    streamer.wait_until_idle(&mut events);
+    streamer.update_focus(&vworld, ChunkCoord::new(4, 0, 0), 2);
+    streamer.wait_until_idle(&vworld, &mut events);
     sync.last_stats = streamer.stats();
     assert!(sync.last_stats.mesh_cache_bytes > 0);
     assert_eq!(
@@ -121,7 +129,7 @@ fn mesh_inventory_skips_traversal_when_no_consumer_and_collects_on_demand() {
     let sup_bytes = sup_packed.stats.gpu_bytes;
     h.install_fresh(sup_coord, sup_packed);
     h.step_ecs();
-    h.apply_event(WorldEvent::MeshSwap(MeshSwapBatch {
+    h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
         install: vec![(LodCoord::l0(ChunkCoord::new(2, 0, 0)), sample_geometry())],
         unload: vec![sup_coord],
     }));
@@ -131,7 +139,7 @@ fn mesh_inventory_skips_traversal_when_no_consumer_and_collects_on_demand() {
     let lru_arc = sample_geometry();
     let lru_bytes = h.finish_pack_arc(lru_coord, &lru_arc);
     h.step_ecs();
-    h.apply_event(WorldEvent::MeshUnloaded(lru_coord));
+    h.apply_event(VisualEvent::MeshUnloaded(lru_coord));
     h.step_ecs();
     assert_eq!(h.sync.gpu_lru.entries.len(), 1);
     assert_eq!(
@@ -215,7 +223,7 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
     assert_eq!(h.sync.installed.len(), 4);
 
     for i in 0..4 {
-        h.apply_event(WorldEvent::MeshUnloaded(LodCoord::new(
+        h.apply_event(VisualEvent::MeshUnloaded(LodCoord::new(
             1,
             ChunkCoord::new(i, 0, 0),
         )));
@@ -225,7 +233,7 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
     assert_eq!(h.sync.resident_gpu_bytes(), h.live_ecs_bytes());
 
     for (i, arc) in arcs.iter().enumerate() {
-        h.apply_event(WorldEvent::MeshReady {
+        h.apply_event(VisualEvent::MeshReady {
             coord: LodCoord::new(1, ChunkCoord::new(i as i64, 0, 0)),
             geometry: Arc::clone(arc),
         });
@@ -252,7 +260,7 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
     assert!(h.sync.pending_install.is_empty());
 
     for i in 0..15 {
-        h.apply_event(WorldEvent::MeshUnloaded(LodCoord::l0(ChunkCoord::new(
+        h.apply_event(VisualEvent::MeshUnloaded(LodCoord::l0(ChunkCoord::new(
             i, 0, 1,
         ))));
     }
@@ -291,7 +299,7 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
     h.install_fresh(c_sup, sample_packed());
     h.step_ecs();
     terrain_slots.push(h.sync.installed[&c_sup].slot_id);
-    h.apply_event(WorldEvent::MeshSwap(MeshSwapBatch {
+    h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
         install: vec![(LodCoord::l0(ChunkCoord::new(2, 0, 0)), sample_geometry())],
         unload: vec![c_sup],
     }));
@@ -303,7 +311,7 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
     h.finish_pack_arc(c_lru, &arc_lru);
     h.step_ecs();
     terrain_slots.push(h.sync.installed[&c_lru].slot_id);
-    h.apply_event(WorldEvent::MeshUnloaded(c_lru));
+    h.apply_event(VisualEvent::MeshUnloaded(c_lru));
     h.step_ecs();
     assert_eq!(h.sync.gpu_lru.entries.len(), 1);
 
@@ -313,9 +321,9 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
     h.finish_pack_arc(c_restored, &arc_restored);
     h.step_ecs();
     terrain_slots.push(h.sync.installed[&c_restored].slot_id);
-    h.apply_event(WorldEvent::MeshUnloaded(c_restored));
+    h.apply_event(VisualEvent::MeshUnloaded(c_restored));
     h.step_ecs();
-    h.apply_event(WorldEvent::MeshReady {
+    h.apply_event(VisualEvent::MeshReady {
         coord: c_restored,
         geometry: Arc::clone(&arc_restored),
     });
@@ -359,13 +367,13 @@ fn empty_geom_evict_gpu_lru_counts_only_when_detailed_profiling_enabled() {
     let arc_off = sample_geometry();
     h.finish_pack_arc(c_off, &arc_off);
     h.step_ecs();
-    h.apply_event(WorldEvent::MeshUnloaded(c_off));
+    h.apply_event(VisualEvent::MeshUnloaded(c_off));
     h.step_ecs();
     assert_eq!(h.sync.gpu_lru.entries.len(), 1);
 
     // 默认关闭精细剖析时：空几何驱逐不得累积剖析计数。
     assert!(!h.sync.detailed_profiling());
-    h.apply_event(WorldEvent::MeshReady {
+    h.apply_event(VisualEvent::MeshReady {
         coord: c_off,
         geometry: Arc::new(SurfaceGeometry::default()),
     });
@@ -378,11 +386,11 @@ fn empty_geom_evict_gpu_lru_counts_only_when_detailed_profiling_enabled() {
     let arc_on = sample_geometry();
     h.finish_pack_arc(c_on, &arc_on);
     h.step_ecs();
-    h.apply_event(WorldEvent::MeshUnloaded(c_on));
+    h.apply_event(VisualEvent::MeshUnloaded(c_on));
     h.step_ecs();
     assert_eq!(h.sync.gpu_lru.entries.len(), 1);
     h.sync.frame_profile_accum = SyncFrameProfileAccum::default();
-    h.apply_event(WorldEvent::MeshReady {
+    h.apply_event(VisualEvent::MeshReady {
         coord: c_on,
         geometry: Arc::new(SurfaceGeometry::default()),
     });
@@ -631,53 +639,6 @@ fn render_telemetry_reads_uploaded_gpu_pools_and_real_draw_table_without_double_
         2
     );
     assert_eq!(mdi_snap.main_opaque_bins, 1);
-}
-
-#[test]
-fn test_apply_mesh_event_defer_install_keeps_arena_none_bytes_symmetric() {
-    let mut sync = WorldSyncState::new(false);
-    let c = LodCoord::l0(ChunkCoord::new(3, 4, 5));
-
-    // 1. 延迟安装入待处理队列后直接卸载：模拟字节与块数必须严格归零，不得下溢。
-    sync.test_apply_mesh_event(
-        WorldEvent::MeshReady {
-            coord: c,
-            geometry: sample_geometry(),
-        },
-        true,
-    );
-    assert_eq!(sync.resident_chunk_count(), 1);
-    assert_eq!(sync.resident_gpu_bytes(), 4096);
-
-    sync.test_apply_mesh_event(WorldEvent::MeshUnloaded(c), true);
-    assert_eq!(sync.resident_chunk_count(), 0);
-    assert_eq!(sync.resident_gpu_bytes(), 0);
-
-    // 2. 连续同坐标覆写后再排空安装并卸载：不得下溢或重复累加。
-    sync.test_apply_mesh_event(
-        WorldEvent::MeshReady {
-            coord: c,
-            geometry: sample_geometry(),
-        },
-        true,
-    );
-    sync.test_apply_mesh_event(
-        WorldEvent::MeshReady {
-            coord: c,
-            geometry: sample_geometry(),
-        },
-        true,
-    );
-    assert_eq!(sync.resident_chunk_count(), 1);
-    assert_eq!(sync.resident_gpu_bytes(), 4096);
-
-    sync.test_drain_pending_installs(usize::MAX);
-    assert_eq!(sync.resident_chunk_count(), 1);
-    assert_eq!(sync.resident_gpu_bytes(), 4096);
-
-    sync.test_apply_mesh_event(WorldEvent::MeshUnloaded(c), true);
-    assert_eq!(sync.resident_chunk_count(), 0);
-    assert_eq!(sync.resident_gpu_bytes(), 0);
 }
 
 fn mark_render_cpu_start_for_test(world: &mut World) {

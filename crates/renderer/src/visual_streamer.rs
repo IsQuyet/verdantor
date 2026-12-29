@@ -405,6 +405,98 @@ impl VisualStreamer {
             && !self.delivery.has_pending_transitions()
     }
 
+    fn is_target_delivered(&self, world: &VoxelWorld, lod: LodCoord) -> bool {
+        if self.delivery.staged_contains(lod) || !self.is_delivered_key_current(world, lod) {
+            return false;
+        }
+        if lod.level == 0 {
+            !self.scheduling.has_pending_l0_mesh(lod.coord)
+        } else {
+            !self.scheduling.has_in_flight_lod(lod)
+        }
+    }
+
+    /// 只读判断指定节点是否同时属于当前规范 Render Cut 且已完成最新视觉目标交付（供基准探针边界采样）。
+    #[must_use]
+    pub fn is_target_delivered_desired(&self, world: &VoxelWorld, lod: LodCoord) -> bool {
+        self.is_desired(lod) && self.is_target_delivered(world, lod)
+    }
+
+    /// 只读返回当前规范 Render Cut 的唯一空间需求总数及已完成最新视觉目标交付的块数（供基准阶段边界调用）。
+    #[must_use]
+    pub fn spatial_demand_counts(&self, world: &VoxelWorld) -> (usize, usize) {
+        let desired = self.scheduling.lod_tree().desired();
+        let delivered_target = desired
+            .iter()
+            .filter(|&&lod| self.is_target_delivered(world, lod))
+            .count();
+        (desired.len(), delivered_target)
+    }
+
+    /// 只读查询单个世界坐标参考点的视觉目标覆盖与真实几何/介质状态（供基准阶段边界抽查）。
+    ///
+    /// 返回 `(desired_target, target_delivered_ready, target_has_geometry, delivered_cover_count, is_point_air)`。
+    #[must_use]
+    pub fn probe_point_coverage(
+        &self,
+        world: &VoxelWorld,
+        world_pos_m: [f32; 3],
+    ) -> (Option<LodCoord>, bool, bool, usize, bool) {
+        let vx = (world_pos_m[0] / voxel::VOXEL_SIZE_METERS).floor() as i64;
+        let vy = (world_pos_m[1] / voxel::VOXEL_SIZE_METERS).floor() as i64;
+        let vz = (world_pos_m[2] / voxel::VOXEL_SIZE_METERS).floor() as i64;
+        let l0_coord = ChunkCoord::from_world_voxel(vx, vy, vz);
+        let l0 = LodCoord::l0(l0_coord);
+        let desired = self.desired_covering_node(l0);
+        let target_ready = desired.is_some_and(|d| self.is_target_delivered(world, d));
+        let target_has_geometry = desired.is_some_and(|d| self.delivered_non_empty(d));
+
+        let mut cover_count = 0_usize;
+        let mut cur = l0;
+        loop {
+            if self.is_delivered(cur) {
+                cover_count += 1;
+            }
+            if cur.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+
+        let is_voxel_air = |sample: voxel::VoxelSample| -> bool {
+            !sample.natural.is_inside()
+                && sample.block == BlockId(0)
+                && sample.liquid == voxel::LiquidId(0)
+        };
+        let is_point_air = if target_has_geometry {
+            false
+        } else if target_ready {
+            world.sample_voxel([vx, vy, vz]).is_ok_and(is_voxel_air)
+        } else if let Some(chunk) = world.vdb_chunk_arc(l0_coord) {
+            chunk.uniform_value().is_some_and(is_voxel_air)
+        } else {
+            let persisted = world
+                .cold_source()
+                .map(|source| source.load_chunk(l0_coord));
+            match persisted {
+                Some(Ok(Some(chunk))) => chunk.uniform_value().is_some_and(is_voxel_air),
+                Some(Err(_)) | None | Some(Ok(None)) => {
+                    !world.lod_overlay().has_dirty_in_node(l0)
+                        && desired.is_none_or(|d| !world.lod_overlay().has_dirty_in_node(d))
+                        && self.generator.is_chunk_uniform_sky(l0_coord)
+                }
+            }
+        };
+
+        (
+            desired,
+            target_ready,
+            target_has_geometry,
+            cover_count,
+            is_point_air,
+        )
+    }
+
     /// 清空调度队列并等待全部在途后台视觉任务安全结束。
     pub fn shutdown(mut self) {
         self.scheduling.clear();

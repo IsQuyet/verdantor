@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mesher::SurfaceGeometry;
-use world::{LodCoord, MAX_LOD_LEVEL, MeshSwapBatch};
+use voxel::{LodCoord, MAX_LOD_LEVEL};
 
 use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
+use crate::visual_streamer::VisualSwapBatch;
 
 use super::WorldSyncState;
 use super::gpu_cache::{GpuMeshLru, PendingInstallItem};
@@ -30,7 +31,7 @@ pub(super) struct PendingSwapBatch {
 impl WorldSyncState {
     pub(super) fn apply_swap_batch(
         &mut self,
-        batch: MeshSwapBatch,
+        batch: VisualSwapBatch,
         arena: Option<&SharedTerrainArena>,
     ) {
         let profiling = self.detailed_profiling;
@@ -189,11 +190,6 @@ impl WorldSyncState {
             return (false, scans);
         }
         (false, 0)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn has_overlapping_pending_swap(&self, coord: LodCoord) -> bool {
-        self.find_overlapping_pending_swap::<false>(coord).0
     }
 
     pub(super) fn has_overlapping_pending_swap_profiled(&mut self, coord: LodCoord) -> bool {

@@ -1,15 +1,25 @@
+use std::sync::Weak;
 use std::time::Duration;
 
 use bevy::app::TaskPoolPlugin;
 use bevy::camera::{Camera3d, RenderTarget};
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResolution};
-use world::{LightChunkUpdate, LodTree, RegionClass};
+use content::ContentRegistry;
+use voxel::{ChunkCoord, LodCoord, RegionClass};
+use world::VoxelWorld;
+use worldgen::{TerrainConfig, TerrainGenerator};
 
 use crate::camera::{
     CameraState, FlyCamera, RenderScalePresenter, ViewConfig, sync_camera_render_pipeline,
 };
 use crate::config::{RenderScale, scaled_3d_size};
+use crate::lighting::{LightChunkUpdate, LightTileData};
+use crate::lod_tree::{
+    DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodContentBounds, LodQuality, LodTree,
+    LodViewParams,
+};
 use crate::material::SharedTerrainMaterial;
+use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig};
 
 use super::super::view_stream::{INTERACTIVE_MAX_PENDING_INSTALL, streaming_in_flight_limits};
 use super::super::*;
@@ -17,10 +27,10 @@ use super::harness::{SyncHarness, sample_enclosed_packed, sample_geometry, sampl
 
 #[test]
 fn projection_and_lod_settings_bypass_movement_throttle() {
-    let mut streamer = WorldStreamer::new(
-        TerrainGenerator::new(TerrainConfig::default()),
-        StreamerConfig::default(),
-    );
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let vworld = VoxelWorld::new(generator, content.emissive_rules());
+    let mut streamer = VisualStreamer::new(generator, content, VisualStreamerConfig::default());
     let mut sync = WorldSyncState::new(false);
     let start = Instant::now();
     let base = LodViewParams {
@@ -50,7 +60,7 @@ fn projection_and_lod_settings_bypass_movement_throttle() {
         .enumerate()
     {
         let now = start + Duration::from_millis(i as u64);
-        sync.sync_streamer_view_at(&mut streamer, view.focus_chunk(), view, now);
+        sync.sync_streamer_view_at(&vworld, &mut streamer, view.focus_chunk(), view, now);
         assert_eq!(sync.last_view_sync_at, Some(now));
         assert_eq!(sync.last_view, Some(view));
         assert_eq!(streamer.max_lod(), view.max_lod);
@@ -63,6 +73,7 @@ fn projection_and_lod_settings_bypass_movement_throttle() {
         ..expanded
     };
     sync.sync_streamer_view_at(
+        &vworld,
         &mut streamer,
         invalid.focus_chunk(),
         invalid,
@@ -71,8 +82,8 @@ fn projection_and_lod_settings_bypass_movement_throttle() {
     assert_eq!(
         sync.last_view,
         Some(LodViewParams {
-            fov_y_rad: world::DEFAULT_FOV_Y_RAD,
-            viewport_height_px: world::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+            fov_y_rad: DEFAULT_FOV_Y_RAD,
+            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
             ..expanded
         })
     );
@@ -80,10 +91,10 @@ fn projection_and_lod_settings_bypass_movement_throttle() {
 
 #[test]
 fn streaming_throttles_motion_but_refreshes_teleports_and_l0_chunk_crossings() {
-    let mut streamer = WorldStreamer::new(
-        TerrainGenerator::new(TerrainConfig::default()),
-        StreamerConfig::default(),
-    );
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let vworld = VoxelWorld::new(generator, content.emissive_rules());
+    let mut streamer = VisualStreamer::new(generator, content, VisualStreamerConfig::default());
     let mut sync = WorldSyncState::new(false);
     let start = Instant::now();
     let mut move_to = |ms, x, max_lod| {
@@ -94,6 +105,7 @@ fn streaming_throttles_motion_but_refreshes_teleports_and_l0_chunk_crossings() {
             ..LodViewParams::default()
         };
         sync.sync_streamer_view_at(
+            &vworld,
             &mut streamer,
             view.focus_chunk(),
             view,
@@ -132,14 +144,19 @@ fn streaming_app() -> (App, Entity) {
         )
         .add_systems(Update, drive_world_streaming);
 
-    let streamer = WorldStreamer::new(
-        TerrainGenerator::new(TerrainConfig::default()),
-        StreamerConfig {
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let vworld = VoxelWorld::new(generator, content.emissive_rules());
+    let streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
             max_lod: 4,
-            ..StreamerConfig::default()
+            ..VisualStreamerConfig::default()
         },
     );
-    app.insert_non_send(StreamerHost::from_streamer(streamer));
+    app.insert_non_send(ActiveVoxelWorld(Some(vworld)));
+    app.insert_non_send(VisualHost::from_streamer(streamer));
 
     let cam_entity = app
         .world_mut()
@@ -175,7 +192,7 @@ fn rotating_camera_or_changing_only_width_never_resends_view() {
     let sent = sync.last_view_sync_at.unwrap();
     let mut tree = LodTree::default();
     let classify = |_, _, _| RegionClass::MaybeSurface;
-    let content = world::LodContentBounds::unbounded();
+    let content = LodContentBounds::unbounded();
     tree.update(base, content, classify);
     let desired = tree.desired().clone();
     for rotation in [
@@ -247,7 +264,7 @@ fn window_resize_and_render_scale_drive_real_viewport_height() {
     let mut tree = LodTree::default();
     let initial_diff = tree.update(
         baseline_view,
-        world::LodContentBounds::default(),
+        LodContentBounds::default(),
         |_, _, _| RegionClass::MaybeSurface,
     );
     assert!(!initial_diff.is_empty());
@@ -311,7 +328,7 @@ fn window_resize_and_render_scale_drive_real_viewport_height() {
             .last_view
             .expect("view params present");
         assert_eq!(current_view.viewport_height_px, expected_size.1 as f32);
-        let content = world::LodContentBounds::default();
+        let content = LodContentBounds::default();
         let classify = |_, _, _| RegionClass::MaybeSurface;
         let diff = tree.update(current_view, content, classify);
         assert!(!diff.is_empty());
@@ -341,7 +358,7 @@ fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
     let lit_tile = LightChunkUpdate {
         coord: dark_coord,
         has_skylight: true,
-        data: world::LightTileData::Uniform {
+        data: LightTileData::Uniform {
             rgba: [0, 0, 0, 153],
             valid: 255,
         },
@@ -357,7 +374,7 @@ fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
     let dark_tile = LightChunkUpdate {
         coord: dark_coord,
         has_skylight: false,
-        data: world::LightTileData::Uniform {
+        data: LightTileData::Uniform {
             rgba: [0, 0, 0, 0],
             valid: 0,
         },
@@ -405,7 +422,7 @@ fn streaming_in_flight_limits_scale_with_worker_count_and_respect_backpressure()
     assert_eq!(streaming_in_flight_limits(16, false, 0), (16, 16));
     assert_eq!(
         streaming_in_flight_limits(6, false, INTERACTIVE_MAX_PENDING_INSTALL),
-        (6, 0)
+        (6, 2)
     );
     assert_eq!(streaming_in_flight_limits(1, true, 0), (64, 64));
     assert_eq!(streaming_in_flight_limits(6, true, 0), (96, 96));
@@ -505,11 +522,10 @@ fn rebase_is_o1_zero_slot_writes_and_preserves_aabb_and_motion_vector_consistenc
             Transform::from_translation(Vec3::new(1200.0, 0.0, 0.0)),
         ))
         .id();
-    let streamer = WorldStreamer::new(
-        TerrainGenerator::new(TerrainConfig::default()),
-        StreamerConfig::default(),
-    );
-    app.insert_non_send(StreamerHost::from_streamer(streamer))
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let streamer = VisualStreamer::new(generator, content, VisualStreamerConfig::default());
+    app.insert_non_send(VisualHost::from_streamer(streamer))
         .insert_resource(cam_state)
         .insert_resource(arena.clone())
         .insert_resource(sync)
@@ -586,7 +602,7 @@ fn light_unload_and_gpu_lru_restore_resync_casts_shadow_and_slot_flags() {
     h.apply_light_tile(&LightChunkUpdate {
         coord: coord.coord,
         has_skylight: false,
-        data: world::LightTileData::Uniform {
+        data: LightTileData::Uniform {
             rgba: [0, 0, 0, 0],
             valid: 0,
         },
@@ -601,7 +617,7 @@ fn light_unload_and_gpu_lru_restore_resync_casts_shadow_and_slot_flags() {
         let _ = b.slots.take_dirty();
     });
     h.sync
-        .apply_stream_event(WorldEvent::LightUnloaded(coord.coord), Some(&arena), None);
+        .apply_stream_event(VisualEvent::LightUnloaded(coord.coord), Some(&arena), None);
     assert!(h.sync.installed[&coord].casts_shadow);
     assert!(h.sync.installed[&coord].slot_gpu.casts_shadow());
     let slot_id = h.sync.installed[&coord].slot_id;
@@ -615,19 +631,19 @@ fn light_unload_and_gpu_lru_restore_resync_casts_shadow_and_slot_flags() {
     });
 
     // 3. 泊入 GPU LRU 期间光照转为零天光 -> 恢复时必须同步关闭阴影与槽位标记并置位 FLAG_ACTIVE。
-    h.apply_event(WorldEvent::MeshUnloaded(coord));
+    h.apply_event(VisualEvent::MeshUnloaded(coord));
     h.step_ecs();
     assert_eq!(h.sync.gpu_lru.entries.len(), 1);
     assert!(!h.sync.gpu_lru.entries[&coord].chunk.slot_gpu.is_active());
     h.apply_light_tile(&LightChunkUpdate {
         coord: coord.coord,
         has_skylight: false,
-        data: world::LightTileData::Uniform {
+        data: LightTileData::Uniform {
             rgba: [0, 0, 0, 0],
             valid: 0,
         },
     });
-    h.apply_event(WorldEvent::MeshReady {
+    h.apply_event(VisualEvent::MeshReady {
         coord,
         geometry: Arc::clone(&arc),
     });

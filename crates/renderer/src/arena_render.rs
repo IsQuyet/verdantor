@@ -4,7 +4,6 @@
 mod culling;
 mod late_prepass;
 
-#[cfg(any(feature = "gpu-timing", test, feature = "test-support"))]
 pub(crate) use late_prepass::LATE_PREPASS_LABEL;
 pub(crate) use late_prepass::draw_late_prepass;
 
@@ -1375,7 +1374,7 @@ mod tests {
         use bevy::render::{ExtractSchedule, MainWorld};
         use mesher::{SurfaceGeometry, SurfaceVertex};
         use voxel::{ChunkCoord, NaturalId};
-        use world::LodCoord;
+        use voxel::LodCoord;
 
         let mut main_world = World::new();
         let baseline_entities = main_world.entities().len();
@@ -1415,7 +1414,7 @@ mod tests {
         });
         let c_lit = LodCoord::l0(anchor);
         let c_dark = LodCoord::new(1, ChunkCoord::new(anchor.x >> 1, -2, anchor.z >> 1));
-        sync.install_meshes_immediately_for_test(&[(c_lit, geom_lit), (c_dark, geom_dark)], &arena);
+        sync.install_meshes_for_test(&[(c_lit, geom_lit), (c_dark, geom_dark)], &arena);
         assert_eq!(main_world.entities().len(), baseline_entities);
 
         main_world.insert_resource(arena.clone());

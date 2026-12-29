@@ -16,9 +16,8 @@ use bevy::render::render_resource::{
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::{ShaderDefVal, ShaderRef, load_shader_library};
 use voxel::ChunkCoord;
-#[cfg(any(test, feature = "test-support"))]
 use voxel::{BlockId, NaturalId};
-use world::ContentRegistry;
+use content::ContentRegistry;
 
 use crate::light_volume::{
     LightVolumeUniformParams, build_light_volume_images, init_light_volume_resources,
@@ -277,7 +276,6 @@ impl MaterialSlotMap {
         table[idx >> 2][idx & 3] = u32::from(slot);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     fn get_entry(table: &[UVec4; GPU_MATERIAL_SLOTS / 4], id: u16) -> u32 {
@@ -288,14 +286,12 @@ impl MaterialSlotMap {
         table[idx >> 2][idx & 3]
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub fn natural_slot(&self, id: NaturalId) -> u32 {
         Self::get_entry(&self.natural_to_slot, id.0)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub fn block_slot(&self, id: BlockId) -> u32 {
@@ -328,7 +324,6 @@ pub struct TerrainExtension {
 
 impl TerrainExtension {
     /// 仅根据 [`ContentRegistry`] 烘焙 GPU 统一材质表（无真实 GPU 纹理句柄，适用于纯数据/单元测试）。
-    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn from_registry(registry: &ContentRegistry) -> Self {
         Self::from_registry_with_atlas(

@@ -6,29 +6,16 @@ mod view_stream;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(any(test, feature = "test-support"))]
-use std::sync::Weak;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use bevy::prelude::*;
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 use mesher::SurfaceGeometry;
-use storage::{StorageStats, WorldStorage};
-use voxel::ChunkCoord;
-#[cfg(any(test, feature = "test-support"))]
-use world::MeshSwapBatch;
-#[cfg(test)]
-use world::TerrainGenerator;
-use world::{
-    ContentRegistry, LOD_LEVEL_COUNT, LodCoord, LodQuality, LodViewParams, MAX_LOD_LEVEL,
-    StreamerConfig, TerrainConfig, WorldEvent, WorldStats, WorldStreamer,
-    terrain_generator_from_registry,
-};
+use voxel::{ChunkCoord, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
+use world::VoxelWorld;
 
 use crate::arena::{ExtractedArenaDelta, SharedTerrainArena, TerrainGpuPools};
-#[cfg(any(test, feature = "test-support"))]
-use crate::arena::{GeometryAllocation, PoolSlice, TerrainSlotGpu};
 use crate::arena_render::{
     ExtractedTerrainDraws, TerrainArenaBindGroups, TerrainChunkInfo, TerrainIndirectState,
     TerrainPipelineCache, TerrainViewDrawTable, dispatch_terrain_culling, extract_arena_delta,
@@ -37,7 +24,9 @@ use crate::arena_render::{
 };
 use crate::camera::ClientStep;
 use crate::light_volume::LightVolumeUniformParams;
+use crate::lod_tree::{LodQuality, LodViewParams};
 use crate::mesh_pack::CHUNK_SIZE_METERS;
+use crate::visual_streamer::{VisualEvent, VisualStats, VisualStreamer};
 
 use gpu_cache::{GpuMeshLru, InstalledChunk, PendingInstallItem};
 use pack_install::PackDone;
@@ -57,7 +46,11 @@ use view_stream::{drive_world_streaming, rebase_world_origin};
 
 /// 无头默认 SSE 参考视口高度（像素）；存在主窗口时实际使用 3D 渲染像素高度。
 #[cfg(test)]
-pub(crate) const SSE_REFERENCE_HEIGHT_PX: f32 = world::DEFAULT_SSE_VIEWPORT_HEIGHT_PX;
+pub(crate) const SSE_REFERENCE_HEIGHT_PX: f32 = crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX;
+
+/// 渲染层只读借用的权威多尺度体素世界容器（注册为 Bevy `NonSend`；渲染系统严禁获取可变引用）。
+#[derive(Default)]
+pub struct ActiveVoxelWorld(pub Option<VoxelWorld>);
 
 /// 单帧主线程流式子系统耗时与打包/安装队列只读快照（供 HUD 与诊断包读取）。
 #[derive(Debug, Clone, Copy, Default)]
@@ -154,13 +147,56 @@ pub struct SpatialDemandSnapshot {
     pub undelivered_target_chunks: usize,
 }
 
-/// 可选的初始内存世界种子覆写（供 `--seed` / `--repro-pose` 直达复现使用）。
-#[derive(Resource, Debug, Clone, Copy)]
-pub struct InitialWorldSeed(pub u64);
+/// 纯视觉流式宿主（仅持有 `VisualStreamer` 与异步打包通道，不托管权威世界、物理或存储）。
+pub struct VisualHost {
+    pub streamer: Option<VisualStreamer>,
+    pack_tx: Sender<PackDone>,
+    pack_rx: Receiver<PackDone>,
+}
+
+impl VisualHost {
+    #[must_use]
+    pub fn empty() -> Self {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        Self {
+            streamer: None,
+            pack_tx,
+            pack_rx,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_streamer(streamer: VisualStreamer) -> Self {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        Self {
+            streamer: Some(streamer),
+            pack_tx,
+            pack_rx,
+        }
+    }
+
+    /// 绑定新的纯视觉流式生产器并重置打包回传通道，丢弃前一个世界的在途旧包。
+    pub fn attach(&mut self, streamer: VisualStreamer) {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
+        self.pack_tx = pack_tx;
+        while old_rx.try_recv().is_ok() {}
+        self.streamer = Some(streamer);
+    }
+
+    /// 取出当前视觉流式生产器并重置打包回传通道。
+    pub fn take_and_reset_channel(&mut self) -> Option<VisualStreamer> {
+        let (pack_tx, pack_rx) = mpsc::channel();
+        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
+        self.pack_tx = pack_tx;
+        while old_rx.try_recv().is_ok() {}
+        self.streamer.take()
+    }
+}
 
 #[derive(Resource)]
 pub struct WorldSyncState {
-    events: Vec<WorldEvent>,
+    events: Vec<VisualEvent>,
     pending_pack: HashMap<LodCoord, Arc<SurfaceGeometry>>,
     in_flight_pack: HashMap<LodCoord, u64>,
     next_pack_ticket: u64,
@@ -181,10 +217,7 @@ pub struct WorldSyncState {
     pub last_lod_quality: Option<LodQuality>,
     last_view: Option<LodViewParams>,
     last_view_sync_at: Option<Instant>,
-    last_stats: WorldStats,
-    last_storage_stats: Option<StorageStats>,
-    save_error: Option<String>,
-    storage_fatal_reason: Option<String>,
+    last_stats: VisualStats,
     streamer_idle: bool,
     pub total_input_vertices: usize,
     pub total_output_vertices: usize,
@@ -200,120 +233,7 @@ pub struct WorldSyncState {
     detailed_profiling: bool,
     frame_profile_accum: SyncFrameProfileAccum,
     last_frame_profile: SyncFrameProfile,
-    active_seed: u64,
-    active_world_name: Option<String>,
     world_epoch: u64,
-}
-
-pub struct StreamerHost {
-    pub streamer: Option<WorldStreamer>,
-    pack_tx: Sender<PackDone>,
-    pack_rx: Receiver<PackDone>,
-}
-
-fn build_world_streamer(
-    lod_max: u8,
-    storage: Option<Arc<WorldStorage>>,
-    seed_override: Option<u64>,
-    content: &ContentRegistry,
-) -> WorldStreamer {
-    let seed = storage.as_ref().map_or_else(
-        || seed_override.unwrap_or_else(|| TerrainConfig::default().seed),
-        |s| s.meta().seed,
-    );
-    let generator = terrain_generator_from_registry(
-        TerrainConfig {
-            seed,
-            ..TerrainConfig::default()
-        },
-        content,
-    )
-    .expect("内容包必须包含基础地形自然材质");
-    let config = StreamerConfig {
-        max_lod: lod_max.min(MAX_LOD_LEVEL),
-        ..StreamerConfig::default()
-    };
-    match storage {
-        Some(storage) => WorldStreamer::with_storage(generator, config, storage),
-        None => WorldStreamer::new(generator, config),
-    }
-    .with_content(Arc::new(content.clone()))
-}
-
-impl StreamerHost {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn from_streamer(streamer: WorldStreamer) -> Self {
-        let (pack_tx, pack_rx) = mpsc::channel();
-        Self {
-            streamer: Some(streamer),
-            pack_tx,
-            pack_rx,
-        }
-    }
-
-    pub fn empty() -> Self {
-        let (pack_tx, pack_rx) = mpsc::channel();
-        Self {
-            streamer: None,
-            pack_tx,
-            pack_rx,
-        }
-    }
-
-    pub fn install_new(
-        &mut self,
-        lod_max: u8,
-        storage: Option<Arc<WorldStorage>>,
-        content: &ContentRegistry,
-    ) {
-        self.install_new_with_seed(lod_max, storage, None, content);
-    }
-
-    pub fn install_new_with_seed(
-        &mut self,
-        lod_max: u8,
-        storage: Option<Arc<WorldStorage>>,
-        seed_override: Option<u64>,
-        content: &ContentRegistry,
-    ) {
-        let (pack_tx, pack_rx) = mpsc::channel();
-        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
-        self.pack_tx = pack_tx;
-        while old_rx.try_recv().is_ok() {}
-        self.streamer = Some(build_world_streamer(
-            lod_max,
-            storage,
-            seed_override,
-            content,
-        ));
-    }
-
-    pub fn take_and_reset_channel(&mut self) -> Option<WorldStreamer> {
-        let (pack_tx, pack_rx) = mpsc::channel();
-        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
-        self.pack_tx = pack_tx;
-        while old_rx.try_recv().is_ok() {}
-        self.streamer.take()
-    }
-
-    fn new(
-        lod_max: u8,
-        storage: Option<Arc<WorldStorage>>,
-        seed_override: Option<u64>,
-        content: &ContentRegistry,
-    ) -> Self {
-        let (pack_tx, pack_rx) = mpsc::channel();
-        Self {
-            streamer: Some(build_world_streamer(
-                lod_max,
-                storage,
-                seed_override,
-                content,
-            )),
-            pack_tx,
-            pack_rx,
-        }
-    }
 }
 
 impl WorldSyncState {
@@ -340,10 +260,7 @@ impl WorldSyncState {
             last_lod_quality: None,
             last_view: None,
             last_view_sync_at: None,
-            last_stats: WorldStats::default(),
-            last_storage_stats: None,
-            save_error: None,
-            storage_fatal_reason: None,
+            last_stats: VisualStats::default(),
             streamer_idle: false,
             total_input_vertices: 0,
             total_output_vertices: 0,
@@ -359,8 +276,6 @@ impl WorldSyncState {
             detailed_profiling: false,
             frame_profile_accum: SyncFrameProfileAccum::default(),
             last_frame_profile: SyncFrameProfile::default(),
-            active_seed: TerrainConfig::default().seed,
-            active_world_name: None,
             world_epoch: 0,
         }
     }
@@ -394,19 +309,11 @@ impl WorldSyncState {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub const fn detailed_profiling(&self) -> bool {
         self.detailed_profiling
-    }
-
-    pub fn active_seed(&self) -> u64 {
-        self.active_seed
-    }
-
-    pub fn active_world_name(&self) -> Option<&str> {
-        self.active_world_name.as_deref()
     }
 
     #[inline]
@@ -415,57 +322,16 @@ impl WorldSyncState {
         self.world_epoch
     }
 
-    pub fn set_active_world(&mut self, world_name: Option<String>, seed: u64) {
-        self.active_world_name = world_name;
-        self.active_seed = seed;
-        self.save_error = None;
-        self.storage_fatal_reason = None;
+    /// 切换活动世界时递增视觉同步代次（与 `clear_all` 独立可用）。
+    #[inline]
+    pub fn bump_world_epoch(&mut self) {
         self.world_epoch = self.world_epoch.wrapping_add(1);
     }
 
-    pub fn stats(&self) -> WorldStats {
+    #[inline]
+    #[must_use]
+    pub fn stats(&self) -> VisualStats {
         self.last_stats
-    }
-
-    pub fn storage_stats(&self) -> Option<StorageStats> {
-        self.last_storage_stats
-    }
-
-    /// 查询当前活动世界存储是否已进入不可恢复的只读损坏态（`fatal_error`）。
-    #[must_use]
-    pub fn is_storage_fatal(&self) -> bool {
-        self.storage_fatal_reason.is_some()
-    }
-
-    /// 查询最近一次自动保存或手动保存是否失败（可恢复瞬态错误或致命错误）。
-    #[must_use]
-    pub fn last_save_error(&self) -> Option<&str> {
-        self.save_error.as_deref()
-    }
-
-    /// 从权威流式器同步存储只读态与最近保存错误；进入 `fatal_error` 时返回 `true`。
-    pub fn sync_storage_status(&mut self, streamer: &WorldStreamer) -> bool {
-        self.save_error = streamer.last_save_error();
-        if streamer.is_storage_fatal() {
-            if self.storage_fatal_reason.is_none() {
-                self.storage_fatal_reason = streamer.storage_fatal_reason();
-            }
-            return true;
-        }
-        if self.storage_fatal_reason.is_some() {
-            self.storage_fatal_reason = None;
-        }
-        false
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_test_save_status(
-        &mut self,
-        save_error: Option<String>,
-        fatal_reason: Option<String>,
-    ) {
-        self.save_error = save_error;
-        self.storage_fatal_reason = fatal_reason;
     }
 
     pub fn visible_mesh_count(&self) -> usize {
@@ -481,7 +347,7 @@ impl WorldSyncState {
         self.pending_swap_unloads
     }
 
-    /// 返回权威流式器真实的 CPU 网格缓存（`MeshLruCache`）驻留字节数。
+    /// 返回视觉流式器真实的 CPU 网格缓存（`MeshLruCache`）驻留字节数。
     pub fn cpu_mesh_cache_bytes(&self) -> usize {
         self.last_stats.mesh_cache_bytes
     }
@@ -527,324 +393,14 @@ impl WorldSyncState {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn gpu_lru_len(&self) -> usize {
-        self.gpu_lru.entries.len()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn test_installed_draw_signatures(&self) -> Vec<(u32, u32, u32)> {
-        let mut sigs: Vec<_> = self
-            .installed
-            .values()
-            .map(|c| (c.slot_id, c.alloc.first_index(), c.alloc.index_count))
-            .collect();
-        sigs.sort_unstable();
-        sigs
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn seed_test_installed_bytes(&mut self, coord: LodCoord, gpu_bytes: usize) {
-        if let Some(prev) = self.installed.remove(&coord) {
-            self.subtract_installed_stats(coord, &prev);
-            self.resident_gpu_bytes -= prev.gpu_bytes;
-        }
-        let l0_coord = ChunkCoord::new(
-            coord.coord.x << coord.level,
-            coord.coord.y << coord.level,
-            coord.coord.z << coord.level,
-        );
-        self.installed.insert(
-            coord,
-            InstalledChunk {
-                slot_id: 0,
-                alloc: GeometryAllocation {
-                    vertex: PoolSlice {
-                        pool_id: 0,
-                        offset: 0,
-                        size: gpu_bytes as u64,
-                    },
-                    index: PoolSlice {
-                        pool_id: 0,
-                        offset: 0,
-                        size: 0,
-                    },
-                    vertex_count: 0,
-                    index_count: 0,
-                    index_is_u32: false,
-                },
-                slot_gpu: TerrainSlotGpu::new_active(
-                    l0_coord,
-                    Vec3::ZERO,
-                    Vec3::splat(16.0),
-                    coord.level,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    false,
-                    true,
-                ),
-                enclosed_underground: false,
-                source_geom: Weak::new(),
-                input_vertices: 0,
-                output_vertices: 0,
-                triangles: 0,
-                gpu_bytes,
-                casts_shadow: true,
-            },
-        );
-        self.resident_gpu_bytes += gpu_bytes;
-        self.installed_by_level[coord.level as usize] += 1;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn test_sync_from_streamer(&mut self, streamer: &WorldStreamer) {
-        self.last_stats = streamer.stats();
-        self.streamer_idle = streamer.is_idle();
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn test_apply_mesh_event(&mut self, ev: WorldEvent, defer_install: bool) {
-        let make_dummy = |coord: LodCoord, geometry: &Arc<SurfaceGeometry>| InstalledChunk {
-            slot_id: 0,
-            alloc: GeometryAllocation {
-                vertex: PoolSlice {
-                    pool_id: 0,
-                    offset: 0,
-                    size: 4096,
-                },
-                index: PoolSlice {
-                    pool_id: 0,
-                    offset: 0,
-                    size: 0,
-                },
-                vertex_count: geometry.vertices.len() as u32,
-                index_count: geometry.indices.len() as u32,
-                index_is_u32: false,
-            },
-            slot_gpu: TerrainSlotGpu::new_active(
-                ChunkCoord::new(
-                    coord.coord.x << coord.level,
-                    coord.coord.y << coord.level,
-                    coord.coord.z << coord.level,
-                ),
-                Vec3::ZERO,
-                Vec3::splat(16.0),
-                coord.level,
-                0,
-                0,
-                0,
-                0,
-                geometry.indices.len() as u32,
-                false,
-                true,
-            ),
-            enclosed_underground: geometry.enclosed_underground,
-            source_geom: Arc::downgrade(geometry),
-            input_vertices: geometry.vertices.len(),
-            output_vertices: geometry.vertices.len(),
-            triangles: geometry.indices.len() / 3,
-            gpu_bytes: 4096,
-            casts_shadow: true,
-        };
-        match ev {
-            WorldEvent::MeshReady { coord, geometry } => {
-                if self.has_overlapping_pending_swap(coord) {
-                    self.test_apply_mesh_event(
-                        WorldEvent::MeshSwap(MeshSwapBatch {
-                            install: vec![(coord, geometry)],
-                            unload: Vec::new(),
-                        }),
-                        defer_install,
-                    );
-                    return;
-                }
-                self.cancel_pending_pack(coord, None);
-                if geometry.is_empty() {
-                    if let Some(prev) = self.installed.remove(&coord) {
-                        self.subtract_installed_stats(coord, &prev);
-                        self.resident_gpu_bytes -= prev.gpu_bytes;
-                    }
-                } else if defer_install {
-                    let dummy = make_dummy(coord, &geometry);
-                    self.resident_gpu_bytes += dummy.gpu_bytes;
-                    self.insert_pending_install(coord, PendingInstallItem::Restored(dummy), None);
-                } else {
-                    self.seed_test_installed_bytes(coord, 4096);
-                    self.chunks_installed_total += 1;
-                }
-            }
-            WorldEvent::MeshUnloaded(coord) => {
-                if self.has_overlapping_pending_swap(coord) {
-                    self.test_apply_mesh_event(
-                        WorldEvent::MeshSwap(MeshSwapBatch {
-                            install: Vec::new(),
-                            unload: vec![coord],
-                        }),
-                        defer_install,
-                    );
-                    return;
-                }
-                self.cancel_pending_pack(coord, None);
-                self.chunks_unloaded_total += 1;
-                if let Some(prev) = self.installed.remove(&coord) {
-                    self.subtract_installed_stats(coord, &prev);
-                    self.resident_gpu_bytes -= prev.gpu_bytes;
-                }
-            }
-            WorldEvent::MeshSwap(batch) => {
-                if !defer_install {
-                    for (coord, geometry) in batch.install {
-                        self.cancel_pending_pack(coord, None);
-                        if geometry.is_empty() {
-                            if let Some(prev) = self.installed.remove(&coord) {
-                                self.subtract_installed_stats(coord, &prev);
-                                self.resident_gpu_bytes -= prev.gpu_bytes;
-                            }
-                        } else {
-                            self.seed_test_installed_bytes(coord, 4096);
-                            self.chunks_installed_total += 1;
-                        }
-                    }
-                    for coord in batch.unload {
-                        self.cancel_pending_pack(coord, None);
-                        self.chunks_unloaded_total += 1;
-                        if let Some(prev) = self.installed.remove(&coord) {
-                            self.subtract_installed_stats(coord, &prev);
-                            self.resident_gpu_bytes -= prev.gpu_bytes;
-                        }
-                    }
-                    return;
-                }
-                let mut merged = self.take_overlapping_swaps(&batch.install, &batch.unload);
-                for (coord, geometry) in batch.install {
-                    merged.unloads.remove(&coord);
-                    if let Some(SwapInstallSlot::Packing) = merged.installs.remove(&coord) {
-                        merged.remaining_packs -= 1;
-                    }
-                    self.cancel_pending_pack(coord, None);
-                    if geometry.is_empty() {
-                        merged.installs.insert(coord, SwapInstallSlot::Empty);
-                    } else {
-                        let dummy = make_dummy(coord, &geometry);
-                        self.resident_gpu_bytes += dummy.gpu_bytes;
-                        self.insert_pending_install(
-                            coord,
-                            PendingInstallItem::Restored(dummy),
-                            None,
-                        );
-                        merged.installs.insert(coord, SwapInstallSlot::Ready);
-                    }
-                }
-                for coord in batch.unload {
-                    self.chunks_unloaded_total += 1;
-                    if let Some(prev_slot) = merged.installs.remove(&coord)
-                        && matches!(prev_slot, SwapInstallSlot::Packing)
-                    {
-                        merged.remaining_packs -= 1;
-                    }
-                    self.cancel_pending_pack(coord, None);
-                    if self.installed.contains_key(&coord) {
-                        merged.unloads.insert(coord);
-                    }
-                }
-                if merged.installs.is_empty() {
-                    for u in merged.unloads {
-                        if let Some(prev) = self.installed.remove(&u) {
-                            self.subtract_installed_stats(u, &prev);
-                            self.resident_gpu_bytes -= prev.gpu_bytes;
-                        }
-                    }
-                } else {
-                    self.store_swap_batch(merged);
-                }
-            }
-            WorldEvent::LightUpdated(_) | WorldEvent::LightUnloaded(_) => {}
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    fn install_test_pending_restored(&mut self, coord: LodCoord, chunk: InstalledChunk) {
-        if let Some(prev) = self.installed.remove(&coord) {
-            self.subtract_installed_stats(coord, &prev);
-            self.resident_gpu_bytes -= prev.gpu_bytes;
-        }
-        self.add_installed_chunk_stats(coord.level, &chunk);
-        self.installed.insert(coord, chunk);
-        self.chunks_installed_total += 1;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn test_drain_pending_installs(&mut self, max_count: usize) -> usize {
-        let mut drained = 0_usize;
-        let mut ready_swaps: Vec<u64> = self
-            .pending_swaps
-            .iter()
-            .filter_map(|(&id, batch)| (batch.remaining_packs == 0).then_some(id))
-            .collect();
-        ready_swaps.sort_unstable();
-        for swap_id in ready_swaps {
-            if drained >= max_count && max_count > 0 {
-                break;
-            }
-            let Some(batch) = self.take_swap_batch(swap_id) else {
-                continue;
-            };
-            for (coord, slot) in batch.installs {
-                match slot {
-                    SwapInstallSlot::Ready => {
-                        if let Some(PendingInstallItem::Restored(chunk)) =
-                            self.remove_pending_install(coord)
-                        {
-                            self.install_test_pending_restored(coord, chunk);
-                            drained += 1;
-                        }
-                    }
-                    SwapInstallSlot::Empty => {
-                        if let Some(prev) = self.installed.remove(&coord) {
-                            self.subtract_installed_stats(coord, &prev);
-                            self.resident_gpu_bytes -= prev.gpu_bytes;
-                        }
-                    }
-                    SwapInstallSlot::Packing => {}
-                }
-            }
-            for u in batch.unloads {
-                if let Some(old) = self.installed.remove(&u) {
-                    self.subtract_installed_stats(u, &old);
-                    self.resident_gpu_bytes -= old.gpu_bytes;
-                }
-            }
-        }
-        let mut keys: Vec<LodCoord> = self
-            .pending_install
-            .keys()
-            .copied()
-            .filter(|c| !self.coord_to_swap.contains_key(c))
-            .collect();
-        keys.sort_unstable();
-        for coord in keys {
-            if drained >= max_count {
-                break;
-            }
-            if let Some(PendingInstallItem::Restored(chunk)) = self.remove_pending_install(coord) {
-                self.install_test_pending_restored(coord, chunk);
-                drained += 1;
-            }
-        }
-        drained
-    }
-
     /// 只读汇总当前唯一空间需求数与客户端已完成目标交付的块数（仅基准阶段边界调用）。
     #[must_use]
     pub fn spatial_demand_snapshot(
         &self,
-        streamer: Option<&WorldStreamer>,
+        world: Option<&VoxelWorld>,
+        streamer: Option<&VisualStreamer>,
     ) -> SpatialDemandSnapshot {
-        let Some(streamer) = streamer else {
+        let (Some(world), Some(streamer)) = (world, streamer) else {
             let queued_empty_swaps = self
                 .pending_swaps
                 .values()
@@ -865,7 +421,8 @@ impl WorldSyncState {
             };
         };
 
-        let (desired_chunks, streamer_delivered_target_chunks) = streamer.spatial_demand_counts();
+        let (desired_chunks, streamer_delivered_target_chunks) =
+            streamer.spatial_demand_counts(world);
         let client_queued_target = self
             .pending_pack
             .keys()
@@ -876,7 +433,7 @@ impl WorldSyncState {
                     .iter()
                     .filter_map(|(c, slot)| matches!(slot, SwapInstallSlot::Empty).then_some(c))
             }))
-            .filter(|&&coord| streamer.is_target_delivered_desired(coord))
+            .filter(|&&coord| streamer.is_target_delivered_desired(world, coord))
             .count();
         let delivered_target_chunks =
             streamer_delivered_target_chunks.saturating_sub(client_queued_target);
@@ -894,7 +451,8 @@ impl WorldSyncState {
     pub fn probe_spatial_point(
         &self,
         world_pos_m: [f32; 3],
-        streamer: Option<&WorldStreamer>,
+        world: Option<&VoxelWorld>,
+        streamer: Option<&VisualStreamer>,
     ) -> SpatialProbeStatus {
         let l0_coord = ChunkCoord::new(
             (world_pos_m[0] / CHUNK_SIZE_METERS).floor() as i64,
@@ -931,7 +489,7 @@ impl WorldSyncState {
                     .is_some_and(|batch| batch.installs.contains_key(&node))
         };
 
-        let Some(streamer) = streamer else {
+        let (Some(world), Some(streamer)) = (world, streamer) else {
             let mut any_queued = false;
             let mut q = l0;
             loop {
@@ -958,7 +516,6 @@ impl WorldSyncState {
                     SpatialProbeStatus::ValidParentFallback
                 };
             }
-            // 无权威流式器时无法证明空白点为合法空气，一律保守归类为 MissingOrOverlapping。
             return SpatialProbeStatus::MissingOrOverlapping;
         };
 
@@ -968,7 +525,7 @@ impl WorldSyncState {
             target_has_geometry,
             streamer_cover_count,
             is_point_air,
-        ) = streamer.probe_point_coverage(world_pos_m);
+        ) = streamer.probe_point_coverage(world, world_pos_m);
         if streamer_cover_count > 1 {
             return SpatialProbeStatus::MissingOrOverlapping;
         }
@@ -983,7 +540,6 @@ impl WorldSyncState {
         let target_queued = is_client_queued(target);
         if target_streamer_ready && !target_queued {
             if target_has_geometry {
-                // 权威流式器确认该块含非空表面几何：客户端缺失可见网格绝不得盲标为 ValidEmptyAir。
                 match visible_node {
                     Some(vis)
                         if vis == target
@@ -998,7 +554,6 @@ impl WorldSyncState {
                     None | Some(_) => SpatialProbeStatus::MissingOrOverlapping,
                 }
             } else {
-                // 权威流式器确证该块为空几何（0 三角形）：按真实体素区分合法空域与内部纯实体。
                 match visible_node {
                     None => {
                         if is_point_air {
@@ -1040,7 +595,7 @@ impl WorldSyncState {
             && self.pending_swaps.is_empty()
     }
 
-    /// 切世界/退回标题页时彻底清空全部 Arena 槽位/物理池与同步状态（保留单调 `next_pack_ticket` 防旧任务串台）。
+    /// 切世界/退回标题页时彻底清空全部 Arena 槽位/物理池与视觉同步状态（保留单调 `next_pack_ticket` 防旧任务串台）。
     pub fn clear_all(&mut self, arena: &SharedTerrainArena) {
         self.events.clear();
         self.pending_pack.clear();
@@ -1052,7 +607,6 @@ impl WorldSyncState {
         self.pending_swap_unloads = 0;
         self.gpu_lru.clear();
         self.installed.clear();
-        // 直接整体清空 Arena（避免对测试预置的占位条目逐个调用 free_chunk 触发断言）。
         arena.with_bridge(crate::arena::TerrainArenaBridge::clear_all);
 
         self.installed_by_level = [0; LOD_LEVEL_COUNT];
@@ -1064,10 +618,7 @@ impl WorldSyncState {
         self.last_lod_quality = None;
         self.last_view = None;
         self.last_view_sync_at = None;
-        self.last_stats = WorldStats::default();
-        self.last_storage_stats = None;
-        self.save_error = None;
-        self.storage_fatal_reason = None;
+        self.last_stats = VisualStats::default();
         self.streamer_idle = false;
         self.total_input_vertices = 0;
         self.total_output_vertices = 0;
@@ -1081,17 +632,13 @@ impl WorldSyncState {
         self.last_pack_install_ms = 0.0;
         self.frame_profile_accum = SyncFrameProfileAccum::default();
         self.last_frame_profile = SyncFrameProfile::default();
-        self.active_world_name = None;
-        self.world_epoch = self.world_epoch.wrapping_add(1);
+        self.bump_world_epoch();
     }
 }
 
+/// 纯渲染同步插件：仅初始化 GPU 池、遥测、`VisualHost::empty()` 与只读 `ActiveVoxelWorld(None)`。
 pub struct WorldSyncPlugin {
     pub burst_load_budget: bool,
-    pub lod_max: u8,
-    pub load_initial_world: bool,
-    pub storage: Option<Arc<WorldStorage>>,
-    pub content: Arc<ContentRegistry>,
 }
 
 impl Plugin for WorldSyncPlugin {
@@ -1099,27 +646,12 @@ impl Plugin for WorldSyncPlugin {
         let telemetry = Arc::new(RenderTelemetry::default());
         telemetry.clock_epoch.get_or_init(Instant::now);
         let shared_arena = SharedTerrainArena::default();
-        let seed_override = app.world().get_resource::<InitialWorldSeed>().map(|s| s.0);
-        let initial_seed = self.storage.as_ref().map_or_else(
-            || seed_override.unwrap_or_else(|| TerrainConfig::default().seed),
-            |s| s.meta().seed,
-        );
-        let host = if self.load_initial_world {
-            StreamerHost::new(
-                self.lod_max,
-                self.storage.clone(),
-                seed_override,
-                &self.content,
-            )
-        } else {
-            StreamerHost::empty()
-        };
-        let mut sync_state = WorldSyncState::new(self.burst_load_budget);
-        sync_state.set_active_world(None, initial_seed);
+        let sync_state = WorldSyncState::new(self.burst_load_budget);
         app.insert_resource(SharedRenderTelemetry(Arc::clone(&telemetry)))
             .insert_resource(shared_arena.clone())
             .insert_resource(sync_state)
-            .insert_non_send(host)
+            .insert_non_send(ActiveVoxelWorld::default())
+            .insert_non_send(VisualHost::empty())
             .add_systems(
                 Update,
                 (
@@ -1128,7 +660,6 @@ impl Plugin for WorldSyncPlugin {
                 ),
             );
 
-        // 同步注册 RenderStartup 与 RenderPhase 资源。
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .insert_resource(SharedRenderTelemetry(telemetry))
@@ -1162,10 +693,8 @@ impl Plugin for WorldSyncPlugin {
                 .add_systems(
                     Render,
                     (
-                        // 必须在 PrepareMeshes（严格早于 CreateViews/QueueMeshes）刷入本帧提取快照，避免新池首帧漏画或并发错拍。
                         prepare_terrain_arena_pools.in_set(RenderSystems::PrepareMeshes),
                         queue_terrain_arena_non_mesh.in_set(RenderSystems::QueueMeshes),
-                        // 在 Render 阶段全部绘制命令实际发射后才统计并发布批次数（避免管线未就绪被 Skip 时误报正批次数）。
                         (
                             collect_render_metrics,
                             record_render_done,
@@ -1189,7 +718,6 @@ impl Plugin for WorldSyncPlugin {
         use bevy::render::render_phase::{AddRenderCommand, DrawFunctions};
         use bevy::render::renderer::{RenderGraph, RenderGraphSystems};
 
-        // 在 finish 阶段注册自定义 NonMesh 绘制命令，避免插件注册顺序差异或无 3D 相位的最小无头测试 panic。
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             if render_app.get_schedule(RenderGraph).is_some() {
                 render_app.add_systems(
@@ -1203,7 +731,6 @@ impl Plugin for WorldSyncPlugin {
                 render_app.add_systems(
                     Core3d,
                     (
-                        // 同属 Prepass，确保所有 after(Prepass) 的屏幕空间效果读到完整附件。
                         (retest_terrain, draw_late_prepass)
                             .chain()
                             .after(late_deferred_prepass)
