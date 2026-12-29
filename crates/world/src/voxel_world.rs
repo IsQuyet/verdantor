@@ -13,11 +13,9 @@ use std::{
     sync::Arc,
 };
 
-use physics::PhysicsVoxelSource;
-use storage::WorldStorage;
 use voxel::{
     BlockId, ChunkCoord, ChunkData, EmissiveRules, LodCoord, MAX_LOD_LEVEL, NaturalSample,
-    RegionClass, VdbVolume, VoxelSample,
+    RegionClass, UndoConflict, VdbVolume, VoxelSample,
 };
 use worldgen::{TerrainGenerator, WorldgenScratch};
 
@@ -26,6 +24,28 @@ use crate::lod_overlay::LodOverlay;
 thread_local! {
     static VOXEL_WORLD_GEN_SCRATCH: RefCell<WorldgenScratch> = RefCell::new(WorldgenScratch::default());
 }
+
+/// [`VoxelWorld::apply_vdb_undo`] 的显式错误语义：区分真实撤销冲突与只读/冷读故障状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VdbUndoError {
+    /// 撤销记录与卷实例不匹配或目标体素已被后续编辑修改。
+    Conflict(UndoConflict),
+    /// 关联冷源处于只读保护态或冷盘读取失败，整批拒绝且保持零修改。
+    StorageFatal(String),
+}
+
+impl std::fmt::Display for VdbUndoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(conflict) => write!(f, "vdb undo conflict: {conflict:?}"),
+            Self::StorageFatal(reason) => {
+                write!(f, "vdb undo blocked by fatal storage error: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for VdbUndoError {}
 
 /// 启动期只读窥探冷盘历史脏块得到的轻量单态摘要。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,42 +75,6 @@ pub trait ColdChunkSource: Send + Sync {
 
     /// 返回冷源进入只读保护或损坏故障态的原因。
     fn readonly_reason(&self) -> Option<String>;
-}
-
-impl ColdChunkSource for WorldStorage {
-    fn load_chunk(&self, coord: ChunkCoord) -> io::Result<Option<Arc<ChunkData>>> {
-        WorldStorage::load_chunk(self, coord)
-    }
-
-    fn saved_chunk_coords(&self) -> Vec<ChunkCoord> {
-        WorldStorage::saved_chunk_coords(self)
-    }
-
-    fn peek_uniform_summary(
-        &self,
-        coords: &[ChunkCoord],
-    ) -> HashMap<ChunkCoord, ChunkUniformSummary> {
-        WorldStorage::peek_uniform_summary(self, coords)
-            .into_iter()
-            .map(|(coord, summary)| {
-                (
-                    coord,
-                    ChunkUniformSummary {
-                        full: summary.full,
-                        solid: Some(summary.solid),
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn is_readonly(&self) -> bool {
-        self.is_fatal()
-    }
-
-    fn readonly_reason(&self) -> Option<String> {
-        self.fatal_reason()
-    }
 }
 
 /// 单次权威体素编辑/撤销提交报告（返回全量权威影响集合，绝不按视觉驻留过滤）。
@@ -424,6 +408,16 @@ impl VoxelWorld {
         self.dirty_chunks.contains(&coord) || self.flushing_chunks.contains(&coord)
     }
 
+    /// 面向近身物理派生的 L0 单态分类（考虑邻域活跃固体表面脏块，不耦合具体物理实现）。
+    #[inline]
+    #[must_use]
+    pub fn classify_l0_for_physics(&self, coord: ChunkCoord) -> RegionClass {
+        if self.has_active_surface_dirty_in_neighborhood(coord) {
+            return RegionClass::MaybeSurface;
+        }
+        self.generator.classify_lod_node(LodCoord::l0(coord))
+    }
+
     #[cfg(test)]
     #[inline]
     pub(super) fn vdb_contains_for_test(&self, coord: ChunkCoord) -> bool {
@@ -434,26 +428,6 @@ impl VoxelWorld {
     #[inline]
     pub(super) fn flushing_chunk_count_for_test(&self) -> usize {
         self.flushing_chunks.len()
-    }
-}
-
-impl PhysicsVoxelSource for VoxelWorld {
-    #[inline]
-    fn classify_l0(&self, coord: ChunkCoord) -> RegionClass {
-        if self.has_active_surface_dirty_in_neighborhood(coord) {
-            return RegionClass::MaybeSurface;
-        }
-        self.generator.classify_lod_node(LodCoord::l0(coord))
-    }
-
-    #[inline]
-    fn chunk_surface_rev(&self, coord: ChunkCoord) -> u64 {
-        self.surface_input_rev(coord)
-    }
-
-    #[inline]
-    fn sample_chunk(&self, coord: ChunkCoord) -> io::Result<Arc<ChunkData>> {
-        VoxelWorld::sample_chunk(self, coord)
     }
 }
 

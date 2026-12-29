@@ -25,4 +25,4 @@ pub use sculpt::{
     MAX_SCULPT_RADIUS, MAX_SCULPT_STRENGTH_LEVEL, SCULPT_STRENGTH_VALUES, SculptContext,
     SculptMode, SculptOutcome, execute_sdf_sculpt, preview_sdf_sculpt,
 };
-pub use world_access::SimulationWorld;
+pub use world_access::{SimulationWorld, WorldPhysicsSource};

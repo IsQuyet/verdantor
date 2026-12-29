@@ -1,9 +1,32 @@
-//! 模拟规则层访问权威体素世界的极薄读写接口与 `WorldStreamer` 默认实现。
+//! 模拟规则层访问权威体素世界的极薄读写接口与物理只读桥接适配器。
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, io, sync::Arc};
 
-use voxel::{ChunkCoord, ChunkData, VoxelSample};
-use world::{EditOutcome, VoxelWorld, WorldStreamer};
+use physics::PhysicsVoxelSource;
+use voxel::{ChunkCoord, ChunkData, RegionClass, VoxelSample};
+use world::{EditOutcome, VoxelWorld};
+
+/// 将只读 `&world::VoxelWorld` 零拷贝适配为 `physics::PhysicsVoxelSource`。
+///
+/// 该薄桥接位于同时依赖 `physics` 与 `world` 的上层，使 `crates/world` 保持零物理依赖。
+pub struct WorldPhysicsSource<'a>(pub &'a VoxelWorld);
+
+impl PhysicsVoxelSource for WorldPhysicsSource<'_> {
+    #[inline]
+    fn classify_l0(&self, coord: ChunkCoord) -> RegionClass {
+        self.0.classify_l0_for_physics(coord)
+    }
+
+    #[inline]
+    fn chunk_surface_rev(&self, coord: ChunkCoord) -> u64 {
+        self.0.surface_input_rev(coord)
+    }
+
+    #[inline]
+    fn sample_chunk(&self, coord: ChunkCoord) -> io::Result<Arc<ChunkData>> {
+        self.0.sample_chunk(coord)
+    }
+}
 
 /// 模拟层读写权威体素数据的极薄契约（解耦视觉 LOD 切分、调度队列与持久化后端）。
 pub trait SimulationWorld {
@@ -86,53 +109,9 @@ impl SimulationWorld for VoxelWorld {
             Ok(report) => EditOutcome {
                 modified_voxels: report.modified_voxels,
                 dirty_chunks: report.dirty_chunks,
-                updated_lights: Vec::new(),
             },
             Err(_) => EditOutcome::default(),
         }
-    }
-}
-
-impl SimulationWorld for WorldStreamer {
-    #[inline]
-    fn sample_voxel(&self, world_voxel: [i64; 3]) -> Option<VoxelSample> {
-        WorldStreamer::sample_voxel(self, world_voxel)
-    }
-
-    #[inline]
-    fn sample_voxel_cached(
-        &self,
-        world_voxel: [i64; 3],
-        cold_cache: &mut Option<(ChunkCoord, Option<Arc<ChunkData>>)>,
-    ) -> Option<VoxelSample> {
-        WorldStreamer::sample_voxel_with_cache(self, world_voxel, cold_cache)
-    }
-
-    #[inline]
-    fn resolve_chunk_for_edit(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
-        WorldStreamer::resolve_chunk_for_edit(self, coord)
-    }
-
-    #[inline]
-    fn is_readonly(&self) -> bool {
-        self.is_storage_fatal()
-    }
-
-    #[inline]
-    fn commit_chunk_batch(
-        &mut self,
-        modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
-        dirty_set: HashSet<ChunkCoord>,
-        modified_voxels: usize,
-        edited_points: &[[i64; 3]],
-    ) -> EditOutcome {
-        WorldStreamer::commit_chunk_batch_points(
-            self,
-            modified_chunks,
-            dirty_set,
-            modified_voxels,
-            edited_points,
-        )
     }
 }
 
@@ -230,7 +209,6 @@ pub(crate) mod test_world {
             EditOutcome {
                 modified_voxels,
                 dirty_chunks,
-                updated_lights: Vec::new(),
             }
         }
     }

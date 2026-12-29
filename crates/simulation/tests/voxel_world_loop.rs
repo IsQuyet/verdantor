@@ -4,16 +4,33 @@ use content::{ContentRegistry, MaterialForm};
 use physics::{CharacterInput, CharacterState, PhysicsWorld, character_sweep_aabb, step_character};
 use simulation::{
     PlacementContext, PlacementOutcome, PlacementRequest, PlacementShape, PlayMode, SculptMode,
-    SpatialInventory, break_voxel, execute_placement_transaction, execute_sdf_sculpt,
-    pick_voxel_from_hit,
+    SpatialInventory, WorldPhysicsSource, break_voxel, execute_placement_transaction,
+    execute_sdf_sculpt, pick_voxel_from_hit,
 };
-use voxel::{BlockId, NaturalSample, VOXEL_SIZE_METERS, VoxelSample, WorldVoxel};
-use world::{TerrainConfig, VoxelWorld, terrain_generator_from_registry};
+use voxel::{BlockId, NaturalId, NaturalSample, VOXEL_SIZE_METERS, VoxelSample, WorldVoxel};
+use world::VoxelWorld;
+use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette};
+
+fn terrain_generator(config: TerrainConfig, content: &ContentRegistry) -> TerrainGenerator {
+    let resolve = |name: &str| -> NaturalId {
+        content
+            .natural_id_by_name(name)
+            .filter(|id| id.0 != 0)
+            .expect("内置核心包应包含地形自然材质")
+    };
+    let palette = TerrainPalette {
+        grass: resolve("core:grass"),
+        soil: resolve("core:soil"),
+        rock: resolve("core:rock"),
+        sand: resolve("core:sand"),
+    };
+    TerrainGenerator::with_palette(config, palette).expect("构造平坦测试地形生成器")
+}
 
 #[test]
 fn voxel_world_physics_and_simulation_closed_loop() {
     let content = ContentRegistry::builtin_core();
-    let generator = terrain_generator_from_registry(
+    let generator = terrain_generator(
         TerrainConfig {
             seed: 42,
             base_height: 0,
@@ -22,8 +39,7 @@ fn voxel_world_physics_and_simulation_closed_loop() {
             sea_level: -64,
         },
         content,
-    )
-    .expect("构造平坦测试地形生成器");
+    );
     let mut world = VoxelWorld::new(generator, content.emissive_rules());
     let mut physics = PhysicsWorld::new();
     let mut inventory = SpatialInventory::default();
@@ -33,7 +49,7 @@ fn voxel_world_physics_and_simulation_closed_loop() {
     for _ in 0..80 {
         let (min_m, max_m) = character_sweep_aabb(&player, CharacterInput::default(), 1.0 / 60.0);
         physics
-            .prepare_walk_aabb(min_m, max_m, &world)
+            .prepare_walk_aabb(min_m, max_m, &WorldPhysicsSource(&world))
             .expect("准备近身碰撞体");
         step_character(
             &mut player,
@@ -66,7 +82,7 @@ fn voxel_world_physics_and_simulation_closed_loop() {
 
     let ray_origin = [8.25, 6.0, 8.25];
     let ground_hit = physics
-        .raycast_aim(ray_origin, [0.0, -1.0, 0.0], 12.0, &world)
+        .raycast_aim(ray_origin, [0.0, -1.0, 0.0], 12.0, &WorldPhysicsSource(&world))
         .expect("射线查询")
         .expect("应命中程序化地面");
     let picked = pick_voxel_from_hit(&world, ground_hit).expect("地面格定位");
@@ -101,7 +117,7 @@ fn voxel_world_physics_and_simulation_closed_loop() {
 
     // PhysicsWorld 无需手动通知，仅凭 surface_input_rev 自动失效重建并命中新增硬方块。
     let built_hit = physics
-        .raycast_aim(ray_origin, [0.0, -1.0, 0.0], 12.0, &world)
+        .raycast_aim(ray_origin, [0.0, -1.0, 0.0], 12.0, &WorldPhysicsSource(&world))
         .expect("建造后射线查询")
         .expect("应命中新建硬方块");
     assert!(built_hit.is_block);
@@ -125,7 +141,7 @@ fn voxel_world_physics_and_simulation_closed_loop() {
             ],
             [0.0, -1.0, 0.0],
             12.0,
-            &world,
+            &WorldPhysicsSource(&world),
         )
         .expect("破坏后射线查询")
         .expect("应重新命中下方地面");
@@ -154,7 +170,7 @@ fn voxel_world_physics_and_simulation_closed_loop() {
             ],
             [0.0, -1.0, 0.0],
             12.0,
-            &world,
+            &WorldPhysicsSource(&world),
         )
         .expect("塑形后射线查询")
         .expect("塑形后地面仍应存在");
@@ -178,7 +194,7 @@ fn voxel_world_physics_and_simulation_closed_loop() {
         )])
         .expect("提交 VDB 方块");
     let pillar_hit = physics
-        .raycast_aim(pillar_origin, [0.0, -1.0, 0.0], 10.0, &world)
+        .raycast_aim(pillar_origin, [0.0, -1.0, 0.0], 10.0, &WorldPhysicsSource(&world))
         .expect("撤销前射线")
         .expect("应命中 VDB 新方块");
     assert!(pillar_hit.is_block);
@@ -186,7 +202,7 @@ fn voxel_world_physics_and_simulation_closed_loop() {
 
     world.apply_vdb_undo(undo).expect("应用 VDB 撤销");
     let after_undo_hit = physics
-        .raycast_aim(pillar_origin, [0.0, -1.0, 0.0], 10.0, &world)
+        .raycast_aim(pillar_origin, [0.0, -1.0, 0.0], 10.0, &WorldPhysicsSource(&world))
         .expect("撤销后射线")
         .expect("撤销后应回到地面");
     assert!(!after_undo_hit.is_block);

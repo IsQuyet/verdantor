@@ -7,38 +7,16 @@ use voxel::{
     ChunkData, LocalPos, NaturalId, NaturalSample, VOXEL_SIZE_METERS,
 };
 
-use crate::lighting::LightChunkUpdate;
-
 /// 空方块（空气）。
 pub const BLOCK_AIR: BlockId = BlockId(0);
 
 const NATURAL_HALO_REACH: u8 = 2;
 
-/// 单次体素编辑结果（同步更新权威碰撞体、光照切片与脏 L0 集合；视觉网格统一经 `poll()` 单通道交付）。
+/// 单次权威体素编辑摘要（供模拟规则层与调用方统一消费）。
 #[derive(Debug, Clone, Default)]
 pub struct EditOutcome {
     pub modified_voxels: usize,
     pub dirty_chunks: Vec<ChunkCoord>,
-    pub updated_lights: Vec<LightChunkUpdate>,
-}
-
-/// 单格自然增量放置（仅在目标格为空气且无硬方块时写入实体密度与材质，绝不覆写已有实体）。
-pub(crate) fn apply_single_natural_place(
-    chunk: &ChunkData,
-    local: LocalPos,
-    material: NaturalId,
-) -> Option<ChunkData> {
-    if material.0 == 0 {
-        return None;
-    }
-    let idx = local.index();
-    let old = chunk.get(idx);
-    if old.block != BLOCK_AIR || old.natural.is_inside() {
-        return None;
-    }
-    let mut editor = chunk.edit();
-    editor.set_natural(idx, NaturalSample::saturated(material));
-    Some(editor.finish_compacted())
 }
 
 #[inline]

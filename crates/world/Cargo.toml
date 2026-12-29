@@ -1,6 +1,6 @@
 [package]
 name = "world"
-description = "Verdantor 确定性地形生成与单一权威 Rayon 流式加载调度器"
+description = "Verdantor 纯净多尺度权威体素世界数据核（VdbVolume + 程序化基线 + 稀疏 LOD 脏索引）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,18 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-content = { path = "../content" }
-mesher = { path = "../mesher" }
-physics = { path = "../physics" }
-rayon.workspace = true
-serde.workspace = true
-storage = { path = "../storage" }
-thread-priority.workspace = true
 voxel = { path = "../voxel" }
 worldgen = { path = "../worldgen" }
-
-[dev-dependencies]
-storage = { path = "../storage", features = ["test-support"] }
 
 [lints]
 workspace = true
