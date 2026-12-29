@@ -99,10 +99,13 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
     streamer.update_view(&vworld, fine_lod1_view());
     let edited_lod = LodCoord::l0(ChunkCoord::new(0, 0, 0));
     let mut did_edit = false;
-    let settle_deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < settle_deadline {
+    for _ in 0..512 {
         events.clear();
-        streamer.poll_with_budget(&vworld, Duration::MAX, &mut events);
+        if !did_edit || streamer.is_idle() {
+            streamer.poll_with_budget(&vworld, Duration::MAX, &mut events);
+        } else {
+            streamer.wait_one_done_and_poll(&vworld, &mut events);
+        }
         for ev in events.drain(..) {
             h.apply_event(ev);
         }
@@ -146,9 +149,6 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
         h.sync.streamer_idle = streamer.is_idle();
         if h.sync.is_settled() {
             break;
-        }
-        if !streamer.is_idle() {
-            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -196,10 +196,9 @@ fn staged_edit_before_siblings_ready_defers_delivery_without_overlap_while_paren
     // 放开流式上限补齐剩余兄弟：target_lod 只通过 poll() 唯一交付一次且全程逐帧零重叠。
     streamer.set_in_flight_limits(16, 16);
     let mut target_mesh_ready_count = 0_usize;
-    let settle_deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < settle_deadline {
+    for _ in 0..512 {
         events.clear();
-        streamer.poll_with_budget(&vworld, Duration::MAX, &mut events);
+        streamer.wait_one_done_and_poll(&vworld, &mut events);
         for ev in events.drain(..) {
             match &ev {
                 VisualEvent::MeshReady { coord, .. } if *coord == target_lod => {
@@ -220,9 +219,6 @@ fn staged_edit_before_siblings_ready_defers_delivery_without_overlap_while_paren
         h.sync.streamer_idle = streamer.is_idle();
         if h.sync.is_settled() {
             break;
-        }
-        if !streamer.is_idle() {
-            std::thread::sleep(Duration::from_millis(1));
         }
     }
     assert!(h.sync.is_settled());
@@ -322,26 +318,57 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             root_radius: 3,
             ..coarse_view
         };
-        streamer.set_in_flight_limits(1, 64);
+        // 1. 先仅放开数据生成（禁用构网），确定性加载包括 target_c0 在内的全部邻域数据。
+        streamer.set_in_flight_limits(16, 0);
         streamer.update_view(&vworld, fine_view);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while streamer.stats().pending_mesh > 1 || streamer.stats().in_flight_mesh > 0 {
-            assert!(
-                Instant::now() < deadline,
-                "7 个空兄弟与 L1 邻块就绪轮询超时"
-            );
+        for _ in 0..512 {
+            let st = streamer.stats();
+            if st.pending_gen == 0 && st.in_flight_gen == 0 {
+                break;
+            }
             ev.clear();
-            streamer.poll_with_budget(&vworld, Duration::MAX, &mut ev);
+            streamer.wait_one_done_and_poll(&vworld, &mut ev);
             for e in ev.drain(..) {
                 h.apply_event(e);
             }
-            std::thread::sleep(Duration::from_millis(1));
         }
+        assert_eq!(streamer.stats().pending_gen, 0);
+        assert_eq!(streamer.stats().in_flight_gen, 0);
+
+        // 2. 暂扣目标块 target_c0 的构网登记，再放开构网让其余 7 个空兄弟与 L1 邻块确定性就绪。
+        streamer.defer_pending_l0_mesh_for_test(target_c0);
+        streamer.set_in_flight_limits(16, 64);
+        ev.clear();
+        streamer.poll_with_budget(&vworld, Duration::MAX, &mut ev);
+        for e in ev.drain(..) {
+            h.apply_event(e);
+        }
+        for _ in 0..512 {
+            if !streamer.has_in_flight_work_for_test() {
+                break;
+            }
+            ev.clear();
+            streamer.wait_one_done_and_poll(&vworld, &mut ev);
+            for e in ev.drain(..) {
+                h.apply_event(e);
+            }
+        }
+        assert!(
+            !streamer.has_in_flight_work_for_test(),
+            "7 个空兄弟与 L1 邻块未在预期步数内就绪"
+        );
         h.step_ecs();
         assert!(
             h.sync.installed.contains_key(&anc),
             "编辑前父块 anc 仍应处于已安装可见态"
         );
+        assert!(
+            streamer.is_desired_l0(target_c0),
+            "fine_view 下 target_c0 必须属于期望 L0 切面: stats={:?}",
+            streamer.stats()
+        );
+        let pre_edit_stats = streamer.stats();
+        let pre_edit_pending_pack = h.sync.pending_pack.len();
 
         let report = if carve_to_empty {
             vworld
@@ -359,15 +386,40 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         );
         let lights = streamer.notify_world_edits(&vworld, &report);
         h.apply_edit_full_immediately(&vworld, &mut streamer, &lights, &report.dirty_chunks, None);
+        h.assert_ecs_visible_no_overlap_and_bytes_conserved();
 
-        if !h.sync.pending_swaps.is_empty() {
-            assert!(h.sync.installed.contains_key(&anc));
-            assert!(!h.sync.installed.contains_key(&target_lod));
-            h.assert_ecs_visible_no_overlap_and_bytes_conserved();
-            h.drain_pending_packs(None);
-            h.step_ecs();
+        // 编辑 target_c0 会通过 lod_overlay 的 L1 halo 边距使相邻 7 个 L1 节点进入刷新重算；
+        // 在它们重算完成并放行原子换挡前，父块 anc 与子块 target_lod 全程不得重叠，
+        // 并在整批提交的同一帧同步隐藏或销毁 anc。
+        for _ in 0..512 {
+            if h.sync.installed.contains_key(&anc) {
+                if !streamer.is_idle() {
+                    ev.clear();
+                    streamer.wait_one_done_and_poll(&vworld, &mut ev);
+                    for e in ev.drain(..) {
+                        h.apply_event(e);
+                    }
+                }
+                if !h.sync.pending_pack.is_empty() {
+                    h.drain_pending_packs(None);
+                }
+                h.step_ecs();
+                h.assert_ecs_visible_no_overlap_and_bytes_conserved();
+                continue;
+            }
+            break;
         }
-        assert_eq!(h.sync.installed.contains_key(&target_lod), !carve_to_empty);
+        assert_eq!(
+            h.sync.installed.contains_key(&target_lod),
+            !carve_to_empty,
+            "case=({keep_parent_arc}, {carve_to_empty}) pre=({pre_edit_stats:?}, pack={pre_edit_pending_pack}) anc_installed={} pending_swaps={} pending_pack={} pending_install={} in_flight_pack={} post_stats={:?}",
+            h.sync.installed.contains_key(&anc),
+            h.sync.pending_swaps.len(),
+            h.sync.pending_pack.len(),
+            h.sync.pending_install.len(),
+            h.sync.in_flight_pack.len(),
+            streamer.stats(),
+        );
         assert!(!h.sync.installed.contains_key(&anc));
         if keep_parent_arc {
             assert!(
@@ -555,6 +607,79 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     assert!(h.sync.installed.contains_key(&target_lod));
     assert!(h.sync.installed.contains_key(&other_l1));
     h.assert_ecs_visible_no_overlap_and_bytes_conserved();
+}
+
+#[test]
+fn cross_chunk_boundary_edit_refreshes_both_sides_same_frame_without_half_seam() {
+    bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 7,
+        base_height: 16,
+        sea_level: 0,
+        relief: 0.0,
+        caves: false,
+    });
+    let mut vworld = VoxelWorld::new(generator, content.emissive_rules());
+    let mut streamer = VisualStreamer::new(
+        generator,
+        Arc::clone(&content),
+        VisualStreamerConfig {
+            max_lod: 0,
+            ..VisualStreamerConfig::default()
+        },
+    );
+    let mut h = SyncHarness::new(false);
+
+    streamer.update_focus(&vworld, ChunkCoord::new(0, 0, 0), 1);
+    let mut ev = Vec::new();
+    streamer.wait_until_idle(&vworld, &mut ev);
+    for e in ev.drain(..) {
+        h.apply_event(e);
+    }
+    h.drain_pending_packs(None);
+    while !h.sync.pending_install.is_empty() {
+        h.step_ecs();
+    }
+
+    let side_a = LodCoord::l0(ChunkCoord::new(0, 0, 0));
+    let side_b = LodCoord::l0(ChunkCoord::new(1, 0, 0));
+    let before_a = (
+        h.sync.installed[&side_a].slot_id,
+        h.sync.installed[&side_a].triangles,
+    );
+    let before_b = (
+        h.sync.installed[&side_b].slot_id,
+        h.sync.installed[&side_b].triangles,
+    );
+
+    // 在 x=16.0m（chunk 0 与 chunk 1 交界面）球形开挖自然地表，两侧必须在同一次当帧提交中同时可见更新（不调用 step_ecs）。
+    let report = vworld
+        .edit_natural_sphere([16.0, 8.0, 8.0], 1.5, -2000, voxel::NaturalId(0))
+        .unwrap();
+    assert!(report.modified_voxels > 0);
+    assert!(report.dirty_chunks.contains(&side_a.coord));
+    assert!(report.dirty_chunks.contains(&side_b.coord));
+    let lights = streamer.notify_world_edits(&vworld, &report);
+    h.apply_edit_full_immediately(&vworld, &mut streamer, &lights, &report.dirty_chunks, None);
+
+    let after_a = (
+        h.sync.installed[&side_a].slot_id,
+        h.sync.installed[&side_a].triangles,
+    );
+    let after_b = (
+        h.sync.installed[&side_b].slot_id,
+        h.sync.installed[&side_b].triangles,
+    );
+    assert_ne!(after_a.0, before_a.0, "跨界编辑当帧必须刷新 chunk_a 槽位");
+    assert_ne!(after_b.0, before_b.0, "跨界编辑当帧必须刷新 chunk_b 槽位");
+    assert_ne!(after_a.1, before_a.1, "chunk_a 三角数必须反映跨界新坑洞");
+    assert_ne!(after_b.1, before_b.1, "chunk_b 三角数必须反映跨界新坑洞");
+    assert!(h.sync.pending_pack.is_empty());
+    assert!(h.sync.pending_install.is_empty());
+    assert!(h.sync.pending_swaps.is_empty());
+    h.assert_ecs_visible_no_overlap_and_bytes_conserved();
+    streamer.shutdown();
 }
 
 #[test]

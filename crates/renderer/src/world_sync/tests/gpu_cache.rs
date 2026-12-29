@@ -249,7 +249,9 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
     assert_eq!(h.sync.resident_chunk_count(), 4);
     assert_eq!(h.sync.resident_gpu_bytes(), h.live_ecs_bytes());
 
-    // 2. 安装 15 个无弱引用块并一次性全部卸载：零 ECS 实体、无延迟销毁积压，立即 O(1) 交还 Arena 延迟释放队列。
+    // 2. 安装 15 个无弱引用块并一次性全部卸载：立即从驻留统计中扣除且零 ECS 实体残留；
+    //    推进安全延迟帧后 Arena 字节与槽位必须全部安全回收并可被新上传复用，无泄漏、无池膨胀。
+    let survivors_arena_bytes = h.arena().stats_snapshot().total_allocated_bytes();
     for i in 0..15 {
         h.install_fresh(LodCoord::l0(ChunkCoord::new(i, 0, 1)), sample_packed());
     }
@@ -258,6 +260,7 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
         assert_eq!(h.sync.resident_gpu_bytes(), h.live_ecs_bytes());
     }
     assert!(h.sync.pending_install.is_empty());
+    let pools_before_unload = h.arena().stats_snapshot().total_pool_count();
 
     for i in 0..15 {
         h.apply_event(VisualEvent::MeshUnloaded(LodCoord::l0(ChunkCoord::new(
@@ -266,8 +269,31 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
     }
     assert_eq!(h.sync.resident_chunk_count(), 4);
     assert_eq!(h.sync.resident_gpu_bytes(), h.live_ecs_bytes());
+    assert_eq!(h.arena().stats_snapshot().active_slots, 4);
     assert_eq!(h.world.entities().len(), h.baseline_entities);
-    assert_eq!(h.arena().stats_snapshot().vertex.pending_free_count, 15);
+
+    h.arena().with_bridge(|b| {
+        for _ in 0..crate::arena::FREE_RECLAIM_DELAY_FRAMES {
+            b.advance_frame_and_reclaim();
+        }
+    });
+    let reclaimed = h.arena().stats_snapshot();
+    assert_eq!(reclaimed.active_slots, 4);
+    assert_eq!(
+        reclaimed.total_allocated_bytes(),
+        survivors_arena_bytes,
+        "推进安全延迟帧后，卸载块的显存分配必须全部回收"
+    );
+
+    h.install_fresh(LodCoord::l0(ChunkCoord::new(99, 0, 1)), sample_packed());
+    h.step_ecs();
+    assert_eq!(h.sync.resident_chunk_count(), 5);
+    assert_eq!(h.sync.resident_gpu_bytes(), h.live_ecs_bytes());
+    assert_eq!(
+        h.arena().stats_snapshot().total_pool_count(),
+        pools_before_unload,
+        "安全回收后的空闲空间应直接复用于后续上传"
+    );
 }
 
 #[test]

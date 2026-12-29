@@ -134,9 +134,9 @@ fn streaming_app() -> (App, Entity) {
         .insert_resource(crate::arena::SharedTerrainArena::default())
         .insert_resource(CameraState::new(false))
         .insert_resource(ViewConfig {
-            radius_chunks: 2,
-            lod_max: 4,
-            lod_quality: LodQuality::Medium,
+            radius_chunks: 1,
+            lod_max: 1,
+            lod_quality: LodQuality::Low,
         })
         .insert_resource(WorldSyncState::new(false))
         .add_systems(
@@ -152,7 +152,7 @@ fn streaming_app() -> (App, Entity) {
         generator,
         content,
         VisualStreamerConfig {
-            max_lod: 4,
+            max_lod: 1,
             ..VisualStreamerConfig::default()
         },
     );
@@ -263,9 +263,17 @@ fn window_resize_and_render_scale_drive_real_viewport_height() {
     assert_eq!(baseline_view.viewport_height_px, 720.0);
 
     let mut tree = LodTree::default();
-    let initial_diff = tree.update(baseline_view, LodContentBounds::default(), |_, _, _| {
-        RegionClass::MaybeSurface
-    });
+    let tree_view = |v: LodViewParams| LodViewParams {
+        max_lod: 4,
+        quality: LodQuality::Medium,
+        root_radius: 2,
+        ..v
+    };
+    let initial_diff = tree.update(
+        tree_view(baseline_view),
+        LodContentBounds::default(),
+        |_, _, _| RegionClass::MaybeSurface,
+    );
     assert!(!initial_diff.is_empty());
 
     for (w, h, mode, scale) in [
@@ -329,10 +337,11 @@ fn window_resize_and_render_scale_drive_real_viewport_height() {
         assert_eq!(current_view.viewport_height_px, expected_size.1 as f32);
         let content = LodContentBounds::default();
         let classify = |_, _, _| RegionClass::MaybeSurface;
-        let diff = tree.update(current_view, content, classify);
+        let query_view = tree_view(current_view);
+        let diff = tree.update(query_view, content, classify);
         assert!(!diff.is_empty());
         let mut cold = LodTree::default();
-        cold.update(current_view, content, classify);
+        cold.update(query_view, content, classify);
         assert_eq!(tree.desired(), cold.desired());
     }
 }

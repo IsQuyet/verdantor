@@ -588,6 +588,39 @@ impl VisualStreamer {
         }
     }
 
+    /// 仅限单元测试：若有在途后台任务，则按通道事件阻塞等待至少一个回包到达（带安全超时防死锁），
+    /// 随后排空已就绪回包并执行一次不限时 `poll_with_budget`。
+    #[cfg(test)]
+    pub(crate) fn wait_one_done_and_poll(
+        &mut self,
+        world: &VoxelWorld,
+        out_events: &mut Vec<VisualEvent>,
+    ) {
+        if self.has_in_flight_work() {
+            let done = self
+                .done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("等待后台视觉任务回包超时（可能发生死锁）");
+            self.handle_done(world, done);
+            while let Ok(more) = self.done_rx.try_recv() {
+                self.handle_done(world, more);
+            }
+        }
+        self.poll_with_budget(world, Duration::MAX, out_events);
+    }
+
+    /// 仅限单元测试：移除指定 `L0` 块的待构网登记，用于确定性停在“兄弟已就绪、仅缺目标块”的中间态。
+    #[cfg(test)]
+    pub(crate) fn defer_pending_l0_mesh_for_test(&mut self, coord: ChunkCoord) {
+        self.scheduling.remove_pending_mesh(coord);
+    }
+
+    /// 仅限单元测试：返回当前是否仍有在途后台生成或构网任务。
+    #[cfg(test)]
+    pub(crate) fn has_in_flight_work_for_test(&self) -> bool {
+        self.has_in_flight_work()
+    }
+
     pub(super) fn refresh_coarsening_priorities(&mut self) {
         let mut best_act: FastHashMap<TransitionAction, u8> = FastHashMap::default();
         let mut buckets: [Vec<TransitionAction>; voxel::LOD_LEVEL_COUNT] = Default::default();

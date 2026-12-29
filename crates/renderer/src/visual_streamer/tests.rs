@@ -192,3 +192,76 @@ fn notify_world_edits_does_not_drain_unrelated_light_backlog() {
     );
     streamer.shutdown();
 }
+
+#[test]
+fn stale_l0_mesh_done_after_newer_edit_is_discarded_without_overwriting() {
+    let (generator, content, mut world) = setup_flat_world();
+    let brick = core_brick(&content);
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 0,
+            ..Default::default()
+        },
+    );
+    let view = LodViewParams::from_focus(
+        ChunkCoord::new(0, 0, 0),
+        0,
+        crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        0,
+        LodQuality::Medium,
+    );
+    streamer.reconcile_view_inner(&world, view, true, false);
+
+    let coord = ChunkCoord::new(0, 0, 0);
+    let stale_rev = world.surface_input_rev(coord);
+    let stale_key = DeliveryKey::L0Full {
+        input_rev: stale_rev,
+    };
+    let stale_ticket = streamer.scheduling.alloc_ticket();
+    streamer.scheduling.insert_in_flight_mesh(
+        coord,
+        scheduling::InFlightL0Mesh {
+            ticket: stale_ticket,
+            key: stale_key,
+        },
+    );
+
+    // 权威世界发生新编辑导致 surface_input_rev 递增，随后旧构网回包迟到。
+    let _ = world.edit_block([4, 16, 4], brick).expect("newer edit");
+    assert_ne!(world.surface_input_rev(coord), stale_rev);
+
+    let stale_geom = Arc::new(SurfaceGeometry {
+        vertices: vec![mesher::SurfaceVertex {
+            position: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            materials: [
+                voxel::NaturalId(1),
+                voxel::NaturalId(0),
+                voxel::NaturalId(0),
+                voxel::NaturalId(0),
+            ],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        }],
+        indices: vec![0, 0, 0],
+        enclosed_underground: false,
+    });
+    streamer.handle_done(
+        &world,
+        WorkerDone::Mesh {
+            coord,
+            ticket: stale_ticket,
+            key: stale_key,
+            geometry: Some(stale_geom),
+        },
+    );
+
+    assert!(
+        !streamer.is_delivered(LodCoord::l0(coord))
+            && !streamer.delivery.staged_contains(LodCoord::l0(coord)),
+        "过期 input_rev 的迟到构网结果不得进入已交付或暂存队列"
+    );
+    streamer.shutdown();
+}
