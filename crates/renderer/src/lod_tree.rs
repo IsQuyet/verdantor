@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::HashSet;
 
 use mesher::{TransitionFace, TransitionFaceMask, TransitionSpec};
 use serde::{Deserialize, Serialize};
@@ -328,8 +328,10 @@ impl std::hash::Hasher for FastHasher {
     }
 }
 
-pub(crate) type FastHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FastHasher>>;
-pub(crate) type FastHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+pub(crate) type FastHashSet<T> =
+    std::collections::HashSet<T, std::hash::BuildHasherDefault<FastHasher>>;
+pub(crate) type FastHashMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 
 struct EvalContext<F> {
     camera_pos: [f32; 3],

@@ -1,9 +1,8 @@
 //! 光照调度子系统：独占管理 `LightWorld`、待求解光照脏块、待发送卸载与稀疏脏块天光列遮挡缓存。
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::sync::Arc;
+
+use bevy::platform::collections::{HashMap, HashSet};
 
 use content::ContentRegistry;
 use voxel::{ChunkCoord, ChunkData, RegionState};
@@ -21,12 +20,91 @@ pub(super) struct SkyOcclusionContext<'a> {
     pub(super) supply: &'a HashMap<ChunkCoord, Arc<ChunkData>>,
 }
 
+/// 最小距离优先堆条目（`dist2` 越小优先级越高）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DistanceEntry {
+    dist2: i128,
+    coord: ChunkCoord,
+}
+
+impl Ord for DistanceEntry {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.dist2.cmp(&self.dist2)
+    }
+}
+
+impl PartialOrd for DistanceEntry {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn dist_sift_down(heap: &mut [DistanceEntry], mut idx: usize) {
+    let len = heap.len();
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let best = if right < len && heap[right] > heap[left] {
+            right
+        } else {
+            left
+        };
+        if heap[best] > heap[idx] {
+            heap.swap(idx, best);
+            idx = best;
+        } else {
+            break;
+        }
+    }
+}
+
+fn dist_heap_push(heap: &mut Vec<DistanceEntry>, entry: DistanceEntry) {
+    let mut idx = heap.len();
+    heap.push(entry);
+    while idx > 0 {
+        let parent = (idx - 1) >> 1;
+        if heap[idx] > heap[parent] {
+            heap.swap(idx, parent);
+            idx = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+fn dist_heap_pop(heap: &mut Vec<DistanceEntry>) -> Option<DistanceEntry> {
+    if heap.is_empty() {
+        return None;
+    }
+    let root = heap.swap_remove(0);
+    if !heap.is_empty() {
+        dist_sift_down(heap, 0);
+    }
+    Some(root)
+}
+
+fn dist_heapify(heap: &mut [DistanceEntry]) {
+    if heap.len() > 1 {
+        for i in (0..heap.len() / 2).rev() {
+            dist_sift_down(heap, i);
+        }
+    }
+}
+
 /// 光照调度器（内部状态字段严格私有）。
 pub(super) struct LightingScheduler {
     light: LightWorld,
-    pending_light_dirty: Vec<ChunkCoord>,
+    pending_light_dirty_set: HashSet<ChunkCoord>,
+    pending_light_dirty_heap: Vec<DistanceEntry>,
+    pending_light_dirty_focus: Option<ChunkCoord>,
+    pending_light_dirty_heap_dirty: bool,
     pending_summary_extract: HashMap<ChunkCoord, Arc<ChunkData>>,
-    pending_summary_order: Vec<ChunkCoord>,
+    pending_summary_heap: Vec<DistanceEntry>,
     pending_summary_order_focus: Option<ChunkCoord>,
     pending_summary_order_dirty: bool,
     pending_light_unloads: HashSet<ChunkCoord>,
@@ -37,9 +115,12 @@ impl LightingScheduler {
     pub(super) fn new() -> Self {
         Self {
             light: LightWorld::new(),
-            pending_light_dirty: Vec::new(),
+            pending_light_dirty_set: HashSet::new(),
+            pending_light_dirty_heap: Vec::new(),
+            pending_light_dirty_focus: None,
+            pending_light_dirty_heap_dirty: false,
             pending_summary_extract: HashMap::new(),
-            pending_summary_order: Vec::new(),
+            pending_summary_heap: Vec::new(),
             pending_summary_order_focus: None,
             pending_summary_order_dirty: false,
             pending_light_unloads: HashSet::new(),
@@ -48,9 +129,12 @@ impl LightingScheduler {
     }
 
     pub(super) fn clear_pending_and_sky_cache(&mut self) {
-        self.pending_light_dirty.clear();
+        self.pending_light_dirty_set.clear();
+        self.pending_light_dirty_heap.clear();
+        self.pending_light_dirty_focus = None;
+        self.pending_light_dirty_heap_dirty = false;
         self.pending_summary_extract.clear();
-        self.pending_summary_order.clear();
+        self.pending_summary_heap.clear();
         self.pending_summary_order_focus = None;
         self.pending_summary_order_dirty = false;
         self.pending_light_unloads.clear();
@@ -78,10 +162,37 @@ impl LightingScheduler {
         self.pending_light_unloads.remove(&coord);
     }
 
+    #[inline]
+    fn push_pending_dirty(&mut self, coord: ChunkCoord) {
+        if !self.pending_light_dirty_set.insert(coord) {
+            return;
+        }
+        if let Some(focus) = self.pending_light_dirty_focus
+            && !self.pending_light_dirty_heap_dirty
+        {
+            dist_heap_push(
+                &mut self.pending_light_dirty_heap,
+                DistanceEntry {
+                    dist2: distance_sq(focus, coord),
+                    coord,
+                },
+            );
+        } else {
+            self.pending_light_dirty_heap
+                .push(DistanceEntry { dist2: 0, coord });
+            self.pending_light_dirty_heap_dirty = true;
+        }
+    }
+
     /// 仅更新光照摘要并返回光场/不透明摘要是否发生变化，不触动全局 `pending_light_dirty`。
     #[inline]
     pub(super) fn upsert_summary(&mut self, coord: ChunkCoord, summary: ChunkLightSummary) -> bool {
-        self.pending_summary_extract.remove(&coord);
+        if self.pending_summary_extract.remove(&coord).is_some()
+            && self.pending_summary_extract.is_empty()
+        {
+            self.pending_summary_heap.clear();
+            self.pending_summary_order_dirty = false;
+        }
         self.light.upsert_summary(coord, summary)
     }
 
@@ -92,7 +203,7 @@ impl LightingScheduler {
         summary: ChunkLightSummary,
     ) {
         if self.upsert_summary(coord, summary) {
-            self.pending_light_dirty.push(coord);
+            self.push_pending_dirty(coord);
         }
     }
 
@@ -107,9 +218,22 @@ impl LightingScheduler {
         if data.uniform_value().is_some() {
             let summary = ChunkLightSummary::extract(&data, content);
             self.upsert_summary_and_mark_dirty(coord, summary);
-        } else {
-            self.pending_summary_extract.insert(coord, data);
-            self.pending_summary_order_dirty = true;
+        } else if self.pending_summary_extract.insert(coord, data).is_none() {
+            if let Some(focus) = self.pending_summary_order_focus
+                && !self.pending_summary_order_dirty
+            {
+                dist_heap_push(
+                    &mut self.pending_summary_heap,
+                    DistanceEntry {
+                        dist2: distance_sq(focus, coord),
+                        coord,
+                    },
+                );
+            } else {
+                self.pending_summary_heap
+                    .push(DistanceEntry { dist2: 0, coord });
+                self.pending_summary_order_dirty = true;
+            }
         }
     }
 
@@ -129,18 +253,31 @@ impl LightingScheduler {
     }
 
     pub(super) fn remove_chunk(&mut self, coord: ChunkCoord) {
-        self.pending_summary_extract.remove(&coord);
+        if self.pending_summary_extract.remove(&coord).is_some()
+            && self.pending_summary_extract.is_empty()
+        {
+            self.pending_summary_heap.clear();
+            self.pending_summary_order_dirty = false;
+        }
         let light_dirty = self.light.remove_chunk(coord);
-        self.pending_light_dirty.extend(light_dirty);
+        for c in light_dirty {
+            self.push_pending_dirty(c);
+        }
         self.pending_light_unloads.insert(coord);
     }
 
     /// 仅剔除已被本次编辑同步求解的特定种子，保留其余无关积压项原样不变。
     pub(super) fn remove_pending_dirty_set(&mut self, solved: &HashSet<ChunkCoord>) {
-        if solved.is_empty() || self.pending_light_dirty.is_empty() {
+        if solved.is_empty() || self.pending_light_dirty_set.is_empty() {
             return;
         }
-        self.pending_light_dirty.retain(|c| !solved.contains(c));
+        for c in solved {
+            self.pending_light_dirty_set.remove(c);
+        }
+        if self.pending_light_dirty_set.is_empty() {
+            self.pending_light_dirty_heap.clear();
+            self.pending_light_dirty_heap_dirty = false;
+        }
     }
 
     #[inline]
@@ -160,7 +297,7 @@ impl LightingScheduler {
 
     #[inline]
     pub(super) fn is_idle(&self) -> bool {
-        self.pending_light_dirty.is_empty()
+        self.pending_light_dirty_set.is_empty()
             && self.pending_summary_extract.is_empty()
             && self.pending_light_unloads.is_empty()
             && !self.light.has_unpushed_tiles()
@@ -169,7 +306,7 @@ impl LightingScheduler {
     #[inline]
     pub(super) fn idle_progress_counts(&self) -> (usize, usize, bool) {
         (
-            self.pending_light_dirty.len() + self.pending_summary_extract.len(),
+            self.pending_light_dirty_set.len() + self.pending_summary_extract.len(),
             self.pending_light_unloads.len(),
             self.light.has_unpushed_tiles(),
         )
@@ -328,7 +465,7 @@ impl LightingScheduler {
 
     #[inline]
     pub(super) fn pending_dirty_is_empty(&self) -> bool {
-        self.pending_light_dirty.is_empty()
+        self.pending_light_dirty_set.is_empty()
     }
 
     #[inline]
@@ -340,7 +477,7 @@ impl LightingScheduler {
         &mut self,
         is_chunk_resident: impl Fn(ChunkCoord) -> bool,
     ) -> Vec<(ChunkCoord, Arc<ChunkData>)> {
-        self.pending_summary_order.clear();
+        self.pending_summary_heap.clear();
         self.pending_summary_order_dirty = false;
         self.pending_summary_extract
             .drain()
@@ -354,30 +491,45 @@ impl LightingScheduler {
         is_chunk_resident: impl Fn(ChunkCoord) -> bool,
     ) -> Option<(ChunkCoord, Arc<ChunkData>)> {
         if self.pending_summary_extract.is_empty() {
-            self.pending_summary_order.clear();
+            self.pending_summary_heap.clear();
             self.pending_summary_order_dirty = false;
             return None;
         }
-        if self.pending_summary_order_dirty || self.pending_summary_order_focus != Some(focus_chunk)
+        if self.pending_summary_order_dirty
+            || self.pending_summary_order_focus != Some(focus_chunk)
+            || self.pending_summary_heap.len()
+                > self.pending_summary_extract.len().saturating_mul(2) + 64
         {
             self.pending_summary_extract
                 .retain(|c, _| is_chunk_resident(*c));
-            self.pending_summary_order.clear();
-            self.pending_summary_order
-                .extend(self.pending_summary_extract.keys().copied());
-            self.pending_summary_order
-                .sort_unstable_by_key(|&c| std::cmp::Reverse(distance_sq(focus_chunk, c)));
+            self.pending_summary_heap.clear();
+            self.pending_summary_heap
+                .extend(
+                    self.pending_summary_extract
+                        .keys()
+                        .copied()
+                        .map(|coord| DistanceEntry {
+                            dist2: distance_sq(focus_chunk, coord),
+                            coord,
+                        }),
+                );
+            dist_heapify(&mut self.pending_summary_heap);
             self.pending_summary_order_focus = Some(focus_chunk);
             self.pending_summary_order_dirty = false;
         }
-        while let Some(coord) = self.pending_summary_order.pop() {
-            if let Some(data) = self.pending_summary_extract.remove(&coord)
-                && is_chunk_resident(coord)
+        while let Some(entry) = dist_heap_pop(&mut self.pending_summary_heap) {
+            if let Some(data) = self.pending_summary_extract.remove(&entry.coord)
+                && is_chunk_resident(entry.coord)
             {
-                return Some((coord, data));
+                if self.pending_summary_extract.is_empty() {
+                    self.pending_summary_heap.clear();
+                    self.pending_summary_order_dirty = false;
+                }
+                return Some((entry.coord, data));
             }
         }
         self.pending_summary_extract.clear();
+        self.pending_summary_order_dirty = false;
         None
     }
 
@@ -400,6 +552,10 @@ impl LightingScheduler {
                 out.push((c, data));
             }
         }
+        if self.pending_summary_extract.is_empty() {
+            self.pending_summary_heap.clear();
+            self.pending_summary_order_dirty = false;
+        }
         out
     }
 
@@ -408,7 +564,12 @@ impl LightingScheduler {
         &mut self,
         coord: ChunkCoord,
     ) -> Option<Arc<ChunkData>> {
-        self.pending_summary_extract.remove(&coord)
+        let res = self.pending_summary_extract.remove(&coord);
+        if res.is_some() && self.pending_summary_extract.is_empty() {
+            self.pending_summary_heap.clear();
+            self.pending_summary_order_dirty = false;
+        }
+        res
     }
 
     pub(super) fn drain_unpushed_tile_events(&mut self, events: &mut Vec<VisualEvent>) {
@@ -425,8 +586,15 @@ impl LightingScheduler {
         &mut self,
         is_chunk_resident: impl Fn(ChunkCoord) -> bool,
     ) -> Vec<ChunkCoord> {
-        let mut seeds = std::mem::take(&mut self.pending_light_dirty);
-        seeds.retain(|c| is_chunk_resident(*c) || self.light.has_column_below(*c));
+        self.pending_light_dirty_heap.clear();
+        self.pending_light_dirty_heap_dirty = false;
+        let light = &self.light;
+        let mut seeds = Vec::with_capacity(self.pending_light_dirty_set.len());
+        for coord in self.pending_light_dirty_set.drain() {
+            if is_chunk_resident(coord) || light.has_column_below(coord) {
+                seeds.push(coord);
+            }
+        }
         seeds
     }
 
@@ -435,15 +603,38 @@ impl LightingScheduler {
         focus_chunk: ChunkCoord,
         is_chunk_resident: impl Fn(ChunkCoord) -> bool,
     ) -> bool {
-        let mut seen = HashSet::with_capacity(self.pending_light_dirty.len());
-        self.pending_light_dirty.retain(|c| {
-            (is_chunk_resident(*c) || self.light.has_column_below(*c)) && seen.insert(*c)
-        });
-        if self.pending_light_dirty.is_empty() {
+        if self.pending_light_dirty_set.is_empty() {
+            self.pending_light_dirty_heap.clear();
+            self.pending_light_dirty_heap_dirty = false;
             return false;
         }
-        self.pending_light_dirty
-            .sort_unstable_by_key(|&c| std::cmp::Reverse(distance_sq(focus_chunk, c)));
+        if self.pending_light_dirty_heap_dirty
+            || self.pending_light_dirty_focus != Some(focus_chunk)
+            || self.pending_light_dirty_heap.len()
+                > self.pending_light_dirty_set.len().saturating_mul(2) + 64
+        {
+            self.pending_light_dirty_heap.clear();
+            let light = &self.light;
+            let heap = &mut self.pending_light_dirty_heap;
+            self.pending_light_dirty_set.retain(|&c| {
+                if is_chunk_resident(c) || light.has_column_below(c) {
+                    heap.push(DistanceEntry {
+                        dist2: distance_sq(focus_chunk, c),
+                        coord: c,
+                    });
+                    true
+                } else {
+                    false
+                }
+            });
+            if self.pending_light_dirty_heap.is_empty() {
+                self.pending_light_dirty_heap_dirty = false;
+                return false;
+            }
+            dist_heapify(&mut self.pending_light_dirty_heap);
+            self.pending_light_dirty_focus = Some(focus_chunk);
+            self.pending_light_dirty_heap_dirty = false;
+        }
         true
     }
 
@@ -453,12 +644,20 @@ impl LightingScheduler {
         is_chunk_resident: impl Fn(ChunkCoord) -> bool,
     ) {
         while batch.len() < LIGHT_MICRO_BATCH_SEEDS {
-            let Some(coord) = self.pending_light_dirty.pop() else {
+            let Some(entry) = dist_heap_pop(&mut self.pending_light_dirty_heap) else {
                 break;
             };
+            let coord = entry.coord;
+            if !self.pending_light_dirty_set.remove(&coord) {
+                continue;
+            }
             if is_chunk_resident(coord) || self.light.has_column_below(coord) {
                 batch.push(coord);
             }
+        }
+        if self.pending_light_dirty_set.is_empty() {
+            self.pending_light_dirty_heap.clear();
+            self.pending_light_dirty_heap_dirty = false;
         }
     }
 }

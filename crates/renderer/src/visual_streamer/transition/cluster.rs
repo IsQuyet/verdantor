@@ -1,6 +1,8 @@
 //! 原子换挡簇释放状态机与闭环依赖收集。
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
+
+use bevy::platform::collections::HashSet;
 
 use mesher::TransitionSpec;
 use voxel::LodCoord;

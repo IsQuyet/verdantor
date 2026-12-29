@@ -321,7 +321,7 @@ impl WorldSyncState {
         self.last_focus = Some(focus);
         self.last_view = Some(view);
         self.last_view_sync_at = Some(now);
-        streamer.update_view(world, view);
+        streamer.update_view_for_poll(world, view);
     }
 
     /// 统一消费单条 `VisualStreamer` 流式事件（常规流式同步与编辑当帧加急通道共用同一套底层分发）。

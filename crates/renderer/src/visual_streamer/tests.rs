@@ -291,3 +291,132 @@ fn stale_l0_mesh_done_after_newer_edit_is_discarded_without_overwriting() {
     );
     streamer.shutdown();
 }
+
+#[test]
+fn lighting_scheduler_dedups_dirty_chunks_and_pops_nearest_to_focus() {
+    let content = ContentRegistry::builtin_core_arc();
+    let air_summary = ChunkLightSummary::extract(&ChunkData::uniform(VoxelSample::AIR), &content);
+    let solid_summary = ChunkLightSummary::extract(
+        &ChunkData::uniform(VoxelSample {
+            block: core_brick(&content),
+            ..VoxelSample::AIR
+        }),
+        &content,
+    );
+
+    let mut sched = lighting_state::LightingScheduler::new();
+    let c0 = ChunkCoord::new(0, 0, 0);
+    let c1 = ChunkCoord::new(1, 0, 0);
+    let c2 = ChunkCoord::new(3, 0, 0);
+    let c3 = ChunkCoord::new(5, 0, 0);
+    let c4 = ChunkCoord::new(8, 0, 0);
+    let c_mid = ChunkCoord::new(2, 0, 0);
+
+    // 交替写入摘要使同一区块坐标多次触发脏标入队，验证去重集合阻止重复弹出。
+    sched.upsert_summary_and_mark_dirty(c4, air_summary.clone());
+    sched.upsert_summary_and_mark_dirty(c1, air_summary.clone());
+    sched.upsert_summary_and_mark_dirty(c3, air_summary.clone());
+    sched.upsert_summary_and_mark_dirty(c1, solid_summary.clone());
+    sched.upsert_summary_and_mark_dirty(c0, air_summary.clone());
+    sched.upsert_summary_and_mark_dirty(c2, air_summary.clone());
+    sched.upsert_summary_and_mark_dirty(c4, solid_summary);
+
+    let focus_a = ChunkCoord::new(0, 0, 0);
+    assert!(sched.prepare_interactive_dirty(focus_a, |_| true));
+    let mut batch = Vec::new();
+    sched.pop_interactive_batch(&mut batch, |_| true);
+    assert_eq!(batch, vec![c0, c1], "首微批应去重并按距 focus_a 最近弹出");
+
+    // 焦点未变时插入新的更近脏块，无需全表重排仍应优先弹出更近块。
+    sched.upsert_summary_and_mark_dirty(c_mid, air_summary);
+    assert!(sched.prepare_interactive_dirty(focus_a, |_| true));
+    batch.clear();
+    sched.pop_interactive_batch(&mut batch, |_| true);
+    assert_eq!(batch, vec![c_mid, c2], "同焦点新入队脏块应立即参与最近优先");
+
+    // 焦点移动后，应按新焦点距离重排并优先弹出 c4 再弹出 c3。
+    let focus_b = ChunkCoord::new(8, 0, 0);
+    assert!(sched.prepare_interactive_dirty(focus_b, |_| true));
+    batch.clear();
+    sched.pop_interactive_batch(&mut batch, |_| true);
+    assert_eq!(batch, vec![c4, c3], "焦点变更后应按新焦点由近到远弹出");
+    assert!(sched.pending_dirty_is_empty());
+}
+
+#[test]
+fn update_view_for_poll_plus_poll_matches_update_view() {
+    let (generator, content, world) = setup_flat_world();
+    let cfg = VisualStreamerConfig {
+        max_lod: 2,
+        ..Default::default()
+    };
+    let mut direct = VisualStreamer::new(generator, Arc::clone(&content), cfg);
+    let mut deferred = VisualStreamer::new(generator, content, cfg);
+
+    let view1 = LodViewParams::from_focus(
+        ChunkCoord::new(0, 0, 0),
+        2,
+        crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        2,
+        LodQuality::Medium,
+    );
+
+    let mut events_direct = Vec::new();
+    direct.update_view(&world, view1);
+    direct.poll_with_budget(&world, Duration::MAX, &mut events_direct);
+    direct.wait_until_idle(&world, &mut events_direct);
+
+    let mut events_deferred = Vec::new();
+    deferred.update_view_for_poll(&world, view1);
+    let pre_poll_stats = deferred.stats();
+    assert_eq!(
+        (pre_poll_stats.in_flight_gen, pre_poll_stats.in_flight_mesh),
+        (0, 0),
+        "update_view_for_poll 不应在 poll 前提前派发后台任务"
+    );
+    deferred.poll_with_budget(&world, Duration::MAX, &mut events_deferred);
+    deferred.wait_until_idle(&world, &mut events_deferred);
+
+    assert_eq!(
+        direct.scheduling.lod_tree().desired(),
+        deferred.scheduling.lod_tree().desired()
+    );
+    assert_eq!(
+        direct.spatial_demand_counts(&world),
+        deferred.spatial_demand_counts(&world)
+    );
+    assert_eq!(direct.stats().lod_chunks, deferred.stats().lod_chunks);
+    assert_eq!(
+        collect_installed_lods(&events_direct),
+        collect_installed_lods(&events_deferred)
+    );
+
+    // 移动视图切面后再次验证等价性。
+    let view2 = LodViewParams {
+        camera_pos: [48.0, 20.0, 32.0],
+        ..view1
+    };
+    events_direct.clear();
+    events_deferred.clear();
+    direct.update_view(&world, view2);
+    direct.poll_with_budget(&world, Duration::MAX, &mut events_direct);
+    direct.wait_until_idle(&world, &mut events_direct);
+
+    deferred.update_view_for_poll(&world, view2);
+    deferred.poll_with_budget(&world, Duration::MAX, &mut events_deferred);
+    deferred.wait_until_idle(&world, &mut events_deferred);
+
+    assert_eq!(
+        direct.scheduling.lod_tree().desired(),
+        deferred.scheduling.lod_tree().desired()
+    );
+    assert_eq!(
+        direct.spatial_demand_counts(&world),
+        deferred.spatial_demand_counts(&world)
+    );
+    assert_eq!(direct.stats().lod_chunks, deferred.stats().lod_chunks);
+
+    direct.shutdown();
+    deferred.shutdown();
+}

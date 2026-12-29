@@ -1,9 +1,8 @@
 //! 视觉交付与原子换挡子系统：独占管理 `delivered`、`staged_meshes`、`stale_*`、粗化优先级与增量过渡脏索引。
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::sync::Arc;
+
+use bevy::platform::collections::{HashMap, HashSet};
 
 use mesher::TransitionSpec;
 use voxel::{ChunkCoord, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};

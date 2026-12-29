@@ -132,7 +132,7 @@ impl VisualStreamer {
         let lod_tree = self.scheduling.lod_tree();
         let max_lod = self.config.max_lod;
         let stale_keys = self.delivery.stale_keys();
-        let eligible: std::collections::HashSet<LodCoord> = stale_keys
+        let eligible: bevy::platform::collections::HashSet<LodCoord> = stale_keys
             .into_iter()
             .filter(|&stale| {
                 stale.level > 0

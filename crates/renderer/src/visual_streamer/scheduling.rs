@@ -1,10 +1,8 @@
 //! 视图与后台任务调度子系统：独占管理视图参数、`LodTree`、区域分类缓存、生成/构网队列、在途凭证与网格 LRU 缓存。
 
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{cell::RefCell, sync::Arc};
+
+use bevy::platform::collections::{HashMap, HashSet};
 
 use mesher::TransitionSpec;
 use voxel::{ChunkCoord, LodCoord, RegionClass};
@@ -38,7 +36,7 @@ pub(super) struct InFlightLodMesh {
     pub(super) is_coarsening: bool,
 }
 
-const NODE_CLASS_CACHE_HALF_CAP: usize = 32_768;
+const NODE_CLASS_CACHE_HALF_CAP: usize = 65_536;
 
 #[derive(Default)]
 struct NodeClassCache {
@@ -311,6 +309,7 @@ pub(super) struct ViewScheduler {
     in_flight_gen: HashMap<ChunkCoord, u64>,
     needs_mesh: HashSet<ChunkCoord>,
     ready_mesh: HashSet<ChunkCoord>,
+    ready_mesh_scratch: Vec<(i128, ChunkCoord)>,
     in_flight_mesh: HashMap<ChunkCoord, InFlightL0Mesh>,
     pending_lod: PendingLodQueue,
     pending_lod_sorted_focus: Option<ChunkCoord>,
@@ -334,6 +333,7 @@ impl ViewScheduler {
             in_flight_gen: HashMap::new(),
             needs_mesh: HashSet::new(),
             ready_mesh: HashSet::new(),
+            ready_mesh_scratch: Vec::new(),
             in_flight_mesh: HashMap::new(),
             pending_lod: PendingLodQueue::default(),
             pending_lod_sorted_focus: None,
@@ -354,6 +354,7 @@ impl ViewScheduler {
         self.in_flight_gen.clear();
         self.needs_mesh.clear();
         self.ready_mesh.clear();
+        self.ready_mesh_scratch.clear();
         self.in_flight_mesh.clear();
         self.pending_lod.clear();
         self.pending_lod_sorted_focus = None;
@@ -560,6 +561,11 @@ impl ViewScheduler {
     }
 
     #[inline]
+    pub(super) fn needs_mesh_is_empty(&self) -> bool {
+        self.needs_mesh.is_empty()
+    }
+
+    #[inline]
     pub(super) fn ready_mesh_is_empty(&self) -> bool {
         self.ready_mesh.is_empty()
     }
@@ -571,15 +577,26 @@ impl ViewScheduler {
             || self.in_flight_mesh.contains_key(&coord)
     }
 
-    pub(super) fn collect_sorted_ready_mesh(&self, center: ChunkCoord) -> Vec<ChunkCoord> {
-        let mut ready: Vec<(i128, ChunkCoord)> = self
-            .ready_mesh
-            .iter()
-            .copied()
-            .map(|coord| (distance_sq(center, coord), coord))
-            .collect();
+    pub(super) fn take_sorted_ready_mesh_scratch(
+        &mut self,
+        center: ChunkCoord,
+    ) -> Vec<(i128, ChunkCoord)> {
+        let mut ready = std::mem::take(&mut self.ready_mesh_scratch);
+        ready.clear();
+        ready.extend(
+            self.ready_mesh
+                .iter()
+                .copied()
+                .map(|coord| (distance_sq(center, coord), coord)),
+        );
         ready.sort_unstable_by_key(|&(dist2, _)| dist2);
-        ready.into_iter().map(|(_, coord)| coord).collect()
+        ready
+    }
+
+    #[inline]
+    pub(super) fn restore_ready_mesh_scratch(&mut self, mut scratch: Vec<(i128, ChunkCoord)>) {
+        scratch.clear();
+        self.ready_mesh_scratch = scratch;
     }
 
     #[inline]

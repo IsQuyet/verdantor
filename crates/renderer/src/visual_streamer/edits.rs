@@ -1,7 +1,9 @@
 //! 权威世界编辑增量通知消费：仅刷新本次受影响区块的光照（不抽空全局积压队列），
 //! 并将 `report.dirty_chunks` 中属于当前视觉 L0 目标的全部区块统一同步刷新入待交付批次。
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
+
+use bevy::platform::collections::HashSet;
 
 use rayon::prelude::*;
 use voxel::{ChunkCoord, ChunkData, LodCoord};

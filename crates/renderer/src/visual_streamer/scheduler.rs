@@ -4,10 +4,9 @@ mod dispatch;
 mod l0_residency;
 mod view;
 
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+
+use bevy::platform::collections::HashMap;
 
 use rayon::prelude::*;
 use voxel::{ChunkCoord, LodCoord};
@@ -501,6 +500,7 @@ impl VisualStreamer {
             return;
         }
         let mut batch = Vec::with_capacity(LIGHT_MICRO_BATCH_SEEDS);
+        let mut relit_any = false;
         loop {
             batch.clear();
             let residency = &self.residency;
@@ -509,6 +509,7 @@ impl VisualStreamer {
             if batch.is_empty() {
                 break;
             }
+            relit_any = true;
             let changed = self.relight_dirty_chunks(world, &batch);
             for tile in self.lighting.collect_tile_updates(&batch, &changed) {
                 events.push(VisualEvent::LightUpdated(tile));
@@ -516,6 +517,9 @@ impl VisualStreamer {
             if self.lighting.pending_dirty_is_empty() || start.elapsed() >= max_dur {
                 break;
             }
+        }
+        if !relit_any {
+            self.lighting.drain_unpushed_tile_events(events);
         }
     }
 

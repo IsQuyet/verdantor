@@ -281,10 +281,15 @@ impl VisualStreamer {
         let visual_l0_budget = visual_mesh_slots.saturating_sub(lod_reserve);
         let mut spawned_visual_l0 = 0_usize;
         if !self.scheduling.ready_mesh_is_empty() && visual_l0_budget > 0 {
-            let ready = self.scheduling.collect_sorted_ready_mesh(center);
+            let ready = self.scheduling.take_sorted_ready_mesh_scratch(center);
             let mut short_circuited = 0_usize;
             let mut requeued_gen_for_mesh = false;
-            for coord in ready {
+            for &(_, coord) in &ready {
+                if spawned_visual_l0 >= visual_l0_budget
+                    && short_circuited >= MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH
+                {
+                    break;
+                }
                 let lod = LodCoord::l0(coord);
                 if !self.scheduling.lod_tree().contains_l0(coord) {
                     self.cancel_l0_mesh(coord);
@@ -304,13 +309,11 @@ impl VisualStreamer {
                     continue;
                 }
 
-                if !self.is_ready_to_mesh(world, coord) {
+                let Some(slots) = self.try_collect_l0_neighborhood_ready(world, coord) else {
                     self.scheduling.mark_mesh_needs(coord);
                     requeued_gen_for_mesh |= self.ensure_closure_gen_queued(world, coord);
                     continue;
-                }
-
-                let slots = self.collect_l0_neighborhood_ready(world, coord);
+                };
                 if is_guaranteed_empty_l0(&slots) {
                     if short_circuited < MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH {
                         self.cancel_l0_mesh(coord);
@@ -352,6 +355,7 @@ impl VisualStreamer {
                 });
                 spawned_visual_l0 += 1;
             }
+            self.scheduling.restore_ready_mesh_scratch(ready);
             if requeued_gen_for_mesh {
                 self.sort_pending_gen();
             }

@@ -1,6 +1,8 @@
 //! 视图切面协调与增量队列重对账。
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
+
+use bevy::platform::collections::HashSet;
 
 use voxel::{ChunkCoord, LodCoord, MAX_LOD_LEVEL};
 use world::VoxelWorld;
@@ -51,13 +53,27 @@ impl VisualStreamer {
     }
 
     /// 使用完整相机视图参数更新自顶向下八叉树 SSE Cut 并调度异步加载与原子替换。
-    pub fn update_view(&mut self, world: &VoxelWorld, mut view: LodViewParams) {
+    pub fn update_view(&mut self, world: &VoxelWorld, view: LodViewParams) {
+        self.update_view_inner(world, view, true);
+    }
+
+    /// 使用完整相机视图参数更新自顶向下八叉树 SSE Cut，延后至同帧紧随其后的 `poll_with_budget` 统一派发一次。
+    pub fn update_view_for_poll(&mut self, world: &VoxelWorld, view: LodViewParams) {
+        self.update_view_inner(world, view, false);
+    }
+
+    fn update_view_inner(
+        &mut self,
+        world: &VoxelWorld,
+        mut view: LodViewParams,
+        dispatch_async: bool,
+    ) {
         let clamped_lod = view.max_lod.min(MAX_LOD_LEVEL);
         let lod_changed = self.config.max_lod != clamped_lod;
         self.config.max_lod = clamped_lod;
         self.scheduling.set_lod_quality(view.quality);
         view.max_lod = clamped_lod;
-        self.reconcile_view(world, view, lod_changed);
+        self.reconcile_view_inner(world, view, lod_changed, dispatch_async);
     }
 
     pub(in crate::visual_streamer) fn reconcile_view(
@@ -570,14 +586,6 @@ impl VisualStreamer {
         if !self.scheduling.pending_gen_is_empty() {
             self.sort_pending_gen();
         }
-        if !dispatch_async
-            && !self.scheduling.pending_lod_is_empty()
-            && (self.delivery.coarsening_priorities_dirty()
-                || self.scheduling.pending_lod_needs_reclassify(focus_chunk))
-        {
-            self.reclassify_and_sort_pending_lod(focus_chunk);
-        }
-
         if dispatch_async {
             self.dispatch_pending(world);
         }

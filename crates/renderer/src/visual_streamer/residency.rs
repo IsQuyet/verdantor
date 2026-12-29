@@ -2,10 +2,9 @@
 //!
 //! 不持有 `VdbVolume`、写盘脏集或任何持久化存储；权威数据仅从 `&world::VoxelWorld` 只读读取。
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::sync::Arc;
+
+use bevy::platform::collections::{HashMap, HashSet};
 
 use voxel::{CHUNK_VOLUME, ChunkCoord, ChunkData, LodCoord, VoxelSample};
 use world::VoxelWorld;

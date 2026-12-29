@@ -36,8 +36,8 @@ impl CoarseMeshJob {
     /// 基于 `&VoxelWorld` 的只读脏块索引与视觉本地缓存构建后台叠加任务；无活跃脏块时返回 `None`（零堆分配）。
     pub(super) fn prepare(
         world: &VoxelWorld,
-        visual_chunks: &std::collections::HashMap<ChunkCoord, Arc<ChunkData>>,
-        supply_chunks: &std::collections::HashMap<ChunkCoord, Arc<ChunkData>>,
+        visual_chunks: &bevy::platform::collections::HashMap<ChunkCoord, Arc<ChunkData>>,
+        supply_chunks: &bevy::platform::collections::HashMap<ChunkCoord, Arc<ChunkData>>,
         coord: LodCoord,
     ) -> Option<Self> {
         let dirty = world.lod_overlay().dirty_coords_for_lod(coord);

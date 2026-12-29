@@ -3,7 +3,7 @@
 mod cluster;
 mod dirty_index;
 
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 use mesher::TransitionFace;
 use voxel::LodCoord;

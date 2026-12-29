@@ -207,9 +207,24 @@ impl VisualStreamer {
         world: &VoxelWorld,
         coord: ChunkCoord,
     ) {
+        self.wake_waiting_l0_neighbors_for_data(world, coord, true);
+    }
+
+    fn wake_waiting_l0_neighbors_for_data(
+        &mut self,
+        world: &VoxelWorld,
+        coord: ChunkCoord,
+        include_self: bool,
+    ) {
+        if self.scheduling.needs_mesh_is_empty() {
+            return;
+        }
         for dz in -1_i64..=1 {
             for dy in -1_i64..=1 {
                 for dx in -1_i64..=1 {
+                    if !include_self && dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
                     let Some(nb) = coord.offset(dx, dy, dz) else {
                         continue;
                     };
@@ -242,6 +257,7 @@ impl VisualStreamer {
                 .enqueue_summary_extract(coord, Arc::clone(&data), &self.content);
             self.insert_chunk(coord, data);
         }
+        let mut scheduled_self = false;
         if let Some(target) = target_if_desired {
             let lod = LodCoord::l0(coord);
             let DeliveryKey::L0Full { input_rev } = target else {
@@ -258,10 +274,11 @@ impl VisualStreamer {
                 } else if !self.is_in_flight_key_current(world, lod) {
                     self.scheduling.remove_in_flight_mesh(coord);
                     self.schedule_l0_mesh(world, coord);
+                    scheduled_self = true;
                 }
             }
         }
-        self.wake_waiting_l0_meshes_for_data(world, coord);
+        self.wake_waiting_l0_neighbors_for_data(world, coord, !scheduled_self);
     }
 
     #[inline]
@@ -276,28 +293,36 @@ impl VisualStreamer {
         self.classify_chunk_uniform_cached(coord)
     }
 
-    pub(super) fn collect_l0_neighborhood_ready(
+    pub(super) fn try_collect_l0_neighborhood_ready(
         &self,
         world: &VoxelWorld,
         coord: ChunkCoord,
-    ) -> [Option<Arc<ChunkData>>; 27] {
-        std::array::from_fn(|slot| {
+    ) -> Option<L0NeighborSlots> {
+        if self.scheduling.has_in_flight_mesh(coord)
+            || !self.scheduling.lod_tree().contains_l0(coord)
+        {
+            return None;
+        }
+        let mut slots: L0NeighborSlots = [const { None }; 27];
+        for (slot, dst) in slots.iter_mut().enumerate() {
             let dx = (slot % 3) as i64 - 1;
             let dy = ((slot / 3) % 3) as i64 - 1;
             let dz = (slot / 9) as i64 - 1;
-            let nb = coord.offset(dx, dy, dz)?;
+            let Some(nb) = coord.offset(dx, dy, dz) else {
+                continue;
+            };
             if let Some(chunk) = self.residency.chunk(nb) {
-                return Some(Arc::clone(chunk));
+                *dst = Some(Arc::clone(chunk));
+            } else if let Some(vdb_chunk) = world.vdb_chunk_arc(nb) {
+                *dst = Some(vdb_chunk);
+            } else if let Some(chunk) = self.residency.get_supply_chunk(nb) {
+                *dst = Some(Arc::clone(chunk));
+            } else {
+                let uni = self.clean_uniform_baseline_chunk(world, nb)?;
+                *dst = Some(self.residency.uniform_chunk_arc(uni));
             }
-            if let Some(vdb_chunk) = world.vdb_chunk_arc(nb) {
-                return Some(vdb_chunk);
-            }
-            if let Some(chunk) = self.residency.get_supply_chunk(nb) {
-                return Some(Arc::clone(chunk));
-            }
-            self.clean_uniform_baseline_chunk(world, nb)
-                .map(|uni| self.residency.uniform_chunk_arc(uni))
-        })
+        }
+        Some(slots)
     }
 
     pub(in crate::visual_streamer) fn resolve_l0_chunk_sync(
