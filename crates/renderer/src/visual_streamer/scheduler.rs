@@ -254,6 +254,14 @@ impl PendingLodQueue {
         self.pos.contains_key(&lod)
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_in_coarsen(&self, lod: LodCoord) -> bool {
+        self.pos
+            .get(&lod)
+            .is_some_and(|&(is_coarsen, _)| is_coarsen)
+    }
+
     pub(super) fn clear(&mut self) {
         self.coarsen.clear();
         self.regular.clear();
@@ -873,10 +881,10 @@ impl VisualStreamer {
             return;
         }
         if self.delivery.coarsening_priorities_dirty() {
-            self.scheduling
-                .push_pending_lod_regular(is_backed, tier, dist2, lod, focus_chunk);
-            self.reclassify_and_sort_pending_lod(focus_chunk);
-            return;
+            self.refresh_coarsening_priorities_if_dirty();
+            if self.scheduling.pending_lod_needs_reclassify(focus_chunk) {
+                self.reclassify_and_sort_pending_lod(focus_chunk);
+            }
         }
         if let Some(prio) = self.delivery.coarsening_priority(lod, tier) {
             let _ = self

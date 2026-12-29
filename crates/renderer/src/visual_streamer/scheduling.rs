@@ -42,8 +42,10 @@ pub struct SchedulingFrustum {
 
 /// 视锥朝向变化阈值（`5°` 余弦值，超过则触发调度优先级重排）。
 const FRUSTUM_ROT_COS_THRESHOLD: f32 = 0.996_194_7;
+/// 视锥位置与裁剪面截距变化阈值（`1.5m`）。
+const FRUSTUM_POS_THRESHOLD_M: f32 = 1.5;
 /// 视锥位置变化阈值平方（`1.5m^2`）。
-const FRUSTUM_POS_THRESHOLD_SQ: f32 = 1.5 * 1.5;
+const FRUSTUM_POS_THRESHOLD_SQ: f32 = FRUSTUM_POS_THRESHOLD_M * FRUSTUM_POS_THRESHOLD_M;
 
 impl SchedulingFrustum {
     /// 基于浮动原点锚点、相对位置、旋转与透视参数构造轻量调度视锥。
@@ -141,7 +143,7 @@ impl SchedulingFrustum {
         self.tier_for_lod(LodCoord::l0(coord))
     }
 
-    /// 判断新视锥相对当前视锥是否超过朝向（`> 5°`）或焦点位移阈值。
+    /// 判断新视锥相对当前视锥是否超过朝向（`> 5°`）、裁剪面截距或焦点位移阈值。
     #[inline]
     #[must_use]
     pub(super) fn exceeds_update_threshold(&self, next: &Self) -> bool {
@@ -174,10 +176,20 @@ impl SchedulingFrustum {
         let mut min_dot = self.forward[0] * next.forward[0]
             + self.forward[1] * next.forward[1]
             + self.forward[2] * next.forward[2];
+        // 以各自相机局部位置为参考点计算平面截距（即对 near/far 为 -near / -far），
+        // 避免大距离或浮动原点重基准下因微旋转杠杆放大造成误判，同时精确捕获 near/far 变化。
+        let plane_cam_intercept = |p: &[f32; 4], cam: &[f32; 3]| -> f32 {
+            p[3] + p[0] * cam[0] + p[1] * cam[1] + p[2] * cam[2]
+        };
         for (p, n) in self.planes.iter().zip(next.planes.iter()) {
             let d = p[0] * n[0] + p[1] * n[1] + p[2] * n[2];
             if d < min_dot {
                 min_dot = d;
+            }
+            let self_d = plane_cam_intercept(p, &self.camera_pos_rel);
+            let next_d = plane_cam_intercept(n, &next.camera_pos_rel);
+            if (self_d - next_d).abs() > FRUSTUM_POS_THRESHOLD_M {
+                return true;
             }
         }
         min_dot < FRUSTUM_ROT_COS_THRESHOLD
@@ -950,6 +962,18 @@ impl ViewScheduler {
     #[inline]
     pub(super) fn pending_lod_contains(&self, lod: LodCoord) -> bool {
         self.pending_lod.contains(lod)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn pending_lod_in_coarsen(&self, lod: LodCoord) -> bool {
+        self.pending_lod.is_in_coarsen(lod)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn pending_lod_reclassify_dirty(&self) -> bool {
+        self.pending_lod_reclassify_dirty
     }
 
     fn note_pending_lod_push_focus(&mut self, focus_chunk: ChunkCoord) {

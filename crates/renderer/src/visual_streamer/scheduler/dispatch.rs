@@ -249,7 +249,7 @@ impl VisualStreamer {
                 }
                 let _ = dispatched_lod;
             }
-            let blank_gen_limit = (self.config.max_in_flight_gen / 4).clamp(1, 32);
+            let blank_gen_limit = (self.config.max_in_flight_gen / 2).clamp(1, 64);
             self.dispatch_pending_gen(world, blank_gen_limit);
             return;
         }

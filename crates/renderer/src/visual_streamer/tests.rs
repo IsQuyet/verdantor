@@ -549,8 +549,8 @@ fn pending_lod_prioritizes_blank_high_levels_before_backed_and_preserves_l0_floo
         streamer.scheduling.in_flight_mesh_len()
     );
     assert!(
-        stats.in_flight_gen >= 1 && stats.in_flight_gen <= 2,
-        "存在空白粗节点时 pending_gen 应受限流配额约束且保底不被饿死，实得 {}",
+        stats.in_flight_gen >= 1 && stats.in_flight_gen <= 4,
+        "存在空白粗节点时 pending_gen 应受限流配额（max_in_flight_gen / 2）约束且保底不被饿死，实得 {}",
         stats.in_flight_gen
     );
     let dispatched_lods = streamer.scheduling.in_flight_lod_keys();
@@ -844,6 +844,206 @@ fn update_frustum_threshold_and_coarsening_priority_propagation() {
             .map(|p| p.frustum_tier),
         Some(0),
         "被视锥内粗化根依赖的视锥外邻居必须自动继承 frustum_tier=0"
+    );
+
+    streamer.shutdown();
+}
+
+#[test]
+fn enqueue_pending_lod_sort_immediately_refreshes_dirty_coarsen_priorities_without_blank_pollution()
+{
+    use crate::visual_streamer::delivery_key::DeliveredNode;
+
+    let (generator, content, world) = setup_flat_world();
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 2,
+            ..Default::default()
+        },
+    );
+    let view = LodViewParams {
+        camera_pos: [8.0, 20.0, 8.0],
+        fov_y_rad: std::f32::consts::FRAC_PI_4,
+        viewport_height_px: 720.0,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 4,
+    };
+    streamer.update_view(&world, view);
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+
+    let root = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .find(|lod| lod.level == 2)
+        .expect("LodTree 应包含 L2 节点");
+    let focus = streamer.scheduling.focus_chunk();
+    let child = root.children()[0];
+    let dummy_child_key = DeliveryKey::coarse(
+        mesher::TransitionSpec::NONE,
+        streamer.residency.coarse_content_rev(child),
+    );
+    streamer
+        .delivery
+        .insert_delivered(child, DeliveredNode::new(dummy_child_key, true));
+    streamer.insert_stale_delivered(child);
+    let _ = streamer.delivery.remove_delivered(root);
+    assert!(!streamer.delivery.is_lod_backed(root));
+
+    // 先刷新一次粗化优先级表，使后续脏标刷新时该节点优先级值不变。
+    streamer.refresh_coarsening_priorities();
+    assert!(streamer.scheduling.pending_lod_is_empty());
+
+    // 场景 1：pending_lod 先前为空且 coarsening_priorities_dirty == true 时重入队。
+    streamer.delivery.mark_coarsening_priorities_dirty();
+    streamer.enqueue_pending_lod(root, focus, true);
+    assert!(streamer.scheduling.pending_lod_in_coarsen(root));
+    assert!(
+        !streamer.scheduling.has_pending_blank_lod(),
+        "粗化节点重入队不得误入 regular 堆并污染 blank_count"
+    );
+
+    // 场景 2：pending_lod 先前包含同焦点非脏节点且 coarsening_priorities_dirty == true 时重入队。
+    assert!(streamer.scheduling.remove_pending_lod(root));
+    let other_l2 = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .find(|&lod| lod.level == 2 && lod != root)
+        .expect("LodTree 应存在第二个 L2 节点");
+    assert!(streamer.delivery.is_lod_backed(other_l2));
+    streamer.enqueue_pending_lod(other_l2, focus, false);
+    assert!(!streamer.scheduling.pending_lod_needs_reclassify(focus));
+
+    streamer.delivery.mark_coarsening_priorities_dirty();
+    streamer.enqueue_pending_lod(root, focus, true);
+    assert!(streamer.scheduling.pending_lod_in_coarsen(root));
+    assert!(
+        !streamer.scheduling.has_pending_blank_lod(),
+        "同焦点非脏队列下重入队粗化节点也不得误置 blank_count"
+    );
+
+    streamer.shutdown();
+}
+
+#[test]
+fn on_lod_delivered_desired_leaf_skips_reclassify_while_stale_l2_unload_marks_dirty() {
+    use crate::visual_streamer::delivery_key::DeliveredNode;
+
+    let (generator, content, world) = setup_flat_world();
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 2,
+            ..Default::default()
+        },
+    );
+    let view = LodViewParams {
+        camera_pos: [8.0, 20.0, 8.0],
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 2,
+        quality: LodQuality::Low,
+        root_radius: 4,
+    };
+    streamer.reconcile_view_inner(&world, view, true, false);
+    let focus = streamer.scheduling.focus_chunk();
+    streamer.reclassify_and_sort_pending_lod(focus);
+    assert!(!streamer.scheduling.pending_lod_is_empty());
+    assert!(!streamer.scheduling.pending_lod_reclassify_dirty());
+
+    let desired_l2 = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .filter(|&lod| lod.level == 2 && streamer.classify_lod_node_cached(lod).may_have_surface())
+        .min_by_key(|&lod| world_distance_sq(focus, lod))
+        .expect("初始视图应包含带地表表面的 desired L2 叶节点");
+    let l2_key = DeliveryKey::coarse(
+        streamer.scheduling.lod_tree().transition_spec(desired_l2),
+        streamer.residency.coarse_content_rev(desired_l2),
+    );
+    streamer.upsert_delivered(desired_l2, DeliveredNode::new(l2_key, true));
+    assert!(
+        !streamer.scheduling.pending_lod_reclassify_dirty(),
+        "交付常规期望粗叶节点不得触发 pending_lod 全表重分类脏标"
+    );
+
+    // 切到更高品质并提升像素预算，使距离最近的 desired_l2 分裂为更细期望子粗节点。
+    let finer_view = LodViewParams {
+        quality: LodQuality::High,
+        viewport_height_px: view.viewport_height_px * 3.0,
+        ..view
+    };
+    streamer.reconcile_view_inner(&world, finer_view, false, false);
+    assert!(!streamer.is_desired(desired_l2));
+    assert!(
+        desired_l2
+            .children()
+            .into_iter()
+            .any(|c| streamer.is_desired(c) && streamer.scheduling.pending_lod_contains(c)),
+        "分裂后应存在待建期望 L1 后代位于 pending_lod"
+    );
+    streamer.reclassify_and_sort_pending_lod(streamer.scheduling.focus_chunk());
+    assert!(!streamer.scheduling.pending_lod_reclassify_dirty());
+
+    assert!(streamer.remove_delivered(desired_l2).is_some());
+    assert!(
+        streamer.scheduling.pending_lod_reclassify_dirty(),
+        "卸载作为待细化后代祖先的 L2+ 旧粗节点必须触发 pending_lod 重分类"
+    );
+
+    streamer.shutdown();
+}
+
+#[test]
+fn scheduling_frustum_far_clip_change_exceeds_update_threshold() {
+    use std::f32::consts::FRAC_PI_4;
+
+    let (generator, content, _world) = setup_flat_world();
+    let mut streamer = VisualStreamer::new(generator, content, VisualStreamerConfig::default());
+
+    let make_frustum = |near: f32, far: f32| {
+        SchedulingFrustum::from_perspective(
+            ChunkCoord::default(),
+            [8.0, 20.0, 8.0],
+            bevy::math::Quat::IDENTITY,
+            FRAC_PI_4,
+            16.0 / 9.0,
+            near,
+            far,
+        )
+        .expect("valid frustum")
+    };
+
+    let f_base = make_frustum(0.25, 200.0);
+    let f_tiny_far = make_frustum(0.25, 201.0);
+    let f_expanded_far = make_frustum(0.25, 600.0);
+    let f_shifted_near = make_frustum(2.5, 200.0);
+
+    assert!(!f_base.exceeds_update_threshold(&f_tiny_far));
+    assert!(f_base.exceeds_update_threshold(&f_expanded_far));
+    assert!(f_base.exceeds_update_threshold(&f_shifted_near));
+
+    streamer.update_frustum(Some(f_base));
+    assert_eq!(streamer.scheduling_frustum(), Some(f_base));
+
+    streamer.update_frustum(Some(f_expanded_far));
+    assert_eq!(
+        streamer.scheduling_frustum(),
+        Some(f_expanded_far),
+        "原地拉大 far_clip 超过阈值时必须替换调度视锥"
     );
 
     streamer.shutdown();

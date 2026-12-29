@@ -102,14 +102,22 @@ impl VisualStreamer {
 
     pub(in crate::visual_streamer) fn on_lod_delivered(&mut self, lod: LodCoord) {
         self.delivery.on_lod_delivered(lod);
-        if lod.level > 0 && !self.scheduling.pending_lod_is_empty() {
+        // 仅当交付节点为非期望的 L2+ 旧祖先时才可能改变 pending_lod（level >= 1）中后代的 is_lod_backed。
+        if lod.level >= 2
+            && !self.scheduling.pending_lod_is_empty()
+            && !self.scheduling.lod_tree().is_desired(lod)
+        {
             self.scheduling.mark_pending_lod_reclassify_dirty();
         }
     }
 
     pub(in crate::visual_streamer) fn on_lod_unloaded(&mut self, lod: LodCoord) {
         self.delivery.on_lod_unloaded(lod);
-        if lod.level > 0 && !self.scheduling.pending_lod_is_empty() {
+        // 仅当卸载节点为非期望的 L2+ 旧祖先时才可能改变 pending_lod（level >= 1）中后代的 is_lod_backed。
+        if lod.level >= 2
+            && !self.scheduling.pending_lod_is_empty()
+            && !self.scheduling.lod_tree().is_desired(lod)
+        {
             self.scheduling.mark_pending_lod_reclassify_dirty();
         }
     }
