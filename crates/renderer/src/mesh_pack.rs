@@ -48,6 +48,17 @@ pub struct MeshPackScratch {
     head: Vec<u32>,
     entries: Vec<RemapEntry>,
     indices: Vec<u32>,
+    packed_vertices: Vec<[u32; 4]>,
+    reordered_vertices: Vec<[u32; 4]>,
+    tipsify_out_indices: Vec<u32>,
+    tipsify_vert_valence: Vec<u32>,
+    tipsify_vert_offset: Vec<u32>,
+    tipsify_tri_adj: Vec<u32>,
+    tipsify_tri_emitted: Vec<u8>,
+    tipsify_cache_ts: Vec<u32>,
+    tipsify_dead_stack: Vec<u32>,
+    tipsify_candidates: Vec<u32>,
+    fetch_remap: Vec<u32>,
 }
 
 /// 守恒量化后的 4 路自然材质权重（四通道整数之和恒等于 `MAT_WEIGHT_MAX = 127`）。
@@ -422,9 +433,10 @@ pub fn pack_terrain_mesh(
     scratch.entries.clear();
     scratch.indices.clear();
     scratch.indices.reserve(geometry.indices.len());
-
-    let cap = input_count + input_count / 16;
-    let mut vertices: Vec<[u32; 4]> = Vec::with_capacity(cap);
+    scratch.packed_vertices.clear();
+    scratch
+        .packed_vertices
+        .reserve(input_count + input_count / 16);
 
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
@@ -473,8 +485,11 @@ pub fn pack_terrain_mesh(
                 max[axis] = max[axis].max(pos_m[axis]);
             }
 
-            let out_idx = u32::try_from(vertices.len()).expect("单 Chunk 顶点数不超过 u32 上限");
-            vertices.push(pack_terrain_vertex(pos_m, vertex.normal, material));
+            let out_idx = u32::try_from(scratch.packed_vertices.len())
+                .expect("单 Chunk 顶点数不超过 u32 上限");
+            scratch
+                .packed_vertices
+                .push(pack_terrain_vertex(pos_m, vertex.normal, material));
             scratch.indices.push(out_idx);
 
             let prev = scratch.head[orig_idx];
@@ -493,13 +508,17 @@ pub fn pack_terrain_mesh(
     }
 
     let triangle_count = scratch.indices.len() / 3;
-    let output_vertices = vertices.len();
+    if triangle_count > 16 {
+        optimize_vertex_cache_and_fetch(scratch);
+    }
+
+    let output_vertices = scratch.packed_vertices.len();
     let index_count = u32::try_from(scratch.indices.len()).expect("单 Chunk 索引数不超过 u32 上限");
     let vertex_count = u32::try_from(output_vertices).expect("单 Chunk 顶点数不超过 u32 上限");
     let index_is_u32 = output_vertices > usize::from(u16::MAX);
 
     let mut vertex_bytes = Vec::with_capacity(output_vertices * TERRAIN_VERTEX_STRIDE_BYTES);
-    for v in &vertices {
+    for v in &scratch.packed_vertices {
         for word in v {
             vertex_bytes.extend_from_slice(&word.to_le_bytes());
         }
@@ -547,6 +566,170 @@ pub fn pack_terrain_mesh(
         stats,
         enclosed_underground: geometry.enclosed_underground,
     })
+}
+
+/// 标准 `O(V + T)` Tipsify 顶点缓存重排（FIFO K = 16）与单遍首次引用顶点拉取重映射。
+///
+/// 全程复用 `MeshPackScratch` 内部缓冲（零每块堆分配），严格保持每个三角形内部的 3 顶点 CCW 绕序不变。
+fn optimize_vertex_cache_and_fetch(scratch: &mut MeshPackScratch) {
+    const CACHE_SIZE: u32 = 16;
+
+    let v_count = scratch.packed_vertices.len();
+    let index_len = scratch.indices.len();
+    let tri_count = index_len / 3;
+    if v_count == 0 || tri_count <= 16 {
+        return;
+    }
+
+    scratch.tipsify_vert_valence.clear();
+    scratch.tipsify_vert_valence.resize(v_count, 0);
+    for &idx in &scratch.indices {
+        scratch.tipsify_vert_valence[idx as usize] += 1;
+    }
+
+    scratch.tipsify_vert_offset.clear();
+    scratch.tipsify_vert_offset.resize(v_count + 1, 0);
+    let mut sum = 0_u32;
+    for v in 0..v_count {
+        let count = scratch.tipsify_vert_valence[v];
+        scratch.tipsify_vert_offset[v] = sum;
+        sum += count;
+        scratch.tipsify_vert_valence[v] = 0;
+    }
+    scratch.tipsify_vert_offset[v_count] = sum;
+
+    scratch.tipsify_tri_adj.resize(sum as usize, 0);
+    for t in 0..tri_count {
+        let base = t * 3;
+        for k in 0..3 {
+            let v = scratch.indices[base + k] as usize;
+            let write_pos =
+                (scratch.tipsify_vert_offset[v] + scratch.tipsify_vert_valence[v]) as usize;
+            scratch.tipsify_tri_adj[write_pos] = t as u32;
+            scratch.tipsify_vert_valence[v] += 1;
+        }
+    }
+
+    scratch.tipsify_tri_emitted.clear();
+    scratch.tipsify_tri_emitted.resize(tri_count, 0);
+    scratch.tipsify_cache_ts.clear();
+    scratch.tipsify_cache_ts.resize(v_count, 0);
+    scratch.tipsify_dead_stack.clear();
+    scratch.tipsify_out_indices.clear();
+    scratch.tipsify_out_indices.reserve(index_len);
+
+    let mut timestamp = CACHE_SIZE + 1;
+    let mut cursor = 0_usize;
+    let mut fan_vertex = usize::MAX;
+    while cursor < v_count {
+        if scratch.tipsify_vert_valence[cursor] > 0 {
+            fan_vertex = cursor;
+            cursor += 1;
+            break;
+        }
+        cursor += 1;
+    }
+
+    while fan_vertex != usize::MAX {
+        scratch.tipsify_candidates.clear();
+        let adj_start = scratch.tipsify_vert_offset[fan_vertex] as usize;
+        let adj_end = scratch.tipsify_vert_offset[fan_vertex + 1] as usize;
+        for idx in adj_start..adj_end {
+            let t = scratch.tipsify_tri_adj[idx] as usize;
+            if scratch.tipsify_tri_emitted[t] != 0 {
+                continue;
+            }
+            scratch.tipsify_tri_emitted[t] = 1;
+            let base = t * 3;
+            let i0 = scratch.indices[base];
+            let i1 = scratch.indices[base + 1];
+            let i2 = scratch.indices[base + 2];
+            scratch.tipsify_out_indices.extend_from_slice(&[i0, i1, i2]);
+            for v in [i0, i1, i2] {
+                let vu = v as usize;
+                scratch.tipsify_vert_valence[vu] -= 1;
+                scratch.tipsify_candidates.push(v);
+                scratch.tipsify_dead_stack.push(v);
+                if timestamp - scratch.tipsify_cache_ts[vu] > CACHE_SIZE {
+                    scratch.tipsify_cache_ts[vu] = timestamp;
+                    timestamp += 1;
+                }
+            }
+        }
+
+        let mut next_vertex = usize::MAX;
+        let mut best_priority = -1_i32;
+        for &v in &scratch.tipsify_candidates {
+            let vu = v as usize;
+            let rem = scratch.tipsify_vert_valence[vu];
+            if rem == 0 {
+                continue;
+            }
+            let age = timestamp - scratch.tipsify_cache_ts[vu];
+            let priority = if age + 2 * rem <= CACHE_SIZE {
+                age as i32
+            } else {
+                0
+            };
+            if priority > best_priority {
+                best_priority = priority;
+                next_vertex = vu;
+            }
+        }
+
+        if next_vertex == usize::MAX {
+            while let Some(v) = scratch.tipsify_dead_stack.pop() {
+                let vu = v as usize;
+                if scratch.tipsify_vert_valence[vu] > 0 {
+                    next_vertex = vu;
+                    break;
+                }
+            }
+        }
+
+        if next_vertex == usize::MAX {
+            while cursor < v_count {
+                if scratch.tipsify_vert_valence[cursor] > 0 {
+                    next_vertex = cursor;
+                    cursor += 1;
+                    break;
+                }
+                cursor += 1;
+            }
+        }
+
+        fan_vertex = next_vertex;
+    }
+
+    debug_assert_eq!(scratch.tipsify_out_indices.len(), index_len);
+    std::mem::swap(&mut scratch.indices, &mut scratch.tipsify_out_indices);
+
+    // 紧接线性单遍顶点首次引用重映射：按重排后索引流首次出现序紧凑重排顶点，优化 StorageBuffer 拉取局部性。
+    scratch.fetch_remap.clear();
+    scratch.fetch_remap.resize(v_count, u32::MAX);
+    scratch.reordered_vertices.clear();
+    scratch.reordered_vertices.reserve(v_count);
+
+    for idx in &mut scratch.indices {
+        let old = *idx as usize;
+        let mapped = scratch.fetch_remap[old];
+        if mapped == u32::MAX {
+            let new_id = scratch.reordered_vertices.len() as u32;
+            scratch.fetch_remap[old] = new_id;
+            scratch
+                .reordered_vertices
+                .push(scratch.packed_vertices[old]);
+            *idx = new_id;
+        } else {
+            *idx = mapped;
+        }
+    }
+
+    debug_assert_eq!(scratch.reordered_vertices.len(), v_count);
+    std::mem::swap(
+        &mut scratch.packed_vertices,
+        &mut scratch.reordered_vertices,
+    );
 }
 
 #[inline]
@@ -1229,17 +1412,50 @@ mod tests {
         assert_eq!(packed.vertex_bytes.len(), 6 * TERRAIN_VERTEX_STRIDE_BYTES);
         let verts = unpack_packed_vertices(&packed);
         assert_eq!(verts.len(), 6);
-        for v in &verts[0..3] {
-            assert!(matches!(
-                v.material,
-                PackedMaterial::Natural {
-                    ids: [2, 255, 0, 0],
-                    ..
+        let nat_count = verts
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.material,
+                    PackedMaterial::Natural {
+                        ids: [2, 255, 0, 0],
+                        ..
+                    }
+                )
+            })
+            .count();
+        let blk_count = verts
+            .iter()
+            .filter(|v| v.material == PackedMaterial::Block { id: 300 })
+            .count();
+        assert_eq!(nat_count, 3);
+        assert_eq!(blk_count, 3);
+        let indices = packed.index_values();
+        for tri in indices.chunks_exact(3) {
+            let tri_mats = [0, 1, 2].map(|k| verts[tri[k] as usize].material);
+            match tri_mats[0] {
+                PackedMaterial::Natural { ids: ids0, .. } => {
+                    for m in tri_mats {
+                        let PackedMaterial::Natural { ids, weights } = m else {
+                            panic!("同一三角形内不可混用自然与方块模式");
+                        };
+                        assert_eq!(ids, ids0);
+                        assert_eq!(
+                            weights
+                                .as_array()
+                                .iter()
+                                .map(|&w| u16::from(w))
+                                .sum::<u16>(),
+                            127
+                        );
+                    }
                 }
-            ));
-        }
-        for v in &verts[3..6] {
-            assert_eq!(v.material, PackedMaterial::Block { id: 300 });
+                PackedMaterial::Block { id: id0 } => {
+                    for m in tri_mats {
+                        assert_eq!(m, PackedMaterial::Block { id: id0 });
+                    }
+                }
+            }
         }
     }
 
@@ -1354,5 +1570,172 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn compute_fifo_acmr(indices: &[u32], cache_size: usize) -> f64 {
+        use std::collections::VecDeque;
+        let tri_count = indices.len() / 3;
+        if tri_count == 0 {
+            return 0.0;
+        }
+        let mut cache = VecDeque::with_capacity(cache_size);
+        let mut misses = 0_usize;
+        for &idx in indices {
+            if !cache.contains(&idx) {
+                misses += 1;
+                if cache.len() == cache_size {
+                    cache.pop_front();
+                }
+                cache.push_back(idx);
+            }
+        }
+        misses as f64 / tri_count as f64
+    }
+
+    #[test]
+    fn tipsify_and_fetch_remap_preserve_geometry_winding_and_reduce_acmr() {
+        // 构造 32×32（大于 cache size 16 的行跨度）混合材质曲面网格，验证 Tipsify + 首次引用重映射。
+        let grid = 32_u32;
+        let stride = grid + 1;
+        let mut vertices = Vec::with_capacity((stride * stride) as usize);
+        let mut indices = Vec::with_capacity((grid * grid * 6) as usize);
+
+        for z in 0..=grid {
+            for x in 0..=grid {
+                let fx = x as f32;
+                let fz = z as f32;
+                let y = 10.0 + (fx * 0.25).sin() * 2.0 + (fz * 0.3).cos() * 1.5;
+                let n = Vec3::new(-(fx * 0.25).cos() * 0.5, 1.0, (fz * 0.3).sin() * 0.45)
+                    .normalize()
+                    .to_array();
+                let mat = if x < 16 {
+                    &[(1_u16, 0.7_f32), (2, 0.3)][..]
+                } else {
+                    &[(2, 0.6), (3, 0.4)][..]
+                };
+                let mut v = make_vertex([fx * 0.5, y * 0.5, fz * 0.5], mat);
+                v.normal = n;
+                vertices.push(v);
+            }
+        }
+
+        for z in 0..grid {
+            for x in 0..grid {
+                let i0 = z * stride + x;
+                let i1 = i0 + 1;
+                let i2 = i0 + stride;
+                let i3 = i2 + 1;
+                indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+            }
+        }
+
+        // 打乱三角形发射顺序模拟非局部网格流，同时保留完整单三角形 CCW 绕序。
+        let tri_total = indices.len() / 3;
+        let mut shuffled_indices = Vec::with_capacity(indices.len());
+        for step in 0..tri_total {
+            let src_tri = (step * 97) % tri_total;
+            let base = src_tri * 3;
+            shuffled_indices.extend_from_slice(&indices[base..base + 3]);
+        }
+
+        let geometry = SurfaceGeometry {
+            vertices,
+            indices: shuffled_indices,
+            enclosed_underground: false,
+        };
+
+        let mut scratch = MeshPackScratch::default();
+        let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("大网格必须成功打包");
+        let out_verts = packed.vertex_words();
+        let out_indices = packed.index_values();
+
+        assert_eq!(packed.stats.input_vertices, geometry.vertices.len());
+        assert_eq!(packed.stats.output_vertices, out_verts.len());
+        assert_eq!(packed.index_count as usize, out_indices.len());
+        assert_eq!(packed.stats.triangle_count, tri_total);
+        assert!(
+            out_indices
+                .iter()
+                .all(|&idx| (idx as usize) < out_verts.len())
+        );
+
+        // 验证首次引用紧凑顺序：顶点首次出现在索引流中的序号必须严格单调递增 0, 1, 2, ...
+        let mut next_expected_first = 0_u32;
+        for &idx in &out_indices {
+            if idx >= next_expected_first {
+                assert_eq!(idx, next_expected_first);
+                next_expected_first += 1;
+            }
+        }
+        assert_eq!(next_expected_first as usize, out_verts.len());
+
+        // 验证集合等价与单三角形 CCW 绕序完全一致（按几何量化后顶点三元组集合对比）。
+        let canonical_tri = |tri_words: [[u32; 4]; 3]| -> [[u32; 4]; 3] {
+            let min_pos = if tri_words[0] <= tri_words[1] && tri_words[0] <= tri_words[2] {
+                0
+            } else if tri_words[1] <= tri_words[2] {
+                1
+            } else {
+                2
+            };
+            [
+                tri_words[min_pos],
+                tri_words[(min_pos + 1) % 3],
+                tri_words[(min_pos + 2) % 3],
+            ]
+        };
+
+        let mut expected_tris = Vec::with_capacity(tri_total);
+        for tri in geometry.indices.chunks_exact(3) {
+            let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            let (slot_ids, fallback_weights) = align_triangle_materials([
+                &geometry.vertices[corners[0]],
+                &geometry.vertices[corners[1]],
+                &geometry.vertices[corners[2]],
+            ]);
+            let tri_words: [[u32; 4]; 3] = std::array::from_fn(|k| {
+                let v = &geometry.vertices[corners[k]];
+                let weights = PackedNaturalWeights(quantize_mat_weights_f64(remap_weights(
+                    v,
+                    slot_ids,
+                    fallback_weights,
+                )));
+                let mat = PackedMaterial::Natural {
+                    ids: slot_ids.map(|id| u8::try_from(id).unwrap_or(0)),
+                    weights,
+                };
+                let pos_m = [
+                    v.position[0] * VOXEL_METERS,
+                    v.position[1] * VOXEL_METERS,
+                    v.position[2] * VOXEL_METERS,
+                ];
+                pack_terrain_vertex(pos_m, v.normal, mat)
+            });
+            expected_tris.push(canonical_tri(tri_words));
+        }
+
+        let mut actual_tris: Vec<[[u32; 4]; 3]> = out_indices
+            .chunks_exact(3)
+            .map(|tri| {
+                canonical_tri([
+                    out_verts[tri[0] as usize],
+                    out_verts[tri[1] as usize],
+                    out_verts[tri[2] as usize],
+                ])
+            })
+            .collect();
+
+        expected_tris.sort_unstable();
+        actual_tris.sort_unstable();
+        assert_eq!(actual_tris, expected_tris);
+
+        // 验证打乱输入 ACMR 与标准行序网格 ACMR 均因 Tipsify 而严格下降。
+        let before_shuffled_acmr = compute_fifo_acmr(&geometry.indices, 16);
+        let before_row_acmr = compute_fifo_acmr(&indices, 16);
+        let after_acmr = compute_fifo_acmr(&out_indices, 16);
+        assert!(
+            after_acmr < before_shuffled_acmr && after_acmr < before_row_acmr,
+            "Tipsify 后 ACMR 必须严格下降: shuffled={before_shuffled_acmr:.3}, row={before_row_acmr:.3}, after={after_acmr:.3}"
+        );
     }
 }
