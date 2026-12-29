@@ -9,13 +9,14 @@ use content::MaterialForm;
 use simulation::{DockSlotStatus, NaturalPlacementMode, PlacementShape, SculptMode};
 use voxel::LOD_LEVEL_COUNT;
 
+use crate::camera::ClientStep;
 use crate::diagnostics::{DebugViewMode, FrameDiagnostics, SPARKLINE_BARS};
 use crate::interaction::editing::EditState;
 use crate::interaction::player::{ColliderHoldState, MoveMode, PlayerState};
 use crate::settings::scaled_3d_size;
 use crate::ui::inventory::PlayerInventory;
 use crate::ui::menu::{GameMode, PauseMenuState};
-use renderer::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
+use renderer::camera::{CameraState, FlyCamera, RenderScalePresenter, ViewConfig};
 use renderer::day_night::TimeOfDay;
 use renderer::pbr_atlas::PbrAtlasStats;
 use renderer::world_sync::{SharedRenderTelemetry, WorldSyncState};

@@ -310,7 +310,7 @@ fn independent_child_mesh_ready_and_edit_inherit_pending_ancestor_unload_swap() 
 }
 
 #[test]
-fn empty_swap_install_slot_counts_as_queued_in_probe_and_demand_snapshot() {
+fn empty_swap_install_slot_is_visible_via_readonly_queue_observation() {
     let mut h = SyncHarness::new(false);
 
     let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
@@ -328,14 +328,17 @@ fn empty_swap_install_slot_counts_as_queued_in_probe_and_demand_snapshot() {
         unload: vec![c0],
     }));
 
+    assert!(h.sync.is_chunk_installed(c0));
+    assert!(h.sync.is_pending_swap_unload(c0));
+    assert!(h.sync.is_chunk_queued(anc));
+    assert!(h.sync.is_chunk_queued(nb));
+    let mut queued = Vec::new();
+    h.sync.visit_queued_target_chunks(|c| queued.push(c));
     assert_eq!(
-        h.sync.probe_spatial_point([8.0, 8.0, 8.0], None, None),
-        SpatialProbeStatus::ValidParentFallback,
-        "空几何粗化槽等待同批邻块打包期间，旧细块合法在屏，必须分类为 ValidParentFallback"
+        queued.len(),
+        2,
+        "pending_pack(nb) + SwapInstallSlot::Empty(anc) 必须均出现在只读排队观测中"
     );
-    let snap = h.sync.spatial_demand_snapshot(None, None);
-    assert_eq!(
-        snap.undelivered_target_chunks, 2,
-        "pending_pack(nb) + SwapInstallSlot::Empty(anc) 必须均计入未交付排队数"
-    );
+    assert!(queued.contains(&anc));
+    assert!(queued.contains(&nb));
 }

@@ -44,6 +44,14 @@ const PHASE_SYNC_EPSILON: f32 = 1e-4;
 /// `sync_time_of_day_lighting` 同步主平行光、晴空背景色、大气雾与地形 Uniform；太阳在地平线以下零照度死区无感切换至月光方向，彻底避免阴影跳变。
 pub struct DayNightPlugin;
 
+/// 昼夜天文推进与光照同步系统集合（由上层应用按需排序至交互菜单之后）。
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DayNightStep;
+
+/// 手持光源位置与强度同步系统集合（由上层应用按需排序至交互编辑之后）。
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HandheldLightStep;
+
 impl Plugin for DayNightPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TimeOfDay>()
@@ -57,12 +65,9 @@ impl Plugin for DayNightPlugin {
                     sync_time_of_day_lighting,
                 )
                     .chain()
-                    .after(crate::camera::ClientStep::Menu),
+                    .in_set(DayNightStep),
             )
-            .add_systems(
-                Update,
-                sync_handheld_light.after(crate::camera::ClientStep::Edit),
-            );
+            .add_systems(Update, sync_handheld_light.in_set(HandheldLightStep));
     }
 }
 

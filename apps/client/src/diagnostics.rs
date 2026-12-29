@@ -53,15 +53,14 @@ use voxel::LOD_LEVEL_COUNT;
 use worldgen::TerrainConfig;
 
 use crate::app::data_paths::LocalDataPaths;
+use crate::camera::ClientStep;
 use crate::interaction::editing::EditState;
-use crate::ui::inventory::PlayerInventory;
-use renderer::camera::{CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig};
-use renderer::day_night::TimeOfDay;
-
-use crate::ui::menu::{GameMode, PauseMenuState};
-
 use crate::interaction::player::{MoveMode, PlayerState};
 use crate::settings::SettingsState;
+use crate::ui::inventory::PlayerInventory;
+use crate::ui::menu::{GameMode, PauseMenuState};
+use renderer::camera::{CameraState, FlyCamera, RenderScalePresenter, ViewConfig};
+use renderer::day_night::TimeOfDay;
 use renderer::pbr_atlas::PbrAtlasStats;
 use renderer::world_sync::{
     RENDER_CPU_RING_CAP, RenderCpuSample, SharedRenderTelemetry, WorldSyncState,
@@ -98,7 +97,38 @@ const CRASH_CTX_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 static CRASH_CONTEXT: OnceLock<Arc<Mutex<CrashState>>> = OnceLock::new();
 static NEXT_EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) use renderer::config::{ReproPose, parse_repro_pose_arg};
+/// CLI `--repro-pose <x,y,z,yaw,pitch>` 解析后的可复现相机位姿。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ReproPose {
+    pub(crate) pos: [f32; 3],
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
+}
+
+/// 解析 `--repro-pose <x,y,z,yaw,pitch>`（5 个有限浮点数，俯仰角自动夹紧至安全视角范围）。
+pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 5 {
+        return Err(format!(
+            "--repro-pose 参数 '{raw}' 无效（应为 x,y,z,yaw,pitch，共 5 个逗号分隔数字）"
+        ));
+    }
+    let mut vals = [0.0_f32; 5];
+    for (i, part) in parts.iter().enumerate() {
+        let v: f32 = part
+            .parse()
+            .map_err(|e| format!("--repro-pose 第 {} 项 '{}' 解析失败: {e}", i + 1, part))?;
+        if !v.is_finite() {
+            return Err(format!("--repro-pose 第 {} 项必须为有限数字", i + 1));
+        }
+        vals[i] = v;
+    }
+    Ok(ReproPose {
+        pos: [vals[0], vals[1], vals[2]],
+        yaw: vals[3],
+        pitch: vals[4].clamp(-1.55, 1.55),
+    })
+}
 
 /// 进程级运行诊断、3D 调试视图与一键快照导出插件。
 ///

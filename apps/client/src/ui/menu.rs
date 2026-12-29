@@ -16,6 +16,7 @@ use crate::app::persist::{
     PersistExitGuard, discard_active_world, save_active_world, shutdown_saved_world,
 };
 use crate::app::runtime::WorldRuntime;
+use crate::camera::{ClientStep, DEFAULT_LOOK_SENSITIVITY, apply_cursor_lock};
 use crate::interaction::player::PlayerState;
 use crate::settings::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DisplayMode, GraphicsSettingIntent,
@@ -23,10 +24,7 @@ use crate::settings::{
     current_monitor_physical_size, display_mode_from_window, format_render_scale_label,
 };
 use crate::ui::inventory::{PlayerInventory, set_play_mode};
-use renderer::camera::{
-    CameraState, ClientStep, DEFAULT_LOOK_SENSITIVITY, FlyCamera, RenderScalePresenter, ViewConfig,
-    apply_cursor_lock,
-};
+use renderer::camera::{CameraState, FlyCamera, RenderScalePresenter, ViewConfig};
 use renderer::day_night::TimeOfDay;
 use renderer::world_sync::{ActiveVoxelWorld, VisualHost};
 

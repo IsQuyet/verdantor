@@ -339,7 +339,7 @@ mod tests {
 
         let ready = temp.0.join("child.ready");
         let release = temp.0.join("child.release");
-        let child_test_name = "data_paths::tests::instance_lock_excludes_same_root_allows_other_roots_and_releases_after_process_exit";
+        let child_test_name = "app::data_paths::tests::instance_lock_excludes_same_root_allows_other_roots_and_releases_after_process_exit";
         let mut child =
             std::process::Command::new(std::env::current_exe().expect("test executable"))
                 .arg("--exact")

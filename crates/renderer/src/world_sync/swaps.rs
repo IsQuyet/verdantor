@@ -291,8 +291,10 @@ impl WorldSyncState {
         id
     }
 
+    /// 判断指定 LOD 区块是否处于待提交换挡批次的暂留卸载集合中。
     #[inline]
-    pub(super) fn is_pending_swap_unload(&self, coord: LodCoord) -> bool {
+    #[must_use]
+    pub fn is_pending_swap_unload(&self, coord: LodCoord) -> bool {
         self.coord_to_swap
             .get(&coord)
             .and_then(|id| self.pending_swaps.get(id))

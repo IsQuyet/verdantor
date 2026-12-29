@@ -18,7 +18,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use bevy::app::{AppExit, OnAppExitSystems, TaskPoolPlugin};
+use bevy::app::{
+    AppExit, OnAppExitSystems, TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy,
+};
 use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::ecs::system::SystemParam;
 use bevy::light::GlobalAmbientLight;
@@ -37,17 +39,13 @@ use content::ContentRegistry;
 use content::core_pack::{is_blank_os, load_base_content};
 use voxel::{ChunkCoord, MAX_LOD_LEVEL};
 
-use renderer::LodQuality;
-use renderer::active_thread_budget;
 use renderer::camera::{
-    CameraPlugin, CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig,
+    CameraPlugin, CameraState, FlyCamera, RenderScalePresenter, RenderSyncStep, ViewConfig,
 };
-use renderer::config::{
-    AntiAliasing, MaxFps, RenderScale, ReproPose, TimeMode, build_task_pool_options,
-    parse_anti_aliasing_arg, parse_max_fps_arg, parse_render_scale_arg, parse_repro_pose_arg,
-    parse_resolution_arg,
+use renderer::config::{AntiAliasing, MaxFps, RenderScale, TimeMode};
+use renderer::day_night::{
+    DayNightPlugin, DayNightStep, HandheldLightStep, TimeOfDay, sample_lighting,
 };
-use renderer::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use renderer::light_volume::LightVolumeState;
 use renderer::material::{TerrainGlobals, TerrainPlugin};
 use renderer::pbr_atlas::{DEFAULT_MAX_TEXTURE_SIZE, PbrAtlasStats};
@@ -58,6 +56,7 @@ use renderer::world_sync::{
     ActiveVoxelWorld, SharedRenderTelemetry, VisualHost, WorldSyncPlugin, WorldSyncState,
     register_detailed_render_profiling,
 };
+use renderer::{LodQuality, ThreadBudget, active_thread_budget};
 use world_host::{BenchWorldRuntime, parse_cli_seed_arg};
 
 #[cfg(test)]
@@ -71,6 +70,10 @@ pub use config::{
 use config::{
     MAX_MOVING_LAPS, MIN_MOVING_SAMPLES, ROOT_JITTER_HALF_SPAN_M, ROOT_JITTER_SPAN_M,
     WARMUP_DEFAULT_MIN_FRAMES, default_timeout_for_stages, stage_requires_world_reset,
+};
+use config::{
+    ReproPose, parse_anti_aliasing_arg, parse_max_fps_arg, parse_render_scale_arg,
+    parse_repro_pose_arg, parse_resolution_arg,
 };
 pub(crate) use config::{STEADY_DEFAULT_SECS, WARMUP_DEFAULT_SECS};
 use edit_persist::step_benchmark_edit;
@@ -99,8 +102,34 @@ use runner::BenchRunner;
 use stats::{DeliveryProbeTracker, encode_bench_gpu_phase_tag, summarize};
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BenchScheduleStep {
+    Move,
+    Edit,
+    Hud,
+}
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BenchStep {
     RecordFrameEnd,
+}
+
+#[inline]
+fn build_task_pool_options(budget: ThreadBudget) -> TaskPoolOptions {
+    let fixed = |n: usize| TaskPoolThreadAssignmentPolicy {
+        min_threads: n,
+        max_threads: n,
+        percent: 1.0,
+        on_thread_spawn: None,
+        on_thread_destroy: None,
+    };
+    let total = budget.bevy_io + budget.bevy_async_compute + budget.bevy_compute;
+    TaskPoolOptions {
+        min_total_threads: total,
+        max_total_threads: total,
+        io: fixed(budget.bevy_io),
+        async_compute: fixed(budget.bevy_async_compute),
+        compute: fixed(budget.bevy_compute),
+    }
 }
 
 struct CliOptions {
@@ -916,12 +945,30 @@ impl Plugin for BenchPlugin {
             ))
             .add_systems(Startup, sync_bench_initial_world_offset)
             .add_systems(First, (mark_main_cpu_start, mark_bench_frame_begin).chain())
+            .configure_sets(
+                Update,
+                (
+                    BenchScheduleStep::Move,
+                    RenderSyncStep::Rebase,
+                    RenderSyncStep::Stream,
+                    BenchScheduleStep::Edit,
+                    BenchScheduleStep::Hud,
+                )
+                    .chain(),
+            )
+            .configure_sets(
+                Update,
+                (
+                    DayNightStep.before(BenchScheduleStep::Move),
+                    HandheldLightStep.after(BenchScheduleStep::Edit),
+                ),
+            )
             .add_systems(
                 Update,
                 (
-                    step_benchmark_move.in_set(ClientStep::Move),
-                    step_benchmark_edit.in_set(ClientStep::Edit),
-                    mark_main_update_end.after(ClientStep::Hud),
+                    step_benchmark_move.in_set(BenchScheduleStep::Move),
+                    step_benchmark_edit.in_set(BenchScheduleStep::Edit),
+                    mark_main_update_end.after(BenchScheduleStep::Hud),
                 ),
             )
             .add_systems(

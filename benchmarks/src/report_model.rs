@@ -1,11 +1,10 @@
 use serde::Serialize;
 use voxel::LOD_LEVEL_COUNT;
 
-use renderer::world_sync::{
-    RenderCpuSample, SpatialDemandSnapshot, SyncFrameProfile, SyncQueueSnapshot, WorldSyncState,
-};
+use renderer::world_sync::{RenderCpuSample, SyncFrameProfile, SyncQueueSnapshot, WorldSyncState};
 
 use super::config::{BenchStage, RunnerIdentity, TerminationStatus};
+use super::move_stage::SpatialDemandSnapshot;
 use super::stats::summarize;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

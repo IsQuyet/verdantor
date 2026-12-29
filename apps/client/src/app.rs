@@ -8,28 +8,26 @@ pub(crate) mod runtime;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use bevy::app::TaskPoolPlugin;
+use bevy::app::{TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
 use bevy::light::GlobalAmbientLight;
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy_framepace::{FramepacePlugin, FramepaceSettings};
 use content::core_pack::load_base_content;
-use renderer::active_thread_budget;
-use renderer::camera::{
-    CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
-};
-use renderer::config::build_task_pool_options;
+use renderer::camera::{CameraPlugin, CameraState, RenderScalePresenter, ViewConfig};
 use renderer::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use renderer::material::TerrainPlugin;
 use renderer::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
 use renderer::world_sync::{ActiveVoxelWorld, VisualHost, WorldSyncPlugin, WorldSyncState};
+use renderer::{ThreadBudget, active_thread_budget};
 use voxel::MAX_LOD_LEVEL;
 
 use crate::CliOptions;
 use crate::app::data_paths::LocalDataPaths;
 use crate::app::persist::PersistExitPlugin;
 use crate::app::runtime::WorldRuntime;
+use crate::camera::{ClientCameraPlugin, DEFAULT_LOOK_SENSITIVITY};
 use crate::diagnostics::{DiagnosticsPlugin, default_world_seed, install_panic_diagnostic_hook};
 use crate::interaction::editing::{EditState, EditingPlugin};
 use crate::interaction::player::{PlayerPlugin, PlayerState};
@@ -42,6 +40,25 @@ use crate::ui::inventory::{InventoryUiPlugin, PlayerInventory};
 use crate::ui::menu::{GameMode, MenuPlugin, PauseMenuState, interactive_winit_settings};
 use crate::ui::radial::RadialUiPlugin;
 use crate::ui::title::{BaseContentRegistry, TitlePlugin};
+
+#[inline]
+fn build_task_pool_options(budget: ThreadBudget) -> TaskPoolOptions {
+    let fixed = |n: usize| TaskPoolThreadAssignmentPolicy {
+        min_threads: n,
+        max_threads: n,
+        percent: 1.0,
+        on_thread_spawn: None,
+        on_thread_destroy: None,
+    };
+    let total = budget.bevy_io + budget.bevy_async_compute + budget.bevy_compute;
+    TaskPoolOptions {
+        min_total_threads: total,
+        max_total_threads: total,
+        io: fixed(budget.bevy_io),
+        async_compute: fixed(budget.bevy_async_compute),
+        compute: fixed(budget.bevy_compute),
+    }
+}
 
 #[inline]
 pub(crate) const fn resolve_present_mode(vsync: Option<bool>) -> PresentMode {
@@ -271,13 +288,16 @@ pub(crate) fn run(opts: CliOptions) -> ExitCode {
                 burst_load_budget: false,
             },
             CameraPlugin,
+            ClientCameraPlugin,
+            DayNightPlugin,
             PlayerPlugin,
             EditingPlugin,
             DiagnosticsPlugin,
+        ))
+        .add_plugins((
             HudPlugin {
                 enabled: !opts.no_hud,
             },
-            DayNightPlugin,
             SettingsPlugin {
                 initial: resolved.effective,
                 persisted: Some(resolved.persisted),

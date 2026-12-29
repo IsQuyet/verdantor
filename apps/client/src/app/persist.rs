@@ -24,10 +24,11 @@ use voxel::ChunkCoord;
 use world::VoxelWorld;
 
 use crate::app::runtime::WorldRuntime;
+use crate::camera::ClientStep;
 use crate::interaction::player::{MoveMode, PlayerState};
 use crate::ui::inventory::PlayerInventory;
 use crate::ui::menu::PauseSaveError;
-use renderer::camera::{CameraState, ClientStep, FlyCamera};
+use renderer::camera::{CameraState, FlyCamera};
 use renderer::material::TerrainGlobals;
 use renderer::world_sync::{ActiveVoxelWorld, VisualHost};
 

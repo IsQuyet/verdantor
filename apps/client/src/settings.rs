@@ -22,14 +22,58 @@ use voxel::MAX_LOD_LEVEL;
 
 use crate::app::data_paths::LocalDataPaths;
 pub use crate::app::data_paths::SETTINGS_FILE_NAME;
+use crate::camera::ClientStep;
 use crate::ui::menu::{MenuStep, PauseMenuState};
-use renderer::camera::{CameraPostStartupSync, ClientStep, RenderScalePresenter, ViewConfig};
+use renderer::camera::{CameraPostStartupSync, RenderScalePresenter, ViewConfig};
 pub use renderer::config::{
     AntiAliasing, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MaxFps, RenderScale, TimeMode, parse_anti_aliasing_arg,
-    parse_lod_quality_str, parse_max_fps_arg, parse_render_scale_arg, parse_resolution_arg,
-    scaled_3d_size, validate_window_height, validate_window_width,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MaxFps, RenderScale, TimeMode, parse_anti_aliasing_str,
+    parse_lod_quality_str, parse_max_fps_str, parse_render_scale_str, scaled_3d_size,
+    validate_window_height, validate_window_width,
 };
+
+/// 解析 CLI `--render-scale <50|75|85|100>` 参数（复用 `renderer::config` 校验口径）。
+pub(crate) fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
+    parse_render_scale_str(raw).map_err(|err| format!("--render-scale: {err}"))
+}
+
+/// 解析 CLI `--aa <off|smaa|taa|2x|4x>` 参数（复用 `renderer::config` 校验口径）。
+pub(crate) fn parse_anti_aliasing_arg(raw: &str) -> Result<AntiAliasing, String> {
+    parse_anti_aliasing_str(raw).map_err(|err| format!("--aa: {err}"))
+}
+
+/// 解析 CLI `--max-fps <off|60|90|120|165|N>` 参数（复用 `renderer::config` 校验口径）。
+pub(crate) fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
+    parse_max_fps_str(raw).map_err(|err| format!("--max-fps: {err}"))
+}
+
+/// 解析 CLI `--resolution <WxH>` 参数（支持大小写 `x`/`X` 并复用 `renderer::config` 范围校验）。
+pub(crate) fn parse_resolution_arg(raw: &str) -> Result<(u32, u32), String> {
+    let trimmed = raw.trim();
+    let Some((w_str, h_str)) = trimmed.split_once(['x', 'X']) else {
+        return Err(format!(
+            "--resolution 参数 '{raw}' 无效（应为 <W>x<H>，例如 1920x1080）"
+        ));
+    };
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!(
+            "--resolution 参数 '{raw}' 无效（宽高必须为正整数）"
+        ));
+    }
+    let width: u32 = w_str
+        .parse()
+        .map_err(|e| format!("--resolution 宽度 '{w_str}' 无效: {e}"))?;
+    let height: u32 = h_str
+        .parse()
+        .map_err(|e| format!("--resolution 高度 '{h_str}' 无效: {e}"))?;
+    validate_window_width(width).map_err(|err| format!("--resolution '{raw}': {err}"))?;
+    validate_window_height(height).map_err(|err| format!("--resolution '{raw}': {err}"))?;
+    Ok((width, height))
+}
 
 const SETTINGS_TMP_FILE_NAME: &str = "settings.toml.tmp";
 const SETTINGS_BAK_SUFFIX: &str = ".bak";

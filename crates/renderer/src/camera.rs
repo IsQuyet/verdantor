@@ -8,7 +8,6 @@ use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::system::SystemParam;
 use bevy::image::{ImageSampler, ImageSamplerDescriptor};
-use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
@@ -18,7 +17,7 @@ use bevy::render::render_resource::{
 };
 use bevy::render::view::Msaa;
 use bevy::ui::widget::NodeImageMode;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowRef};
+use bevy::window::{PrimaryWindow, WindowRef};
 use voxel::ChunkCoord;
 
 use crate::lod_tree::LodQuality;
@@ -28,19 +27,21 @@ use crate::config::{
 };
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 
-pub const DEFAULT_LOOK_SENSITIVITY: f32 = 0.0025;
+const DEFAULT_CAMERA_LOOK_SENSITIVITY: f32 = 0.0025;
 const REBASE_LIMIT_METERS: f32 = 1024.0;
 
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ClientStep {
-    Menu,
-    Look,
-    Move,
+/// 纯渲染同步调度集合：仅约束视觉原点重基与流式网格同步的先后顺序。
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RenderSyncStep {
+    /// 相机远离浮动原点时平移坐标系，保证 `f32` 局部精度。
     Rebase,
+    /// 驱动纯视觉 LOD 切分、异步打包与 GPU Arena 安装。
     Stream,
-    Edit,
-    Hud,
 }
+
+/// 每帧主相机渲染管线（抗锯齿与渲染缩放离屏目标）同步集合。
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CameraPipelineSync;
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CameraPostStartupSync;
@@ -173,7 +174,7 @@ impl CameraState {
             initial_pos,
             yaw,
             pitch,
-            look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
+            look_sensitivity: DEFAULT_CAMERA_LOOK_SENSITIVITY,
             // 交互模式冷启动进入 Paused (Main)，绝不自动强抢鼠标；仅在进入 Playing 时锁定。
             cursor_locked: false,
             interactive,
@@ -275,16 +276,7 @@ impl Plugin for CameraPlugin {
         app.init_resource::<RenderScalePresenter>()
             .configure_sets(
                 Update,
-                (
-                    ClientStep::Menu,
-                    ClientStep::Look,
-                    ClientStep::Move,
-                    ClientStep::Rebase,
-                    ClientStep::Stream,
-                    ClientStep::Edit,
-                    ClientStep::Hud,
-                )
-                    .chain(),
+                (RenderSyncStep::Rebase, RenderSyncStep::Stream).chain(),
             )
             .add_systems(Startup, setup_camera)
             .add_systems(
@@ -296,14 +288,12 @@ impl Plugin for CameraPlugin {
             .add_systems(
                 Update,
                 (
-                    sync_view_config_changes
+                    sync_view_config_projection
                         .run_if(resource_changed::<ViewConfig>)
-                        .after(ClientStep::Menu)
-                        .before(sync_camera_render_pipeline),
+                        .before(CameraPipelineSync),
                     sync_camera_render_pipeline
-                        .after(ClientStep::Menu)
-                        .before(ClientStep::Look),
-                    control_look.in_set(ClientStep::Look),
+                        .in_set(CameraPipelineSync)
+                        .before(RenderSyncStep::Rebase),
                 ),
             );
     }
@@ -562,7 +552,6 @@ fn setup_camera(
     state: Res<CameraState>,
     view_config: Res<ViewConfig>,
     presenter: Res<RenderScalePresenter>,
-    mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
     let rotation = Quat::from_euler(EulerRot::YXZ, state.yaw, state.pitch, 0.0);
     let (fog_start, fog_end) = view_config.fog_bounds();
@@ -645,17 +634,12 @@ fn setup_camera(
         GlobalZIndex(-100),
         Visibility::Hidden,
     ));
-
-    if let Ok(mut options) = cursor.single_mut() {
-        apply_cursor_lock(&mut options, state.cursor_locked);
-    }
 }
 
-fn sync_view_config_changes(
+fn sync_view_config_projection(
     view_config: Res<ViewConfig>,
     mut prev: Local<Option<(i64, u8)>>,
     mut camera: Query<(&mut DistanceFog, &mut Projection), With<FlyCamera>>,
-    mut primary: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let key = (view_config.radius_chunks, view_config.lod_max);
     if *prev == Some(key) {
@@ -678,28 +662,6 @@ fn sync_view_config_changes(
             perspective.far = far;
         }
     }
-    if let Ok(mut window) = primary.single_mut() {
-        window.title = view_config.window_title();
-    }
-}
-
-fn control_look(
-    motion: Res<AccumulatedMouseMotion>,
-    mut state: ResMut<CameraState>,
-    mut camera: Single<&mut Transform, With<FlyCamera>>,
-    primary: Query<&Window, With<PrimaryWindow>>,
-) {
-    let window_focused = primary.single().is_ok_and(|w| w.focused);
-    if !state.interactive || !window_focused || !state.cursor_locked || state.just_locked_this_frame
-    {
-        return;
-    }
-
-    if motion.delta != Vec2::ZERO {
-        state.yaw -= motion.delta.x * state.look_sensitivity;
-        state.pitch = (state.pitch - motion.delta.y * state.look_sensitivity).clamp(-1.54, 1.54);
-        camera.rotation = Quat::from_euler(EulerRot::YXZ, state.yaw, state.pitch, 0.0);
-    }
 }
 
 /// 当相机离锚点过远时整块平移坐标系，确保 `f32` 局部顶点永远保持高精度。
@@ -714,20 +676,6 @@ pub fn should_rebase(translation: Vec3) -> Option<[i64; 3]> {
     ])
 }
 
-pub fn apply_cursor_lock(options: &mut CursorOptions, locked: bool) {
-    let (target_grab, target_visible) = if locked {
-        (CursorGrabMode::Locked, false)
-    } else {
-        (CursorGrabMode::None, true)
-    };
-    if options.grab_mode != target_grab {
-        options.grab_mode = target_grab;
-    }
-    if options.visible != target_visible {
-        options.visible = target_visible;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use bevy::window::WindowResolution;
@@ -736,10 +684,7 @@ mod tests {
 
     fn setup_camera_pipeline_test_app(scale: RenderScale, with_images: bool) -> App {
         let mut app = App::new();
-        app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<AccumulatedMouseMotion>()
-            .init_resource::<Time>()
+        app.init_resource::<Time>()
             .insert_resource(ViewConfig::default())
             .insert_resource(CameraState::new(true))
             .insert_resource(RenderScalePresenter::new(scale));
@@ -753,7 +698,6 @@ mod tests {
                 resolution: WindowResolution::new(1280, 720),
                 ..default()
             },
-            CursorOptions::default(),
         ));
         app.add_plugins(CameraPlugin);
         app.update();

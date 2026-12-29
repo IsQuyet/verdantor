@@ -12,7 +12,7 @@ use std::time::Instant;
 use bevy::prelude::*;
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 use mesher::SurfaceGeometry;
-use voxel::{ChunkCoord, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
+use voxel::{ChunkCoord, LOD_LEVEL_COUNT, LodCoord};
 use world::VoxelWorld;
 
 use crate::arena::{ExtractedArenaDelta, SharedTerrainArena, TerrainGpuPools};
@@ -22,10 +22,9 @@ use crate::arena_render::{
     extract_terrain_draws, init_terrain_arena_layouts, init_terrain_culling,
     init_terrain_material_layout_holder, prepare_terrain_arena_pools, queue_terrain_arena_non_mesh,
 };
-use crate::camera::ClientStep;
+use crate::camera::RenderSyncStep;
 use crate::light_volume::LightVolumeUniformParams;
 use crate::lod_tree::{LodQuality, LodViewParams};
-use crate::mesh_pack::CHUNK_SIZE_METERS;
 use crate::visual_streamer::{VisualEvent, VisualStats, VisualStreamer};
 
 use gpu_cache::{GpuMeshLru, InstalledChunk, PendingInstallItem};
@@ -127,24 +126,6 @@ pub(super) struct SyncFrameProfileAccum {
     pub(super) gpu_lru_parked: u32,
     pub(super) gpu_lru_evicted: u32,
     pub(super) chunks_unloaded_immediate: u32,
-}
-
-/// 基准阶段边界对固定空间参考点的覆盖分类结果（绝不进入生产热路径）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpatialProbeStatus {
-    TargetPrecisionReady,
-    ValidParentFallback,
-    ValidEmptyAir,
-    MissingOrOverlapping,
-}
-
-/// 基准阶段边界的唯一空间需求与目标交付对账快照（绝不进入生产热路径）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
-pub struct SpatialDemandSnapshot {
-    pub desired_chunks: usize,
-    pub streamer_delivered_target_chunks: usize,
-    pub delivered_target_chunks: usize,
-    pub undelivered_target_chunks: usize,
 }
 
 /// 纯视觉流式宿主（仅持有 `VisualStreamer` 与异步打包通道，不托管权威世界、物理或存储）。
@@ -392,195 +373,42 @@ impl WorldSyncState {
         }
     }
 
-    /// 只读汇总当前唯一空间需求数与客户端已完成目标交付的块数（仅基准阶段边界调用）。
+    /// 判断指定 LOD 区块是否已安装至 GPU Arena 处于在屏集合。
+    #[inline]
     #[must_use]
-    pub fn spatial_demand_snapshot(
-        &self,
-        world: Option<&VoxelWorld>,
-        streamer: Option<&VisualStreamer>,
-    ) -> SpatialDemandSnapshot {
-        let (Some(world), Some(streamer)) = (world, streamer) else {
-            let queued_empty_swaps = self
-                .pending_swaps
-                .values()
-                .flat_map(|b| b.installs.values())
-                .filter(|slot| matches!(slot, SwapInstallSlot::Empty))
-                .count();
-            let queued = self.pending_pack.len()
-                + self.in_flight_pack.len()
-                + self.pending_install.len()
-                + queued_empty_swaps;
-            let installed = self.installed.len();
-            let desired = installed + queued;
-            return SpatialDemandSnapshot {
-                desired_chunks: desired,
-                streamer_delivered_target_chunks: desired,
-                delivered_target_chunks: installed,
-                undelivered_target_chunks: queued,
-            };
-        };
-
-        let (desired_chunks, streamer_delivered_target_chunks) =
-            streamer.spatial_demand_counts(world);
-        let client_queued_target = self
-            .pending_pack
-            .keys()
-            .chain(self.in_flight_pack.keys())
-            .chain(self.pending_install.keys())
-            .chain(self.pending_swaps.values().flat_map(|b| {
-                b.installs
-                    .iter()
-                    .filter_map(|(c, slot)| matches!(slot, SwapInstallSlot::Empty).then_some(c))
-            }))
-            .filter(|&&coord| streamer.is_target_delivered_desired(world, coord))
-            .count();
-        let delivered_target_chunks =
-            streamer_delivered_target_chunks.saturating_sub(client_queued_target);
-        let undelivered_target_chunks = desired_chunks.saturating_sub(delivered_target_chunks);
-        SpatialDemandSnapshot {
-            desired_chunks,
-            streamer_delivered_target_chunks,
-            delivered_target_chunks,
-            undelivered_target_chunks,
-        }
+    pub fn is_chunk_installed(&self, coord: LodCoord) -> bool {
+        self.installed.contains_key(&coord)
     }
 
-    /// 只读抽查单个世界坐标参考点的流式交付覆盖状态（仅基准阶段边界调用，零堆分配）。
+    /// 判断指定 LOD 区块是否位于待打包/待安装/待提交换挡批次队列中（只读观测，零堆分配）。
+    #[inline]
     #[must_use]
-    pub fn probe_spatial_point(
-        &self,
-        world_pos_m: [f32; 3],
-        world: Option<&VoxelWorld>,
-        streamer: Option<&VisualStreamer>,
-    ) -> SpatialProbeStatus {
-        let l0_coord = ChunkCoord::new(
-            (world_pos_m[0] / CHUNK_SIZE_METERS).floor() as i64,
-            (world_pos_m[1] / CHUNK_SIZE_METERS).floor() as i64,
-            (world_pos_m[2] / CHUNK_SIZE_METERS).floor() as i64,
-        );
-        let l0 = LodCoord::l0(l0_coord);
+    pub fn is_chunk_queued(&self, coord: LodCoord) -> bool {
+        self.pending_pack.contains_key(&coord)
+            || self.in_flight_pack.contains_key(&coord)
+            || self.pending_install.contains_key(&coord)
+            || self
+                .coord_to_swap
+                .get(&coord)
+                .and_then(|id| self.pending_swaps.get(id))
+                .is_some_and(|batch| batch.installs.contains_key(&coord))
+    }
 
-        let mut visible_count = 0_usize;
-        let mut visible_node = None;
-        let mut cur = l0;
-        loop {
-            if self.installed.contains_key(&cur) {
-                visible_count += 1;
-                visible_node = Some(cur);
-            }
-            if cur.level >= MAX_LOD_LEVEL {
-                break;
-            }
-            cur = cur.parent();
+    /// 逐一访问正在等待打包、安装或处于待提交空几何换挡槽中的 LOD 区块坐标（只读观测，零堆分配）。
+    pub fn visit_queued_target_chunks(&self, mut visit: impl FnMut(LodCoord)) {
+        for &coord in self.pending_pack.keys() {
+            visit(coord);
         }
-        if visible_count > 1 {
-            return SpatialProbeStatus::MissingOrOverlapping;
+        for &coord in self.in_flight_pack.keys() {
+            visit(coord);
         }
-
-        let is_client_queued = |node: LodCoord| -> bool {
-            self.pending_pack.contains_key(&node)
-                || self.in_flight_pack.contains_key(&node)
-                || self.pending_install.contains_key(&node)
-                || self
-                    .coord_to_swap
-                    .get(&node)
-                    .and_then(|id| self.pending_swaps.get(id))
-                    .is_some_and(|batch| batch.installs.contains_key(&node))
-        };
-
-        let (Some(world), Some(streamer)) = (world, streamer) else {
-            let mut any_queued = false;
-            let mut q = l0;
-            loop {
-                if is_client_queued(q) {
-                    any_queued = true;
-                    break;
-                }
-                if q.level >= MAX_LOD_LEVEL {
-                    break;
-                }
-                q = q.parent();
-            }
-            if any_queued {
-                return if visible_count == 1 {
-                    SpatialProbeStatus::ValidParentFallback
-                } else {
-                    SpatialProbeStatus::MissingOrOverlapping
-                };
-            }
-            if let Some(vis) = visible_node {
-                return if !self.is_pending_swap_unload(vis) {
-                    SpatialProbeStatus::TargetPrecisionReady
-                } else {
-                    SpatialProbeStatus::ValidParentFallback
-                };
-            }
-            return SpatialProbeStatus::MissingOrOverlapping;
-        };
-
-        let (
-            desired,
-            target_streamer_ready,
-            target_has_geometry,
-            streamer_cover_count,
-            is_point_air,
-        ) = streamer.probe_point_coverage(world, world_pos_m);
-        if streamer_cover_count > 1 {
-            return SpatialProbeStatus::MissingOrOverlapping;
+        for &coord in self.pending_install.keys() {
+            visit(coord);
         }
-        let Some(target) = desired else {
-            return if is_point_air && visible_count == 0 {
-                SpatialProbeStatus::ValidEmptyAir
-            } else {
-                SpatialProbeStatus::MissingOrOverlapping
-            };
-        };
-
-        let target_queued = is_client_queued(target);
-        if target_streamer_ready && !target_queued {
-            if target_has_geometry {
-                match visible_node {
-                    Some(vis)
-                        if vis == target
-                            && self.installed.contains_key(&target)
-                            && !self.is_pending_swap_unload(target) =>
-                    {
-                        SpatialProbeStatus::TargetPrecisionReady
-                    }
-                    Some(vis) if vis.level > target.level => {
-                        SpatialProbeStatus::ValidParentFallback
-                    }
-                    None | Some(_) => SpatialProbeStatus::MissingOrOverlapping,
-                }
-            } else {
-                match visible_node {
-                    None => {
-                        if is_point_air {
-                            SpatialProbeStatus::ValidEmptyAir
-                        } else {
-                            SpatialProbeStatus::TargetPrecisionReady
-                        }
-                    }
-                    Some(vis) if vis.level > target.level => {
-                        SpatialProbeStatus::ValidParentFallback
-                    }
-                    Some(_) => SpatialProbeStatus::MissingOrOverlapping,
-                }
-            }
-        } else {
-            match visible_node {
-                Some(vis) if vis.level > target.level => SpatialProbeStatus::ValidParentFallback,
-                Some(vis) if vis == target && self.installed.contains_key(&target) => {
-                    SpatialProbeStatus::ValidParentFallback
-                }
-                Some(vis) if vis.level < target.level => SpatialProbeStatus::ValidParentFallback,
-                Some(_) => SpatialProbeStatus::MissingOrOverlapping,
-                None => {
-                    if !target_has_geometry && is_point_air && streamer_cover_count == 1 {
-                        SpatialProbeStatus::ValidEmptyAir
-                    } else {
-                        SpatialProbeStatus::MissingOrOverlapping
-                    }
+        for batch in self.pending_swaps.values() {
+            for (&coord, slot) in &batch.installs {
+                if matches!(slot, SwapInstallSlot::Empty) {
+                    visit(coord);
                 }
             }
         }
@@ -654,8 +482,8 @@ impl Plugin for WorldSyncPlugin {
             .add_systems(
                 Update,
                 (
-                    rebase_world_origin.in_set(ClientStep::Rebase),
-                    drive_world_streaming.in_set(ClientStep::Stream),
+                    rebase_world_origin.in_set(RenderSyncStep::Rebase),
+                    drive_world_streaming.in_set(RenderSyncStep::Stream),
                 ),
             );
 

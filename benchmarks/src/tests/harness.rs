@@ -277,13 +277,11 @@ pub(super) fn build_headless_bench_app(
         .configure_sets(
             Update,
             (
-                ClientStep::Menu,
-                ClientStep::Look,
-                ClientStep::Move,
-                ClientStep::Rebase,
-                ClientStep::Stream,
-                ClientStep::Edit,
-                ClientStep::Hud,
+                BenchScheduleStep::Move,
+                RenderSyncStep::Rebase,
+                RenderSyncStep::Stream,
+                BenchScheduleStep::Edit,
+                BenchScheduleStep::Hud,
             )
                 .chain(),
         )
@@ -367,7 +365,7 @@ pub(super) fn build_headless_bench_app(
         content: ContentRegistry::builtin_core_arc(),
         outcome,
     })
-    .add_systems(Update, observe_stream_step.in_set(ClientStep::Stream));
+    .add_systems(Update, observe_stream_step.in_set(RenderSyncStep::Stream));
 
     if visible_mesh {
         let (runtime, vworld_slot, visual_host) = build_test_flat_world(seed);
@@ -376,7 +374,7 @@ pub(super) fn build_headless_bench_app(
             .insert_non_send(visual_host)
             .add_systems(
                 Update,
-                drive_real_visual_sync_test.in_set(ClientStep::Stream),
+                drive_real_visual_sync_test.in_set(RenderSyncStep::Stream),
             );
     }
 

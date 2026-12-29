@@ -1,4 +1,5 @@
 mod app;
+mod camera;
 mod diagnostics;
 mod interaction;
 mod settings;
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 
 use content::core_pack::is_blank_os;
 use renderer::LodQuality;
-use renderer::config::parse_lod_quality_arg;
+use renderer::config::parse_lod_quality_str;
 use voxel::MAX_LOD_LEVEL;
 
 use crate::app::runtime::parse_cli_seed_arg;
@@ -40,6 +41,10 @@ pub(crate) struct CliOptions {
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
     parse_args_from(env::args_os().skip(1))
+}
+
+fn parse_lod_quality_arg(raw: &str) -> Result<LodQuality, String> {
+    parse_lod_quality_str(raw).map_err(|err| format!("--lod-quality: {err}"))
 }
 
 fn require_utf8_arg<'a>(flag: &str, raw: &'a OsStr) -> Result<&'a str, String> {

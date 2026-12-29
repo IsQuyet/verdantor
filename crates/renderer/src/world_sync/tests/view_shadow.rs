@@ -19,6 +19,7 @@ use crate::lod_tree::{
     LodViewParams,
 };
 use crate::material::SharedTerrainMaterial;
+use crate::mesh_pack::CHUNK_SIZE_METERS;
 use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig};
 
 use super::super::view_stream::{INTERACTIVE_MAX_PENDING_INSTALL, streaming_in_flight_limits};

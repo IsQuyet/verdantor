@@ -16,10 +16,11 @@ use voxel::{CHUNK_EDGE, ChunkCoord, VOXEL_SIZE_METERS};
 use world::VoxelWorld;
 
 use crate::app::runtime::WorldRuntime;
+use crate::camera::ClientStep;
 use crate::interaction::player::{MoveMode, PlayerState};
 use crate::ui::inventory::PlayerInventory;
 use crate::ui::menu::PauseMenuState;
-use renderer::camera::{CameraState, ClientStep, FlyCamera};
+use renderer::camera::{CameraState, FlyCamera};
 use renderer::day_night::HandheldLightTarget;
 use renderer::light_volume::LightVolumeState;
 use renderer::material::SharedTerrainMaterial;

@@ -5,9 +5,88 @@ use bevy_framepace::Limiter;
 use serde::Serialize;
 
 use renderer::camera::{CameraState, ViewConfig};
-use renderer::config::{AntiAliasing, MaxFps, RenderScale};
+use renderer::config::{
+    AntiAliasing, MaxFps, RenderScale, parse_anti_aliasing_str, parse_max_fps_str,
+    parse_render_scale_str, validate_window_height, validate_window_width,
+};
 
 use super::export::{default_bench_output_dir, default_bench_report_path_in};
+
+/// 解析 CLI `--render-scale <50|75|85|100>` 参数（复用 `renderer::config` 校验口径）。
+pub(crate) fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
+    parse_render_scale_str(raw).map_err(|err| format!("--render-scale: {err}"))
+}
+
+/// 解析 CLI `--aa <off|smaa|taa|2x|4x>` 参数（复用 `renderer::config` 校验口径）。
+pub(crate) fn parse_anti_aliasing_arg(raw: &str) -> Result<AntiAliasing, String> {
+    parse_anti_aliasing_str(raw).map_err(|err| format!("--aa: {err}"))
+}
+
+/// 解析 CLI `--max-fps <off|60|90|120|165|N>` 参数（复用 `renderer::config` 校验口径）。
+pub(crate) fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
+    parse_max_fps_str(raw).map_err(|err| format!("--max-fps: {err}"))
+}
+
+/// 解析 CLI `--resolution <WxH>` 参数（支持大小写 `x`/`X` 并复用 `renderer::config` 范围校验）。
+pub(crate) fn parse_resolution_arg(raw: &str) -> Result<(u32, u32), String> {
+    let trimmed = raw.trim();
+    let Some((w_str, h_str)) = trimmed.split_once(['x', 'X']) else {
+        return Err(format!(
+            "--resolution 参数 '{raw}' 无效（应为 <W>x<H>，例如 1920x1080）"
+        ));
+    };
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!(
+            "--resolution 参数 '{raw}' 无效（宽高必须为正整数）"
+        ));
+    }
+    let width: u32 = w_str
+        .parse()
+        .map_err(|e| format!("--resolution 宽度 '{w_str}' 无效: {e}"))?;
+    let height: u32 = h_str
+        .parse()
+        .map_err(|e| format!("--resolution 高度 '{h_str}' 无效: {e}"))?;
+    validate_window_width(width).map_err(|err| format!("--resolution '{raw}': {err}"))?;
+    validate_window_height(height).map_err(|err| format!("--resolution '{raw}': {err}"))?;
+    Ok((width, height))
+}
+
+/// CLI `--repro-pose <x,y,z,yaw,pitch>` 解析后的可复现相机位姿。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ReproPose {
+    pub(crate) pos: [f32; 3],
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
+}
+
+/// 解析 `--repro-pose <x,y,z,yaw,pitch>`（5 个有限浮点数，俯仰角自动夹紧至安全视角范围）。
+pub(crate) fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 5 {
+        return Err(format!(
+            "--repro-pose 参数 '{raw}' 无效（应为 x,y,z,yaw,pitch，共 5 个逗号分隔数字）"
+        ));
+    }
+    let mut vals = [0.0_f32; 5];
+    for (i, part) in parts.iter().enumerate() {
+        let v: f32 = part
+            .parse()
+            .map_err(|e| format!("--repro-pose 第 {} 项 '{}' 解析失败: {e}", i + 1, part))?;
+        if !v.is_finite() {
+            return Err(format!("--repro-pose 第 {} 项必须为有限数字", i + 1));
+        }
+        vals[i] = v;
+    }
+    Ok(ReproPose {
+        pos: [vals[0], vals[1], vals[2]],
+        yaw: vals[3],
+        pitch: vals[4].clamp(-1.55, 1.55),
+    })
+}
 
 pub(crate) const BENCH_SCHEMA_VERSION: u32 = 3;
 pub(crate) const QUALITY_STANDARD_SINGLE_STRICT: &str = "single_strict";

@@ -3921,7 +3921,6 @@ dependencies = [
  "rayon",
  "serde",
  "thread-priority",
- "toml",
  "voxel",
  "world",
  "worldgen",

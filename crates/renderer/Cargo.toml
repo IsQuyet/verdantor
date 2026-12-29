@@ -20,7 +20,6 @@ mesher = { path = "../mesher" }
 rayon.workspace = true
 serde.workspace = true
 thread-priority.workspace = true
-toml.workspace = true
 voxel = { path = "../voxel" }
 world = { path = "../world" }
 worldgen = { path = "../worldgen" }

@@ -2,14 +2,188 @@
 use bevy::diagnostic::DiagnosticsStore;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use voxel::{CHUNK_SIZE_METERS, ChunkCoord, LodCoord, MAX_LOD_LEVEL};
 use world::VoxelWorld;
 
 use renderer::camera::{CameraState, FlyCamera, ViewConfig};
 use renderer::telemetry::MainCpuFrameTimer;
 use renderer::visual_streamer::VisualStreamer;
-use renderer::world_sync::{
-    ActiveVoxelWorld, SharedRenderTelemetry, SpatialProbeStatus, VisualHost, WorldSyncState,
-};
+use renderer::world_sync::{ActiveVoxelWorld, SharedRenderTelemetry, VisualHost, WorldSyncState};
+
+/// 基准阶段边界对固定空间参考点的覆盖分类结果（仅基准自检路径使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpatialProbeStatus {
+    TargetPrecisionReady,
+    ValidParentFallback,
+    ValidEmptyAir,
+    MissingOrOverlapping,
+}
+
+/// 基准阶段边界的唯一空间需求与目标交付对账快照（仅基准自检路径使用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SpatialDemandSnapshot {
+    pub(crate) desired_chunks: usize,
+    pub(crate) streamer_delivered_target_chunks: usize,
+    pub(crate) delivered_target_chunks: usize,
+    pub(crate) undelivered_target_chunks: usize,
+}
+
+/// 只读汇总当前唯一空间需求数与目标交付完成块数（仅基准阶段边界调用）。
+pub(crate) fn spatial_demand_snapshot(
+    sync: &WorldSyncState,
+    world: Option<&VoxelWorld>,
+    streamer: Option<&VisualStreamer>,
+) -> SpatialDemandSnapshot {
+    let (Some(world), Some(streamer)) = (world, streamer) else {
+        let mut queued = 0_usize;
+        sync.visit_queued_target_chunks(|_| queued += 1);
+        let installed = sync.visible_mesh_count();
+        let desired = installed + queued;
+        return SpatialDemandSnapshot {
+            desired_chunks: desired,
+            streamer_delivered_target_chunks: desired,
+            delivered_target_chunks: installed,
+            undelivered_target_chunks: queued,
+        };
+    };
+
+    let (desired_chunks, streamer_delivered_target_chunks) = streamer.spatial_demand_counts(world);
+    let mut client_queued_target = 0_usize;
+    sync.visit_queued_target_chunks(|coord| {
+        if streamer.is_target_delivered_desired(world, coord) {
+            client_queued_target += 1;
+        }
+    });
+    let delivered_target_chunks =
+        streamer_delivered_target_chunks.saturating_sub(client_queued_target);
+    let undelivered_target_chunks = desired_chunks.saturating_sub(delivered_target_chunks);
+    SpatialDemandSnapshot {
+        desired_chunks,
+        streamer_delivered_target_chunks,
+        delivered_target_chunks,
+        undelivered_target_chunks,
+    }
+}
+
+/// 只读抽查单个世界坐标参考点的流式交付覆盖状态（仅基准阶段边界调用，零堆分配）。
+pub(crate) fn probe_spatial_point(
+    sync: &WorldSyncState,
+    world_pos_m: [f32; 3],
+    world: Option<&VoxelWorld>,
+    streamer: Option<&VisualStreamer>,
+) -> SpatialProbeStatus {
+    let l0_coord = ChunkCoord::new(
+        (world_pos_m[0] / CHUNK_SIZE_METERS).floor() as i64,
+        (world_pos_m[1] / CHUNK_SIZE_METERS).floor() as i64,
+        (world_pos_m[2] / CHUNK_SIZE_METERS).floor() as i64,
+    );
+    let l0 = LodCoord::l0(l0_coord);
+
+    let mut visible_count = 0_usize;
+    let mut visible_node = None;
+    let mut cur = l0;
+    loop {
+        if sync.is_chunk_installed(cur) {
+            visible_count += 1;
+            visible_node = Some(cur);
+        }
+        if cur.level >= MAX_LOD_LEVEL {
+            break;
+        }
+        cur = cur.parent();
+    }
+    if visible_count > 1 {
+        return SpatialProbeStatus::MissingOrOverlapping;
+    }
+
+    let (Some(world), Some(streamer)) = (world, streamer) else {
+        let mut any_queued = false;
+        let mut q = l0;
+        loop {
+            if sync.is_chunk_queued(q) {
+                any_queued = true;
+                break;
+            }
+            if q.level >= MAX_LOD_LEVEL {
+                break;
+            }
+            q = q.parent();
+        }
+        if any_queued {
+            return if visible_count == 1 {
+                SpatialProbeStatus::ValidParentFallback
+            } else {
+                SpatialProbeStatus::MissingOrOverlapping
+            };
+        }
+        if let Some(vis) = visible_node {
+            return if !sync.is_pending_swap_unload(vis) {
+                SpatialProbeStatus::TargetPrecisionReady
+            } else {
+                SpatialProbeStatus::ValidParentFallback
+            };
+        }
+        return SpatialProbeStatus::MissingOrOverlapping;
+    };
+
+    let (desired, target_streamer_ready, target_has_geometry, streamer_cover_count, is_point_air) =
+        streamer.probe_point_coverage(world, world_pos_m);
+    if streamer_cover_count > 1 {
+        return SpatialProbeStatus::MissingOrOverlapping;
+    }
+    let Some(target) = desired else {
+        return if is_point_air && visible_count == 0 {
+            SpatialProbeStatus::ValidEmptyAir
+        } else {
+            SpatialProbeStatus::MissingOrOverlapping
+        };
+    };
+
+    let target_queued = sync.is_chunk_queued(target);
+    if target_streamer_ready && !target_queued {
+        if target_has_geometry {
+            match visible_node {
+                Some(vis)
+                    if vis == target
+                        && sync.is_chunk_installed(target)
+                        && !sync.is_pending_swap_unload(target) =>
+                {
+                    SpatialProbeStatus::TargetPrecisionReady
+                }
+                Some(vis) if vis.level > target.level => SpatialProbeStatus::ValidParentFallback,
+                None | Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+            }
+        } else {
+            match visible_node {
+                None => {
+                    if is_point_air {
+                        SpatialProbeStatus::ValidEmptyAir
+                    } else {
+                        SpatialProbeStatus::TargetPrecisionReady
+                    }
+                }
+                Some(vis) if vis.level > target.level => SpatialProbeStatus::ValidParentFallback,
+                Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+            }
+        }
+    } else {
+        match visible_node {
+            Some(vis) if vis.level > target.level => SpatialProbeStatus::ValidParentFallback,
+            Some(vis) if vis == target && sync.is_chunk_installed(target) => {
+                SpatialProbeStatus::ValidParentFallback
+            }
+            Some(vis) if vis.level < target.level => SpatialProbeStatus::ValidParentFallback,
+            Some(_) => SpatialProbeStatus::MissingOrOverlapping,
+            None => {
+                if !target_has_geometry && is_point_air && streamer_cover_count == 1 {
+                    SpatialProbeStatus::ValidEmptyAir
+                } else {
+                    SpatialProbeStatus::MissingOrOverlapping
+                }
+            }
+        }
+    }
+}
 
 use super::config::{
     BenchStage, EXPLORE_SEGMENT_DISTANCE_M, EXPLORE_TARGET_DISTANCE_M, MOVING_TARGET_DISTANCE_L0_M,
@@ -23,10 +197,10 @@ use super::report_model::{
 use super::runner::{BenchRunner, MoveSampleCtx};
 use super::stats::{DeliveryProbeTracker, ExploreSegmentTracker, MovingTracker};
 
-/// 在 `ClientStep::Move` 按统一单调时钟边界采集并结算 warmup/steady/移动路由帧耗、位移、队列计数与相机步进。
+/// 在 `BenchScheduleStep::Move` 按统一单调时钟边界采集并结算 warmup/steady/移动路由帧耗、位移、队列计数与相机步进。
 #[expect(
     clippy::too_many_arguments,
-    reason = "统一在 ClientStep::Move 边界对齐帧耗采样、轨迹锚定、位移推进与跨段计数结算"
+    reason = "统一在 BenchScheduleStep::Move 边界对齐帧耗采样、轨迹锚定、位移推进与跨段计数结算"
 )]
 pub(super) fn step_benchmark_move(
     mut runner: ResMut<BenchRunner>,
@@ -651,7 +825,7 @@ pub(super) fn sample_spatial_probes(
         ..SpatialProbeSummary::default()
     };
     for pt in points {
-        match sync.probe_spatial_point(pt, world, streamer) {
+        match probe_spatial_point(sync, pt, world, streamer) {
             SpatialProbeStatus::TargetPrecisionReady => summary.target_precision_ready += 1,
             SpatialProbeStatus::ValidParentFallback => summary.valid_parent_fallback += 1,
             SpatialProbeStatus::ValidEmptyAir => summary.valid_empty_air += 1,
@@ -670,7 +844,7 @@ fn capture_delivery_leg_snapshot(
 ) -> DeliveryLegSnapshot {
     let pipeline = PipelineEndSnapshot::capture(sync);
     let unfinished_work_total = pipeline.total_unfinished_work();
-    let spatial_demand = sync.spatial_demand_snapshot(world, streamer);
+    let spatial_demand = spatial_demand_snapshot(sync, world, streamer);
     let spatial_probes = sample_spatial_probes(sync, world, streamer, anchor_pos_m, view_config);
     DeliveryLegSnapshot {
         unfinished_work_total,

@@ -215,7 +215,7 @@ pub(super) struct PersistExecState {
     pub(super) error: Option<String>,
 }
 
-/// 在 `ClientStep::Edit`（流式更新之后）推进 `edit` 与 `persist` 阶段的实时体素编辑、同步打包与渲染回签提交。
+/// 在 `BenchScheduleStep::Edit`（流式更新之后）推进 `edit` 与 `persist` 阶段的实时体素编辑、同步打包与渲染回签提交。
 #[expect(
     clippy::too_many_arguments,
     reason = "编辑与持久化基准步进系统需在同一帧协调流式器、体素编辑、光照同步与 GPU 替换"

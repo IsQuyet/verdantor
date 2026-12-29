@@ -1,8 +1,6 @@
 use std::borrow::Cow;
 
 use crate::lod_tree::LodQuality;
-use crate::visual_streamer::ThreadBudget;
-use bevy::app::{TaskPoolOptions, TaskPoolThreadAssignmentPolicy};
 use bevy::render::view::Msaa;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -181,11 +179,6 @@ pub fn parse_render_scale_str(raw: &str) -> Result<RenderScale, String> {
         .ok_or_else(|| format!("render_scale 参数 '{raw}' 无效（仅支持 50、75、85 或 100）"))
 }
 
-/// 解析 CLI `--render-scale <50|75|85|100>` 参数（支持可选 `%` 后缀，与 `settings.toml` 复用同一校验口径）。
-pub fn parse_render_scale_arg(raw: &str) -> Result<RenderScale, String> {
-    parse_render_scale_str(raw).map_err(|err| format!("--render-scale: {err}"))
-}
-
 /// 3D 抗锯齿模式（`Off` / `SMAA High` / `TAA + RCAS (0.6)` / `MSAA 2x` / `MSAA 4x`，默认 `SMAA High`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum AntiAliasing {
@@ -271,11 +264,6 @@ pub fn parse_anti_aliasing_str(raw: &str) -> Result<AntiAliasing, String> {
     }
 }
 
-/// 解析 CLI `--aa <off|smaa|taa|2x|4x>` 参数（与 `settings.toml` 复用同一校验口径）。
-pub fn parse_anti_aliasing_arg(raw: &str) -> Result<AntiAliasing, String> {
-    parse_anti_aliasing_str(raw).map_err(|err| format!("--aa: {err}"))
-}
-
 /// 唯一权威的 `lod_quality` 字符串解析与校验函数（大小写不敏感，CLI `--lod-quality` 与 `settings.toml` 共用）。
 pub fn parse_lod_quality_str(raw: &str) -> Result<LodQuality, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -286,11 +274,6 @@ pub fn parse_lod_quality_str(raw: &str) -> Result<LodQuality, String> {
             "lod_quality 参数 '{raw}' 无效（应为 low / med / medium / high）"
         )),
     }
-}
-
-/// 解析 CLI `--lod-quality <low|med|high>` 参数（与 `settings.toml` 复用同一校验口径）。
-pub fn parse_lod_quality_arg(raw: &str) -> Result<LodQuality, String> {
-    parse_lod_quality_str(raw).map_err(|err| format!("--lod-quality: {err}"))
 }
 
 /// 计算实际 3D 内部渲染像素尺寸（缩放挡位 `< 100%` 时对齐偶数像素并保底 `>= 320x240`）。
@@ -449,36 +432,45 @@ pub fn parse_max_fps_str(raw: &str) -> Result<MaxFps, String> {
     validate_max_fps_u32(fps)
 }
 
-/// 唯一权威的 TOML `max_fps` 值解析与校验函数（复用 [`validate_max_fps_u32`] 与 [`parse_max_fps_str`]）。
-///
-/// 拒绝 `0`、负数、越界整数、浮点数、非法字符串及布尔/数组/表等错误类型。
-pub fn parse_max_fps_toml_value(value: &toml::Value) -> Result<MaxFps, String> {
-    match value {
-        toml::Value::Integer(v) => {
-            let fps = u32::try_from(*v).map_err(|_| {
-                format!(
-                    "max_fps 值 '{v}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
-                )
-            })?;
-            validate_max_fps_u32(fps)
-        }
-        toml::Value::String(s) => parse_max_fps_str(s),
-        other => Err(format!(
-            "max_fps 值 '{other}' 类型无效（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS} 整数）"
-        )),
-    }
-}
-
 impl<'de> Deserialize<'de> for MaxFps {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = toml::Value::deserialize(deserializer)?;
-        parse_max_fps_toml_value(&raw).map_err(de::Error::custom)
-    }
-}
+        struct MaxFpsVisitor;
 
-/// 解析 CLI `--max-fps <off|60|90|120|165|N>` 参数（与 `settings.toml` 复用同一校验口径）。
-pub fn parse_max_fps_arg(raw: &str) -> Result<MaxFps, String> {
-    parse_max_fps_str(raw).map_err(|err| format!("--max-fps: {err}"))
+        impl de::Visitor<'_> for MaxFpsVisitor {
+            type Value = MaxFps;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    f,
+                    "off/unlimited or an integer in {MIN_MAX_FPS}..={MAX_MAX_FPS}"
+                )
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                let fps = u32::try_from(v).map_err(|_| {
+                    E::custom(format!(
+                        "max_fps 值 '{v}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
+                    ))
+                })?;
+                validate_max_fps_u32(fps).map_err(E::custom)
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                let fps = u32::try_from(v).map_err(|_| {
+                    E::custom(format!(
+                        "max_fps 值 '{v}' 超出范围（仅支持 off/unlimited 或 {MIN_MAX_FPS}..={MAX_MAX_FPS}）"
+                    ))
+                })?;
+                validate_max_fps_u32(fps).map_err(E::custom)
+            }
+
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                parse_max_fps_str(s).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(MaxFpsVisitor)
+    }
 }
 
 /// 唯一权威的窗口宽度范围校验函数（CLI `--resolution` 与 `settings.toml` 共用）。
@@ -499,85 +491,4 @@ pub fn validate_window_height(height: u32) -> Result<u32, String> {
         ));
     }
     Ok(height)
-}
-
-/// 解析 CLI `--resolution <WxH>` 参数（支持大小写 `x`/`X` 并校验物理像素范围）。
-pub fn parse_resolution_arg(raw: &str) -> Result<(u32, u32), String> {
-    let trimmed = raw.trim();
-    let Some((w_str, h_str)) = trimmed.split_once(['x', 'X']) else {
-        return Err(format!(
-            "--resolution 参数 '{raw}' 无效（应为 <W>x<H>，例如 1920x1080）"
-        ));
-    };
-    if w_str.is_empty()
-        || h_str.is_empty()
-        || !w_str.bytes().all(|b| b.is_ascii_digit())
-        || !h_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(format!(
-            "--resolution 参数 '{raw}' 无效（宽高必须为正整数）"
-        ));
-    }
-    let width: u32 = w_str
-        .parse()
-        .map_err(|e| format!("--resolution 宽度 '{w_str}' 无效: {e}"))?;
-    let height: u32 = h_str
-        .parse()
-        .map_err(|e| format!("--resolution 高度 '{h_str}' 无效: {e}"))?;
-    validate_window_width(width).map_err(|err| format!("--resolution '{raw}': {err}"))?;
-    validate_window_height(height).map_err(|err| format!("--resolution '{raw}': {err}"))?;
-    Ok((width, height))
-}
-
-/// CLI `--repro-pose <x,y,z,yaw,pitch>` 解析后的可复现相机位姿。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ReproPose {
-    pub pos: [f32; 3],
-    pub yaw: f32,
-    pub pitch: f32,
-}
-
-/// 解析 `--repro-pose <x,y,z,yaw,pitch>`（5 个有限浮点数，俯仰角自动夹紧至安全视角范围）。
-pub fn parse_repro_pose_arg(raw: &str) -> Result<ReproPose, String> {
-    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
-    if parts.len() != 5 {
-        return Err(format!(
-            "--repro-pose 参数 '{raw}' 无效（应为 x,y,z,yaw,pitch，共 5 个逗号分隔数字）"
-        ));
-    }
-    let mut vals = [0.0_f32; 5];
-    for (i, part) in parts.iter().enumerate() {
-        let v: f32 = part
-            .parse()
-            .map_err(|e| format!("--repro-pose 第 {} 项 '{}' 解析失败: {e}", i + 1, part))?;
-        if !v.is_finite() {
-            return Err(format!("--repro-pose 第 {} 项必须为有限数字", i + 1));
-        }
-        vals[i] = v;
-    }
-    Ok(ReproPose {
-        pos: [vals[0], vals[1], vals[2]],
-        yaw: vals[3],
-        pitch: vals[4].clamp(-1.55, 1.55),
-    })
-}
-
-/// 将统一线程预算转换为 Bevy `TaskPoolOptions`（客户端与独立基准共享同一配额契约）。
-#[must_use]
-pub fn build_task_pool_options(budget: ThreadBudget) -> TaskPoolOptions {
-    let fixed = |n: usize| TaskPoolThreadAssignmentPolicy {
-        min_threads: n,
-        max_threads: n,
-        percent: 1.0,
-        on_thread_spawn: None,
-        on_thread_destroy: None,
-    };
-    let total = budget.bevy_io + budget.bevy_async_compute + budget.bevy_compute;
-    TaskPoolOptions {
-        min_total_threads: total,
-        max_total_threads: total,
-        io: fixed(budget.bevy_io),
-        async_compute: fixed(budget.bevy_async_compute),
-        compute: fixed(budget.bevy_compute),
-    }
 }

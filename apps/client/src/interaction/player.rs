@@ -7,9 +7,10 @@ use physics::{
 use simulation::WorldPhysicsSource;
 
 use crate::app::runtime::WorldRuntime;
+use crate::camera::ClientStep;
 use crate::ui::inventory::PlayerInventory;
 use crate::ui::menu::PauseMenuState;
-use renderer::camera::{CameraState, ClientStep, FlyCamera};
+use renderer::camera::{CameraState, FlyCamera};
 use renderer::world_sync::ActiveVoxelWorld;
 
 const FLY_BASE_SPEED_MPS: f32 = 24.0;
