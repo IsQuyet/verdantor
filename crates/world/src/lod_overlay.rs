@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use voxel::{ChunkCoord, ChunkData, LodCoord, MAX_LOD_LEVEL};
+use voxel::{CHUNK_EDGE, ChunkCoord, ChunkData, LodCoord, MAX_LOD_LEVEL};
 
 /// 稀疏 L0 脏块到 L1–L4 远景粗块的按需叠加索引与共享数据缓存。
 #[derive(Default)]
@@ -216,6 +216,41 @@ const fn max_lod_halo_chunk_margins(max_lod: u8) -> (i64, i64) {
     (margin_pos, margin_neg)
 }
 
+/// 判定本次体素编辑是否触及粗节点 `lod` 的真实 `36³` 共享 L0 Halo 采样带（`[-2*step, span + step]`）。
+///
+/// 空输入或体素跨度溢出时保守返回 `true`，避免漏刷；未触及 Halo 的远端编辑返回 `false`，不制造伪刷新。
+#[must_use]
+pub fn edited_voxels_touch_lod_halo(lod: LodCoord, edited_voxels: &[[i64; 3]]) -> bool {
+    if lod.level == 0 {
+        return false;
+    }
+    let Some(origin) = lod.origin_voxel() else {
+        return true;
+    };
+    let step = 1_i128 << lod.level;
+    let span = i128::from(CHUNK_EDGE) * step;
+    let lo = [
+        i128::from(origin[0]) - 2 * step,
+        i128::from(origin[1]) - 2 * step,
+        i128::from(origin[2]) - 2 * step,
+    ];
+    let hi = [
+        i128::from(origin[0]) + span + step,
+        i128::from(origin[1]) + span + step,
+        i128::from(origin[2]) + span + step,
+    ];
+    edited_voxels.is_empty()
+        || edited_voxels.iter().copied().any(|v| {
+            let p = [i128::from(v[0]), i128::from(v[1]), i128::from(v[2])];
+            p[0] >= lo[0]
+                && p[0] <= hi[0]
+                && p[1] >= lo[1]
+                && p[1] <= hi[1]
+                && p[2] >= lo[2]
+                && p[2] <= hi[2]
+        })
+}
+
 /// 枚举 `36³`（自然）与 `34³`（方块）边带可能与指定 L0 块相交的全部 `1..=max_lod` 父级 `LodCoord`。
 pub(crate) fn for_each_affected_lod(coord: ChunkCoord, max_lod: u8, f: impl FnMut(LodCoord)) {
     for_each_affected_lod_range(coord, 1, max_lod, f);
@@ -298,5 +333,37 @@ mod tests {
         assert!(overlay.get_cached_chunk(origin).is_none());
         assert!(overlay.dirty_ys_in_col(0, 0).is_empty());
         assert!(overlay.has_dirty_in_node(LodCoord::l0(far)));
+    }
+
+    #[test]
+    fn edited_voxels_touch_lod_halo_respects_exact_bounds() {
+        let l1_origin = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+        // L1 步长 step = 2, span = 64 -> 精确 Halo 区间为 [-4, 66]。
+        assert!(!edited_voxels_touch_lod_halo(
+            LodCoord::l0(ChunkCoord::new(0, 0, 0)),
+            &[[0, 0, 0]]
+        ));
+        assert!(edited_voxels_touch_lod_halo(l1_origin, &[]));
+        assert!(edited_voxels_touch_lod_halo(l1_origin, &[[-4, 16, 16]]));
+        assert!(edited_voxels_touch_lod_halo(l1_origin, &[[66, 16, 16]]));
+        assert!(!edited_voxels_touch_lod_halo(l1_origin, &[[-5, 16, 16]]));
+        assert!(!edited_voxels_touch_lod_halo(l1_origin, &[[67, 16, 16]]));
+
+        // L0 块 (2, 2, 0) 内部编辑 [68, 68, 4] 仅触及所属 L1 (1, 1, 0)，绝不波及其余 7 个相邻 L1 节点。
+        let owner = LodCoord::new(1, ChunkCoord::new(1, 1, 0));
+        assert!(edited_voxels_touch_lod_halo(owner, &[[68, 68, 4]]));
+        let mut neighbors = Vec::new();
+        for_each_affected_lod(ChunkCoord::new(2, 2, 0), 1, |lod| {
+            if lod != owner {
+                neighbors.push(lod);
+            }
+        });
+        assert_eq!(neighbors.len(), 7);
+        for nb in neighbors {
+            assert!(
+                !edited_voxels_touch_lod_halo(nb, &[[68, 68, 4]]),
+                "内部编辑 [68, 68, 4] 不得波及相邻 L1 节点 {nb:?}"
+            );
+        }
     }
 }

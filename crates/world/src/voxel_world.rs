@@ -86,7 +86,7 @@ pub struct WorldEditReport {
     pub modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
     /// 本次全部受影响的权威 L0 区块坐标（按坐标排序去重，包含受边界影响的邻块）。
     pub dirty_chunks: Vec<ChunkCoord>,
-    /// 本次受影响的粗尺度 LOD 节点（`1..=MAX_LOD_LEVEL`，按层级与坐标排序去重）。
+    /// 本次受影响的粗尺度 LOD 节点（`1..=MAX_LOD_LEVEL`，已按精确编辑坐标的 `36³` 共享 L0 Halo 采样带过滤，并按层级与坐标排序去重）。
     pub affected_lods: Vec<LodCoord>,
     /// 提交后的单调全局权威版本号（无有效写入时保持不变）。
     pub world_rev: u64,
@@ -98,6 +98,7 @@ pub struct WorldChange {
     pub world_rev: u64,
     pub modified_coords: Vec<ChunkCoord>,
     pub dirty_chunks: Vec<ChunkCoord>,
+    /// 已按精确编辑坐标的 `36³` 共享 L0 Halo 采样带过滤的受影响粗尺度 LOD 节点。
     pub affected_lods: Vec<LodCoord>,
     pub modified_voxels: usize,
 }
@@ -416,12 +417,6 @@ impl VoxelWorld {
             return RegionClass::MaybeSurface;
         }
         self.generator.classify_lod_node(LodCoord::l0(coord))
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn vdb_contains_for_test(&self, coord: ChunkCoord) -> bool {
-        self.vdb_present.contains(&coord)
     }
 
     #[cfg(test)]

@@ -267,7 +267,7 @@ fn checkpoint_failure_restores_dirty_chunks_and_success_evicts_cold_pages() {
     let _ = world.edit_block(target, BlockId(4)).unwrap();
     assert_eq!(world.dirty_chunk_count(), 1);
     assert_eq!(world.pending_dirty_chunks(), 1);
-    assert!(world.vdb_contains_for_test(coord));
+    assert!(world.vdb_has_chunk(coord));
 
     // 首次取走检查点载荷并模拟失败：全量退回 dirty_chunks 且不释放内存页。
     let batch = world.take_dirty_chunks_for_checkpoint();
@@ -281,14 +281,14 @@ fn checkpoint_failure_restores_dirty_chunks_and_success_evicts_cold_pages() {
     world.apply_checkpoint_result(false, &[coord]);
     assert_eq!(world.dirty_chunk_count(), 1);
     assert_eq!(world.flushing_chunk_count_for_test(), 0);
-    assert!(world.vdb_contains_for_test(coord));
+    assert!(world.vdb_has_chunk(coord));
 
     // 重试成功且期间未再变脏 -> 清理 flushing 并释放冷页。
     let retry = world.take_dirty_chunks_for_checkpoint();
     assert_eq!(retry.len(), 1);
     world.apply_checkpoint_result(true, &[]);
     assert_eq!(world.pending_dirty_chunks(), 0);
-    assert!(!world.vdb_contains_for_test(coord));
+    assert!(!world.vdb_has_chunk(coord));
 
     // 再次编辑并验证：刷写期间并发变脏时，成功回执不得误淘汰最新内存页。
     let _ = world.edit_block(target, BlockId(7)).unwrap();
@@ -296,7 +296,7 @@ fn checkpoint_failure_restores_dirty_chunks_and_success_evicts_cold_pages() {
     let _ = world.edit_block([41, 192, 40], BlockId(8)).unwrap();
     world.apply_checkpoint_result(true, &[]);
     assert_eq!(world.dirty_chunk_count(), 1);
-    assert!(world.vdb_contains_for_test(coord));
+    assert!(world.vdb_has_chunk(coord));
     assert_eq!(world.sample_voxel([41, 192, 40]).unwrap().block, BlockId(8));
 
     // 验证摘要查询与只读态拒绝写入。

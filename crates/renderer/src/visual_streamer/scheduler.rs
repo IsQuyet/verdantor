@@ -609,18 +609,6 @@ impl VisualStreamer {
         self.poll_with_budget(world, Duration::MAX, out_events);
     }
 
-    /// 仅限单元测试：移除指定 `L0` 块的待构网登记，用于确定性停在“兄弟已就绪、仅缺目标块”的中间态。
-    #[cfg(test)]
-    pub(crate) fn defer_pending_l0_mesh_for_test(&mut self, coord: ChunkCoord) {
-        self.scheduling.remove_pending_mesh(coord);
-    }
-
-    /// 仅限单元测试：返回当前是否仍有在途后台生成或构网任务。
-    #[cfg(test)]
-    pub(crate) fn has_in_flight_work_for_test(&self) -> bool {
-        self.has_in_flight_work()
-    }
-
     pub(super) fn refresh_coarsening_priorities(&mut self) {
         let mut best_act: FastHashMap<TransitionAction, u8> = FastHashMap::default();
         let mut buckets: [Vec<TransitionAction>; voxel::LOD_LEVEL_COUNT] = Default::default();

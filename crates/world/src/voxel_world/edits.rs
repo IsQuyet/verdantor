@@ -12,7 +12,7 @@ use voxel::{
 };
 
 use super::{VoxelWorld, WorldChange, WorldEditReport};
-use crate::{VdbUndoError, edit};
+use crate::{VdbUndoError, edit, lod_overlay::edited_voxels_touch_lod_halo};
 
 impl VoxelWorld {
     /// 权威 COW 编辑单格硬方块；冷读失败或只读态显式返回 `Err`，无修改时保持 `world_rev` 不变。
@@ -101,7 +101,7 @@ impl VoxelWorld {
         modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
-        _edited_points: &[[i64; 3]],
+        edited_points: &[[i64; 3]],
     ) -> io::Result<WorldEditReport> {
         if self.is_readonly() {
             return Err(self.readonly_error());
@@ -109,7 +109,13 @@ impl VoxelWorld {
         if modified_voxels == 0 || modified_chunks.is_empty() {
             return Ok(self.empty_report());
         }
-        Ok(self.finalize_edits(modified_chunks, dirty_set, modified_voxels, true))
+        Ok(self.finalize_edits(
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            edited_points,
+            true,
+        ))
     }
 
     /// 经 `VdbVolume` 原子批量提交体素编辑并返回可冲突校验的 [`EditUndo`]；冷读失败或只读态整批零修改。
@@ -142,8 +148,19 @@ impl VoxelWorld {
         }
 
         let (_, dirty_set) = collect_undo_entry_impacts(undo.entries());
+        let edited_points: Vec<[i64; 3]> = undo
+            .entries()
+            .iter()
+            .map(|e| [e.world.x, e.world.y, e.world.z])
+            .collect();
         let modified_voxels = undo.entries().len();
-        let report = self.finalize_edits(modified_chunks, dirty_set, modified_voxels, false);
+        let report = self.finalize_edits(
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            &edited_points,
+            false,
+        );
         Ok((report, undo))
     }
 
@@ -166,6 +183,11 @@ impl VoxelWorld {
         }
 
         let (modified_coords, dirty_set) = collect_undo_entry_impacts(undo.entries());
+        let edited_points: Vec<[i64; 3]> = undo
+            .entries()
+            .iter()
+            .map(|e| [e.world.x, e.world.y, e.world.z])
+            .collect();
         let cold_bases = self
             .load_cold_bases(&modified_coords)
             .map_err(|err| VdbUndoError::StorageFatal(err.to_string()))?;
@@ -181,7 +203,13 @@ impl VoxelWorld {
             return Ok(self.empty_report());
         }
 
-        Ok(self.finalize_edits(modified_chunks, dirty_set, modified_voxels, false))
+        Ok(self.finalize_edits(
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            &edited_points,
+            false,
+        ))
     }
 
     /// 将当前待持久化 `dirty_chunks` 转移至 `flushing_chunks` 并返回排序去重后的快照载荷。
@@ -268,6 +296,7 @@ impl VoxelWorld {
         modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
         dirty_set: HashSet<ChunkCoord>,
         modified_voxels: usize,
+        edited_points: &[[i64; 3]],
         write_to_vdb: bool,
     ) -> WorldEditReport {
         let mut latest_by_coord: BTreeMap<ChunkCoord, Arc<ChunkData>> = BTreeMap::new();
@@ -319,6 +348,9 @@ impl VoxelWorld {
         }
         affected_lods.sort_unstable_by_key(|lod| (lod.level, lod.coord));
         affected_lods.dedup();
+        // `LodOverlay` 仍按 L0 块粒度登记以支持 `has_dirty_in_node` / `dirty_coords_for_lod` 查表；
+        // 对外报告的粗节点刷新义务按精确编辑坐标的 36³ 共享 Halo 带过滤，避免内部编辑波及无关邻块。
+        affected_lods.retain(|&lod| edited_voxels_touch_lod_halo(lod, edited_points));
 
         self.world_rev = self.world_rev.wrapping_add(1).max(1);
         self.pending_changes.push(WorldChange {

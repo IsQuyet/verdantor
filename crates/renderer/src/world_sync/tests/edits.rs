@@ -318,12 +318,11 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             root_radius: 3,
             ..coarse_view
         };
-        // 1. 先仅放开数据生成（禁用构网），确定性加载包括 target_c0 在内的全部邻域数据。
-        streamer.set_in_flight_limits(16, 0);
+        streamer.set_in_flight_limits(1, 64);
         streamer.update_view(&vworld, fine_view);
         for _ in 0..512 {
             let st = streamer.stats();
-            if st.pending_gen == 0 && st.in_flight_gen == 0 {
+            if st.pending_mesh <= 1 && st.in_flight_mesh == 0 {
                 break;
             }
             ev.clear();
@@ -332,30 +331,10 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
                 h.apply_event(e);
             }
         }
-        assert_eq!(streamer.stats().pending_gen, 0);
-        assert_eq!(streamer.stats().in_flight_gen, 0);
-
-        // 2. 暂扣目标块 target_c0 的构网登记，再放开构网让其余 7 个空兄弟与 L1 邻块确定性就绪。
-        streamer.defer_pending_l0_mesh_for_test(target_c0);
-        streamer.set_in_flight_limits(16, 64);
-        ev.clear();
-        streamer.poll_with_budget(&vworld, Duration::MAX, &mut ev);
-        for e in ev.drain(..) {
-            h.apply_event(e);
-        }
-        for _ in 0..512 {
-            if !streamer.has_in_flight_work_for_test() {
-                break;
-            }
-            ev.clear();
-            streamer.wait_one_done_and_poll(&vworld, &mut ev);
-            for e in ev.drain(..) {
-                h.apply_event(e);
-            }
-        }
+        let pre_edit_stats = streamer.stats();
         assert!(
-            !streamer.has_in_flight_work_for_test(),
-            "7 个空兄弟与 L1 邻块未在预期步数内就绪"
+            pre_edit_stats.pending_mesh <= 1 && pre_edit_stats.in_flight_mesh == 0,
+            "7 个空兄弟与 L1 邻块未在预期步数内就绪: stats={pre_edit_stats:?}"
         );
         h.step_ecs();
         assert!(
@@ -364,10 +343,8 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         );
         assert!(
             streamer.is_desired_l0(target_c0),
-            "fine_view 下 target_c0 必须属于期望 L0 切面: stats={:?}",
-            streamer.stats()
+            "fine_view 下 target_c0 必须属于期望 L0 切面: stats={pre_edit_stats:?}"
         );
-        let pre_edit_stats = streamer.stats();
         let pre_edit_pending_pack = h.sync.pending_pack.len();
 
         let report = if carve_to_empty {
@@ -384,37 +361,41 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             report.dirty_chunks.contains(&target_c0),
             "编辑结果应包含目标脏块"
         );
+        assert!(
+            !report
+                .affected_lods
+                .iter()
+                .any(|&l| l.level == 1 && l != anc),
+            "内部编辑不得波及无关 L1 邻块: affected_lods={:?}",
+            report.affected_lods
+        );
         let lights = streamer.notify_world_edits(&vworld, &report);
         h.apply_edit_full_immediately(&vworld, &mut streamer, &lights, &report.dirty_chunks, None);
-        h.assert_ecs_visible_no_overlap_and_bytes_conserved();
 
-        // 编辑 target_c0 会通过 lod_overlay 的 L1 halo 边距使相邻 7 个 L1 节点进入刷新重算；
-        // 在它们重算完成并放行原子换挡前，父块 anc 与子块 target_lod 全程不得重叠，
-        // 并在整批提交的同一帧同步隐藏或销毁 anc。
-        for _ in 0..512 {
-            if h.sync.installed.contains_key(&anc) {
-                if !streamer.is_idle() {
-                    ev.clear();
-                    streamer.wait_one_done_and_poll(&vworld, &mut ev);
-                    for e in ev.drain(..) {
-                        h.apply_event(e);
-                    }
-                }
-                if !h.sync.pending_pack.is_empty() {
-                    h.drain_pending_packs(None);
-                }
-                h.step_ecs();
-                h.assert_ecs_visible_no_overlap_and_bytes_conserved();
-                continue;
-            }
-            break;
+        // 单次当帧提交必须通过 `touched_swaps` 处理目标脏块，且绝不因内部编辑触发无关 L1 邻块重算；
+        // 当原子换挡簇保守纳入非空邻块 `L1(1,0,0)` 的 `UpdateSpec` 时，批内尚待客户端异步打包的邻块
+        // 会保持 `anc` 在屏零重叠等待，并在邻块打包完毕后当帧原子隐藏/销毁 `anc`（无需再轮询 streamer）。
+        assert!(
+            streamer.is_idle(),
+            "case=({keep_parent_arc}, {carve_to_empty}) 内部编辑不得触发无关 L1 邻块异步刷新: post_stats={:?}",
+            streamer.stats(),
+        );
+        if !h.sync.pending_swaps.is_empty() {
+            assert!(h.sync.installed.contains_key(&anc));
+            assert!(!h.sync.installed.contains_key(&target_lod));
+            h.assert_ecs_visible_no_overlap_and_bytes_conserved();
+            h.drain_pending_packs(None);
+            h.step_ecs();
         }
+        assert!(
+            h.sync.pending_swaps.is_empty(),
+            "case=({keep_parent_arc}, {carve_to_empty}) 提交完成后不应残留未决 pending_swaps"
+        );
         assert_eq!(
             h.sync.installed.contains_key(&target_lod),
             !carve_to_empty,
-            "case=({keep_parent_arc}, {carve_to_empty}) pre=({pre_edit_stats:?}, pack={pre_edit_pending_pack}) anc_installed={} pending_swaps={} pending_pack={} pending_install={} in_flight_pack={} post_stats={:?}",
+            "case=({keep_parent_arc}, {carve_to_empty}) pre=({pre_edit_stats:?}, pack={pre_edit_pending_pack}) anc_installed={} pending_pack={} pending_install={} in_flight_pack={} post_stats={:?}",
             h.sync.installed.contains_key(&anc),
-            h.sync.pending_swaps.len(),
             h.sync.pending_pack.len(),
             h.sync.pending_install.len(),
             h.sync.in_flight_pack.len(),
