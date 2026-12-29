@@ -5,6 +5,7 @@ mod contact_surface;
 mod light;
 mod mc_tables;
 mod neighborhood;
+mod simplify;
 mod surface;
 mod transvoxel;
 
@@ -18,6 +19,9 @@ pub use light::{
 pub use neighborhood::{
     BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, BLOCK_VOLUME, ChunkNeighborhood, FIELD_EDGE, FIELD_EDGE2,
     FIELD_VOLUME, HALO,
+};
+pub use simplify::{
+    SimplifyScratch, SimplifyStats, simplify_coarse_surface, simplify_coarse_surface_with_scratch,
 };
 pub use surface::{
     SurfaceGeometry, SurfaceScratch, SurfaceVertex, extract_surface, extract_surface_into,

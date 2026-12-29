@@ -88,6 +88,18 @@ impl SurfaceScratch {
             + self.mc.memory_bytes()
     }
 
+    /// 返回最近一次自然曲面提取得到的常规 MC 索引边界（`indices[regular_index_end..]` 为过渡面/补帽/耳切三角形）。
+    #[inline]
+    #[must_use]
+    pub fn regular_index_end(&self) -> usize {
+        self.mc.regular_index_end
+    }
+
+    #[inline]
+    pub(crate) fn reset_regular_index_end(&mut self) {
+        self.mc.regular_index_end = 0;
+    }
+
     /// 准备并返回指定 1:2 LOD 过渡面的可写 69×69×3 细分辨率板条缓冲（`w ∈ 0..3`，`w = 1` 为交界面）。
     pub fn transition_slab_mut(&mut self, face: TransitionFace) -> (&mut [u8], &mut [NaturalId]) {
         self.mc.transition_slab_mut(face)
@@ -578,6 +590,7 @@ impl SurfaceScratch {
         clip_contact_surface(
             blocks,
             out,
+            &mut self.mc.regular_index_end,
             &mut self.nat_vertices,
             &mut self.nat_indices,
             &mut self.contact_remap,

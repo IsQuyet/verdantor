@@ -198,6 +198,7 @@ pub(crate) struct McScratch {
     slab_materials: [Vec<NaturalId>; 6],
     corner_fallback: Vec<u32>,
     mat_accum: Vec<(NaturalId, f32)>,
+    pub(crate) regular_index_end: usize,
 }
 
 impl McScratch {
@@ -267,6 +268,7 @@ pub fn extract_mc_transvoxel_into(
     out.vertices.clear();
     out.indices.clear();
     out.enclosed_underground = false;
+    scratch.reset_regular_index_end();
 
     let center_has_blocks = neighborhood.center_has_potential_blocks();
     let any_potential_blocks = center_has_blocks || neighborhood.any_potential_blocks();
@@ -340,6 +342,7 @@ pub(crate) fn extract_mc_transvoxel_from_halo(
 ) {
     out.vertices.clear();
     out.indices.clear();
+    mc.regular_index_end = 0;
 
     mc.prepare_regular(spec.faces);
     let grid_offset = 0.5_f32 / f32::from(1_u16 << lod_level.min(8));
@@ -458,8 +461,8 @@ pub(crate) fn extract_mc_transvoxel_from_halo(
         mc.slice_z.fill(INVALID_VERTEX);
     }
 
+    let mut regular_index_end = out.indices.len();
     if spec.faces != 0 {
-        let mut regular_index_end = out.indices.len();
         for face in TransitionFace::ALL {
             if (spec.faces & face.bit()) != 0 {
                 emit_transition_face(
@@ -479,6 +482,9 @@ pub(crate) fn extract_mc_transvoxel_from_halo(
 
     if out.indices.is_empty() {
         out.vertices.clear();
+        mc.regular_index_end = 0;
+    } else {
+        mc.regular_index_end = regular_index_end;
     }
 }
 

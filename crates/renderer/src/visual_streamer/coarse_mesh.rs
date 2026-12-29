@@ -2,11 +2,12 @@
 //!
 //! 仅依赖 `worldgen`、`mesher`、`voxel` 与 `world::ColdChunkSource`，彻底解耦于持久化实现。
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use mesher::{
-    BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, FIELD_EDGE, HALO, SurfaceGeometry, SurfaceScratch,
-    TransitionFace, TransitionSpec,
+    BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, FIELD_EDGE, HALO, SimplifyScratch, SurfaceGeometry,
+    SurfaceScratch, TransitionFace, TransitionSpec, simplify_coarse_surface,
+    simplify_coarse_surface_with_scratch,
 };
 use voxel::{
     BRICK_EDGE, BRICK_VOLUME, BRICKS_PER_AXIS, BlockId, BrickIndex, BrickView, ChunkCoord,
@@ -24,6 +25,29 @@ const _: () = assert!(worldgen::FIELD_EDGE2 == mesher::FIELD_EDGE2);
 const BRICK_EDGE_USIZE: usize = BRICK_EDGE as usize;
 const BRICK_EDGE2_USIZE: usize = BRICK_EDGE_USIZE * BRICK_EDGE_USIZE;
 static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
+
+thread_local! {
+    static SIMPLIFY_SCRATCH: RefCell<SimplifyScratch> = RefCell::new(SimplifyScratch::default());
+}
+
+#[inline]
+fn simplify_coarse_with_tls(out: &mut SurfaceGeometry, lod_level: u8, regular_index_end: usize) {
+    if lod_level == 0 || out.is_empty() {
+        return;
+    }
+    SIMPLIFY_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            let _ = simplify_coarse_surface_with_scratch(
+                out,
+                lod_level,
+                regular_index_end,
+                &mut scratch,
+            );
+        } else {
+            let _ = simplify_coarse_surface(out, lod_level, regular_index_end);
+        }
+    });
+}
 
 /// 传给后台 Rayon 构网线程的只读粗节点叠加任务快照。
 pub(super) struct CoarseMeshJob {
@@ -182,6 +206,7 @@ impl CoarseMeshJob {
                 |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
                 out,
             );
+            simplify_coarse_with_tls(out, self.coord.level, surf_scratch.regular_index_end());
         }
         if halo_has_blocks {
             surf_scratch.apply_block_halo_to_surface(center_has_blocks, halo_has_blocks, out);
@@ -305,6 +330,8 @@ pub(super) fn generate_lod_mesh_into(
             out.enclosed_underground = true;
         }
     }
+
+    simplify_coarse_with_tls(out, lod.level, surf_scratch.regular_index_end());
 }
 
 #[inline]

@@ -382,6 +382,7 @@ fn has_area_f64(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> bool {
 pub(crate) fn clip_contact_surface(
     blocks: &[BlockId; BLOCK_VOLUME],
     out: &mut SurfaceGeometry,
+    regular_index_end: &mut usize,
     nat_vertices: &mut Vec<SurfaceVertex>,
     nat_indices: &mut Vec<u32>,
     remap: &mut Vec<u32>,
@@ -390,9 +391,11 @@ pub(crate) fn clip_contact_surface(
     next_fragments: &mut Vec<ClipTriangle>,
 ) {
     if out.indices.is_empty() {
+        *regular_index_end = 0;
         return;
     }
 
+    let old_reg_tris = (*regular_index_end).min(out.indices.len()) / 3;
     mem::swap(&mut out.vertices, nat_vertices);
     mem::swap(&mut out.indices, nat_indices);
     out.vertices.clear();
@@ -405,8 +408,12 @@ pub(crate) fn clip_contact_surface(
 
     let mut stack_boxes = [SolidBox::ZERO; 64];
     let mut work = ClipWork::new();
+    let mut new_reg_end = None;
 
-    for tri_idx in nat_indices.chunks_exact(3) {
+    for (tri_num, tri_idx) in nat_indices.chunks_exact(3).enumerate() {
+        if tri_num == old_reg_tris {
+            new_reg_end = Some(out.indices.len());
+        }
         let orig = [tri_idx[0], tri_idx[1], tri_idx[2]];
         let v0 = &nat_vertices[orig[0] as usize];
         let v1 = &nat_vertices[orig[1] as usize];
@@ -553,6 +560,7 @@ pub(crate) fn clip_contact_surface(
             emit_clipped_triangle(nat_vertices, orig, frag, remap, out);
         }
     }
+    *regular_index_end = new_reg_end.unwrap_or(out.indices.len());
 }
 
 #[expect(
@@ -948,8 +956,17 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
+        let mut reg_end = geom.indices.len();
         clip_contact_surface(
-            blocks_arr, &mut geom, &mut nv, &mut ni, &mut remap, &mut boxes, &mut frags, &mut next,
+            blocks_arr,
+            &mut geom,
+            &mut reg_end,
+            &mut nv,
+            &mut ni,
+            &mut remap,
+            &mut boxes,
+            &mut frags,
+            &mut next,
         );
         assert!(geom.triangle_count() >= 3);
         for v in &geom.vertices {
