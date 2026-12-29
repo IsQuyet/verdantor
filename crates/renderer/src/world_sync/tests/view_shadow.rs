@@ -15,8 +15,7 @@ use crate::camera::{
 use crate::config::{RenderScale, scaled_3d_size};
 use crate::lighting::{LightChunkUpdate, LightTileData};
 use crate::lod_tree::{
-    DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodContentBounds, LodQuality, LodTree,
-    LodViewParams,
+    DEFAULT_FOV_Y_RAD, DEFAULT_SSE_THRESHOLD, LodContentBounds, LodQuality, LodTree, LodViewParams,
 };
 use crate::material::SharedTerrainMaterial;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
@@ -43,20 +42,21 @@ fn projection_and_lod_settings_bypass_movement_throttle() {
         fov_y_rad: 1.2,
         ..base
     };
-    let taller = LodViewParams {
-        viewport_height_px: 721.0,
+    let custom_sse = LodViewParams {
+        sse_threshold_override: Some(0.0055),
         ..wide
     };
     let high = LodViewParams {
         quality: LodQuality::High,
-        ..taller
+        sse_threshold_override: None,
+        ..custom_sse
     };
     let shallow = LodViewParams { max_lod: 1, ..high };
     let expanded = LodViewParams {
         root_radius: 2,
         ..shallow
     };
-    for (i, view) in [base, wide, taller, high, shallow, expanded]
+    for (i, view) in [base, wide, custom_sse, high, shallow, expanded]
         .into_iter()
         .enumerate()
     {
@@ -70,7 +70,7 @@ fn projection_and_lod_settings_bypass_movement_throttle() {
 
     let invalid = LodViewParams {
         fov_y_rad: f32::INFINITY,
-        viewport_height_px: f32::NAN,
+        sse_threshold_override: Some(f32::NAN),
         ..expanded
     };
     sync.sync_streamer_view_at(
@@ -84,7 +84,7 @@ fn projection_and_lod_settings_bypass_movement_throttle() {
         sync.last_view,
         Some(LodViewParams {
             fov_y_rad: DEFAULT_FOV_Y_RAD,
-            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+            sse_threshold_override: Some(DEFAULT_SSE_THRESHOLD),
             ..expanded
         })
     );
@@ -137,6 +137,7 @@ fn streaming_app() -> (App, Entity) {
             radius_chunks: 1,
             lod_max: 1,
             lod_quality: LodQuality::Low,
+            sse_threshold_override: None,
         })
         .insert_resource(WorldSyncState::new(false))
         .add_systems(
@@ -232,18 +233,23 @@ fn rotating_camera_or_changing_only_width_never_resends_view() {
 }
 
 #[test]
-fn window_resize_and_render_scale_drive_real_viewport_height() {
+fn window_resize_and_render_scale_keep_lod_cut_invariant() {
     let (mut app, cam_entity) = streaming_app();
-    // 无主窗口时回退到参考高度。
+    // 无主窗口时也能产出归一化 SSE 视图参数。
     app.update();
     let headless_view = app
         .world()
         .resource::<WorldSyncState>()
         .last_view
         .expect("无头首帧后必须记录 LodViewParams");
-    assert_eq!(headless_view.viewport_height_px, SSE_REFERENCE_HEIGHT_PX);
+    let headless_sync_at = app
+        .world()
+        .resource::<WorldSyncState>()
+        .last_view_sync_at
+        .expect("无头首帧后必须记录同步时刻");
 
-    // 主窗口存在时采用实际 3D 渲染像素高度，含渲染比例缩放。
+    // 挂载主窗口并切换多种物理分辨率与 RenderScale：3D 离屏目标尺寸跟随 RenderScale，
+    // 但归一化 SSE 视图参数与 LodTree 切面全程保持绝对不变，不触发冗余视图重发。
     let window_entity = app
         .world_mut()
         .spawn((
@@ -260,7 +266,11 @@ fn window_resize_and_render_scale_drive_real_viewport_height() {
         .resource::<WorldSyncState>()
         .last_view
         .expect("主窗口存在后必须记录 LodViewParams");
-    assert_eq!(baseline_view.viewport_height_px, 720.0);
+    assert_eq!(baseline_view, headless_view);
+    assert_eq!(
+        app.world().resource::<WorldSyncState>().last_view_sync_at,
+        Some(headless_sync_at)
+    );
 
     let mut tree = LodTree::default();
     let tree_view = |v: LodViewParams| LodViewParams {
@@ -269,12 +279,11 @@ fn window_resize_and_render_scale_drive_real_viewport_height() {
         root_radius: 2,
         ..v
     };
-    let initial_diff = tree.update(
-        tree_view(baseline_view),
-        LodContentBounds::default(),
-        |_, _, _| RegionClass::MaybeSurface,
-    );
+    let content = LodContentBounds::default();
+    let classify = |_, _, _| RegionClass::MaybeSurface;
+    let initial_diff = tree.update(tree_view(baseline_view), content, classify);
     assert!(!initial_diff.is_empty());
+    let expected_desired = tree.desired().clone();
 
     for (w, h, mode, scale) in [
         (2560, 1334, WindowMode::Windowed, RenderScale::Scale85),
@@ -329,21 +338,38 @@ fn window_resize_and_render_scale_drive_real_viewport_height() {
             assert_eq!((img.width(), img.height()), expected_size);
         }
 
-        let current_view = app
-            .world()
-            .resource::<WorldSyncState>()
-            .last_view
-            .expect("view params present");
-        assert_eq!(current_view.viewport_height_px, expected_size.1 as f32);
-        let content = LodContentBounds::default();
-        let classify = |_, _, _| RegionClass::MaybeSurface;
-        let query_view = tree_view(current_view);
-        let diff = tree.update(query_view, content, classify);
-        assert!(!diff.is_empty());
-        let mut cold = LodTree::default();
-        cold.update(query_view, content, classify);
-        assert_eq!(tree.desired(), cold.desired());
+        let sync = app.world().resource::<WorldSyncState>();
+        let current_view = sync.last_view.expect("view params present");
+        assert_eq!(current_view, baseline_view);
+        assert_eq!(sync.last_view_sync_at, Some(headless_sync_at));
+        assert!(
+            tree.update(tree_view(current_view), content, classify)
+                .is_empty()
+        );
+        assert_eq!(tree.desired(), &expected_desired);
     }
+
+    // 望远镜拉近（缩小 fov_y）或精细调整 sse_threshold_override 必须立即生效并刷新切面。
+    if let Projection::Perspective(ref mut p) =
+        *app.world_mut().get_mut::<Projection>(cam_entity).unwrap()
+    {
+        p.fov = 0.25;
+    }
+    app.update();
+    let zoomed_view = app.world().resource::<WorldSyncState>().last_view.unwrap();
+    assert!((zoomed_view.fov_y_rad - 0.25).abs() < 1e-6);
+    assert!(
+        !tree
+            .update(tree_view(zoomed_view), content, classify)
+            .is_empty()
+    );
+
+    app.world_mut()
+        .resource_mut::<ViewConfig>()
+        .sse_threshold_override = Some(0.004);
+    app.update();
+    let custom_view = app.world().resource::<WorldSyncState>().last_view.unwrap();
+    assert_eq!(custom_view.sse_threshold_override, Some(0.004));
 }
 
 #[test]
@@ -785,9 +811,9 @@ fn hiz_occlusion_feedback_enforces_streak_aba_guard_unload_clear_and_in_place_wa
     let view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: DEFAULT_FOV_Y_RAD,
-        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 4,
     };
     let t0 = Instant::now();

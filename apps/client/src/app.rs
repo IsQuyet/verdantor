@@ -212,6 +212,7 @@ pub(crate) fn run(opts: CliOptions) -> ExitCode {
         radius_chunks: opts.radius_chunks,
         lod_max,
         lod_quality,
+        sse_threshold_override: opts.sse_threshold,
     };
 
     let mut app = App::new();

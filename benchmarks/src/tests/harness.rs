@@ -182,9 +182,9 @@ fn drive_real_visual_sync_test(
             let view = renderer::LodViewParams {
                 camera_pos: cam_state.world_meters_f32(camera.translation),
                 fov_y_rad: std::f32::consts::FRAC_PI_4,
-                viewport_height_px: 720.0,
                 max_lod: 0,
                 quality: LodQuality::Low,
+                sse_threshold_override: None,
                 root_radius,
             };
             streamer.update_view(vworld, view);

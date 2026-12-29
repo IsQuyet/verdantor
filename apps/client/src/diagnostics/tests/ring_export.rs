@@ -251,6 +251,7 @@ fn diagnostic_snapshot_serializes_clean_toml_and_writes_to_disk() {
             vsync: true,
             lod_max: 4,
             lod_quality: "Medium".to_owned(),
+            sse_threshold_effective: renderer::DEFAULT_SSE_THRESHOLD,
             radius_chunks: 8,
             time_mode: "Auto".to_owned(),
             debug_view: "Off".to_owned(),

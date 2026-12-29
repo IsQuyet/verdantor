@@ -1658,6 +1658,7 @@ fn apply_menu_action(
         }
         (Some(UiPage::Settings), MenuAction::CycleLodQuality) => {
             view_config.lod_quality = view_config.lod_quality.next();
+            view_config.sse_threshold_override = None;
             if let Some(state) = targets.settings.as_deref_mut() {
                 state.clear_lod_quality_cli_override();
             }

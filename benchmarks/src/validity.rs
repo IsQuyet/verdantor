@@ -128,6 +128,7 @@ fn build_meta(
         pack_dir_requested: cfg.pack_dir_requested.clone(),
         lod_max: audit_env.view_config.lod_max,
         lod_quality: audit_env.view_config.lod_quality.label().to_owned(),
+        sse_threshold_effective: audit_env.view_config.effective_sse_threshold(),
         radius_chunks: audit_env.view_config.radius_chunks,
         effective_radius_m: audit_env.view_config.effective_radius_meters(),
         budget_requested: if cfg.max_throughput {

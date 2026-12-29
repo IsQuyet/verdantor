@@ -1255,6 +1255,7 @@ struct SettingsSection {
     vsync: bool,
     lod_max: u8,
     lod_quality: String,
+    sse_threshold_effective: f32,
     radius_chunks: i64,
     time_mode: String,
     debug_view: String,
@@ -1346,8 +1347,12 @@ pub(crate) fn format_repro_command(
     } else {
         format!(" --world-preset {}", preset.as_str())
     };
+    let sse_flag = view_config
+        .sse_threshold_override
+        .map(|raw| format!(" --sse-threshold {}", renderer::clamp_sse_threshold(raw)))
+        .unwrap_or_default();
     format!(
-        "verdantor --seed 0x{seed:016x}{preset_flag} --repro-pose {:.4},{:.4},{:.4},{:.3},{:.3} --lod-max {} --lod-quality {quality} --radius {} --render-scale {render_scale_pct} --aa {aa_cli}",
+        "verdantor --seed 0x{seed:016x}{preset_flag} --repro-pose {:.4},{:.4},{:.4},{:.3},{:.3} --lod-max {} --lod-quality {quality}{sse_flag} --radius {} --render-scale {render_scale_pct} --aa {aa_cli}",
         pos[0],
         pos[1],
         pos[2],
@@ -1700,6 +1705,7 @@ fn build_diagnostic_snapshot(
             vsync,
             lod_max: sources.view_config.lod_max,
             lod_quality: sources.view_config.lod_quality.label().to_owned(),
+            sse_threshold_effective: sources.view_config.effective_sse_threshold(),
             radius_chunks: sources.view_config.radius_chunks,
             time_mode: time_mode.to_owned(),
             debug_view: debug_view.label().to_owned(),

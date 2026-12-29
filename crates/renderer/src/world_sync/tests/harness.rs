@@ -143,9 +143,9 @@ pub(super) fn coarse_lod1_view() -> LodViewParams {
     LodViewParams {
         camera_pos: [8.0, 16.0, 8.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 25.0,
         max_lod: 1,
         quality: LodQuality::Low,
+        sse_threshold_override: Some(0.22),
         root_radius: 2,
     }
 }
@@ -153,7 +153,7 @@ pub(super) fn coarse_lod1_view() -> LodViewParams {
 pub(super) fn fine_lod1_view() -> LodViewParams {
     LodViewParams {
         camera_pos: [40.0, 16.0, 8.0],
-        viewport_height_px: 99.0,
+        sse_threshold_override: Some(0.055),
         ..coarse_lod1_view()
     }
 }
@@ -162,9 +162,9 @@ pub(super) fn sky_4000m_view() -> LodViewParams {
     LodViewParams {
         camera_pos: [8.0, 4_000.0, 8.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 720.0,
         max_lod: MAX_LOD_LEVEL,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 4,
     }
 }

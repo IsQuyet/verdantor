@@ -599,6 +599,7 @@ pub(crate) struct BenchMeta {
     pub(crate) pack_dir_requested: Option<String>,
     pub(crate) lod_max: u8,
     pub(crate) lod_quality: String,
+    pub(crate) sse_threshold_effective: f32,
     pub(crate) radius_chunks: i64,
     pub(crate) effective_radius_m: f32,
     pub(crate) budget_requested: &'static str,

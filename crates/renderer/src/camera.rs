@@ -216,6 +216,8 @@ pub struct ViewConfig {
     pub radius_chunks: i64,
     pub lod_max: u8,
     pub lod_quality: LodQuality,
+    /// 可选精细归一化 SSE 分裂阈值覆盖（`None` 时采用 `lod_quality.sse_threshold()`）。
+    pub sse_threshold_override: Option<f32>,
 }
 
 impl Default for ViewConfig {
@@ -224,11 +226,20 @@ impl Default for ViewConfig {
             radius_chunks: 8,
             lod_max: voxel::MAX_LOD_LEVEL,
             lod_quality: LodQuality::Medium,
+            sse_threshold_override: None,
         }
     }
 }
 
 impl ViewConfig {
+    #[inline]
+    #[must_use]
+    pub fn effective_sse_threshold(self) -> f32 {
+        self.sse_threshold_override.map_or_else(
+            || self.lod_quality.sse_threshold(),
+            crate::lod_tree::clamp_sse_threshold,
+        )
+    }
     pub fn l0_radius_meters(self) -> f32 {
         self.radius_chunks as f32 * CHUNK_SIZE_METERS
     }
@@ -955,11 +966,13 @@ mod tests {
             radius_chunks: 16,
             lod_max: 0,
             lod_quality: LodQuality::Medium,
+            sse_threshold_override: None,
         };
         let l1_256m = ViewConfig {
             radius_chunks: 8,
             lod_max: 1,
             lod_quality: LodQuality::Medium,
+            sse_threshold_override: None,
         };
         assert_eq!(
             l0_256m.effective_radius_meters(),

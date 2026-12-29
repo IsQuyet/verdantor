@@ -97,9 +97,9 @@ fn octree_cut_partitions_root_grid_with_zero_overlaps_and_zero_holes() {
                 let view = LodViewParams {
                     camera_pos: pos,
                     fov_y_rad: 70.0_f32.to_radians(),
-                    viewport_height_px: 720.0,
                     max_lod,
                     quality,
+                    sse_threshold_override: None,
                     root_radius: r,
                 };
                 tree.update(view, LodContentBounds::unbounded(), |_, _, _| {
@@ -115,9 +115,9 @@ fn octree_cut_partitions_root_grid_with_zero_overlaps_and_zero_holes() {
     let full_view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: 70.0_f32.to_radians(),
-        viewport_height_px: 720.0,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 8,
     };
     full_tree.update(full_view, LodContentBounds::unbounded(), |_, _, _| {
@@ -139,9 +139,9 @@ fn canonical_render_cut_has_zero_roaming_inflation() {
     let make_view = |pos: [f32; 3]| LodViewParams {
         camera_pos: pos,
         fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 720.0,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 8,
     };
     let origin = [-9.10, 6.64, -71.00];
@@ -188,9 +188,9 @@ fn omnidirectional_sse_splits_equally_along_all_six_axes() {
     let mut tree = LodTree::default();
     let mut classify = |_, _, _| RegionClass::MaybeSurface;
     tree.update(view, LodContentBounds::unbounded(), &mut classify);
-    // 720p、45°、Medium 时 L1 细分距离约 248m，六个方向都在同一距离跨越阈值。
+    // 45°、Medium（τ = 0.007）时 L1 细分距离约 172.4m，六个方向都在同一距离跨越阈值。
     for axis in 0..3 {
-        for (offset, split) in [(7, true), (-8, true), (8, false), (-9, false)] {
+        for (offset, split) in [(5, true), (-6, true), (6, false), (-7, false)] {
             let mut coord = [0; 3];
             coord[axis] = offset;
             let probe = LodCoord::new(1, ChunkCoord::new(coord[0], coord[1], coord[2]));
@@ -213,9 +213,9 @@ fn subdivision_strictly_obeys_unified_sse_without_forced_near_l0_ring() {
     let wide_low_view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: 110.0_f32.to_radians(),
-        viewport_height_px: 720.0,
         max_lod: 4,
         quality: LodQuality::Low,
+        sse_threshold_override: None,
         root_radius: 8,
     };
     wide_low_tree.update(wide_low_view, LodContentBounds::unbounded(), |_, _, _| {
@@ -225,15 +225,15 @@ fn subdivision_strictly_obeys_unified_sse_without_forced_near_l0_ring() {
     assert!(wide_low_tree.contains_l0(ChunkCoord::new(0, 0, 0)));
     assert!(wide_low_tree.contains_l0(ChunkCoord::new(0, 0, 1)));
 
-    // 小参考视口（viewport_height_px = 20.0, Low => focal ≈ 24.1px, split 距离 ~4.39m）：
-    // 距相机 8m 的 L1(-1, 0, 0) 不满足 SSE > 5.5，不再受强制 L0 圈特权影响。
+    // 宽松归一化 SSE 阈值（τ = 0.25, 45° FOV => L1 细分距离 ~4.83m）：
+    // 距相机 8m 的 L1(-1, 0, 0) 不满足 SSE > 0.25，不再受强制 L0 圈特权影响。
     let mut strict_sse_tree = LodTree::default();
     let strict_view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 20.0,
         max_lod: 4,
         quality: LodQuality::Low,
+        sse_threshold_override: Some(0.25),
         root_radius: 4,
     };
     strict_sse_tree.update(strict_view, LodContentBounds::unbounded(), |_, _, _| {
@@ -268,9 +268,9 @@ fn incremental_diff_matches_desired_across_multi_step_moves() {
         let view = LodViewParams {
             camera_pos: pos,
             fov_y_rad: std::f32::consts::FRAC_PI_4,
-            viewport_height_px: 720.0,
             max_lod,
             quality,
+            sse_threshold_override: None,
             root_radius: 4,
         };
         let diff = tree.update(view, LodContentBounds::unbounded(), |_, _, _| {
@@ -320,9 +320,9 @@ fn terrain_band_pruning_stops_deep_rock_subdivision_at_l4() {
     let view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 720.0,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 8,
     };
     let mut clean_tree = LodTree::default();
@@ -370,9 +370,9 @@ fn dirty_chunks_use_uniform_1x_sse_and_bypass_terrain_band_pruning() {
     let view = LodViewParams {
         camera_pos: [8.0, 16.0, 8.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 720.0,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 8,
     };
 
@@ -402,9 +402,9 @@ fn dirty_chunks_use_uniform_1x_sse_and_bypass_terrain_band_pruning() {
     let sky_view = LodViewParams {
         camera_pos: [8.0, 220.0, 8.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 720.0,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 8,
     };
     let sky_l4 = LodCoord::new(4, ChunkCoord::new(0, 1, 0)); // y ∈ [256, 512)
@@ -478,7 +478,6 @@ fn from_focus_preserves_explicit_projection_without_fabricating_from_radius() {
         ChunkCoord::new(1, 2, -3),
         0,
         DEFAULT_FOV_Y_RAD,
-        DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         4,
         LodQuality::Medium,
     );
@@ -486,13 +485,13 @@ fn from_focus_preserves_explicit_projection_without_fabricating_from_radius() {
         ChunkCoord::new(1, 2, -3),
         12,
         DEFAULT_FOV_Y_RAD,
-        DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         4,
         LodQuality::Medium,
     );
-    assert_eq!(small.viewport_height_px, DEFAULT_SSE_VIEWPORT_HEIGHT_PX);
-    assert_eq!(large.viewport_height_px, DEFAULT_SSE_VIEWPORT_HEIGHT_PX);
     assert_eq!(small.fov_y_rad, DEFAULT_FOV_Y_RAD);
+    assert_eq!(large.fov_y_rad, DEFAULT_FOV_Y_RAD);
+    assert_eq!(small.sse_threshold_override, None);
+    assert_eq!(large.sse_threshold_override, None);
     assert_eq!(small.root_radius, 0);
     assert_eq!(large.root_radius, 12);
 }
@@ -505,9 +504,9 @@ fn wide_fov_maintains_2_to_1_balance_and_transition_spec_matches_finer_neighbors
     let view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: 110.0_f32.to_radians(),
-        viewport_height_px: 720.0,
         max_lod: 4,
         quality: LodQuality::Low,
+        sse_threshold_override: None,
         root_radius: 4,
     };
     tree.update(view, content, |_, min_m, max_m| {
@@ -557,9 +556,9 @@ fn o1_altitude_parity_at_4000m_and_minus_1000m_matches_ground_without_root_bloat
     let base_view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 720.0,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 8,
     };
     // L4 根边长 256m（16 个 L0 块）：+16 根 (+4096m ≈ +4000m 浮空岛) 与 -4 根 (-1024m ≈ -1000m 深地)
@@ -706,9 +705,9 @@ fn vertical_infinite_tower_clamps_xz_roots_and_slides_vertically() {
         let view = LodViewParams {
             camera_pos: [cam_x, cam_y, cam_z],
             fov_y_rad: DEFAULT_FOV_Y_RAD,
-            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
             max_lod: 4,
             quality: LodQuality::Medium,
+            sse_threshold_override: None,
             root_radius: r,
         };
         tree.update(view, content, |_, _, _| RegionClass::MaybeSurface);
@@ -750,9 +749,9 @@ fn vertical_infinite_tower_clamps_xz_roots_and_slides_vertically() {
     let far_view = LodViewParams {
         camera_pos: [10_000.0, 16.0, 10_000.0],
         fov_y_rad: DEFAULT_FOV_Y_RAD,
-        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: r,
     };
     let prev_len = tree.desired().len();
@@ -781,9 +780,9 @@ fn single_axis_infinite_train_clamps_yz_and_slides_along_x() {
         let view = LodViewParams {
             camera_pos: [cam_x, 16.0, 8.0],
             fov_y_rad: DEFAULT_FOV_Y_RAD,
-            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
             max_lod: 4,
             quality: LodQuality::Medium,
+            sse_threshold_override: None,
             root_radius: r,
         };
         let rcx = (cam_x / 256.0).floor() as i64;
@@ -848,9 +847,9 @@ fn horizontal_gap_pruning_eliminates_exterior_roots_and_gap_subdivision() {
         let view = LodViewParams {
             camera_pos: cam_pos,
             fov_y_rad: DEFAULT_FOV_Y_RAD,
-            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
             max_lod: 4,
             quality: LodQuality::Medium,
+            sse_threshold_override: None,
             root_radius: 8,
         };
         let mut tree = LodTree::default();
@@ -919,9 +918,9 @@ fn large_coordinate_dirty_lookup_preserves_exact_lod_coord_without_f32_collapse(
     let view = LodViewParams {
         camera_pos: [536_870_912.0, 16.0, 8.0],
         fov_y_rad: DEFAULT_FOV_Y_RAD,
-        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 2,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 2,
     };
     let mut tree = LodTree::default();
@@ -948,9 +947,9 @@ fn interval_algebra_enforces_half_open_monotonicity_non_finite_unbounded_and_ext
     let view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: DEFAULT_FOV_Y_RAD,
-        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 4,
     };
 
@@ -1152,9 +1151,9 @@ fn cascade_2_to_1_balance_fixes_l3_to_l1_boundary_counterexample() {
     let target_view = LodViewParams {
         camera_pos: [87.0, 16.0, 16.0],
         fov_y_rad: std::f32::consts::FRAC_PI_2,
-        viewport_height_px: 110.0,
         max_lod: 3,
         quality: LodQuality::Low,
+        sse_threshold_override: Some(0.05),
         root_radius: 1,
     };
 
@@ -1195,16 +1194,16 @@ fn cascade_2_to_1_balance_fixes_l3_to_l1_boundary_counterexample() {
 #[test]
 fn cascade_2_to_1_balance_converges_across_l4_to_l1_and_corner_wraps() {
     // 构造从 L4 -> L3 -> L2 -> L1 的四级级联：
-    // Low (5.5) + 90° + 33px 下 L1/L2/L3/L4 细分半径分别为 3m/6m/12m/24m；
+    // τ = 1/6 + 90° FOV 下 L1/L2/L3/L4 细分半径分别为 3m/6m/12m/24m；
     // 相机置于 [223.5, 16.0, 16.0]，使 L1(7,0,0) (x∈[224,256)) 满足 SSE 拆分，
     // 而 x=256m 外侧 L4(1,0,0) 距相机 32.5m >= 24m 不满足 SSE 拆分，只能通过三级级联平衡收口。
     let mut classify = |_, _, _| RegionClass::MaybeSurface;
     let view = LodViewParams {
         camera_pos: [223.5, 16.0, 16.0],
         fov_y_rad: std::f32::consts::FRAC_PI_2,
-        viewport_height_px: 33.0,
         max_lod: 4,
         quality: LodQuality::Low,
+        sse_threshold_override: Some(1.0 / 6.0),
         root_radius: 1,
     };
 
@@ -1274,7 +1273,7 @@ fn patrol_max_lod_3_and_4_motion_retraction_and_cold_start_equivalence() {
     }
 
     for max_lod in [3_u8, 4_u8] {
-        for viewport_height_px in [33.0_f32, 110.0_f32] {
+        for sse_threshold in [1.0_f32 / 6.0, 0.05_f32] {
             for use_terrain_bounds in [false, true] {
                 let mut inc_tree = LodTree::default();
                 let content = if use_terrain_bounds {
@@ -1295,9 +1294,9 @@ fn patrol_max_lod_3_and_4_motion_retraction_and_cold_start_equivalence() {
                     let view = LodViewParams {
                         camera_pos: pos,
                         fov_y_rad: std::f32::consts::FRAC_PI_2,
-                        viewport_height_px,
                         max_lod,
                         quality: LodQuality::Low,
+                        sse_threshold_override: Some(sse_threshold),
                         root_radius: 2,
                     };
                     let prev_desired = inc_tree.desired().clone();
@@ -1313,20 +1312,20 @@ fn patrol_max_lod_3_and_4_motion_retraction_and_cold_start_equivalence() {
                     assert_eq!(
                         inc_tree.desired(),
                         cold_tree.desired(),
-                        "max_lod={max_lod} vh={viewport_height_px} bounds={use_terrain_bounds} step={idx} pos={pos:?} desired 与冷启动不一致"
+                        "max_lod={max_lod} sse={sse_threshold} bounds={use_terrain_bounds} step={idx} pos={pos:?} desired 与冷启动不一致"
                     );
                     assert_eq!(
                         inc_tree.desired_l0(),
                         cold_tree.desired_l0(),
-                        "max_lod={max_lod} vh={viewport_height_px} bounds={use_terrain_bounds} step={idx} desired_l0 与冷启动不一致"
+                        "max_lod={max_lod} sse={sse_threshold} bounds={use_terrain_bounds} step={idx} desired_l0 与冷启动不一致"
                     );
                     assert_eq!(
                         inc_tree.split_nodes, cold_tree.split_nodes,
-                        "max_lod={max_lod} vh={viewport_height_px} bounds={use_terrain_bounds} step={idx} split_nodes 与冷启动不一致"
+                        "max_lod={max_lod} sse={sse_threshold} bounds={use_terrain_bounds} step={idx} split_nodes 与冷启动不一致"
                     );
                     assert_eq!(
                         inc_tree.balance_forced, cold_tree.balance_forced,
-                        "max_lod={max_lod} vh={viewport_height_px} bounds={use_terrain_bounds} step={idx} balance_forced 与冷启动不一致"
+                        "max_lod={max_lod} sse={sse_threshold} bounds={use_terrain_bounds} step={idx} balance_forced 与冷启动不一致"
                     );
                 }
             }
@@ -1340,9 +1339,9 @@ fn prev_balance_collapses_when_classifier_becomes_clean_uniform() {
     let view_l3 = LodViewParams {
         camera_pos: [87.0, 16.0, 16.0],
         fov_y_rad: std::f32::consts::FRAC_PI_2,
-        viewport_height_px: 110.0,
         max_lod: 3,
         quality: LodQuality::Low,
+        sse_threshold_override: Some(0.05),
         root_radius: 1,
     };
     let cleared_l2 = LodCoord::new(2, ChunkCoord::new(2, 0, 0));
@@ -1395,9 +1394,9 @@ fn prev_balance_collapses_when_classifier_becomes_clean_uniform() {
     let view_l4 = LodViewParams {
         camera_pos: [223.5, 16.0, 16.0],
         fov_y_rad: std::f32::consts::FRAC_PI_2,
-        viewport_height_px: 33.0,
         max_lod: 4,
         quality: LodQuality::Low,
+        sse_threshold_override: Some(1.0 / 6.0),
         root_radius: 1,
     };
     let cleared_l3 = LodCoord::new(3, ChunkCoord::new(2, 0, 0));
@@ -1446,9 +1445,9 @@ fn non_monotonic_clean_parent_collapses_prev_balance_subtree_matching_cold_start
     let view = LodViewParams {
         camera_pos: [223.5, 16.0, 16.0],
         fov_y_rad: std::f32::consts::FRAC_PI_2,
-        viewport_height_px: 33.0,
         max_lod: 4,
         quality: LodQuality::Low,
+        sse_threshold_override: Some(1.0 / 6.0),
         root_radius: 1,
     };
     let parent_l3 = LodCoord::new(3, ChunkCoord::new(2, 0, 0));
@@ -1497,42 +1496,71 @@ fn non_monotonic_clean_parent_collapses_prev_balance_subtree_matching_cold_start
 }
 
 #[test]
-fn balanced_tau_split_px_and_2k_vs_720p_projection_difference() {
-    assert_eq!(LodQuality::High.tau_split_px(), 2.5);
-    assert_eq!(LodQuality::Medium.tau_split_px(), 3.5);
-    assert_eq!(LodQuality::Low.tau_split_px(), 5.5);
+fn normalized_sse_thresholds_zoom_and_fine_override_invariants() {
+    assert!(LodQuality::High.sse_threshold() < LodQuality::Medium.sse_threshold());
+    assert!(LodQuality::Medium.sse_threshold() < LodQuality::Low.sse_threshold());
+    assert_eq!(clamp_sse_threshold(f32::NAN), DEFAULT_SSE_THRESHOLD);
+    assert_eq!(clamp_sse_threshold(f32::INFINITY), DEFAULT_SSE_THRESHOLD);
+    assert_eq!(clamp_sse_threshold(-1.0), MIN_SSE_THRESHOLD);
+    assert_eq!(clamp_sse_threshold(10.0), MAX_SSE_THRESHOLD);
 
+    // 1. 望远镜拉近（缩小 fov_y）必须在无视物理分辨率的情况下显著提高远距细分精度：
     // 296m 处的 L1(0, 0, -10) (z ∈ [-320, -288))：
-    // - 720p Medium (focal ≈ 869px, tau = 3.5): sse = 869 / 296 ≈ 2.94 <= 3.5 -> 保持 L1；
-    // - 1440p Medium (focal ≈ 1738px, tau = 3.5): sse = 1738 / 296 ≈ 5.87 > 3.5 -> 细分为 L0。
+    // - 45° Medium (τ = 0.007, 细分半径 ~172m): 保持 L1；
+    // - 15° 望远镜变焦 Medium (细分半径 ~542m): 细分为 L0。
     let probe_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -10));
-    let view_720p = LodViewParams {
+    let base_view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
-        viewport_height_px: 720.0,
         max_lod: 4,
         quality: LodQuality::Medium,
         root_radius: 4,
         ..LodViewParams::default()
     };
-    let view_2k = LodViewParams {
-        viewport_height_px: 1440.0,
-        ..view_720p
+    let zoomed_view = LodViewParams {
+        fov_y_rad: 15.0_f32.to_radians(),
+        ..base_view
     };
 
-    let mut tree_720p = LodTree::default();
-    let mut tree_2k = LodTree::default();
-    tree_720p.update(view_720p, LodContentBounds::unbounded(), |_, _, _| {
+    let mut base_tree = LodTree::default();
+    let mut zoom_tree = LodTree::default();
+    base_tree.update(base_view, LodContentBounds::unbounded(), |_, _, _| {
         RegionClass::MaybeSurface
     });
-    tree_2k.update(view_2k, LodContentBounds::unbounded(), |_, _, _| {
+    zoom_tree.update(zoomed_view, LodContentBounds::unbounded(), |_, _, _| {
         RegionClass::MaybeSurface
     });
-    assert_strict_partition(&tree_720p);
-    assert_strict_partition(&tree_2k);
+    assert_strict_partition(&base_tree);
+    assert_strict_partition(&zoom_tree);
+    assert!(
+        base_tree.is_desired(probe_l1),
+        "45° Medium 下 296m 处应停留在 L1"
+    );
+    assert!(
+        !zoom_tree.is_desired(probe_l1),
+        "15° 望远镜放大下 296m 处应细化为 L0"
+    );
+    assert!(zoom_tree.desired_l0().len() > base_tree.desired_l0().len());
 
-    assert!(tree_720p.is_desired(probe_l1), "720p 下 296m 处应停留在 L1");
-    assert!(!tree_2k.is_desired(probe_l1), "2K 下 296m 处应细化为 L0");
-    assert!(tree_2k.desired_l0().len() > tree_720p.desired_l0().len());
+    // 2. 精细阈值覆盖单调细化，不受 Low/Medium/High 三档预设束缚。
+    let mut prev_l0 = 0_usize;
+    for tau in [0.014_f32, 0.008, 0.004] {
+        let mut tree = LodTree::default();
+        tree.update(
+            LodViewParams {
+                quality: LodQuality::Low,
+                sse_threshold_override: Some(tau),
+                ..base_view
+            },
+            LodContentBounds::unbounded(),
+            |_, _, _| RegionClass::MaybeSurface,
+        );
+        assert_strict_partition(&tree);
+        assert!(
+            tree.desired_l0().len() > prev_l0,
+            "更小归一化 SSE 阈值 τ={tau} 必须单调增加精细 L0 数量"
+        );
+        prev_l0 = tree.desired_l0().len();
+    }
 }
 
 #[test]
@@ -1549,13 +1577,14 @@ fn projection_and_lod_changes_match_cold_start_and_preserve_face_balance() {
         fov_y_rad: 75.0_f32.to_radians(),
         ..base
     };
-    let tall = LodViewParams {
-        viewport_height_px: 1080.0,
+    let fine_override = LodViewParams {
+        sse_threshold_override: Some(0.005),
         ..wide
     };
     let low = LodViewParams {
         quality: LodQuality::Low,
-        ..tall
+        sse_threshold_override: None,
+        ..fine_override
     };
     let shallow = LodViewParams { max_lod: 3, ..low };
     let expanded = LodViewParams {
@@ -1565,7 +1594,7 @@ fn projection_and_lod_changes_match_cold_start_and_preserve_face_balance() {
     for view in [
         base,
         wide,
-        tall,
+        fine_override,
         low,
         shallow,
         expanded,
@@ -1589,10 +1618,10 @@ fn projection_and_lod_changes_match_cold_start_and_preserve_face_balance() {
         assert_trees_tables_eq(&inc, &cold, &format!("{view:?}"));
     }
 
-    // 非有限投影参数回退到默认值，应与回到默认视图时的切面完全一致。
+    // 非有限投影与阈值参数回退到默认值，应与回到默认视图时的切面完全一致。
     let invalid = LodViewParams {
         fov_y_rad: f32::NAN,
-        viewport_height_px: f32::INFINITY,
+        sse_threshold_override: Some(f32::INFINITY),
         ..base
     };
     assert!(inc.update(invalid, content, classify).is_empty());
@@ -1622,7 +1651,6 @@ fn large_disjoint_root_jump_diff_has_no_duplicates_or_cancellation_residues() {
 
     let base_view = LodViewParams {
         camera_pos: [8.0, 16.0, 8.0],
-        viewport_height_px: 720.0,
         max_lod: 3,
         quality: LodQuality::High,
         root_radius: 5, // 11^3 = 1331 个根块，按 SSE 拆分后逾两千叶节点
@@ -1695,9 +1723,9 @@ fn adaptive_error_scale_relaxes_far_nodes_protects_64m_near_zone_and_keeps_balan
     let far_view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: DEFAULT_FOV_Y_RAD,
-        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 4,
     };
     let mut default_tree = LodTree::default();
@@ -1765,9 +1793,9 @@ fn adaptive_policy_round_trip_has_zero_hysteresis_and_matches_cold_start() {
     let base_view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: DEFAULT_FOV_Y_RAD,
-        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 3,
     };
     let path = [
@@ -1837,9 +1865,9 @@ fn suppress_refine_halts_occluded_coarse_subdivision_with_64m_protect_and_balanc
     let far_view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
         fov_y_rad: DEFAULT_FOV_Y_RAD,
-        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 4,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 4,
     };
     let mut default_tree = LodTree::default();

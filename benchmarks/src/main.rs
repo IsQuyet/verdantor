@@ -42,7 +42,7 @@ use voxel::{ChunkCoord, MAX_LOD_LEVEL};
 use renderer::camera::{
     CameraPlugin, CameraState, FlyCamera, RenderScalePresenter, RenderSyncStep, ViewConfig,
 };
-use renderer::config::{AntiAliasing, MaxFps, RenderScale, TimeMode};
+use renderer::config::{AntiAliasing, MaxFps, RenderScale, TimeMode, parse_sse_threshold_str};
 use renderer::day_night::{
     DayNightPlugin, DayNightStep, HandheldLightStep, TimeOfDay, sample_lighting,
 };
@@ -136,6 +136,7 @@ struct CliOptions {
     radius_chunks: i64,
     lod_max: Option<u8>,
     lod_quality: Option<LodQuality>,
+    sse_threshold: Option<f32>,
     bench_scene: bool,
     bench_suite: Option<BenchSuite>,
     bench_stages: Option<Vec<BenchStage>>,
@@ -197,6 +198,7 @@ where
     let mut radius_chunks = 8_i64;
     let mut lod_max = None;
     let mut lod_quality = None;
+    let mut sse_threshold = None;
     let mut bench_scene = false;
     let mut bench_suite = None;
     let mut bench_stages = None;
@@ -236,7 +238,7 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 独立性能基准运行器\n\
-                     用法: verdantor-bench (--bench-scene [--bench-suite <render|streaming|edit|persist|full> | --bench-stages <s1,s2,...>] [--bench-max-throughput] | --bench-suite <suite> | --bench-stages <list> | --bench-edit | --bench-persist) [--bench-out <path>] [--bench-warmup-secs <sec>] [--bench-steady-secs <sec>] [--bench-timeout-secs <sec>] [--bench-expected-res <WxH>] [--bench-artifact-id <id>] [--bench-runner-id <id>] [--speed <mps>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <off>] [--max-fps <off|unlimited>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--world-preset <preset>] [--repro-pose <x,y,z,yaw,pitch>]\n\
+                     用法: verdantor-bench (--bench-scene [--bench-suite <render|streaming|edit|persist|full> | --bench-stages <s1,s2,...>] [--bench-max-throughput] | --bench-suite <suite> | --bench-stages <list> | --bench-edit | --bench-persist) [--bench-out <path>] [--bench-warmup-secs <sec>] [--bench-steady-secs <sec>] [--bench-timeout-secs <sec>] [--bench-expected-res <WxH>] [--bench-artifact-id <id>] [--bench-runner-id <id>] [--speed <mps>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--sse-threshold <f32>] [--vsync <off>] [--max-fps <off|unlimited>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--world-preset <preset>] [--repro-pose <x,y,z,yaw,pitch>]\n\
                      --bench-scene             运行单进程多阶段真实 GPU 诚实基准（默认执行 render 套件：warmup,steady）并输出统一结构化报告\n\
                      --bench-suite <suite>     命名基准套件（render | streaming | edit | persist | full；可独立启用基准模式）\n\
                      --bench-stages <list>     显式有序阶段列表（逗号分隔，可选 warmup,steady,straight,turnaround,root_jitter,explore,edit,persist）\n\
@@ -255,7 +257,8 @@ where
                      --texture-size <px>       覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
                      --radius <chunks>         基础视距半径（根网格半径，默认 8；L0-L4 有效半径 2048m）\n\
                      --lod-max <0..=4>         最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
-                     --lod-quality <tier>      LOD 像素细分质量档位（low | med | high，默认 med）\n\
+                     --lod-quality <tier>      LOD 归一化 SSE 质量预设（low | med | high，默认 med）\n\
+                     --sse-threshold <f32>     直接指定归一化屏幕空间误差分裂阈值（0.0005..=0.25，越小越精细；覆盖 --lod-quality 预设）\n\
                      --vsync <off>             垂直同步开关（基准模式强制 off，禁止传入 --vsync on）\n\
                      --max-fps <off|unlimited> 帧率上限开关（基准模式强制不限帧，禁止传入限帧上限）\n\
                      --resolution <WxH>        指定窗口物理分辨率并切为 Windowed（省略时默认无边框全屏）\n\
@@ -501,6 +504,17 @@ where
                     }
                 });
             }
+            "--sse-threshold" => {
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--sse-threshold",
+                    "--sse-threshold 缺少数值参数（应为 0.0005..=0.25 之间的浮点数）",
+                )?;
+                sse_threshold = Some(
+                    parse_sse_threshold_str(&val)
+                        .map_err(|err| format!("--sse-threshold: {err}"))?,
+                );
+            }
             "--speed" => {
                 let val = next_utf8_arg(&mut args, "--speed", "--speed 缺少数值参数")?;
                 let parsed: f32 = val
@@ -558,6 +572,7 @@ where
         radius_chunks,
         lod_max,
         lod_quality,
+        sse_threshold,
         bench_scene,
         bench_suite,
         bench_stages,
@@ -705,6 +720,7 @@ fn run() -> ExitCode {
         radius_chunks: opts.radius_chunks,
         lod_max,
         lod_quality,
+        sse_threshold_override: opts.sse_threshold,
     };
 
     let mut app = App::new();

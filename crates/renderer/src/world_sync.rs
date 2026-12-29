@@ -41,10 +41,6 @@ use render_telemetry::{
 use swaps::PendingSwapBatch;
 use view_stream::{drive_world_streaming, rebase_world_origin};
 
-/// 无头默认 SSE 参考视口高度（像素）；存在主窗口时实际使用 3D 渲染像素高度。
-#[cfg(test)]
-pub(crate) const SSE_REFERENCE_HEIGHT_PX: f32 = crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX;
-
 /// 渲染层只读借用的权威多尺度体素世界容器（注册为 Bevy `NonSend`；渲染系统严禁获取可变引用）。
 #[derive(Default)]
 pub struct ActiveVoxelWorld(pub Option<VoxelWorld>);

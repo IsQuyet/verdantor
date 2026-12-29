@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use content::core_pack::is_blank_os;
 use renderer::LodQuality;
-use renderer::config::parse_lod_quality_str;
+use renderer::config::{parse_lod_quality_str, parse_sse_threshold_str};
 use voxel::MAX_LOD_LEVEL;
 use worldgen::TerrainPreset;
 
@@ -27,6 +27,7 @@ pub(crate) struct CliOptions {
     pub(crate) radius_chunks: i64,
     pub(crate) lod_max: Option<u8>,
     pub(crate) lod_quality: Option<LodQuality>,
+    pub(crate) sse_threshold: Option<f32>,
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) pack_dir: Option<PathBuf>,
     pub(crate) texture_size: Option<u32>,
@@ -47,6 +48,10 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
 
 fn parse_lod_quality_arg(raw: &str) -> Result<LodQuality, String> {
     parse_lod_quality_str(raw).map_err(|err| format!("--lod-quality: {err}"))
+}
+
+fn parse_sse_threshold_arg(raw: &str) -> Result<f32, String> {
+    parse_sse_threshold_str(raw).map_err(|err| format!("--sse-threshold: {err}"))
 }
 
 fn require_utf8_arg<'a>(flag: &str, raw: &'a OsStr) -> Result<&'a str, String> {
@@ -80,6 +85,7 @@ where
     let mut radius_chunks = 8_i64;
     let mut lod_max = None;
     let mut lod_quality = None;
+    let mut sse_threshold = None;
     let mut data_dir = None;
     let mut pack_dir = None;
     let mut texture_size = None;
@@ -105,13 +111,14 @@ where
             "--help" | "-h" => {
                 println!(
                     "Verdantor 体素地形客户端\n\
-                     用法: verdantor [--data-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--world-preset <preset>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud]\n\
+                     用法: verdantor [--data-dir <dir>] [--pack <dir>] [--texture-size <px>] [--radius <chunks>] [--lod-max <0..=4>] [--lod-quality <low|med|high>] [--sse-threshold <f32>] [--vsync <on|off>] [--max-fps <off|60|90|120|165|N>] [--resolution <WxH>] [--render-scale <50|75|85|100>] [--aa <off|smaa|taa|2x|4x>] [--seed <seed>] [--world-preset <preset>] [--repro-pose <x,y,z,yaw,pitch>] [--no-hud]\n\
                      --data-dir <dir>          覆盖本地游戏数据根目录（优先于 VERDANTOR_DATA_DIR；默认使用系统标准应用数据目录）\n\
                      --pack <dir>              覆盖官方内容包目录（默认按 CARGO_MANIFEST_DIR、可执行文件目录及 Linux XDG_DATA_DIRS 探测 packs/core，缺失则告警并回退内嵌核心包）\n\
                      --texture-size <px>       覆盖 PBR Texture2DArray 贴图边长（像素，默认自适应贴图尺寸，上限 1024）\n\
                      --radius <chunks>         基础视距半径（根网格半径，默认 8；L0-L4 有效半径 2048m）\n\
                      --lod-max <0..=4>         最大 LOD 层级（默认 4 = L0-L4 2048m，0 = M1 纯 L0）\n\
-                     --lod-quality <tier>      LOD 像素细分质量档位（low | med | high，默认 med）\n\
+                     --lod-quality <tier>      LOD 归一化 SSE 质量预设（low | med | high，默认 med）\n\
+                     --sse-threshold <f32>     直接指定归一化屏幕空间误差分裂阈值（0.0005..=0.25，越小越精细；覆盖 --lod-quality 预设）\n\
                      --vsync <on|off>          垂直同步开关（默认 on）\n\
                      --max-fps <limit>         独立最大帧率上限（off/unlimited 或 15..=1000，默认 off）\n\
                      --resolution <WxH>        指定窗口物理分辨率并切为 Windowed（例如 1920x1080、1280x720；省略时默认无边框全屏）\n\
@@ -248,6 +255,14 @@ where
                 )?;
                 lod_quality = Some(parse_lod_quality_arg(&val)?);
             }
+            "--sse-threshold" => {
+                let val = next_utf8_arg(
+                    &mut args,
+                    "--sse-threshold",
+                    "--sse-threshold 缺少数值参数（应为 0.0005..=0.25 之间的浮点数）",
+                )?;
+                sse_threshold = Some(parse_sse_threshold_arg(&val)?);
+            }
             other => {
                 return Err(format!("未知参数 '{other}'，使用 --help 查看说明"));
             }
@@ -258,6 +273,7 @@ where
         radius_chunks,
         lod_max,
         lod_quality,
+        sse_threshold,
         data_dir,
         pack_dir,
         texture_size,
@@ -345,8 +361,10 @@ mod tests {
             .unwrap();
         assert_eq!(lod4_high.lod_max, Some(4));
         assert_eq!(lod4_high.lod_quality, Some(LodQuality::High));
+        assert_eq!(lod4_high.sse_threshold, None);
         assert_eq!(interactive_default.lod_max, None);
         assert_eq!(interactive_default.lod_quality, None);
+        assert_eq!(interactive_default.sse_threshold, None);
         assert_eq!(interactive_default.resolution, None);
         assert_eq!(
             parse_args_from(["--lod-quality", "med"])
@@ -356,6 +374,16 @@ mod tests {
             Some(LodQuality::Medium)
         );
         assert!(parse_args_from(["--lod-quality", "ultra"]).is_err());
+
+        let custom_sse = parse_args_from(["--sse-threshold", "0.0055"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(custom_sse.sse_threshold, Some(0.0055));
+        assert!(parse_args_from(["--sse-threshold"]).is_err());
+        assert!(parse_args_from(["--sse-threshold", "0.0"]).is_err());
+        assert!(parse_args_from(["--sse-threshold", "0.5"]).is_err());
+        assert!(parse_args_from(["--sse-threshold", "NaN"]).is_err());
+        assert!(parse_args_from(["--sse-threshold", "inf"]).is_err());
 
         // --resolution 解析合法与非法用例。
         for (arg, expected) in [
@@ -475,12 +503,13 @@ mod tests {
                     radius_chunks: 8,
                     lod_max: 4,
                     lod_quality: LodQuality::Medium,
+                    sse_threshold_override: None,
                 },
                 100_u32,
                 AntiAliasing::Smaa,
                 voxel::ChunkCoord::new(-1, 0, -1),
             ),
-            // 远距坐标与非默认画质档位。
+            // 远距坐标与非默认画质档位及精细 SSE 阈值覆盖。
             (
                 0x0123_4567_89ab_cdef_u64,
                 [-168.9647_f64, 5.1249, 6.8169],
@@ -489,6 +518,7 @@ mod tests {
                     radius_chunks: 6,
                     lod_max: 3,
                     lod_quality: LodQuality::High,
+                    sse_threshold_override: Some(0.0055),
                 },
                 75_u32,
                 AntiAliasing::Taa,
@@ -514,6 +544,7 @@ mod tests {
             assert_eq!(parsed.world_preset, Some(TerrainPreset::SkyIslands));
             assert_eq!(parsed.lod_max, Some(view_cfg.lod_max));
             assert_eq!(parsed.lod_quality, Some(view_cfg.lod_quality));
+            assert_eq!(parsed.sse_threshold, view_cfg.sse_threshold_override);
             assert_eq!(parsed.radius_chunks, view_cfg.radius_chunks);
             assert_eq!(parsed.anti_aliasing, Some(aa));
 

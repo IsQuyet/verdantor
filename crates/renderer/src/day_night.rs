@@ -769,11 +769,13 @@ mod tests {
             radius_chunks: 16,
             lod_max: 0,
             lod_quality: crate::lod_tree::LodQuality::Medium,
+            sse_threshold_override: None,
         });
         let l1_256m = spawn_and_read_max_bound(ViewConfig {
             radius_chunks: 8,
             lod_max: 1,
             lod_quality: crate::lod_tree::LodQuality::Medium,
+            sse_threshold_override: None,
         });
         assert_eq!(l0_256m, l1_256m);
 
@@ -783,6 +785,7 @@ mod tests {
             radius_chunks: 8,
             lod_max: 0,
             lod_quality: crate::lod_tree::LodQuality::Medium,
+            sse_threshold_override: None,
         })
         .insert_resource(TimeOfDay::new(TimeMode::Day))
         .add_systems(Startup, setup_lighting)

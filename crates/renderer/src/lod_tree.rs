@@ -8,7 +8,24 @@ use voxel::{
 };
 
 pub const DEFAULT_FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_4;
-pub const DEFAULT_SSE_VIEWPORT_HEIGHT_PX: f32 = 720.0;
+/// 归一化屏幕空间误差（体素占画面垂直高度比例）允许的精细下限。
+pub const MIN_SSE_THRESHOLD: f32 = 0.0005;
+/// 归一化屏幕空间误差（体素占画面垂直高度比例）允许的精细上限。
+pub const MAX_SSE_THRESHOLD: f32 = 0.25;
+/// 默认归一化 SSE 分裂阈值（对应 `LodQuality::Medium`，与物理分辨率及 Render Scale 解耦）。
+pub const DEFAULT_SSE_THRESHOLD: f32 = LodQuality::Medium.sse_threshold();
+
+/// 将任意外部输入的归一化 SSE 阈值安全钳制至 `[MIN_SSE_THRESHOLD, MAX_SSE_THRESHOLD]`；
+/// 非有限值回退至 [`DEFAULT_SSE_THRESHOLD`]。
+#[inline]
+#[must_use]
+pub fn clamp_sse_threshold(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(MIN_SSE_THRESHOLD, MAX_SSE_THRESHOLD)
+    } else {
+        DEFAULT_SSE_THRESHOLD
+    }
+}
 /// 相机近身 360° 全精度保护圈半径（米）：距离小于该值的节点强制 `error_scale = 1.0` 且不抑制细分。
 pub const ADAPTIVE_LOD_NEAR_PROTECT_M: f32 = 64.0;
 /// 自适应误差缩放下限（与 `mesher::MIN_COARSE_ERROR_SCALE` 保持同一权威常量）。
@@ -161,13 +178,18 @@ pub enum LodQuality {
 }
 
 impl LodQuality {
-    /// 真实屏幕空间像素细分阈值（超过该值且存在子节点时裂开）。
+    /// 归一化屏幕空间误差分裂阈值（单个体素在屏幕上占画面垂直高度的比例，超过则细分；与物理分辨率和 Render Scale 解耦）。
+    ///
+    /// 在默认 45° 垂直 FOV 下对应的 `L1 -> L0 (0.5m)` 近似分裂半径：
+    /// - `Low` (`0.012`)：`~101 m`
+    /// - `Medium` (`0.007`)：`~172 m`
+    /// - `High` (`0.0048`)：`~251 m`
     #[must_use]
-    pub const fn tau_split_px(self) -> f32 {
+    pub const fn sse_threshold(self) -> f32 {
         match self {
-            Self::Low => 5.5,
-            Self::Medium => 3.5,
-            Self::High => 2.5,
+            Self::Low => 0.012,
+            Self::Medium => 0.007,
+            Self::High => 0.0048,
         }
     }
 
@@ -190,15 +212,15 @@ impl LodQuality {
     }
 }
 
-/// 全向八叉树切分仅依赖相机位置、垂直投影和 LOD 配置，转动相机不改变切面。
+/// 全向八叉树切分仅依赖相机位置、垂直 FOV 和归一化误差阈值（与物理显示器分辨率、Render Scale 及相机朝向解耦）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LodViewParams {
     pub camera_pos: [f32; 3],
     pub fov_y_rad: f32,
-    /// 实际 3D 渲染视口高度（像素）；无主窗口无头路径回退 [`DEFAULT_SSE_VIEWPORT_HEIGHT_PX`]。
-    pub viewport_height_px: f32,
     pub max_lod: u8,
     pub quality: LodQuality,
+    /// 可选精细归一化 SSE 阈值覆盖（`None` 时取 `quality.sse_threshold()`；用于开发期调优与精细滑块，不受三档预设限制）。
+    pub sse_threshold_override: Option<f32>,
     pub root_radius: i64,
 }
 
@@ -207,22 +229,29 @@ impl Default for LodViewParams {
         Self {
             camera_pos: [8.0, 15.5, 8.0],
             fov_y_rad: DEFAULT_FOV_Y_RAD,
-            viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
             max_lod: MAX_LOD_LEVEL,
             quality: LodQuality::Medium,
+            sse_threshold_override: None,
             root_radius: 8,
         }
     }
 }
 
 impl LodViewParams {
+    /// 返回当前生效且安全钳制后的归一化 SSE 分裂阈值。
+    #[inline]
+    #[must_use]
+    pub fn effective_sse_threshold(self) -> f32 {
+        self.sse_threshold_override
+            .map_or_else(|| self.quality.sse_threshold(), clamp_sse_threshold)
+    }
+
     /// 基于焦点块坐标与显式观察投影参数构造全向视图参数。
     #[must_use]
     pub fn from_focus(
         center: ChunkCoord,
         root_radius: i64,
         fov_y_rad: f32,
-        viewport_height_px: f32,
         max_lod: u8,
         quality: LodQuality,
     ) -> Self {
@@ -233,9 +262,9 @@ impl LodViewParams {
                 (center.z as f32 + 0.5) * CHUNK_SIZE_METERS,
             ],
             fov_y_rad,
-            viewport_height_px,
             max_lod: max_lod.min(MAX_LOD_LEVEL),
             quality,
+            sse_threshold_override: None,
             root_radius: root_radius.max(0),
         }
     }
@@ -347,7 +376,7 @@ pub(crate) type FastHashMap<K, V> =
 
 struct EvalContext<F, E, S> {
     camera_pos: [f32; 3],
-    focal_px: f32,
+    inv_screen_span: f32,
     tau_split: f32,
     classify: F,
     policy: LodSplitPolicy<E, S>,
@@ -485,16 +514,11 @@ impl LodTree {
         };
         let half_fov_y = fov_y * 0.5;
         let tan_half_y = half_fov_y.tan().max(1e-4);
-        let vp_h = if view.viewport_height_px.is_finite() {
-            view.viewport_height_px.max(1.0)
-        } else {
-            DEFAULT_SSE_VIEWPORT_HEIGHT_PX
-        };
-        let focal_px = vp_h / (2.0 * tan_half_y);
+        let inv_screen_span = 1.0 / (2.0 * tan_half_y);
         let mut ctx = EvalContext {
             camera_pos: view.camera_pos,
-            focal_px,
-            tau_split: view.quality.tau_split_px(),
+            inv_screen_span,
+            tau_split: view.effective_sse_threshold(),
             classify,
             policy,
         };
@@ -1202,7 +1226,7 @@ fn node_should_split<
     let (min, max) = node_bounds_m(node);
     let d_min = distance_point_to_aabb(ctx.camera_pos, min, max).max(0.5);
     let step_m = VOXEL_SIZE_METERS * (1_u32 << node.level) as f32;
-    let sse_px = step_m * ctx.focal_px / d_min;
+    let sse_norm = step_m * ctx.inv_screen_span / d_min;
     let (scale, suppress) = if d_min < ADAPTIVE_LOD_NEAR_PROTECT_M {
         (1.0, false)
     } else {
@@ -1214,7 +1238,9 @@ fn node_should_split<
         };
         (clamped, (ctx.policy.suppress_refine)(node))
     };
-    sse_px * scale > ctx.tau_split && !suppress && (ctx.classify)(node, min, max).may_have_surface()
+    sse_norm * scale > ctx.tau_split
+        && !suppress
+        && (ctx.classify)(node, min, max).may_have_surface()
 }
 
 fn compute_root_bounds(

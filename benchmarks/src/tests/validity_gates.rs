@@ -172,6 +172,7 @@ fn bench_meta_records_complete_effective_settings_snapshot_in_toml_roundtrip() {
         radius_chunks: 6,
         lod_max: 3,
         lod_quality: renderer::LodQuality::High,
+        sse_threshold_override: Some(0.006),
     };
     opts.config.render_scale = RenderScale::Scale75;
     opts.config.anti_aliasing = AntiAliasing::Msaa4x;
@@ -187,6 +188,14 @@ fn bench_meta_records_complete_effective_settings_snapshot_in_toml_roundtrip() {
     assert_eq!(meta["radius_chunks"].as_integer(), Some(6));
     assert_eq!(meta["lod_max"].as_integer(), Some(3));
     assert_eq!(meta["lod_quality"].as_str(), Some("High"));
+    assert!(
+        (meta["sse_threshold_effective"]
+            .as_float()
+            .expect("sse_threshold_effective 应写入 TOML")
+            - 0.006)
+            .abs()
+            < 1e-6
+    );
     assert_eq!(meta["render_scale_percent"].as_integer(), Some(75));
     assert_eq!(meta["anti_aliasing_requested"].as_str(), Some("MSAA 4x"));
     assert_eq!(meta["anti_aliasing_effective"].as_str(), Some("MSAA 4x"));

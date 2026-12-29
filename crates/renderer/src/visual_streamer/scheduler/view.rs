@@ -10,8 +10,8 @@ use world::VoxelWorld;
 use super::MANHATTAN_2_OFFSETS;
 use crate::{
     lod_tree::{
-        DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodContentBounds, LodViewParams,
-        TRANSITION_FACE_DIRS, macro_terrain_content_bounds_with_band,
+        DEFAULT_FOV_Y_RAD, LodContentBounds, LodViewParams, TRANSITION_FACE_DIRS,
+        macro_terrain_content_bounds_with_band,
     },
     mesh_cache::{CachedMesh, L0GeometryStamp},
     visual_streamer::{
@@ -30,31 +30,23 @@ use crate::{
 };
 
 impl VisualStreamer {
-    /// 使用默认投影参数（45° FOV / 720p SSE 参考高度）更新关注中心与根网格半径。
+    /// 使用默认投影参数（45° FOV 与当前归一化 SSE 档位）更新关注中心与根网格半径。
     pub fn update_focus(&mut self, world: &VoxelWorld, focus: ChunkCoord, radius: i64) {
-        self.update_focus_with_projection(
-            world,
-            focus,
-            radius,
-            DEFAULT_FOV_Y_RAD,
-            DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
-        );
+        self.update_focus_with_projection(world, focus, radius, DEFAULT_FOV_Y_RAD);
     }
 
-    /// 使用显式透视投影参数更新关注中心与根网格半径。
+    /// 使用显式透视垂直 FOV 更新关注中心与根网格半径（与物理视口分辨率解耦）。
     pub fn update_focus_with_projection(
         &mut self,
         world: &VoxelWorld,
         center: ChunkCoord,
         root_radius: i64,
         fov_y_rad: f32,
-        viewport_height_px: f32,
     ) {
         let view = LodViewParams::from_focus(
             center,
             root_radius,
             fov_y_rad,
-            viewport_height_px,
             self.config.max_lod,
             self.scheduling.lod_quality(),
         );

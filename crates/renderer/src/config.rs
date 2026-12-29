@@ -492,3 +492,29 @@ pub fn validate_window_height(height: u32) -> Result<u32, String> {
     }
     Ok(height)
 }
+
+/// 唯一权威的归一化 SSE 阈值解析与范围校验函数（`apps/client` 与 `benchmarks` 共用）。
+///
+/// 接受 `[MIN_SSE_THRESHOLD, MAX_SSE_THRESHOLD]` 内的有限正浮点数，拒绝非有限值与越界值，
+/// 避免 CLI 静默吞掉非法参数。
+pub fn parse_sse_threshold_str(raw: &str) -> Result<f32, String> {
+    let trimmed = raw.trim();
+    let parsed: f32 = trimmed.parse().map_err(|_| {
+        format!(
+            "sse_threshold 参数 '{raw}' 无效（应为 {}..={} 之间的有限浮点数）",
+            crate::lod_tree::MIN_SSE_THRESHOLD,
+            crate::lod_tree::MAX_SSE_THRESHOLD,
+        )
+    })?;
+    if !parsed.is_finite()
+        || !(crate::lod_tree::MIN_SSE_THRESHOLD..=crate::lod_tree::MAX_SSE_THRESHOLD)
+            .contains(&parsed)
+    {
+        return Err(format!(
+            "sse_threshold 值 '{raw}' 超出范围（要求 {}..={}）",
+            crate::lod_tree::MIN_SSE_THRESHOLD,
+            crate::lod_tree::MAX_SSE_THRESHOLD,
+        ));
+    }
+    Ok(parsed)
+}

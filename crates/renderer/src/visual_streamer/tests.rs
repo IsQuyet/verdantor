@@ -93,7 +93,6 @@ fn cross_chunk_edit_delivers_both_l0_sides_in_single_poll() {
         ChunkCoord::new(0, 0, 0),
         1,
         crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         0,
         LodQuality::Medium,
     );
@@ -210,7 +209,6 @@ fn stale_l0_mesh_done_after_newer_edit_is_discarded_without_overwriting() {
         ChunkCoord::new(0, 0, 0),
         0,
         crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         0,
         LodQuality::Medium,
     );
@@ -358,7 +356,6 @@ fn update_view_for_poll_plus_poll_matches_update_view() {
         ChunkCoord::new(0, 0, 0),
         2,
         crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         2,
         LodQuality::Medium,
     );
@@ -463,9 +460,9 @@ fn pending_lod_prioritizes_blank_high_levels_before_backed_and_preserves_l0_floo
     let view = LodViewParams {
         camera_pos: [8.0, 20.0, 8.0],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 4,
         quality: LodQuality::Low,
+        sse_threshold_override: None,
         root_radius: 6,
     };
     streamer.reconcile_view_inner(&world, view, true, false);
@@ -607,9 +604,9 @@ fn scheduling_frustum_prioritizes_in_frustum_queues_and_converges_to_idle() {
     let view = LodViewParams {
         camera_pos: [8.0, 20.0, 8.0],
         fov_y_rad: FRAC_PI_4,
-        viewport_height_px: 720.0,
         max_lod: 2,
-        quality: LodQuality::Medium,
+        quality: LodQuality::Low,
+        sse_threshold_override: None,
         root_radius: 2,
     };
     let frustum = SchedulingFrustum::from_perspective(
@@ -713,9 +710,9 @@ fn update_frustum_threshold_and_coarsening_priority_propagation() {
     let view = LodViewParams {
         camera_pos: [8.0, 20.0, 8.0],
         fov_y_rad: FRAC_PI_4,
-        viewport_height_px: 720.0,
         max_lod: 2,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 2,
     };
     streamer.update_view(&world, view);
@@ -879,9 +876,9 @@ fn enqueue_pending_lod_sort_immediately_refreshes_dirty_coarsen_priorities_witho
     let view = LodViewParams {
         camera_pos: [8.0, 20.0, 8.0],
         fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 720.0,
         max_lod: 2,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 4,
     };
     streamer.update_view(&world, view);
@@ -964,9 +961,9 @@ fn on_lod_delivered_desired_leaf_skips_reclassify_while_stale_l2_unload_marks_di
     let view = LodViewParams {
         camera_pos: [8.0, 20.0, 8.0],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 2,
         quality: LodQuality::Low,
+        sse_threshold_override: None,
         root_radius: 4,
     };
     streamer.reconcile_view_inner(&world, view, true, false);
@@ -995,10 +992,10 @@ fn on_lod_delivered_desired_leaf_skips_reclassify_while_stale_l2_unload_marks_di
         "交付常规期望粗叶节点不得触发 pending_lod 全表重分类脏标"
     );
 
-    // 切到更高品质并提升像素预算，使距离最近的 desired_l2 分裂为更细期望子粗节点。
+    // 切到更高品质并收紧归一化 SSE 阈值，使距离最近的 desired_l2 分裂为更细期望子粗节点。
     let finer_view = LodViewParams {
         quality: LodQuality::High,
-        viewport_height_px: view.viewport_height_px * 3.0,
+        sse_threshold_override: Some(LodQuality::High.sse_threshold() / 3.0),
         ..view
     };
     streamer.reconcile_view_inner(&world, finer_view, false, false);
@@ -1227,9 +1224,9 @@ fn coarse_error_scale_writes_back_relaxes_cut_and_invalidates_on_edit() {
     let far_view = LodViewParams {
         camera_pos: [-150.0, 15.5, 8.0],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 2,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 6,
     };
     streamer.update_view(&world, far_view);
@@ -1343,9 +1340,9 @@ fn distant_deep_caves_stay_unevaluated_and_switch_to_full_volume_on_approach() {
     let far_view = LodViewParams {
         camera_pos: [deep_center_m[0] + 240.0, 20.0, deep_center_m[2]],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 2,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 5,
     };
     streamer.update_view(&world, far_view);
@@ -1476,9 +1473,9 @@ fn active_shell_to_full_volume_and_surface_band_neighbor_remesh_seamlessly() {
             center_z_m,
         ],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 0,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 6,
     };
     streamer.update_view(&world, edge_before);
@@ -1622,9 +1619,9 @@ fn distant_dirty_edit_uses_surface_band_baseline_and_overlays_real_edits() {
     let view = LodViewParams {
         camera_pos: [0.0, -20.0, 0.0],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 2,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 5,
     };
     streamer.update_view(&world, view);
@@ -2006,9 +2003,9 @@ fn underground_outside_surface_band_skips_far_and_materializes_inside_active_box
     let view = LodViewParams {
         camera_pos: far_cam,
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 0,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 20,
     };
     streamer.update_view(&world, view);
@@ -2088,9 +2085,9 @@ fn active_box_boundary_pacing_converges_with_zero_supply_leaks() {
     let view_a = LodViewParams {
         camera_pos: [15.0, -48.0, 8.0], // anchor.x = 0
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 0,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 6,
     };
     streamer.update_view(&world, view_a);
@@ -2180,9 +2177,9 @@ fn sub_16m_cross_chunk_step_and_distant_boundary_edit_neighbor_preserved() {
     let v0 = LodViewParams {
         camera_pos: [15.9, -48.0, 8.0], // anchor.x = 0
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 0,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 6,
     };
     streamer.update_view(&world, v0);
@@ -2387,9 +2384,9 @@ fn high_altitude_4000m_and_deep_mine_neg1000m_cold_l1_overlay_regression() {
     let high_view = LodViewParams {
         camera_pos: [120.0, 4000.0, 0.0],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: 25.0,
         max_lod: 1,
         quality: LodQuality::Low,
+        sse_threshold_override: Some(0.22),
         root_radius: 6,
     };
     streamer.update_view(&cold_world, high_view);
@@ -2464,9 +2461,9 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
     let view_a = LodViewParams {
         camera_pos: [8.0, anchor_y_a as f32 * 16.0 + 8.0, 8.0],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: 1440.0,
         max_lod: 1,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 3,
     };
     let coord_a = ChunkCoord::new(0, -1, 0);
@@ -2545,9 +2542,9 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
     let far_view = LodViewParams {
         camera_pos: [8.0, 8.0, 8.0], // anchor = (0, 0, 0), 盒 x ∈ [-4..=4]
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-        viewport_height_px: 1440.0,
         max_lod: 1,
         quality: LodQuality::Medium,
+        sse_threshold_override: None,
         root_radius: 4,
     };
     streamer.update_view(&world, far_view);
@@ -2630,9 +2627,9 @@ fn all_3d_presets_generate_valid_l0_to_l2_meshes_via_streamer() {
         let view = LodViewParams {
             camera_pos: [8.0, 24.0, 8.0],
             fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
-            viewport_height_px: 240.0,
             max_lod: 2,
             quality: LodQuality::Low,
+            sse_threshold_override: Some(0.023),
             root_radius: 1,
         };
         streamer.update_view(&world, view);

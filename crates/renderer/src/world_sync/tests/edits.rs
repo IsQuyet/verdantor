@@ -247,11 +247,11 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         );
 
         let coarse_view = LodViewParams {
-            camera_pos: [8.0, 40.0, 8.0],
+            camera_pos: [8.0, 80.0, 8.0],
             fov_y_rad: std::f32::consts::FRAC_PI_4,
-            viewport_height_px: 1.0,
             max_lod: 1,
             quality: LodQuality::Low,
+            sse_threshold_override: Some(0.25),
             root_radius: 2,
         };
         streamer.update_view(&vworld, coarse_view);
@@ -281,7 +281,7 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
 
         let fine_view = LodViewParams {
             camera_pos: [48.0, 48.0, 16.0],
-            viewport_height_px: 9.0,
+            sse_threshold_override: Some(0.15),
             root_radius: 3,
             ..coarse_view
         };

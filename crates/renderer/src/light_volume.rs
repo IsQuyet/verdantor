@@ -686,14 +686,7 @@ mod tests {
         let focus = ChunkCoord::new(0, 0, 0);
         streamer.update_view(
             &world,
-            LodViewParams::from_focus(
-                focus,
-                2,
-                std::f32::consts::FRAC_PI_4,
-                720.0,
-                4,
-                LodQuality::Medium,
-            ),
+            LodViewParams::from_focus(focus, 2, std::f32::consts::FRAC_PI_4, 4, LodQuality::Medium),
         );
         assert_eq!(streamer.stats().loaded_chunks, 0);
 

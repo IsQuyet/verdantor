@@ -29,9 +29,9 @@ pub use lighting::{
     OpaqueMask,
 };
 pub use lod_tree::{
-    ADAPTIVE_LOD_NEAR_PROTECT_M, DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
-    LodContentBounds, LodCutDiff, LodQuality, LodSplitPolicy, LodTree, LodViewParams,
-    MIN_ADAPTIVE_ERROR_SCALE, terrain_content_bounds,
+    ADAPTIVE_LOD_NEAR_PROTECT_M, DEFAULT_FOV_Y_RAD, DEFAULT_SSE_THRESHOLD, LodContentBounds,
+    LodCutDiff, LodQuality, LodSplitPolicy, LodTree, LodViewParams, MAX_SSE_THRESHOLD,
+    MIN_ADAPTIVE_ERROR_SCALE, MIN_SSE_THRESHOLD, clamp_sse_threshold, terrain_content_bounds,
 };
 pub use visual_streamer::{
     DEFAULT_INTERACTIVE_LIGHT_BUDGET, SchedulingFrustum, ThreadBudget, VisualEvent, VisualStats,

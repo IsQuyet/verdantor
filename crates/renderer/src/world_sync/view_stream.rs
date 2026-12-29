@@ -11,7 +11,7 @@ use crate::camera::{CameraState, FlyCamera, RenderScalePresenter, ViewConfig, sh
 use crate::config::scaled_3d_size;
 use crate::light_volume::LightVolumeState;
 use crate::lighting::LightChunkUpdate;
-use crate::lod_tree::{DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodViewParams};
+use crate::lod_tree::{DEFAULT_FOV_Y_RAD, LodViewParams, clamp_sse_threshold};
 use crate::material::TerrainGlobals;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 use crate::visual_streamer::{
@@ -161,9 +161,8 @@ pub(super) fn drive_world_streaming(
                 scaled_3d_size((phys_w, phys_h), p.scale)
             })
         }
-        _ => (1280, DEFAULT_SSE_VIEWPORT_HEIGHT_PX as u32),
+        _ => (1280, 720),
     };
-    let viewport_height_px = h3d as f32;
     let aspect_ratio = (w3d as f32 / h3d.max(1) as f32).max(0.01);
     let frustum = SchedulingFrustum::from_perspective(
         env.camera_state.anchor,
@@ -179,9 +178,9 @@ pub(super) fn drive_world_streaming(
     let view = LodViewParams {
         camera_pos,
         fov_y_rad,
-        viewport_height_px,
         max_lod: env.view_config.lod_max.min(MAX_LOD_LEVEL),
         quality: env.view_config.lod_quality,
+        sse_threshold_override: env.view_config.sse_threshold_override,
         root_radius: env.view_config.radius_chunks.max(0),
     };
     sync.sync_streamer_view_at(world, streamer, focus, view, Instant::now());
@@ -399,13 +398,9 @@ impl WorldSyncState {
         if !view.fov_y_rad.is_finite() {
             view.fov_y_rad = DEFAULT_FOV_Y_RAD;
         }
-        view.viewport_height_px = if view.viewport_height_px.is_finite() {
-            view.viewport_height_px.max(1.0)
-        } else {
-            DEFAULT_SSE_VIEWPORT_HEIGHT_PX
-        };
+        view.sse_threshold_override = view.sse_threshold_override.map(clamp_sse_threshold);
 
-        // 投影、LOD 配置、纯 L0 跨块、瞬移与 Hi-Z 遮挡唤醒立即生效。仅对普通位移合并节流。
+        // 投影、LOD 配置、精细误差阈值、纯 L0 跨块、瞬移与 Hi-Z 遮挡唤醒立即生效。仅对普通位移合并节流。
         if let Some(prev) = self.last_view {
             let move_dist_sq = pos_dist_sq(prev.camera_pos, view.camera_pos);
             let immediate = hiz_wakeup
@@ -415,7 +410,7 @@ impl WorldSyncState {
                 || (view.max_lod == 0 && self.last_focus != Some(focus))
                 || prev.root_radius != view.root_radius
                 || prev.fov_y_rad != view.fov_y_rad
-                || prev.viewport_height_px != view.viewport_height_px
+                || prev.effective_sse_threshold() != view.effective_sse_threshold()
                 || move_dist_sq >= VIEW_SYNC_TELEPORT_DIST_SQ;
             let interval_elapsed = self
                 .last_view_sync_at
