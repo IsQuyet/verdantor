@@ -2,6 +2,7 @@
 
 mod character;
 mod collision;
+mod physics_world;
 
 pub use character::{
     CHARACTER_EYE_HEIGHT, CHARACTER_HEIGHT, CHARACTER_RADIUS, CharacterInput, CharacterState,
@@ -11,3 +12,4 @@ pub use collision::{
     BvhNode, CHUNK_SIZE_METERS, CapsuleHit, ChunkCollider, RaycastHit, VOXEL_SIZE_METERS,
     WorldCollider, aabb_overhang_chunk_bounds, collect_ray_overhang_chunks, normalize_ray,
 };
+pub use physics_world::{DEFAULT_RETENTION_PAD_CHUNKS, PhysicsVoxelSource, PhysicsWorld};
