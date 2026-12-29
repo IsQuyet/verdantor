@@ -3910,13 +3910,17 @@ name = "renderer"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "content",
  "image",
  "mesher",
+ "rayon",
  "serde",
  "storage",
+ "thread-priority",
  "toml",
  "voxel",
  "world",
+ "worldgen",
 ]
 
 [[package]]

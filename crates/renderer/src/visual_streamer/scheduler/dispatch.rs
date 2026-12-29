@@ -1,0 +1,473 @@
+//! 异步任务派发、工作线程回包消化与网格交付。
+
+use std::sync::Arc;
+
+use mesher::{SurfaceGeometry, SurfaceScratch};
+use voxel::{ChunkCoord, LodCoord};
+use world::VoxelWorld;
+use worldgen::WorldgenScratch;
+
+use crate::{
+    lighting::ChunkLightSummary,
+    mesh_cache::L0GeometryStamp,
+    visual_streamer::{
+        GEN_SCRATCH, MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH, MESH_SCRATCH, VisualEvent,
+        VisualStreamer, WorkerDone, build_l0_mesh,
+        coarse_mesh::CoarseMeshJob,
+        delivery_key::{DeliveredNode, DeliveryKey},
+        is_guaranteed_empty_l0, load_or_generate_chunk,
+        scheduling::{InFlightL0Mesh, InFlightLodMesh},
+        streamer_pool,
+    },
+};
+
+impl VisualStreamer {
+    pub(in crate::visual_streamer) fn handle_done(&mut self, world: &VoxelWorld, done: WorkerDone) {
+        match done {
+            WorkerDone::Gen {
+                coord,
+                ticket,
+                data,
+                summary,
+            } => {
+                if !self.scheduling.take_in_flight_gen_if_ticket(coord, ticket) {
+                    return;
+                }
+
+                let had_visual = self.scheduling.lod_tree().contains_l0(coord)
+                    || self.scheduling.hysteresis_contains(coord);
+                let had_supply = self.residency.has_supply_ref(coord);
+                if !had_visual && !had_supply {
+                    return;
+                }
+
+                // 若该区块在权威 VDB 中已存在更新快照，则优先采用权威快照并重提光照摘要。
+                let (auth_data, vdb_override) = match world.vdb_chunk_arc(coord) {
+                    Some(vdb_chunk) => (vdb_chunk, true),
+                    None => (data, false),
+                };
+
+                if had_visual {
+                    let auth_summary = if vdb_override { None } else { summary };
+                    self.install_loaded_l0_chunk(world, coord, auth_data, auth_summary);
+                } else {
+                    let is_clean = self.clean_uniform_baseline_chunk(world, coord).is_some();
+                    let _ = self
+                        .residency
+                        .insert_supply_if_needed(world, coord, auth_data, is_clean);
+                    self.wake_waiting_l0_meshes_for_data(world, coord);
+                }
+            }
+            WorkerDone::Mesh {
+                coord,
+                ticket,
+                key,
+                geometry,
+            } => {
+                if !self
+                    .scheduling
+                    .take_in_flight_mesh_if_matches(coord, ticket, key)
+                {
+                    return;
+                }
+
+                let lod = LodCoord::l0(coord);
+                let DeliveryKey::L0Full { input_rev } = key else {
+                    unreachable!("WorkerDone::Mesh 必携带 DeliveryKey::L0Full");
+                };
+                let current_rev = world.surface_input_rev(coord);
+                let need_visual = self.scheduling.lod_tree().contains_l0(coord);
+                if !need_visual {
+                    if input_rev == current_rev {
+                        let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
+                        self.scheduling.cache_insert_l0(
+                            coord,
+                            L0GeometryStamp::new(input_rev),
+                            geom,
+                        );
+                    }
+                    return;
+                }
+
+                if input_rev != current_rev {
+                    self.schedule_l0_mesh(world, coord);
+                    return;
+                }
+
+                let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
+                self.scheduling.cache_insert_l0(
+                    coord,
+                    L0GeometryStamp::new(current_rev),
+                    Arc::clone(&geom),
+                );
+                self.stage_node(
+                    world,
+                    lod,
+                    DeliveryKey::L0Full {
+                        input_rev: current_rev,
+                    },
+                    geom,
+                );
+            }
+            WorkerDone::LodMesh {
+                coord,
+                ticket,
+                key,
+                geometry,
+            } => {
+                if !self
+                    .scheduling
+                    .take_in_flight_lod_if_matches(coord, ticket, key)
+                {
+                    return;
+                }
+                let DeliveryKey::Coarse {
+                    spec,
+                    content_rev: job_content_rev,
+                } = key
+                else {
+                    unreachable!("WorkerDone::LodMesh 必携带 DeliveryKey::Coarse");
+                };
+                if job_content_rev != self.residency.coarse_content_rev(coord) {
+                    if self.is_desired(coord) {
+                        self.enqueue_pending_lod(coord, self.scheduling.focus_chunk(), true);
+                    }
+                    return;
+                }
+                let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
+                self.scheduling.cache_insert(coord, spec, Arc::clone(&geom));
+                if !self.is_desired(coord) {
+                    if !self.is_delivered(coord) {
+                        self.residency.clear_coarse_refresh(coord);
+                    }
+                    return;
+                }
+                let target = self.desired_delivery_key(world, coord);
+                if !key.satisfies(target) {
+                    if !self.is_staged_key_current(world, coord)
+                        && !self.is_delivered_key_current(world, coord)
+                    {
+                        self.enqueue_pending_lod(coord, self.scheduling.focus_chunk(), true);
+                    }
+                    return;
+                }
+                self.stage_node(world, coord, key, geom);
+            }
+        }
+    }
+
+    pub(super) fn enqueue_or_stage_cached_lod(
+        &mut self,
+        world: &VoxelWorld,
+        lod: LodCoord,
+        target: DeliveryKey,
+        focus_chunk: ChunkCoord,
+    ) {
+        if self.is_delivered_key_current(world, lod) {
+            return;
+        }
+        let DeliveryKey::Coarse { spec, .. } = target else {
+            unreachable!("enqueue_or_stage_cached_lod 仅用于粗节点");
+        };
+        if !self.residency.has_coarse_refresh(lod)
+            && let Some(geom) = self.scheduling.cache_get(lod, spec)
+        {
+            self.stage_node(world, lod, target, geom);
+        } else if !self.scheduling.has_in_flight_lod(lod) {
+            self.enqueue_pending_lod(lod, focus_chunk, false);
+        }
+    }
+
+    /// 在 `poll` 结算期间对无需跨邻块栅栏的节点执行原位直接交付。
+    pub(in crate::visual_streamer) fn commit_direct_delivery(
+        &mut self,
+        lod: LodCoord,
+        key: DeliveryKey,
+        geom: Arc<SurfaceGeometry>,
+        events: &mut Vec<VisualEvent>,
+    ) {
+        if self.is_desired(lod) {
+            self.remove_stale_delivered(lod);
+        }
+        self.upsert_delivered(lod, DeliveredNode::new(key, !geom.is_empty()));
+        if lod.level > 0
+            && let Some(content_rev) = key.coarse_content_rev()
+        {
+            self.residency
+                .complete_coarse_refresh_if_matches(lod, content_rev);
+        }
+        events.push(VisualEvent::MeshReady {
+            coord: lod,
+            geometry: geom,
+        });
+        if lod.level > 0 {
+            self.unload_stale_descendants_events(lod, events);
+            self.on_lod_refresh_completed(lod);
+        }
+    }
+
+    /// 派发后台视觉生成/构网任务，并将缓存命中与纯均匀空块短路写入 `staged_meshes`。
+    pub(in crate::visual_streamer) fn dispatch_pending(&mut self, world: &VoxelWorld) {
+        let center = self.scheduling.focus_chunk();
+
+        while self.scheduling.in_flight_gen_len() < self.config.max_in_flight_gen {
+            let Some(coord) = self.pop_pending_gen() else {
+                break;
+            };
+            let need_visual = self.scheduling.view().is_some()
+                && (self.scheduling.lod_tree().contains_l0(coord)
+                    || self.scheduling.hysteresis_contains(coord));
+            let need_supply = self.residency.has_supply_ref(coord);
+            if (!need_visual && !need_supply)
+                || self.residency.has_chunk(coord)
+                || self.scheduling.has_in_flight_gen(coord)
+            {
+                continue;
+            }
+            if !need_visual && self.has_l0_chunk_data(world, coord) {
+                self.wake_waiting_l0_meshes_for_data(world, coord);
+                continue;
+            }
+            if let Some(vdb_data) = world.vdb_chunk_arc(coord) {
+                if need_visual {
+                    self.install_loaded_l0_chunk(world, coord, vdb_data, None);
+                } else {
+                    self.wake_waiting_l0_meshes_for_data(world, coord);
+                }
+                continue;
+            }
+            let ticket = self.scheduling.alloc_ticket();
+            self.scheduling.insert_in_flight_gen(coord, ticket);
+            let generator = self.generator;
+            let cold_source = world.cold_source().cloned();
+            let content = need_visual.then(|| Arc::clone(&self.content));
+            let tx = self.done_tx.clone();
+            streamer_pool().spawn(move || {
+                let data = load_or_generate_chunk(cold_source.as_deref(), &generator, coord);
+                let summary = content
+                    .as_deref()
+                    .map(|c| ChunkLightSummary::extract(&data, c));
+                let _ = tx.send(WorkerDone::Gen {
+                    coord,
+                    ticket,
+                    data,
+                    summary,
+                });
+            });
+        }
+
+        let total_mesh_in_flight = self.scheduling.total_mesh_in_flight();
+        let visual_mesh_slots = self
+            .config
+            .max_in_flight_mesh
+            .saturating_sub(total_mesh_in_flight);
+        if visual_mesh_slots == 0
+            || (self.scheduling.ready_mesh_is_empty() && self.scheduling.pending_lod_is_empty())
+        {
+            return;
+        }
+
+        // 按总并发配额与当前 `in_flight_lod` 差额为待构网粗节点保底并发槽位，
+        // 避免交互稳态下粗尺度与远景粗化队列被近景 L0 持续饿死。
+        let target_lod_in_flight =
+            if self.scheduling.view().is_some() && !self.scheduling.pending_lod_is_empty() {
+                if self.config.max_in_flight_mesh >= 4 {
+                    (self.config.max_in_flight_mesh / 3).max(2)
+                } else if self.config.max_in_flight_mesh >= 2 {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+        let lod_reserve = target_lod_in_flight
+            .saturating_sub(self.scheduling.in_flight_lod_len())
+            .min(visual_mesh_slots);
+        let visual_l0_budget = visual_mesh_slots.saturating_sub(lod_reserve);
+        let mut spawned_visual_l0 = 0_usize;
+        if !self.scheduling.ready_mesh_is_empty() && visual_l0_budget > 0 {
+            let ready = self.scheduling.collect_sorted_ready_mesh(center);
+            let mut short_circuited = 0_usize;
+            let mut requeued_gen_for_mesh = false;
+            for coord in ready {
+                let lod = LodCoord::l0(coord);
+                if !self.scheduling.lod_tree().contains_l0(coord) {
+                    self.cancel_l0_mesh(coord);
+                    continue;
+                }
+
+                let input_rev = world.surface_input_rev(coord);
+                let mesh_key = DeliveryKey::L0Full { input_rev };
+                if let Some(geom) = self
+                    .scheduling
+                    .cache_get_l0(coord, L0GeometryStamp::new(input_rev))
+                {
+                    self.cancel_l0_mesh(coord);
+                    if !self.is_delivered_or_staged_matching(lod, mesh_key) {
+                        self.stage_node(world, lod, mesh_key, geom);
+                    }
+                    continue;
+                }
+
+                if !self.is_ready_to_mesh(world, coord) {
+                    self.scheduling.mark_mesh_needs(coord);
+                    requeued_gen_for_mesh |= self.ensure_closure_gen_queued(world, coord);
+                    continue;
+                }
+
+                let slots = self.collect_l0_neighborhood_ready(world, coord);
+                if is_guaranteed_empty_l0(&slots) {
+                    if short_circuited < MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH {
+                        self.cancel_l0_mesh(coord);
+                        let empty = Arc::clone(&self.empty_geometry);
+                        self.scheduling.cache_insert_l0(
+                            coord,
+                            L0GeometryStamp::new(input_rev),
+                            Arc::clone(&empty),
+                        );
+                        self.stage_node(world, lod, mesh_key, empty);
+                        short_circuited += 1;
+                    }
+                    continue;
+                }
+                if spawned_visual_l0 >= visual_l0_budget {
+                    break;
+                }
+                self.cancel_l0_mesh(coord);
+                let ticket = self.scheduling.alloc_ticket();
+                self.scheduling.insert_in_flight_mesh(
+                    coord,
+                    InFlightL0Mesh {
+                        ticket,
+                        key: mesh_key,
+                    },
+                );
+                let tx = self.done_tx.clone();
+                let empty = Arc::clone(&self.empty_geometry);
+                streamer_pool().spawn(move || {
+                    let geometry = if is_guaranteed_empty_l0(&slots) {
+                        None
+                    } else {
+                        let (_, geom) = build_l0_mesh(coord, &slots, &empty);
+                        if geom.is_empty() { None } else { Some(geom) }
+                    };
+                    let _ = tx.send(WorkerDone::Mesh {
+                        coord,
+                        ticket,
+                        key: mesh_key,
+                        geometry,
+                    });
+                });
+                spawned_visual_l0 += 1;
+            }
+            if requeued_gen_for_mesh {
+                self.sort_pending_gen();
+            }
+        }
+
+        if self.scheduling.view().is_none() {
+            return;
+        }
+
+        let lod_slots = visual_mesh_slots.saturating_sub(spawned_visual_l0);
+        if lod_slots > 0
+            && !self.scheduling.pending_lod_is_empty()
+            && (self.delivery.coarsening_priorities_dirty()
+                || self.scheduling.pending_lod_needs_reclassify(center))
+        {
+            self.reclassify_and_sort_pending_lod(center);
+        }
+        let mut in_flight_coarsen = self.scheduling.count_in_flight_coarsen();
+        let mut in_flight_regular = self
+            .scheduling
+            .in_flight_lod_len()
+            .saturating_sub(in_flight_coarsen);
+        let mut dispatched_lod = 0_usize;
+        while dispatched_lod < lod_slots {
+            let Some(coord) = self
+                .scheduling
+                .pop_pending_lod_fair(in_flight_coarsen, in_flight_regular)
+            else {
+                break;
+            };
+            if !self.is_desired(coord) || self.scheduling.has_in_flight_lod(coord) {
+                continue;
+            }
+            if self.is_staged_key_current(world, coord) {
+                continue;
+            }
+            self.delivery.remove_staged(coord);
+            if self.is_delivered_key_current(world, coord) {
+                continue;
+            }
+            let target = self.desired_delivery_key(world, coord);
+            let DeliveryKey::Coarse { spec, .. } = target else {
+                unreachable!("pending_lod 仅包含粗节点");
+            };
+            if !self.residency.has_coarse_refresh(coord)
+                && !world.lod_overlay().has_dirty_in_node(coord)
+                && !self.classify_lod_node_cached(coord).may_have_surface()
+            {
+                self.stage_node(world, coord, target, Arc::clone(&self.empty_geometry));
+                continue;
+            }
+            let ticket = self.scheduling.alloc_ticket();
+            let is_coarsening = self.coarsening_priority_level(coord).is_some();
+            self.scheduling.insert_in_flight_lod(
+                coord,
+                InFlightLodMesh {
+                    ticket,
+                    key: target,
+                    is_coarsening,
+                },
+            );
+            if is_coarsening {
+                in_flight_coarsen += 1;
+            } else {
+                in_flight_regular += 1;
+            }
+            self.scheduling.note_dispatched_lod(is_coarsening);
+            dispatched_lod += 1;
+            let generator = self.generator;
+            let coarse_job = CoarseMeshJob::prepare(
+                world,
+                self.residency.chunks(),
+                self.residency.supply_chunks(),
+                coord,
+            );
+            let tx = self.done_tx.clone();
+            streamer_pool().spawn(move || {
+                let geometry = GEN_SCRATCH.with(|gen_cell| {
+                    MESH_SCRATCH.with(|mesh_cell| {
+                        let mut out = SurfaceGeometry::default();
+                        let build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
+                            CoarseMeshJob::run_or_procedural(
+                                coarse_job, &generator, coord, gs, ms, spec, &mut out,
+                            );
+                        };
+                        match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut()) {
+                            (Ok(mut gs), Ok(mut ms)) => build(&mut gs, &mut ms),
+                            _ => build(
+                                &mut WorldgenScratch::default(),
+                                &mut SurfaceScratch::default(),
+                            ),
+                        }
+                        out
+                    })
+                });
+                let payload = if geometry.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(geometry))
+                };
+                let _ = tx.send(WorkerDone::LodMesh {
+                    coord,
+                    ticket,
+                    key: target,
+                    geometry: payload,
+                });
+            });
+        }
+    }
+}
