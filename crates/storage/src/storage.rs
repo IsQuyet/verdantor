@@ -41,7 +41,10 @@ pub use codec::crc32;
 pub use inspect::{ChunkRecordAnomaly, WorldStorageInspection, inspect_world_storage};
 #[cfg(test)]
 use meta::META_TMP_FILE;
-pub use meta::{DEFAULT_WORLD_SEED, META_FILE, META_FORMAT_VERSION, REDB_FILE, WorldMeta};
+pub use meta::{
+    DEFAULT_GENERATOR_PRESET, DEFAULT_GENERATOR_VERSION, DEFAULT_WORLD_SEED, META_FILE,
+    META_FORMAT_VERSION, REDB_FILE, WorldMeta,
+};
 pub(crate) use meta::{
     MAX_WORLD_DISPLAY_NAME_BYTES, MetaReadOutcome, WORLD_ARTIFACT_FILES, read_meta_outcome,
 };

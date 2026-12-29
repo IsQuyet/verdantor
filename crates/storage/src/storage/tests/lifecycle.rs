@@ -46,6 +46,8 @@ fn world_meta_round_trip_and_defaults() {
     let updated = WorldMeta {
         format_version: META_FORMAT_VERSION,
         seed: custom_seed,
+        generator_preset: "sky_islands".to_owned(),
+        generator_version: 2,
         player_pos: [-12.5, 42.25, 19.75],
         player_yaw_pitch: [1.35, -0.45],
         walk_mode: true,
@@ -61,6 +63,20 @@ fn world_meta_round_trip_and_defaults() {
     let reopened = WorldStorage::open_existing(&dir.path).expect("reopen world");
     assert_eq!(reopened.meta(), updated);
     assert_eq!(WorldStorage::read_meta(&dir.path).unwrap(), updated);
+
+    // 校验非法预设与 0 版本拒绝编解码
+    let mut bad_preset = updated.clone();
+    bad_preset.generator_preset = "bad preset!".to_owned();
+    assert_eq!(
+        bad_preset.encode().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let mut bad_ver = updated.clone();
+    bad_ver.generator_version = 0;
+    assert_eq!(
+        bad_ver.encode().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
 
     let encoded = updated.encode().unwrap();
     let err = WorldMeta::decode(&encoded[..META_SIZE]).unwrap_err();
@@ -107,6 +123,8 @@ fn db_meta_overrides_stale_or_corrupt_sidecar_and_schema_rejects_foreign_db_with
     let authoritative = WorldMeta {
         format_version: META_FORMAT_VERSION,
         seed: 0xCAFE_BABE_1234_5678,
+        generator_preset: "alpine_canyons".to_owned(),
+        generator_version: 1,
         player_pos: [21.5, 48.0, -9.25],
         player_yaw_pitch: [0.95, -0.15],
         walk_mode: true,
@@ -438,7 +456,10 @@ fn v1_meta_and_redb_are_explicitly_rejected_and_display_name_bounds_enforced() {
         ..WorldMeta::with_seed(99)
     };
     let mut forged = ascii_meta.encode().unwrap();
-    let ascii_pos = forged.len() - 4 - "abcd".len();
+    let ascii_pos = forged
+        .windows(4)
+        .position(|w| w == b"abcd")
+        .expect("find display_name bytes");
     let crc_off = forged.len() - 4;
     forged[ascii_pos] = b'\0';
     let new_crc = crc32(&forged[META_SIZE..crc_off]);

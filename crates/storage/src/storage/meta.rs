@@ -10,6 +10,10 @@ use super::codec::crc32;
 
 /// 持久化层默认世界种子（与 `worldgen::TerrainConfig::default().seed` 数值一致，避免反向依赖）。
 pub const DEFAULT_WORLD_SEED: u64 = 0x5645_5244_414E_5431;
+/// 持久化层默认地形预设标识符（与 `worldgen::TerrainPreset::ClassicHills.as_str()` 一致）。
+pub const DEFAULT_GENERATOR_PRESET: &str = "classic_hills";
+/// 持久化层默认生成器版本号（与 `worldgen::GENERATOR_VERSION` 一致）。
+pub const DEFAULT_GENERATOR_VERSION: u32 = 1;
 
 /// 旁侧快读元数据文件名。
 pub const META_FILE: &str = "world.meta";
@@ -21,16 +25,19 @@ pub(crate) const WORLD_ARTIFACT_FILES: [&str; 3] = [META_TMP_FILE, REDB_FILE, "w
 const META_MAGIC: &[u8; 4] = b"VDMT";
 const PALETTE_MAGIC: &[u8; 4] = b"VDPL";
 /// 当前 `world.meta` 与 `world_meta` 表格式版本号。
-pub const META_FORMAT_VERSION: u32 = 2;
+pub const META_FORMAT_VERSION: u32 = 3;
 pub(super) const META_SIZE: usize = 41;
 pub(crate) const MAX_WORLD_DISPLAY_NAME_BYTES: usize = 256;
-const MIN_TRAILER_SIZE: usize = 18; // VDPL(4) + nat_count(4) + blk_count(4) + display_name_len(2) + crc32(4)
+pub(crate) const MAX_GENERATOR_PRESET_BYTES: usize = 64;
+const MIN_TRAILER_SIZE: usize = 24; // VDPL(4) + nat_count(4) + blk_count(4) + display_name_len(2) + gen_ver(4) + preset_len(2) + crc32(4)
 
-/// 世界元数据（种子、玩家位置/朝向、移动模式、显示名与世界调色板）。
+/// 世界元数据（种子、生成器预设与版本、玩家位置/朝向、移动模式、显示名与世界调色板）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldMeta {
     pub format_version: u32,
     pub seed: u64,
+    pub generator_preset: String,
+    pub generator_version: u32,
     pub player_pos: [f32; 3],
     pub player_yaw_pitch: [f32; 2],
     pub walk_mode: bool,
@@ -44,6 +51,8 @@ impl Default for WorldMeta {
         Self {
             format_version: META_FORMAT_VERSION,
             seed: DEFAULT_WORLD_SEED,
+            generator_preset: DEFAULT_GENERATOR_PRESET.to_owned(),
+            generator_version: DEFAULT_GENERATOR_VERSION,
             player_pos: [8.0, 15.5, 8.0],
             player_yaw_pitch: [-0.25, -0.22],
             walk_mode: false,
@@ -69,6 +78,20 @@ impl WorldMeta {
         }
     }
 
+    #[must_use]
+    pub fn with_seed_and_preset(
+        seed: u64,
+        generator_preset: impl Into<String>,
+        generator_version: u32,
+    ) -> Self {
+        Self {
+            seed,
+            generator_preset: generator_preset.into(),
+            generator_version,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         if self.format_version != META_FORMAT_VERSION {
             return Err(io::Error::new(
@@ -76,6 +99,13 @@ impl WorldMeta {
                 "unsupported world meta format_version",
             ));
         }
+        if self.generator_version == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "world meta generator_version must be non-zero",
+            ));
+        }
+        validate_generator_preset(&self.generator_preset, io::ErrorKind::InvalidInput)?;
         if !self.player_pos.iter().all(|v| v.is_finite())
             || !self.player_yaw_pitch.iter().all(|v| v.is_finite())
         {
@@ -104,6 +134,8 @@ impl WorldMeta {
         encode_palette_section(&self.natural_palette, &mut buf)?;
         encode_palette_section(&self.block_palette, &mut buf)?;
         encode_display_name(&self.display_name, &mut buf)?;
+        buf.extend_from_slice(&self.generator_version.to_le_bytes());
+        encode_generator_preset(&self.generator_preset, &mut buf)?;
         let trailer_crc = crc32(&buf[META_SIZE..]);
         buf.extend_from_slice(&trailer_crc.to_le_bytes());
         Ok(buf)
@@ -164,6 +196,21 @@ impl WorldMeta {
         let natural_palette = decode_palette_section(&mut cursor)?;
         let block_palette = decode_palette_section(&mut cursor)?;
         let display_name = decode_display_name(&mut cursor)?;
+        if cursor.len() < 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated world.meta generator_version",
+            ));
+        }
+        let generator_version = u32::from_le_bytes(cursor[..4].try_into().expect("4 bytes"));
+        cursor = &cursor[4..];
+        if generator_version == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid world.meta generator_version 0",
+            ));
+        }
+        let generator_preset = decode_generator_preset(&mut cursor)?;
         if !cursor.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -174,6 +221,8 @@ impl WorldMeta {
         Ok(Self {
             format_version,
             seed,
+            generator_preset,
+            generator_version,
             player_pos,
             player_yaw_pitch,
             walk_mode,
@@ -282,6 +331,57 @@ fn decode_display_name(cursor: &mut &[u8]) -> io::Result<String> {
     validate_display_name(&name, io::ErrorKind::InvalidData)?;
     *cursor = &cursor[len..];
     Ok(name)
+}
+
+fn validate_generator_preset(preset: &str, err_kind: io::ErrorKind) -> io::Result<()> {
+    if preset.is_empty() || preset.len() > MAX_GENERATOR_PRESET_BYTES {
+        return Err(io::Error::new(
+            err_kind,
+            "world.meta generator_preset must be 1..=64 bytes",
+        ));
+    }
+    if !preset
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(io::Error::new(
+            err_kind,
+            "world.meta generator_preset contains invalid characters",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_generator_preset(preset: &str, out: &mut Vec<u8>) -> io::Result<()> {
+    validate_generator_preset(preset, io::ErrorKind::InvalidInput)?;
+    let len = u16::try_from(preset.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "generator_preset too long"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(preset.as_bytes());
+    Ok(())
+}
+
+fn decode_generator_preset(cursor: &mut &[u8]) -> io::Result<String> {
+    if cursor.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated world.meta generator_preset length",
+        ));
+    }
+    let len = usize::from(u16::from_le_bytes([cursor[0], cursor[1]]));
+    *cursor = &cursor[2..];
+    if len == 0 || len > MAX_GENERATOR_PRESET_BYTES || cursor.len() < len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid world.meta generator_preset length",
+        ));
+    }
+    let preset = std::str::from_utf8(&cursor[..len])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid generator_preset UTF-8"))?
+        .to_owned();
+    validate_generator_preset(&preset, io::ErrorKind::InvalidData)?;
+    *cursor = &cursor[len..];
+    Ok(preset)
 }
 
 fn encode_palette_section(entries: &[(u16, String)], out: &mut Vec<u8>) -> io::Result<()> {

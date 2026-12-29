@@ -10,9 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::{
     player_state::PersistedPlayerState,
     storage::{
-        MAX_WORLD_DISPLAY_NAME_BYTES, META_FILE as WORLD_META_FILE, META_FORMAT_VERSION,
-        MetaReadOutcome, REDB_FILE, WORLD_ARTIFACT_FILES, WorldMeta, WorldStorage,
-        read_meta_outcome,
+        DEFAULT_GENERATOR_PRESET, DEFAULT_GENERATOR_VERSION, MAX_WORLD_DISPLAY_NAME_BYTES,
+        META_FILE as WORLD_META_FILE, META_FORMAT_VERSION, MetaReadOutcome, REDB_FILE,
+        WORLD_ARTIFACT_FILES, WorldMeta, WorldStorage, read_meta_outcome,
     },
 };
 
@@ -237,14 +237,14 @@ pub fn parse_seed_input(raw: &str) -> u64 {
 
 struct WorldCreateSpec<'a> {
     seed: u64,
+    generator_preset: &'a str,
+    generator_version: u32,
     natural_palette: &'a [(u16, String)],
     block_palette: &'a [(u16, String)],
     initial_player_state: Option<&'a PersistedPlayerState>,
 }
 
-/// 安全创建世界目录：先对 `saves_root` 下单一持久锁文件 `.creating.lock` 获取 OS 内核阻塞排他锁，
-/// 再在同卷暂存目录（`.creating-...`）内初始化并刷盘关闭 `world.redb` 与 `world.meta`，最后以不覆盖目标
-/// 的方式原子重命名发布到最终目录；任一步失败均清理暂存目录并将清理错误一并上报。
+/// 安全创建世界目录（使用默认地形预设与版本）。
 pub fn create_world_dir(
     saves_root: &Path,
     name: &str,
@@ -253,8 +253,40 @@ pub fn create_world_dir(
     block_palette: &[(u16, String)],
     initial_player_state: Option<&PersistedPlayerState>,
 ) -> Result<PathBuf, String> {
+    create_world_dir_with_generator(
+        saves_root,
+        name,
+        seed,
+        DEFAULT_GENERATOR_PRESET,
+        DEFAULT_GENERATOR_VERSION,
+        natural_palette,
+        block_palette,
+        initial_player_state,
+    )
+}
+
+/// 安全创建世界目录并显式持久化地形预设与生成器版本号：
+/// 先对 `saves_root` 下单一持久锁文件 `.creating.lock` 获取 OS 内核阻塞排他锁，
+/// 再在同卷暂存目录（`.creating-...`）内初始化并刷盘关闭 `world.redb` 与 `world.meta`，最后以不覆盖目标
+/// 的方式原子重命名发布到最终目录；任一步失败均清理暂存目录并将清理错误一并上报。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "世界创建原语需显式传入目录、显示名、种子、预设、版本、调色板与初始玩家状态"
+)]
+pub fn create_world_dir_with_generator(
+    saves_root: &Path,
+    name: &str,
+    seed: u64,
+    generator_preset: &str,
+    generator_version: u32,
+    natural_palette: &[(u16, String)],
+    block_palette: &[(u16, String)],
+    initial_player_state: Option<&PersistedPlayerState>,
+) -> Result<PathBuf, String> {
     let spec = WorldCreateSpec {
         seed,
+        generator_preset,
+        generator_version,
         natural_palette,
         block_palette,
         initial_player_state,
@@ -306,7 +338,8 @@ where
     let staging = create_staging_dir(saves_root, &dir_name)
         .map_err(|e| format!("Failed to create staging directory for '{dir_name}': {e}"))?;
 
-    let mut meta = WorldMeta::with_seed(spec.seed);
+    let mut meta =
+        WorldMeta::with_seed_and_preset(spec.seed, spec.generator_preset, spec.generator_version);
     meta.display_name = display_name;
     meta.natural_palette = spec.natural_palette.to_vec();
     meta.block_palette = spec.block_palette.to_vec();
@@ -1398,6 +1431,8 @@ mod tests {
         let nat = test_nat_palette();
         let blk = test_blk_palette();
         let spec = WorldCreateSpec {
+            generator_preset: DEFAULT_GENERATOR_PRESET,
+            generator_version: DEFAULT_GENERATOR_VERSION,
             seed: 1234,
             natural_palette: &nat,
             block_palette: &blk,
@@ -1510,6 +1545,8 @@ mod tests {
         fs::write(&existing_file, b"KEEP_FILE").unwrap();
 
         let spec1 = WorldCreateSpec {
+            generator_preset: DEFAULT_GENERATOR_PRESET,
+            generator_version: DEFAULT_GENERATOR_VERSION,
             seed: 1,
             natural_palette: &nat,
             block_palette: &blk,
@@ -1541,6 +1578,8 @@ mod tests {
         let race_slot = format_crockford_world_dir_name("2026-12-26", 0xBEEF);
         let race_target = root.0.join(&race_slot);
         let spec3 = WorldCreateSpec {
+            generator_preset: DEFAULT_GENERATOR_PRESET,
+            generator_version: DEFAULT_GENERATOR_VERSION,
             seed: 3,
             natural_palette: &nat,
             block_palette: &blk,
@@ -1612,6 +1651,8 @@ mod tests {
         let slot_1 = format_crockford_world_dir_name("2026-12-26", 101);
         let mut contender: Option<thread::JoinHandle<Result<PathBuf, String>>> = None;
         let spec_foo = WorldCreateSpec {
+            generator_preset: DEFAULT_GENERATOR_PRESET,
+            generator_version: DEFAULT_GENERATOR_VERSION,
             seed: 7777,
             natural_palette: &nat,
             block_palette: &blk,
@@ -1643,6 +1684,8 @@ mod tests {
                 let blk_c = test_blk_palette();
                 contender = Some(thread::spawn(move || {
                     let spec_c = WorldCreateSpec {
+                        generator_preset: DEFAULT_GENERATOR_PRESET,
+                        generator_version: DEFAULT_GENERATOR_VERSION,
                         seed: 8888,
                         natural_palette: &nat_c,
                         block_palette: &blk_c,
@@ -1900,6 +1943,8 @@ mod tests {
             max_slots: 3,
         };
         let spec77 = WorldCreateSpec {
+            generator_preset: DEFAULT_GENERATOR_PRESET,
+            generator_version: DEFAULT_GENERATOR_VERSION,
             seed: 77,
             natural_palette: &nat,
             block_palette: &blk,
@@ -1922,6 +1967,8 @@ mod tests {
         assert!(!created_name.ends_with("-2"));
 
         let spec88 = WorldCreateSpec {
+            generator_preset: DEFAULT_GENERATOR_PRESET,
+            generator_version: DEFAULT_GENERATOR_VERSION,
             seed: 88,
             natural_palette: &nat,
             block_palette: &blk,

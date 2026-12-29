@@ -15,12 +15,14 @@ pub use player_state::{
 };
 
 pub use saves::{
-    MAX_WORLD_DISPLAY_NAME_CHARS, WorldHealth, WorldSummary, create_world_dir, delete_world_dir,
-    inspect_world_health, is_date_crockford_world_dir_name, list_worlds, next_default_world_name,
+    MAX_WORLD_DISPLAY_NAME_CHARS, WorldHealth, WorldSummary, create_world_dir,
+    create_world_dir_with_generator, delete_world_dir, inspect_world_health,
+    is_date_crockford_world_dir_name, list_worlds, next_default_world_name,
     normalize_world_display_name, parse_seed_input,
 };
 pub use storage::{
-    CheckpointResult, ChunkRecordAnomaly, DEFAULT_WORLD_SEED, META_FILE, META_FORMAT_VERSION,
-    PeekedUniformSummary, REDB_FILE, SaveCheckpoint, StorageStats, WorldMeta, WorldStorage,
-    WorldStorageInspection, crc32, inspect_world_storage,
+    CheckpointResult, ChunkRecordAnomaly, DEFAULT_GENERATOR_PRESET, DEFAULT_GENERATOR_VERSION,
+    DEFAULT_WORLD_SEED, META_FILE, META_FORMAT_VERSION, PeekedUniformSummary, REDB_FILE,
+    SaveCheckpoint, StorageStats, WorldMeta, WorldStorage, WorldStorageInspection, crc32,
+    inspect_world_storage,
 };
