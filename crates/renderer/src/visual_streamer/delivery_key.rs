@@ -9,19 +9,22 @@ use mesher::TransitionSpec;
 use voxel::LodCoord;
 use world::VoxelWorld;
 
-use super::VisualStreamer;
+use super::{VisualStreamer, volume_state::NodeVolumeTag};
 use crate::mesh_pack::PackedTerrainMesh;
 
 /// 单个 LOD 节点（视觉 `L0` 或粗尺度 `L1..=L4`）的不可分割视觉交付版本键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::visual_streamer) enum DeliveryKey {
     /// 视觉 `L0` 完整 `3×3×3` 权威邻域快照版本与体积状态印记。
-    L0Full { input_rev: u64, volume_tag: u64 },
+    L0Full {
+        input_rev: u64,
+        volume_tag: NodeVolumeTag,
+    },
     /// 粗尺度节点（`L1..=L4`）的过渡面规格、单调内容代次与体积状态印记。
     Coarse {
         spec: TransitionSpec,
         content_rev: u64,
-        volume_tag: u8,
+        volume_tag: NodeVolumeTag,
     },
 }
 
@@ -30,7 +33,7 @@ impl DeliveryKey {
     pub(in crate::visual_streamer) const fn coarse(
         spec: TransitionSpec,
         content_rev: u64,
-        volume_tag: u8,
+        volume_tag: NodeVolumeTag,
     ) -> Self {
         Self::Coarse {
             spec,
@@ -93,13 +96,13 @@ impl VisualStreamer {
         if lod.level == 0 {
             DeliveryKey::L0Full {
                 input_rev: world.surface_input_rev(lod.coord),
-                volume_tag: self.l0_volume_tag(world, lod.coord),
+                volume_tag: self.node_volume_tag(world, lod),
             }
         } else {
             DeliveryKey::coarse(
                 self.scheduling.lod_tree().transition_spec(lod),
                 self.residency.coarse_content_rev(lod),
-                self.coarse_volume_tag(world, lod),
+                self.node_volume_tag(world, lod),
             )
         }
     }

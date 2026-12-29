@@ -1,93 +1,29 @@
-//! 表面驱动惰性体积生成（Surface-Driven Lazy Volumetric Generation）视觉三态状态模型。
+//! 表面驱动惰性体积生成（Surface-Driven Lazy Volumetric Generation）统一连续标量场状态模型。
 //!
 //! 仅服务于纯视觉管线，100% 独立于权威 `VoxelWorld` 与物理碰撞：
-//! - `FullVolume`：距相机 3D 距离 `<= ACTIVE_VOLUME_RADIUS_M` 或含玩家脏编辑的节点，全量使用 `f_final`；
-//! - `SurfaceBand`：活动球外、无脏编辑且宏观非全实心节点，仅在距宏观表面 `<= 12.0m` 内雕刻洞穴；
-//! - `Unevaluated`：活动球外、无脏编辑且宏观 `AlwaysSolid` 节点，零生成、零构网，并为邻接块提供保守实心岩封口。
+//! - `FullVolume`：位于与 L0 对齐的 `ActiveBox` 内核 `[anchor - 3, anchor + 3]`，全量使用权威 `f_final`；
+//! - `ActiveShell`：位于 `ActiveBox` 最外圈壳层或跨界粗节点，使用统一连续 `LazyVolumeEval` 在壳层内 `d_in ∈ [2, 6]` 平滑收口；
+//! - `SurfaceBand`：`ActiveBox` 外节点（含远端脏编辑/邻域脏块），程序化基线仅在宏观表面 `<= 12.0m` 内雕刻洞穴，脏块从 `VDB` / 冷块源叠加；
+//! - `Unevaluated`：`ActiveBox` 外、无脏编辑（`L0` 查 3×3×3 邻域）且宏观含表面带余量为 `AlwaysSolid` 节点，零生成、零供给引用、零构网。
 
 use bevy::platform::collections::HashSet;
 
-use voxel::{CHUNK_SIZE_METERS, ChunkCoord, LodCoord, RegionClass};
+use voxel::{CHUNK_EDGE, CHUNK_SIZE_METERS, ChunkCoord, LodCoord, RegionClass};
 use world::VoxelWorld;
+use worldgen::{FIELD_EDGE, LazyVolumeEval};
 
 use super::{VisualStreamer, delivery_key::DeliveryKey};
-use crate::{
-    lod_tree::TRANSITION_FACE_DIRS,
-    mesh_cache::{CachedMesh, L0GeometryStamp},
-};
+use crate::mesh_cache::{CachedMesh, L0GeometryStamp};
 
-/// 近身全量活动球半径（米）：球内不限宏观深度全量求值 `f_final`。
-pub(super) const ACTIVE_VOLUME_RADIUS_M: f32 = 64.0;
-const ACTIVE_VOLUME_RADIUS_SQ_M: f64 =
-    (ACTIVE_VOLUME_RADIUS_M as f64) * (ACTIVE_VOLUME_RADIUS_M as f64);
+/// 近身全量活动盒半边长（L0 区块数）：`[anchor - 4, anchor + 4]` 共 `9×9×9` 块（`144m³`）。
+pub(super) const ACTIVE_BOX_HALF_EXTENT_CHUNKS: i64 = 4;
 
-/// 活动球外宏观表面带细节深度（体素）：`24.0` 格 = `12.0` 米。
+/// 活动盒外宏观表面带细节深度（体素）：`24.0` 格 = `12.0` 米。
 pub(super) const VISUAL_SURFACE_DETAIL_BAND_VOXELS: f32 = 24.0;
 
-/// 垂直根网格围绕相机保留的最小覆盖余量（米），确保深潜任意深度时覆盖 64m 活动球及邻域。
-pub(super) const CAMERA_ROOT_VERT_MARGIN_M: f32 = ACTIVE_VOLUME_RADIUS_M + CHUNK_SIZE_METERS;
-
-/// 活动球边界状态变化增量扫描半径（米）。
-const ACTIVE_VOLUME_SCAN_RADIUS_M: f32 = ACTIVE_VOLUME_RADIUS_M + 32.0;
-
-/// 26 邻域全活跃掩码（bits `0..26`）。
-pub(super) const L0_ALL_ACTIVE_NB_MASK: u32 = (1_u32 << 26) - 1;
-/// `L0` 未求值态标准 `volume_tag`。
-pub(super) const L0_VOLUME_TAG_UNEVALUATED: u64 = 0;
-/// 粗节点未求值态标准 `volume_tag`。
-pub(super) const COARSE_VOLUME_TAG_UNEVALUATED: u8 = 0;
-/// 粗节点无未求值邻面的全量态 `volume_tag`。
-#[cfg(test)]
-pub(super) const COARSE_VOLUME_TAG_FULL: u8 = (VisualVolumeMode::FullVolume as u8) << 6;
-
-/// 单个视觉节点的惰性体积求值三态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub(super) enum VisualVolumeMode {
-    Unevaluated = 0,
-    SurfaceBand = 1,
-    FullVolume = 2,
-}
-
-/// 判断节点 3D 包围盒是否与相机为中心的 `ACTIVE_VOLUME_RADIUS_M` 活动球相交。
-#[inline]
-pub(super) fn node_intersects_active_sphere(camera_pos: [f32; 3], node: LodCoord) -> bool {
-    let scale = 1_i128 << node.level;
-    let chunk_m = f64::from(CHUNK_SIZE_METERS);
-    let coords = [node.coord.x, node.coord.y, node.coord.z];
-    let mut dist_sq = 0.0_f64;
-    for axis in 0..3 {
-        let min_m = (i128::from(coords[axis]) * scale) as f64 * chunk_m;
-        let max_m = ((i128::from(coords[axis]) + 1) * scale) as f64 * chunk_m;
-        let p = f64::from(camera_pos[axis]);
-        let d = if p < min_m {
-            min_m - p
-        } else if p > max_m {
-            p - max_m
-        } else {
-            0.0
-        };
-        dist_sq += d * d;
-    }
-    dist_sq <= ACTIVE_VOLUME_RADIUS_SQ_M
-}
-
-/// 根据相机活动球、脏编辑叠加与宏观分类计算节点的视觉体积三态。
-#[inline]
-pub(super) fn classify_node_volume_mode(
-    camera_pos: Option<[f32; 3]>,
-    has_dirty: bool,
-    macro_class: RegionClass,
-    node: LodCoord,
-) -> VisualVolumeMode {
-    if has_dirty || camera_pos.is_some_and(|cam| node_intersects_active_sphere(cam, node)) {
-        VisualVolumeMode::FullVolume
-    } else if macro_class == RegionClass::AlwaysSolid {
-        VisualVolumeMode::Unevaluated
-    } else {
-        VisualVolumeMode::SurfaceBand
-    }
-}
+/// 垂直根网格围绕相机保留的最小覆盖余量（米），确保深潜任意深度时覆盖活动盒及邻域。
+pub(super) const CAMERA_ROOT_VERT_MARGIN_M: f32 =
+    (ACTIVE_BOX_HALF_EXTENT_CHUNKS + 1) as f32 * CHUNK_SIZE_METERS;
 
 /// 将 3×3×3 邻域槽位（`slot != 13`）映射为 26-bit 掩码位索引（`0..26`）。
 #[inline]
@@ -99,96 +35,221 @@ pub(super) const fn l0_nb_slot_bit(slot: usize) -> u32 {
     }
 }
 
-/// 编码 `L0` 视觉体积状态印记（高 2 位编码三态，低 26 位编码 `unevaluated_nb_mask`）。
-#[inline]
-pub(super) const fn encode_l0_volume_tag(mode: VisualVolumeMode, unevaluated_nb_mask: u32) -> u64 {
-    match mode {
-        VisualVolumeMode::Unevaluated => L0_VOLUME_TAG_UNEVALUATED,
-        VisualVolumeMode::SurfaceBand | VisualVolumeMode::FullVolume => {
-            ((mode as u64) << 26) | ((unevaluated_nb_mask & L0_ALL_ACTIVE_NB_MASK) as u64)
+/// 与 L0 区块对齐的玩家 3D 活动盒（`9×9×9` 块）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ActiveBox {
+    pub(super) anchor: ChunkCoord,
+}
+
+impl ActiveBox {
+    #[inline]
+    pub(super) const fn from_anchor(anchor: ChunkCoord) -> Self {
+        Self { anchor }
+    }
+
+    #[inline]
+    pub(super) fn min_chunk_i128(self) -> [i128; 3] {
+        let r = i128::from(ACTIVE_BOX_HALF_EXTENT_CHUNKS);
+        [
+            i128::from(self.anchor.x) - r,
+            i128::from(self.anchor.y) - r,
+            i128::from(self.anchor.z) - r,
+        ]
+    }
+
+    #[inline]
+    pub(super) fn max_excl_chunk_i128(self) -> [i128; 3] {
+        let r_plus_1 = i128::from(ACTIVE_BOX_HALF_EXTENT_CHUNKS) + 1;
+        [
+            i128::from(self.anchor.x) + r_plus_1,
+            i128::from(self.anchor.y) + r_plus_1,
+            i128::from(self.anchor.z) + r_plus_1,
+        ]
+    }
+
+    #[inline]
+    pub(super) fn voxel_bounds(self) -> ([i128; 3], [i128; 3]) {
+        let edge = i128::from(CHUNK_EDGE);
+        let min_c = self.min_chunk_i128();
+        let max_c = self.max_excl_chunk_i128();
+        (
+            [min_c[0] * edge, min_c[1] * edge, min_c[2] * edge],
+            [max_c[0] * edge, max_c[1] * edge, max_c[2] * edge],
+        )
+    }
+
+    #[inline]
+    pub(super) fn contains_l0_chunk(self, coord: ChunkCoord) -> bool {
+        let r = i128::from(ACTIVE_BOX_HALF_EXTENT_CHUNKS);
+        (i128::from(coord.x) - i128::from(self.anchor.x)).abs() <= r
+            && (i128::from(coord.y) - i128::from(self.anchor.y)).abs() <= r
+            && (i128::from(coord.z) - i128::from(self.anchor.z)).abs() <= r
+    }
+
+    #[inline]
+    pub(super) fn intersects_lod(self, node: LodCoord) -> bool {
+        let min_c = self.min_chunk_i128();
+        let max_c = self.max_excl_chunk_i128();
+        let scale = 1_i128 << node.level;
+        let coords = [
+            i128::from(node.coord.x),
+            i128::from(node.coord.y),
+            i128::from(node.coord.z),
+        ];
+        for a in 0..3 {
+            let n0 = coords[a] * scale;
+            let n1 = n0 + scale;
+            if n1 <= min_c[a] || n0 >= max_c[a] {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub(super) fn contains_with_halo_inside_bubble(self, node: LodCoord) -> bool {
+        let Some(origin) = node.origin_voxel() else {
+            return false;
+        };
+        let step = i128::from(node.step());
+        let halo_neg = 2 * step;
+        let max_off = (i128::from(FIELD_EDGE as i64) - 1) * step - halo_neg;
+        let (box_min, box_max_excl) = self.voxel_bounds();
+        for a in 0..3 {
+            let o = i128::from(origin[a]);
+            let lo = o - halo_neg;
+            let hi = o + max_off;
+            if lo < box_min[a] + 6 || hi > box_max_excl[a] - 6 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub(super) fn rel_min_chunk_for(self, node: LodCoord) -> [i16; 3] {
+        let min_c = self.min_chunk_i128();
+        let scale = 1_i128 << node.level;
+        let n0 = [
+            i128::from(node.coord.x) * scale,
+            i128::from(node.coord.y) * scale,
+            i128::from(node.coord.z) * scale,
+        ];
+        [
+            (min_c[0] - n0[0]).clamp(i128::from(i16::MIN), i128::from(i16::MAX)) as i16,
+            (min_c[1] - n0[1]).clamp(i128::from(i16::MIN), i128::from(i16::MAX)) as i16,
+            (min_c[2] - n0[2]).clamp(i128::from(i16::MIN), i128::from(i16::MAX)) as i16,
+        ]
+    }
+}
+
+/// 单个视觉节点（L0 或粗尺度 `L1..=L4`）的自包含惰性体积求值印记。
+///
+/// 完全仅取决于节点自身与 `ActiveBox`（以及节点自身/L0 邻域脏编辑），不依赖任何邻块 LOD 层级或邻块模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NodeVolumeTag {
+    Unevaluated,
+    SurfaceBand,
+    FullVolume,
+    ActiveShell { rel_min_chunk: [i16; 3] },
+}
+
+impl NodeVolumeTag {
+    #[inline]
+    pub(crate) const fn is_unevaluated(self) -> bool {
+        matches!(self, Self::Unevaluated)
+    }
+
+    /// 构造确定性 `LazyVolumeEval` 选项；`FullVolume`（全量）与 `Unevaluated` 返回 `None`。
+    #[inline]
+    pub(crate) fn lazy_eval(self, node: LodCoord) -> Option<LazyVolumeEval> {
+        match self {
+            Self::Unevaluated | Self::FullVolume => None,
+            Self::SurfaceBand => Some(LazyVolumeEval {
+                surface_band_voxels: VISUAL_SURFACE_DETAIL_BAND_VOXELS,
+                active_box_voxels: None,
+            }),
+            Self::ActiveShell { rel_min_chunk } => {
+                let origin = node.origin_voxel()?;
+                let edge = i128::from(CHUNK_EDGE);
+                let span_chunks = 2 * i128::from(ACTIVE_BOX_HALF_EXTENT_CHUNKS) + 1;
+                let min_v = [
+                    i128::from(origin[0]) + i128::from(rel_min_chunk[0]) * edge,
+                    i128::from(origin[1]) + i128::from(rel_min_chunk[1]) * edge,
+                    i128::from(origin[2]) + i128::from(rel_min_chunk[2]) * edge,
+                ];
+                let span_v = span_chunks * edge;
+                let max_excl_v = [min_v[0] + span_v, min_v[1] + span_v, min_v[2] + span_v];
+                Some(LazyVolumeEval {
+                    surface_band_voxels: VISUAL_SURFACE_DETAIL_BAND_VOXELS,
+                    active_box_voxels: Some((min_v, max_excl_v)),
+                })
+            }
         }
     }
 }
 
-/// 从 `L0` `volume_tag` 解码体积三态。
+/// 查询 `L0` 区块及其 3×3×3 构网邻域内是否存在活跃或持久化脏编辑。
 #[inline]
-pub(super) const fn l0_volume_mode_from_tag(tag: u64) -> VisualVolumeMode {
-    match (tag >> 26) & 0x3 {
-        1 => VisualVolumeMode::SurfaceBand,
-        2 => VisualVolumeMode::FullVolume,
-        _ => VisualVolumeMode::Unevaluated,
-    }
-}
-
-/// 编码粗尺度节点（`L1..=L4`）视觉体积状态印记（高 2 位编码三态，低 6 位编码 `unevaluated_face_mask`）。
-#[inline]
-pub(super) const fn encode_coarse_volume_tag(
-    mode: VisualVolumeMode,
-    unevaluated_face_mask: u8,
-) -> u8 {
-    match mode {
-        VisualVolumeMode::Unevaluated => COARSE_VOLUME_TAG_UNEVALUATED,
-        VisualVolumeMode::SurfaceBand | VisualVolumeMode::FullVolume => {
-            ((mode as u8) << 6) | (unevaluated_face_mask & 0x3F)
+pub(super) fn has_dirty_in_l0_neighborhood(world: &VoxelWorld, coord: ChunkCoord) -> bool {
+    let overlay = world.lod_overlay();
+    for dz in -1_i64..=1 {
+        for dy in -1_i64..=1 {
+            for dx in -1_i64..=1 {
+                if let Some(nb) = coord.offset(dx, dy, dz)
+                    && overlay.has_dirty_in_node(LodCoord::l0(nb))
+                {
+                    return true;
+                }
+            }
         }
     }
-}
-
-#[inline]
-pub(super) const fn is_unevaluated_coarse_tag(tag: u8) -> bool {
-    tag == COARSE_VOLUME_TAG_UNEVALUATED
-}
-
-#[inline]
-pub(super) const fn is_full_volume_coarse_tag(tag: u8) -> bool {
-    (tag >> 6) == VisualVolumeMode::FullVolume as u8
-}
-
-#[inline]
-pub(super) const fn unevaluated_face_mask_from_coarse_tag(tag: u8) -> u8 {
-    tag & 0x3F
+    false
 }
 
 impl VisualStreamer {
     #[inline]
-    pub(super) fn node_volume_mode(&self, world: &VoxelWorld, node: LodCoord) -> VisualVolumeMode {
-        let camera_pos = self.scheduling.view().map(|v| v.camera_pos);
-        let has_dirty = world.lod_overlay().has_dirty_in_node(node);
-        if has_dirty || camera_pos.is_some_and(|cam| node_intersects_active_sphere(cam, node)) {
-            return VisualVolumeMode::FullVolume;
+    pub(super) fn node_volume_tag(&self, world: &VoxelWorld, node: LodCoord) -> NodeVolumeTag {
+        if let Some(ab) = self.scheduling.active_box()
+            && ab.intersects_lod(node)
+        {
+            if ab.contains_with_halo_inside_bubble(node) {
+                return NodeVolumeTag::FullVolume;
+            }
+            return NodeVolumeTag::ActiveShell {
+                rel_min_chunk: ab.rel_min_chunk_for(node),
+            };
         }
-        let macro_class = self.classify_macro_lod_node_cached(node);
-        classify_node_volume_mode(camera_pos, false, macro_class, node)
-    }
-
-    #[inline]
-    pub(super) fn effective_node_volume_mode(
-        &self,
-        world: &VoxelWorld,
-        node: LodCoord,
-    ) -> VisualVolumeMode {
-        if let Some(cov) = self.desired_covering_node(node) {
-            self.node_volume_mode(world, cov)
+        let has_dirty = if node.level == 0 {
+            has_dirty_in_l0_neighborhood(world, node.coord)
         } else {
-            self.node_volume_mode(world, node)
+            world.lod_overlay().has_dirty_in_node(node)
+        };
+        if !has_dirty
+            && self
+                .classify_macro_lod_node_with_band_cached(node, VISUAL_SURFACE_DETAIL_BAND_VOXELS)
+                == RegionClass::AlwaysSolid
+        {
+            NodeVolumeTag::Unevaluated
+        } else {
+            NodeVolumeTag::SurfaceBand
         }
     }
 
     #[inline]
-    pub(super) fn effective_l0_gen_mode(
+    pub(super) fn effective_l0_gen_tag(
         &self,
         world: &VoxelWorld,
         coord: ChunkCoord,
-    ) -> Option<VisualVolumeMode> {
-        match self.effective_node_volume_mode(world, LodCoord::l0(coord)) {
-            VisualVolumeMode::Unevaluated => None,
-            mode => Some(mode),
-        }
+    ) -> Option<NodeVolumeTag> {
+        let tag = self.node_volume_tag(world, LodCoord::l0(coord));
+        (!tag.is_unevaluated()).then_some(tag)
     }
 
     #[inline]
     pub(super) fn is_l0_neighbor_unevaluated(&self, world: &VoxelWorld, nb: ChunkCoord) -> bool {
-        self.effective_node_volume_mode(world, LodCoord::l0(nb)) == VisualVolumeMode::Unevaluated
+        self.node_volume_tag(world, LodCoord::l0(nb))
+            .is_unevaluated()
     }
 
     pub(super) fn l0_neighbor_masks(&self, world: &VoxelWorld, coord: ChunkCoord) -> (u32, u32) {
@@ -213,101 +274,115 @@ impl VisualStreamer {
         (uneval_mask, active_mask)
     }
 
-    pub(super) fn l0_volume_tag(&self, world: &VoxelWorld, coord: ChunkCoord) -> u64 {
-        let mode = self.node_volume_mode(world, LodCoord::l0(coord));
-        if mode == VisualVolumeMode::Unevaluated {
-            return L0_VOLUME_TAG_UNEVALUATED;
-        }
-        let (uneval_mask, _) = self.l0_neighbor_masks(world, coord);
-        encode_l0_volume_tag(mode, uneval_mask)
-    }
-
-    pub(super) fn coarse_volume_tag(&self, world: &VoxelWorld, lod: LodCoord) -> u8 {
-        let mode = self.node_volume_mode(world, lod);
-        if mode == VisualVolumeMode::Unevaluated {
-            return COARSE_VOLUME_TAG_UNEVALUATED;
-        }
-        let mut face_mask = 0_u8;
-        for (face, dir) in TRANSITION_FACE_DIRS {
-            if let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) {
-                let nb = LodCoord::new(lod.level, nb_c);
-                if self.effective_node_volume_mode(world, nb) == VisualVolumeMode::Unevaluated {
-                    face_mask |= face.bit();
-                }
-            }
-        }
-        encode_coarse_volume_tag(mode, face_mask)
-    }
-
-    /// 增量检查以 `center_cam` 为中心的活动球邻域（`ACTIVE_VOLUME_RADIUS_M + 32m`）内
-    /// `volume_tag` 或 L0 数据生成模式发生变化的现有期望节点，消除陈旧代理封口与旧 `SurfaceBand` 缓存。
-    pub(super) fn reconcile_volume_state_window(
+    /// 当 `ActiveBox` 初始化或跨 L0 区块边界移动时，精确增量对账 `prev_box ∪ next_box` 覆盖的所有节点，
+    /// 彻底消除 `16m` 扫描盲区与同块内移动的无效全邻域遍历开销。
+    pub(super) fn reconcile_active_box_transition(
         &mut self,
         world: &VoxelWorld,
-        center_cam: [f32; 3],
+        prev_box: Option<ActiveBox>,
+        next_box: ActiveBox,
         added_set: &HashSet<LodCoord>,
         focus_chunk: ChunkCoord,
     ) {
-        let max_lod = self.config.max_lod;
-        let l0_radius = (ACTIVE_VOLUME_SCAN_RADIUS_M / CHUNK_SIZE_METERS).ceil() as i64;
-        let cam_l0 = ChunkCoord::new(
-            (center_cam[0] / CHUNK_SIZE_METERS).floor() as i64,
-            (center_cam[1] / CHUNK_SIZE_METERS).floor() as i64,
-            (center_cam[2] / CHUNK_SIZE_METERS).floor() as i64,
-        );
         let mut mode_flipped_l0 = Vec::new();
+        let r = ACTIVE_BOX_HALF_EXTENT_CHUNKS;
 
-        for dz in -l0_radius..=l0_radius {
-            for dy in -l0_radius..=l0_radius {
-                for dx in -l0_radius..=l0_radius {
-                    let Some(coord) = cam_l0.offset(dx, dy, dz) else {
+        for dz in -r..=r {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let Some(coord) = next_box.anchor.offset(dx, dy, dz) else {
                         continue;
                     };
                     self.reconcile_l0_volume_node(world, coord, added_set, &mut mode_flipped_l0);
                 }
             }
         }
-
-        for flipped in mode_flipped_l0 {
-            for dz in -1_i64..=1 {
-                for dy in -1_i64..=1 {
-                    for dx in -1_i64..=1 {
-                        let Some(nb) = flipped.offset(dx, dy, dz) else {
+        if let Some(prev) = prev_box
+            && prev != next_box
+        {
+            for dz in -r..=r {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let Some(coord) = prev.anchor.offset(dx, dy, dz) else {
                             continue;
                         };
-                        let nb_lod = LodCoord::l0(nb);
-                        self.scheduling.cache_invalidate(nb_lod);
-                        if self.scheduling.lod_tree().contains_l0(nb)
-                            && self.node_volume_mode(world, nb_lod) != VisualVolumeMode::Unevaluated
-                        {
-                            self.scheduling.remove_in_flight_mesh(nb);
-                            self.delivery.remove_staged(nb_lod);
-                            let _ = self.schedule_l0_mesh_deferred(world, nb);
+                        if next_box.contains_l0_chunk(coord) {
+                            continue;
+                        }
+                        self.reconcile_l0_volume_node(
+                            world,
+                            coord,
+                            added_set,
+                            &mut mode_flipped_l0,
+                        );
+                    }
+                }
+            }
+        }
+
+        if !mode_flipped_l0.is_empty() {
+            for flipped in mode_flipped_l0 {
+                for dz in -1_i64..=1 {
+                    for dy in -1_i64..=1 {
+                        for dx in -1_i64..=1 {
+                            let Some(nb) = flipped.offset(dx, dy, dz) else {
+                                continue;
+                            };
+                            let nb_lod = LodCoord::l0(nb);
+                            if self.scheduling.lod_tree().contains_l0(nb)
+                                && !self.node_volume_tag(world, nb_lod).is_unevaluated()
+                                && !self.scheduling.has_in_flight_mesh(nb)
+                            {
+                                let target = self.desired_delivery_key(world, nb_lod);
+                                if !self.is_delivered_or_staged_matching(nb_lod, target) {
+                                    let _ = self.schedule_l0_mesh_deferred(world, nb);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
+        let max_lod = self.config.max_lod;
         for level in 1..=max_lod {
-            let node_size_m = CHUNK_SIZE_METERS * (1_u32 << level) as f32;
-            let r = ((ACTIVE_VOLUME_RADIUS_M + node_size_m) / node_size_m).ceil() as i64;
-            let cam_node = ChunkCoord::new(
-                (center_cam[0] / node_size_m).floor() as i64,
-                (center_cam[1] / node_size_m).floor() as i64,
-                (center_cam[2] / node_size_m).floor() as i64,
-            );
-            for dz in -r..=r {
-                for dy in -r..=r {
-                    for dx in -r..=r {
-                        let Some(c) = cam_node.offset(dx, dy, dz) else {
-                            continue;
-                        };
-                        let lod = LodCoord::new(level, c);
-                        if added_set.contains(&lod) || !self.is_desired(lod) {
-                            continue;
+            let shift = u32::from(level);
+            let boxes = [
+                (next_box, false),
+                (
+                    prev_box.unwrap_or(next_box),
+                    prev_box.is_some_and(|p| p != next_box),
+                ),
+            ];
+            for (idx, (ab, check_skip)) in boxes.into_iter().enumerate() {
+                if idx == 1 && !check_skip {
+                    continue;
+                }
+                let min_c = ab.min_chunk_i128();
+                let max_c = ab.max_excl_chunk_i128();
+                let lo_x = min_c[0] >> shift;
+                let hi_x = (max_c[0] - 1) >> shift;
+                let lo_y = min_c[1] >> shift;
+                let hi_y = (max_c[1] - 1) >> shift;
+                let lo_z = min_c[2] >> shift;
+                let hi_z = (max_c[2] - 1) >> shift;
+                for cz in lo_z..=hi_z {
+                    for cy in lo_y..=hi_y {
+                        for cx in lo_x..=hi_x {
+                            let (Ok(ix), Ok(iy), Ok(iz)) =
+                                (i64::try_from(cx), i64::try_from(cy), i64::try_from(cz))
+                            else {
+                                continue;
+                            };
+                            let lod = LodCoord::new(level, ChunkCoord::new(ix, iy, iz));
+                            if (idx == 1 && next_box.intersects_lod(lod))
+                                || added_set.contains(&lod)
+                                || !self.is_desired(lod)
+                            {
+                                continue;
+                            }
+                            self.reconcile_coarse_volume_node(world, lod, focus_chunk);
                         }
-                        self.reconcile_coarse_volume_node(world, lod, focus_chunk);
                     }
                 }
             }
@@ -321,9 +396,21 @@ impl VisualStreamer {
         added_set: &HashSet<LodCoord>,
         mode_flipped_l0: &mut Vec<ChunkCoord>,
     ) {
-        let desired_gen_mode = self.effective_l0_gen_mode(world, coord);
-        if let Some(existing_mode) = self.residency.chunk_gen_mode(coord)
-            && Some(existing_mode) != desired_gen_mode
+        let desired_gen_tag = self.effective_l0_gen_tag(world, coord);
+        if desired_gen_tag.is_none() {
+            let had_visual = self.residency.has_chunk(coord);
+            let had_supply = self.residency.get_supply_chunk(coord).is_some();
+            self.cancel_l0_mesh(coord);
+            self.scheduling.remove_in_flight_mesh(coord);
+            let _ = self.remove_chunk(world, coord);
+            self.residency.remove_supply_chunk(coord);
+            self.scheduling.remove_in_flight_gen(coord);
+            self.scheduling.remove_pending_gen_fast(coord);
+            if had_visual || had_supply {
+                mode_flipped_l0.push(coord);
+            }
+        } else if let Some(existing_origin) = self.residency.chunk_gen_origin(coord)
+            && !existing_origin.matches_desired(desired_gen_tag)
         {
             let had_visual = self.residency.has_chunk(coord);
             let had_supply = self.residency.get_supply_chunk(coord).is_some();
@@ -331,25 +418,25 @@ impl VisualStreamer {
             self.residency.remove_supply_chunk(coord);
             self.scheduling.remove_in_flight_gen(coord);
             self.scheduling.remove_pending_gen_fast(coord);
-            if desired_gen_mode.is_some()
-                && (had_visual
-                    || had_supply
-                    || self.scheduling.lod_tree().contains_l0(coord)
-                    || self.scheduling.hysteresis_contains(coord)
-                    || self.residency.has_supply_ref(coord))
+            if had_visual
+                || had_supply
+                || self.scheduling.lod_tree().contains_l0(coord)
+                || self.scheduling.hysteresis_contains(coord)
+                || self.residency.has_supply_ref(coord)
             {
                 self.enqueue_gen(coord);
             }
-            mode_flipped_l0.push(coord);
-        } else if let Some(in_flight_mode) = self.scheduling.in_flight_gen_mode(coord)
-            && Some(in_flight_mode) != desired_gen_mode
+            if existing_origin.is_procedural() {
+                mode_flipped_l0.push(coord);
+            }
+        } else if let Some(in_flight_tag) = self.scheduling.in_flight_gen_tag(coord)
+            && Some(in_flight_tag) != desired_gen_tag
         {
             self.scheduling.remove_in_flight_gen(coord);
             self.scheduling.remove_pending_gen_fast(coord);
-            if desired_gen_mode.is_some()
-                && (self.scheduling.lod_tree().contains_l0(coord)
-                    || self.scheduling.hysteresis_contains(coord)
-                    || self.residency.has_supply_ref(coord))
+            if self.scheduling.lod_tree().contains_l0(coord)
+                || self.scheduling.hysteresis_contains(coord)
+                || self.residency.has_supply_ref(coord)
             {
                 self.enqueue_gen(coord);
             }
@@ -360,9 +447,12 @@ impl VisualStreamer {
             return;
         }
         let target = self.desired_delivery_key(world, lod);
-        if self.is_delivered_or_staged_matching(lod, target)
-            || self.is_in_flight_key_current(world, lod)
-        {
+        if self.is_delivered_or_staged_matching(lod, target) {
+            self.cancel_l0_mesh(coord);
+            self.scheduling.remove_in_flight_mesh(coord);
+            return;
+        }
+        if self.is_in_flight_key_current(world, lod) {
             return;
         }
         let DeliveryKey::L0Full {
@@ -372,7 +462,7 @@ impl VisualStreamer {
         else {
             unreachable!("L0 节点的 DeliveryKey 必为 L0Full");
         };
-        if volume_tag == L0_VOLUME_TAG_UNEVALUATED {
+        if volume_tag.is_unevaluated() {
             self.cancel_l0_mesh(coord);
             self.scheduling.remove_in_flight_mesh(coord);
             self.delivery.remove_staged(lod);
@@ -403,10 +493,13 @@ impl VisualStreamer {
         focus_chunk: ChunkCoord,
     ) {
         let target = self.desired_delivery_key(world, lod);
-        if self.is_delivered_key_current(world, lod)
-            || self.is_staged_key_current(world, lod)
-            || self.is_in_flight_key_current(world, lod)
-        {
+        if self.is_delivered_or_staged_matching(lod, target) {
+            let _ = self.scheduling.remove_pending_lod(lod);
+            self.scheduling.remove_in_flight_lod(lod);
+            return;
+        }
+        if self.is_in_flight_key_current(world, lod) {
+            let _ = self.scheduling.remove_pending_lod(lod);
             return;
         }
         let DeliveryKey::Coarse { volume_tag, .. } = target else {
@@ -414,7 +507,7 @@ impl VisualStreamer {
         };
         self.delivery.remove_staged(lod);
         self.scheduling.remove_in_flight_lod(lod);
-        if is_unevaluated_coarse_tag(volume_tag) {
+        if volume_tag.is_unevaluated() {
             let _ = self.scheduling.remove_pending_lod(lod);
             self.stage_node(world, lod, target, None);
         } else {

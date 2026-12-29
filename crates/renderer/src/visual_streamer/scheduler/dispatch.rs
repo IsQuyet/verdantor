@@ -15,13 +15,11 @@ use crate::{
         build_l0_mesh,
         coarse_mesh::CoarseMeshJob,
         delivery_key::{DeliveredNode, DeliveryKey},
-        is_guaranteed_empty_l0, load_or_generate_chunk_with_mode, pack_surface_with_tls_scaled,
+        is_guaranteed_empty_l0, load_or_generate_chunk_with_tag, pack_surface_with_tls_scaled,
+        residency::ChunkGenOrigin,
         scheduling::{InFlightL0Mesh, InFlightLodMesh},
         streamer_pool,
-        volume_state::{
-            L0_VOLUME_TAG_UNEVALUATED, VisualVolumeMode, is_full_volume_coarse_tag,
-            is_unevaluated_coarse_tag, unevaluated_face_mask_from_coarse_tag,
-        },
+        volume_state::{NodeVolumeTag, VISUAL_SURFACE_DETAIL_BAND_VOXELS},
         with_surface_scratch,
     },
 };
@@ -32,7 +30,7 @@ impl VisualStreamer {
             WorkerDone::Gen {
                 coord,
                 ticket,
-                mode,
+                origin,
                 data,
                 summary,
             } => {
@@ -53,26 +51,26 @@ impl VisualStreamer {
                     None => (data, false),
                 };
 
-                let current_mode = self.effective_l0_gen_mode(world, coord);
-                if !vdb_override && Some(mode) != current_mode {
-                    if current_mode.is_some() {
+                let current_tag = self.effective_l0_gen_tag(world, coord);
+                if !vdb_override && !origin.matches_desired(current_tag) {
+                    if current_tag.is_some() {
                         self.enqueue_gen(coord);
                     }
                     return;
                 }
-                let eff_mode = if vdb_override {
-                    VisualVolumeMode::FullVolume
+                let eff_origin = if vdb_override {
+                    ChunkGenOrigin::Authoritative
                 } else {
-                    mode
+                    origin
                 };
 
                 if had_visual {
                     let auth_summary = if vdb_override { None } else { summary };
-                    self.install_loaded_l0_chunk(world, coord, auth_data, auth_summary, eff_mode);
+                    self.install_loaded_l0_chunk(world, coord, auth_data, auth_summary, eff_origin);
                 } else {
                     let is_clean = self.clean_uniform_baseline_chunk(world, coord).is_some();
-                    let _ = self.residency.insert_supply_if_needed_with_mode(
-                        world, coord, auth_data, is_clean, eff_mode,
+                    let _ = self.residency.insert_supply_if_needed_with_origin(
+                        world, coord, auth_data, is_clean, eff_origin,
                     );
                     self.wake_waiting_l0_meshes_for_data(world, coord);
                 }
@@ -99,7 +97,7 @@ impl VisualStreamer {
                     unreachable!("WorkerDone::Mesh 必携带 DeliveryKey::L0Full");
                 };
                 let current_rev = world.surface_input_rev(coord);
-                let target_tag = self.l0_volume_tag(world, coord);
+                let target_tag = self.node_volume_tag(world, lod);
                 let need_visual = self.scheduling.lod_tree().contains_l0(coord);
                 if !need_visual {
                     if input_rev == current_rev && volume_tag == target_tag {
@@ -112,7 +110,7 @@ impl VisualStreamer {
                     return;
                 }
 
-                if target_tag == L0_VOLUME_TAG_UNEVALUATED {
+                if target_tag.is_unevaluated() {
                     self.cancel_l0_mesh(coord);
                     self.stage_node(
                         world,
@@ -213,7 +211,7 @@ impl VisualStreamer {
         else {
             unreachable!("enqueue_or_stage_cached_lod 仅用于粗节点");
         };
-        if is_unevaluated_coarse_tag(volume_tag) {
+        if volume_tag.is_unevaluated() {
             let _ = self.scheduling.remove_pending_lod(lod);
             self.stage_node(world, lod, target, None);
             return;
@@ -375,7 +373,7 @@ impl VisualStreamer {
                 self.wake_waiting_l0_meshes_for_data(world, coord);
                 continue;
             }
-            let Some(gen_mode) = self.effective_l0_gen_mode(world, coord) else {
+            let Some(gen_tag) = self.effective_l0_gen_tag(world, coord) else {
                 continue;
             };
             if let Some(vdb_data) = world.vdb_chunk_arc(coord) {
@@ -385,7 +383,7 @@ impl VisualStreamer {
                         coord,
                         vdb_data,
                         None,
-                        VisualVolumeMode::FullVolume,
+                        ChunkGenOrigin::Authoritative,
                     );
                 } else {
                     self.wake_waiting_l0_meshes_for_data(world, coord);
@@ -393,18 +391,17 @@ impl VisualStreamer {
                 continue;
             }
             let ticket = self.scheduling.alloc_ticket();
-            self.scheduling
-                .insert_in_flight_gen(coord, ticket, gen_mode);
+            self.scheduling.insert_in_flight_gen(coord, ticket, gen_tag);
             let generator = self.generator;
             let cold_source = world.cold_source().cloned();
             let content = need_visual.then(|| Arc::clone(&self.content));
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
-                let data = load_or_generate_chunk_with_mode(
+                let (data, origin) = load_or_generate_chunk_with_tag(
                     cold_source.as_deref(),
                     &generator,
                     coord,
-                    gen_mode,
+                    gen_tag,
                 );
                 let summary = content
                     .as_deref()
@@ -412,7 +409,7 @@ impl VisualStreamer {
                 let _ = tx.send(WorkerDone::Gen {
                     coord,
                     ticket,
-                    mode: gen_mode,
+                    origin,
                     data,
                     summary,
                 });
@@ -443,12 +440,12 @@ impl VisualStreamer {
             }
 
             let input_rev = world.surface_input_rev(coord);
-            let volume_tag = self.l0_volume_tag(world, coord);
+            let volume_tag = self.node_volume_tag(world, lod);
             let mesh_key = DeliveryKey::L0Full {
                 input_rev,
                 volume_tag,
             };
-            if volume_tag == L0_VOLUME_TAG_UNEVALUATED {
+            if volume_tag.is_unevaluated() {
                 self.cancel_l0_mesh(coord);
                 if !self.is_delivered_or_staged_matching(lod, mesh_key) {
                     self.stage_node(world, lod, mesh_key, None);
@@ -553,22 +550,24 @@ impl VisualStreamer {
             else {
                 unreachable!("pending_lod 仅包含粗节点");
             };
-            if is_unevaluated_coarse_tag(volume_tag) {
+            if volume_tag.is_unevaluated() {
                 self.stage_node(world, coord, target, None);
                 continue;
             }
             if !self.residency.has_coarse_refresh(coord)
                 && !world.lod_overlay().has_dirty_in_node(coord)
             {
-                let face_mask = unevaluated_face_mask_from_coarse_tag(volume_tag);
-                let class = if is_full_volume_coarse_tag(volume_tag) {
-                    self.classify_lod_node_cached(coord)
-                } else {
-                    self.classify_macro_lod_node_cached(coord)
+                let class = match volume_tag {
+                    NodeVolumeTag::SurfaceBand => self.classify_macro_lod_node_with_band_cached(
+                        coord,
+                        VISUAL_SURFACE_DETAIL_BAND_VOXELS,
+                    ),
+                    NodeVolumeTag::FullVolume | NodeVolumeTag::ActiveShell { .. } => {
+                        self.classify_lod_node_cached(coord)
+                    }
+                    NodeVolumeTag::Unevaluated => RegionClass::AlwaysSolid,
                 };
-                if !class.may_have_surface()
-                    && (face_mask == 0 || class == RegionClass::AlwaysSolid)
-                {
+                if !class.may_have_surface() {
                     self.stage_node(world, coord, target, None);
                     continue;
                 }

@@ -15,14 +15,11 @@ use voxel::{
 };
 use world::{ColdChunkSource, VoxelWorld};
 use worldgen::{
-    CaveGridMeta, LodHaloFill, MaterialVoteCounter, ProceduralL0Sampler, TerrainGenerator,
-    WorldgenScratch,
+    CaveGridMeta, LazyVolumeEval, LodHaloFill, MaterialVoteCounter, ProceduralL0Sampler,
+    TerrainGenerator, WorldgenScratch,
 };
 
-use super::volume_state::{
-    VISUAL_SURFACE_DETAIL_BAND_VOXELS, is_full_volume_coarse_tag, is_unevaluated_coarse_tag,
-    unevaluated_face_mask_from_coarse_tag,
-};
+use super::volume_state::NodeVolumeTag;
 
 const _: () = assert!(worldgen::FIELD_HALO == mesher::HALO);
 const _: () = assert!(worldgen::FIELD_EDGE == mesher::FIELD_EDGE);
@@ -120,7 +117,7 @@ impl CoarseMeshJob {
         gen_scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
-        volume_tag: u8,
+        volume_tag: NodeVolumeTag,
         out: &mut SurfaceGeometry,
     ) -> f32 {
         match job {
@@ -145,7 +142,7 @@ impl CoarseMeshJob {
         gen_scratch: &mut WorldgenScratch,
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
-        volume_tag: u8,
+        volume_tag: NodeVolumeTag,
         out: &mut SurfaceGeometry,
     ) -> f32 {
         out.vertices.clear();
@@ -176,11 +173,11 @@ impl CoarseMeshJob {
         resolved.sort_unstable_by_key(|(c, _)| (c.x, c.y, c.z));
 
         let has_transitions = self.coord.level > 0 && spec.faces != 0;
-        let unevaluated_face_mask = unevaluated_face_mask_from_coarse_tag(volume_tag);
-        let cave_meta = fill_lod_halo_full(
+        let lazy_eval = volume_tag.lazy_eval(self.coord);
+        let cave_meta = fill_lod_halo_with_lazy(
             generator,
             self.coord,
-            unevaluated_face_mask,
+            lazy_eval,
             gen_scratch,
             surf_scratch,
             has_transitions,
@@ -221,7 +218,8 @@ impl CoarseMeshJob {
         ];
         let mut sampler = OverlayL0Sampler::new(
             &resolved,
-            ProceduralL0Sampler::with_cave_cache(generator, gen_scratch, cave_meta),
+            ProceduralL0Sampler::with_cave_cache(generator, gen_scratch, cave_meta)
+                .with_lazy_volume(lazy_eval),
         );
         if has_transitions {
             for face in TransitionFace::ALL {
@@ -317,21 +315,20 @@ impl CoarseMeshJob {
     }
 }
 
-/// 始终将 36³ 密度与材料边带填充为确定性程序化有效 L0 基线（供稀疏脏块覆写），并返回洞穴缓存元信息。
-pub(super) fn fill_lod_halo_full(
+/// 将 36³ 密度与材料边带填充为带可选惰性体积包络的程序化有效 L0 基线（供稀疏脏块覆写），并返回洞穴缓存元信息。
+pub(super) fn fill_lod_halo_with_lazy(
     generator: &TerrainGenerator,
     lod: LodCoord,
-    unevaluated_face_mask: u8,
+    lazy_eval: Option<LazyVolumeEval>,
     scratch: &mut WorldgenScratch,
     surf_scratch: &mut SurfaceScratch,
     has_transitions: bool,
 ) -> Option<CaveGridMeta> {
     let (densities, materials) = surf_scratch.halo_buffers_mut();
     generator
-        .fill_lod_halo_with_options(
+        .fill_lod_halo_with_lazy_volume(
             lod,
-            None,
-            unevaluated_face_mask,
+            lazy_eval,
             scratch,
             densities,
             materials,
@@ -349,13 +346,13 @@ pub(super) fn generate_lod_mesh_into(
     gen_scratch: &mut WorldgenScratch,
     surf_scratch: &mut SurfaceScratch,
     spec: TransitionSpec,
-    volume_tag: u8,
+    volume_tag: NodeVolumeTag,
     out: &mut SurfaceGeometry,
 ) -> f32 {
     out.vertices.clear();
     out.indices.clear();
     out.enclosed_underground = false;
-    if is_unevaluated_coarse_tag(volume_tag) {
+    if volume_tag.is_unevaluated() {
         return 1.0;
     }
     let Some([ox, oy, oz]) = lod.origin_voxel() else {
@@ -363,16 +360,13 @@ pub(super) fn generate_lod_mesh_into(
     };
     let origin_l0 = [i128::from(ox), i128::from(oy), i128::from(oz)];
     let has_transitions = lod.level > 0 && spec.faces != 0;
-    let max_detail_depth =
-        (!is_full_volume_coarse_tag(volume_tag)).then_some(VISUAL_SURFACE_DETAIL_BAND_VOXELS);
-    let unevaluated_face_mask = unevaluated_face_mask_from_coarse_tag(volume_tag);
+    let lazy_eval = volume_tag.lazy_eval(lod);
 
     let (fill, cave_meta) = {
         let (densities, materials) = surf_scratch.halo_buffers_mut();
-        generator.fill_lod_halo_with_options(
+        generator.fill_lod_halo_with_lazy_volume(
             lod,
-            max_detail_depth,
-            unevaluated_face_mask,
+            lazy_eval,
             gen_scratch,
             densities,
             materials,
@@ -381,7 +375,7 @@ pub(super) fn generate_lod_mesh_into(
         )
     };
     let mut sampler = ProceduralL0Sampler::with_cave_cache(generator, gen_scratch, cave_meta)
-        .with_surface_band(max_detail_depth);
+        .with_lazy_volume(lazy_eval);
 
     let fill_slabs = |surf: &mut SurfaceScratch, sampler: &mut ProceduralL0Sampler<'_>| {
         if has_transitions {

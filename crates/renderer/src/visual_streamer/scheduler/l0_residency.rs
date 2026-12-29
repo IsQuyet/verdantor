@@ -11,8 +11,9 @@ use crate::{
     visual_streamer::{
         L0NeighborSlots, VisualStreamer,
         delivery_key::{DeliveredNode, DeliveryKey},
-        load_or_generate_chunk_with_mode,
-        volume_state::{VisualVolumeMode, l0_nb_slot_bit},
+        load_or_generate_chunk_with_tag,
+        residency::ChunkGenOrigin,
+        volume_state::{NodeVolumeTag, VISUAL_SURFACE_DETAIL_BAND_VOXELS, l0_nb_slot_bit},
     },
 };
 
@@ -186,7 +187,10 @@ impl VisualStreamer {
         if self.scheduling.has_in_flight_mesh(coord) {
             return false;
         }
-        if self.node_volume_mode(world, LodCoord::l0(coord)) == VisualVolumeMode::Unevaluated {
+        if self
+            .node_volume_tag(world, LodCoord::l0(coord))
+            .is_unevaluated()
+        {
             self.cancel_l0_mesh(coord);
             return false;
         }
@@ -285,7 +289,7 @@ impl VisualStreamer {
         coord: ChunkCoord,
         data: Arc<ChunkData>,
         summary: Option<ChunkLightSummary>,
-        gen_mode: VisualVolumeMode,
+        gen_origin: ChunkGenOrigin,
     ) {
         let target_if_desired = self
             .scheduling
@@ -293,12 +297,12 @@ impl VisualStreamer {
             .contains_l0(coord)
             .then(|| self.desired_delivery_key(world, LodCoord::l0(coord)));
         if let Some(s) = summary {
-            self.insert_chunk_with_mode(coord, data, gen_mode);
+            self.insert_chunk_with_origin(coord, data, gen_origin);
             self.lighting.upsert_summary_and_mark_dirty(coord, s);
         } else {
             self.lighting
                 .enqueue_summary_extract(coord, Arc::clone(&data), &self.content);
-            self.insert_chunk_with_mode(coord, data, gen_mode);
+            self.insert_chunk_with_origin(coord, data, gen_origin);
         }
         let mut scheduled_self = false;
         if let Some(target) = target_if_desired {
@@ -329,7 +333,7 @@ impl VisualStreamer {
     }
 
     #[inline]
-    pub(super) fn clean_uniform_baseline_chunk(
+    pub(in crate::visual_streamer) fn clean_uniform_baseline_chunk(
         &self,
         world: &VoxelWorld,
         coord: ChunkCoord,
@@ -337,10 +341,15 @@ impl VisualStreamer {
         if world.has_active_dirty_l0(coord) || world.has_persisted_dirty(coord) {
             return None;
         }
-        if self.effective_l0_gen_mode(world, coord) == Some(VisualVolumeMode::SurfaceBand) {
-            self.classify_macro_chunk_uniform_cached(coord)
-        } else {
-            self.classify_chunk_uniform_cached(coord)
+        match self.node_volume_tag(world, LodCoord::l0(coord)) {
+            NodeVolumeTag::Unevaluated => Some(self.generator.rock_sample()),
+            NodeVolumeTag::SurfaceBand => self.classify_macro_chunk_uniform_with_band_cached(
+                coord,
+                VISUAL_SURFACE_DETAIL_BAND_VOXELS,
+            ),
+            NodeVolumeTag::FullVolume | NodeVolumeTag::ActiveShell { .. } => {
+                self.classify_chunk_uniform_cached(coord)
+            }
         }
     }
 
@@ -395,15 +404,16 @@ impl VisualStreamer {
         if let Some(uni) = self.clean_uniform_baseline_chunk(world, coord) {
             return self.residency.uniform_chunk_arc(uni);
         }
-        let mode = self
-            .effective_l0_gen_mode(world, coord)
-            .unwrap_or(VisualVolumeMode::FullVolume);
-        load_or_generate_chunk_with_mode(
+        let tag = self
+            .effective_l0_gen_tag(world, coord)
+            .unwrap_or(NodeVolumeTag::FullVolume);
+        load_or_generate_chunk_with_tag(
             world.cold_source().map(Arc::as_ref),
             &self.generator,
             coord,
-            mode,
+            tag,
         )
+        .0
     }
 
     pub(in crate::visual_streamer) fn collect_l0_neighborhood_sync(
@@ -425,15 +435,16 @@ impl VisualStreamer {
     }
 
     #[inline]
-    pub(in crate::visual_streamer) fn insert_chunk_with_mode(
+    pub(in crate::visual_streamer) fn insert_chunk_with_origin(
         &mut self,
         coord: ChunkCoord,
         chunk: Arc<ChunkData>,
-        mode: VisualVolumeMode,
+        origin: ChunkGenOrigin,
     ) {
         self.scheduling.remove_pending_gen_fast(coord);
         self.lighting.cancel_pending_unload(coord);
-        self.residency.insert_chunk_with_mode(coord, chunk, mode);
+        self.residency
+            .insert_chunk_with_origin(coord, chunk, origin);
     }
 
     #[inline]

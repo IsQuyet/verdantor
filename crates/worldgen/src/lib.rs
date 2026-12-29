@@ -14,6 +14,15 @@ use voxel::{CHUNK_EDGE_USIZE, LiquidId, NaturalId, NaturalSample, VoxelSample};
 use self::noise::HEIGHT_OCTAVES;
 pub use self::sampling::{CaveGridMeta, LodHaloFill, ProceduralL0Sampler};
 
+/// 视觉惰性体积求值选项：在权威 `f_final` 上施加连续平滑的洞穴封口包络，保证全 6 向与全 LOD 过渡面严格水密。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LazyVolumeEval {
+    /// 活动盒外的宏观表面细节带厚度（体素，如 `24.0 = 12.0m`）。
+    pub surface_band_voxels: f32,
+    /// 与 L0 区块对齐的玩家 3D 活动盒体素半开范围 `[min_v, max_excl_v)`（`None` 表示仅表面带）。
+    pub active_box_voxels: Option<([i128; 3], [i128; 3])>,
+}
+
 /// 自然曲面构网所需的单侧 Halo 宽度（与 2 格自然 Halo 契约一致）。
 pub const FIELD_HALO: usize = 2;
 /// 含双侧 2 格自然 Halo 的采样场边长（`32 + 2 * 2 = 36`）。

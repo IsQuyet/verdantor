@@ -9,8 +9,31 @@ use bevy::platform::collections::HashMap;
 use voxel::{CHUNK_VOLUME, ChunkCoord, ChunkData, LodCoord, VoxelSample};
 use world::VoxelWorld;
 
-use super::volume_state::{VisualVolumeMode, l0_nb_slot_bit};
+use super::volume_state::{NodeVolumeTag, l0_nb_slot_bit};
 use crate::lighting::ChunkLightSummary;
+
+/// 视觉 `L0` 驻留/供给体素块的生成来源标记：区分权威覆写（`VDB` / 冷块源）与程序化体积印记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChunkGenOrigin {
+    Authoritative,
+    Procedural(NodeVolumeTag),
+}
+
+impl ChunkGenOrigin {
+    #[inline]
+    pub(super) const fn is_procedural(self) -> bool {
+        matches!(self, Self::Procedural(_))
+    }
+
+    #[inline]
+    pub(super) fn matches_desired(self, desired_tag: Option<NodeVolumeTag>) -> bool {
+        match (self, desired_tag) {
+            (_, None) => false,
+            (Self::Authoritative, Some(_)) => true,
+            (Self::Procedural(tag), Some(desired)) => tag == desired,
+        }
+    }
+}
 
 /// 纯视觉 L0 驻留缓存与粗刷新版本状态机（全部字段严格私有）。
 pub(super) struct VisualResidency {
@@ -18,8 +41,8 @@ pub(super) struct VisualResidency {
     chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
     /// 纯数据供给块缓存（`D \ chunks`）：仅服务于构网 `3×3×3` 输入闭包。
     l0_supply_chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
-    /// 视觉缓存/供给 L0 体素块生成时的体积模式（`FullVolume` / `SurfaceBand`）。
-    chunk_modes: HashMap<ChunkCoord, VisualVolumeMode>,
+    /// 视觉缓存/供给 L0 体素块生成时的来源与体积印记。
+    chunk_origins: HashMap<ChunkCoord, ChunkGenOrigin>,
     /// 已向 `supply_refcounts` 登记数据闭包的待构网目标块及 26-bit 活跃邻域掩码（排除 `Unevaluated` 邻块）。
     l0_mesh_closures: HashMap<ChunkCoord, u32>,
     /// 数据供给引用计数：每个在 `l0_mesh_closures` 中的块为自身及其活跃邻域各贡献 `+1`。
@@ -41,7 +64,7 @@ impl VisualResidency {
         Self {
             chunks: HashMap::new(),
             l0_supply_chunks: HashMap::new(),
-            chunk_modes: HashMap::new(),
+            chunk_origins: HashMap::new(),
             l0_mesh_closures: HashMap::new(),
             supply_refcounts: HashMap::new(),
             uniform_chunks: 0,
@@ -58,7 +81,7 @@ impl VisualResidency {
     pub(super) fn clear(&mut self) {
         self.chunks.clear();
         self.l0_supply_chunks.clear();
-        self.chunk_modes.clear();
+        self.chunk_origins.clear();
         self.l0_mesh_closures.clear();
         self.supply_refcounts.clear();
         self.uniform_chunks = 0;
@@ -94,8 +117,8 @@ impl VisualResidency {
     }
 
     #[inline]
-    pub(super) fn chunk_gen_mode(&self, coord: ChunkCoord) -> Option<VisualVolumeMode> {
-        self.chunk_modes.get(&coord).copied()
+    pub(super) fn chunk_gen_origin(&self, coord: ChunkCoord) -> Option<ChunkGenOrigin> {
+        self.chunk_origins.get(&coord).copied()
     }
 
     #[inline]
@@ -124,24 +147,25 @@ impl VisualResidency {
         )
     }
 
-    pub(super) fn insert_chunk_with_mode(
+    pub(super) fn insert_chunk_with_origin(
         &mut self,
         coord: ChunkCoord,
         chunk: Arc<ChunkData>,
-        mode: VisualVolumeMode,
+        origin: ChunkGenOrigin,
     ) {
         self.l0_supply_chunks.remove(&coord);
-        self.chunk_modes.insert(coord, mode);
+        self.chunk_origins.insert(coord, origin);
         self.add_chunk_stats(&chunk);
         if let Some(prev) = self.chunks.insert(coord, chunk) {
             self.sub_chunk_stats(&prev);
         }
     }
 
-    /// 仅当目标块已在视觉驻留缓存中时原位更新其不可变快照指针（权威修改固定为 `FullVolume`）。
+    /// 仅当目标块已在视觉驻留缓存中时原位更新其不可变快照指针（权威修改固定为 `Authoritative`）。
     pub(super) fn sync_resident_chunk(&mut self, coord: ChunkCoord, chunk: Arc<ChunkData>) {
         if let Some(slot) = self.chunks.get_mut(&coord) {
-            self.chunk_modes.insert(coord, VisualVolumeMode::FullVolume);
+            self.chunk_origins
+                .insert(coord, ChunkGenOrigin::Authoritative);
             if Arc::ptr_eq(slot, &chunk) {
                 return;
             }
@@ -159,7 +183,7 @@ impl VisualResidency {
         cached_col_blocked: Option<[u64; 4]>,
     ) -> Option<(Arc<ChunkData>, Option<[u64; 4]>)> {
         let prev = self.chunks.remove(&coord)?;
-        self.chunk_modes.remove(&coord);
+        self.chunk_origins.remove(&coord);
         self.sub_chunk_stats(&prev);
         let sky_mask_to_cache = world.has_active_dirty_l0(coord).then(|| {
             cached_col_blocked.unwrap_or_else(|| ChunkLightSummary::extract_col_blocked(&prev))
@@ -173,22 +197,22 @@ impl VisualResidency {
     }
 
     #[inline]
-    pub(super) fn take_supply_chunk_with_mode(
+    pub(super) fn take_supply_chunk_with_origin(
         &mut self,
         coord: ChunkCoord,
-    ) -> Option<(Arc<ChunkData>, VisualVolumeMode)> {
+    ) -> Option<(Arc<ChunkData>, ChunkGenOrigin)> {
         let chunk = self.l0_supply_chunks.remove(&coord)?;
-        let mode = self
-            .chunk_modes
+        let origin = self
+            .chunk_origins
             .remove(&coord)
-            .unwrap_or(VisualVolumeMode::FullVolume);
-        Some((chunk, mode))
+            .unwrap_or(ChunkGenOrigin::Authoritative);
+        Some((chunk, origin))
     }
 
     #[inline]
     pub(super) fn remove_supply_chunk(&mut self, coord: ChunkCoord) {
         if self.l0_supply_chunks.remove(&coord).is_some() && !self.chunks.contains_key(&coord) {
-            self.chunk_modes.remove(&coord);
+            self.chunk_origins.remove(&coord);
         }
     }
 
@@ -209,13 +233,13 @@ impl VisualResidency {
     }
 
     #[inline]
-    pub(super) fn insert_supply_if_needed_with_mode(
+    pub(super) fn insert_supply_if_needed_with_origin(
         &mut self,
         world: &VoxelWorld,
         coord: ChunkCoord,
         data: Arc<ChunkData>,
         is_clean_baseline: bool,
-        mode: VisualVolumeMode,
+        origin: ChunkGenOrigin,
     ) -> bool {
         if self.supply_refcounts.contains_key(&coord)
             && !world.vdb_has_chunk(coord)
@@ -223,27 +247,27 @@ impl VisualResidency {
             && !is_clean_baseline
         {
             self.l0_supply_chunks.insert(coord, data);
-            self.chunk_modes.insert(coord, mode);
+            self.chunk_origins.insert(coord, origin);
             return true;
         }
         false
     }
 
     #[inline]
-    pub(super) fn insert_supply_after_remove_with_mode(
+    pub(super) fn insert_supply_after_remove_with_origin(
         &mut self,
         world: &VoxelWorld,
         coord: ChunkCoord,
         data: Arc<ChunkData>,
         is_clean_baseline: bool,
-        mode: VisualVolumeMode,
+        origin: ChunkGenOrigin,
     ) -> Option<Arc<ChunkData>> {
         if self.supply_refcounts.contains_key(&coord)
             && !world.vdb_has_chunk(coord)
             && !is_clean_baseline
         {
             self.l0_supply_chunks.insert(coord, data);
-            self.chunk_modes.insert(coord, mode);
+            self.chunk_origins.insert(coord, origin);
             None
         } else {
             Some(data)
@@ -261,7 +285,7 @@ impl VisualResidency {
         if release {
             self.supply_refcounts.remove(&nb);
             if self.l0_supply_chunks.remove(&nb).is_some() && !self.chunks.contains_key(&nb) {
-                self.chunk_modes.remove(&nb);
+                self.chunk_origins.remove(&nb);
             }
             released.push(nb);
         }

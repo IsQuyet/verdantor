@@ -1276,7 +1276,16 @@ pub fn terrain_content_bounds(generator: &worldgen::TerrainGenerator) -> LodCont
 /// 返回程序化地形生成器的宏观外包络 3D 内容边界（水平 X/Z 无界，垂直 Y 收缩到宏观地表/海面带，不含深地下洞穴带）。
 #[must_use]
 pub fn macro_terrain_content_bounds(generator: &worldgen::TerrainGenerator) -> LodContentBounds {
-    let (min_y, max_y) = generator.macro_non_uniform_y_bounds_m();
+    macro_terrain_content_bounds_with_band(generator, 0.0)
+}
+
+/// 返回含表面细节带余量 `band_voxels`（体素）的宏观外包络 3D 内容边界。
+#[must_use]
+pub fn macro_terrain_content_bounds_with_band(
+    generator: &worldgen::TerrainGenerator,
+    band_voxels: f32,
+) -> LodContentBounds {
+    let (min_y, max_y) = generator.macro_non_uniform_y_bounds_m_with_band(band_voxels);
     LodContentBounds::y_band(min_y, max_y)
 }
 

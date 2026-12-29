@@ -14,7 +14,7 @@ use super::{
     delivery_key::DeliveryKey,
     distance_sq,
     scheduler::PendingLodQueue,
-    volume_state::{VisualVolumeMode, node_intersects_active_sphere},
+    volume_state::{ActiveBox, NodeVolumeTag, VISUAL_SURFACE_DETAIL_BAND_VOXELS},
 };
 use crate::{
     lod_tree::{
@@ -221,8 +221,8 @@ const NODE_CLASS_CACHE_HALF_CAP: usize = 65_536;
 struct NodeClassCache {
     hot: FastHashMap<LodCoord, RegionClass>,
     warm: FastHashMap<LodCoord, RegionClass>,
-    macro_hot: FastHashMap<LodCoord, RegionClass>,
-    macro_warm: FastHashMap<LodCoord, RegionClass>,
+    macro_hot: FastHashMap<LodCoord, (u32, RegionClass)>,
+    macro_warm: FastHashMap<LodCoord, (u32, RegionClass)>,
     last_roots: Option<RootGridBounds>,
 }
 
@@ -245,23 +245,32 @@ impl NodeClassCache {
     }
 
     #[inline]
-    fn classify_macro_lod_node(
+    fn classify_macro_lod_node_with_band(
         &mut self,
         generator: &TerrainGenerator,
         node: LodCoord,
+        band_voxels: f32,
     ) -> RegionClass {
-        if let Some(&class) = self.macro_hot.get(&node) {
+        let band_bits = band_voxels.to_bits();
+        if let Some(&(b, class)) = self.macro_hot.get(&node)
+            && b == band_bits
+        {
             return class;
         }
-        if let Some(class) = generator.try_classify_macro_lod_node_analytic(node) {
+        if let Some(class) =
+            generator.try_classify_macro_lod_node_analytic_with_band(node, band_voxels)
+        {
             return class;
         }
-        if let Some(class) = self.macro_warm.remove(&node) {
-            self.insert_macro(node, class);
+        if let Some(&(b, class)) = self.macro_warm.get(&node)
+            && b == band_bits
+        {
+            self.macro_warm.remove(&node);
+            self.insert_macro(node, band_bits, class);
             return class;
         }
-        let class = generator.classify_macro_lod_node_local(node);
-        self.insert_macro(node, class);
+        let class = generator.classify_macro_lod_node_local_with_band(node, band_voxels);
+        self.insert_macro(node, band_bits, class);
         class
     }
 
@@ -274,11 +283,11 @@ impl NodeClassCache {
     }
 
     #[inline]
-    fn insert_macro(&mut self, node: LodCoord, class: RegionClass) {
+    fn insert_macro(&mut self, node: LodCoord, band_bits: u32, class: RegionClass) {
         if self.macro_hot.len() >= NODE_CLASS_CACHE_HALF_CAP {
             self.macro_warm = std::mem::take(&mut self.macro_hot);
         }
-        self.macro_hot.insert(node, class);
+        self.macro_hot.insert(node, (band_bits, class));
     }
 
     fn sync_roots(&mut self, roots: Option<RootGridBounds>) {
@@ -551,6 +560,7 @@ pub(super) struct ViewScheduler {
     view: Option<LodViewParams>,
     frustum: Option<SchedulingFrustum>,
     focus_chunk: ChunkCoord,
+    active_box: Option<ActiveBox>,
     lod_quality: LodQuality,
     lod_tree: LodTree,
     node_class_cache: RefCell<NodeClassCache>,
@@ -560,7 +570,7 @@ pub(super) struct ViewScheduler {
     hiz_cleared_on_edit: Vec<LodCoord>,
     hysteresis_l0: HashSet<ChunkCoord>,
     pending_gen: PendingGenQueue,
-    in_flight_gen: HashMap<ChunkCoord, (u64, VisualVolumeMode)>,
+    in_flight_gen: HashMap<ChunkCoord, (u64, NodeVolumeTag)>,
     needs_mesh: HashSet<ChunkCoord>,
     ready_mesh: HashSet<ChunkCoord>,
     ready_mesh_scratch: Vec<(u8, i128, ChunkCoord)>,
@@ -580,6 +590,7 @@ impl ViewScheduler {
             view: None,
             frustum: None,
             focus_chunk: ChunkCoord::default(),
+            active_box: None,
             lod_quality: LodQuality::default(),
             lod_tree: LodTree::default(),
             node_class_cache: RefCell::new(NodeClassCache::default()),
@@ -607,6 +618,7 @@ impl ViewScheduler {
     pub(super) fn clear(&mut self) {
         self.view = None;
         self.frustum = None;
+        self.active_box = None;
         self.lod_tree.clear();
         self.node_class_cache.borrow_mut().clear();
         self.coarse_error_scales.clear();
@@ -674,6 +686,16 @@ impl ViewScheduler {
     }
 
     #[inline]
+    pub(super) const fn active_box(&self) -> Option<ActiveBox> {
+        self.active_box
+    }
+
+    #[inline]
+    pub(super) fn set_active_box(&mut self, active_box: ActiveBox) {
+        self.active_box = Some(active_box);
+    }
+
+    #[inline]
     pub(super) const fn lod_quality(&self) -> LodQuality {
         self.lod_quality
     }
@@ -700,14 +722,15 @@ impl ViewScheduler {
     }
 
     #[inline]
-    pub(super) fn classify_macro_lod_node(
+    pub(super) fn classify_macro_lod_node_with_band(
         &self,
         generator: &TerrainGenerator,
         node: LodCoord,
+        band_voxels: f32,
     ) -> RegionClass {
         self.node_class_cache
             .borrow_mut()
-            .classify_macro_lod_node(generator, node)
+            .classify_macro_lod_node_with_band(generator, node, band_voxels)
     }
 
     #[inline]
@@ -810,22 +833,23 @@ impl ViewScheduler {
         let mut class_cache = self.node_class_cache.borrow_mut();
         let coarse_error_scales = &self.coarse_error_scales;
         let hiz_suppressed_coarse = &self.hiz_suppressed_coarse;
-        let camera_pos = view.camera_pos;
+        let active_box = self
+            .active_box
+            .unwrap_or_else(|| ActiveBox::from_anchor(view.focus_chunk()));
         let diff = self.lod_tree.update_with_policy(
             view,
             content,
             |node, _, _| {
                 if has_dirty(node) {
                     RegionClass::MaybeSurface
-                } else if node_intersects_active_sphere(camera_pos, node) {
+                } else if active_box.intersects_lod(node) {
                     class_cache.classify_lod_node(generator, node)
                 } else {
-                    let macro_cls = class_cache.classify_macro_lod_node(generator, node);
-                    if macro_cls == RegionClass::AlwaysSolid {
-                        RegionClass::AlwaysSolid
-                    } else {
-                        class_cache.classify_lod_node(generator, node)
-                    }
+                    class_cache.classify_macro_lod_node_with_band(
+                        generator,
+                        node,
+                        VISUAL_SURFACE_DETAIL_BAND_VOXELS,
+                    )
                 }
             },
             LodSplitPolicy {
@@ -937,8 +961,8 @@ impl ViewScheduler {
     }
 
     #[inline]
-    pub(super) fn in_flight_gen_mode(&self, coord: ChunkCoord) -> Option<VisualVolumeMode> {
-        self.in_flight_gen.get(&coord).map(|&(_, mode)| mode)
+    pub(super) fn in_flight_gen_tag(&self, coord: ChunkCoord) -> Option<NodeVolumeTag> {
+        self.in_flight_gen.get(&coord).map(|&(_, tag)| tag)
     }
 
     #[inline]
@@ -951,9 +975,9 @@ impl ViewScheduler {
         &mut self,
         coord: ChunkCoord,
         ticket: u64,
-        mode: VisualVolumeMode,
+        tag: NodeVolumeTag,
     ) {
-        self.in_flight_gen.insert(coord, (ticket, mode));
+        self.in_flight_gen.insert(coord, (ticket, tag));
     }
 
     #[inline]
@@ -1365,7 +1389,7 @@ impl ViewScheduler {
         &mut self,
         lod: LodCoord,
         spec: TransitionSpec,
-        volume_tag: u8,
+        volume_tag: NodeVolumeTag,
     ) -> CachedMesh {
         self.mesh_cache.get(lod, spec, volume_tag)
     }
@@ -1375,7 +1399,7 @@ impl ViewScheduler {
         &mut self,
         lod: LodCoord,
         spec: TransitionSpec,
-        volume_tag: u8,
+        volume_tag: NodeVolumeTag,
         mesh: Option<Arc<PackedTerrainMesh>>,
     ) {
         self.mesh_cache.insert(lod, spec, volume_tag, mesh);

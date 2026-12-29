@@ -105,7 +105,7 @@ fn cross_chunk_edit_delivers_both_l0_sides_in_single_poll() {
 
     let data_a = world.sample_chunk(chunk_a).expect("sample A");
     let summary_a = ChunkLightSummary::extract(&data_a, &content);
-    streamer.insert_chunk_with_mode(chunk_a, data_a, volume_state::VisualVolumeMode::FullVolume);
+    streamer.insert_chunk_with_origin(chunk_a, data_a, residency::ChunkGenOrigin::Authoritative);
     streamer
         .lighting
         .upsert_summary_and_mark_dirty(chunk_a, summary_a);
@@ -159,7 +159,7 @@ fn notify_world_edits_does_not_drain_unrelated_light_backlog() {
     let far = ChunkCoord::new(64, 0, 64);
     let far_chunk = Arc::new(ChunkData::uniform(VoxelSample::AIR));
     let far_summary = ChunkLightSummary::extract(&far_chunk, &content);
-    streamer.insert_chunk_with_mode(far, far_chunk, volume_state::VisualVolumeMode::FullVolume);
+    streamer.insert_chunk_with_origin(far, far_chunk, residency::ChunkGenOrigin::Authoritative);
     streamer
         .lighting
         .upsert_summary_and_mark_dirty(far, far_summary);
@@ -219,7 +219,7 @@ fn stale_l0_mesh_done_after_newer_edit_is_discarded_without_overwriting() {
     let stale_rev = world.surface_input_rev(coord);
     let stale_key = DeliveryKey::L0Full {
         input_rev: stale_rev,
-        volume_tag: streamer.l0_volume_tag(&world, coord),
+        volume_tag: streamer.node_volume_tag(&world, LodCoord::l0(coord)),
     };
     let stale_ticket = streamer.scheduling.alloc_ticket();
     streamer.scheduling.insert_in_flight_mesh(
@@ -493,7 +493,7 @@ fn pending_lod_prioritizes_blank_high_levels_before_backed_and_preserves_l0_floo
     let dummy_key = DeliveryKey::coarse(
         mesher::TransitionSpec::NONE,
         streamer.residency.coarse_content_rev(backed_anc),
-        streamer.coarse_volume_tag(&world, backed_anc),
+        streamer.node_volume_tag(&world, backed_anc),
     );
     streamer
         .delivery
@@ -524,7 +524,7 @@ fn pending_lod_prioritizes_blank_high_levels_before_backed_and_preserves_l0_floo
                             nb,
                             data,
                             None,
-                            volume_state::VisualVolumeMode::FullVolume,
+                            residency::ChunkGenOrigin::Authoritative,
                         );
                     }
                 }
@@ -823,7 +823,7 @@ fn update_frustum_threshold_and_coarsening_priority_propagation() {
     let dummy_l1 = DeliveryKey::coarse(
         mesher::TransitionSpec::NONE,
         streamer.residency.coarse_content_rev(child),
-        streamer.coarse_volume_tag(&world, child),
+        streamer.node_volume_tag(&world, child),
     );
     streamer
         .delivery
@@ -843,7 +843,7 @@ fn update_frustum_threshold_and_coarsening_priority_propagation() {
             DeliveryKey::coarse(
                 old_nb_spec,
                 streamer.residency.coarse_content_rev(nb),
-                streamer.coarse_volume_tag(&world, nb),
+                streamer.node_volume_tag(&world, nb),
             ),
             true,
         ),
@@ -901,7 +901,7 @@ fn enqueue_pending_lod_sort_immediately_refreshes_dirty_coarsen_priorities_witho
     let dummy_child_key = DeliveryKey::coarse(
         mesher::TransitionSpec::NONE,
         streamer.residency.coarse_content_rev(child),
-        streamer.coarse_volume_tag(&world, child),
+        streamer.node_volume_tag(&world, child),
     );
     streamer
         .delivery
@@ -987,7 +987,7 @@ fn on_lod_delivered_desired_leaf_skips_reclassify_while_stale_l2_unload_marks_di
     let l2_key = DeliveryKey::coarse(
         streamer.scheduling.lod_tree().transition_spec(desired_l2),
         streamer.residency.coarse_content_rev(desired_l2),
-        streamer.coarse_volume_tag(&world, desired_l2),
+        streamer.node_volume_tag(&world, desired_l2),
     );
     streamer.upsert_delivered(desired_l2, DeliveredNode::new(l2_key, true));
     assert!(
@@ -1100,7 +1100,7 @@ fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
             &mut gen_scratch,
             &mut surf_scratch,
             spec_multi,
-            volume_state::COARSE_VOLUME_TAG_FULL,
+            volume_state::NodeVolumeTag::FullVolume,
             &mut proc_out,
         );
         assert!(
@@ -1127,7 +1127,7 @@ fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
             &mut gen_scratch,
             &mut surf_scratch,
             spec_multi,
-            volume_state::COARSE_VOLUME_TAG_FULL,
+            volume_state::NodeVolumeTag::FullVolume,
             &mut overlay_out,
         );
         assert_eq!(
@@ -1198,7 +1198,7 @@ fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
             &mut gen_scratch,
             &mut surf_scratch,
             spec_multi,
-            volume_state::COARSE_VOLUME_TAG_FULL,
+            volume_state::NodeVolumeTag::FullVolume,
             &mut overlay_out,
         );
         assert!(
@@ -1302,12 +1302,13 @@ fn distant_deep_caves_stay_unevaluated_and_switch_to_full_volume_on_approach() {
     let content = ContentRegistry::builtin_core_arc();
     let world = VoxelWorld::new(generator, content.emissive_rules());
 
-    // 确定性定位一个处于深地下（宏观 AlwaysSolid）但全量 f_final 存在真实洞穴表面的 L0 块。
+    // 确定性定位一个处于深地下（含 12m 表面带余量宏观 AlwaysSolid）但全量 f_final 存在真实洞穴表面的 L0 块。
     let mut deep_cave_coord = None;
     'search: for cz in -4..=4_i64 {
         for cx in -4..=4_i64 {
-            let c = ChunkCoord::new(cx, -3, cz);
-            if generator.classify_macro_lod_node(LodCoord::l0(c)) != voxel::RegionClass::AlwaysSolid
+            let c = ChunkCoord::new(cx, -4, cz);
+            if generator.classify_macro_lod_node_with_band(LodCoord::l0(c), 24.0)
+                != voxel::RegionClass::AlwaysSolid
             {
                 continue;
             }
@@ -1324,7 +1325,7 @@ fn distant_deep_caves_stay_unevaluated_and_switch_to_full_volume_on_approach() {
             }
         }
     }
-    let deep_cave_coord = deep_cave_coord.expect("前置条件：cy = -3 内应存在非空真实洞穴 L0 块");
+    let deep_cave_coord = deep_cave_coord.expect("前置条件：cy = -4 内应存在非空真实洞穴 L0 块");
     let deep_center_m = [
         (deep_cave_coord.x as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
         (deep_cave_coord.y as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
@@ -1355,15 +1356,15 @@ fn distant_deep_caves_stay_unevaluated_and_switch_to_full_volume_on_approach() {
 
     let deep_l0 = LodCoord::l0(deep_cave_coord);
     assert_eq!(
-        streamer.node_volume_mode(&world, deep_l0),
-        volume_state::VisualVolumeMode::Unevaluated
+        streamer.node_volume_tag(&world, deep_l0),
+        volume_state::NodeVolumeTag::Unevaluated
     );
     let covering = streamer
         .desired_covering_node(deep_l0)
         .expect("远距视野应覆盖深洞所在粗节点");
     assert_eq!(
-        streamer.node_volume_mode(&world, covering),
-        volume_state::VisualVolumeMode::Unevaluated
+        streamer.node_volume_tag(&world, covering),
+        volume_state::NodeVolumeTag::Unevaluated
     );
     assert!(
         !streamer.delivered_non_empty(covering),
@@ -1374,7 +1375,7 @@ fn distant_deep_caves_stay_unevaluated_and_switch_to_full_volume_on_approach() {
         "Unevaluated 深洞 L0 块不得触发任何体素生成"
     );
 
-    // 2. 相机移动到该深地下洞穴内部（进入 64m 活动球）：无缝切换为 FullVolume 并生成真实洞穴网格。
+    // 2. 相机移动到该深地下洞穴内部（进入 ActiveBox 内核）：无缝切换为 FullVolume 并生成真实洞穴网格。
     let cave_view = LodViewParams {
         camera_pos: deep_center_m,
         ..far_view
@@ -1384,27 +1385,27 @@ fn distant_deep_caves_stay_unevaluated_and_switch_to_full_volume_on_approach() {
     streamer.wait_until_idle(&world, &mut events);
 
     assert_eq!(
-        streamer.node_volume_mode(&world, deep_l0),
-        volume_state::VisualVolumeMode::FullVolume
+        streamer.node_volume_tag(&world, deep_l0),
+        volume_state::NodeVolumeTag::FullVolume
     );
     assert!(
         streamer.is_desired_l0(deep_cave_coord),
-        "进入 64m 活动球后深洞 L0 块应进入期望精细切面"
+        "进入 ActiveBox 后深洞 L0 块应进入期望精细切面"
     );
     assert!(
         streamer.residency.has_chunk(deep_cave_coord),
-        "进入 64m 活动球后深洞 L0 块应完成真实体素加载"
+        "进入 ActiveBox 后深洞 L0 块应完成真实体素加载"
     );
     assert!(
         streamer.delivered_non_empty(deep_l0),
-        "进入 64m 活动球后深洞 L0 块必须交付非空真实洞穴网格"
+        "进入 ActiveBox 后深洞 L0 块必须交付非空真实洞穴网格"
     );
 
     streamer.shutdown();
 }
 
 #[test]
-fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_stale_cap() {
+fn active_shell_to_full_volume_and_surface_band_neighbor_remesh_seamlessly() {
     let generator = TerrainGenerator::new(TerrainConfig {
         seed: 0x5645_5244_414E_5431,
         base_height: 6,
@@ -1416,15 +1417,15 @@ fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_
     let world = VoxelWorld::new(generator, content.emissive_rules());
 
     // 找到一对沿 +X 相邻的深地下洞穴块 (c_eval, c_nb)，交界处两侧均为洞穴空气，
-    // 确保 c_nb 为 Unevaluated 时产生代理封口，变为 FullVolume 时拆除封口。
+    // 确保 c_eval 处于 ActiveBox +X 壳层时封口，前移后 c_eval 进入 FullVolume 内核、c_nb 进入 ActiveShell。
     let mut pair = None;
     'search: for cz in -8..=8_i64 {
         for cx in -8..=8_i64 {
             let c_eval = ChunkCoord::new(cx, -3, cz);
             let c_nb = c_eval.offset(1, 0, 0).unwrap();
-            if generator.classify_macro_lod_node(LodCoord::l0(c_eval))
+            if generator.classify_macro_lod_node_with_band(LodCoord::l0(c_eval), 24.0)
                 != voxel::RegionClass::AlwaysSolid
-                || generator.classify_macro_lod_node(LodCoord::l0(c_nb))
+                || generator.classify_macro_lod_node_with_band(LodCoord::l0(c_nb), 24.0)
                     != voxel::RegionClass::AlwaysSolid
             {
                 continue;
@@ -1452,7 +1453,6 @@ fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_
         }
     }
     let (c_eval, c_nb) = pair.expect("前置条件：cy = -3 应存在跨 +X 边界连通的深洞邻块对");
-    let seam_x_m = c_nb.x as f32 * voxel::CHUNK_SIZE_METERS;
     let center_y_m = (c_eval.y as f32 + 0.5) * voxel::CHUNK_SIZE_METERS;
     let center_z_m = (c_eval.z as f32 + 0.5) * voxel::CHUNK_SIZE_METERS;
 
@@ -1466,9 +1466,16 @@ fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_
         },
     );
 
-    // 1. 相机位于 seam_x_m - 65m：c_eval 距相机 49m（FullVolume），c_nb 距相机 65m（Unevaluated）。
+    // 1. 令 anchor = c_eval.offset(-4, 0, 0)：c_eval 处于 ActiveBox +X 壳层（ActiveShell），c_nb 在盒外（Unevaluated）。
+    let anchor_before = c_eval
+        .offset(-volume_state::ACTIVE_BOX_HALF_EXTENT_CHUNKS, 0, 0)
+        .unwrap();
     let edge_before = LodViewParams {
-        camera_pos: [seam_x_m - 65.0, center_y_m, center_z_m],
+        camera_pos: [
+            (anchor_before.x as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
+            center_y_m,
+            center_z_m,
+        ],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
         viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 0,
@@ -1481,13 +1488,13 @@ fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_
 
     let eval_lod = LodCoord::l0(c_eval);
     let nb_lod = LodCoord::l0(c_nb);
+    assert!(matches!(
+        streamer.node_volume_tag(&world, eval_lod),
+        volume_state::NodeVolumeTag::ActiveShell { .. }
+    ));
     assert_eq!(
-        streamer.node_volume_mode(&world, eval_lod),
-        volume_state::VisualVolumeMode::FullVolume
-    );
-    assert_eq!(
-        streamer.node_volume_mode(&world, nb_lod),
-        volume_state::VisualVolumeMode::Unevaluated
+        streamer.node_volume_tag(&world, nb_lod),
+        volume_state::NodeVolumeTag::Unevaluated
     );
     assert!(
         !streamer.residency.has_chunk(c_nb),
@@ -1511,11 +1518,16 @@ fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_
                 .and_then(|(_, m)| m.clone()),
             _ => None,
         })
-        .expect("含代理封口的 c_eval 应交付非空网格");
+        .expect("ActiveShell 壳层 c_eval 应交付带平滑封口的非空网格");
 
-    // 2. 相机前移 2m 到 seam_x_m - 63m：c_nb 跨入 64m 活动球变为 FullVolume，c_eval volume_tag 变化触发重网。
+    // 2. 相机前移 1 块：c_nb 进入 ActiveShell，c_eval 进入 FullVolume 内核，重网拆除旧封口并交付 c_nb。
+    let anchor_after = anchor_before.offset(1, 0, 0).unwrap();
     let edge_after = LodViewParams {
-        camera_pos: [seam_x_m - 63.0, center_y_m, center_z_m],
+        camera_pos: [
+            (anchor_after.x as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
+            center_y_m,
+            center_z_m,
+        ],
         ..edge_before
     };
     streamer.update_view(&world, edge_after);
@@ -1523,15 +1535,23 @@ fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_
     streamer.wait_until_idle(&world, &mut events);
 
     assert_eq!(
-        streamer.node_volume_mode(&world, nb_lod),
-        volume_state::VisualVolumeMode::FullVolume
+        streamer.node_volume_tag(&world, eval_lod),
+        volume_state::NodeVolumeTag::FullVolume
     );
+    assert!(matches!(
+        streamer.node_volume_tag(&world, nb_lod),
+        volume_state::NodeVolumeTag::ActiveShell { .. }
+    ));
     let key_after = streamer
         .delivered_key(eval_lod)
         .expect("重网后 c_eval 应处于已交付状态");
     assert_ne!(
         key_before, key_after,
-        "邻块从 Unevaluated 变为 FullVolume 后 c_eval 的 DeliveryKey (volume_tag) 必须更新"
+        "ActiveShell -> FullVolume 后 c_eval 的 DeliveryKey (volume_tag) 必须更新"
+    );
+    assert!(
+        streamer.delivered_non_empty(nb_lod),
+        "进入 ActiveShell 后 c_nb 必须交付非空洞穴网格"
     );
 
     let remeshed_arc = events
@@ -1546,20 +1566,14 @@ fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_
                 .map(|(_, m)| m.clone()),
             _ => None,
         })
-        .expect("volume_tag 变化后必须重新交付 c_eval 网格以拆除旧代理封口");
+        .expect("volume_tag 变化后必须重新交付 c_eval 网格以拆除旧封口");
 
-    // 验证重网结果与当前三态邻域（仍处活动球外的对角邻块仍用保守实心岩代理，c_nb 用真实 f_final）逐位一致，
-    // 且索引数已随拆除 +X 代理封口发生变化。
     let expected_slots: [Option<Arc<ChunkData>>; 27] = std::array::from_fn(|slot| {
         let dx = (slot % 3) as i64 - 1;
         let dy = ((slot / 3) % 3) as i64 - 1;
         let dz = (slot / 9) as i64 - 1;
         let nb = c_eval.offset(dx, dy, dz)?;
-        if slot != 13 && streamer.is_l0_neighbor_unevaluated(&world, nb) {
-            Some(Arc::new(ChunkData::uniform(generator.rock_sample())))
-        } else {
-            Some(Arc::new(generator.generate_chunk(nb)))
-        }
+        Some(Arc::new(generator.generate_chunk(nb)))
     });
     let expected_after = build_l0_mesh(c_eval, &expected_slots).1;
     match (remeshed_arc, expected_after) {
@@ -1568,7 +1582,7 @@ fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_
             assert_eq!(actual.index_count, expected.index_count);
             assert_ne!(
                 actual.index_count, mesh_before.index_count,
-                "拆除代理封口前后网格索引数应发生变化"
+                "拆除壳层封口前后网格索引数应发生变化"
             );
         }
         (None, None) => {}
@@ -1583,7 +1597,7 @@ fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_
 }
 
 #[test]
-fn distant_dirty_edit_forces_full_volume_over_unevaluated() {
+fn distant_dirty_edit_uses_surface_band_baseline_and_overlays_real_edits() {
     let generator = TerrainGenerator::new(TerrainConfig {
         seed: 0x5645_5244_414E_5431,
         base_height: 6,
@@ -1604,9 +1618,9 @@ fn distant_dirty_edit_forces_full_volume_over_unevaluated() {
         },
     );
 
-    // 相机在原点地表，视野半径覆盖到 294m 外的深矿节点 [200, -80, 200] m。
+    // 相机在 [0, -20, 0]，视野半径覆盖到 289m 外的深矿节点 [200, -80, 200] m。
     let view = LodViewParams {
-        camera_pos: [0.0, 20.0, 0.0],
+        camera_pos: [0.0, -20.0, 0.0],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
         viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
         max_lod: 2,
@@ -1617,21 +1631,22 @@ fn distant_dirty_edit_forces_full_volume_over_unevaluated() {
     let mut events = Vec::new();
     streamer.wait_until_idle(&world, &mut events);
 
-    let edit_voxel = [400_i64, -80_i64, 400_i64];
+    let edit_voxel = [400_i64, -160_i64, 400_i64];
     let edit_c0 = ChunkCoord::from_world_voxel(edit_voxel[0], edit_voxel[1], edit_voxel[2]);
     let edit_l0 = LodCoord::l0(edit_c0);
     let cov_before = streamer
         .desired_covering_node(edit_l0)
         .expect("远距深矿区域应在根窗口覆盖范围内");
     assert_eq!(
-        streamer.node_volume_mode(&world, cov_before),
-        volume_state::VisualVolumeMode::Unevaluated
+        streamer.node_volume_tag(&world, cov_before),
+        volume_state::NodeVolumeTag::Unevaluated
     );
     assert!(!streamer.delivered_non_empty(cov_before));
 
-    // 在 285m 外的深矿区域（[200, -40, 200] m）挖出空室并放置硬方块：必须强制 FullVolume 且不被 Unevaluated 掩盖。
+    // 在 285m 外的深矿区域（[200, -80, 200] m）挖出空室并放置硬方块：
+    // 远端非 ActiveBox 节点的程序化基线仍保持 SurfaceBand，脏块由 VDB 完整叠加，不打开未封口程序化虫洞。
     let r1 = world
-        .edit_natural_sphere([200.0, -40.0, 200.0], 6.0, -120, generator.palette().rock)
+        .edit_natural_sphere([200.0, -80.0, 200.0], 6.0, -120, generator.palette().rock)
         .expect("carve distant deep room");
     let _ = streamer.notify_world_edits(&world, &r1);
     let r2 = world
@@ -1643,19 +1658,730 @@ fn distant_dirty_edit_forces_full_volume_over_unevaluated() {
     streamer.wait_until_idle(&world, &mut events);
 
     assert_eq!(
-        streamer.node_volume_mode(&world, edit_l0),
-        volume_state::VisualVolumeMode::FullVolume
+        streamer.node_volume_tag(&world, edit_l0),
+        volume_state::NodeVolumeTag::SurfaceBand
     );
     let cov_after = streamer
         .desired_covering_node(edit_l0)
         .expect("脏编辑后应仍处于期望切面");
     assert_eq!(
-        streamer.node_volume_mode(&world, cov_after),
-        volume_state::VisualVolumeMode::FullVolume
+        streamer.node_volume_tag(&world, cov_after),
+        volume_state::NodeVolumeTag::SurfaceBand
     );
     assert!(
         streamer.delivered_non_empty(cov_after),
-        "远处深矿脏编辑节点必须强制 FullVolume 并交付非空网格"
+        "远处深矿脏编辑节点必须叠加 VDB 并交付非空网格"
+    );
+
+    streamer.shutdown();
+}
+
+#[test]
+fn lazy_volume_six_faces_and_vertical_transition_are_watertight() {
+    use std::collections::BTreeMap;
+    use worldgen::LazyVolumeEval;
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct QPos([i32; 3]);
+
+    let qpos = |p: [f32; 3]| -> QPos {
+        QPos([
+            (p[0] * 1024.0).round() as i32,
+            (p[1] * 1024.0).round() as i32,
+            (p[2] * 1024.0).round() as i32,
+        ])
+    };
+    let count_open_edges = |world_meshes: &[&SurfaceGeometry], offsets: &[[f32; 3]]| -> usize {
+        let mut edge_counts: BTreeMap<(QPos, QPos), i32> = BTreeMap::new();
+        for (geom, off) in world_meshes.iter().zip(offsets.iter()) {
+            for tri in geom.indices.chunks_exact(3) {
+                let p = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                let v = p.map(|idx| {
+                    let vp = geom.vertices[idx].position;
+                    [vp[0] + off[0], vp[1] + off[1], vp[2] + off[2]]
+                });
+                for k in 0..3 {
+                    let qa = qpos(v[k]);
+                    let qb = qpos(v[(k + 1) % 3]);
+                    if qa == qb {
+                        continue;
+                    }
+                    let (lo, hi, dir) = if qa < qb { (qa, qb, 1) } else { (qb, qa, -1) };
+                    *edge_counts.entry((lo, hi)).or_default() += dir;
+                }
+            }
+        }
+        edge_counts.values().filter(|&&c| c != 0).count()
+    };
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 20.0,
+        caves: true,
+    });
+    let mut gen_scratch = WorldgenScratch::default();
+    let mut surf_scratch = SurfaceScratch::default();
+
+    // 场景 A：2×2×2 深地下活动盒在全 6 个方向均存在洞穴穿透边界，被 Unevaluated 实心岩包围。
+    // 实测 mesher::extract_mc_transvoxel_into / extract_surface_into 构网后零开放边且 6 向均有封口三角形。
+    let active_min_c = [0_i64, -4, 0];
+    let active_box = (
+        [
+            active_min_c[0] as i128 * 32,
+            active_min_c[1] as i128 * 32,
+            active_min_c[2] as i128 * 32,
+        ],
+        [
+            (active_min_c[0] + 2) as i128 * 32,
+            (active_min_c[1] + 2) as i128 * 32,
+            (active_min_c[2] + 2) as i128 * 32,
+        ],
+    );
+    let lazy_eval = LazyVolumeEval {
+        surface_band_voxels: 24.0,
+        active_box_voxels: Some(active_box),
+    };
+    let rock_chunk = Arc::new(ChunkData::uniform(generator.rock_sample()));
+    let mut box_chunks: std::collections::HashMap<ChunkCoord, Arc<ChunkData>> =
+        std::collections::HashMap::new();
+    for dz in 0..2_i64 {
+        for dy in 0..2_i64 {
+            for dx in 0..2_i64 {
+                let c = ChunkCoord::new(
+                    active_min_c[0] + dx,
+                    active_min_c[1] + dy,
+                    active_min_c[2] + dz,
+                );
+                let data = Arc::new(generator.generate_chunk_with_lazy_volume(
+                    c,
+                    lazy_eval,
+                    &mut gen_scratch,
+                ));
+                box_chunks.insert(c, data);
+            }
+        }
+    }
+
+    let mut geoms = Vec::new();
+    let mut offsets = Vec::new();
+    let mut face_sealed = [false; 6];
+    let (bmin, bmax) = active_box;
+    for &c in box_chunks.keys() {
+        let refs_owned: [Arc<ChunkData>; 27] = std::array::from_fn(|slot| {
+            let dx = (slot % 3) as i64 - 1;
+            let dy = ((slot / 3) % 3) as i64 - 1;
+            let dz = (slot / 9) as i64 - 1;
+            let nb = c.offset(dx, dy, dz).unwrap();
+            box_chunks
+                .get(&nb)
+                .cloned()
+                .unwrap_or_else(|| Arc::clone(&rock_chunk))
+        });
+        let refs: [Option<&ChunkData>; 27] = std::array::from_fn(|i| Some(refs_owned[i].as_ref()));
+        let nb_grid = mesher::ChunkNeighborhood::from_grid(refs).unwrap();
+        let mut geom = SurfaceGeometry::default();
+        mesher::extract_mc_transvoxel_into(
+            &nb_grid,
+            &mut surf_scratch,
+            0,
+            mesher::TransitionSpec::NONE,
+            &mut geom,
+        );
+        let [ox, oy, oz] = c.origin_voxel().unwrap();
+        let off = [ox as f32, oy as f32, oz as f32];
+        for v in &geom.vertices {
+            let wx = v.position[0] + off[0];
+            let wy = v.position[1] + off[1];
+            let wz = v.position[2] + off[2];
+            if wx <= bmin[0] as f32 + 6.5 {
+                face_sealed[0] = true;
+            }
+            if wx >= bmax[0] as f32 - 6.5 {
+                face_sealed[1] = true;
+            }
+            if wy <= bmin[1] as f32 + 6.5 {
+                face_sealed[2] = true;
+            }
+            if wy >= bmax[1] as f32 - 6.5 {
+                face_sealed[3] = true;
+            }
+            if wz <= bmin[2] as f32 + 6.5 {
+                face_sealed[4] = true;
+            }
+            if wz >= bmax[2] as f32 - 6.5 {
+                face_sealed[5] = true;
+            }
+        }
+        geoms.push(geom);
+        offsets.push(off);
+    }
+    let geom_refs: Vec<&SurfaceGeometry> = geoms.iter().collect();
+    let total_tris: usize = geoms.iter().map(|g| g.indices.len() / 3).sum();
+    assert!(total_tris > 0, "2×2×2 深洞活动盒必须产生有效网格");
+    assert_eq!(
+        face_sealed, [true; 6],
+        "Evaluated <-> Unevaluated 全 6 个方向（含 -X/-Y/-Z）必须均产生闭合封口三角形: {face_sealed:?}"
+    );
+    assert_eq!(
+        count_open_edges(&geom_refs, &offsets),
+        0,
+        "全 6 向封口与块间接缝必须严格零开放边（水密守恒）"
+    );
+
+    // 场景 B：垂直 1:2 Transvoxel 过渡面（L1 在上方 + 4 个 L0 在下方，共有 -Y 过渡面）水密验证。
+    let l1 = LodCoord::new(1, ChunkCoord::new(0, -2, 0)); // [0, 64) x [-128, -64) x [0, 64)
+    let trans_box = ([0_i128, -160, 0], [64_i128, -64, 64]);
+    let trans_lazy = LazyVolumeEval {
+        surface_band_voxels: 24.0,
+        active_box_voxels: Some(trans_box),
+    };
+    let spec_neg_y = mesher::TransitionSpec::uniform(mesher::TransitionFace::NegY.bit());
+    let (_fill, cave_meta) = {
+        let (dens, mats) = surf_scratch.halo_buffers_mut();
+        generator.fill_lod_halo_with_lazy_volume(
+            l1,
+            Some(trans_lazy),
+            &mut gen_scratch,
+            dens,
+            mats,
+            false,
+            true,
+        )
+    };
+    let mut sampler =
+        worldgen::ProceduralL0Sampler::with_cave_cache(&generator, &gen_scratch, cave_meta)
+            .with_lazy_volume(Some(trans_lazy));
+    let l1_origin = l1.origin_voxel().unwrap();
+    let l1_origin_i128 = [
+        i128::from(l1_origin[0]),
+        i128::from(l1_origin[1]),
+        i128::from(l1_origin[2]),
+    ];
+    surf_scratch.fill_transition_slab_shared_l0(mesher::TransitionFace::NegY, 0, |dx, dy, dz| {
+        sampler.sample_natural(
+            l1_origin_i128[0] + i128::from(dx),
+            l1_origin_i128[1] + i128::from(dy),
+            l1_origin_i128[2] + i128::from(dz),
+        )
+    });
+    let mut l1_geom = SurfaceGeometry::default();
+    surf_scratch.extract_mc_transvoxel_bisected(
+        1,
+        l1_origin_i128,
+        spec_neg_y,
+        |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
+        &mut l1_geom,
+    );
+
+    let mut l0_bot_chunks = std::collections::HashMap::new();
+    for cz in 0..2_i64 {
+        for cx in 0..2_i64 {
+            let c = ChunkCoord::new(cx, -5, cz);
+            let data = Arc::new(generator.generate_chunk_with_lazy_volume(
+                c,
+                trans_lazy,
+                &mut gen_scratch,
+            ));
+            l0_bot_chunks.insert(c, data);
+        }
+    }
+    let mut combined_geoms = vec![l1_geom];
+    let mut combined_offsets = vec![[
+        l1_origin[0] as f32,
+        l1_origin[1] as f32,
+        l1_origin[2] as f32,
+    ]];
+    for &c in l0_bot_chunks.keys() {
+        let refs_owned: [Arc<ChunkData>; 27] = std::array::from_fn(|slot| {
+            let dx = (slot % 3) as i64 - 1;
+            let dy = ((slot / 3) % 3) as i64 - 1;
+            let dz = (slot / 9) as i64 - 1;
+            let nb = c.offset(dx, dy, dz).unwrap();
+            if let Some(chunk) = l0_bot_chunks.get(&nb) {
+                Arc::clone(chunk)
+            } else if nb.y == -4 && (0..2).contains(&nb.x) && (0..2).contains(&nb.z) {
+                Arc::new(generator.generate_chunk_with_lazy_volume(
+                    nb,
+                    trans_lazy,
+                    &mut gen_scratch,
+                ))
+            } else {
+                Arc::clone(&rock_chunk)
+            }
+        });
+        let refs: [Option<&ChunkData>; 27] = std::array::from_fn(|i| Some(refs_owned[i].as_ref()));
+        let nb_grid = mesher::ChunkNeighborhood::from_grid(refs).unwrap();
+        let mut geom = SurfaceGeometry::default();
+        mesher::extract_surface_into(&nb_grid, &mut surf_scratch, &mut geom);
+        let [ox, oy, oz] = c.origin_voxel().unwrap();
+        combined_geoms.push(geom);
+        combined_offsets.push([ox as f32, oy as f32, oz as f32]);
+    }
+    let combined_refs: Vec<&SurfaceGeometry> = combined_geoms.iter().collect();
+    let combined_tris: usize = combined_geoms.iter().map(|g| g.indices.len() / 3).sum();
+    assert!(
+        combined_tris > 0,
+        "垂直 1:2 Transvoxel 过渡场景必须产生有效网格"
+    );
+    assert_eq!(
+        count_open_edges(&combined_refs, &combined_offsets),
+        0,
+        "垂直 1:2 Transvoxel 过渡面与 L0 拼接及 6 向封口必须严格零开放边"
+    );
+}
+
+#[test]
+fn shallow_underground_2m_to_12m_stays_continuous_without_truncation() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 40, // 地表位于 y = 40 * 0.5 = 20.0m
+        sea_level: -10,
+        relief: 0.0,
+        caves: true,
+    });
+    let content = ContentRegistry::builtin_core_arc();
+    let world = VoxelWorld::new(generator, content.emissive_rules());
+
+    // 找到一个 cy = 0（y ∈ [0, 16m)，距地表 20m 仅 4m..20m）在浅地下 4m..12m（wy ∈ [16, 31]）含真实洞穴空气的区块。
+    let mut shallow_coord = None;
+    'search: for cz in -8..=8_i64 {
+        for cx in -8..=8_i64 {
+            let c = ChunkCoord::new(cx, 0, cz);
+            let data = generator.generate_chunk(c);
+            let mut has_shallow_cave_air = false;
+            for lz in 4..28_u8 {
+                for lx in 4..28_u8 {
+                    for ly in 20..32_u8 {
+                        let s = data.get(voxel::LocalPos::new(lx, ly, lz).unwrap().index());
+                        if !s.natural.is_inside() {
+                            has_shallow_cave_air = true;
+                            break;
+                        }
+                    }
+                    if has_shallow_cave_air {
+                        break;
+                    }
+                }
+                if has_shallow_cave_air {
+                    break;
+                }
+            }
+            if has_shallow_cave_air {
+                shallow_coord = Some(c);
+                break 'search;
+            }
+        }
+    }
+    let shallow_coord = shallow_coord.expect("前置条件：y=20m 地形下 cy=0 应存在浅层洞穴通道");
+    let shallow_l0 = LodCoord::l0(shallow_coord);
+
+    assert_ne!(
+        generator.classify_macro_lod_node_with_band(shallow_l0, 24.0),
+        voxel::RegionClass::AlwaysSolid,
+        "距地表 4m..12m 的 cy=0 区块不得被 classify_macro_with_band 误判为 AlwaysSolid"
+    );
+
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 0,
+            ..Default::default()
+        },
+    );
+    let far_cam = [
+        (shallow_coord.x as f32 + 0.5) * voxel::CHUNK_SIZE_METERS + 250.0,
+        25.0,
+        (shallow_coord.z as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
+    ];
+    let view = LodViewParams {
+        camera_pos: far_cam,
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 0,
+        quality: LodQuality::Medium,
+        root_radius: 20,
+    };
+    streamer.update_view(&world, view);
+    assert_eq!(
+        streamer.node_volume_tag(&world, shallow_l0),
+        volume_state::NodeVolumeTag::SurfaceBand,
+        "活动盒外浅地下 2m..12m 区块必须归类为 SurfaceBand 而非 Unevaluated"
+    );
+
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+    assert!(
+        streamer.delivered_non_empty(shallow_l0),
+        "活动盒外浅地下 4m..12m 洞口区块必须交付连续完整的洞穴网格，不得截断"
+    );
+
+    streamer.shutdown();
+}
+
+#[test]
+fn active_box_boundary_pacing_converges_with_zero_supply_leaks() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 20.0,
+        caves: true,
+    });
+    let content = ContentRegistry::builtin_core_arc();
+    let world = VoxelWorld::new(generator, content.emissive_rules());
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 0,
+            unload_hysteresis: 0,
+            ..Default::default()
+        },
+    );
+
+    let view_a = LodViewParams {
+        camera_pos: [15.0, -48.0, 8.0], // anchor.x = 0
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 0,
+        quality: LodQuality::Medium,
+        root_radius: 6,
+    };
+    streamer.update_view(&world, view_a);
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+
+    // 暂停构网并前移跨过边界（anchor.x = 0 -> 1），让边界新入盒深洞块进入 needs_mesh / 登记供给闭包；
+    // 随后在异步回包前立刻退回原点，反复来回踱步测试。
+    streamer.set_in_flight_limits(1, 0);
+    let view_b = LodViewParams {
+        camera_pos: [17.0, -48.0, 8.0], // anchor.x = 1
+        ..view_a
+    };
+    for _ in 0..4 {
+        let mut step_events = Vec::new();
+        streamer.update_view_for_poll(&world, view_b);
+        streamer.poll_with_budget(
+            &world,
+            std::time::Duration::from_millis(1),
+            &mut step_events,
+        );
+        streamer.update_view_for_poll(&world, view_a);
+        streamer.poll_with_budget(
+            &world,
+            std::time::Duration::from_millis(1),
+            &mut step_events,
+        );
+    }
+
+    // 恢复正常并发预算并等待收敛：绝不卡死在 needs_mesh / pending_gen，且所有 Unevaluated 块供给计数为 0。
+    streamer.set_in_flight_limits(64, 64);
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+    assert!(streamer.is_idle(), "来回踱步后必须完全收敛到 idle");
+
+    for dz in -6..=6_i64 {
+        for dy in -6..=2_i64 {
+            for dx in -6..=6_i64 {
+                let c = ChunkCoord::new(dx, -3 + dy, dz);
+                if streamer
+                    .node_volume_tag(&world, LodCoord::l0(c))
+                    .is_unevaluated()
+                {
+                    assert!(
+                        !streamer.residency.has_supply_ref(c),
+                        "Unevaluated 块 {c:?} 残留 supply_refcounts 泄漏"
+                    );
+                    assert!(
+                        !streamer.residency.has_chunk(c),
+                        "Unevaluated 块 {c:?} 残留视觉驻留块"
+                    );
+                    assert!(
+                        streamer.residency.get_supply_chunk(c).is_none(),
+                        "Unevaluated 块 {c:?} 残留供给块缓存"
+                    );
+                }
+            }
+        }
+    }
+
+    streamer.shutdown();
+}
+
+#[test]
+fn sub_16m_cross_chunk_step_and_distant_boundary_edit_neighbor_preserved() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 20.0,
+        caves: true,
+    });
+    let content = ContentRegistry::builtin_core_arc();
+    let mut world = VoxelWorld::new(generator, content.emissive_rules());
+    let mut streamer = VisualStreamer::new(
+        generator,
+        Arc::clone(&content),
+        VisualStreamerConfig {
+            max_lod: 0,
+            unload_hysteresis: 0,
+            ..Default::default()
+        },
+    );
+
+    // 1. 单步 <= 16m 跨块移动（分别测 0.2m 微跨块与 15.9m 单步跨块）：无漏扫，壳层与内核切换完整对账。
+    let v0 = LodViewParams {
+        camera_pos: [15.9, -48.0, 8.0], // anchor.x = 0
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 0,
+        quality: LodQuality::Medium,
+        root_radius: 6,
+    };
+    streamer.update_view(&world, v0);
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+
+    // 0.2m 跨块 -> anchor.x = 1
+    let v1 = LodViewParams {
+        camera_pos: [16.1, -48.0, 8.0],
+        ..v0
+    };
+    streamer.update_view(&world, v1);
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+    assert_eq!(
+        streamer.node_volume_tag(&world, LodCoord::l0(ChunkCoord::new(5, -3, 0))),
+        volume_state::NodeVolumeTag::ActiveShell {
+            rel_min_chunk: [-8, -4, -4]
+        },
+        "0.2m 跨块后 x=5 必须切入 ActiveShell"
+    );
+    assert_eq!(
+        streamer.node_volume_tag(&world, LodCoord::l0(ChunkCoord::new(4, -3, 0))),
+        volume_state::NodeVolumeTag::FullVolume,
+        "0.2m 跨块后原壳层 x=4 必须进入 FullVolume 内核"
+    );
+
+    // 再从 16.1m 单步移动 15.9m 到 32.0m（anchor.x = 1 -> 2）
+    let v2 = LodViewParams {
+        camera_pos: [32.0, -48.0, 8.0],
+        ..v0
+    };
+    streamer.update_view(&world, v2);
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+    assert_eq!(
+        streamer.node_volume_tag(&world, LodCoord::l0(ChunkCoord::new(6, -3, 0))),
+        volume_state::NodeVolumeTag::ActiveShell {
+            rel_min_chunk: [-8, -4, -4]
+        },
+        "单步 15.9m 跨块后 x=6 必须切入 ActiveShell"
+    );
+    assert_eq!(
+        streamer.node_volume_tag(&world, LodCoord::l0(ChunkCoord::new(5, -3, 0))),
+        volume_state::NodeVolumeTag::FullVolume,
+        "单步 15.9m 跨块后原壳层 x=5 必须进入 FullVolume 内核"
+    );
+    assert!(streamer.is_target_delivered_desired(&world, LodCoord::l0(ChunkCoord::new(5, -3, 0))));
+
+    // 2. 64m..248m 远端深地下跨块边界编辑：编辑 (10, -4, 0) -X 边缘（world_x = 320），
+    //    使纯未写入 VDB 的 -X 邻块 (9, -4, 0) 进入 dirty_chunks：绝不得被 Unevaluated 误杀！
+    streamer.update_view(
+        &world,
+        LodViewParams {
+            camera_pos: [0.0, 20.0, 0.0],
+            root_radius: 12,
+            ..v0
+        },
+    );
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+
+    let nb_coord = ChunkCoord::new(9, -4, 0);
+    assert_eq!(
+        streamer.node_volume_tag(&world, LodCoord::l0(nb_coord)),
+        volume_state::NodeVolumeTag::Unevaluated
+    );
+
+    // 在 [160.9, -56.25, 8.25]（体素 x=321.8）挖出半径 0.3m（reach=2.1 格）的自然球空腔：
+    // 影响 x=320（cx=10 左边界）至空气，绝不写入 x=319（cx=9），但会令邻块 cx=9 进入 dirty_chunks 且边界产出表面。
+    let mut last_report = None;
+    for _ in 0..3 {
+        let rep = world
+            .edit_natural_sphere([160.9, -56.25, 8.25], 0.3, 255, generator.palette().rock)
+            .expect("carve distant boundary sphere");
+        let _ = streamer.notify_world_edits(&world, &rep);
+        last_report = Some(rep);
+    }
+    let report = last_report.unwrap();
+    assert!(
+        report.dirty_chunks.contains(&nb_coord),
+        "前置条件：跨块边界编辑必须将邻块 {nb_coord:?} 纳入 dirty_chunks"
+    );
+    assert!(
+        !world.vdb_has_chunk(nb_coord),
+        "前置条件：邻块 {nb_coord:?} 本身未被直接写入 VDB"
+    );
+
+    let _ = streamer.notify_world_edits(&world, &report);
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+
+    assert_eq!(
+        streamer.node_volume_tag(&world, LodCoord::l0(nb_coord)),
+        volume_state::NodeVolumeTag::SurfaceBand,
+        "160m 远处跨块边界编辑的邻块 {nb_coord:?} 必须转为 SurfaceBand，绝不能被 Unevaluated 误杀"
+    );
+    assert!(
+        streamer.delivered_non_empty(LodCoord::l0(nb_coord)),
+        "跨块边界编辑的邻块 {nb_coord:?} 必须产出包含跨块编辑空腔的非空视觉网格"
+    );
+
+    streamer.shutdown();
+}
+
+#[test]
+fn high_altitude_4000m_and_deep_mine_neg1000m_cold_l1_overlay_regression() {
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    use world::{ChunkUniformSummary, ColdChunkSource};
+
+    struct TestColdSource {
+        chunks: RwLock<HashMap<ChunkCoord, Arc<ChunkData>>>,
+    }
+
+    impl ColdChunkSource for TestColdSource {
+        fn load_chunk(&self, coord: ChunkCoord) -> std::io::Result<Option<Arc<ChunkData>>> {
+            Ok(self.chunks.read().unwrap().get(&coord).cloned())
+        }
+
+        fn saved_chunk_coords(&self) -> Vec<ChunkCoord> {
+            self.chunks.read().unwrap().keys().copied().collect()
+        }
+
+        fn peek_uniform_summary(
+            &self,
+            coords: &[ChunkCoord],
+        ) -> HashMap<ChunkCoord, ChunkUniformSummary> {
+            let guard = self.chunks.read().unwrap();
+            coords
+                .iter()
+                .filter_map(|&c| {
+                    guard.get(&c).map(|data| {
+                        (
+                            c,
+                            ChunkUniformSummary {
+                                full: data.uniform_value(),
+                                solid: data.solid_uniform_value(),
+                            },
+                        )
+                    })
+                })
+                .collect()
+        }
+
+        fn is_readonly(&self) -> bool {
+            false
+        }
+
+        fn readonly_reason(&self) -> Option<String> {
+            None
+        }
+    }
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 20.0,
+        caves: true,
+    });
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = core_brick(&content);
+
+    // 1. 第一阶段：在高空 4000m (wy=8000) 与深矿 -1000m (wy=-2000) 编辑后“落盘”到冷源。
+    let mut world_write = VoxelWorld::new(generator, content.emissive_rules());
+    let _ = world_write
+        .edit_block([4, 8000, 4], brick)
+        .expect("high altitude edit");
+    let _ = world_write
+        .edit_natural_sphere([4.0, -1000.0, 4.0], 4.0, 120, generator.palette().rock)
+        .expect("deep mine carve");
+    let _ = world_write
+        .edit_block([4, -2000, 4], brick)
+        .expect("deep mine brick");
+    let saved: HashMap<ChunkCoord, Arc<ChunkData>> = world_write
+        .take_dirty_chunks_for_checkpoint()
+        .into_iter()
+        .collect();
+    let cold_source = Arc::new(TestColdSource {
+        chunks: RwLock::new(saved),
+    });
+
+    // 2. 第二阶段：冷重启创建全新 VoxelWorld 与全新 VisualStreamer（内存中 VDB 为空）。
+    let cold_world = VoxelWorld::with_cold_source(generator, content.emissive_rules(), cold_source);
+    let high_l0 = LodCoord::l0(ChunkCoord::from_world_voxel(4, 8000, 4));
+    let deep_l0 = LodCoord::l0(ChunkCoord::from_world_voxel(4, -2000, 4));
+    let high_l1 = high_l0.parent();
+    let deep_l1 = deep_l0.parent();
+
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 1,
+            ..Default::default()
+        },
+    );
+
+    // 相机处于距高空结构 120m 外的 L1 远景窗口（位于 ActiveBox 外，SurfaceBand 基线 + 冷块源叠加）
+    let high_view = LodViewParams {
+        camera_pos: [120.0, 4000.0, 0.0],
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: 25.0,
+        max_lod: 1,
+        quality: LodQuality::Low,
+        root_radius: 6,
+    };
+    streamer.update_view(&cold_world, high_view);
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&cold_world, &mut events);
+    assert!(
+        streamer.is_desired(high_l1),
+        "冷重启后高空 4000m L1 节点必须被切面覆盖"
+    );
+    assert_eq!(
+        streamer.node_volume_tag(&cold_world, high_l1),
+        volume_state::NodeVolumeTag::SurfaceBand
+    );
+    assert!(
+        streamer.delivered_non_empty(high_l1),
+        "冷重启高空 4000m L1 叠加必须交付非空网格"
+    );
+
+    // 相机切换到距深矿 -1000m 结构 120m 外的 L1 远景窗口（位于 ActiveBox 外）
+    let deep_view = LodViewParams {
+        camera_pos: [120.0, -1000.0, 0.0],
+        ..high_view
+    };
+    streamer.update_view(&cold_world, deep_view);
+    events.clear();
+    streamer.wait_until_idle(&cold_world, &mut events);
+    assert!(
+        streamer.is_desired(deep_l1),
+        "冷重启后深矿 -1000m L1 节点必须被切面覆盖"
+    );
+    assert_eq!(
+        streamer.node_volume_tag(&cold_world, deep_l1),
+        volume_state::NodeVolumeTag::SurfaceBand
+    );
+    assert!(
+        streamer.delivered_non_empty(deep_l1),
+        "冷重启深矿 -1000m L1 叠加必须交付非空网格（绝不被 Unevaluated 屏蔽）"
     );
 
     streamer.shutdown();

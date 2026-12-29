@@ -22,7 +22,7 @@ impl TerrainGenerator {
     /// 以 `f64` 求值并向两侧外扩取整到 `f32`，防止大绝对 `base_height` 下 `f32` 尾数舍入将上下界压成空区间。
     #[must_use]
     pub fn non_uniform_y_bounds_m(&self) -> (f32, f32) {
-        self.non_uniform_y_bounds_m_with_detail(true)
+        self.non_uniform_y_bounds_m_with_detail(true, 0.0)
     }
 
     /// 返回宏观地形外包络（仅地表与海面，不含纯地下洞穴下探带）的解析世界垂直包围区间（米）。
@@ -30,15 +30,38 @@ impl TerrainGenerator {
     /// 保持单调包含性质：宏观下界 `>= non_uniform_y_bounds_m().0`，上界与 `non_uniform_y_bounds_m().1` 一致。
     #[must_use]
     pub fn macro_non_uniform_y_bounds_m(&self) -> (f32, f32) {
-        self.non_uniform_y_bounds_m_with_detail(false)
+        self.macro_non_uniform_y_bounds_m_with_band(0.0)
     }
 
-    fn non_uniform_y_bounds_m_with_detail(&self, include_detail: bool) -> (f32, f32) {
+    /// 返回含视觉表面细节带余量 `band_voxels`（体素）的宏观地形外包络垂直包围区间（米），
+    /// 并严格与 [`Self::non_uniform_y_bounds_m`] 取交集钳制，消除极端 `base_height` 下 1 ULP 越界。
+    #[must_use]
+    pub fn macro_non_uniform_y_bounds_m_with_band(&self, band_voxels: f32) -> (f32, f32) {
+        let (full_min_m, full_max_m) = self.non_uniform_y_bounds_m_with_detail(true, 0.0);
+        let (macro_min_m, _) = self.non_uniform_y_bounds_m_with_detail(false, band_voxels);
+        let clamped_min = macro_min_m.max(full_min_m).min(full_max_m);
+        let mut clamped_max = full_max_m;
+        if clamped_min.is_finite() && clamped_max.is_finite() && clamped_max <= clamped_min {
+            clamped_max = clamped_min.next_up();
+        }
+        (clamped_min, clamped_max)
+    }
+
+    fn non_uniform_y_bounds_m_with_detail(
+        &self,
+        include_detail: bool,
+        band_voxels: f32,
+    ) -> (f32, f32) {
         let base = self.config.base_height as f64;
         let sea = self.config.sea_level as f64;
         let max_relief = f64::from(self.max_relief);
         let max_norm = f64::from(self.max_normalizer);
-        let surface_min_v = base - max_relief - 4.0 * max_norm;
+        let burial_margin = if include_detail {
+            4.0
+        } else {
+            f64::from(band_voxels.max(0.0)) + 4.0
+        };
+        let surface_min_v = base - max_relief - burial_margin * max_norm;
         let min_v = if include_detail && self.config.caves {
             surface_min_v.min(base + f64::from(CAVE_MIN_REL_Y) - 4.0)
         } else {
@@ -94,7 +117,7 @@ impl TerrainGenerator {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
             return Some(RegionClass::MaybeSurface);
         };
-        let params = self.region_box_params_with_detail(min_v, max_excl, true, true);
+        let params = self.region_box_params_with_detail(min_v, max_excl, true, true, 0.0);
         self.try_classify_analytic(&params)
     }
 
@@ -104,7 +127,7 @@ impl TerrainGenerator {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
             return RegionClass::MaybeSurface;
         };
-        let params = self.region_box_params_with_detail(min_v, max_excl, true, true);
+        let params = self.region_box_params_with_detail(min_v, max_excl, true, true, 0.0);
         self.classify_local(&params)
     }
 
@@ -114,30 +137,64 @@ impl TerrainGenerator {
     /// 则 [`Self::classify_lod_node`] 必返回完全一致的结果；仅 `AlwaysSolid` 节点内部可能因洞穴变为 `MaybeSurface`。
     #[must_use]
     pub fn classify_macro_lod_node(&self, node: LodCoord) -> RegionClass {
-        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
-            return RegionClass::MaybeSurface;
-        };
-        self.classify_voxel_box_with_detail(min_v, max_excl, true, false)
+        self.classify_macro_lod_node_with_band(node, 0.0)
     }
 
     /// 尝试仅凭宏观高度包络 O(1) 解析判定节点分类（忽略地下洞穴带，无需 5×5 噪声求值与缓存驻留）。
     #[inline]
     #[must_use]
     pub fn try_classify_macro_lod_node_analytic(&self, node: LodCoord) -> Option<RegionClass> {
-        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
-            return Some(RegionClass::MaybeSurface);
-        };
-        let params = self.region_box_params_with_detail(min_v, max_excl, true, false);
-        self.try_classify_analytic(&params)
+        self.try_classify_macro_lod_node_analytic_with_band(node, 0.0)
     }
 
     /// 在已排除 O(1) 解析早退后执行局部 5×5 宏观高度包络分类（忽略地下洞穴带，供分类缓存未命中路径复用）。
     #[must_use]
     pub fn classify_macro_lod_node_local(&self, node: LodCoord) -> RegionClass {
+        self.classify_macro_lod_node_local_with_band(node, 0.0)
+    }
+
+    /// 直接按精确整数体素坐标对任意 LOD 节点执行带表面细节带余量 `band_voxels` 的宏观外包络分类。
+    ///
+    /// 当返回 `RegionClass::AlwaysSolid` 时，保证节点及构网 Halo 内全部体素埋深 `>= band_voxels + 4.0`（即 `band_cap <= -4.0`），
+    /// 在 `LazyVolumeEval { surface_band_voxels: band_voxels, active_box_voxels: None }` 下数学上保证全节点均为均匀实心岩。
+    #[must_use]
+    pub fn classify_macro_lod_node_with_band(
+        &self,
+        node: LodCoord,
+        band_voxels: f32,
+    ) -> RegionClass {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
             return RegionClass::MaybeSurface;
         };
-        let params = self.region_box_params_with_detail(min_v, max_excl, true, false);
+        self.classify_voxel_box_with_detail(min_v, max_excl, true, false, band_voxels)
+    }
+
+    /// 尝试仅凭带表面带余量 `band_voxels` 的宏观高度包络 O(1) 解析判定节点分类。
+    #[inline]
+    #[must_use]
+    pub fn try_classify_macro_lod_node_analytic_with_band(
+        &self,
+        node: LodCoord,
+        band_voxels: f32,
+    ) -> Option<RegionClass> {
+        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
+            return Some(RegionClass::MaybeSurface);
+        };
+        let params = self.region_box_params_with_detail(min_v, max_excl, true, false, band_voxels);
+        self.try_classify_analytic(&params)
+    }
+
+    /// 在已排除 O(1) 解析早退后执行带表面带余量 `band_voxels` 的局部 5×5 宏观高度包络分类。
+    #[must_use]
+    pub fn classify_macro_lod_node_local_with_band(
+        &self,
+        node: LodCoord,
+        band_voxels: f32,
+    ) -> RegionClass {
+        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
+            return RegionClass::MaybeSurface;
+        };
+        let params = self.region_box_params_with_detail(min_v, max_excl, true, false, band_voxels);
         self.classify_local(&params)
     }
 
@@ -158,7 +215,7 @@ impl TerrainGenerator {
         max_excl_voxel: [i128; 3],
         include_halo: bool,
     ) -> RegionClass {
-        self.classify_voxel_box_with_detail(min_voxel, max_excl_voxel, include_halo, true)
+        self.classify_voxel_box_with_detail(min_voxel, max_excl_voxel, include_halo, true, 0.0)
     }
 
     #[must_use]
@@ -168,12 +225,14 @@ impl TerrainGenerator {
         max_excl_voxel: [i128; 3],
         include_halo: bool,
         include_detail: bool,
+        band_voxels: f32,
     ) -> RegionClass {
         let params = self.region_box_params_with_detail(
             min_voxel,
             max_excl_voxel,
             include_halo,
             include_detail,
+            band_voxels,
         );
         if let Some(class) = self.try_classify_analytic(&params) {
             return class;
@@ -188,6 +247,7 @@ impl TerrainGenerator {
         max_excl_voxel: [i128; 3],
         include_halo: bool,
         include_detail: bool,
+        band_voxels: f32,
     ) -> RegionBoxParams {
         let ox = min_voxel[0].min(max_excl_voxel[0]);
         let oy = min_voxel[1].min(max_excl_voxel[1]);
@@ -217,6 +277,11 @@ impl TerrainGenerator {
             && self.config.caves
             && rel_max_y >= CAVE_MIN_REL_Y - 4.0
             && rel_min_y <= CAVE_MAX_REL_Y + 4.0;
+        let burial_threshold = if include_detail {
+            4.0
+        } else {
+            band_voxels.max(0.0) + 4.0
+        };
 
         RegionBoxParams {
             ox,
@@ -231,6 +296,7 @@ impl TerrainGenerator {
             rel_max_y,
             sea_i,
             in_cave_band,
+            burial_threshold,
         }
     }
 
@@ -245,13 +311,13 @@ impl TerrainGenerator {
                 return Some(RegionClass::AlwaysWater);
             }
         }
-        // 2. O(1) 全局深地下早退：洞穴带内必为 MaybeSurface，洞穴带外埋深 >= 4.0 体素必为 AlwaysSolid。
+        // 2. O(1) 全局深地下早退：洞穴带内必为 MaybeSurface，洞穴带外埋深 >= burial_threshold 体素必为 AlwaysSolid。
         if params.rel_max_y < -self.max_relief {
             if params.in_cave_band {
                 return Some(RegionClass::MaybeSurface);
             }
             let global_min_burial = (-self.max_relief - params.rel_max_y) / self.max_normalizer;
-            if global_min_burial >= 4.0 {
+            if global_min_burial >= params.burial_threshold {
                 return Some(RegionClass::AlwaysSolid);
             }
         }
@@ -277,10 +343,10 @@ impl TerrainGenerator {
             }
         }
 
-        // 严格位于地表之下且不与洞穴带相交：埋深 >= 4.0 体素保证为均匀实心岩。
+        // 严格位于地表之下且不与洞穴带相交：埋深 >= burial_threshold 体素保证为均匀实心岩。
         if !params.in_cave_band && params.rel_max_y < local_min_rel_h {
             let min_burial_voxels = (local_min_rel_h - params.rel_max_y) / self.max_normalizer;
-            if min_burial_voxels >= 4.0 {
+            if min_burial_voxels >= params.burial_threshold {
                 return RegionClass::AlwaysSolid;
             }
         }
@@ -548,6 +614,7 @@ struct RegionBoxParams {
     rel_max_y: f32,
     sea_i: i128,
     in_cave_band: bool,
+    burial_threshold: f32,
 }
 
 #[inline]

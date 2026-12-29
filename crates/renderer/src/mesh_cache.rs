@@ -16,7 +16,7 @@ use std::sync::Arc;
 use mesher::TransitionSpec;
 use voxel::{ChunkCoord, LodCoord};
 
-use crate::mesh_pack::PackedTerrainMesh;
+use crate::{mesh_pack::PackedTerrainMesh, visual_streamer::NodeVolumeTag};
 
 pub(crate) const DEFAULT_MESH_LRU_MAX_ENTRIES: usize = 512;
 pub(crate) const DEFAULT_MESH_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
@@ -29,12 +29,12 @@ pub(crate) const DEFAULT_MESH_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct L0GeometryStamp {
     pub(crate) input_rev: u64,
-    pub(crate) volume_tag: u64,
+    pub(crate) volume_tag: NodeVolumeTag,
 }
 
 impl L0GeometryStamp {
     #[inline]
-    pub(crate) const fn new(input_rev: u64, volume_tag: u64) -> Self {
+    pub(crate) const fn new(input_rev: u64, volume_tag: NodeVolumeTag) -> Self {
         Self {
             input_rev,
             volume_tag,
@@ -46,19 +46,23 @@ impl L0GeometryStamp {
 struct MeshCacheKey {
     coord: LodCoord,
     transition: TransitionSpec,
-    coarse_volume_tag: u8,
+    coarse_volume_tag: NodeVolumeTag,
 }
 
 impl MeshCacheKey {
     #[inline]
-    const fn new(coord: LodCoord, transition: TransitionSpec, coarse_volume_tag: u8) -> Self {
+    const fn new(
+        coord: LodCoord,
+        transition: TransitionSpec,
+        coarse_volume_tag: NodeVolumeTag,
+    ) -> Self {
         let canonical = if coord.level == 0 || transition.faces == 0 {
             TransitionSpec::NONE
         } else {
             transition
         };
         let tag = if coord.level == 0 {
-            0
+            NodeVolumeTag::FullVolume
         } else {
             coarse_volume_tag
         };
@@ -120,7 +124,11 @@ impl MeshLruCache {
         mesh: Option<Arc<PackedTerrainMesh>>,
     ) {
         self.insert_entry(
-            MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE, 0),
+            MeshCacheKey::new(
+                LodCoord::l0(coord),
+                TransitionSpec::NONE,
+                NodeVolumeTag::FullVolume,
+            ),
             Some(validity),
             mesh,
         );
@@ -129,7 +137,11 @@ impl MeshLruCache {
     /// 按期望的 [`L0GeometryStamp`] 命中 `L0` 缓存；若命中过期印记则就地淘汰并返回 [`CachedMesh::Miss`]。
     #[must_use]
     pub(crate) fn get_l0(&mut self, coord: ChunkCoord, expected: L0GeometryStamp) -> CachedMesh {
-        let key = MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE, 0);
+        let key = MeshCacheKey::new(
+            LodCoord::l0(coord),
+            TransitionSpec::NONE,
+            NodeVolumeTag::FullVolume,
+        );
         let matches = self
             .entries
             .get(&key)
@@ -148,7 +160,7 @@ impl MeshLruCache {
         &mut self,
         coord: LodCoord,
         transition: TransitionSpec,
-        volume_tag: u8,
+        volume_tag: NodeVolumeTag,
         mesh: Option<Arc<PackedTerrainMesh>>,
     ) {
         debug_assert!(coord.level > 0, "L0 网格必须通过 insert_l0 入缓存");
@@ -161,7 +173,7 @@ impl MeshLruCache {
         &mut self,
         coord: LodCoord,
         transition: TransitionSpec,
-        volume_tag: u8,
+        volume_tag: NodeVolumeTag,
     ) -> CachedMesh {
         debug_assert!(coord.level > 0, "L0 网格必须通过 get_l0 读取");
         self.get_key(MeshCacheKey::new(coord, transition, volume_tag))
@@ -248,7 +260,7 @@ impl MeshLruCache {
         self.entries.contains_key(&MeshCacheKey::new(
             LodCoord::l0(coord),
             TransitionSpec::NONE,
-            0,
+            NodeVolumeTag::FullVolume,
         ))
     }
 
@@ -324,7 +336,7 @@ mod tests {
         let g0 = dummy_packed(2).unwrap();
         let g1 = dummy_packed(2).unwrap();
         let g2 = dummy_packed(2).unwrap();
-        let s0 = L0GeometryStamp::new(0, 1);
+        let s0 = L0GeometryStamp::new(0, NodeVolumeTag::SurfaceBand);
 
         cache.insert_l0(c0, s0, Some(Arc::clone(&g0)));
         cache.insert_l0(c1, s0, Some(Arc::clone(&g1)));
@@ -342,10 +354,10 @@ mod tests {
         assert!(matches!(cache.get_l0(c2, s0), CachedMesh::Hit(Some(_))));
 
         // volume_tag 变化或版本递增后读取过期 L0 条目必须自动失效并回收其字节预算，不误复用。
-        let other_tag = L0GeometryStamp::new(0, 2);
+        let other_tag = L0GeometryStamp::new(0, NodeVolumeTag::FullVolume);
         assert!(matches!(cache.get_l0(c0, other_tag), CachedMesh::Miss));
         cache.insert_l0(c0, s0, Some(Arc::clone(&g0)));
-        let next_rev = L0GeometryStamp::new(1, 1);
+        let next_rev = L0GeometryStamp::new(1, NodeVolumeTag::SurfaceBand);
         let bytes_before = cache.total_bytes();
         assert!(matches!(cache.get_l0(c0, next_rev), CachedMesh::Miss));
         assert!(!cache.contains_l0(c0));
@@ -374,21 +386,31 @@ mod tests {
         let ga = dummy_packed(1).unwrap();
         let gb = dummy_packed(2).unwrap();
 
-        cache.insert(l1, spec_a, 0x40, Some(Arc::clone(&ga)));
-        cache.insert(l1, spec_b, 0x40, Some(Arc::clone(&gb)));
-        cache.insert(l1, spec_a, 0x80, Some(Arc::clone(&gb)));
+        cache.insert(
+            l1,
+            spec_a,
+            NodeVolumeTag::SurfaceBand,
+            Some(Arc::clone(&ga)),
+        );
+        cache.insert(
+            l1,
+            spec_b,
+            NodeVolumeTag::SurfaceBand,
+            Some(Arc::clone(&gb)),
+        );
+        cache.insert(l1, spec_a, NodeVolumeTag::FullVolume, Some(Arc::clone(&gb)));
         assert_eq!(cache.len(), 3);
         assert!(matches!(
-            cache.get(l1, TransitionSpec::NONE, 0x40),
+            cache.get(l1, TransitionSpec::NONE, NodeVolumeTag::SurfaceBand),
             CachedMesh::Miss
         ));
-        let CachedMesh::Hit(Some(ha)) = cache.get(l1, spec_a, 0x40) else {
+        let CachedMesh::Hit(Some(ha)) = cache.get(l1, spec_a, NodeVolumeTag::SurfaceBand) else {
             panic!("spec_a hit");
         };
-        let CachedMesh::Hit(Some(hb)) = cache.get(l1, spec_b, 0x40) else {
+        let CachedMesh::Hit(Some(hb)) = cache.get(l1, spec_b, NodeVolumeTag::SurfaceBand) else {
             panic!("spec_b hit");
         };
-        let CachedMesh::Hit(Some(hc)) = cache.get(l1, spec_a, 0x80) else {
+        let CachedMesh::Hit(Some(hc)) = cache.get(l1, spec_a, NodeVolumeTag::FullVolume) else {
             panic!("spec_a full_volume hit");
         };
         assert!(Arc::ptr_eq(&ha, &ga));

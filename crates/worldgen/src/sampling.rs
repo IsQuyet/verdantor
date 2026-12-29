@@ -4,7 +4,7 @@ use voxel::{
 };
 
 use super::{
-    COARSE_EDGE, COARSE_STEP, FIELD_EDGE, FIELD_EDGE2, FIELD_HALO, TerrainGenerator, WATER_ID,
+    COARSE_EDGE, COARSE_STEP, FIELD_EDGE, FIELD_EDGE2, LazyVolumeEval, TerrainGenerator, WATER_ID,
     WorldgenScratch, classify_material, encode_distance_f32,
     noise::{
         CAVE_MAX_REL_Y, CAVE_MIN_REL_Y, eval_cave_raw, eval_cave_raw_above_neg2,
@@ -12,6 +12,57 @@ use super::{
     },
     water_sample,
 };
+
+#[inline]
+fn active_box_bubble_cap(
+    wx: i128,
+    wy: i128,
+    wz: i128,
+    min_v: [i128; 3],
+    max_excl_v: [i128; 3],
+) -> f32 {
+    let dx = (wx - min_v[0]).min(max_excl_v[0] - 1 - wx);
+    let dy = (wy - min_v[1]).min(max_excl_v[1] - 1 - wy);
+    let dz = (wz - min_v[2]).min(max_excl_v[2] - 1 - wz);
+    dx.min(dy).min(dz) as f32 - 4.0
+}
+
+#[inline]
+fn simplify_lazy_for_box(
+    lazy: Option<LazyVolumeEval>,
+    box_min: [i128; 3],
+    box_max_incl: [i128; 3],
+) -> Option<LazyVolumeEval> {
+    let mut eval = lazy?;
+    if let Some((active_min, active_max_excl)) = eval.active_box_voxels {
+        let mut d_in_min = i128::MAX;
+        let mut d_in_max = i128::MAX;
+        for a in 0..3 {
+            let lo = box_min[a];
+            let hi = box_max_incl[a];
+            let amin = active_min[a];
+            let amax = active_max_excl[a] - 1;
+            if amax < amin {
+                eval.active_box_voxels = None;
+                return Some(eval);
+            }
+            let axis_min = (lo - amin).min(amax - hi);
+            let best_w = (amin + amax).div_euclid(2).clamp(lo, hi);
+            let axis_max = (best_w - amin).min(amax - best_w);
+            d_in_min = d_in_min.min(axis_min);
+            d_in_max = d_in_max.min(axis_max);
+        }
+        let b_min = d_in_min as f32 - 4.0;
+        let b_max = d_in_max as f32 - 4.0;
+        if b_min >= 2.0 {
+            return None;
+        }
+        if b_max <= -2.0 {
+            eval.active_box_voxels = None;
+        }
+    }
+    Some(eval)
+}
 
 #[derive(Clone, Copy)]
 struct HeightGridView<'a> {
@@ -111,7 +162,7 @@ pub struct ProceduralL0Sampler<'a> {
     cached_cols: [Option<(i128, i128, f32, f32)>; HEIGHT_COL_CACHE_SIZE],
     cave_grid: Option<CaveGridView<'a>>,
     cached_cave_cells: [Option<([i128; 3], [f32; 8])>; CAVE_CELL_CACHE_SIZE],
-    max_detail_depth_voxels: Option<f32>,
+    lazy_volume: Option<LazyVolumeEval>,
 }
 
 impl<'a> ProceduralL0Sampler<'a> {
@@ -155,11 +206,11 @@ impl<'a> ProceduralL0Sampler<'a> {
         Self::with_cave_cache(generator, scratch, scratch.cave_grid_meta)
     }
 
-    /// 配置可选的宏观表面细节深度限制（体素单位）：当 `Some(depth)` 且 `terrain_dist < -depth` 时跳过洞穴并返回保守实心岩。
+    /// 配置视觉惰性体积求值包络（与 `generate_chunk_with_lazy_volume` / `fill_lod_halo_with_lazy_volume` 逐位一致）。
     #[inline]
     #[must_use]
-    pub const fn with_surface_band(mut self, max_detail_depth_voxels: Option<f32>) -> Self {
-        self.max_detail_depth_voxels = max_detail_depth_voxels;
+    pub const fn with_lazy_volume(mut self, lazy: Option<LazyVolumeEval>) -> Self {
+        self.lazy_volume = lazy;
         self
     }
 
@@ -175,7 +226,7 @@ impl<'a> ProceduralL0Sampler<'a> {
             cached_cols: [None; HEIGHT_COL_CACHE_SIZE],
             cave_grid,
             cached_cave_cells: [None; CAVE_CELL_CACHE_SIZE],
-            max_detail_depth_voxels: None,
+            lazy_volume: None,
         }
     }
 
@@ -186,16 +237,21 @@ impl<'a> ProceduralL0Sampler<'a> {
         if rel_y >= self.generator.max_relief + 2.5 * self.generator.max_normalizer {
             return NaturalSample::AIR;
         }
-        if let Some(depth) = self.max_detail_depth_voxels
-            && rel_y < -self.generator.max_relief - depth.max(4.0) * self.generator.max_normalizer
-        {
-            return NaturalSample::from_density(0, self.generator.nz.rock);
-        }
-        let deep_below = self.max_detail_depth_voxels.is_none()
-            && rel_y <= -self.generator.max_relief - 4.0 * self.generator.max_normalizer;
+        let bubble_cap = self.lazy_volume.and_then(|lazy| {
+            lazy.active_box_voxels
+                .map(|(min_v, max_excl_v)| active_box_bubble_cap(wx, wy, wz, min_v, max_excl_v))
+        });
+        let rock_depth_voxels = match self.lazy_volume {
+            None => 4.0,
+            Some(lazy) => (lazy.surface_band_voxels + 2.0).max(4.0),
+        };
+        let deep_below =
+            rel_y <= -self.generator.max_relief - rock_depth_voxels * self.generator.max_normalizer;
         let in_cave_y =
             self.generator.config.caves && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y);
-        if deep_below && !in_cave_y {
+        if deep_below
+            && (!in_cave_y || (self.lazy_volume.is_some() && bubble_cap.is_none_or(|b| b <= -2.0)))
+        {
             return NaturalSample::from_density(0, self.generator.nz.rock);
         }
 
@@ -221,12 +277,6 @@ impl<'a> ProceduralL0Sampler<'a> {
             ((rel_y - rel_h) * inv_n, inv_n)
         };
 
-        if let Some(depth) = self.max_detail_depth_voxels
-            && terrain_dist < -depth
-        {
-            return NaturalSample::from_density(0, self.generator.nz.rock);
-        }
-
         if terrain_dist >= 2.0 {
             return NaturalSample::AIR;
         }
@@ -234,9 +284,24 @@ impl<'a> ProceduralL0Sampler<'a> {
         let mut dist = terrain_dist;
         if in_cave_y {
             let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
-            if terrain_dist < roof_cap {
+            let eff_roof_cap = match self.lazy_volume {
+                Some(lazy) => {
+                    let band_cap = if deep_below {
+                        -2.0
+                    } else {
+                        terrain_dist + lazy.surface_band_voxels
+                    };
+                    let lazy_cap = match bubble_cap {
+                        Some(b) => band_cap.max(b),
+                        None => band_cap,
+                    };
+                    roof_cap.min(lazy_cap)
+                }
+                None => roof_cap,
+            };
+            if terrain_dist < eff_roof_cap && eff_roof_cap > -2.0 {
                 let cave_dist = self.eval_cave_cached(wx, wy, wz);
-                dist = dist.max(cave_dist.min(roof_cap));
+                dist = dist.max(cave_dist.min(eff_roof_cap));
             }
         }
 
@@ -360,59 +425,73 @@ impl TerrainGenerator {
         self.generate_chunk_impl(coord, None, scratch)
     }
 
-    /// 复用工作缓冲生成限制宏观表面细节带深度（`max_detail_depth_voxels` 体素）的 32³ 视觉 Chunk；
-    /// 超出该深度的内部区域跳过洞穴求值并折叠为保守实心岩，与 `fill_lod_halo_surface_band_into` 严格一致。
+    /// 复用工作缓冲生成带视觉惰性体积包络（`LazyVolumeEval`）的 32³ 视觉 Chunk，
+    /// 与 `fill_lod_halo_with_lazy_volume` 及 `ProceduralL0Sampler::with_lazy_volume` 逐位一致。
     #[must_use]
-    pub fn generate_chunk_surface_band_with(
+    pub fn generate_chunk_with_lazy_volume(
         &self,
         coord: ChunkCoord,
-        max_detail_depth_voxels: f32,
+        lazy: LazyVolumeEval,
         scratch: &mut WorldgenScratch,
     ) -> ChunkData {
-        self.generate_chunk_impl(coord, Some(max_detail_depth_voxels), scratch)
+        self.generate_chunk_impl(coord, Some(lazy), scratch)
     }
 
     fn generate_chunk_impl(
         &self,
         coord: ChunkCoord,
-        max_detail_depth_voxels: Option<f32>,
+        lazy_volume: Option<LazyVolumeEval>,
         scratch: &mut WorldgenScratch,
     ) -> ChunkData {
         let Some([ox, oy, oz]) = coord.origin_voxel() else {
             return ChunkData::uniform(VoxelSample::AIR);
         };
-        if max_detail_depth_voxels.is_none()
+        let ox_i128 = i128::from(ox);
+        let oy_i128 = i128::from(oy);
+        let oz_i128 = i128::from(oz);
+        let span_m1 = i128::from(CHUNK_EDGE) - 1;
+        let eff_lazy = simplify_lazy_for_box(
+            lazy_volume,
+            [ox_i128, oy_i128, oz_i128],
+            [ox_i128 + span_m1, oy_i128 + span_m1, oz_i128 + span_m1],
+        );
+
+        if eff_lazy.is_none()
             && let Some(uniform) = self.coarse_uniform_chunk(oy)
         {
             return ChunkData::uniform(uniform);
         }
 
-        let oy_i128 = i128::from(oy);
         let base_i128 = i128::from(self.config.base_height);
         let sea_i128 = i128::from(self.config.sea_level);
-        let max_y_i128 = oy_i128 + i128::from(CHUNK_EDGE) - 1;
+        let max_y_i128 = oy_i128 + span_m1;
         let rel_min_y = (oy_i128 - base_i128) as f32 + 0.5;
         let rel_max_y = (max_y_i128 - base_i128) as f32 + 0.5;
 
-        if let Some(depth) = max_detail_depth_voxels {
-            if rel_min_y >= self.max_relief + 2.0 * self.max_normalizer {
-                if oy >= self.config.sea_level {
-                    return ChunkData::uniform(VoxelSample::AIR);
-                }
-                if oy_i128 + i128::from(CHUNK_EDGE) <= sea_i128 {
-                    return ChunkData::uniform(water_sample());
-                }
+        if rel_min_y >= self.max_relief + 2.5 * self.max_normalizer {
+            if oy >= self.config.sea_level {
+                return ChunkData::uniform(VoxelSample::AIR);
             }
-            if rel_max_y < -self.max_relief - depth.max(4.0) * self.max_normalizer {
-                return ChunkData::uniform(self.rock_sample());
+            if oy_i128 + i128::from(CHUNK_EDGE) <= sea_i128 {
+                return ChunkData::uniform(water_sample());
             }
+        }
+
+        let rock_depth_voxels = match eff_lazy {
+            None => 4.0,
+            Some(lazy) => (lazy.surface_band_voxels + 2.0).max(4.0),
+        };
+        if let Some(lazy) = eff_lazy
+            && lazy.active_box_voxels.is_none()
+            && rel_max_y <= -self.max_relief - rock_depth_voxels * self.max_normalizer
+        {
+            return ChunkData::uniform(self.rock_sample());
         }
 
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
-
-        let deep_below_surface = max_detail_depth_voxels.is_none()
-            && rel_max_y <= -self.max_relief - 4.0 * self.max_normalizer;
+        let deep_below_surface =
+            rel_max_y <= -self.max_relief - rock_depth_voxels * self.max_normalizer;
 
         let (min_rel_h, max_rel_h, max_norm) = if deep_below_surface {
             (-self.max_relief, self.max_relief, self.max_normalizer)
@@ -430,9 +509,11 @@ impl TerrainGenerator {
             }
         }
 
-        // 局部地表远高于当前块且不与洞穴带或表面细节带相交：O(1) 深岩快路径。
-        if let Some(depth) = max_detail_depth_voxels {
-            if rel_max_y < min_rel_h - depth.max(4.0) * max_norm {
+        // 局部地表远高于当前块且不与洞穴带或活动壳层/表面细节带相交：O(1) 深岩快路径。
+        if let Some(lazy) = eff_lazy {
+            if lazy.active_box_voxels.is_none()
+                && rel_max_y <= min_rel_h - rock_depth_voxels * self.max_normalizer
+            {
                 return ChunkData::uniform(self.rock_sample());
             }
         } else if !in_cave_band && (deep_below_surface || rel_max_y <= min_rel_h - 4.0 * max_norm) {
@@ -442,11 +523,11 @@ impl TerrainGenerator {
         let mut cave_active = false;
         if in_cave_band {
             let (c_min, c_max) = self.eval_cave_coarse(ox, oy, oz, scratch);
-            if deep_below_surface || rel_max_y <= min_rel_h - 4.0 * max_norm {
+            if deep_below_surface || rel_max_y <= min_rel_h - 4.0 * self.max_normalizer {
                 if c_max <= -2.2 {
                     return ChunkData::uniform(self.rock_sample());
                 }
-                if c_min >= 2.2 && max_detail_depth_voxels.is_none() {
+                if c_min >= 2.2 && eff_lazy.is_none() {
                     return ChunkData::uniform(VoxelSample::AIR);
                 }
             }
@@ -459,13 +540,29 @@ impl TerrainGenerator {
         if deep_below_surface {
             return ChunkData::from_fn(|index| {
                 let [lx, ly, lz] = index.coords();
+                let wx = ox_i128 + i128::from(lx);
                 let wy = oy + i64::from(ly);
+                let wz = oz_i128 + i128::from(lz);
                 let rel_y = (i128::from(wy) - base_i128) as f32 + 0.5;
-                let dist = if (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y) {
-                    let cave_dist =
-                        sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
+                let dist = if cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y) {
                     let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
-                    (-4.0_f32).max(cave_dist.min(roof_cap))
+                    let eff_roof_cap = match eff_lazy {
+                        Some(lazy) => {
+                            let bubble_cap =
+                                lazy.active_box_voxels.map_or(-2.0, |(min_v, max_v)| {
+                                    active_box_bubble_cap(wx, i128::from(wy), wz, min_v, max_v)
+                                });
+                            roof_cap.min((-2.0_f32).max(bubble_cap))
+                        }
+                        None => roof_cap,
+                    };
+                    if eff_roof_cap > -2.0 {
+                        let cave_dist =
+                            sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
+                        (-4.0_f32).max(cave_dist.min(eff_roof_cap))
+                    } else {
+                        -4.0
+                    }
                 } else {
                     -4.0
                 };
@@ -477,29 +574,39 @@ impl TerrainGenerator {
         }
 
         let nz = self.nz;
-        let rock_sample_val = self.rock_sample();
         ChunkData::from_fn(|index| {
             let [lx, ly, lz] = index.coords();
             let col = usize::from(lx) + CHUNK_EDGE_USIZE * usize::from(lz);
             let rel_h = scratch.heights[col];
             let inv_norm = scratch.inv_normals[col];
+            let wx = ox_i128 + i128::from(lx);
             let wy = oy + i64::from(ly);
             let wy_i128 = i128::from(wy);
+            let wz = oz_i128 + i128::from(lz);
             let rel_y = (wy_i128 - base_i128) as f32 + 0.5;
             let terrain_dist = (rel_y - rel_h) * inv_norm;
-
-            if let Some(depth) = max_detail_depth_voxels
-                && terrain_dist < -depth
-            {
-                return rock_sample_val;
-            }
 
             let mut dist = terrain_dist;
             if cave_active && (CAVE_MIN_REL_Y..=CAVE_MAX_REL_Y).contains(&rel_y) {
                 let roof_cap = (CAVE_MAX_REL_Y - rel_y).min(rel_y - CAVE_MIN_REL_Y);
-                let cave_dist =
-                    sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
-                dist = dist.max(cave_dist.min(roof_cap));
+                let eff_roof_cap = match eff_lazy {
+                    Some(lazy) => {
+                        let band_cap = terrain_dist + lazy.surface_band_voxels;
+                        let lazy_cap = match lazy.active_box_voxels {
+                            Some((min_v, max_v)) => {
+                                band_cap.max(active_box_bubble_cap(wx, wy_i128, wz, min_v, max_v))
+                            }
+                            None => band_cap,
+                        };
+                        roof_cap.min(lazy_cap)
+                    }
+                    None => roof_cap,
+                };
+                if terrain_dist < eff_roof_cap && eff_roof_cap > -2.0 {
+                    let cave_dist =
+                        sample_coarse_trilinear(&scratch.cave_coarse, COARSE_EDGE, lx, ly, lz);
+                    dist = dist.max(cave_dist.min(eff_roof_cap));
+                }
             }
 
             let density = encode_distance_f32(dist);
@@ -538,10 +645,9 @@ impl TerrainGenerator {
         fill_uniform: bool,
         has_transitions: bool,
     ) -> (LodHaloFill, Option<CaveGridMeta>) {
-        self.fill_lod_halo_with_options(
+        self.fill_lod_halo_with_lazy_volume(
             lod,
             None,
-            0,
             scratch,
             densities,
             materials,
@@ -550,42 +656,17 @@ impl TerrainGenerator {
         )
     }
 
-    /// 填充限制宏观表面细节带深度与未求值邻块封口掩码的 `36³` 共享有效 L0 符号边带。
+    /// 带可选统一连续视觉惰性体积包络（`LazyVolumeEval`）的 `36³` 边带填充入口。
     ///
-    /// - `max_detail_depth_voxels`：距宏观表面有符号距离 `< -max_detail_depth_voxels` 的深处体素跳过洞穴求值，写入保守实心岩；
-    /// - `unevaluated_face_mask`：6 bit 掩码（`NegX=0, PosX=1, NegY=2, PosY=3, NegZ=4, PosZ=5`），将对应外侧 2 层 Halo 钳制为保守实心岩。
-    pub fn fill_lod_halo_surface_band_into(
-        &self,
-        lod: LodCoord,
-        max_detail_depth_voxels: f32,
-        unevaluated_face_mask: u8,
-        scratch: &mut WorldgenScratch,
-        densities: &mut [u8],
-        materials: &mut [NaturalId],
-    ) -> LodHaloFill {
-        self.fill_lod_halo_with_options(
-            lod,
-            Some(max_detail_depth_voxels),
-            unevaluated_face_mask,
-            scratch,
-            densities,
-            materials,
-            true,
-            true,
-        )
-        .0
-    }
-
-    /// 带可选表面细节深度限制与未求值邻块外侧 Halo 钳制的统一 `36³` 边带填充入口。
+    /// 保证全 6 个方向、全部粗边二分点与 `1:2` Transvoxel 过渡面板条共享同一处处连续的标量场。
     #[expect(
         clippy::too_many_arguments,
-        reason = "统一覆盖全量/表面带/掩码/预填/过渡余量选项，避免重复实现 36³ 边带逻辑"
+        reason = "统一覆盖全量与惰性体积包络及预填/过渡余量选项，避免重复实现 36³ 边带逻辑"
     )]
-    pub fn fill_lod_halo_with_options(
+    pub fn fill_lod_halo_with_lazy_volume(
         &self,
         lod: LodCoord,
-        max_detail_depth_voxels: Option<f32>,
-        unevaluated_face_mask: u8,
+        lazy_volume: Option<LazyVolumeEval>,
         scratch: &mut WorldgenScratch,
         densities: &mut [u8],
         materials: &mut [NaturalId],
@@ -605,18 +686,7 @@ impl TerrainGenerator {
             }
             (LodHaloFill::EmptyNoBuffers, None)
         };
-        let fill_air_early = |dens: &mut [u8], mats: &mut [NaturalId], underground: bool| {
-            if unevaluated_face_mask != 0 {
-                dens[..vol].fill(u8::MAX);
-                mats[..vol].fill(NaturalId(0));
-                apply_unevaluated_face_mask(dens, mats, unevaluated_face_mask, mat_rock);
-                let fill = if underground {
-                    LodHaloFill::EnclosedUnderground
-                } else {
-                    LodHaloFill::SunlitSurface
-                };
-                return (fill, None);
-            }
+        let fill_air_early = |dens: &mut [u8], mats: &mut [NaturalId]| {
             if fill_uniform {
                 dens[..vol].fill(u8::MAX);
                 mats[..vol].fill(NaturalId(0));
@@ -627,42 +697,57 @@ impl TerrainGenerator {
         scratch.height_grid_meta = None;
         scratch.cave_grid_meta = None;
         let Some([ox, oy, oz]) = lod.origin_voxel() else {
-            return fill_air_early(densities, materials, false);
+            return fill_air_early(densities, materials);
         };
         let step = i128::from(lod.step());
         let half_voxel = 0.5_f32;
         let halo_ox = i128::from(ox) - 2 * step;
         let halo_oy = i128::from(oy) - 2 * step;
         let halo_oz = i128::from(oz) - 2 * step;
+        let max_span_off = (FIELD_EDGE as i128 - 1) * step;
+        let eff_lazy = simplify_lazy_for_box(
+            lazy_volume,
+            [halo_ox, halo_oy, halo_oz],
+            [
+                halo_ox + max_span_off,
+                halo_oy + max_span_off,
+                halo_oz + max_span_off,
+            ],
+        );
 
         let base_i = i128::from(self.config.base_height);
         let sea_i = i128::from(self.config.sea_level);
         let min_y_i = halo_oy;
-        let max_y_i = halo_oy + (FIELD_EDGE as i128 - 1) * step;
+        let max_y_i = halo_oy + max_span_off;
         let rel_min_y = (min_y_i - base_i) as f32 + half_voxel;
         let rel_max_y = (max_y_i - base_i) as f32 + half_voxel;
         let in_cave_band =
             self.config.caves && rel_max_y >= CAVE_MIN_REL_Y && rel_min_y <= CAVE_MAX_REL_Y;
 
-        let rock_margin = 4.0 * self.max_normalizer;
+        let rock_depth_voxels = match eff_lazy {
+            None => 4.0,
+            Some(lazy) => (lazy.surface_band_voxels + 2.0).max(4.0),
+        };
+        let rock_margin = rock_depth_voxels * self.max_normalizer;
         let air_margin = 2.5 * self.max_normalizer;
 
         // 1. 解析全局高度早退：全部采用相对 base_height 的 i128 差值，消除大绝对高度下 f32 舍入失真。
         if rel_min_y >= self.max_relief + air_margin {
-            return fill_air_early(densities, materials, false);
+            return fill_air_early(densities, materials);
         }
-        if let Some(depth) = max_detail_depth_voxels
-            && rel_max_y < -self.max_relief - depth.max(4.0) * self.max_normalizer
+        if let Some(lazy) = eff_lazy
+            && lazy.active_box_voxels.is_none()
+            && rel_max_y <= -self.max_relief - rock_margin
         {
             return fill_solid_early(densities, materials);
         }
-        let deep_below_surface =
-            max_detail_depth_voxels.is_none() && rel_max_y <= -self.max_relief - rock_margin;
+        let deep_below_surface = rel_max_y <= -self.max_relief - rock_margin;
         if !in_cave_band && deep_below_surface {
             return fill_solid_early(densities, materials);
         }
 
-        // 2. 局部 36×36 高度柱早退：若激活 1:2 过渡面，额外计入半步长最大斜率余量以防漏检细面中间点。
+        // 2. 局部 36×36 高度柱早退：统一采用解析全局斜率上界 `self.max_normalizer`，
+        //    确保局部网格外推（含 1:2 过渡面半步余量）绝对保守不漏检。
         let sub_margin = if has_transitions && lod.level > 0 {
             let max_slope = (self.max_normalizer * self.max_normalizer - 1.0)
                 .max(0.0)
@@ -674,24 +759,26 @@ impl TerrainGenerator {
         let (min_rel_h, max_rel_h, max_norm) = if deep_below_surface {
             (-self.max_relief, self.max_relief, self.max_normalizer)
         } else {
-            let (min_rel_h, max_rel_h, max_norm) = self
+            let (min_rel_h, max_rel_h, _) = self
                 .eval_height_columns_grid(halo_ox, halo_oz, step, half_voxel, FIELD_EDGE, scratch);
             scratch.height_grid_meta = Some(super::HeightGridMeta {
                 halo_ox,
                 halo_oz,
                 shift: lod.level,
             });
-            if rel_min_y >= max_rel_h + 2.5 * max_norm + sub_margin {
-                return fill_air_early(densities, materials, false);
+            if rel_min_y >= max_rel_h + air_margin + sub_margin {
+                return fill_air_early(densities, materials);
             }
-            if let Some(depth) = max_detail_depth_voxels {
-                if rel_max_y < min_rel_h - depth.max(4.0) * max_norm - sub_margin {
+            if let Some(lazy) = eff_lazy {
+                if lazy.active_box_voxels.is_none()
+                    && rel_max_y <= min_rel_h - rock_margin - sub_margin
+                {
                     return fill_solid_early(densities, materials);
                 }
-            } else if !in_cave_band && rel_max_y <= min_rel_h - 4.0 * max_norm - sub_margin {
+            } else if !in_cave_band && rel_max_y <= min_rel_h - rock_margin - sub_margin {
                 return fill_solid_early(densities, materials);
             }
-            (min_rel_h, max_rel_h, max_norm)
+            (min_rel_h, max_rel_h, self.max_normalizer)
         };
 
         // 3. 洞穴网格预处理：
@@ -711,8 +798,8 @@ impl TerrainGenerator {
             if eff_y_lo <= eff_y_hi && cave_below_air {
                 if step < COARSE_STEP as i128 {
                     let gs = COARSE_STEP as i128;
-                    let max_x_i = halo_ox + (FIELD_EDGE as i128 - 1) * step;
-                    let max_z_i = halo_oz + (FIELD_EDGE as i128 - 1) * step;
+                    let max_x_i = halo_ox + max_span_off;
+                    let max_z_i = halo_oz + max_span_off;
                     let cx0 = halo_ox.div_euclid(gs) * gs;
                     let cx1 = max_x_i.div_euclid(gs) * gs + gs;
                     let cy0 = eff_y_lo.div_euclid(gs) * gs;
@@ -742,12 +829,14 @@ impl TerrainGenerator {
                             }
                         }
                     }
-                    if deep_below_surface || rel_max_y <= min_rel_h - rock_margin - sub_margin {
+                    if deep_below_surface
+                        || rel_max_y <= min_rel_h - 4.0 * self.max_normalizer - sub_margin
+                    {
                         if c_max <= -2.2 {
                             return fill_solid_early(densities, materials);
                         }
-                        if c_min >= 2.2 && max_detail_depth_voxels.is_none() {
-                            return fill_air_early(densities, materials, true);
+                        if c_min >= 2.2 && eff_lazy.is_none() {
+                            return fill_air_early(densities, materials);
                         }
                     }
                     cave_active = c_max > -2.2;
@@ -806,6 +895,22 @@ impl TerrainGenerator {
                     let roof_cap = roof_caps[fy];
                     for fx in 0..FIELD_EDGE {
                         let wx = halo_ox + fx as i128 * step;
+                        let eff_roof_cap = match eff_lazy {
+                            Some(lazy) => {
+                                let bubble_cap =
+                                    lazy.active_box_voxels.map_or(-2.0, |(min_v, max_v)| {
+                                        active_box_bubble_cap(wx, wy, wz, min_v, max_v)
+                                    });
+                                roof_cap.min((-2.0_f32).max(bubble_cap))
+                            }
+                            None => roof_cap,
+                        };
+                        if eff_roof_cap <= -2.0 {
+                            and_acc = 0;
+                            densities[row + fx] = 0;
+                            materials[row + fx] = mat_rock;
+                            continue;
+                        }
                         let cave_opt = if let Some(meta) = cave_meta {
                             let val = sample_l0_cave_grid(
                                 &scratch.cave_l0_grid,
@@ -823,7 +928,7 @@ impl TerrainGenerator {
                             eval_cave_raw_above_neg2(seed, wx, wy, wz).filter(|&v| v > -2.0)
                         };
                         if let Some(cave_dist) = cave_opt {
-                            let dist = cave_dist.min(roof_cap);
+                            let dist = cave_dist.min(eff_roof_cap);
                             let density = encode_distance_f32(dist);
                             or_acc |= density;
                             and_acc &= density;
@@ -844,6 +949,11 @@ impl TerrainGenerator {
         } else {
             let rel_y0 = rel_ys[0];
             let inv_step = 1.0_f32 / (step as f32);
+            let pure_band_depth = eff_lazy.and_then(|lazy| {
+                lazy.active_box_voxels
+                    .is_none()
+                    .then_some(lazy.surface_band_voxels)
+            });
             for fz in 0..FIELD_EDGE {
                 let wz = halo_oz + fz as i128 * step;
                 let z_off = fz * FIELD_EDGE2;
@@ -854,16 +964,18 @@ impl TerrainGenerator {
                     let h = h_row[fx];
                     let inv_n = n_row[fx];
 
-                    let fy_band_rock_end = if let Some(depth) = max_detail_depth_voxels {
-                        let band_rel_y = h - depth / inv_n;
+                    // 纯 SurfaceBand 模式：terrain_dist <= -(band + 2.0) 且 terrain_dist <= -2.0 必为饱和实心岩。
+                    let fy_band_rock_end = if let Some(band) = pure_band_depth {
+                        let cutoff = -(band + 2.0).max(2.0);
+                        let band_rel_y = h + cutoff / inv_n;
                         let mut end = ((band_rel_y - rel_y0) * inv_step)
                             .ceil()
                             .clamp(0.0, FIELD_EDGE as f32)
                             as usize;
-                        while end > 0 && (rel_ys[end - 1] - h) * inv_n >= -depth {
+                        while end > 0 && (rel_ys[end - 1] - h) * inv_n > cutoff {
                             end -= 1;
                         }
-                        while end < FIELD_EDGE && (rel_ys[end] - h) * inv_n < -depth {
+                        while end < FIELD_EDGE && (rel_ys[end] - h) * inv_n <= cutoff {
                             end += 1;
                         }
                         end
@@ -882,7 +994,7 @@ impl TerrainGenerator {
 
                     // 按 (x, z) 列精确切分：
                     // - [fy_band_rock_end, fy_rock_end)：terrain_dist <= -3.5（洞穴带外批量填岩石，洞穴带内跳过地形与材质分类）
-                    // - [fy_rock_end, fy_air_start)：表面与水陆过渡带精确逐点求值（且 terrain_dist >= roof_cap 跳过洞穴）
+                    // - [fy_rock_end, fy_air_start)：表面与水陆过渡带精确逐点求值（且 terrain_dist >= eff_roof_cap 跳过洞穴）
                     // - [fy_air_start, FIELD_EDGE)：terrain_dist >= 2.0 纯天/纯水均匀空气场，直接批量写入 255 / 0
                     let air_rel_y = h + 2.0 / inv_n;
                     let mut fy_air_start = ((air_rel_y - rel_y0) * inv_step)
@@ -924,6 +1036,25 @@ impl TerrainGenerator {
                             let idx = z_off + fy * FIELD_EDGE + fx;
                             let wy = wys[fy];
                             let roof_cap = roof_caps[fy];
+                            let eff_roof_cap = match eff_lazy {
+                                Some(lazy) => {
+                                    let terrain_dist = (rel_ys[fy] - h) * inv_n;
+                                    let band_cap = terrain_dist + lazy.surface_band_voxels;
+                                    let lazy_cap = match lazy.active_box_voxels {
+                                        Some((min_v, max_v)) => band_cap
+                                            .max(active_box_bubble_cap(wx, wy, wz, min_v, max_v)),
+                                        None => band_cap,
+                                    };
+                                    roof_cap.min(lazy_cap)
+                                }
+                                None => roof_cap,
+                            };
+                            if eff_roof_cap <= -2.0 {
+                                and_acc = 0;
+                                densities[idx] = 0;
+                                materials[idx] = mat_rock;
+                                continue;
+                            }
                             let cave_opt = if let Some(meta) = cave_meta {
                                 let val = sample_l0_cave_grid(
                                     &scratch.cave_l0_grid,
@@ -941,7 +1072,7 @@ impl TerrainGenerator {
                                 eval_cave_raw_above_neg2(seed, wx, wy, wz).filter(|&v| v > -2.0)
                             };
                             if let Some(cave_dist) = cave_opt {
-                                let dist = cave_dist.min(roof_cap);
+                                let dist = cave_dist.min(eff_roof_cap);
                                 let density = encode_distance_f32(dist);
                                 or_acc |= density;
                                 and_acc &= density;
@@ -982,7 +1113,20 @@ impl TerrainGenerator {
                         let in_cave_y = fy >= cave_fy_lo && fy < cave_fy_hi;
                         if in_cave_y {
                             let roof_cap = roof_caps[fy];
-                            if terrain_dist < roof_cap {
+                            let eff_roof_cap = match eff_lazy {
+                                Some(lazy) => {
+                                    let band_cap = terrain_dist + lazy.surface_band_voxels;
+                                    let lazy_cap = match lazy.active_box_voxels {
+                                        Some((min_v, max_v)) => band_cap.max(
+                                            active_box_bubble_cap(wx, wys[fy], wz, min_v, max_v),
+                                        ),
+                                        None => band_cap,
+                                    };
+                                    roof_cap.min(lazy_cap)
+                                }
+                                None => roof_cap,
+                            };
+                            if terrain_dist < eff_roof_cap && eff_roof_cap > -2.0 {
                                 let cave_dist = if let Some(meta) = cave_meta {
                                     sample_l0_cave_grid(
                                         &scratch.cave_l0_grid,
@@ -998,7 +1142,7 @@ impl TerrainGenerator {
                                 } else {
                                     eval_cave_raw(seed, wx, wys[fy], wz)
                                 };
-                                dist = dist.max(cave_dist.min(roof_cap));
+                                dist = dist.max(cave_dist.min(eff_roof_cap));
                             }
                         }
                         let density = encode_distance_f32(dist);
@@ -1033,22 +1177,12 @@ impl TerrainGenerator {
             }
         }
 
-        if unevaluated_face_mask != 0 {
-            apply_unevaluated_face_mask(densities, materials, unevaluated_face_mask, mat_rock);
-            or_acc = 0;
-            and_acc = u8::MAX;
-            for &d in &densities[..vol] {
-                or_acc |= d;
-                and_acc &= d;
-            }
-        }
-
         let has_inside = (and_acc & 0x80) == 0;
         let has_outside = (or_acc & 0x80) != 0;
         if !(has_inside && has_outside) {
             return (LodHaloFill::EmptyWithBuffers(!has_inside), cave_meta);
         }
-        let fill = if deep_below_surface || rel_max_y <= min_rel_h - rock_margin {
+        let fill = if deep_below_surface || rel_max_y <= min_rel_h - 4.0 * max_norm {
             LodHaloFill::EnclosedUnderground
         } else {
             LodHaloFill::SunlitSurface
@@ -1104,61 +1238,5 @@ impl TerrainGenerator {
             liquid,
             ..VoxelSample::AIR
         }
-    }
-}
-
-fn apply_unevaluated_face_mask(
-    densities: &mut [u8],
-    materials: &mut [NaturalId],
-    mask: u8,
-    mat_rock: NaturalId,
-) {
-    let hi_start = FIELD_EDGE - FIELD_HALO;
-    if (mask & (1 << 0)) != 0 {
-        for fz in 0..FIELD_EDGE {
-            let z_off = fz * FIELD_EDGE2;
-            for fy in 0..FIELD_EDGE {
-                let row = z_off + fy * FIELD_EDGE;
-                densities[row..row + FIELD_HALO].fill(0);
-                materials[row..row + FIELD_HALO].fill(mat_rock);
-            }
-        }
-    }
-    if (mask & (1 << 1)) != 0 {
-        for fz in 0..FIELD_EDGE {
-            let z_off = fz * FIELD_EDGE2;
-            for fy in 0..FIELD_EDGE {
-                let row = z_off + fy * FIELD_EDGE;
-                densities[row + hi_start..row + FIELD_EDGE].fill(0);
-                materials[row + hi_start..row + FIELD_EDGE].fill(mat_rock);
-            }
-        }
-    }
-    if (mask & (1 << 2)) != 0 {
-        for fz in 0..FIELD_EDGE {
-            let z_off = fz * FIELD_EDGE2;
-            let len = FIELD_HALO * FIELD_EDGE;
-            densities[z_off..z_off + len].fill(0);
-            materials[z_off..z_off + len].fill(mat_rock);
-        }
-    }
-    if (mask & (1 << 3)) != 0 {
-        for fz in 0..FIELD_EDGE {
-            let z_off = fz * FIELD_EDGE2 + hi_start * FIELD_EDGE;
-            let len = FIELD_HALO * FIELD_EDGE;
-            densities[z_off..z_off + len].fill(0);
-            materials[z_off..z_off + len].fill(mat_rock);
-        }
-    }
-    if (mask & (1 << 4)) != 0 {
-        let len = FIELD_HALO * FIELD_EDGE2;
-        densities[..len].fill(0);
-        materials[..len].fill(mat_rock);
-    }
-    if (mask & (1 << 5)) != 0 {
-        let start = hi_start * FIELD_EDGE2;
-        let end = FIELD_EDGE * FIELD_EDGE2;
-        densities[start..end].fill(0);
-        materials[start..end].fill(mat_rock);
     }
 }

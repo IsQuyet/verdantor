@@ -33,13 +33,13 @@ use world::{ColdChunkSource, VoxelWorld};
 use worldgen::{TerrainGenerator, WorldgenScratch};
 
 pub use self::scheduling::SchedulingFrustum;
+pub(crate) use self::volume_state::NodeVolumeTag;
 use self::{
     delivery::VisualDelivery,
     delivery_key::DeliveryKey,
     lighting_state::LightingScheduler,
-    residency::VisualResidency,
+    residency::{ChunkGenOrigin, VisualResidency},
     scheduling::ViewScheduler,
-    volume_state::{VISUAL_SURFACE_DETAIL_BAND_VOXELS, VisualVolumeMode},
 };
 use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate},
@@ -211,7 +211,7 @@ enum WorkerDone {
     Gen {
         coord: ChunkCoord,
         ticket: u64,
-        mode: VisualVolumeMode,
+        origin: ChunkGenOrigin,
         data: Arc<ChunkData>,
         summary: Option<ChunkLightSummary>,
     },
@@ -295,9 +295,13 @@ impl VisualStreamer {
     }
 
     #[inline]
-    pub(super) fn classify_macro_lod_node_cached(&self, node: LodCoord) -> RegionClass {
+    pub(super) fn classify_macro_lod_node_with_band_cached(
+        &self,
+        node: LodCoord,
+        band_voxels: f32,
+    ) -> RegionClass {
         self.scheduling
-            .classify_macro_lod_node(&self.generator, node)
+            .classify_macro_lod_node_with_band(&self.generator, node, band_voxels)
     }
 
     #[inline]
@@ -316,9 +320,10 @@ impl VisualStreamer {
     }
 
     #[inline]
-    pub(super) fn classify_macro_chunk_uniform_cached(
+    pub(super) fn classify_macro_chunk_uniform_with_band_cached(
         &self,
         coord: ChunkCoord,
+        band_voxels: f32,
     ) -> Option<voxel::VoxelSample> {
         let [_, oy, _] = coord.origin_voxel()?;
         if let Some(max_incl) = oy.checked_add(i64::from(voxel::CHUNK_EDGE) - 1)
@@ -326,7 +331,7 @@ impl VisualStreamer {
         {
             return Some(sample);
         }
-        let class = self.classify_macro_lod_node_cached(LodCoord::l0(coord));
+        let class = self.classify_macro_lod_node_with_band_cached(LodCoord::l0(coord), band_voxels);
         self.generator.uniform_sample_for_class(class)
     }
 
@@ -570,15 +575,15 @@ fn resolve_worker_threads(env_val: Option<&str>, available_cpus: usize) -> usize
         .unwrap_or_else(|| compute_thread_budget(available_cpus).visual_workers)
 }
 
-pub(in crate::visual_streamer) fn load_or_generate_chunk_with_mode(
+pub(in crate::visual_streamer) fn load_or_generate_chunk_with_tag(
     cold_source: Option<&dyn ColdChunkSource>,
     generator: &TerrainGenerator,
     coord: ChunkCoord,
-    mode: VisualVolumeMode,
-) -> Arc<ChunkData> {
+    tag: NodeVolumeTag,
+) -> (Arc<ChunkData>, ChunkGenOrigin) {
     if let Some(source) = cold_source {
         match source.load_chunk(coord) {
-            Ok(Some(chunk)) => return chunk,
+            Ok(Some(chunk)) => return (chunk, ChunkGenOrigin::Authoritative),
             Ok(None) => {}
             Err(err) => {
                 eprintln!(
@@ -587,14 +592,15 @@ pub(in crate::visual_streamer) fn load_or_generate_chunk_with_mode(
             }
         }
     }
-    let gen_with = |scratch: &mut WorldgenScratch| match mode {
-        VisualVolumeMode::FullVolume => generator.generate_chunk_with(coord, scratch),
-        VisualVolumeMode::SurfaceBand => generator.generate_chunk_surface_band_with(
-            coord,
-            VISUAL_SURFACE_DETAIL_BAND_VOXELS,
-            scratch,
-        ),
-        VisualVolumeMode::Unevaluated => ChunkData::uniform(generator.rock_sample()),
+    let gen_with = |scratch: &mut WorldgenScratch| match tag.lazy_eval(LodCoord::l0(coord)) {
+        Some(lazy) => generator.generate_chunk_with_lazy_volume(coord, lazy, scratch),
+        None => {
+            if tag.is_unevaluated() {
+                ChunkData::uniform(generator.rock_sample())
+            } else {
+                generator.generate_chunk_with(coord, scratch)
+            }
+        }
     };
     let data = GEN_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -603,7 +609,7 @@ pub(in crate::visual_streamer) fn load_or_generate_chunk_with_mode(
             gen_with(&mut WorldgenScratch::default())
         }
     });
-    Arc::new(data)
+    (Arc::new(data), ChunkGenOrigin::Procedural(tag))
 }
 
 #[inline]
