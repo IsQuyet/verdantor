@@ -222,13 +222,16 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
 }
 
 /// 沿几何法线外推 0.5m 后执行 2-tap 硬件三线性遮挡感知采样（与 8 角点防穿墙插值数学等价）。
+/// 越出 192m 环形光照体窗口时基于几何法线 `geom_n.y` 执行平滑半球天光衰减回退（底面/倒悬压暗至 0.20）。
 fn sample_voxel_light(local_pos: vec3<f32>, geom_n: vec3<f32>) -> vec4<f32> {
     let p_local = local_pos + geom_n * 0.5;
     let half_ext = terrain_uniform.light_vol_half_extents.xyz;
     let norm_d = abs(p_local - terrain_uniform.light_vol_center_local.xyz) / half_ext;
     let edge = max(norm_d.x, max(norm_d.y, norm_d.z));
+    let hemi_sky = mix(0.20, 1.0, smoothstep(-0.35, 0.55, geom_n.y));
+    let oob_light = vec4<f32>(0.0, 0.0, 0.0, hemi_sky);
     if edge >= 0.99 {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return oob_light;
     }
     let vol_size = half_ext * 2.0;
     let uvw = (p_local + terrain_uniform.light_vol_anchor_wrap.xyz) / vol_size;
@@ -236,7 +239,7 @@ fn sample_voxel_light(local_pos: vec3<f32>, geom_n: vec3<f32>) -> vec4<f32> {
     let valid_w = textureSampleLevel(light_valid_volume, light_sampler, uvw, 0.0).r;
     let sampled = select(vec4<f32>(0.0, 0.0, 0.0, 0.0), raw_light / valid_w, valid_w > 1e-4);
     let fade = smoothstep(0.88, 0.99, edge);
-    return mix(sampled, vec4<f32>(0.0, 0.0, 0.0, 1.0), fade);
+    return mix(sampled, oob_light, fade);
 }
 
 const MAT_FLAG_HAS_ALBEDO: u32 = 1u << 0u;
