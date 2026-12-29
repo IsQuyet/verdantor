@@ -21,7 +21,8 @@ pub use neighborhood::{
     FIELD_VOLUME, HALO,
 };
 pub use simplify::{
-    SimplifyScratch, SimplifyStats, simplify_coarse_surface, simplify_coarse_surface_with_scratch,
+    MIN_COARSE_ERROR_SCALE, SimplifyScratch, SimplifyStats, estimate_coarse_error_scale,
+    simplify_coarse_surface, simplify_coarse_surface_with_scratch,
 };
 pub use surface::{
     SurfaceGeometry, SurfaceScratch, SurfaceVertex, extract_surface, extract_surface_into,

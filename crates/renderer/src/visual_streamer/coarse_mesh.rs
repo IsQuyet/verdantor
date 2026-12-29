@@ -6,8 +6,8 @@ use std::{cell::RefCell, sync::Arc};
 
 use mesher::{
     BLOCK_EDGE, BLOCK_EDGE2, BLOCK_HALO, FIELD_EDGE, HALO, SimplifyScratch, SurfaceGeometry,
-    SurfaceScratch, TransitionFace, TransitionSpec, simplify_coarse_surface,
-    simplify_coarse_surface_with_scratch,
+    SurfaceScratch, TransitionFace, TransitionSpec, estimate_coarse_error_scale,
+    simplify_coarse_surface, simplify_coarse_surface_with_scratch,
 };
 use voxel::{
     BRICK_EDGE, BRICK_VOLUME, BRICKS_PER_AXIS, BlockId, BrickIndex, BrickView, ChunkCoord,
@@ -102,7 +102,8 @@ impl CoarseMeshJob {
         })
     }
 
-    /// 按可选叠加任务生成 LOD 网格；无叠加任务时直走纯程序化零开销快路径。
+    /// 按可选叠加任务生成 LOD 网格，并返回简化前基于真实 3D 表面估计的 `error_scale ∈ [0.35, 1.0]`。
+    /// 无叠加任务时直走纯程序化零开销快路径。
     pub(super) fn run_or_procedural(
         job: Option<Self>,
         generator: &TerrainGenerator,
@@ -111,12 +112,10 @@ impl CoarseMeshJob {
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
         out: &mut SurfaceGeometry,
-    ) {
+    ) -> f32 {
         match job {
             Some(job) => job.generate_into(generator, gen_scratch, surf_scratch, spec, out),
-            None => {
-                generate_lod_mesh_into(generator, coord, gen_scratch, surf_scratch, spec, out);
-            }
+            None => generate_lod_mesh_into(generator, coord, gen_scratch, surf_scratch, spec, out),
         }
     }
 
@@ -127,12 +126,12 @@ impl CoarseMeshJob {
         surf_scratch: &mut SurfaceScratch,
         spec: TransitionSpec,
         out: &mut SurfaceGeometry,
-    ) {
+    ) -> f32 {
         out.vertices.clear();
         out.indices.clear();
         out.enclosed_underground = false;
         let Some(lod_origin) = self.coord.origin_voxel() else {
-            return;
+            return 1.0;
         };
 
         let mut resolved = Vec::with_capacity(self.dirty_entries.len());
@@ -143,8 +142,14 @@ impl CoarseMeshJob {
             }
         }
         if resolved.is_empty() {
-            generate_lod_mesh_into(generator, self.coord, gen_scratch, surf_scratch, spec, out);
-            return;
+            return generate_lod_mesh_into(
+                generator,
+                self.coord,
+                gen_scratch,
+                surf_scratch,
+                spec,
+                out,
+            );
         }
         resolved.sort_unstable_by_key(|(c, _)| (c.x, c.y, c.z));
 
@@ -229,6 +234,7 @@ impl CoarseMeshJob {
                 origin_d >= NaturalSample::SURFACE,
             )
         };
+        let mut error_scale = 1.0_f32;
         if coarse_has_surface
             || (has_transitions
                 && surf_scratch.any_transition_slab_has_surface(spec.faces, coarse_side_is_air))
@@ -257,11 +263,14 @@ impl CoarseMeshJob {
                     out,
                 );
             }
+            error_scale = estimate_coarse_error_scale(out, self.coord.level);
             simplify_coarse_with_tls(out, self.coord.level, surf_scratch.regular_index_end());
         }
         if halo_has_blocks {
             surf_scratch.apply_block_halo_to_surface(center_has_blocks, halo_has_blocks, out);
+            error_scale = 1.0;
         }
+        error_scale
     }
 
     fn resolve_dirty_chunk(
@@ -298,7 +307,8 @@ pub(super) fn fill_lod_halo_full(
         .1
 }
 
-/// 生成纯程序化指定 LOD 区块的自然曲面网格（共享有效 L0 符号 + 异号粗边 1:2 二分定位）。
+/// 生成纯程序化指定 LOD 区块的自然曲面网格（共享有效 L0 符号 + 异号粗边 1:2 二分定位），
+/// 并返回简化前基于真实 3D 几何特征估计的 `error_scale ∈ [0.35, 1.0]`。
 pub(super) fn generate_lod_mesh_into(
     generator: &TerrainGenerator,
     lod: LodCoord,
@@ -306,12 +316,12 @@ pub(super) fn generate_lod_mesh_into(
     surf_scratch: &mut SurfaceScratch,
     spec: TransitionSpec,
     out: &mut SurfaceGeometry,
-) {
+) -> f32 {
     out.vertices.clear();
     out.indices.clear();
     out.enclosed_underground = false;
     let Some([ox, oy, oz]) = lod.origin_voxel() else {
-        return;
+        return 1.0;
     };
     let origin_l0 = [i128::from(ox), i128::from(oy), i128::from(oz)];
     let has_transitions = lod.level > 0 && spec.faces != 0;
@@ -385,7 +395,9 @@ pub(super) fn generate_lod_mesh_into(
         }
     }
 
+    let error_scale = estimate_coarse_error_scale(out, lod.level);
     simplify_coarse_with_tls(out, lod.level, surf_scratch.regular_index_end());
+    error_scale
 }
 
 #[inline]

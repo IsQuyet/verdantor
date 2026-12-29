@@ -351,6 +351,8 @@ pub struct PackedTerrainMesh {
     pub stats: VertexPackStats,
     /// 粗 LOD 地下封闭洞穴免太阳阴影标记（直接透传自 `SurfaceGeometry::enclosed_underground`，零顶点开销）。
     pub enclosed_underground: bool,
+    /// 粗 LOD 简化前几何误差缩放因子（`∈ [0.35, 1.0]`，L0 与默认情况恒为 `1.0`，随 `MeshLruCache` 复用）。
+    pub error_scale: f32,
 }
 
 impl PackedTerrainMesh {
@@ -565,6 +567,7 @@ pub fn pack_terrain_mesh(
         aabb,
         stats,
         enclosed_underground: geometry.enclosed_underground,
+        error_scale: 1.0,
     })
 }
 

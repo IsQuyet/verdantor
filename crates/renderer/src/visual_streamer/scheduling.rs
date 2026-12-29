@@ -14,8 +14,8 @@ use super::{
 };
 use crate::{
     lod_tree::{
-        FastHashMap, LodContentBounds, LodCutDiff, LodQuality, LodTree, LodViewParams,
-        RootGridBounds,
+        FastHashMap, LodContentBounds, LodCutDiff, LodQuality, LodSplitPolicy, LodTree,
+        LodViewParams, MIN_ADAPTIVE_ERROR_SCALE, RootGridBounds,
     },
     mesh_cache::{
         CachedMesh, DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, L0GeometryStamp,
@@ -500,6 +500,9 @@ impl PendingGenQueue {
     }
 }
 
+/// 粗节点自适应误差缩放缓存条目上限（防止极端长途漫游无界增长）。
+const COARSE_ERROR_SCALE_MAX_ENTRIES: usize = 32_768;
+
 /// 视图参数、后台异步队列与网格 LRU 缓存状态机（全部字段严格私有）。
 pub(super) struct ViewScheduler {
     view: Option<LodViewParams>,
@@ -508,6 +511,7 @@ pub(super) struct ViewScheduler {
     lod_quality: LodQuality,
     lod_tree: LodTree,
     node_class_cache: RefCell<NodeClassCache>,
+    coarse_error_scales: HashMap<LodCoord, f32>,
     hysteresis_l0: HashSet<ChunkCoord>,
     pending_gen: PendingGenQueue,
     in_flight_gen: HashMap<ChunkCoord, u64>,
@@ -533,6 +537,7 @@ impl ViewScheduler {
             lod_quality: LodQuality::default(),
             lod_tree: LodTree::default(),
             node_class_cache: RefCell::new(NodeClassCache::default()),
+            coarse_error_scales: HashMap::new(),
             hysteresis_l0: HashSet::new(),
             pending_gen: PendingGenQueue::default(),
             in_flight_gen: HashMap::new(),
@@ -555,6 +560,7 @@ impl ViewScheduler {
         self.frustum = None;
         self.lod_tree.clear();
         self.node_class_cache.borrow_mut().clear();
+        self.coarse_error_scales.clear();
         self.hysteresis_l0.clear();
         self.pending_gen.clear(self.focus_chunk);
         self.in_flight_gen.clear();
@@ -641,6 +647,48 @@ impl ViewScheduler {
             .classify_lod_node(generator, node)
     }
 
+    #[inline]
+    pub(super) fn coarse_error_scale(&self, lod: LodCoord) -> f32 {
+        self.coarse_error_scales.get(&lod).copied().unwrap_or(1.0)
+    }
+
+    pub(super) fn record_coarse_error_scale(&mut self, lod: LodCoord, scale: f32) {
+        if lod.level == 0 || !scale.is_finite() || scale >= 1.0 {
+            self.coarse_error_scales.remove(&lod);
+            return;
+        }
+        let clamped = scale.clamp(MIN_ADAPTIVE_ERROR_SCALE, 1.0);
+        if clamped >= 1.0 {
+            self.coarse_error_scales.remove(&lod);
+            return;
+        }
+        if self.coarse_error_scales.len() >= COARSE_ERROR_SCALE_MAX_ENTRIES
+            && !self.coarse_error_scales.contains_key(&lod)
+        {
+            if let Some(roots) = self.lod_tree.root_bounds() {
+                self.coarse_error_scales
+                    .retain(|&n, _| roots.overlaps_lod_with_l0_margin(n, 1));
+            }
+            if self.coarse_error_scales.len() >= COARSE_ERROR_SCALE_MAX_ENTRIES {
+                self.coarse_error_scales.clear();
+            }
+        }
+        self.coarse_error_scales.insert(lod, clamped);
+    }
+
+    pub(super) fn invalidate_coarse_error_scale_and_ancestors(&mut self, lod: LodCoord) {
+        let mut cur = lod;
+        loop {
+            if cur.level > 0 {
+                self.coarse_error_scales.remove(&cur);
+            }
+            if cur.level >= voxel::MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+    }
+
     pub(super) fn update_lod_tree(
         &mut self,
         view: LodViewParams,
@@ -648,15 +696,41 @@ impl ViewScheduler {
         generator: &TerrainGenerator,
         has_dirty: impl Fn(LodCoord) -> bool,
     ) -> LodCutDiff {
+        let prev_roots = self.lod_tree.root_bounds();
         let mut class_cache = self.node_class_cache.borrow_mut();
-        let diff = self.lod_tree.update(view, content, |node, _, _| {
-            if has_dirty(node) {
-                RegionClass::MaybeSurface
-            } else {
-                class_cache.classify_lod_node(generator, node)
+        let coarse_error_scales = &self.coarse_error_scales;
+        let diff = self.lod_tree.update_with_policy(
+            view,
+            content,
+            |node, _, _| {
+                if has_dirty(node) {
+                    RegionClass::MaybeSurface
+                } else {
+                    class_cache.classify_lod_node(generator, node)
+                }
+            },
+            LodSplitPolicy {
+                error_scale: |node: LodCoord| {
+                    if node.level == 0 {
+                        1.0
+                    } else {
+                        coarse_error_scales.get(&node).copied().unwrap_or(1.0)
+                    }
+                },
+                suppress_refine: |_: LodCoord| false,
+            },
+        );
+        let next_roots = self.lod_tree.root_bounds();
+        class_cache.sync_roots(next_roots);
+        if prev_roots != next_roots {
+            match next_roots {
+                None => self.coarse_error_scales.clear(),
+                Some(bounds) => {
+                    self.coarse_error_scales
+                        .retain(|&node, _| bounds.overlaps_lod_with_l0_margin(node, 1));
+                }
             }
-        });
-        class_cache.sync_roots(self.lod_tree.root_bounds());
+        }
         diff
     }
 

@@ -1194,3 +1194,80 @@ fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
         );
     }
 }
+
+#[test]
+fn coarse_error_scale_writes_back_relaxes_cut_and_invalidates_on_edit() {
+    let (generator, content, mut world) = setup_flat_world();
+    let brick = core_brick(&content);
+    let mut streamer = VisualStreamer::new(
+        generator,
+        Arc::clone(&content),
+        VisualStreamerConfig {
+            max_lod: 2,
+            ..Default::default()
+        },
+    );
+
+    let target_l1 = LodCoord::new(1, ChunkCoord::new(4, 0, 0)); // x ∈ [128, 160) m
+    let far_view = LodViewParams {
+        camera_pos: [-150.0, 15.5, 8.0],
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 6,
+    };
+    streamer.update_view(&world, far_view);
+    assert!(
+        streamer.is_desired(target_l1),
+        "远距冷启动时 target_l1 应作为 L1 叶子构网"
+    );
+
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+
+    let recorded_scale = streamer.scheduling.coarse_error_scale(target_l1);
+    assert!(
+        recorded_scale < 0.5,
+        "平坦地形粗节点构网后应回写低 error_scale，实测 {recorded_scale}"
+    );
+
+    // 推进到 120m（>= 64m 保护圈）：默认 1.0 会裂开，但放宽后的 ~0.35 保持 L1 不无谓细化。
+    let mid_view = LodViewParams {
+        camera_pos: [8.0, 15.5, 8.0],
+        ..far_view
+    };
+    streamer.update_view(&world, mid_view);
+    assert!(
+        streamer.is_desired(target_l1),
+        "已记录低 error_scale 的平坦 L1 在 120m 处应保持放宽"
+    );
+
+    // 在该粗节点区域放置硬方块编辑：coarse_error_scales 自动清零并立即恢复 1.0 全精度细分。
+    let report = world
+        .edit_block([260, 16, 16], brick)
+        .expect("place block inside target_l1");
+    assert!(report.affected_lods.contains(&target_l1));
+    let _ = streamer.notify_world_edits(&world, &report);
+
+    assert_eq!(
+        streamer.scheduling.coarse_error_scale(target_l1),
+        1.0,
+        "编辑受影响粗节点后 coarse_error_scales 必须立即清零恢复默认 1.0"
+    );
+    assert!(
+        streamer.scheduling.lod_tree().is_split(target_l1),
+        "恢复 1.0 精度后 120m 处的 target_l1 必须当帧细分"
+    );
+
+    // 退回远距使 target_l1 重新以带硬方块的粗节点构网，其 error_scale 必须保持 1.0 保护建筑。
+    streamer.update_view(&world, far_view);
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+    assert_eq!(
+        streamer.scheduling.coarse_error_scale(target_l1),
+        1.0,
+        "含硬方块编辑的粗节点重构网后必须保持 1.0 保护"
+    );
+    streamer.shutdown();
+}

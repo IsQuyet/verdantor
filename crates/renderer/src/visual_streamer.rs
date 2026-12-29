@@ -222,6 +222,7 @@ enum WorkerDone {
         ticket: u64,
         key: DeliveryKey,
         mesh: Option<Arc<PackedTerrainMesh>>,
+        error_scale: f32,
     },
 }
 
@@ -629,16 +630,26 @@ fn with_surface_scratch<R>(f: impl FnOnce(&mut SurfaceScratch, &mut SurfaceGeome
 }
 
 fn pack_surface_with_tls(geometry: &SurfaceGeometry) -> Option<Arc<PackedTerrainMesh>> {
+    pack_surface_with_tls_scaled(geometry, 1.0)
+}
+
+fn pack_surface_with_tls_scaled(
+    geometry: &SurfaceGeometry,
+    error_scale: f32,
+) -> Option<Arc<PackedTerrainMesh>> {
     if geometry.is_empty() || geometry.vertices.is_empty() {
         return None;
     }
     PACK_SCRATCH.with(|cell| {
-        let packed = if let Ok(mut scratch) = cell.try_borrow_mut() {
+        let mut packed = if let Ok(mut scratch) = cell.try_borrow_mut() {
             pack_terrain_mesh(geometry, &mut scratch)
         } else {
             let mut fallback = MeshPackScratch::default();
             pack_terrain_mesh(geometry, &mut fallback)
         };
+        if let Some(ref mut mesh) = packed {
+            mesh.error_scale = error_scale;
+        }
         packed.map(Arc::new)
     })
 }

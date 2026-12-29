@@ -9,6 +9,18 @@ use voxel::{
 
 pub const DEFAULT_FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_4;
 pub const DEFAULT_SSE_VIEWPORT_HEIGHT_PX: f32 = 720.0;
+/// 相机近身 360° 全精度保护圈半径（米）：距离小于该值的节点强制 `error_scale = 1.0` 且不抑制细分。
+pub const ADAPTIVE_LOD_NEAR_PROTECT_M: f32 = 64.0;
+/// 自适应误差缩放下限（与 `mesher::MIN_COARSE_ERROR_SCALE` 保持同一权威常量）。
+pub const MIN_ADAPTIVE_ERROR_SCALE: f32 = mesher::MIN_COARSE_ERROR_SCALE;
+
+/// [`LodTree::update_with_policy`] 使用的自适应 LOD 细分策略回调集合。
+pub struct LodSplitPolicy<E, S> {
+    /// 返回粗节点的几何误差缩放因子（钳制至 `[MIN_ADAPTIVE_ERROR_SCALE, 1.0]`，`1.0` 为全精度）。
+    pub error_scale: E,
+    /// 返回 `true` 时在近身保护圈外抑制该节点继续细分。
+    pub suppress_refine: S,
+}
 
 /// 驱动 `LodTree` 3D 对称根范围的每轴可选内容边界（零硬编码海拔带与轴向特权）。
 ///
@@ -333,11 +345,12 @@ pub(crate) type FastHashSet<T> =
 pub(crate) type FastHashMap<K, V> =
     std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 
-struct EvalContext<F> {
+struct EvalContext<F, E, S> {
     camera_pos: [f32; 3],
     focal_px: f32,
     tau_split: f32,
     classify: F,
+    policy: LodSplitPolicy<E, S>,
 }
 
 /// `LodTree::update` 产出的精确增量叶子变化集。
@@ -420,6 +433,32 @@ impl LodTree {
         content: LodContentBounds,
         classify: impl FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
     ) -> LodCutDiff {
+        self.update_with_policy(
+            view,
+            content,
+            classify,
+            LodSplitPolicy {
+                error_scale: |_| 1.0,
+                suppress_refine: |_| false,
+            },
+        )
+    }
+
+    /// 带自适应误差缩放与细分抑制策略的八叉树 SSE Cut 更新入口。
+    ///
+    /// 近身 `64m` 保护圈内强制全精度且不抑制细分；`error_scale` 与 `suppress_refine`
+    /// 绝不参与 `is_clean_uniform` 与 2:1 平衡裁定，确保水密 Transvoxel 严格守恒。
+    pub fn update_with_policy<E, S>(
+        &mut self,
+        view: LodViewParams,
+        content: LodContentBounds,
+        classify: impl FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
+        policy: LodSplitPolicy<E, S>,
+    ) -> LodCutDiff
+    where
+        E: FnMut(LodCoord) -> f32,
+        S: FnMut(LodCoord) -> bool,
+    {
         let max_lod = view.max_lod.min(MAX_LOD_LEVEL);
 
         let bounds = compute_root_bounds(view, max_lod, content);
@@ -457,6 +496,7 @@ impl LodTree {
             focal_px,
             tau_split: view.quality.tau_split_px(),
             classify,
+            policy,
         };
 
         let mut prev_balance = std::mem::take(&mut self.balance_forced);
@@ -610,10 +650,14 @@ impl LodTree {
         diff
     }
 
-    fn update_existing_node<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+    fn update_existing_node<
+        F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
+        E: FnMut(LodCoord) -> f32,
+        S: FnMut(LodCoord) -> bool,
+    >(
         &mut self,
         node: LodCoord,
-        ctx: &mut EvalContext<F>,
+        ctx: &mut EvalContext<F, E, S>,
         prev_balance: &mut FastHashSet<LodCoord>,
         diff: &mut DiffAccumulator,
     ) {
@@ -665,10 +709,14 @@ impl LodTree {
         }
     }
 
-    fn reconcile_2_to_1_balance<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+    fn reconcile_2_to_1_balance<
+        F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
+        E: FnMut(LodCoord) -> f32,
+        S: FnMut(LodCoord) -> bool,
+    >(
         &mut self,
         max_lod: u8,
-        ctx: &mut EvalContext<F>,
+        ctx: &mut EvalContext<F, E, S>,
         prev_balance: &mut FastHashSet<LodCoord>,
         mut diff: Option<&mut DiffAccumulator>,
     ) {
@@ -903,10 +951,14 @@ impl LodTree {
         false
     }
 
-    fn insert_fresh_node<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+    fn insert_fresh_node<
+        F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
+        E: FnMut(LodCoord) -> f32,
+        S: FnMut(LodCoord) -> bool,
+    >(
         &mut self,
         node: LodCoord,
-        ctx: &mut EvalContext<F>,
+        ctx: &mut EvalContext<F, E, S>,
         mut diff: Option<&mut DiffAccumulator>,
     ) {
         if node.level == 0 {
@@ -1126,24 +1178,43 @@ fn node_bounds_m(node: LodCoord) -> ([f32; 3], [f32; 3]) {
 }
 
 #[inline]
-fn is_clean_uniform<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+fn is_clean_uniform<
+    F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
+    E: FnMut(LodCoord) -> f32,
+    S: FnMut(LodCoord) -> bool,
+>(
     node: LodCoord,
-    ctx: &mut EvalContext<F>,
+    ctx: &mut EvalContext<F, E, S>,
 ) -> bool {
     let (min, max) = node_bounds_m(node);
     !(ctx.classify)(node, min, max).may_have_surface()
 }
 
 #[inline]
-fn node_should_split<F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass>(
+fn node_should_split<
+    F: FnMut(LodCoord, [f32; 3], [f32; 3]) -> RegionClass,
+    E: FnMut(LodCoord) -> f32,
+    S: FnMut(LodCoord) -> bool,
+>(
     node: LodCoord,
-    ctx: &mut EvalContext<F>,
+    ctx: &mut EvalContext<F, E, S>,
 ) -> bool {
     let (min, max) = node_bounds_m(node);
     let d_min = distance_point_to_aabb(ctx.camera_pos, min, max).max(0.5);
     let step_m = VOXEL_SIZE_METERS * (1_u32 << node.level) as f32;
     let sse_px = step_m * ctx.focal_px / d_min;
-    sse_px > ctx.tau_split && (ctx.classify)(node, min, max).may_have_surface()
+    let (scale, suppress) = if d_min < ADAPTIVE_LOD_NEAR_PROTECT_M {
+        (1.0, false)
+    } else {
+        let raw = (ctx.policy.error_scale)(node);
+        let clamped = if raw.is_finite() {
+            raw.clamp(MIN_ADAPTIVE_ERROR_SCALE, 1.0)
+        } else {
+            1.0
+        };
+        (clamped, (ctx.policy.suppress_refine)(node))
+    };
+    sse_px * scale > ctx.tau_split && !suppress && (ctx.classify)(node, min, max).may_have_surface()
 }
 
 fn compute_root_bounds(

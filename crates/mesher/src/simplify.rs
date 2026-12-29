@@ -7,8 +7,23 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use voxel::NaturalId;
+
 use crate::block_mesh::is_block_material;
 use crate::surface::{SurfaceGeometry, SurfaceVertex};
+
+/// 自适应粗层几何误差缩放因子下限（仅对纯自然平坦表面放宽，保护悬崖/洞穴/硬方块为 `1.0`）。
+pub const MIN_COARSE_ERROR_SCALE: f32 = 0.35;
+/// 法线方向一致性下限（`r = ||sum(A_i * n_i)|| / A_tot < 0.70` 视为洞穴/折角/浮空岛边缘等复杂 3D 结构）。
+const MIN_DIRECTION_COHERENCE: f64 = 0.70;
+/// 平坦表面法线偏差阈值（`1 - cos(10°) ≈ 0.015`）。
+const FLAT_NORMAL_DEV: f64 = 0.015;
+/// 陡峭表面法线偏差阈值（`1 - cos(28°) ≈ 0.12`）。
+const STEEP_NORMAL_DEV: f64 = 0.12;
+/// 相对主平面正交包络半厚平坦阈值（体素单元格单位）。
+const FLAT_PLANE_SPREAD_CELLS: f64 = 0.5;
+/// 相对主平面正交包络半厚陡峭阈值（体素单元格单位）。
+const STEEP_PLANE_SPREAD_CELLS: f64 = 3.0;
 
 /// 每个顶点保留的最大邻接三角形槽位数；超出则锁死不参与坍缩，避免高阶星形退化并杜绝堆分配。
 const ADJ_SLOTS: usize = 24;
@@ -924,6 +939,224 @@ fn evaluate_collapse(
     })
 }
 
+/// 基于粗网格（简化前）纯 3D 表面几何特征估计自适应 LOD 误差缩放因子 `error_scale ∈ [MIN_COARSE_ERROR_SCALE, 1.0]`。
+///
+/// 零 2D 高度图假设，天然兼容任意 3D 浮空岛、悬崖与洞穴：
+/// - `lod_level == 0`、空网格、含硬方块材质或显著多材质混界时立即返回 `1.0`；
+/// - 两遍 `O(T)` 线性扫描（零堆分配）：第一遍统计面积加权法线一致性 $r = \|\bar{n}\| / A_{\text{tot}}$ 与面积质心 $\bar{p}$；
+///   若 $r < 0.70$（法线四散）直接返回 `1.0`；第二遍统计主法线偏角偏差与相对主平面 $(\bar{p}, \hat{u})$ 的正交包络半厚，
+///   取二者线性映射后的保守最大值并钳制至 `[0.35, 1.0]`。
+#[must_use]
+pub fn estimate_coarse_error_scale(geometry: &SurfaceGeometry, lod_level: u8) -> f32 {
+    if lod_level == 0
+        || geometry.is_empty()
+        || geometry.vertices.is_empty()
+        || geometry.indices.len() < 3
+        || !geometry.indices.len().is_multiple_of(3)
+    {
+        return 1.0;
+    }
+
+    let v_count = geometry.vertices.len();
+    let mut sum_n = [0.0_f64; 3];
+    let mut total_area = 0.0_f64;
+    let mut weighted_centroid = [0.0_f64; 3];
+    let mut cross_mat_area = 0.0_f64;
+    let mut mat_areas: [(NaturalId, f64); 4] = [(NaturalId(0), 0.0); 4];
+    let mut mat_overflow = false;
+
+    for tri in geometry.indices.chunks_exact(3) {
+        let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        if i0 >= v_count || i1 >= v_count || i2 >= v_count {
+            return 1.0;
+        }
+        let v0 = &geometry.vertices[i0];
+        let v1 = &geometry.vertices[i1];
+        let v2 = &geometry.vertices[i2];
+        for v in [v0, v1, v2] {
+            if !v.position.iter().all(|c| c.is_finite())
+                || !v.normal.iter().all(|c| c.is_finite())
+                || v.materials.iter().any(|&m| is_block_material(m))
+            {
+                return 1.0;
+            }
+        }
+
+        let p0 = v0.position.map(f64::from);
+        let p1 = v1.position.map(f64::from);
+        let p2 = v2.position.map(f64::from);
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cross = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let area2_sq = cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2];
+        if !area2_sq.is_finite() || area2_sq <= 1e-12 {
+            continue;
+        }
+        let area2 = area2_sq.sqrt();
+        let area = 0.5 * area2;
+        total_area += area;
+        sum_n[0] += 0.5 * cross[0];
+        sum_n[1] += 0.5 * cross[1];
+        sum_n[2] += 0.5 * cross[2];
+
+        let cx = (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0);
+        let cy = (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0);
+        let cz = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
+        weighted_centroid[0] += area * cx;
+        weighted_centroid[1] += area * cy;
+        weighted_centroid[2] += area * cz;
+
+        let m0 = v0.materials[0];
+        let m1 = v1.materials[0];
+        let m2 = v2.materials[0];
+        if m0 != m1 || m0 != m2 {
+            cross_mat_area += area;
+        }
+        let corner_area = area * (1.0 / 3.0);
+        for m in [m0, m1, m2] {
+            if m.0 == 0 {
+                continue;
+            }
+            let mut recorded = false;
+            for slot in &mut mat_areas {
+                if slot.0 == m {
+                    slot.1 += corner_area;
+                    recorded = true;
+                    break;
+                }
+                if slot.0.0 == 0 {
+                    *slot = (m, corner_area);
+                    recorded = true;
+                    break;
+                }
+            }
+            if !recorded {
+                mat_overflow = true;
+            }
+        }
+    }
+
+    if !total_area.is_finite() || total_area <= 1e-9 {
+        return 1.0;
+    }
+    let significant_mats = mat_areas
+        .iter()
+        .filter(|&&(id, a)| id.0 != 0 && a > 0.05 * total_area)
+        .count();
+    if mat_overflow || significant_mats >= 3 || cross_mat_area > 0.25 * total_area {
+        return 1.0;
+    }
+
+    let n_len_sq = sum_n[0] * sum_n[0] + sum_n[1] * sum_n[1] + sum_n[2] * sum_n[2];
+    if !n_len_sq.is_finite() || n_len_sq <= 1e-18 {
+        return 1.0;
+    }
+    let n_len = n_len_sq.sqrt();
+    let coherence = n_len / total_area;
+    if !coherence.is_finite() || coherence < MIN_DIRECTION_COHERENCE {
+        return 1.0;
+    }
+
+    let u = [sum_n[0] / n_len, sum_n[1] / n_len, sum_n[2] / n_len];
+    let p_bar = [
+        weighted_centroid[0] / total_area,
+        weighted_centroid[1] / total_area,
+        weighted_centroid[2] / total_area,
+    ];
+
+    let mut face_dev_sq_sum = 0.0_f64;
+    let mut max_face_dev = 0.0_f64;
+    let mut vtx_dev_sq_sum = 0.0_f64;
+    let mut max_vtx_dev = 0.0_f64;
+    let mut plane_spread_cells = 0.0_f64;
+
+    for tri in geometry.indices.chunks_exact(3) {
+        let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        let v0 = &geometry.vertices[i0];
+        let v1 = &geometry.vertices[i1];
+        let v2 = &geometry.vertices[i2];
+
+        let p0 = v0.position.map(f64::from);
+        let p1 = v1.position.map(f64::from);
+        let p2 = v2.position.map(f64::from);
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cross = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let area2_sq = cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2];
+        if !area2_sq.is_finite() || area2_sq <= 1e-12 {
+            continue;
+        }
+        let area2 = area2_sq.sqrt();
+        let inv = 1.0 / area2;
+        let area = 0.5 * area2;
+        let n_i = [cross[0] * inv, cross[1] * inv, cross[2] * inv];
+        let face_dot = (n_i[0] * u[0] + n_i[1] * u[1] + n_i[2] * u[2]).clamp(-1.0, 1.0);
+        let face_dev = 1.0 - face_dot;
+        face_dev_sq_sum += area * face_dev * face_dev;
+        if face_dev > max_face_dev {
+            max_face_dev = face_dev;
+        }
+
+        let corner_area = area * (1.0 / 3.0);
+        for v in [v0, v1, v2] {
+            let vp = v.position.map(f64::from);
+            let dist =
+                ((vp[0] - p_bar[0]) * u[0] + (vp[1] - p_bar[1]) * u[1] + (vp[2] - p_bar[2]) * u[2])
+                    .abs();
+            if dist > plane_spread_cells {
+                plane_spread_cells = dist;
+            }
+            let vn = v.normal.map(f64::from);
+            let vn_len_sq = vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2];
+            if vn_len_sq > 1e-12 {
+                let vn_inv = 1.0 / vn_len_sq.sqrt();
+                let v_dot = (vn[0] * vn_inv * u[0] + vn[1] * vn_inv * u[1] + vn[2] * vn_inv * u[2])
+                    .clamp(-1.0, 1.0);
+                let v_dev = 1.0 - v_dot;
+                vtx_dev_sq_sum += corner_area * v_dev * v_dev;
+                if v_dev > max_vtx_dev {
+                    max_vtx_dev = v_dev;
+                }
+            }
+        }
+    }
+
+    let face_dev_rms = (face_dev_sq_sum / total_area).sqrt();
+    let vtx_dev_rms = (vtx_dev_sq_sum / total_area).sqrt();
+    let normal_dev = face_dev_rms
+        .max(vtx_dev_rms)
+        .max(0.65 * max_face_dev)
+        .max(0.5 * max_vtx_dev);
+
+    let ramp = |val: f64, lo: f64, hi: f64| -> f32 {
+        if val <= lo {
+            MIN_COARSE_ERROR_SCALE
+        } else if val >= hi {
+            1.0
+        } else {
+            let t = ((val - lo) / (hi - lo)) as f32;
+            MIN_COARSE_ERROR_SCALE + t * (1.0 - MIN_COARSE_ERROR_SCALE)
+        }
+    };
+    let scale_normal = ramp(normal_dev, FLAT_NORMAL_DEV, STEEP_NORMAL_DEV);
+    let scale_plane = ramp(
+        plane_spread_cells,
+        FLAT_PLANE_SPREAD_CELLS,
+        STEEP_PLANE_SPREAD_CELLS,
+    );
+    scale_normal
+        .max(scale_plane)
+        .clamp(MIN_COARSE_ERROR_SCALE, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1285,5 +1518,74 @@ mod tests {
         assert_eq!(boundary_shell_positions(&out, 2), before_shell);
         assert_no_degenerate_or_flipped_against_up(&out);
         let _ = CHUNK_EDGE_USIZE;
+    }
+
+    #[test]
+    fn estimate_coarse_error_scale_distinguishes_flat_steep_cave_and_blocks() {
+        // 1. 空网格与 L0 始终返回 1.0。
+        let empty = SurfaceGeometry::default();
+        assert_eq!(estimate_coarse_error_scale(&empty, 2), 1.0);
+        let flat_l0 = build_grid_patch(0, |_, _| (12.5, [0.0, 1.0, 0.0]));
+        assert_eq!(estimate_coarse_error_scale(&flat_l0, 0), 1.0);
+
+        // 2. 平坦或极缓自然地面返回接近 0.35 的低误差因子（斜平面同样放宽，零 2D 高度图假设）。
+        let flat = build_grid_patch(2, |_, _| (12.25, [0.0, 1.0, 0.0]));
+        let flat_scale = estimate_coarse_error_scale(&flat, 2);
+        assert!(
+            (flat_scale - MIN_COARSE_ERROR_SCALE).abs() < 1e-4,
+            "平坦粗网格应返回接近 {MIN_COARSE_ERROR_SCALE}，实测 {flat_scale}"
+        );
+
+        let tilted = build_grid_patch(2, |x, _| {
+            let len = (0.3_f32 * 0.3 + 1.0).sqrt();
+            (10.0 + 0.3 * x, [-0.3 / len, 1.0 / len, 0.0])
+        });
+        let tilted_scale = estimate_coarse_error_scale(&tilted, 2);
+        assert!(
+            (tilted_scale - MIN_COARSE_ERROR_SCALE).abs() < 1e-4,
+            "平坦斜坡也应返回接近 {MIN_COARSE_ERROR_SCALE}，实测 {tilted_scale}"
+        );
+
+        // 3. 陡峭折角/山脊返回 1.0。
+        let steep_ridge = build_grid_patch(2, |x, _| {
+            let y = 20.0 - (x - 16.125).abs() * 0.8;
+            let len = (0.8_f32 * 0.8 + 1.0).sqrt();
+            let nx = if x < 16.125 { -0.8 / len } else { 0.8 / len };
+            (y, [nx, 1.0 / len, 0.0])
+        });
+        assert_eq!(estimate_coarse_error_scale(&steep_ridge, 2), 1.0);
+
+        // 4. 盒状闭合洞穴/封闭表面法线四散（r ≈ 0 < 0.70），返回 1.0。
+        let cave_box = SurfaceGeometry {
+            vertices: vec![
+                // 底面 (+Y)
+                make_nat_vertex([8.0, 8.0, 8.0], [0.0, 1.0, 0.0], 1),
+                make_nat_vertex([16.0, 8.0, 8.0], [0.0, 1.0, 0.0], 1),
+                make_nat_vertex([16.0, 8.0, 16.0], [0.0, 1.0, 0.0], 1),
+                make_nat_vertex([8.0, 8.0, 16.0], [0.0, 1.0, 0.0], 1),
+                // 顶面 (-Y)
+                make_nat_vertex([8.0, 16.0, 8.0], [0.0, -1.0, 0.0], 1),
+                make_nat_vertex([16.0, 16.0, 8.0], [0.0, -1.0, 0.0], 1),
+                make_nat_vertex([16.0, 16.0, 16.0], [0.0, -1.0, 0.0], 1),
+                make_nat_vertex([8.0, 16.0, 16.0], [0.0, -1.0, 0.0], 1),
+                // 侧面 (+X)
+                make_nat_vertex([8.0, 8.0, 8.0], [1.0, 0.0, 0.0], 1),
+                make_nat_vertex([8.0, 8.0, 16.0], [1.0, 0.0, 0.0], 1),
+                make_nat_vertex([8.0, 16.0, 16.0], [1.0, 0.0, 0.0], 1),
+                make_nat_vertex([8.0, 16.0, 8.0], [1.0, 0.0, 0.0], 1),
+            ],
+            indices: vec![
+                0, 2, 1, 0, 3, 2, // +Y
+                4, 5, 6, 4, 6, 7, // -Y
+                8, 9, 10, 8, 10, 11, // +X
+            ],
+            enclosed_underground: true,
+        };
+        assert_eq!(estimate_coarse_error_scale(&cave_box, 2), 1.0);
+
+        // 5. 含硬方块顶点的网格无论多平坦都返回 1.0。
+        let mut flat_with_block = flat.clone();
+        flat_with_block.vertices[500].materials[0] = encode_block_material(BlockId(3));
+        assert_eq!(estimate_coarse_error_scale(&flat_with_block, 2), 1.0);
     }
 }

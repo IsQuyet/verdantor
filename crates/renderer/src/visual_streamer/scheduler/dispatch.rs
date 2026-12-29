@@ -15,7 +15,7 @@ use crate::{
         build_l0_mesh,
         coarse_mesh::CoarseMeshJob,
         delivery_key::{DeliveredNode, DeliveryKey},
-        is_guaranteed_empty_l0, load_or_generate_chunk, pack_surface_with_tls,
+        is_guaranteed_empty_l0, load_or_generate_chunk, pack_surface_with_tls_scaled,
         scheduling::{InFlightL0Mesh, InFlightLodMesh},
         streamer_pool, with_surface_scratch,
     },
@@ -112,6 +112,7 @@ impl VisualStreamer {
                 ticket,
                 key,
                 mesh,
+                error_scale,
             } => {
                 if !self
                     .scheduling
@@ -132,6 +133,8 @@ impl VisualStreamer {
                     }
                     return;
                 }
+                self.scheduling
+                    .record_coarse_error_scale(coord, error_scale);
                 self.scheduling.cache_insert(coord, spec, mesh.clone());
                 if !self.is_desired(coord) {
                     if !self.is_delivered(coord) {
@@ -169,6 +172,8 @@ impl VisualStreamer {
         if !self.residency.has_coarse_refresh(lod)
             && let CachedMesh::Hit(mesh) = self.scheduling.cache_get(lod, spec)
         {
+            let error_scale = mesh.as_deref().map_or(1.0, |m| m.error_scale);
+            self.scheduling.record_coarse_error_scale(lod, error_scale);
             self.stage_node(world, lod, target, mesh);
         } else if !self.scheduling.has_in_flight_lod(lod) {
             self.enqueue_pending_lod(lod, focus_chunk, false);
@@ -499,12 +504,12 @@ impl VisualStreamer {
             );
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
-                let mesh = GEN_SCRATCH.with(|gen_cell| {
+                let (mesh, error_scale) = GEN_SCRATCH.with(|gen_cell| {
                     with_surface_scratch(|ms, out| {
-                        if let Ok(mut gs) = gen_cell.try_borrow_mut() {
+                        let error_scale = if let Ok(mut gs) = gen_cell.try_borrow_mut() {
                             CoarseMeshJob::run_or_procedural(
                                 coarse_job, &generator, coord, &mut gs, ms, spec, out,
-                            );
+                            )
                         } else {
                             CoarseMeshJob::run_or_procedural(
                                 coarse_job,
@@ -514,9 +519,10 @@ impl VisualStreamer {
                                 ms,
                                 spec,
                                 out,
-                            );
-                        }
-                        pack_surface_with_tls(out)
+                            )
+                        };
+                        let mesh = pack_surface_with_tls_scaled(out, error_scale);
+                        (mesh, error_scale)
                     })
                 });
                 let _ = tx.send(WorkerDone::LodMesh {
@@ -524,6 +530,7 @@ impl VisualStreamer {
                     ticket,
                     key: target,
                     mesh,
+                    error_scale,
                 });
             });
         }

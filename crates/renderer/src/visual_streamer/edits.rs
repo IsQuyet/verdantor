@@ -284,19 +284,39 @@ impl VisualStreamer {
             }
         }
         for &lod in &report.affected_lods {
-            if lod.level > 0
-                && lod.level <= self.config.max_lod
-                && (self.is_desired(lod) || self.find_desired_ancestor(lod).is_some())
-                && !self.classify_lod_node_cached(lod).may_have_surface()
-            {
-                return true;
+            if lod.level > 0 && lod.level <= self.config.max_lod {
+                let desired_anc = self.find_desired_ancestor(lod);
+                if (self.is_desired(lod) || desired_anc.is_some())
+                    && (!self.classify_lod_node_cached(lod).may_have_surface()
+                        || self.scheduling.coarse_error_scale(lod) < 1.0
+                        || desired_anc
+                            .is_some_and(|anc| self.scheduling.coarse_error_scale(anc) < 1.0))
+                {
+                    return true;
+                }
             }
         }
         false
     }
 
+    fn invalidate_coarse_error_scales_for_report(&mut self, report: &WorldEditReport) {
+        for &lod in &report.affected_lods {
+            self.scheduling
+                .invalidate_coarse_error_scale_and_ancestors(lod);
+        }
+        for &coord in &report.dirty_chunks {
+            self.scheduling
+                .invalidate_coarse_error_scale_and_ancestors(LodCoord::l0(coord));
+        }
+        for (coord, _) in &report.modified_chunks {
+            self.scheduling
+                .invalidate_coarse_error_scale_and_ancestors(LodCoord::l0(*coord));
+        }
+    }
+
     fn record_affected_lods(&mut self, world: &VoxelWorld, report: &WorldEditReport) -> bool {
         let Some(view) = self.scheduling.view() else {
+            self.invalidate_coarse_error_scales_for_report(report);
             return false;
         };
         let affected_max_lod = self
@@ -304,6 +324,7 @@ impl VisualStreamer {
             .max_lod
             .max(self.delivery.highest_delivered_lod());
         let coverage_changed = self.edit_may_change_lod_cut(world, view, report);
+        self.invalidate_coarse_error_scales_for_report(report);
 
         let mut impacted_lods = Vec::new();
         for &lod in &report.affected_lods {

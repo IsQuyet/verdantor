@@ -1679,3 +1679,146 @@ fn large_disjoint_root_jump_diff_has_no_duplicates_or_cancellation_residues() {
     assert_diff_matches(&prev2, &d2, tree.desired());
     assert_strict_2_to_1_balance_and_tables(&tree, &mut evaluate);
 }
+
+#[test]
+fn adaptive_error_scale_relaxes_far_nodes_protects_64m_near_zone_and_keeps_balance() {
+    let target_l1 = LodCoord::new(1, ChunkCoord::new(4, 0, 0)); // x ∈ [128, 160) m
+    let mut scales: HashMap<LodCoord, f32> = HashMap::new();
+    scales.insert(target_l1, 0.4);
+    // 也放宽一个更粗节点 L2(2, 0, 0)（x ∈ [256, 320) m）验证与 2:1 平衡交互。
+    let target_l2 = LodCoord::new(2, ChunkCoord::new(4, 0, 0));
+    scales.insert(target_l2, 0.4);
+
+    let mut classify = |_, _, _| RegionClass::MaybeSurface;
+
+    // 1. 中远距离（d_min = 120m >= 64m）：默认全精度细分 target_l1，放宽后停留 L1。
+    let far_view = LodViewParams {
+        camera_pos: [8.0, 15.5, 8.0],
+        fov_y_rad: DEFAULT_FOV_Y_RAD,
+        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 4,
+        quality: LodQuality::Medium,
+        root_radius: 4,
+    };
+    let mut default_tree = LodTree::default();
+    default_tree.update(far_view, LodContentBounds::unbounded(), &mut classify);
+    assert!(
+        default_tree.is_split(target_l1),
+        "默认 1.0 精度在 120m 处应细分 L1"
+    );
+
+    let mut adaptive_tree = LodTree::default();
+    adaptive_tree.update_with_policy(
+        far_view,
+        LodContentBounds::unbounded(),
+        &mut classify,
+        LodSplitPolicy {
+            error_scale: |n: LodCoord| scales.get(&n).copied().unwrap_or(1.0),
+            suppress_refine: |_: LodCoord| false,
+        },
+    );
+    assert!(
+        adaptive_tree.is_desired(target_l1),
+        "放宽 error_scale=0.4 后在 120m 处应停止细分并保持 L1 叶子"
+    );
+    assert_strict_partition(&adaptive_tree);
+    assert_strict_2_to_1_balance_and_tables(&adaptive_tree, &mut classify);
+
+    // 2. 近身保护圈（d_min = 48m < 64m）：即使 error_scale=0.4 且 suppress_refine=true，也必须强制全精度细分。
+    let near_view = LodViewParams {
+        camera_pos: [80.0, 15.5, 8.0],
+        ..far_view
+    };
+    let prev = adaptive_tree.desired().clone();
+    let diff = adaptive_tree.update_with_policy(
+        near_view,
+        LodContentBounds::unbounded(),
+        &mut classify,
+        LodSplitPolicy {
+            error_scale: |n: LodCoord| scales.get(&n).copied().unwrap_or(1.0),
+            suppress_refine: |n: LodCoord| n == target_l1,
+        },
+    );
+    assert_diff_matches(&prev, &diff, adaptive_tree.desired());
+    assert!(
+        adaptive_tree.is_split(target_l1),
+        "64m 近身保护圈内必须忽略放宽与抑制策略，强制全精度细分"
+    );
+    assert_strict_partition(&adaptive_tree);
+    assert_strict_2_to_1_balance_and_tables(&adaptive_tree, &mut classify);
+}
+
+#[test]
+fn adaptive_policy_round_trip_has_zero_hysteresis_and_matches_cold_start() {
+    let generator = worldgen::TerrainGenerator::new(worldgen::TerrainConfig::default());
+    let content = terrain_content_bounds(&generator);
+    let mut classify = |node, _, _| generator.classify_lod_node(node);
+
+    let mut scales: HashMap<LodCoord, f32> = HashMap::new();
+    for z in -4..=4 {
+        for x in -4..=4 {
+            scales.insert(LodCoord::new(1, ChunkCoord::new(x, 0, z)), 0.35);
+            scales.insert(LodCoord::new(2, ChunkCoord::new(x, 0, z)), 0.45);
+        }
+    }
+
+    let base_view = LodViewParams {
+        camera_pos: [8.0, 15.5, 8.0],
+        fov_y_rad: DEFAULT_FOV_Y_RAD,
+        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 4,
+        quality: LodQuality::Medium,
+        root_radius: 3,
+    };
+    let path = [
+        [8.0, 15.5, 8.0],
+        [72.0, 20.0, -48.0],
+        [164.0, 28.0, -140.0],
+        [72.0, 20.0, -48.0],
+        [8.0, 15.5, 8.0],
+    ];
+
+    let mut inc = LodTree::default();
+    let mut first_desired = None;
+    for pos in path {
+        let view = LodViewParams {
+            camera_pos: pos,
+            ..base_view
+        };
+        let prev = inc.desired().clone();
+        let diff = inc.update_with_policy(
+            view,
+            content,
+            &mut classify,
+            LodSplitPolicy {
+                error_scale: |n: LodCoord| scales.get(&n).copied().unwrap_or(1.0),
+                suppress_refine: |_: LodCoord| false,
+            },
+        );
+        assert_diff_matches(&prev, &diff, inc.desired());
+        assert_strict_partition(&inc);
+        assert_strict_2_to_1_balance_and_tables(&inc, &mut classify);
+
+        let mut cold = LodTree::default();
+        cold.update_with_policy(
+            view,
+            content,
+            &mut classify,
+            LodSplitPolicy {
+                error_scale: |n: LodCoord| scales.get(&n).copied().unwrap_or(1.0),
+                suppress_refine: |_: LodCoord| false,
+            },
+        );
+        assert_trees_tables_eq(&inc, &cold, &format!("adaptive {pos:?}"));
+
+        if first_desired.is_none() {
+            first_desired = Some(inc.desired().clone());
+        }
+    }
+
+    assert_eq!(
+        inc.desired(),
+        first_desired.as_ref().unwrap(),
+        "同一 error_scale 表下往返移动必须零滞回震荡"
+    );
+}

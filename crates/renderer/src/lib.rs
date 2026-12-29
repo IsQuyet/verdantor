@@ -29,8 +29,9 @@ pub use lighting::{
     OpaqueMask,
 };
 pub use lod_tree::{
-    DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodContentBounds, LodCutDiff, LodQuality,
-    LodTree, LodViewParams, terrain_content_bounds,
+    ADAPTIVE_LOD_NEAR_PROTECT_M, DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+    LodContentBounds, LodCutDiff, LodQuality, LodSplitPolicy, LodTree, LodViewParams,
+    MIN_ADAPTIVE_ERROR_SCALE, terrain_content_bounds,
 };
 pub use visual_streamer::{
     DEFAULT_INTERACTIVE_LIGHT_BUDGET, SchedulingFrustum, ThreadBudget, VisualEvent, VisualStats,
