@@ -182,6 +182,8 @@ pub struct WorldgenScratch {
     cave_l0_grid: Vec<f32>,
     /// 最近一次 `fill_lod_halo_into` 计算的 36×36 高度列网格元信息（供 `ProceduralL0Sampler` 复用）。
     height_grid_meta: Option<HeightGridMeta>,
+    /// 最近一次 `fill_lod_halo_*` 计算的 4 格对齐 L0 洞穴缓存元信息（供 `ProceduralL0Sampler` 复用）。
+    cave_grid_meta: Option<CaveGridMeta>,
 }
 
 impl Default for WorldgenScratch {
@@ -194,6 +196,7 @@ impl Default for WorldgenScratch {
             cave_coarse: [-16.0; LOD_CAVE_VOLUME],
             cave_l0_grid: Vec::new(),
             height_grid_meta: None,
+            cave_grid_meta: None,
         }
     }
 }

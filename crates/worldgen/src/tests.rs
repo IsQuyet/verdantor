@@ -890,3 +890,208 @@ fn macro_classification_preserves_monotonic_inclusion_invariant() {
         }
     }
 }
+
+#[test]
+fn surface_band_generation_matches_within_12m_and_folds_deep_rock() {
+    const BAND_VOXELS: f32 = 24.0;
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 20.0,
+        caves: true,
+    });
+    let mut scratch = WorldgenScratch::default();
+    let base_i = i128::from(generator.config().base_height);
+
+    // 1. 地表与浅地下区块：距宏观表面 <= 12m (24 格) 内与 sample_l0_voxel 逐位一致，> 12m 折叠为 rock_sample。
+    let mut saw_surface_or_band_voxel = false;
+    let mut saw_deep_folded_rock = false;
+    for cz in -1..=1_i64 {
+        for cx in -1..=1_i64 {
+            for cy in -2..=1_i64 {
+                let coord = ChunkCoord::new(cx, cy, cz);
+                let chunk =
+                    generator.generate_chunk_surface_band_with(coord, BAND_VOXELS, &mut scratch);
+                let [ox, oy, oz] = coord.origin_voxel().unwrap();
+                for idx in ChunkIndex::all() {
+                    let [lx, ly, lz] = idx.coords();
+                    let wx = ox + i64::from(lx);
+                    let wy = oy + i64::from(ly);
+                    let wz = oz + i64::from(lz);
+                    let (rel_h, inv_norm) =
+                        generator.eval_height_at_i128(i128::from(wx), i128::from(wz));
+                    let rel_y = (i128::from(wy) - base_i) as f32 + 0.5;
+                    let terrain_dist = (rel_y - rel_h) * inv_norm;
+                    let actual = chunk.get(idx);
+                    if terrain_dist < -BAND_VOXELS {
+                        assert_eq!(
+                            actual,
+                            generator.rock_sample(),
+                            "超过 12m 深度体素必须折叠为保守实心岩: {coord:?} local=({lx},{ly},{lz})"
+                        );
+                        saw_deep_folded_rock = true;
+                    } else {
+                        let expected = generator.sample_l0_voxel(wx, wy, wz);
+                        assert_eq!(
+                            actual, expected,
+                            "<= 12m 表面带内必须与全量 sample_l0_voxel 逐位一致: {coord:?} local=({lx},{ly},{lz})"
+                        );
+                        saw_surface_or_band_voxel = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_surface_or_band_voxel);
+    assert!(saw_deep_folded_rock);
+
+    // 2. 洞穴带深处区块（全块深于宏观表面 12m）：全量可能含洞穴，而表面带模式必须 O(1) 折叠为均匀实心岩。
+    let mut found_deep_cave_folded = false;
+    for cz in -3..=3_i64 {
+        for cx in -3..=3_i64 {
+            let deep = ChunkCoord::new(cx, -3, cz);
+            let full_chunk = generator.generate_chunk_with(deep, &mut scratch);
+            let band_chunk =
+                generator.generate_chunk_surface_band_with(deep, BAND_VOXELS, &mut scratch);
+            assert_eq!(
+                band_chunk.uniform_value(),
+                Some(generator.rock_sample()),
+                "深于 12m 的块 {deep:?} 在表面带模式下必须折叠为均匀实心岩"
+            );
+            if full_chunk.uniform_value().is_none() {
+                found_deep_cave_folded = true;
+            }
+        }
+    }
+    assert!(
+        found_deep_cave_folded,
+        "前置条件：cy = -3 洞穴带内应存在被表面带折叠的真实程序化洞穴块"
+    );
+}
+
+#[test]
+fn fill_lod_halo_surface_band_and_unevaluated_face_mask_are_exact() {
+    const BAND_VOXELS: f32 = 24.0;
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 20.0,
+        caves: true,
+    });
+    let rock_mat = generator.palette().rock;
+    let mut scratch = WorldgenScratch::default();
+    let mut densities = vec![0_u8; FIELD_VOLUME];
+    let mut materials = vec![NaturalId(0); FIELD_VOLUME];
+    let base_i = i128::from(generator.config().base_height);
+
+    // 1. 验证 L0..=L2 表面带 Halo 填充与 ProceduralL0Sampler::with_surface_band 逐位一致，且 <= 12m 与全量一致。
+    for level in 0..=2_u8 {
+        let lod = LodCoord::new(level, ChunkCoord::new(0, 0, 0));
+        let _fill = generator.fill_lod_halo_surface_band_into(
+            lod,
+            BAND_VOXELS,
+            0,
+            &mut scratch,
+            &mut densities,
+            &mut materials,
+        );
+        let mut sampler = ProceduralL0Sampler::from_scratch(&generator, &scratch)
+            .with_surface_band(Some(BAND_VOXELS));
+        let [ox, oy, oz] = lod.origin_voxel().unwrap();
+        let step = i128::from(lod.step());
+        let halo_ox = i128::from(ox) - 2 * step;
+        let halo_oy = i128::from(oy) - 2 * step;
+        let halo_oz = i128::from(oz) - 2 * step;
+
+        for fz in 0..FIELD_EDGE {
+            let wz = halo_oz + fz as i128 * step;
+            for fy in 0..FIELD_EDGE {
+                let wy = halo_oy + fy as i128 * step;
+                for fx in 0..FIELD_EDGE {
+                    let wx = halo_ox + fx as i128 * step;
+                    let idx = fx + FIELD_EDGE * (fy + FIELD_EDGE * fz);
+                    let sampled = sampler.sample_natural(wx, wy, wz);
+                    assert_eq!(
+                        densities[idx],
+                        sampled.density(),
+                        "L{level} 表面带密度必须与 ProceduralL0Sampler 一致 ({fx},{fy},{fz})"
+                    );
+                    let expected_mat = if sampled.is_inside() {
+                        sampled.material()
+                    } else {
+                        NaturalId(0)
+                    };
+                    assert_eq!(
+                        materials[idx], expected_mat,
+                        "L{level} 表面带材质必须与 ProceduralL0Sampler 一致 ({fx},{fy},{fz})"
+                    );
+
+                    let (rel_h, inv_norm) = generator.eval_height_at_i128(wx, wz);
+                    let rel_y = (wy - base_i) as f32 + 0.5;
+                    let terrain_dist = (rel_y - rel_h) * inv_norm;
+                    if terrain_dist < -BAND_VOXELS {
+                        assert_eq!(densities[idx], 0);
+                        assert_eq!(materials[idx], rock_mat);
+                    } else {
+                        let full = generator.sample_l0_voxel_i128(wx, wy, wz).natural;
+                        assert_eq!(densities[idx], full.density());
+                        let full_mat = if full.is_inside() {
+                            full.material()
+                        } else {
+                            NaturalId(0)
+                        };
+                        assert_eq!(materials[idx], full_mat);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 验证 unevaluated_face_mask 6 个面精确封住对应外侧 2 层 Halo (< 2 或 >= 34)，且不污染内层。
+    let sky_lod = LodCoord::new(1, ChunkCoord::new(0, 4, 0));
+    for bit in 0..6_u8 {
+        let mask = 1_u8 << bit;
+        let fill = generator.fill_lod_halo_surface_band_into(
+            sky_lod,
+            BAND_VOXELS,
+            mask,
+            &mut scratch,
+            &mut densities,
+            &mut materials,
+        );
+        assert!(
+            matches!(fill, LodHaloFill::SunlitSurface),
+            "空天块叠加未求值封口面 (bit {bit}) 后必须产生表面穿越而非 EmptyNoBuffers"
+        );
+        for fz in 0..FIELD_EDGE {
+            for fy in 0..FIELD_EDGE {
+                for fx in 0..FIELD_EDGE {
+                    let on_masked_face = match bit {
+                        0 => fx < FIELD_HALO,
+                        1 => fx >= FIELD_EDGE - FIELD_HALO,
+                        2 => fy < FIELD_HALO,
+                        3 => fy >= FIELD_EDGE - FIELD_HALO,
+                        4 => fz < FIELD_HALO,
+                        _ => fz >= FIELD_EDGE - FIELD_HALO,
+                    };
+                    let idx = fx + FIELD_EDGE * (fy + FIELD_EDGE * fz);
+                    if on_masked_face {
+                        assert_eq!(
+                            (densities[idx], materials[idx]),
+                            (0, rock_mat),
+                            "bit={bit} 外侧 Halo ({fx},{fy},{fz}) 必须为保守实心岩"
+                        );
+                    } else {
+                        assert_eq!(
+                            (densities[idx], materials[idx]),
+                            (u8::MAX, NaturalId(0)),
+                            "bit={bit} 非封口区域 ({fx},{fy},{fz}) 不得被误覆写"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -11,11 +11,11 @@ use world::{VoxelWorld, WorldEditReport};
 
 use super::{
     L0NeighborSlots, VisualStreamer, build_l0_mesh, delivery_key::DeliveryKey,
-    is_guaranteed_empty_l0, streamer_pool,
+    is_guaranteed_empty_l0, streamer_pool, volume_state::VisualVolumeMode,
 };
 use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate},
-    lod_tree::LodViewParams,
+    lod_tree::{LodViewParams, TRANSITION_FACE_DIRS},
     mesh_cache::L0GeometryStamp,
     mesh_pack::PackedTerrainMesh,
 };
@@ -73,7 +73,11 @@ impl VisualStreamer {
             if self.residency.has_chunk(*coord) {
                 visual_modified.push((*coord, Arc::clone(chunk)));
             } else if self.is_visual_l0_target(*coord) {
-                self.insert_chunk(*coord, Arc::clone(chunk));
+                self.insert_chunk_with_mode(
+                    *coord,
+                    Arc::clone(chunk),
+                    VisualVolumeMode::FullVolume,
+                );
                 self.wake_waiting_l0_meshes_for_data(world, *coord);
                 visual_modified.push((*coord, Arc::clone(chunk)));
             } else if self.lighting.has_column_below(*coord) {
@@ -232,9 +236,12 @@ impl VisualStreamer {
             return;
         }
         let data = self.resolve_l0_chunk_sync(world, coord);
+        let gen_mode = self
+            .effective_l0_gen_mode(world, coord)
+            .unwrap_or(VisualVolumeMode::FullVolume);
         self.scheduling.remove_in_flight_gen(coord);
         let summary = ChunkLightSummary::extract(&data, &self.content);
-        self.insert_chunk(coord, data);
+        self.insert_chunk_with_mode(coord, data, gen_mode);
         if self.lighting.upsert_summary(coord, summary) {
             push_seed(coord);
         }
@@ -279,6 +286,9 @@ impl VisualStreamer {
             if !self
                 .classify_lod_node_cached(LodCoord::l0(*coord))
                 .may_have_surface()
+                || !self
+                    .classify_macro_lod_node_cached(LodCoord::l0(*coord))
+                    .may_have_surface()
             {
                 return true;
             }
@@ -288,6 +298,7 @@ impl VisualStreamer {
                 let desired_anc = self.find_desired_ancestor(lod);
                 if (self.is_desired(lod) || desired_anc.is_some())
                     && (!self.classify_lod_node_cached(lod).may_have_surface()
+                        || !self.classify_macro_lod_node_cached(lod).may_have_surface()
                         || self.scheduling.coarse_error_scale(lod) < 1.0
                         || desired_anc
                             .is_some_and(|anc| self.scheduling.coarse_error_scale(anc) < 1.0))
@@ -352,7 +363,7 @@ impl VisualStreamer {
 
         let center = self.scheduling.focus_chunk();
         let mut queued = 0_usize;
-        for lod in impacted_lods {
+        for &lod in &impacted_lods {
             if !self.is_desired(lod) {
                 if !self.is_delivered(lod) {
                     self.residency.clear_coarse_refresh(lod);
@@ -363,6 +374,35 @@ impl VisualStreamer {
             {
                 self.enqueue_pending_lod(lod, center, false);
                 queued += 1;
+            }
+        }
+        // 远端脏编辑使此前 `Unevaluated` 节点转入 `FullVolume` 时，同步刷新其邻接块可能依赖的代理封口印记。
+        let empty_added = HashSet::new();
+        let mut flipped_dummy = Vec::new();
+        for (coord, _) in &report.modified_chunks {
+            for dz in -1_i64..=1 {
+                for dy in -1_i64..=1 {
+                    for dx in -1_i64..=1 {
+                        if let Some(nb) = coord.offset(dx, dy, dz) {
+                            self.reconcile_l0_volume_node(
+                                world,
+                                nb,
+                                &empty_added,
+                                &mut flipped_dummy,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for lod in impacted_lods {
+            for (_, dir) in TRANSITION_FACE_DIRS {
+                if let Some(nb_c) = lod.coord.offset(dir[0], dir[1], dir[2]) {
+                    let nb = LodCoord::new(lod.level, nb_c);
+                    if self.is_desired(nb) {
+                        self.reconcile_coarse_volume_node(world, nb, center);
+                    }
+                }
             }
         }
         if queued > 0
@@ -390,6 +430,16 @@ impl VisualStreamer {
                 self.scheduling.remove_in_flight_mesh(coord);
                 self.cancel_l0_mesh(coord);
                 self.delivery.remove_staged(lod);
+                continue;
+            }
+            if is_target && self.node_volume_mode(world, lod) == VisualVolumeMode::Unevaluated {
+                self.scheduling.remove_in_flight_mesh(coord);
+                self.cancel_l0_mesh(coord);
+                self.delivery.remove_staged(lod);
+                let target = self.desired_delivery_key(world, lod);
+                if !self.is_delivered_or_staged_matching(lod, target) {
+                    self.stage_node(world, lod, target, None);
+                }
                 continue;
             }
 
@@ -439,9 +489,16 @@ impl VisualStreamer {
         for (coord, mesh) in built {
             let lod = LodCoord::l0(coord);
             let input_rev = world.surface_input_rev(coord);
-            let full_key = DeliveryKey::L0Full { input_rev };
-            self.scheduling
-                .cache_insert_l0(coord, L0GeometryStamp::new(input_rev), mesh.clone());
+            let volume_tag = self.l0_volume_tag(world, coord);
+            let full_key = DeliveryKey::L0Full {
+                input_rev,
+                volume_tag,
+            };
+            self.scheduling.cache_insert_l0(
+                coord,
+                L0GeometryStamp::new(input_rev, volume_tag),
+                mesh.clone(),
+            );
             let visual_desired = self.is_desired(lod);
             let visual_delivered_resident =
                 self.residency.has_chunk(coord) && self.is_delivered(lod);

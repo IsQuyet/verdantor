@@ -105,7 +105,7 @@ fn cross_chunk_edit_delivers_both_l0_sides_in_single_poll() {
 
     let data_a = world.sample_chunk(chunk_a).expect("sample A");
     let summary_a = ChunkLightSummary::extract(&data_a, &content);
-    streamer.insert_chunk(chunk_a, data_a);
+    streamer.insert_chunk_with_mode(chunk_a, data_a, volume_state::VisualVolumeMode::FullVolume);
     streamer
         .lighting
         .upsert_summary_and_mark_dirty(chunk_a, summary_a);
@@ -159,7 +159,7 @@ fn notify_world_edits_does_not_drain_unrelated_light_backlog() {
     let far = ChunkCoord::new(64, 0, 64);
     let far_chunk = Arc::new(ChunkData::uniform(VoxelSample::AIR));
     let far_summary = ChunkLightSummary::extract(&far_chunk, &content);
-    streamer.insert_chunk(far, far_chunk);
+    streamer.insert_chunk_with_mode(far, far_chunk, volume_state::VisualVolumeMode::FullVolume);
     streamer
         .lighting
         .upsert_summary_and_mark_dirty(far, far_summary);
@@ -219,6 +219,7 @@ fn stale_l0_mesh_done_after_newer_edit_is_discarded_without_overwriting() {
     let stale_rev = world.surface_input_rev(coord);
     let stale_key = DeliveryKey::L0Full {
         input_rev: stale_rev,
+        volume_tag: streamer.l0_volume_tag(&world, coord),
     };
     let stale_ticket = streamer.scheduling.alloc_ticket();
     streamer.scheduling.insert_in_flight_mesh(
@@ -492,6 +493,7 @@ fn pending_lod_prioritizes_blank_high_levels_before_backed_and_preserves_l0_floo
     let dummy_key = DeliveryKey::coarse(
         mesher::TransitionSpec::NONE,
         streamer.residency.coarse_content_rev(backed_anc),
+        streamer.coarse_volume_tag(&world, backed_anc),
     );
     streamer
         .delivery
@@ -517,7 +519,13 @@ fn pending_lod_prioritizes_blank_high_levels_before_backed_and_preserves_l0_floo
                         && !streamer.residency.has_chunk(nb)
                     {
                         let data = world.sample_chunk(nb).expect("sample nb");
-                        streamer.install_loaded_l0_chunk(&world, nb, data, None);
+                        streamer.install_loaded_l0_chunk(
+                            &world,
+                            nb,
+                            data,
+                            None,
+                            volume_state::VisualVolumeMode::FullVolume,
+                        );
                     }
                 }
             }
@@ -815,6 +823,7 @@ fn update_frustum_threshold_and_coarsening_priority_propagation() {
     let dummy_l1 = DeliveryKey::coarse(
         mesher::TransitionSpec::NONE,
         streamer.residency.coarse_content_rev(child),
+        streamer.coarse_volume_tag(&world, child),
     );
     streamer
         .delivery
@@ -831,7 +840,11 @@ fn update_frustum_threshold_and_coarsening_priority_propagation() {
     streamer.delivery.insert_delivered(
         nb,
         delivery_key::DeliveredNode::new(
-            DeliveryKey::coarse(old_nb_spec, streamer.residency.coarse_content_rev(nb)),
+            DeliveryKey::coarse(
+                old_nb_spec,
+                streamer.residency.coarse_content_rev(nb),
+                streamer.coarse_volume_tag(&world, nb),
+            ),
             true,
         ),
     );
@@ -888,6 +901,7 @@ fn enqueue_pending_lod_sort_immediately_refreshes_dirty_coarsen_priorities_witho
     let dummy_child_key = DeliveryKey::coarse(
         mesher::TransitionSpec::NONE,
         streamer.residency.coarse_content_rev(child),
+        streamer.coarse_volume_tag(&world, child),
     );
     streamer
         .delivery
@@ -973,6 +987,7 @@ fn on_lod_delivered_desired_leaf_skips_reclassify_while_stale_l2_unload_marks_di
     let l2_key = DeliveryKey::coarse(
         streamer.scheduling.lod_tree().transition_spec(desired_l2),
         streamer.residency.coarse_content_rev(desired_l2),
+        streamer.coarse_volume_tag(&world, desired_l2),
     );
     streamer.upsert_delivered(desired_l2, DeliveredNode::new(l2_key, true));
     assert!(
@@ -1085,6 +1100,7 @@ fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
             &mut gen_scratch,
             &mut surf_scratch,
             spec_multi,
+            volume_state::COARSE_VOLUME_TAG_FULL,
             &mut proc_out,
         );
         assert!(
@@ -1111,6 +1127,7 @@ fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
             &mut gen_scratch,
             &mut surf_scratch,
             spec_multi,
+            volume_state::COARSE_VOLUME_TAG_FULL,
             &mut overlay_out,
         );
         assert_eq!(
@@ -1181,6 +1198,7 @@ fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
             &mut gen_scratch,
             &mut surf_scratch,
             spec_multi,
+            volume_state::COARSE_VOLUME_TAG_FULL,
             &mut overlay_out,
         );
         assert!(
@@ -1269,5 +1287,376 @@ fn coarse_error_scale_writes_back_relaxes_cut_and_invalidates_on_edit() {
         1.0,
         "含硬方块编辑的粗节点重构网后必须保持 1.0 保护"
     );
+    streamer.shutdown();
+}
+
+#[test]
+fn distant_deep_caves_stay_unevaluated_and_switch_to_full_volume_on_approach() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 20.0,
+        caves: true,
+    });
+    let content = ContentRegistry::builtin_core_arc();
+    let world = VoxelWorld::new(generator, content.emissive_rules());
+
+    // 确定性定位一个处于深地下（宏观 AlwaysSolid）但全量 f_final 存在真实洞穴表面的 L0 块。
+    let mut deep_cave_coord = None;
+    'search: for cz in -4..=4_i64 {
+        for cx in -4..=4_i64 {
+            let c = ChunkCoord::new(cx, -3, cz);
+            if generator.classify_macro_lod_node(LodCoord::l0(c)) != voxel::RegionClass::AlwaysSolid
+            {
+                continue;
+            }
+            let slots: [Option<Arc<ChunkData>>; 27] = std::array::from_fn(|slot| {
+                let dx = (slot % 3) as i64 - 1;
+                let dy = ((slot / 3) % 3) as i64 - 1;
+                let dz = (slot / 9) as i64 - 1;
+                let nb = c.offset(dx, dy, dz)?;
+                Some(Arc::new(generator.generate_chunk(nb)))
+            });
+            if !is_guaranteed_empty_l0(&slots) && build_l0_mesh(c, &slots).1.is_some() {
+                deep_cave_coord = Some(c);
+                break 'search;
+            }
+        }
+    }
+    let deep_cave_coord = deep_cave_coord.expect("前置条件：cy = -3 内应存在非空真实洞穴 L0 块");
+    let deep_center_m = [
+        (deep_cave_coord.x as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
+        (deep_cave_coord.y as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
+        (deep_cave_coord.z as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
+    ];
+
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 2,
+            ..Default::default()
+        },
+    );
+
+    // 1. 相机位于 240m 外地表：深洞区域必须保持 Unevaluated（零分裂、零生成、零网格）。
+    let far_view = LodViewParams {
+        camera_pos: [deep_center_m[0] + 240.0, 20.0, deep_center_m[2]],
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 5,
+    };
+    streamer.update_view(&world, far_view);
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+
+    let deep_l0 = LodCoord::l0(deep_cave_coord);
+    assert_eq!(
+        streamer.node_volume_mode(&world, deep_l0),
+        volume_state::VisualVolumeMode::Unevaluated
+    );
+    let covering = streamer
+        .desired_covering_node(deep_l0)
+        .expect("远距视野应覆盖深洞所在粗节点");
+    assert_eq!(
+        streamer.node_volume_mode(&world, covering),
+        volume_state::VisualVolumeMode::Unevaluated
+    );
+    assert!(
+        !streamer.delivered_non_empty(covering),
+        "Unevaluated 深洞覆盖节点不得生成任何视觉网格"
+    );
+    assert!(
+        !streamer.residency.has_chunk(deep_cave_coord),
+        "Unevaluated 深洞 L0 块不得触发任何体素生成"
+    );
+
+    // 2. 相机移动到该深地下洞穴内部（进入 64m 活动球）：无缝切换为 FullVolume 并生成真实洞穴网格。
+    let cave_view = LodViewParams {
+        camera_pos: deep_center_m,
+        ..far_view
+    };
+    streamer.update_view(&world, cave_view);
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+
+    assert_eq!(
+        streamer.node_volume_mode(&world, deep_l0),
+        volume_state::VisualVolumeMode::FullVolume
+    );
+    assert!(
+        streamer.is_desired_l0(deep_cave_coord),
+        "进入 64m 活动球后深洞 L0 块应进入期望精细切面"
+    );
+    assert!(
+        streamer.residency.has_chunk(deep_cave_coord),
+        "进入 64m 活动球后深洞 L0 块应完成真实体素加载"
+    );
+    assert!(
+        streamer.delivered_non_empty(deep_l0),
+        "进入 64m 活动球后深洞 L0 块必须交付非空真实洞穴网格"
+    );
+
+    streamer.shutdown();
+}
+
+#[test]
+fn active_sphere_edge_neighbor_unevaluated_to_evaluated_triggers_remesh_without_stale_cap() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 20.0,
+        caves: true,
+    });
+    let content = ContentRegistry::builtin_core_arc();
+    let world = VoxelWorld::new(generator, content.emissive_rules());
+
+    // 找到一对沿 +X 相邻的深地下洞穴块 (c_eval, c_nb)，交界处两侧均为洞穴空气，
+    // 确保 c_nb 为 Unevaluated 时产生代理封口，变为 FullVolume 时拆除封口。
+    let mut pair = None;
+    'search: for cz in -8..=8_i64 {
+        for cx in -8..=8_i64 {
+            let c_eval = ChunkCoord::new(cx, -3, cz);
+            let c_nb = c_eval.offset(1, 0, 0).unwrap();
+            if generator.classify_macro_lod_node(LodCoord::l0(c_eval))
+                != voxel::RegionClass::AlwaysSolid
+                || generator.classify_macro_lod_node(LodCoord::l0(c_nb))
+                    != voxel::RegionClass::AlwaysSolid
+            {
+                continue;
+            }
+            let d_eval = generator.generate_chunk(c_eval);
+            let d_nb = generator.generate_chunk(c_nb);
+            let mut has_open_seam = false;
+            for lz in 1..31_u8 {
+                for ly in 1..31_u8 {
+                    let s_left = d_eval.get(voxel::LocalPos::new(31, ly, lz).unwrap().index());
+                    let s_right = d_nb.get(voxel::LocalPos::new(0, ly, lz).unwrap().index());
+                    if !s_left.natural.is_inside() && !s_right.natural.is_inside() {
+                        has_open_seam = true;
+                        break;
+                    }
+                }
+                if has_open_seam {
+                    break;
+                }
+            }
+            if has_open_seam {
+                pair = Some((c_eval, c_nb));
+                break 'search;
+            }
+        }
+    }
+    let (c_eval, c_nb) = pair.expect("前置条件：cy = -3 应存在跨 +X 边界连通的深洞邻块对");
+    let seam_x_m = c_nb.x as f32 * voxel::CHUNK_SIZE_METERS;
+    let center_y_m = (c_eval.y as f32 + 0.5) * voxel::CHUNK_SIZE_METERS;
+    let center_z_m = (c_eval.z as f32 + 0.5) * voxel::CHUNK_SIZE_METERS;
+
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 0,
+            unload_hysteresis: 0,
+            ..Default::default()
+        },
+    );
+
+    // 1. 相机位于 seam_x_m - 65m：c_eval 距相机 49m（FullVolume），c_nb 距相机 65m（Unevaluated）。
+    let edge_before = LodViewParams {
+        camera_pos: [seam_x_m - 65.0, center_y_m, center_z_m],
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 0,
+        quality: LodQuality::Medium,
+        root_radius: 6,
+    };
+    streamer.update_view(&world, edge_before);
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+
+    let eval_lod = LodCoord::l0(c_eval);
+    let nb_lod = LodCoord::l0(c_nb);
+    assert_eq!(
+        streamer.node_volume_mode(&world, eval_lod),
+        volume_state::VisualVolumeMode::FullVolume
+    );
+    assert_eq!(
+        streamer.node_volume_mode(&world, nb_lod),
+        volume_state::VisualVolumeMode::Unevaluated
+    );
+    assert!(
+        !streamer.residency.has_chunk(c_nb),
+        "Unevaluated 邻块不得触发生成"
+    );
+    assert!(
+        !streamer.residency.has_supply_ref(c_nb),
+        "严禁为 Unevaluated 邻块登记供给引用"
+    );
+
+    let key_before = streamer.delivered_key(eval_lod).expect("c_eval 应已交付");
+    let mesh_before = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            VisualEvent::MeshReady { coord, mesh } if *coord == eval_lod => mesh.clone(),
+            VisualEvent::MeshSwap(batch) => batch
+                .install
+                .iter()
+                .find(|(c, _)| *c == eval_lod)
+                .and_then(|(_, m)| m.clone()),
+            _ => None,
+        })
+        .expect("含代理封口的 c_eval 应交付非空网格");
+
+    // 2. 相机前移 2m 到 seam_x_m - 63m：c_nb 跨入 64m 活动球变为 FullVolume，c_eval volume_tag 变化触发重网。
+    let edge_after = LodViewParams {
+        camera_pos: [seam_x_m - 63.0, center_y_m, center_z_m],
+        ..edge_before
+    };
+    streamer.update_view(&world, edge_after);
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+
+    assert_eq!(
+        streamer.node_volume_mode(&world, nb_lod),
+        volume_state::VisualVolumeMode::FullVolume
+    );
+    let key_after = streamer
+        .delivered_key(eval_lod)
+        .expect("重网后 c_eval 应处于已交付状态");
+    assert_ne!(
+        key_before, key_after,
+        "邻块从 Unevaluated 变为 FullVolume 后 c_eval 的 DeliveryKey (volume_tag) 必须更新"
+    );
+
+    let remeshed_arc = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            VisualEvent::MeshReady { coord, mesh } if *coord == eval_lod => Some(mesh.clone()),
+            VisualEvent::MeshSwap(batch) => batch
+                .install
+                .iter()
+                .find(|(c, _)| *c == eval_lod)
+                .map(|(_, m)| m.clone()),
+            _ => None,
+        })
+        .expect("volume_tag 变化后必须重新交付 c_eval 网格以拆除旧代理封口");
+
+    // 验证重网结果与当前三态邻域（仍处活动球外的对角邻块仍用保守实心岩代理，c_nb 用真实 f_final）逐位一致，
+    // 且索引数已随拆除 +X 代理封口发生变化。
+    let expected_slots: [Option<Arc<ChunkData>>; 27] = std::array::from_fn(|slot| {
+        let dx = (slot % 3) as i64 - 1;
+        let dy = ((slot / 3) % 3) as i64 - 1;
+        let dz = (slot / 9) as i64 - 1;
+        let nb = c_eval.offset(dx, dy, dz)?;
+        if slot != 13 && streamer.is_l0_neighbor_unevaluated(&world, nb) {
+            Some(Arc::new(ChunkData::uniform(generator.rock_sample())))
+        } else {
+            Some(Arc::new(generator.generate_chunk(nb)))
+        }
+    });
+    let expected_after = build_l0_mesh(c_eval, &expected_slots).1;
+    match (remeshed_arc, expected_after) {
+        (Some(actual), Some(expected)) => {
+            assert_eq!(actual.vertex_count, expected.vertex_count);
+            assert_eq!(actual.index_count, expected.index_count);
+            assert_ne!(
+                actual.index_count, mesh_before.index_count,
+                "拆除代理封口前后网格索引数应发生变化"
+            );
+        }
+        (None, None) => {}
+        (a, b) => panic!(
+            "重网后空/非空必须与全量邻域构网一致: actual={}, expected={}",
+            a.is_some(),
+            b.is_some()
+        ),
+    }
+
+    streamer.shutdown();
+}
+
+#[test]
+fn distant_dirty_edit_forces_full_volume_over_unevaluated() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 20.0,
+        caves: true,
+    });
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = core_brick(&content);
+    let mut world = VoxelWorld::new(generator, content.emissive_rules());
+
+    let mut streamer = VisualStreamer::new(
+        generator,
+        Arc::clone(&content),
+        VisualStreamerConfig {
+            max_lod: 2,
+            ..Default::default()
+        },
+    );
+
+    // 相机在原点地表，视野半径覆盖到 294m 外的深矿节点 [200, -80, 200] m。
+    let view = LodViewParams {
+        camera_pos: [0.0, 20.0, 0.0],
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 5,
+    };
+    streamer.update_view(&world, view);
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+
+    let edit_voxel = [400_i64, -80_i64, 400_i64];
+    let edit_c0 = ChunkCoord::from_world_voxel(edit_voxel[0], edit_voxel[1], edit_voxel[2]);
+    let edit_l0 = LodCoord::l0(edit_c0);
+    let cov_before = streamer
+        .desired_covering_node(edit_l0)
+        .expect("远距深矿区域应在根窗口覆盖范围内");
+    assert_eq!(
+        streamer.node_volume_mode(&world, cov_before),
+        volume_state::VisualVolumeMode::Unevaluated
+    );
+    assert!(!streamer.delivered_non_empty(cov_before));
+
+    // 在 285m 外的深矿区域（[200, -40, 200] m）挖出空室并放置硬方块：必须强制 FullVolume 且不被 Unevaluated 掩盖。
+    let r1 = world
+        .edit_natural_sphere([200.0, -40.0, 200.0], 6.0, -120, generator.palette().rock)
+        .expect("carve distant deep room");
+    let _ = streamer.notify_world_edits(&world, &r1);
+    let r2 = world
+        .edit_block(edit_voxel, brick)
+        .expect("place distant deep brick");
+    let _ = streamer.notify_world_edits(&world, &r2);
+
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+
+    assert_eq!(
+        streamer.node_volume_mode(&world, edit_l0),
+        volume_state::VisualVolumeMode::FullVolume
+    );
+    let cov_after = streamer
+        .desired_covering_node(edit_l0)
+        .expect("脏编辑后应仍处于期望切面");
+    assert_eq!(
+        streamer.node_volume_mode(&world, cov_after),
+        volume_state::VisualVolumeMode::FullVolume
+    );
+    assert!(
+        streamer.delivered_non_empty(cov_after),
+        "远处深矿脏编辑节点必须强制 FullVolume 并交付非空网格"
+    );
+
     streamer.shutdown();
 }

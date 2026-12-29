@@ -13,6 +13,7 @@ mod residency;
 mod scheduler;
 mod scheduling;
 mod transition;
+mod volume_state;
 
 use std::{
     cell::RefCell,
@@ -33,8 +34,12 @@ use worldgen::{TerrainGenerator, WorldgenScratch};
 
 pub use self::scheduling::SchedulingFrustum;
 use self::{
-    delivery::VisualDelivery, delivery_key::DeliveryKey, lighting_state::LightingScheduler,
-    residency::VisualResidency, scheduling::ViewScheduler,
+    delivery::VisualDelivery,
+    delivery_key::DeliveryKey,
+    lighting_state::LightingScheduler,
+    residency::VisualResidency,
+    scheduling::ViewScheduler,
+    volume_state::{VISUAL_SURFACE_DETAIL_BAND_VOXELS, VisualVolumeMode},
 };
 use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate},
@@ -49,8 +54,6 @@ const LIGHT_MICRO_BATCH_SEEDS: usize = 2;
 const INTERACTIVE_GEN_LIMIT_THRESHOLD: usize = 32;
 /// 单次 `dispatch_pending` 中主线程 O(1) 短路交付全均匀空块的数量上限，避免冷加载首帧单次过大突发。
 const MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH: usize = 256;
-/// 经典垂直有限世界沿 Y 轴在相机上下保留的最小根网格覆盖余量（米）。
-const CAMERA_ROOT_VERT_MARGIN_M: f32 = 64.0;
 const MAX_VISUAL_WORKER_THREADS: usize = 32;
 
 /// 跨硬件统一 CPU 线程池核心预算（消除 Bevy TaskPool 与视觉流式 Rayon 池的超额订阅）。
@@ -208,6 +211,7 @@ enum WorkerDone {
     Gen {
         coord: ChunkCoord,
         ticket: u64,
+        mode: VisualVolumeMode,
         data: Arc<ChunkData>,
         summary: Option<ChunkLightSummary>,
     },
@@ -259,7 +263,7 @@ impl VisualStreamer {
                 unload_hysteresis: config.unload_hysteresis.max(0),
                 max_lod: config.max_lod.min(MAX_LOD_LEVEL),
             },
-            residency: VisualResidency::new(),
+            residency: VisualResidency::new(generator.rock_sample()),
             lighting: LightingScheduler::new(),
             scheduling: ViewScheduler::new(),
             delivery: VisualDelivery::new(),
@@ -291,6 +295,12 @@ impl VisualStreamer {
     }
 
     #[inline]
+    pub(super) fn classify_macro_lod_node_cached(&self, node: LodCoord) -> RegionClass {
+        self.scheduling
+            .classify_macro_lod_node(&self.generator, node)
+    }
+
+    #[inline]
     pub(super) fn classify_chunk_uniform_cached(
         &self,
         coord: ChunkCoord,
@@ -302,6 +312,21 @@ impl VisualStreamer {
             return Some(sample);
         }
         let class = self.classify_lod_node_cached(LodCoord::l0(coord));
+        self.generator.uniform_sample_for_class(class)
+    }
+
+    #[inline]
+    pub(super) fn classify_macro_chunk_uniform_cached(
+        &self,
+        coord: ChunkCoord,
+    ) -> Option<voxel::VoxelSample> {
+        let [_, oy, _] = coord.origin_voxel()?;
+        if let Some(max_incl) = oy.checked_add(i64::from(voxel::CHUNK_EDGE) - 1)
+            && let Some(sample) = self.generator.coarse_uniform_y_range(oy, max_incl)
+        {
+            return Some(sample);
+        }
+        let class = self.classify_macro_lod_node_cached(LodCoord::l0(coord));
         self.generator.uniform_sample_for_class(class)
     }
 
@@ -545,10 +570,11 @@ fn resolve_worker_threads(env_val: Option<&str>, available_cpus: usize) -> usize
         .unwrap_or_else(|| compute_thread_budget(available_cpus).visual_workers)
 }
 
-pub(super) fn load_or_generate_chunk(
+pub(in crate::visual_streamer) fn load_or_generate_chunk_with_mode(
     cold_source: Option<&dyn ColdChunkSource>,
     generator: &TerrainGenerator,
     coord: ChunkCoord,
+    mode: VisualVolumeMode,
 ) -> Arc<ChunkData> {
     if let Some(source) = cold_source {
         match source.load_chunk(coord) {
@@ -561,11 +587,20 @@ pub(super) fn load_or_generate_chunk(
             }
         }
     }
+    let gen_with = |scratch: &mut WorldgenScratch| match mode {
+        VisualVolumeMode::FullVolume => generator.generate_chunk_with(coord, scratch),
+        VisualVolumeMode::SurfaceBand => generator.generate_chunk_surface_band_with(
+            coord,
+            VISUAL_SURFACE_DETAIL_BAND_VOXELS,
+            scratch,
+        ),
+        VisualVolumeMode::Unevaluated => ChunkData::uniform(generator.rock_sample()),
+    };
     let data = GEN_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
-            generator.generate_chunk_with(coord, &mut scratch)
+            gen_with(&mut scratch)
         } else {
-            generator.generate_chunk(coord)
+            gen_with(&mut WorldgenScratch::default())
         }
     });
     Arc::new(data)

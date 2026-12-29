@@ -11,12 +11,20 @@ use super::MANHATTAN_2_OFFSETS;
 use crate::{
     lod_tree::{
         DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodContentBounds, LodViewParams,
-        TRANSITION_FACE_DIRS, terrain_content_bounds,
+        TRANSITION_FACE_DIRS, macro_terrain_content_bounds,
     },
     mesh_cache::{CachedMesh, L0GeometryStamp},
     visual_streamer::{
-        CAMERA_ROOT_VERT_MARGIN_M, VisualStreamer, delivery_key::DeliveryKey,
-        scheduling::SchedulingFrustum, streamer_pool, transition::TransitionAction, within_radius,
+        VisualStreamer,
+        delivery_key::DeliveryKey,
+        scheduling::SchedulingFrustum,
+        streamer_pool,
+        transition::TransitionAction,
+        volume_state::{
+            CAMERA_ROOT_VERT_MARGIN_M, L0_VOLUME_TAG_UNEVALUATED, VisualVolumeMode,
+            is_unevaluated_coarse_tag, l0_volume_mode_from_tag,
+        },
+        within_radius,
     },
 };
 
@@ -155,6 +163,7 @@ impl VisualStreamer {
         }
 
         let prev_view = self.scheduling.view();
+        let prev_cam = prev_view.map(|v| v.camera_pos);
         let prev_max_lod = prev_view.map(|v| v.max_lod);
         let prev_focus_chunk = self.scheduling.focus_chunk();
         let focus_chunk = view.focus_chunk();
@@ -165,7 +174,7 @@ impl VisualStreamer {
             LodContentBounds::unbounded()
         } else {
             let root_size_m = voxel::CHUNK_SIZE_METERS * (1_u32 << view.max_lod) as f32;
-            let gen_bounds = terrain_content_bounds(&self.generator);
+            let gen_bounds = macro_terrain_content_bounds(&self.generator);
             let mut active = [None; 3];
             for (axis, slot) in active.iter_mut().enumerate() {
                 let Some(gen_interval) = gen_bounds.axis(axis) else {
@@ -203,8 +212,14 @@ impl VisualStreamer {
             .update_lod_tree(view, content, &self.generator, |node| {
                 world.lod_overlay().has_dirty_in_node(node)
             });
+        let cam_moved = prev_cam != Some(view.camera_pos);
         let cut_changed = !diff.is_empty();
-        if !cut_changed && !force && prev_view.is_some() && prev_focus_chunk == focus_chunk {
+        if !cut_changed
+            && !force
+            && prev_view.is_some()
+            && prev_focus_chunk == focus_chunk
+            && !cam_moved
+        {
             return;
         }
 
@@ -242,12 +257,15 @@ impl VisualStreamer {
                     }
                 } else {
                     self.scheduling.remove_hysteresis(coord);
+                    let prev_mode = self
+                        .residency
+                        .chunk_gen_mode(coord)
+                        .unwrap_or(VisualVolumeMode::FullVolume);
                     if let Some(prev) = self.remove_chunk(world, coord) {
                         let is_clean = self.clean_uniform_baseline_chunk(world, coord).is_some();
-                        if let Some(drop_me) = self
-                            .residency
-                            .insert_supply_after_remove(world, coord, prev, is_clean)
-                        {
+                        if let Some(drop_me) = self.residency.insert_supply_after_remove_with_mode(
+                            world, coord, prev, is_clean, prev_mode,
+                        ) {
                             dropped_chunks.push(drop_me);
                         }
                     }
@@ -282,11 +300,15 @@ impl VisualStreamer {
             if self.scheduling.lod_tree().contains_l0(coord) {
                 continue;
             }
+            let prev_mode = self
+                .residency
+                .chunk_gen_mode(coord)
+                .unwrap_or(VisualVolumeMode::FullVolume);
             if let Some(prev) = self.remove_chunk(world, coord) {
                 let is_clean = self.clean_uniform_baseline_chunk(world, coord).is_some();
                 if let Some(drop_me) = self
                     .residency
-                    .insert_supply_after_remove(world, coord, prev, is_clean)
+                    .insert_supply_after_remove_with_mode(world, coord, prev, is_clean, prev_mode)
                 {
                     dropped_chunks.push(drop_me);
                 }
@@ -409,30 +431,65 @@ impl VisualStreamer {
                 let coord = lod.coord;
                 self.scheduling.remove_hysteresis(coord);
 
+                let target = self.desired_delivery_key(world, lod);
+                let DeliveryKey::L0Full {
+                    input_rev,
+                    volume_tag,
+                } = target
+                else {
+                    unreachable!("L0 节点的 DeliveryKey 必为 L0Full");
+                };
+
+                if volume_tag == L0_VOLUME_TAG_UNEVALUATED {
+                    self.cancel_l0_mesh(coord);
+                    self.scheduling.remove_in_flight_mesh(coord);
+                    let _ = self.remove_chunk(world, coord);
+                    self.residency.remove_supply_chunk(coord);
+                    self.scheduling.remove_in_flight_gen(coord);
+                    self.scheduling.remove_pending_gen_fast(coord);
+                    if !self.is_delivered_or_staged_matching(lod, target) {
+                        self.stage_node(world, lod, target, None);
+                    }
+                    continue;
+                }
+
+                let desired_mode = l0_volume_mode_from_tag(volume_tag);
+                if self.residency.has_chunk(coord)
+                    && self.residency.chunk_gen_mode(coord) != Some(desired_mode)
+                {
+                    let _ = self.remove_chunk(world, coord);
+                    self.scheduling.remove_in_flight_gen(coord);
+                    self.scheduling.cache_invalidate(lod);
+                }
+                if self
+                    .scheduling
+                    .in_flight_gen_mode(coord)
+                    .is_some_and(|m| m != desired_mode)
+                {
+                    self.scheduling.remove_in_flight_gen(coord);
+                }
                 if !self.residency.has_chunk(coord)
-                    && let Some(supply) = self.residency.take_supply_chunk(coord)
+                    && let Some((supply, supply_mode)) =
+                        self.residency.take_supply_chunk_with_mode(coord)
+                    && supply_mode == desired_mode
                 {
                     self.lighting.enqueue_summary_extract(
                         coord,
                         Arc::clone(&supply),
                         &self.content,
                     );
-                    self.insert_chunk(coord, supply);
+                    self.insert_chunk_with_mode(coord, supply, supply_mode);
                 }
 
-                let target = self.desired_delivery_key(world, lod);
                 if !self.residency.has_chunk(coord) {
                     self.enqueue_gen(coord);
                 }
                 if self.is_delivered_or_staged_matching(lod, target) {
                     continue;
                 }
-                let DeliveryKey::L0Full { input_rev } = target else {
-                    unreachable!("L0 节点的 DeliveryKey 必为 L0Full");
-                };
                 if let CachedMesh::Hit(mesh) = self
                     .scheduling
-                    .cache_get_l0(coord, L0GeometryStamp::new(input_rev))
+                    .cache_get_l0(coord, L0GeometryStamp::new(input_rev, volume_tag))
                 {
                     self.cancel_l0_mesh(coord);
                     self.scheduling.remove_in_flight_mesh(coord);
@@ -452,6 +509,18 @@ impl VisualStreamer {
                     let _ = self.sync_pending_spec_update(lod);
                 }
                 let target = self.desired_delivery_key(world, lod);
+                let DeliveryKey::Coarse { volume_tag, .. } = target else {
+                    unreachable!("粗节点 DeliveryKey 必为 Coarse");
+                };
+                if is_unevaluated_coarse_tag(volume_tag) {
+                    self.delivery.remove_staged(lod);
+                    self.scheduling.remove_in_flight_lod(lod);
+                    let _ = self.scheduling.remove_pending_lod(lod);
+                    if !self.is_delivered_or_staged_matching(lod, target) {
+                        self.stage_node(world, lod, target, None);
+                    }
+                    continue;
+                }
                 if !self.is_delivered_key_current(world, lod)
                     && !self.is_staged_key_current(world, lod)
                     && !self.is_in_flight_key_current(world, lod)
@@ -635,6 +704,19 @@ impl VisualStreamer {
                     {
                         let _ = self.scheduling.remove_pending_lod(lod);
                     }
+                }
+            }
+        }
+
+        if cut_changed || cam_moved || force {
+            let added_set: HashSet<LodCoord> = diff.added.iter().copied().collect();
+            self.reconcile_volume_state_window(world, view.camera_pos, &added_set, focus_chunk);
+            if let Some(prev_pos) = prev_cam {
+                let dx = view.camera_pos[0] - prev_pos[0];
+                let dy = view.camera_pos[1] - prev_pos[1];
+                let dz = view.camera_pos[2] - prev_pos[2];
+                if dx * dx + dy * dy + dz * dz > 16.0 * 16.0 {
+                    self.reconcile_volume_state_window(world, prev_pos, &added_set, focus_chunk);
                 }
             }
         }

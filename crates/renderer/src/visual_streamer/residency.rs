@@ -4,11 +4,12 @@
 
 use std::sync::Arc;
 
-use bevy::platform::collections::{HashMap, HashSet};
+use bevy::platform::collections::HashMap;
 
 use voxel::{CHUNK_VOLUME, ChunkCoord, ChunkData, LodCoord, VoxelSample};
 use world::VoxelWorld;
 
+use super::volume_state::{VisualVolumeMode, l0_nb_slot_bit};
 use crate::lighting::ChunkLightSummary;
 
 /// 纯视觉 L0 驻留缓存与粗刷新版本状态机（全部字段严格私有）。
@@ -17,9 +18,11 @@ pub(super) struct VisualResidency {
     chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
     /// 纯数据供给块缓存（`D \ chunks`）：仅服务于构网 `3×3×3` 输入闭包。
     l0_supply_chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
-    /// 已向 `supply_refcounts` 登记 `3×3×3` 数据闭包的待构网目标块集合。
-    l0_mesh_closures: HashSet<ChunkCoord>,
-    /// 数据供给引用计数：每个在 `l0_mesh_closures` 中的块为其 27 邻域各贡献 `+1`。
+    /// 视觉缓存/供给 L0 体素块生成时的体积模式（`FullVolume` / `SurfaceBand`）。
+    chunk_modes: HashMap<ChunkCoord, VisualVolumeMode>,
+    /// 已向 `supply_refcounts` 登记数据闭包的待构网目标块及 26-bit 活跃邻域掩码（排除 `Unevaluated` 邻块）。
+    l0_mesh_closures: HashMap<ChunkCoord, u32>,
+    /// 数据供给引用计数：每个在 `l0_mesh_closures` 中的块为自身及其活跃邻域各贡献 `+1`。
     supply_refcounts: HashMap<ChunkCoord, u32>,
     uniform_chunks: usize,
     mixed_chunks: usize,
@@ -30,14 +33,16 @@ pub(super) struct VisualResidency {
     content_revs: HashMap<LodCoord, u64>,
     next_refresh_rev: u64,
     air_chunk: Arc<ChunkData>,
+    conservative_solid_rock_chunk: Arc<ChunkData>,
 }
 
 impl VisualResidency {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(rock_sample: VoxelSample) -> Self {
         Self {
             chunks: HashMap::new(),
             l0_supply_chunks: HashMap::new(),
-            l0_mesh_closures: HashSet::new(),
+            chunk_modes: HashMap::new(),
+            l0_mesh_closures: HashMap::new(),
             supply_refcounts: HashMap::new(),
             uniform_chunks: 0,
             mixed_chunks: 0,
@@ -46,12 +51,14 @@ impl VisualResidency {
             content_revs: HashMap::new(),
             next_refresh_rev: 0,
             air_chunk: Arc::new(ChunkData::uniform(VoxelSample::AIR)),
+            conservative_solid_rock_chunk: Arc::new(ChunkData::uniform(rock_sample)),
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.chunks.clear();
         self.l0_supply_chunks.clear();
+        self.chunk_modes.clear();
         self.l0_mesh_closures.clear();
         self.supply_refcounts.clear();
         self.uniform_chunks = 0;
@@ -82,6 +89,16 @@ impl VisualResidency {
     }
 
     #[inline]
+    pub(super) fn conservative_solid_rock_chunk(&self) -> Arc<ChunkData> {
+        Arc::clone(&self.conservative_solid_rock_chunk)
+    }
+
+    #[inline]
+    pub(super) fn chunk_gen_mode(&self, coord: ChunkCoord) -> Option<VisualVolumeMode> {
+        self.chunk_modes.get(&coord).copied()
+    }
+
+    #[inline]
     pub(super) fn uniform_chunk_arc(&self, sample: VoxelSample) -> Arc<ChunkData> {
         if sample == VoxelSample::AIR {
             Arc::clone(&self.air_chunk)
@@ -107,17 +124,24 @@ impl VisualResidency {
         )
     }
 
-    pub(super) fn insert_chunk(&mut self, coord: ChunkCoord, chunk: Arc<ChunkData>) {
+    pub(super) fn insert_chunk_with_mode(
+        &mut self,
+        coord: ChunkCoord,
+        chunk: Arc<ChunkData>,
+        mode: VisualVolumeMode,
+    ) {
         self.l0_supply_chunks.remove(&coord);
+        self.chunk_modes.insert(coord, mode);
         self.add_chunk_stats(&chunk);
         if let Some(prev) = self.chunks.insert(coord, chunk) {
             self.sub_chunk_stats(&prev);
         }
     }
 
-    /// 仅当目标块已在视觉驻留缓存中时原位更新其不可变快照指针。
+    /// 仅当目标块已在视觉驻留缓存中时原位更新其不可变快照指针（权威修改固定为 `FullVolume`）。
     pub(super) fn sync_resident_chunk(&mut self, coord: ChunkCoord, chunk: Arc<ChunkData>) {
         if let Some(slot) = self.chunks.get_mut(&coord) {
+            self.chunk_modes.insert(coord, VisualVolumeMode::FullVolume);
             if Arc::ptr_eq(slot, &chunk) {
                 return;
             }
@@ -135,6 +159,7 @@ impl VisualResidency {
         cached_col_blocked: Option<[u64; 4]>,
     ) -> Option<(Arc<ChunkData>, Option<[u64; 4]>)> {
         let prev = self.chunks.remove(&coord)?;
+        self.chunk_modes.remove(&coord);
         self.sub_chunk_stats(&prev);
         let sky_mask_to_cache = world.has_active_dirty_l0(coord).then(|| {
             cached_col_blocked.unwrap_or_else(|| ChunkLightSummary::extract_col_blocked(&prev))
@@ -148,13 +173,23 @@ impl VisualResidency {
     }
 
     #[inline]
-    pub(super) fn take_supply_chunk(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
-        self.l0_supply_chunks.remove(&coord)
+    pub(super) fn take_supply_chunk_with_mode(
+        &mut self,
+        coord: ChunkCoord,
+    ) -> Option<(Arc<ChunkData>, VisualVolumeMode)> {
+        let chunk = self.l0_supply_chunks.remove(&coord)?;
+        let mode = self
+            .chunk_modes
+            .remove(&coord)
+            .unwrap_or(VisualVolumeMode::FullVolume);
+        Some((chunk, mode))
     }
 
     #[inline]
     pub(super) fn remove_supply_chunk(&mut self, coord: ChunkCoord) {
-        self.l0_supply_chunks.remove(&coord);
+        if self.l0_supply_chunks.remove(&coord).is_some() && !self.chunks.contains_key(&coord) {
+            self.chunk_modes.remove(&coord);
+        }
     }
 
     #[inline]
@@ -174,12 +209,13 @@ impl VisualResidency {
     }
 
     #[inline]
-    pub(super) fn insert_supply_if_needed(
+    pub(super) fn insert_supply_if_needed_with_mode(
         &mut self,
         world: &VoxelWorld,
         coord: ChunkCoord,
         data: Arc<ChunkData>,
         is_clean_baseline: bool,
+        mode: VisualVolumeMode,
     ) -> bool {
         if self.supply_refcounts.contains_key(&coord)
             && !world.vdb_has_chunk(coord)
@@ -187,71 +223,127 @@ impl VisualResidency {
             && !is_clean_baseline
         {
             self.l0_supply_chunks.insert(coord, data);
+            self.chunk_modes.insert(coord, mode);
             return true;
         }
         false
     }
 
     #[inline]
-    pub(super) fn insert_supply_after_remove(
+    pub(super) fn insert_supply_after_remove_with_mode(
         &mut self,
         world: &VoxelWorld,
         coord: ChunkCoord,
         data: Arc<ChunkData>,
         is_clean_baseline: bool,
+        mode: VisualVolumeMode,
     ) -> Option<Arc<ChunkData>> {
         if self.supply_refcounts.contains_key(&coord)
             && !world.vdb_has_chunk(coord)
             && !is_clean_baseline
         {
             self.l0_supply_chunks.insert(coord, data);
+            self.chunk_modes.insert(coord, mode);
             None
         } else {
             Some(data)
         }
     }
 
-    pub(super) fn register_l0_closure(&mut self, coord: ChunkCoord) -> bool {
-        if !self.l0_mesh_closures.insert(coord) {
-            return false;
-        }
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    if let Some(nb) = coord.offset(dx, dy, dz) {
-                        *self.supply_refcounts.entry(nb).or_insert(0) += 1;
-                    }
-                }
+    fn decrement_supply_ref(&mut self, nb: ChunkCoord, released: &mut Vec<ChunkCoord>) {
+        let mut release = false;
+        if let Some(rc) = self.supply_refcounts.get_mut(&nb) {
+            *rc = rc.saturating_sub(1);
+            if *rc == 0 {
+                release = true;
             }
         }
-        true
+        if release {
+            self.supply_refcounts.remove(&nb);
+            if self.l0_supply_chunks.remove(&nb).is_some() && !self.chunks.contains_key(&nb) {
+                self.chunk_modes.remove(&nb);
+            }
+            released.push(nb);
+        }
     }
 
-    /// 注销 `coord` 的 27 邻域闭包并递减引用计数；返回本次引用计数归零的邻块清单。
+    /// 按 26-bit 活跃邻域掩码登记或差量更新 `coord` 的供给闭包；绝不为 `Unevaluated` 邻块加引用。
+    pub(super) fn register_l0_closure_with_mask(
+        &mut self,
+        coord: ChunkCoord,
+        active_nb_mask: u32,
+    ) -> (bool, Vec<ChunkCoord>) {
+        let mut released = Vec::new();
+        if let Some(&old_mask) = self.l0_mesh_closures.get(&coord) {
+            if old_mask == active_nb_mask {
+                return (false, released);
+            }
+            self.l0_mesh_closures.insert(coord, active_nb_mask);
+            for slot in 0..27_usize {
+                if slot == 13 {
+                    continue;
+                }
+                let bit = 1_u32 << l0_nb_slot_bit(slot);
+                let had = (old_mask & bit) != 0;
+                let want = (active_nb_mask & bit) != 0;
+                if had == want {
+                    continue;
+                }
+                let dx = (slot % 3) as i64 - 1;
+                let dy = ((slot / 3) % 3) as i64 - 1;
+                let dz = (slot / 9) as i64 - 1;
+                let Some(nb) = coord.offset(dx, dy, dz) else {
+                    continue;
+                };
+                if want {
+                    *self.supply_refcounts.entry(nb).or_insert(0) += 1;
+                } else {
+                    self.decrement_supply_ref(nb, &mut released);
+                }
+            }
+            return (false, released);
+        }
+
+        self.l0_mesh_closures.insert(coord, active_nb_mask);
+        *self.supply_refcounts.entry(coord).or_insert(0) += 1;
+        for slot in 0..27_usize {
+            if slot == 13 {
+                continue;
+            }
+            let bit = 1_u32 << l0_nb_slot_bit(slot);
+            if (active_nb_mask & bit) == 0 {
+                continue;
+            }
+            let dx = (slot % 3) as i64 - 1;
+            let dy = ((slot / 3) % 3) as i64 - 1;
+            let dz = (slot / 9) as i64 - 1;
+            if let Some(nb) = coord.offset(dx, dy, dz) {
+                *self.supply_refcounts.entry(nb).or_insert(0) += 1;
+            }
+        }
+        (true, released)
+    }
+
+    /// 注销 `coord` 的已登记活跃闭包并递减引用计数；返回本次引用计数归零的邻块清单。
     pub(super) fn unregister_l0_closure(&mut self, coord: ChunkCoord) -> Vec<ChunkCoord> {
         let mut released = Vec::new();
-        if !self.l0_mesh_closures.remove(&coord) {
+        let Some(old_mask) = self.l0_mesh_closures.remove(&coord) else {
             return released;
-        }
-        for dz in -1_i64..=1 {
-            for dy in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    let Some(nb) = coord.offset(dx, dy, dz) else {
-                        continue;
-                    };
-                    let mut release = false;
-                    if let Some(rc) = self.supply_refcounts.get_mut(&nb) {
-                        *rc = rc.saturating_sub(1);
-                        if *rc == 0 {
-                            release = true;
-                        }
-                    }
-                    if release {
-                        self.supply_refcounts.remove(&nb);
-                        self.l0_supply_chunks.remove(&nb);
-                        released.push(nb);
-                    }
-                }
+        };
+        self.decrement_supply_ref(coord, &mut released);
+        for slot in 0..27_usize {
+            if slot == 13 {
+                continue;
+            }
+            let bit = 1_u32 << l0_nb_slot_bit(slot);
+            if (old_mask & bit) == 0 {
+                continue;
+            }
+            let dx = (slot % 3) as i64 - 1;
+            let dy = ((slot / 3) % 3) as i64 - 1;
+            let dz = (slot / 9) as i64 - 1;
+            if let Some(nb) = coord.offset(dx, dy, dz) {
+                self.decrement_supply_ref(nb, &mut released);
             }
         }
         released

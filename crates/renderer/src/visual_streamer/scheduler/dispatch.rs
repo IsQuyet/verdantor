@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use voxel::{ChunkCoord, LodCoord};
+use voxel::{ChunkCoord, LodCoord, RegionClass};
 use world::VoxelWorld;
 use worldgen::WorldgenScratch;
 
@@ -15,9 +15,14 @@ use crate::{
         build_l0_mesh,
         coarse_mesh::CoarseMeshJob,
         delivery_key::{DeliveredNode, DeliveryKey},
-        is_guaranteed_empty_l0, load_or_generate_chunk, pack_surface_with_tls_scaled,
+        is_guaranteed_empty_l0, load_or_generate_chunk_with_mode, pack_surface_with_tls_scaled,
         scheduling::{InFlightL0Mesh, InFlightLodMesh},
-        streamer_pool, with_surface_scratch,
+        streamer_pool,
+        volume_state::{
+            L0_VOLUME_TAG_UNEVALUATED, VisualVolumeMode, is_full_volume_coarse_tag,
+            is_unevaluated_coarse_tag, unevaluated_face_mask_from_coarse_tag,
+        },
+        with_surface_scratch,
     },
 };
 
@@ -27,6 +32,7 @@ impl VisualStreamer {
             WorkerDone::Gen {
                 coord,
                 ticket,
+                mode,
                 data,
                 summary,
             } => {
@@ -47,14 +53,27 @@ impl VisualStreamer {
                     None => (data, false),
                 };
 
+                let current_mode = self.effective_l0_gen_mode(world, coord);
+                if !vdb_override && Some(mode) != current_mode {
+                    if current_mode.is_some() {
+                        self.enqueue_gen(coord);
+                    }
+                    return;
+                }
+                let eff_mode = if vdb_override {
+                    VisualVolumeMode::FullVolume
+                } else {
+                    mode
+                };
+
                 if had_visual {
                     let auth_summary = if vdb_override { None } else { summary };
-                    self.install_loaded_l0_chunk(world, coord, auth_data, auth_summary);
+                    self.install_loaded_l0_chunk(world, coord, auth_data, auth_summary, eff_mode);
                 } else {
                     let is_clean = self.clean_uniform_baseline_chunk(world, coord).is_some();
-                    let _ = self
-                        .residency
-                        .insert_supply_if_needed(world, coord, auth_data, is_clean);
+                    let _ = self.residency.insert_supply_if_needed_with_mode(
+                        world, coord, auth_data, is_clean, eff_mode,
+                    );
                     self.wake_waiting_l0_meshes_for_data(world, coord);
                 }
             }
@@ -72,30 +91,49 @@ impl VisualStreamer {
                 }
 
                 let lod = LodCoord::l0(coord);
-                let DeliveryKey::L0Full { input_rev } = key else {
+                let DeliveryKey::L0Full {
+                    input_rev,
+                    volume_tag,
+                } = key
+                else {
                     unreachable!("WorkerDone::Mesh 必携带 DeliveryKey::L0Full");
                 };
                 let current_rev = world.surface_input_rev(coord);
+                let target_tag = self.l0_volume_tag(world, coord);
                 let need_visual = self.scheduling.lod_tree().contains_l0(coord);
                 if !need_visual {
-                    if input_rev == current_rev {
+                    if input_rev == current_rev && volume_tag == target_tag {
                         self.scheduling.cache_insert_l0(
                             coord,
-                            L0GeometryStamp::new(input_rev),
+                            L0GeometryStamp::new(input_rev, volume_tag),
                             mesh,
                         );
                     }
                     return;
                 }
 
-                if input_rev != current_rev {
+                if target_tag == L0_VOLUME_TAG_UNEVALUATED {
+                    self.cancel_l0_mesh(coord);
+                    self.stage_node(
+                        world,
+                        lod,
+                        DeliveryKey::L0Full {
+                            input_rev: current_rev,
+                            volume_tag: target_tag,
+                        },
+                        None,
+                    );
+                    return;
+                }
+
+                if input_rev != current_rev || volume_tag != target_tag {
                     self.schedule_l0_mesh(world, coord);
                     return;
                 }
 
                 self.scheduling.cache_insert_l0(
                     coord,
-                    L0GeometryStamp::new(current_rev),
+                    L0GeometryStamp::new(current_rev, target_tag),
                     mesh.clone(),
                 );
                 self.stage_node(
@@ -103,6 +141,7 @@ impl VisualStreamer {
                     lod,
                     DeliveryKey::L0Full {
                         input_rev: current_rev,
+                        volume_tag: target_tag,
                     },
                     mesh,
                 );
@@ -123,6 +162,7 @@ impl VisualStreamer {
                 let DeliveryKey::Coarse {
                     spec,
                     content_rev: job_content_rev,
+                    volume_tag,
                 } = key
                 else {
                     unreachable!("WorkerDone::LodMesh 必携带 DeliveryKey::Coarse");
@@ -135,7 +175,8 @@ impl VisualStreamer {
                 }
                 self.scheduling
                     .record_coarse_error_scale(coord, error_scale);
-                self.scheduling.cache_insert(coord, spec, mesh.clone());
+                self.scheduling
+                    .cache_insert(coord, spec, volume_tag, mesh.clone());
                 if !self.is_desired(coord) {
                     if !self.is_delivered(coord) {
                         self.residency.clear_coarse_refresh(coord);
@@ -156,7 +197,7 @@ impl VisualStreamer {
         }
     }
 
-    pub(super) fn enqueue_or_stage_cached_lod(
+    pub(in crate::visual_streamer) fn enqueue_or_stage_cached_lod(
         &mut self,
         world: &VoxelWorld,
         lod: LodCoord,
@@ -166,11 +207,19 @@ impl VisualStreamer {
         if self.is_delivered_key_current(world, lod) {
             return;
         }
-        let DeliveryKey::Coarse { spec, .. } = target else {
+        let DeliveryKey::Coarse {
+            spec, volume_tag, ..
+        } = target
+        else {
             unreachable!("enqueue_or_stage_cached_lod 仅用于粗节点");
         };
+        if is_unevaluated_coarse_tag(volume_tag) {
+            let _ = self.scheduling.remove_pending_lod(lod);
+            self.stage_node(world, lod, target, None);
+            return;
+        }
         if !self.residency.has_coarse_refresh(lod)
-            && let CachedMesh::Hit(mesh) = self.scheduling.cache_get(lod, spec)
+            && let CachedMesh::Hit(mesh) = self.scheduling.cache_get(lod, spec, volume_tag)
         {
             let error_scale = mesh.as_deref().map_or(1.0, |m| m.error_scale);
             self.scheduling.record_coarse_error_scale(lod, error_scale);
@@ -326,28 +375,44 @@ impl VisualStreamer {
                 self.wake_waiting_l0_meshes_for_data(world, coord);
                 continue;
             }
+            let Some(gen_mode) = self.effective_l0_gen_mode(world, coord) else {
+                continue;
+            };
             if let Some(vdb_data) = world.vdb_chunk_arc(coord) {
                 if need_visual {
-                    self.install_loaded_l0_chunk(world, coord, vdb_data, None);
+                    self.install_loaded_l0_chunk(
+                        world,
+                        coord,
+                        vdb_data,
+                        None,
+                        VisualVolumeMode::FullVolume,
+                    );
                 } else {
                     self.wake_waiting_l0_meshes_for_data(world, coord);
                 }
                 continue;
             }
             let ticket = self.scheduling.alloc_ticket();
-            self.scheduling.insert_in_flight_gen(coord, ticket);
+            self.scheduling
+                .insert_in_flight_gen(coord, ticket, gen_mode);
             let generator = self.generator;
             let cold_source = world.cold_source().cloned();
             let content = need_visual.then(|| Arc::clone(&self.content));
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
-                let data = load_or_generate_chunk(cold_source.as_deref(), &generator, coord);
+                let data = load_or_generate_chunk_with_mode(
+                    cold_source.as_deref(),
+                    &generator,
+                    coord,
+                    gen_mode,
+                );
                 let summary = content
                     .as_deref()
                     .map(|c| ChunkLightSummary::extract(&data, c));
                 let _ = tx.send(WorkerDone::Gen {
                     coord,
                     ticket,
+                    mode: gen_mode,
                     data,
                     summary,
                 });
@@ -378,10 +443,21 @@ impl VisualStreamer {
             }
 
             let input_rev = world.surface_input_rev(coord);
-            let mesh_key = DeliveryKey::L0Full { input_rev };
+            let volume_tag = self.l0_volume_tag(world, coord);
+            let mesh_key = DeliveryKey::L0Full {
+                input_rev,
+                volume_tag,
+            };
+            if volume_tag == L0_VOLUME_TAG_UNEVALUATED {
+                self.cancel_l0_mesh(coord);
+                if !self.is_delivered_or_staged_matching(lod, mesh_key) {
+                    self.stage_node(world, lod, mesh_key, None);
+                }
+                continue;
+            }
             if let CachedMesh::Hit(mesh) = self
                 .scheduling
-                .cache_get_l0(coord, L0GeometryStamp::new(input_rev))
+                .cache_get_l0(coord, L0GeometryStamp::new(input_rev, volume_tag))
             {
                 self.cancel_l0_mesh(coord);
                 if !self.is_delivered_or_staged_matching(lod, mesh_key) {
@@ -398,8 +474,11 @@ impl VisualStreamer {
             if is_guaranteed_empty_l0(&slots) {
                 if short_circuited < MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH {
                     self.cancel_l0_mesh(coord);
-                    self.scheduling
-                        .cache_insert_l0(coord, L0GeometryStamp::new(input_rev), None);
+                    self.scheduling.cache_insert_l0(
+                        coord,
+                        L0GeometryStamp::new(input_rev, volume_tag),
+                        None,
+                    );
                     self.stage_node(world, lod, mesh_key, None);
                     short_circuited += 1;
                 }
@@ -468,15 +547,31 @@ impl VisualStreamer {
                 continue;
             }
             let target = self.desired_delivery_key(world, coord);
-            let DeliveryKey::Coarse { spec, .. } = target else {
+            let DeliveryKey::Coarse {
+                spec, volume_tag, ..
+            } = target
+            else {
                 unreachable!("pending_lod 仅包含粗节点");
             };
-            if !self.residency.has_coarse_refresh(coord)
-                && !world.lod_overlay().has_dirty_in_node(coord)
-                && !self.classify_lod_node_cached(coord).may_have_surface()
-            {
+            if is_unevaluated_coarse_tag(volume_tag) {
                 self.stage_node(world, coord, target, None);
                 continue;
+            }
+            if !self.residency.has_coarse_refresh(coord)
+                && !world.lod_overlay().has_dirty_in_node(coord)
+            {
+                let face_mask = unevaluated_face_mask_from_coarse_tag(volume_tag);
+                let class = if is_full_volume_coarse_tag(volume_tag) {
+                    self.classify_lod_node_cached(coord)
+                } else {
+                    self.classify_macro_lod_node_cached(coord)
+                };
+                if !class.may_have_surface()
+                    && (face_mask == 0 || class == RegionClass::AlwaysSolid)
+                {
+                    self.stage_node(world, coord, target, None);
+                    continue;
+                }
             }
             let ticket = self.scheduling.alloc_ticket();
             let is_coarsening = self.coarsening_priority_level(coord).is_some();
@@ -508,7 +603,7 @@ impl VisualStreamer {
                     with_surface_scratch(|ms, out| {
                         let error_scale = if let Ok(mut gs) = gen_cell.try_borrow_mut() {
                             CoarseMeshJob::run_or_procedural(
-                                coarse_job, &generator, coord, &mut gs, ms, spec, out,
+                                coarse_job, &generator, coord, &mut gs, ms, spec, volume_tag, out,
                             )
                         } else {
                             CoarseMeshJob::run_or_procedural(
@@ -518,6 +613,7 @@ impl VisualStreamer {
                                 &mut WorldgenScratch::default(),
                                 ms,
                                 spec,
+                                volume_tag,
                                 out,
                             )
                         };

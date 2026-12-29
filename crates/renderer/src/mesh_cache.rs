@@ -29,12 +29,16 @@ pub(crate) const DEFAULT_MESH_LRU_MAX_BYTES: usize = 24 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct L0GeometryStamp {
     pub(crate) input_rev: u64,
+    pub(crate) volume_tag: u64,
 }
 
 impl L0GeometryStamp {
     #[inline]
-    pub(crate) const fn new(input_rev: u64) -> Self {
-        Self { input_rev }
+    pub(crate) const fn new(input_rev: u64, volume_tag: u64) -> Self {
+        Self {
+            input_rev,
+            volume_tag,
+        }
     }
 }
 
@@ -42,19 +46,26 @@ impl L0GeometryStamp {
 struct MeshCacheKey {
     coord: LodCoord,
     transition: TransitionSpec,
+    coarse_volume_tag: u8,
 }
 
 impl MeshCacheKey {
     #[inline]
-    const fn new(coord: LodCoord, transition: TransitionSpec) -> Self {
+    const fn new(coord: LodCoord, transition: TransitionSpec, coarse_volume_tag: u8) -> Self {
         let canonical = if coord.level == 0 || transition.faces == 0 {
             TransitionSpec::NONE
         } else {
             transition
         };
+        let tag = if coord.level == 0 {
+            0
+        } else {
+            coarse_volume_tag
+        };
         Self {
             coord,
             transition: canonical,
+            coarse_volume_tag: tag,
         }
     }
 }
@@ -109,7 +120,7 @@ impl MeshLruCache {
         mesh: Option<Arc<PackedTerrainMesh>>,
     ) {
         self.insert_entry(
-            MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE),
+            MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE, 0),
             Some(validity),
             mesh,
         );
@@ -118,7 +129,7 @@ impl MeshLruCache {
     /// 按期望的 [`L0GeometryStamp`] 命中 `L0` 缓存；若命中过期印记则就地淘汰并返回 [`CachedMesh::Miss`]。
     #[must_use]
     pub(crate) fn get_l0(&mut self, coord: ChunkCoord, expected: L0GeometryStamp) -> CachedMesh {
-        let key = MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE);
+        let key = MeshCacheKey::new(LodCoord::l0(coord), TransitionSpec::NONE, 0);
         let matches = self
             .entries
             .get(&key)
@@ -137,17 +148,23 @@ impl MeshLruCache {
         &mut self,
         coord: LodCoord,
         transition: TransitionSpec,
+        volume_tag: u8,
         mesh: Option<Arc<PackedTerrainMesh>>,
     ) {
         debug_assert!(coord.level > 0, "L0 网格必须通过 insert_l0 入缓存");
-        self.insert_entry(MeshCacheKey::new(coord, transition), None, mesh);
+        self.insert_entry(MeshCacheKey::new(coord, transition, volume_tag), None, mesh);
     }
 
-    /// 按坐标与过渡掩码命中粗 `LOD` 缓存并刷新其最近使用时间戳。
+    /// 按坐标、过渡掩码与视觉体积状态印记命中粗 `LOD` 缓存并刷新其最近使用时间戳。
     #[must_use]
-    pub(crate) fn get(&mut self, coord: LodCoord, transition: TransitionSpec) -> CachedMesh {
+    pub(crate) fn get(
+        &mut self,
+        coord: LodCoord,
+        transition: TransitionSpec,
+        volume_tag: u8,
+    ) -> CachedMesh {
         debug_assert!(coord.level > 0, "L0 网格必须通过 get_l0 读取");
-        self.get_key(MeshCacheKey::new(coord, transition))
+        self.get_key(MeshCacheKey::new(coord, transition, volume_tag))
     }
 
     fn insert_entry(
@@ -231,6 +248,7 @@ impl MeshLruCache {
         self.entries.contains_key(&MeshCacheKey::new(
             LodCoord::l0(coord),
             TransitionSpec::NONE,
+            0,
         ))
     }
 
@@ -306,7 +324,7 @@ mod tests {
         let g0 = dummy_packed(2).unwrap();
         let g1 = dummy_packed(2).unwrap();
         let g2 = dummy_packed(2).unwrap();
-        let s0 = L0GeometryStamp::new(0);
+        let s0 = L0GeometryStamp::new(0, 1);
 
         cache.insert_l0(c0, s0, Some(Arc::clone(&g0)));
         cache.insert_l0(c1, s0, Some(Arc::clone(&g1)));
@@ -323,8 +341,11 @@ mod tests {
         assert!(matches!(cache.get_l0(c0, s0), CachedMesh::Hit(Some(_))));
         assert!(matches!(cache.get_l0(c2, s0), CachedMesh::Hit(Some(_))));
 
-        // 版本递增后读取过期 L0 条目必须自动失效并回收其字节预算，不误复用。
-        let next_rev = L0GeometryStamp::new(1);
+        // volume_tag 变化或版本递增后读取过期 L0 条目必须自动失效并回收其字节预算，不误复用。
+        let other_tag = L0GeometryStamp::new(0, 2);
+        assert!(matches!(cache.get_l0(c0, other_tag), CachedMesh::Miss));
+        cache.insert_l0(c0, s0, Some(Arc::clone(&g0)));
+        let next_rev = L0GeometryStamp::new(1, 1);
         let bytes_before = cache.total_bytes();
         assert!(matches!(cache.get_l0(c0, next_rev), CachedMesh::Miss));
         assert!(!cache.contains_l0(c0));
@@ -353,21 +374,26 @@ mod tests {
         let ga = dummy_packed(1).unwrap();
         let gb = dummy_packed(2).unwrap();
 
-        cache.insert(l1, spec_a, Some(Arc::clone(&ga)));
-        cache.insert(l1, spec_b, Some(Arc::clone(&gb)));
-        assert_eq!(cache.len(), 2);
+        cache.insert(l1, spec_a, 0x40, Some(Arc::clone(&ga)));
+        cache.insert(l1, spec_b, 0x40, Some(Arc::clone(&gb)));
+        cache.insert(l1, spec_a, 0x80, Some(Arc::clone(&gb)));
+        assert_eq!(cache.len(), 3);
         assert!(matches!(
-            cache.get(l1, TransitionSpec::NONE),
+            cache.get(l1, TransitionSpec::NONE, 0x40),
             CachedMesh::Miss
         ));
-        let CachedMesh::Hit(Some(ha)) = cache.get(l1, spec_a) else {
+        let CachedMesh::Hit(Some(ha)) = cache.get(l1, spec_a, 0x40) else {
             panic!("spec_a hit");
         };
-        let CachedMesh::Hit(Some(hb)) = cache.get(l1, spec_b) else {
+        let CachedMesh::Hit(Some(hb)) = cache.get(l1, spec_b, 0x40) else {
             panic!("spec_b hit");
+        };
+        let CachedMesh::Hit(Some(hc)) = cache.get(l1, spec_a, 0x80) else {
+            panic!("spec_a full_volume hit");
         };
         assert!(Arc::ptr_eq(&ha, &ga));
         assert!(Arc::ptr_eq(&hb, &gb));
+        assert!(Arc::ptr_eq(&hc, &gb));
 
         cache.invalidate(l1);
         assert_eq!(cache.len(), 0);
