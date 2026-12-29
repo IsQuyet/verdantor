@@ -166,7 +166,7 @@ impl GpuMeshLru {
     }
 }
 
-/// 区块是否应参与定向太阳阴影投射（仅依据物理天光与封闭地下状态，与几何 LOD 层级无关）。
+/// 区块是否应参与定向太阳阴影投射（仅依据物理天光状态，与几何 LOD 层级无关）。
 #[inline]
 #[must_use]
 pub(super) const fn chunk_casts_shadow(has_skylight: bool) -> bool {

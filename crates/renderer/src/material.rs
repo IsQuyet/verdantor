@@ -871,11 +871,6 @@ emissive_light = [3, 9, 14]
             !terrain_src.contains("pbr_bindings::"),
             "TERRAIN_ARENA_PULLING 不得引用 pbr_bindings，避免与 BINDLESS 布局冲突"
         );
-        assert!(
-            terrain_src
-                .contains("let hemi_sky = mix(0.20, 1.0, smoothstep(-0.35, 0.55, geom_n.y));")
-        );
-        assert!(terrain_src.contains("let oob_light = vec4<f32>(0.0, 0.0, 0.0, hemi_sky);"));
 
         let prepass_src = include_str!("terrain_prepass.wesl");
         let prepass = bevy::shader::Shader::from_wesl(

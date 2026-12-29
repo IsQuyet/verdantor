@@ -332,7 +332,16 @@ impl TerrainGenerator {
             params.span_x + params.halo_neg + params.halo_pos,
             params.span_z + params.halo_neg + params.halo_pos,
         );
+        self.classify_local_with_bounds(params, local_min_rel_h, local_max_rel_h)
+    }
 
+    #[inline]
+    fn classify_local_with_bounds(
+        &self,
+        params: &RegionBoxParams,
+        local_min_rel_h: f32,
+        local_max_rel_h: f32,
+    ) -> RegionClass {
         // 严格位于地表之上：全在海平面以上为纯空天，全在海平面以下为均匀纯水体。
         if params.rel_min_y >= local_max_rel_h + 2.5 * self.max_normalizer {
             if params.halo_min_y >= params.sea_i {
@@ -434,32 +443,67 @@ impl TerrainGenerator {
         }
         let edge = i128::from(CHUNK_EDGE);
         let (_, max_bound_m) = self.non_uniform_y_bounds_m();
-        let max_solid_v = (f64::from(max_bound_m) / f64::from(VOXEL_SIZE_METERS)).ceil() as i128;
-        let proc_top_cy = max_solid_v
-            .div_euclid(edge)
-            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-        let eff_hi = cy_hi_incl.map_or(proc_top_cy, |hi| hi.min(proc_top_cy));
+        let eff_hi = if max_bound_m.is_finite() {
+            let max_solid_v =
+                (f64::from(max_bound_m) / f64::from(VOXEL_SIZE_METERS)).ceil() as i128;
+            let proc_top_cy = max_solid_v
+                .div_euclid(edge)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                as i64;
+            cy_hi_incl.map_or(proc_top_cy, |hi| hi.min(proc_top_cy))
+        } else {
+            let Some(hi) = cy_hi_incl else {
+                return [0; 4];
+            };
+            hi
+        };
         if cy_lo > eff_hi {
             return [0; 4];
         }
 
+        let dirty_sorted: Vec<i64> = if dirty_ys.is_empty() {
+            Vec::new()
+        } else {
+            let mut v: Vec<i64> = dirty_ys
+                .iter()
+                .copied()
+                .filter(|&cy| cy >= cy_lo && cy <= eff_hi)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+
         let ox = i128::from(cx) * edge;
         let oz = i128::from(cz) * edge;
 
-        // 1. 通用 3D 区间分类：先自底向上扫描未脏区块；遇到任意 AlwaysSolid 立即 O(1) 全列遮断，
-        //    跳过 AlwaysAir / AlwaysWater，并收集 MaybeSurface 区块以供自顶向下精细探测。
+        // 1. 通用 3D 区间分类：先自底向上扫描未脏区块，同列仅计算一次 5×5 局部高度包络；
+        //    遇到任意 AlwaysSolid 立即 O(1) 返回 remaining_beam，跳过 AlwaysAir / AlwaysWater。
+        let mut dirty_idx = 0_usize;
         let mut maybe_cys = Vec::new();
+        let mut local_bounds: Option<(f32, f32)> = None;
         for cy in cy_lo..=eff_hi {
-            if dirty_ys.contains(&cy) {
+            if dirty_sorted.get(dirty_idx) == Some(&cy) {
+                dirty_idx += 1;
                 continue;
             }
             let oy = i128::from(cy) * edge;
-            match self.classify_voxel_box_opt_halo(
+            let params = self.region_box_params_with_detail(
                 [ox, oy, oz],
                 [ox + edge, oy + edge, oz + edge],
                 false,
-            ) {
-                RegionClass::AlwaysSolid => return [u64::MAX; 4],
+                true,
+                0.0,
+            );
+            let class = if let Some(c) = self.try_classify_analytic(&params) {
+                c
+            } else {
+                let (min_h, max_h) = *local_bounds
+                    .get_or_insert_with(|| self.local_height_bounds(ox, oz, edge, edge));
+                self.classify_local_with_bounds(&params, min_h, max_h)
+            };
+            match class {
+                RegionClass::AlwaysSolid => return remaining_beam,
                 RegionClass::AlwaysAir | RegionClass::AlwaysWater => {}
                 RegionClass::MaybeSurface => maybe_cys.push(cy),
             }
@@ -468,23 +512,22 @@ impl TerrainGenerator {
             return [0; 4];
         }
 
-        // 2. 自顶向下对 MaybeSurface 区块执行 16×16 精确 8/8 实心单元探测，命中即清位并支持全遮断早退。
+        // 2. 按 (lz, lx) 列外循环 + MaybeSurface 块自顶向下内循环，保持 4 根高度列与洞穴格缓存高度局部性。
         let mut blocked = [0_u64; 4];
-        let mut remaining = remaining_beam;
         let mut sampler = ProceduralL0Sampler::new(self);
 
-        'chunks: for &cy in maybe_cys.iter().rev() {
-            let oy = i128::from(cy) * edge;
-            for lz in 0..16_usize {
-                let wz0 = oz + (lz as i128) * 2;
-                for lx in 0..16_usize {
-                    let bit = lx + 16 * lz;
-                    let word = bit >> 6;
-                    let mask = 1_u64 << (bit & 63);
-                    if (remaining[word] & mask) == 0 {
-                        continue;
-                    }
-                    let wx0 = ox + (lx as i128) * 2;
+        for lz in 0..16_usize {
+            let wz0 = oz + (lz as i128) * 2;
+            for lx in 0..16_usize {
+                let bit = lx + 16 * lz;
+                let word = bit >> 6;
+                let mask = 1_u64 << (bit & 63);
+                if (remaining_beam[word] & mask) == 0 {
+                    continue;
+                }
+                let wx0 = ox + (lx as i128) * 2;
+                'col_cys: for &cy in maybe_cys.iter().rev() {
+                    let oy = i128::from(cy) * edge;
                     for ly in (0..16_usize).rev() {
                         let wy0 = oy + (ly as i128) * 2;
                         let mut opaque = true;
@@ -503,11 +546,7 @@ impl TerrainGenerator {
                         }
                         if opaque {
                             blocked[word] |= mask;
-                            remaining[word] &= !mask;
-                            if remaining == [0; 4] {
-                                break 'chunks;
-                            }
-                            break;
+                            break 'col_cys;
                         }
                     }
                 }

@@ -1225,13 +1225,26 @@ fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
                 }
             }
 
-            // 部分 remaining_beam 仅检查透光列并正确屏蔽未请求位（在非 AlwaysSolid 表面带验证）。
+            // 部分 remaining_beam 在含 AlwaysSolid 的深区间（cy_lo = -6）必须严格返回 remaining_beam，
+            // 在仅含表面带区间（cy = 0..=2）同样精确屏蔽未请求位。
             let partial_beam = [
                 0xAAAA_5555_AAAA_5555,
                 0x0F0F_F0F0_0F0F_F0F0,
                 0x00FF_00FF_FF00_FF00,
                 0x1234_5678_9ABC_DEF0,
             ];
+            assert_eq!(
+                generator.column_procedural_sky_blocked_mask(
+                    cx,
+                    cz,
+                    -6,
+                    Some(2),
+                    &[],
+                    partial_beam
+                ),
+                partial_beam,
+                "{label}: col=({cx},{cz}) 含 AlwaysSolid 区间下部分 remaining_beam 必须严格返回 remaining_beam"
+            );
             let full_ref = reference_col_blocked(&generator, cx, cz, 0, 2, &[]);
             let partial_actual =
                 generator.column_procedural_sky_blocked_mask(cx, cz, 0, Some(2), &[], partial_beam);
@@ -1247,6 +1260,22 @@ fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
             );
         }
 
+        // 未排序且含重复的 dirty_ys 必须与已排序语义一致。
+        let unsorted_dirty = &[1, -2, 0, -2, -1];
+        let unsorted_expected = reference_col_blocked(&generator, 1, -2, -3, 3, unsorted_dirty);
+        let unsorted_actual = generator.column_procedural_sky_blocked_mask(
+            1,
+            -2,
+            -3,
+            Some(3),
+            unsorted_dirty,
+            [u64::MAX; 4],
+        );
+        assert_eq!(
+            unsorted_actual, unsorted_expected,
+            "{label}: 未排序/重复 dirty_ys 必须与逐块参考掩码逐位一致"
+        );
+
         // cy_hi_incl == None 同样需覆盖程序化顶界并与高上界参考一致。
         let unbounded_expected = reference_col_blocked(&generator, 1, -2, -2, 8, &[0]);
         let unbounded_actual =
@@ -1254,6 +1283,48 @@ fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
         assert_eq!(
             unbounded_actual, unbounded_expected,
             "{label}: cy_hi_incl=None 必须与无上界参考逐位一致"
+        );
+    }
+
+    // 1. AlwaysWater 纯水区间不遮挡天光（必须返回 [0; 4]）。
+    let ocean_gen = TerrainGenerator::new(TerrainConfig {
+        seed: 19,
+        base_height: -64,
+        sea_level: 128,
+        relief: 8.0,
+        caves: false,
+    });
+    assert_eq!(
+        ocean_gen.classify_lod_node(LodCoord::l0(ChunkCoord::new(0, 1, 0))),
+        RegionClass::AlwaysWater
+    );
+    assert_eq!(
+        ocean_gen.column_procedural_sky_blocked_mask(0, 0, 0, Some(3), &[], [u64::MAX; 4]),
+        [0; 4],
+        "AlwaysWater 纯水区间不得遮挡天光"
+    );
+
+    // 2. 高起伏山谷多块跨度（无 AlwaysSolid 跨越多个区块）与逐块 8/8 参考掩码逐位一致。
+    let high_relief_gen = TerrainGenerator::new(TerrainConfig {
+        seed: 2026,
+        base_height: 0,
+        sea_level: -128,
+        relief: 120.0,
+        caves: true,
+    });
+    for &(cx, cz) in &[(0, 0), (2, -3), (-4, 5)] {
+        let expected = reference_col_blocked(&high_relief_gen, cx, cz, -4, 6, &[0, 2]);
+        let actual = high_relief_gen.column_procedural_sky_blocked_mask(
+            cx,
+            cz,
+            -4,
+            Some(6),
+            &[0, 2],
+            [u64::MAX; 4],
+        );
+        assert_eq!(
+            actual, expected,
+            "高起伏多区块山谷 col=({cx},{cz}) 必须与逐块参考掩码逐位一致"
         );
     }
 }

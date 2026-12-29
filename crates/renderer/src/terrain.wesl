@@ -222,13 +222,13 @@ fn vertex(in: TerrainVertex) -> TerrainVertexOutput {
 }
 
 /// 沿几何法线外推 0.5m 后执行 2-tap 硬件三线性遮挡感知采样（与 8 角点防穿墙插值数学等价）。
-/// 越出 192m 环形光照体窗口时基于几何法线 `geom_n.y` 执行平滑半球天光衰减回退（底面/倒悬压暗至 0.20）。
+/// 越出 256m × 192m × 256m 环形光照体窗口时基于几何法线 `geom_n.y` 执行平滑半球天光衰减回退（仅对朝下倒悬/底面压暗至 0.12，露天水平与垂直崖壁保持 1.0）。
 fn sample_voxel_light(local_pos: vec3<f32>, geom_n: vec3<f32>) -> vec4<f32> {
     let p_local = local_pos + geom_n * 0.5;
     let half_ext = terrain_uniform.light_vol_half_extents.xyz;
     let norm_d = abs(p_local - terrain_uniform.light_vol_center_local.xyz) / half_ext;
     let edge = max(norm_d.x, max(norm_d.y, norm_d.z));
-    let hemi_sky = mix(0.20, 1.0, smoothstep(-0.35, 0.55, geom_n.y));
+    let hemi_sky = mix(0.12, 1.0, smoothstep(-0.60, 0.0, geom_n.y));
     let oob_light = vec4<f32>(0.0, 0.0, 0.0, hemi_sky);
     if edge >= 0.99 {
         return oob_light;
