@@ -1048,3 +1048,149 @@ fn scheduling_frustum_far_clip_change_exceeds_update_threshold() {
 
     streamer.shutdown();
 }
+
+#[test]
+fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
+    use mesher::{SurfaceGeometry, SurfaceScratch, TransitionFace, TransitionSpec};
+    use worldgen::WorldgenScratch;
+
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 24.0,
+        caves: true,
+    });
+    let content = ContentRegistry::builtin_core_arc();
+    let brick = core_brick(&content);
+    let world = VoxelWorld::new(generator, content.emissive_rules());
+    let mut gen_scratch = WorldgenScratch::default();
+    let mut surf_scratch = SurfaceScratch::default();
+
+    // 1. 以程序化基线子块作为“无差异脏叠加”对照，验证 Overlay 路径（含 CaveGridMeta 复用、
+    //    相交面 OverlayL0Sampler 与不相交面纯程序化采样）与纯程序化路径逐顶点逐索引一致。
+    let spec_multi = TransitionSpec {
+        faces: TransitionFace::NegX.bit()
+            | TransitionFace::PosX.bit()
+            | TransitionFace::NegZ.bit()
+            | TransitionFace::PosZ.bit(),
+        neighbor_faces: [0; 6],
+    };
+    for level in [1_u8, 2_u8] {
+        let lod = LodCoord::new(level, ChunkCoord::new(0, 0, 0));
+        let mut proc_out = SurfaceGeometry::default();
+        coarse_mesh::generate_lod_mesh_into(
+            &generator,
+            lod,
+            &mut gen_scratch,
+            &mut surf_scratch,
+            spec_multi,
+            &mut proc_out,
+        );
+        assert!(
+            !proc_out.indices.is_empty(),
+            "前置条件：默认起伏地表 L{level}(0,0,0) 应产出非空网格"
+        );
+
+        let child_c0 = ChunkCoord::new(0, 0, 0);
+        let child_far = ChunkCoord::new(1, 0, 1);
+        let baseline_c0 = world.sample_chunk(child_c0).expect("sample c0");
+        let baseline_far = world.sample_chunk(child_far).expect("sample c_far");
+        let job = coarse_mesh::CoarseMeshJob::from_entries_for_test(
+            lod,
+            vec![
+                (child_c0, Some(baseline_c0)),
+                (child_far, Some(baseline_far)),
+            ],
+        );
+        let mut overlay_out = SurfaceGeometry::default();
+        coarse_mesh::CoarseMeshJob::run_or_procedural(
+            Some(job),
+            &generator,
+            lod,
+            &mut gen_scratch,
+            &mut surf_scratch,
+            spec_multi,
+            &mut overlay_out,
+        );
+        assert_eq!(
+            overlay_out.enclosed_underground, proc_out.enclosed_underground,
+            "L{level} 无差异脏叠加 enclosed_underground 必须与纯程序化一致"
+        );
+        assert_eq!(
+            overlay_out.vertices.len(),
+            proc_out.vertices.len(),
+            "L{level} 无差异脏叠加顶点数必须与纯程序化逐一一致"
+        );
+        assert_eq!(
+            overlay_out.indices, proc_out.indices,
+            "L{level} 无差异脏叠加索引必须与纯程序化逐位一致"
+        );
+        for (vi, (ov, pv)) in overlay_out
+            .vertices
+            .iter()
+            .zip(proc_out.vertices.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                ov.position, pv.position,
+                "L{level} 顶点 {vi} 位置必须与纯程序化一致"
+            );
+            assert_eq!(
+                ov.normal, pv.normal,
+                "L{level} 顶点 {vi} 法线必须与纯程序化一致"
+            );
+            assert_eq!(
+                ov.materials, pv.materials,
+                "L{level} 顶点 {vi} 材质必须与纯程序化一致"
+            );
+            assert_eq!(
+                ov.weights, pv.weights,
+                "L{level} 顶点 {vi} 权重必须与纯程序化一致"
+            );
+        }
+    }
+
+    // 2. 真实权威编辑（自然雕刻 + 硬方块）：验证 CoarseMeshJob::prepare 从 VoxelWorld 读取脏载荷后，
+    //    在 L1 与 L2（含 2×2×2 集群满足 L2 方块阈值 >= 8）均产出自然地形与硬方块复合网格。
+    let mut dirty_world = VoxelWorld::new(generator, content.emissive_rules());
+    let _ = dirty_world
+        .edit_natural_sphere([4.0, 3.5, 4.0], 2.5, -96, generator.palette().rock)
+        .expect("carve natural");
+    for dz in 0..2 {
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let _ = dirty_world
+                    .edit_block([6 + dx, 14 + dy, 6 + dz], brick)
+                    .expect("place block");
+            }
+        }
+    }
+    let empty_cache = bevy::platform::collections::HashMap::default();
+    let mut pack_scratch = MeshPackScratch::default();
+    for level in [1_u8, 2_u8] {
+        let lod = LodCoord::new(level, ChunkCoord::new(0, 0, 0));
+        let job =
+            coarse_mesh::CoarseMeshJob::prepare(&dirty_world, &empty_cache, &empty_cache, lod)
+                .expect("应生成 CoarseMeshJob");
+        let mut overlay_out = SurfaceGeometry::default();
+        coarse_mesh::CoarseMeshJob::run_or_procedural(
+            Some(job),
+            &generator,
+            lod,
+            &mut gen_scratch,
+            &mut surf_scratch,
+            spec_multi,
+            &mut overlay_out,
+        );
+        assert!(
+            !overlay_out.indices.is_empty(),
+            "L{level} 含自然雕刻与硬方块的脏叠加应产出非空网格"
+        );
+        let packed = pack_terrain_mesh(&overlay_out, &mut pack_scratch).expect("packed mesh");
+        assert!(
+            packed.has_block_material(),
+            "L{level} 脏叠加后的粗网格必须显现硬方块材质"
+        );
+    }
+}

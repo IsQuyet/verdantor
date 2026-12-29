@@ -73,6 +73,7 @@ impl TerrainGenerator {
         oz: i64,
         scratch: &mut WorldgenScratch,
     ) -> (f32, f32, f32) {
+        scratch.height_grid_meta = None;
         self.eval_height_columns_grid(
             i128::from(ox),
             i128::from(oz),
@@ -385,6 +386,22 @@ pub(super) fn eval_cave_raw(seed: u64, wx: i128, wy: i128, wz: i128) -> f32 {
     let n3 = noise3(seed, CAVE_DOMAIN_C, 4, wx, wy, wz);
     let r2 = n1 * n1 + n2 * n2 + 0.04 * n3;
     (CAVE_THRESHOLD - r2) * CAVE_DIST_SCALE
+}
+
+/// 仅当洞穴距离可能超过 `-2.0`（即可能使深岩密度脱离 `0` 饱和态）时完整求值 `noise3` 并返回 `Some(dist)`；
+/// 若前两维旋度项 `n1² + n2²` 已保证洞穴距离严格小于 `-2.0`，跳过 `noise3` 直接返回 `None`。
+#[inline]
+pub(super) fn eval_cave_raw_above_neg2(seed: u64, wx: i128, wy: i128, wz: i128) -> Option<f32> {
+    let (n1, n2) = noise3_pair(seed, CAVE_DOMAIN_A, CAVE_DOMAIN_B, 5, wx, wy, wz);
+    let base_r2 = n1 * n1 + n2 * n2;
+    // |grad3_dot| <= 2.0 => |noise3| <= 1.7 => |0.04 * n3| <= 0.068；
+    // 当 base_r2 > 0.13 时，r2 > 0.062，(0.022 - r2) * 52.0 < -2.08。
+    if base_r2 > 0.13 {
+        return None;
+    }
+    let n3 = noise3(seed, CAVE_DOMAIN_C, 4, wx, wy, wz);
+    let r2 = base_r2 + 0.04 * n3;
+    Some((CAVE_THRESHOLD - r2) * CAVE_DIST_SCALE)
 }
 
 #[inline]

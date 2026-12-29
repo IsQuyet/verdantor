@@ -163,6 +163,13 @@ impl Default for TerrainConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HeightGridMeta {
+    halo_ox: i128,
+    halo_oz: i128,
+    shift: u8,
+}
+
 /// 可跨 Chunk 复用的地形生成工作缓冲（热路径零重复堆分配）。
 #[derive(Debug)]
 pub struct WorldgenScratch {
@@ -173,6 +180,8 @@ pub struct WorldgenScratch {
     cave_coarse: [f32; LOD_CAVE_VOLUME],
     /// L0/L1 对齐 4 格洞穴缓存（供 36³ 边带填充与粗边二分复用，按需扩容）。
     cave_l0_grid: Vec<f32>,
+    /// 最近一次 `fill_lod_halo_into` 计算的 36×36 高度列网格元信息（供 `ProceduralL0Sampler` 复用）。
+    height_grid_meta: Option<HeightGridMeta>,
 }
 
 impl Default for WorldgenScratch {
@@ -184,6 +193,7 @@ impl Default for WorldgenScratch {
             grad_z: [0.0; FIELD_EDGE2],
             cave_coarse: [-16.0; LOD_CAVE_VOLUME],
             cave_l0_grid: Vec::new(),
+            height_grid_meta: None,
         }
     }
 }

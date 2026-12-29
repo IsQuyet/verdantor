@@ -15,7 +15,8 @@ use voxel::{
 };
 use world::{ColdChunkSource, VoxelWorld};
 use worldgen::{
-    LodHaloFill, MaterialVoteCounter, ProceduralL0Sampler, TerrainGenerator, WorldgenScratch,
+    CaveGridMeta, LodHaloFill, MaterialVoteCounter, ProceduralL0Sampler, TerrainGenerator,
+    WorldgenScratch,
 };
 
 const _: () = assert!(worldgen::FIELD_HALO == mesher::HALO);
@@ -57,6 +58,18 @@ pub(super) struct CoarseMeshJob {
 }
 
 impl CoarseMeshJob {
+    #[cfg(test)]
+    pub(super) fn from_entries_for_test(
+        coord: LodCoord,
+        dirty_entries: Vec<(ChunkCoord, Option<Arc<ChunkData>>)>,
+    ) -> Self {
+        Self {
+            coord,
+            dirty_entries,
+            cold_source: None,
+        }
+    }
+
     /// 基于 `&VoxelWorld` 的只读脏块索引与视觉本地缓存构建后台叠加任务；无活跃脏块时返回 `None`（零堆分配）。
     pub(super) fn prepare(
         world: &VoxelWorld,
@@ -135,7 +148,14 @@ impl CoarseMeshJob {
         }
         resolved.sort_unstable_by_key(|(c, _)| (c.x, c.y, c.z));
 
-        fill_lod_halo_full(generator, self.coord, gen_scratch, surf_scratch);
+        let has_transitions = self.coord.level > 0 && spec.faces != 0;
+        let cave_meta = fill_lod_halo_full(
+            generator,
+            self.coord,
+            gen_scratch,
+            surf_scratch,
+            has_transitions,
+        );
 
         let any_blocks = resolved
             .iter()
@@ -170,19 +190,34 @@ impl CoarseMeshJob {
             i128::from(lod_origin[1]),
             i128::from(lod_origin[2]),
         ];
-        let mut sampler = OverlayL0Sampler::new(&resolved, generator);
-        if self.coord.level > 0 && spec.faces != 0 {
+        let mut sampler = OverlayL0Sampler::new(
+            &resolved,
+            ProceduralL0Sampler::with_cave_cache(generator, gen_scratch, cave_meta),
+        );
+        if has_transitions {
             for face in TransitionFace::ALL {
                 if (spec.faces & face.bit()) == 0 {
                     continue;
                 }
-                fill_transition_slab_with_overlay(
-                    self.coord,
-                    lod_origin,
-                    face,
-                    &mut sampler,
-                    surf_scratch,
-                );
+                let (face_min, face_max) =
+                    transition_slab_voxel_bounds(lod_origin, self.coord.level, face);
+                if box_overlaps_dirty_chunks(&resolved, face_min, face_max) {
+                    fill_transition_slab_with_overlay(
+                        self.coord,
+                        lod_origin,
+                        face,
+                        &mut sampler,
+                        surf_scratch,
+                    );
+                } else {
+                    fill_transition_slab_procedural(
+                        self.coord,
+                        lod_origin,
+                        face,
+                        &mut sampler,
+                        surf_scratch,
+                    );
+                }
             }
         }
 
@@ -195,17 +230,33 @@ impl CoarseMeshJob {
             )
         };
         if coarse_has_surface
-            || (self.coord.level > 0
-                && spec.faces != 0
+            || (has_transitions
                 && surf_scratch.any_transition_slab_has_surface(spec.faces, coarse_side_is_air))
         {
-            surf_scratch.extract_mc_transvoxel_bisected(
-                self.coord.level,
-                origin_l0,
-                spec,
-                |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
-                out,
-            );
+            let span_l0 = 32_i128 << self.coord.level;
+            let extract_min = [origin_l0[0] - 1, origin_l0[1] - 1, origin_l0[2] - 1];
+            let extract_max = [
+                origin_l0[0] + span_l0 + 1,
+                origin_l0[1] + span_l0 + 1,
+                origin_l0[2] + span_l0 + 1,
+            ];
+            if box_overlaps_dirty_chunks(&resolved, extract_min, extract_max) {
+                surf_scratch.extract_mc_transvoxel_bisected(
+                    self.coord.level,
+                    origin_l0,
+                    spec,
+                    |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
+                    out,
+                );
+            } else {
+                surf_scratch.extract_mc_transvoxel_bisected(
+                    self.coord.level,
+                    origin_l0,
+                    spec,
+                    |wx, wy, wz| sampler.sample_procedural_only(wx, wy, wz),
+                    out,
+                );
+            }
             simplify_coarse_with_tls(out, self.coord.level, surf_scratch.regular_index_end());
         }
         if halo_has_blocks {
@@ -233,15 +284,18 @@ impl CoarseMeshJob {
     }
 }
 
-/// 始终将 36³ 密度与材料边带填充为确定性程序化有效 L0 基线（供稀疏脏块覆写）。
+/// 始终将 36³ 密度与材料边带填充为确定性程序化有效 L0 基线（供稀疏脏块覆写），并返回洞穴缓存元信息。
 pub(super) fn fill_lod_halo_full(
     generator: &TerrainGenerator,
     lod: LodCoord,
     scratch: &mut WorldgenScratch,
     surf_scratch: &mut SurfaceScratch,
-) {
+    has_transitions: bool,
+) -> Option<CaveGridMeta> {
     let (densities, materials) = surf_scratch.halo_buffers_mut();
-    let _ = generator.fill_lod_halo_into(lod, scratch, densities, materials, true, false);
+    generator
+        .fill_lod_halo_into(lod, scratch, densities, materials, true, has_transitions)
+        .1
 }
 
 /// 生成纯程序化指定 LOD 区块的自然曲面网格（共享有效 L0 符号 + 异号粗边 1:2 二分定位）。
@@ -370,24 +424,146 @@ fn find_resolved_chunk(
         .map(|idx| resolved[idx].1.as_ref())
 }
 
+#[inline]
+fn dirty_voxel_bounds(resolved: &[(ChunkCoord, Arc<ChunkData>)]) -> ([i128; 3], [i128; 3]) {
+    let mut min_v = [i128::MAX; 3];
+    let mut max_v = [i128::MIN; 3];
+    for &(coord, _) in resolved {
+        if let Some([cx0, cy0, cz0]) = coord.origin_voxel() {
+            let x0 = i128::from(cx0);
+            let y0 = i128::from(cy0);
+            let z0 = i128::from(cz0);
+            min_v[0] = min_v[0].min(x0);
+            min_v[1] = min_v[1].min(y0);
+            min_v[2] = min_v[2].min(z0);
+            max_v[0] = max_v[0].max(x0 + 31);
+            max_v[1] = max_v[1].max(y0 + 31);
+            max_v[2] = max_v[2].max(z0 + 31);
+        }
+    }
+    (min_v, max_v)
+}
+
+#[inline]
+fn box_overlaps_dirty_chunks(
+    resolved: &[(ChunkCoord, Arc<ChunkData>)],
+    box_min: [i128; 3],
+    box_max: [i128; 3],
+) -> bool {
+    resolved.iter().any(|&(coord, _)| {
+        let Some([cx0, cy0, cz0]) = coord.origin_voxel() else {
+            return false;
+        };
+        let x0 = i128::from(cx0);
+        let y0 = i128::from(cy0);
+        let z0 = i128::from(cz0);
+        x0 <= box_max[0]
+            && x0 + 31 >= box_min[0]
+            && y0 <= box_max[1]
+            && y0 + 31 >= box_min[1]
+            && z0 <= box_max[2]
+            && z0 + 31 >= box_min[2]
+    })
+}
+
+#[inline]
+fn transition_slab_voxel_bounds(
+    lod_origin: [i64; 3],
+    lod_level: u8,
+    face: TransitionFace,
+) -> ([i128; 3], [i128; 3]) {
+    let fine_step = 1_i128 << (lod_level - 1);
+    let edge_l0 = 64 * fine_step;
+    let (uv_lo, uv_hi) = if lod_level == 1 {
+        (-2 * fine_step, edge_l0 + 2 * fine_step)
+    } else {
+        (0, edge_l0)
+    };
+    let (w_lo, w_hi) = if lod_level == 1 {
+        (-fine_step, fine_step)
+    } else {
+        (0, 0)
+    };
+    let ox = i128::from(lod_origin[0]);
+    let oy = i128::from(lod_origin[1]);
+    let oz = i128::from(lod_origin[2]);
+    match face {
+        TransitionFace::NegX => (
+            [ox + w_lo, oy + uv_lo, oz + uv_lo],
+            [ox + w_hi, oy + uv_hi, oz + uv_hi],
+        ),
+        TransitionFace::PosX => (
+            [ox + edge_l0 + w_lo, oy + uv_lo, oz + uv_lo],
+            [ox + edge_l0 + w_hi, oy + uv_hi, oz + uv_hi],
+        ),
+        TransitionFace::NegY => (
+            [ox + uv_lo, oy + w_lo, oz + uv_lo],
+            [ox + uv_hi, oy + w_hi, oz + uv_hi],
+        ),
+        TransitionFace::PosY => (
+            [ox + uv_lo, oy + edge_l0 + w_lo, oz + uv_lo],
+            [ox + uv_hi, oy + edge_l0 + w_hi, oz + uv_hi],
+        ),
+        TransitionFace::NegZ => (
+            [ox + uv_lo, oy + uv_lo, oz + w_lo],
+            [ox + uv_hi, oy + uv_hi, oz + w_hi],
+        ),
+        TransitionFace::PosZ => (
+            [ox + uv_lo, oy + uv_lo, oz + edge_l0 + w_lo],
+            [ox + uv_hi, oy + uv_hi, oz + edge_l0 + w_hi],
+        ),
+    }
+}
+
 struct OverlayL0Sampler<'a> {
     resolved: &'a [(ChunkCoord, Arc<ChunkData>)],
+    dirty_min_v: [i128; 3],
+    dirty_max_v: [i128; 3],
     last_chunk: Option<(ChunkCoord, Option<&'a ChunkData>)>,
     procedural: ProceduralL0Sampler<'a>,
 }
 
 impl<'a> OverlayL0Sampler<'a> {
     #[inline]
-    fn new(resolved: &'a [(ChunkCoord, Arc<ChunkData>)], generator: &'a TerrainGenerator) -> Self {
+    fn new(
+        resolved: &'a [(ChunkCoord, Arc<ChunkData>)],
+        procedural: ProceduralL0Sampler<'a>,
+    ) -> Self {
+        let (dirty_min_v, dirty_max_v) = dirty_voxel_bounds(resolved);
         Self {
             resolved,
+            dirty_min_v,
+            dirty_max_v,
             last_chunk: None,
-            procedural: ProceduralL0Sampler::new(generator),
+            procedural,
         }
     }
 
     #[inline]
+    fn sample_procedural_only(&mut self, wx: i128, wy: i128, wz: i128) -> NaturalSample {
+        self.procedural.sample_natural(wx, wy, wz)
+    }
+
+    #[inline]
     fn sample_natural(&mut self, wx: i128, wy: i128, wz: i128) -> NaturalSample {
+        if wx < self.dirty_min_v[0]
+            || wx > self.dirty_max_v[0]
+            || wy < self.dirty_min_v[1]
+            || wy > self.dirty_max_v[1]
+            || wz < self.dirty_min_v[2]
+            || wz > self.dirty_max_v[2]
+        {
+            return self.procedural.sample_natural(wx, wy, wz);
+        }
+        if self.resolved.len() == 1 {
+            let local = LocalPos::new(
+                (wx - self.dirty_min_v[0]) as u8,
+                (wy - self.dirty_min_v[1]) as u8,
+                (wz - self.dirty_min_v[2]) as u8,
+            )
+            .expect("单脏块包围盒内局部体素坐标必合法");
+            return self.resolved[0].1.get(local.index()).natural;
+        }
         if let (Ok(ix), Ok(iy), Ok(iz)) = (i64::try_from(wx), i64::try_from(wy), i64::try_from(wz))
         {
             let coord = ChunkCoord::from_world_voxel(ix, iy, iz);
@@ -505,6 +681,31 @@ fn fill_transition_slab_with_overlay(
         let wy = origin_l0[1] + i128::from(dy) * fine_step;
         let wz = origin_l0[2] + i128::from(dz) * fine_step;
         sampler.sample_natural(wx, wy, wz)
+    });
+}
+
+fn fill_transition_slab_procedural(
+    lod: LodCoord,
+    lod_origin: [i64; 3],
+    face: TransitionFace,
+    sampler: &mut OverlayL0Sampler<'_>,
+    surf_scratch: &mut SurfaceScratch,
+) {
+    if lod.level == 0 {
+        return;
+    }
+    let fine_level = lod.level - 1;
+    let fine_step = 1_i128 << fine_level;
+    let origin_l0 = [
+        i128::from(lod_origin[0]),
+        i128::from(lod_origin[1]),
+        i128::from(lod_origin[2]),
+    ];
+    surf_scratch.fill_transition_slab_shared_l0(face, fine_level, |dx, dy, dz| {
+        let wx = origin_l0[0] + i128::from(dx) * fine_step;
+        let wy = origin_l0[1] + i128::from(dy) * fine_step;
+        let wz = origin_l0[2] + i128::from(dz) * fine_step;
+        sampler.sample_procedural_only(wx, wy, wz)
     });
 }
 

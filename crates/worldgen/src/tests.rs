@@ -631,3 +631,134 @@ fn extreme_base_height_classify_and_non_uniform_bounds_stay_conservative() {
         "non_uniform_y_bounds_m 必须向外完整覆盖真实地表区间，got ({min_band_m}, {max_band_m})"
     );
 }
+
+#[test]
+fn lod_halo_and_cached_sampler_match_l0_bit_exact_across_biomes_and_levels() {
+    use std::time::Instant;
+
+    let configs = [
+        ("default_caves", TerrainConfig::default()),
+        (
+            "alpine_ocean_caves",
+            TerrainConfig {
+                seed: 0x1234_5678_9ABC_DEF0,
+                base_height: -8,
+                sea_level: 12,
+                relief: 36.0,
+                caves: true,
+            },
+        ),
+        (
+            "no_caves_high_relief",
+            TerrainConfig {
+                seed: 99,
+                base_height: 4,
+                sea_level: -12,
+                relief: 48.0,
+                caves: false,
+            },
+        ),
+    ];
+
+    let mut scratch = WorldgenScratch::default();
+    let mut densities = vec![0_u8; FIELD_VOLUME];
+    let mut materials = vec![NaturalId(0); FIELD_VOLUME];
+    let mut total_blocks = 0_usize;
+    let mut fill_ns = 0_u128;
+    let t0 = Instant::now();
+
+    for (label, cfg) in configs {
+        let generator = TerrainGenerator::new(cfg);
+        let probe_coords = [
+            ChunkCoord::new(0, 0, 0),
+            ChunkCoord::new(1, 0, -1),
+            ChunkCoord::new(-2, -1, 1),
+            ChunkCoord::new(0, -3, 0),
+            ChunkCoord::new(0, 4, 0),
+        ];
+
+        for level in 1..=4_u8 {
+            let step = 1_i64 << level;
+            let fine_step = 1_i64 << (level - 1);
+            for &cc in &probe_coords {
+                let lod = LodCoord::new(level, cc);
+                let origin = lod.origin_voxel().unwrap();
+                let t_fill = Instant::now();
+                let (fill, cave_meta) = generator.fill_lod_halo_into(
+                    lod,
+                    &mut scratch,
+                    &mut densities,
+                    &mut materials,
+                    true,
+                    true,
+                );
+                fill_ns += t_fill.elapsed().as_nanos();
+                total_blocks += 1;
+
+                let mut cached_sampler =
+                    ProceduralL0Sampler::with_cave_cache(&generator, &scratch, cave_meta);
+
+                for fz in 0..FIELD_EDGE {
+                    for fy in 0..FIELD_EDGE {
+                        for fx in 0..FIELD_EDGE {
+                            let idx = fx + FIELD_EDGE * (fy + FIELD_EDGE * fz);
+                            let halo = FIELD_HALO as i64;
+                            let wx = origin[0] + (fx as i64 - halo) * step;
+                            let wy = origin[1] + (fy as i64 - halo) * step;
+                            let wz = origin[2] + (fz as i64 - halo) * step;
+                            let expected = generator.sample_l0_voxel(wx, wy, wz).natural;
+                            let expected_mat = if expected.is_inside() {
+                                expected.material()
+                            } else {
+                                NaturalId(0)
+                            };
+                            assert_eq!(
+                                densities[idx],
+                                expected.density(),
+                                "{label} L{level} {cc:?} fill={fill:?} 密度在 ({fx},{fy},{fz}) 必须与 sample_l0_voxel 逐位一致"
+                            );
+                            assert_eq!(
+                                materials[idx], expected_mat,
+                                "{label} L{level} {cc:?} fill={fill:?} 材质在 ({fx},{fy},{fz}) 必须与 sample_l0_voxel 逐位一致"
+                            );
+
+                            // 同时抽检粗格点与过渡面/二分中间细点在 ProceduralL0Sampler::with_cave_cache 下逐位一致。
+                            if (fx & 7) == 0 && (fy & 7) == 0 && (fz & 7) == 0 {
+                                let sampled = cached_sampler.sample_natural(
+                                    i128::from(wx),
+                                    i128::from(wy),
+                                    i128::from(wz),
+                                );
+                                assert_eq!(
+                                    sampled, expected,
+                                    "{label} L{level} 粗格点 ({wx},{wy},{wz}) 缓存采样必须逐位一致"
+                                );
+                                let fx_mid = wx + fine_step;
+                                let fy_mid = wy + 1;
+                                let fz_mid = wz + fine_step;
+                                let mid_expected =
+                                    generator.sample_l0_voxel(fx_mid, fy_mid, fz_mid).natural;
+                                let mid_sampled = cached_sampler.sample_natural(
+                                    i128::from(fx_mid),
+                                    i128::from(fy_mid),
+                                    i128::from(fz_mid),
+                                );
+                                assert_eq!(
+                                    mid_sampled, mid_expected,
+                                    "{label} L{level} 细格点 ({fx_mid},{fy_mid},{fz_mid}) 缓存采样必须逐位一致"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let fill_avg_us = (fill_ns as f64 / 1000.0) / total_blocks as f64;
+    let avg_us = (elapsed_ms * 1000.0) / total_blocks as f64;
+    eprintln!(
+        "[worldgen bit-exact] verified {total_blocks} coarse 36^3 blocks in {elapsed_ms:.2} ms (fill_lod_halo_into avg {fill_avg_us:.1} us/block, total w/ ref avg {avg_us:.1} us/block)"
+    );
+}
