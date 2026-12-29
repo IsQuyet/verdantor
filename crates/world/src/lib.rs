@@ -7,6 +7,7 @@ mod lod_tree;
 mod mesh_cache;
 mod streamer;
 mod terrain_bridge;
+mod voxel_world;
 
 pub use content::{
     ContentRegistry, ItemDef, MAX_BLOCK_ID, MAX_ITEM_GRID_SIZE, MAX_NATURAL_ID, MaterialDef,
@@ -18,6 +19,7 @@ pub use lighting::{
     ChunkLight, ChunkLightSummary, LIGHT_EDGE, LightChunkUpdate, LightTileData, LightWorld,
     OpaqueMask,
 };
+pub use lod_overlay::LodOverlay;
 pub use lod_tree::{
     DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodContentBounds, LodCutDiff, LodQuality,
     LodTree, LodViewParams,
@@ -37,4 +39,7 @@ pub use terrain_bridge::{
     terrain_palette_from_registry,
 };
 pub use voxel::{LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL, RegionClass};
+pub use voxel_world::{
+    ChunkUniformSummary, ColdChunkSource, VoxelWorld, WorldChange, WorldEditReport,
+};
 pub use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette, WorldgenScratch};

@@ -26,7 +26,7 @@ static EMPTY_BLOCK_CHUNK: ChunkData = ChunkData::uniform(VoxelSample::AIR);
 ///
 /// 未被任何脏 L0 块（含 1 格粗 halo 边界）触及的远景块保持 `O(1)` 零额外开销快路径。
 #[derive(Default)]
-pub(crate) struct LodOverlay {
+pub struct LodOverlay {
     dirty_l0: HashSet<ChunkCoord>,
     dirty_by_col: HashMap<(i64, i64), Vec<i64>>,
     dirty_axis_coords: [BTreeMap<i64, usize>; 3],
@@ -110,13 +110,13 @@ impl LodOverlay {
 
     #[inline]
     #[must_use]
-    pub(crate) fn content_rev(&self, lod: LodCoord) -> u64 {
+    pub fn content_rev(&self, lod: LodCoord) -> u64 {
         self.content_revs.get(&lod).copied().unwrap_or(0)
     }
 
     #[inline]
     #[must_use]
-    pub(crate) fn has_refresh(&self, lod: LodCoord) -> bool {
+    pub fn has_refresh(&self, lod: LodCoord) -> bool {
         self.refresh_pending.contains_key(&lod)
     }
 
@@ -163,7 +163,7 @@ impl LodOverlay {
 
     /// 只读查询热缓存中的脏块载荷（不触发磁盘 I/O）。
     #[must_use]
-    pub(crate) fn get_cached_chunk(&self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+    pub fn get_cached_chunk(&self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
         self.chunk_cache
             .read()
             .ok()
@@ -185,7 +185,7 @@ impl LodOverlay {
     /// O(1) 查询指定 LOD 节点（或其 1 格构网边带）是否包含玩家脏 L0 块。
     #[inline]
     #[must_use]
-    pub(crate) fn has_dirty_in_node(&self, coord: LodCoord) -> bool {
+    pub fn has_dirty_in_node(&self, coord: LodCoord) -> bool {
         if self.dirty_l0.is_empty() {
             return false;
         }
@@ -199,8 +199,15 @@ impl LodOverlay {
     /// O(1) 返回指定垂直列 `(cx, cz)` 内全部脏 L0 区块的 `cy` 列表（无脏块返回空切片）。
     #[inline]
     #[must_use]
-    pub(crate) fn dirty_ys_in_col(&self, cx: i64, cz: i64) -> &[i64] {
+    pub fn dirty_ys_in_col(&self, cx: i64, cz: i64) -> &[i64] {
         self.dirty_by_col.get(&(cx, cz)).map_or(&[], Vec::as_slice)
+    }
+
+    /// O(1) 返回影响指定粗尺度 LOD 节点（含边带）的脏 L0 区块坐标切片。
+    #[inline]
+    #[must_use]
+    pub fn dirty_coords_for_lod(&self, lod: LodCoord) -> &[ChunkCoord] {
+        self.lod_to_dirty.get(&lod).map_or(&[], Vec::as_slice)
     }
 
     /// 若 `lod` 与任何脏 L0 块相交则返回叠加任务；未命中时返回 `None`（零堆分配）。
@@ -232,7 +239,7 @@ impl LodOverlay {
     /// 同时计入 `1..=max_lod` 粗节点构网边带跨越 L0 区块的精确方向余量（与 [`for_each_affected_lod_range`] 一致：
     /// 单个脏块 `c` 影响低侧至 `c - margin_pos`、高侧至 `c + margin_neg` 的粗节点），确保跨粗根边界的 Halo 依赖永不被提前剪裁。
     #[must_use]
-    pub(crate) fn dirty_axis_bounds_in_range_m(
+    pub fn dirty_axis_bounds_in_range_m(
         &self,
         axis: usize,
         min_m: f32,

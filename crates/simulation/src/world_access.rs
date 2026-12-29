@@ -3,7 +3,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use voxel::{ChunkCoord, ChunkData, VoxelSample};
-use world::{EditOutcome, WorldStreamer};
+use world::{EditOutcome, VoxelWorld, WorldStreamer};
 
 /// 模拟层读写权威体素数据的极薄契约（解耦视觉 LOD 切分、调度队列与持久化后端）。
 pub trait SimulationWorld {
@@ -33,6 +33,64 @@ pub trait SimulationWorld {
         modified_voxels: usize,
         edited_points: &[[i64; 3]],
     ) -> EditOutcome;
+}
+
+impl SimulationWorld for VoxelWorld {
+    #[inline]
+    fn sample_voxel(&self, world_voxel: [i64; 3]) -> Option<VoxelSample> {
+        VoxelWorld::sample_voxel(self, world_voxel).ok()
+    }
+
+    #[inline]
+    fn sample_voxel_cached(
+        &self,
+        world_voxel: [i64; 3],
+        cold_cache: &mut Option<(ChunkCoord, Option<Arc<ChunkData>>)>,
+    ) -> Option<VoxelSample> {
+        let mut inner = cold_cache
+            .take()
+            .and_then(|(cc, chunk)| chunk.map(|data| (cc, data)));
+        let res = VoxelWorld::sample_voxel_cached(self, world_voxel, &mut inner).ok();
+        *cold_cache = inner.map(|(cc, data)| (cc, Some(data)));
+        res
+    }
+
+    #[inline]
+    fn resolve_chunk_for_edit(&mut self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        if self.is_readonly() {
+            return None;
+        }
+        VoxelWorld::sample_chunk(self, coord).ok()
+    }
+
+    #[inline]
+    fn is_readonly(&self) -> bool {
+        VoxelWorld::is_readonly(self)
+    }
+
+    #[inline]
+    fn commit_chunk_batch(
+        &mut self,
+        modified_chunks: Vec<(ChunkCoord, Arc<ChunkData>)>,
+        dirty_set: HashSet<ChunkCoord>,
+        modified_voxels: usize,
+        edited_points: &[[i64; 3]],
+    ) -> EditOutcome {
+        match VoxelWorld::commit_chunk_batch(
+            self,
+            modified_chunks,
+            dirty_set,
+            modified_voxels,
+            edited_points,
+        ) {
+            Ok(report) => EditOutcome {
+                modified_voxels: report.modified_voxels,
+                dirty_chunks: report.dirty_chunks,
+                updated_lights: Vec::new(),
+            },
+            Err(_) => EditOutcome::default(),
+        }
+    }
 }
 
 impl SimulationWorld for WorldStreamer {
