@@ -330,18 +330,54 @@ fn build_arena_group_layout() -> BindGroupLayoutDescriptor {
     )
 }
 
+/// 构建适配地形大缓冲池的 Bevy [`RenderPlugin`](bevy::render::RenderPlugin) 配置。
+///
+/// Bevy 0.20 在 `WgpuSettingsPriority::Functionality` 下会直接向适配器查询实际支持的
+/// `adapter.limits()`（包含更大的 `max_storage_buffer_binding_size` 与 `max_buffer_size`），
+/// 既不会像写死固定 `WgpuLimits` 那样在低端/集显设备上触发 `request_device` 失败，
+/// 也保留了 `WGPU_SETTINGS_PRIO` 环境变量用于回归 WebGPU 基线限制。
+#[must_use]
+pub fn terrain_render_plugin() -> bevy::render::RenderPlugin {
+    use bevy::render::RenderPlugin;
+    use bevy::render::settings::{
+        RenderCreation, WgpuSettings, WgpuSettingsPriority, settings_priority_from_env,
+    };
+    let settings = WgpuSettings {
+        priority: settings_priority_from_env().unwrap_or(WgpuSettingsPriority::Functionality),
+        constrained_limits: None,
+        ..Default::default()
+    };
+    RenderPlugin {
+        render_creation: RenderCreation::Automatic(Box::new(settings)),
+        ..Default::default()
+    }
+}
+
 pub fn init_terrain_arena_layouts(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
     arena: Res<SharedTerrainArena>,
 ) {
     let limits = render_device.limits();
-    arena.with_bridge(|b| {
+    let (v_cap, i_cap, i_step_cap) = arena.with_bridge(|b| {
         b.apply_hardware_limits(
             limits.max_storage_buffer_binding_size,
             limits.max_buffer_size,
         );
+        (
+            b.vertex_alloc.max_pool_bytes(),
+            b.index_alloc.max_pool_bytes(),
+            b.index_alloc.step_cap_bytes(),
+        )
     });
+    info!(
+        "TerrainArena 硬件缓冲上限已生效: device(storage_binding={} MiB, max_buffer={} MiB) -> pool_cap(vertex={} MiB, index_max={} MiB, index_step={} MiB)",
+        limits.max_storage_buffer_binding_size / (1024 * 1024),
+        limits.max_buffer_size / (1024 * 1024),
+        v_cap / (1024 * 1024),
+        i_cap / (1024 * 1024),
+        i_step_cap / (1024 * 1024),
+    );
     commands.insert_resource(TerrainArenaLayouts {
         arena_group_layout: build_arena_group_layout(),
         empty_mesh_layout: create_empty_mesh_layout(),

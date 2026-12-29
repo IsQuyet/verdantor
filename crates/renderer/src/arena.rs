@@ -1,10 +1,13 @@
 //! 按需物理大池（Mega-Pool）GPU 几何 Arena、自由块合并分配器与槽位表。
 //!
 //! # 设计要点
-//! - 顶点缓冲与索引缓冲分别由多个定容物理大池（`MegaPool`）组成：
-//!   - 池容量按硬件能力（`max_storage_buffer_binding_size` / `max_buffer_size`）与跨硬件安全上限
-//!     `DEFAULT_MAX_POOL_BYTES`（128 MiB）钳制，并按 `TERRAIN_VERTEX_STRIDE_BYTES`（16 B）或
-//!     `4 B`（`u32` / 成对 `u16` 索引）整除对齐；
+//! - 顶点缓冲与索引缓冲分别由多个阶梯定容物理大池（`MegaPool`）组成：
+//!   - 首池默认起始容量为 `DEFAULT_POOL_BYTES`（64 MiB，索引池按 0.75× = 48 MiB 匹配真实几何比），
+//!     后续按需求阶梯递增（64 -> 128 -> 256 -> 512 -> 1024 MiB）直至设备上限 `DEFAULT_MAX_POOL_BYTES`（1 GiB）
+//!     与 `apply_hardware_limits`（顶点池受 `max_storage_buffer_binding_size` 与 `max_buffer_size` 双重钳制，
+//!     索引池受 `max_buffer_size` 钳制），并按 `TERRAIN_VERTEX_STRIDE_BYTES`（16 B）或 `4 B` 对齐；
+//!   - 区块分配采用**同号对角池亲和配对策略**：优先在已有 `(p, p)` 同号池对中联合 Best-Fit 复用，
+//!     不足时同步在双方共同空闲池 ID 处阶梯开启新对角池 `(p, p)`，彻底消除 $V \times I$ 笛卡尔交叉分裂；
 //!   - 池内采用按偏移排序的双向邻接自由链表 + Best-Fit 策略做子分配与释放合并，严禁整池翻倍搬迁拷贝；
 //!   - 当某物理池内已分配字节归零时立即回收，避免长距离游走后残留空显存池；
 //! - 主世界通过 [`TerrainArenaHandle`] 同步持有 `Arc<Mutex<TerrainArenaBridge>>`，
@@ -24,16 +27,23 @@ use voxel::ChunkCoord;
 
 use crate::mesh_pack::{CHUNK_SIZE_METERS, TERRAIN_VERTEX_STRIDE_BYTES};
 
-/// 跨硬件安全默认单池上限（128 MiB，匹配 WebGPU / Vulkan / DX12 / Metal 主流 `max_storage_buffer_binding_size`）。
-pub const DEFAULT_MAX_POOL_BYTES: u64 = 128 * 1024 * 1024;
-/// 单池最小分配粒度上限（64 MiB 默认物理池大小，低于硬件上限时按硬件上限收缩）。
+/// 跨硬件安全默认单池上限（1 GiB：在主流桌面 GPU `max_storage_buffer_binding_size`
+/// 与 `u32` 顶点/索引元素偏移安全范围内最大化合批，运行时再由 `apply_hardware_limits` 按设备上限收缩）。
+pub const DEFAULT_MAX_POOL_BYTES: u64 = 1024 * 1024 * 1024;
+/// 首池默认起始容量（64 MiB，阶梯扩容起点 `64 -> 128 -> 256 -> 512 -> 1024 MiB`，小场景不浪费显存）。
 pub const DEFAULT_POOL_BYTES: u64 = 64 * 1024 * 1024;
+/// 索引池相对顶点池的阶梯容量比例（`3/4 = 0.75×`），匹配真实地形 ~1.5:1 顶点/索引字节比。
+const INDEX_POOL_SCALE_NUM: u64 = 3;
+const INDEX_POOL_SCALE_DEN: u64 = 4;
 /// 顶点缓冲池对齐（严格等于 16 B 顶点步长）。
 pub const VERTEX_POOL_ALIGN_BYTES: u64 = TERRAIN_VERTEX_STRIDE_BYTES as u64;
 /// 索引缓冲池对齐（4 B：兼容 `u16` 偶数边界与 `u32` 索引）。
 pub const INDEX_POOL_ALIGN_BYTES: u64 = 4;
 /// 单个索引池允许绑定的最大 `u32` 索引元素数（避免索引位移越界）。
 pub const MAX_POOL_INDEX_ELEMENTS: u64 = DEFAULT_MAX_POOL_BYTES / INDEX_POOL_ALIGN_BYTES;
+/// 编译期校验：`u16` 与 `u32` 索引偏移及 16 B 顶点偏移在单池上限内绝不溢出 `u32`。
+const _: () = assert!(DEFAULT_MAX_POOL_BYTES <= 1024 * 1024 * 1024);
+const _: () = assert!(DEFAULT_MAX_POOL_BYTES / 2 <= u32::MAX as u64);
 /// 地形区块逻辑槽位表初始容量。
 pub const INITIAL_SLOT_CAPACITY: usize = 1024;
 
@@ -372,11 +382,12 @@ impl PoolMeta {
     }
 }
 
-/// 单类型（顶点或索引）按需增减的物理大池管理器（支持多池扩容、空池回收与碎片统计）。
+/// 单类型（顶点或索引）按需增减的物理大池管理器（支持阶梯多池扩容、亲和配对、空池回收与碎片统计）。
 #[derive(Debug)]
 pub struct MegaPoolAllocator {
     align: u64,
     default_pool_bytes: u64,
+    step_cap_bytes: u64,
     max_pool_bytes: u64,
     pools: Vec<Option<PoolMeta>>,
     /// 延迟回收的释放区间 `(reclaim_after_frame, slice)`。
@@ -404,6 +415,7 @@ impl MegaPoolAllocator {
         Self {
             align,
             default_pool_bytes: safe_default,
+            step_cap_bytes: safe_max,
             max_pool_bytes: safe_max,
             pools: Vec::new(),
             pending_frees: VecDeque::new(),
@@ -437,6 +449,18 @@ impl MegaPoolAllocator {
 
     #[inline]
     #[must_use]
+    pub const fn default_pool_bytes(&self) -> u64 {
+        self.default_pool_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn step_cap_bytes(&self) -> u64 {
+        self.step_cap_bytes
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn active_pool_count(&self) -> usize {
         self.active_pools as usize
     }
@@ -445,10 +469,56 @@ impl MegaPoolAllocator {
     pub fn clamp_max_pool_bytes(&mut self, hardware_max: u64) {
         let safe = (hardware_max / self.align).max(1) * self.align;
         self.max_pool_bytes = self.max_pool_bytes.min(safe);
-        self.default_pool_bytes = self.default_pool_bytes.min(self.max_pool_bytes);
+        self.step_cap_bytes = self.step_cap_bytes.min(self.max_pool_bytes);
+        self.default_pool_bytes = self.default_pool_bytes.min(self.step_cap_bytes);
     }
 
-    /// 分配一段至少 `bytes` 字节的子区间，所有池满时按需创建新大池，**绝不整池搬迁拷贝已有数据**。
+    /// 限制常规阶梯开池的目标上限（不影响单次超大块的 `max_pool_bytes` 硬上限）。
+    pub fn clamp_step_cap_bytes(&mut self, step_cap: u64) {
+        let safe = (step_cap / self.align).max(1) * self.align;
+        self.step_cap_bytes = self.step_cap_bytes.min(safe).min(self.max_pool_bytes);
+        self.default_pool_bytes = self.default_pool_bytes.min(self.step_cap_bytes);
+    }
+
+    #[inline]
+    fn has_pool_index(&self, idx: usize) -> bool {
+        self.pools.get(idx).is_some_and(Option::is_some)
+    }
+
+    #[inline]
+    fn pool_best_fit_len(&self, pool_id: u16, aligned: u64) -> Option<u64> {
+        let slot = self.pools.get(pool_id as usize)?.as_ref()?;
+        if slot.capacity - slot.used_bytes < aligned {
+            return None;
+        }
+        slot.free_by_offset
+            .values()
+            .copied()
+            .filter(|&l| l >= aligned)
+            .min()
+    }
+
+    fn allocate_in_pool_aligned(&mut self, pool_id: u16, aligned: u64) -> Option<PoolSlice> {
+        let pool = self.pools.get_mut(pool_id as usize)?.as_mut()?;
+        let slice = pool.allocate(aligned)?;
+        self.alloc_ops += 1;
+        self.total_allocated_bytes += slice.size;
+        Some(slice)
+    }
+
+    /// 计算下一次新开物理池的阶梯容量：首池为 `default_pool_bytes`，随后按活跃池数倍增至 `step_cap_bytes`。
+    #[inline]
+    fn next_pool_capacity(&self, min_required_aligned: u64) -> u64 {
+        let shift = self.active_pools.min(16);
+        let stepped = self
+            .default_pool_bytes
+            .saturating_mul(1_u64 << shift)
+            .min(self.step_cap_bytes);
+        self.align_up(min_required_aligned.max(stepped))
+            .min(self.max_pool_bytes)
+    }
+
+    /// 分配一段至少 `bytes` 字节的子区间，所有池满时按需创建阶梯新大池，**绝不整池搬迁拷贝已有数据**。
     pub fn allocate(&mut self, bytes: u64) -> PoolSlice {
         let aligned = self.align_up(bytes);
         assert!(
@@ -456,60 +526,70 @@ impl MegaPoolAllocator {
             "单次地形几何分配 {aligned} B 超过硬件安全单池上限 {} B",
             self.max_pool_bytes
         );
-        self.alloc_ops += 1;
 
         // 优先复用已有池中的 Best-Fit 空闲区间（优先填满较旧/较满的池以促进空池自然腾空）。
         let mut best_choice: Option<(u64, u16)> = None;
         for slot in self.pools.iter().flatten() {
-            if slot.capacity - slot.used_bytes < aligned {
-                continue;
-            }
-            if let Some(len) = slot
-                .free_by_offset
-                .values()
-                .copied()
-                .filter(|&l| l >= aligned)
-                .min()
+            if let Some(len) = self.pool_best_fit_len(slot.pool_id, aligned)
                 && best_choice.is_none_or(|(best_len, _)| len < best_len)
             {
                 best_choice = Some((len, slot.pool_id));
             }
         }
         if let Some((_, pool_id)) = best_choice {
-            let pool = self.pools[pool_id as usize]
-                .as_mut()
-                .expect("selected pool must exist");
-            let slice = pool
-                .allocate(aligned)
+            return self
+                .allocate_in_pool_aligned(pool_id, aligned)
                 .expect("prechecked best-fit pool must allocate");
-            self.total_allocated_bytes += slice.size;
-            return slice;
         }
 
-        // 所有现有池均无法容纳：按需新建物理池（若单块大于默认池尺寸则按对齐后尺寸上限开池）。
-        let new_cap = self
-            .align_up(aligned.max(self.default_pool_bytes))
-            .min(self.max_pool_bytes);
-        let pool_id = self.spawn_pool(new_cap);
-        let pool = self.pools[pool_id as usize]
-            .as_mut()
-            .expect("newly spawned pool must exist");
-        let slice = pool
-            .allocate(aligned)
-            .expect("newly spawned pool must fit request");
-        self.total_allocated_bytes += slice.size;
-        slice
+        // 所有现有池均无法容纳：按阶梯策略新建物理池。
+        let new_cap = self.next_pool_capacity(aligned);
+        let pool_id = self.spawn_pool_at(None, new_cap);
+        self.allocate_in_pool_aligned(pool_id, aligned)
+            .expect("newly spawned pool must fit request")
     }
 
-    fn spawn_pool(&mut self, capacity: u64) -> u16 {
-        let reuse_idx = self.pools.iter().position(Option::is_none);
-        let pool_id = match reuse_idx {
-            Some(idx) => u16::try_from(idx).expect("物理池数量不超过 u16::MAX"),
-            None => {
-                let idx = self.pools.len();
-                self.pools.push(None);
-                u16::try_from(idx).expect("物理池数量不超过 u16::MAX")
+    /// 软亲和分配：优先复用或同步开辟指定 `preferred_pool`，仅在该池已满时才按常规 Best-Fit / 开新池回退。
+    pub fn allocate_preferred(&mut self, bytes: u64, preferred_pool: u16) -> PoolSlice {
+        let aligned = self.align_up(bytes);
+        assert!(
+            aligned <= self.max_pool_bytes,
+            "单次地形几何分配 {aligned} B 超过硬件安全单池上限 {} B",
+            self.max_pool_bytes
+        );
+
+        if self.pool_best_fit_len(preferred_pool, aligned).is_some() {
+            return self
+                .allocate_in_pool_aligned(preferred_pool, aligned)
+                .expect("prechecked preferred pool must allocate");
+        }
+        if !self.has_pool_index(preferred_pool as usize) {
+            let new_cap = self.next_pool_capacity(aligned);
+            let pool_id = self.spawn_pool_at(Some(preferred_pool), new_cap);
+            return self
+                .allocate_in_pool_aligned(pool_id, aligned)
+                .expect("newly spawned preferred pool must fit");
+        }
+        self.allocate(bytes)
+    }
+
+    fn spawn_pool_at(&mut self, preferred_id: Option<u16>, capacity: u64) -> u16 {
+        let pool_id = match preferred_id {
+            Some(id) if !self.has_pool_index(id as usize) => {
+                let idx = id as usize;
+                if self.pools.len() <= idx {
+                    self.pools.resize_with(idx + 1, || None);
+                }
+                id
             }
+            _ => match self.pools.iter().position(Option::is_none) {
+                Some(idx) => u16::try_from(idx).expect("物理池数量不超过 u16::MAX"),
+                None => {
+                    let idx = self.pools.len();
+                    self.pools.push(None);
+                    u16::try_from(idx).expect("物理池数量不超过 u16::MAX")
+                }
+            },
         };
         self.pools[pool_id as usize] = Some(PoolMeta::new(pool_id, capacity));
         self.active_pools += 1;
@@ -878,17 +958,23 @@ impl Default for TerrainArenaBridge {
 impl TerrainArenaBridge {
     #[must_use]
     pub fn new(default_pool_bytes: u64, max_pool_bytes: u64) -> Self {
+        let safe_max = max_pool_bytes.min(DEFAULT_MAX_POOL_BYTES);
+        let safe_default = default_pool_bytes.min(safe_max);
+        let index_default = safe_default
+            .saturating_mul(INDEX_POOL_SCALE_NUM)
+            .div_ceil(INDEX_POOL_SCALE_DEN)
+            .max(INDEX_POOL_ALIGN_BYTES);
+        let index_step_cap = safe_max
+            .saturating_mul(INDEX_POOL_SCALE_NUM)
+            .div_ceil(INDEX_POOL_SCALE_DEN)
+            .max(index_default)
+            .min(safe_max);
+        let mut index_alloc =
+            MegaPoolAllocator::new(INDEX_POOL_ALIGN_BYTES, index_default, safe_max);
+        index_alloc.clamp_step_cap_bytes(index_step_cap);
         Self {
-            vertex_alloc: MegaPoolAllocator::new(
-                VERTEX_POOL_ALIGN_BYTES,
-                default_pool_bytes,
-                max_pool_bytes,
-            ),
-            index_alloc: MegaPoolAllocator::new(
-                INDEX_POOL_ALIGN_BYTES,
-                default_pool_bytes / 2,
-                max_pool_bytes,
-            ),
+            vertex_alloc: MegaPoolAllocator::new(VERTEX_POOL_ALIGN_BYTES, safe_default, safe_max),
+            index_alloc,
             slots: SlotAllocator::new(),
             current_frame: 0,
             vertex_writes: Vec::new(),
@@ -922,12 +1008,150 @@ impl TerrainArenaBridge {
     }
 
     /// 按 GPU 实际能力收缩物理池上限（无头单元测试可跳过）。
+    ///
+    /// - 顶点池绑定为 `StorageBuffer`，受 `max_storage_binding_size` 与 `max_buffer_size` 双重钳制；
+    /// - 索引池仅使用 `BufferUsages::INDEX`，受 `max_buffer_size` 钳制（不被 storage binding 上限锁死），
+    ///   同时其常规阶梯开池上限按 `0.75×` 跟随顶点池单池上限，保持顶/索配对池同步填满。
     pub fn apply_hardware_limits(&mut self, max_storage_binding_size: u64, max_buffer_size: u64) {
-        let safe = max_storage_binding_size
+        let vertex_safe = max_storage_binding_size
             .min(max_buffer_size)
             .min(DEFAULT_MAX_POOL_BYTES);
-        self.vertex_alloc.clamp_max_pool_bytes(safe);
-        self.index_alloc.clamp_max_pool_bytes(safe);
+        let index_safe = max_buffer_size.min(DEFAULT_MAX_POOL_BYTES);
+        self.vertex_alloc.clamp_max_pool_bytes(vertex_safe);
+        self.index_alloc.clamp_max_pool_bytes(index_safe);
+        let vertex_cap = self.vertex_alloc.max_pool_bytes();
+        let index_step_cap = vertex_cap
+            .saturating_mul(INDEX_POOL_SCALE_NUM)
+            .div_ceil(INDEX_POOL_SCALE_DEN)
+            .max(INDEX_POOL_ALIGN_BYTES)
+            .min(self.index_alloc.max_pool_bytes());
+        self.index_alloc.clamp_step_cap_bytes(index_step_cap);
+    }
+
+    fn first_common_free_pool_id(&self) -> Option<u16> {
+        let max_len = self
+            .vertex_alloc
+            .pools
+            .len()
+            .max(self.index_alloc.pools.len());
+        for idx in 0..max_len {
+            if !self.vertex_alloc.has_pool_index(idx) && !self.index_alloc.has_pool_index(idx) {
+                return u16::try_from(idx).ok();
+            }
+        }
+        u16::try_from(max_len).ok()
+    }
+
+    /// 亲和配对分配：优先落入同号对角池 `(p, p)`，彻底消除顶点池 × 索引池笛卡尔交叉桶。
+    fn allocate_paired(&mut self, vertex_bytes: u64, index_bytes: u64) -> (PoolSlice, PoolSlice) {
+        let v_aligned = self.vertex_alloc.align_up(vertex_bytes);
+        let i_aligned = self.index_alloc.align_up(index_bytes);
+        assert!(
+            v_aligned <= self.vertex_alloc.max_pool_bytes(),
+            "单次地形顶点分配 {v_aligned} B 超过硬件安全单池上限 {} B",
+            self.vertex_alloc.max_pool_bytes()
+        );
+        assert!(
+            i_aligned <= self.index_alloc.max_pool_bytes(),
+            "单次地形索引分配 {i_aligned} B 超过硬件安全单池上限 {} B",
+            self.index_alloc.max_pool_bytes()
+        );
+
+        // 1. 优先在已存在的同号对角池 `(p, p)` 中执行联合 Best-Fit。
+        let shared_len = self
+            .vertex_alloc
+            .pools
+            .len()
+            .min(self.index_alloc.pools.len());
+        let mut best_pair: Option<(u64, u16)> = None;
+        for p in 0..shared_len {
+            let pool_id = p as u16;
+            if let Some(v_fit) = self.vertex_alloc.pool_best_fit_len(pool_id, v_aligned)
+                && let Some(i_fit) = self.index_alloc.pool_best_fit_len(pool_id, i_aligned)
+            {
+                let score = v_fit.saturating_add(i_fit);
+                if best_pair.is_none_or(|(best_score, _)| score < best_score) {
+                    best_pair = Some((score, pool_id));
+                }
+            }
+        }
+        if let Some((_, pool_id)) = best_pair {
+            let v_slice = self
+                .vertex_alloc
+                .allocate_in_pool_aligned(pool_id, v_aligned)
+                .expect("prechecked vertex pool must allocate");
+            let i_slice = self
+                .index_alloc
+                .allocate_in_pool_aligned(pool_id, i_aligned)
+                .expect("prechecked index pool must allocate");
+            return (v_slice, i_slice);
+        }
+
+        // 2. 若一侧已有池 p 可容纳而另一侧同号槽尚空，优先补齐同号配对池 `(p, p)`。
+        let max_existing = self
+            .vertex_alloc
+            .pools
+            .len()
+            .max(self.index_alloc.pools.len());
+        for p in 0..max_existing {
+            let pool_id = p as u16;
+            let v_has = self.vertex_alloc.has_pool_index(p);
+            let i_has = self.index_alloc.has_pool_index(p);
+            if v_has
+                && !i_has
+                && self
+                    .vertex_alloc
+                    .pool_best_fit_len(pool_id, v_aligned)
+                    .is_some()
+            {
+                let v_slice = self
+                    .vertex_alloc
+                    .allocate_in_pool_aligned(pool_id, v_aligned)
+                    .expect("prechecked vertex pool must allocate");
+                let i_slice = self.index_alloc.allocate_preferred(i_aligned, pool_id);
+                return (v_slice, i_slice);
+            }
+            if i_has
+                && !v_has
+                && self
+                    .index_alloc
+                    .pool_best_fit_len(pool_id, i_aligned)
+                    .is_some()
+            {
+                let i_slice = self
+                    .index_alloc
+                    .allocate_in_pool_aligned(pool_id, i_aligned)
+                    .expect("prechecked index pool must allocate");
+                let v_slice = self.vertex_alloc.allocate_preferred(v_aligned, pool_id);
+                return (v_slice, i_slice);
+            }
+        }
+
+        // 3. 在双方共同首个空闲池 ID 处同步阶梯开辟新对角池 `(p, p)`。
+        if let Some(new_id) = self.first_common_free_pool_id() {
+            let v_cap = self.vertex_alloc.next_pool_capacity(v_aligned);
+            let i_cap = self.index_alloc.next_pool_capacity(i_aligned);
+            let vid = self.vertex_alloc.spawn_pool_at(Some(new_id), v_cap);
+            let iid = self.index_alloc.spawn_pool_at(Some(new_id), i_cap);
+            debug_assert_eq!(vid, new_id);
+            debug_assert_eq!(iid, new_id);
+            let v_slice = self
+                .vertex_alloc
+                .allocate_in_pool_aligned(vid, v_aligned)
+                .expect("newly spawned vertex pool must fit");
+            let i_slice = self
+                .index_alloc
+                .allocate_in_pool_aligned(iid, i_aligned)
+                .expect("newly spawned index pool must fit");
+            return (v_slice, i_slice);
+        }
+
+        // 4. 极端回退（仅池 ID 空间耗尽时）：独立 Best-Fit + 软亲和。
+        let v_slice = self.vertex_alloc.allocate(v_aligned);
+        let i_slice = self
+            .index_alloc
+            .allocate_preferred(i_aligned, v_slice.pool_id);
+        (v_slice, i_slice)
     }
 
     /// 上传一段 packed 顶点（16 B × N）与索引（`u16` 或 `u32`）并分配槽位。
@@ -954,8 +1178,8 @@ impl TerrainArenaBridge {
         if index_bytes.len() < padded_idx_len {
             index_bytes.resize(padded_idx_len, 0);
         }
-        let vertex_slice = self.vertex_alloc.allocate(vertex_bytes.len() as u64);
-        let index_slice = self.index_alloc.allocate(index_bytes.len() as u64);
+        let (vertex_slice, index_slice) =
+            self.allocate_paired(vertex_bytes.len() as u64, index_bytes.len() as u64);
         let alloc = GeometryAllocation {
             vertex: vertex_slice,
             index: index_slice,
@@ -1550,7 +1774,8 @@ mod tests {
         let mut bridge = TerrainArenaBridge::new(1024, 4096);
         bridge.apply_hardware_limits(512, 1024);
         assert_eq!(bridge.vertex_alloc.max_pool_bytes(), 512);
-        assert_eq!(bridge.index_alloc.max_pool_bytes(), 512);
+        assert_eq!(bridge.index_alloc.max_pool_bytes(), 1024);
+        assert_eq!(bridge.index_alloc.step_cap_bytes(), 384);
 
         let (s0, a0, _) = bridge.upload_chunk(
             vec![0_u8; 64],
@@ -1979,5 +2204,325 @@ mod tests {
         let stride = TerrainSlotGpu::min_size().get();
         assert_eq!(bridge.last_stats.slot_capacity, 2048);
         assert_eq!(bridge.last_stats.slot_table_bytes, 2048 * stride);
+    }
+
+    #[test]
+    fn paired_affinity_eliminates_cross_pool_buckets_across_churn_and_128mib_cap() {
+        // 1) 真实 2048m 规模（~1,879 MiB 顶点 + ~1,240 MiB 索引 ≈ 1.5:1），
+        //    分别检验桌面默认大池与强制 128 MiB 硬件上限下的桶数与对角配对率。
+        for &(max_storage, max_buffer, max_expected_buckets) in &[
+            (
+                2 * 1024 * 1024 * 1024 - 1,
+                2 * 1024 * 1024 * 1024 - 1,
+                8_usize,
+            ),
+            (128 * 1024 * 1024, 256 * 1024 * 1024, 20_usize),
+        ] {
+            let mut bridge = TerrainArenaBridge::default();
+            bridge.apply_hardware_limits(max_storage, max_buffer);
+
+            let mut live: Vec<(u32, PoolSlice, PoolSlice)> = Vec::new();
+            let mut shadow = Vec::new();
+            let mut buckets = BTreeMap::new();
+            let mut total_v = 0_u64;
+            let target_v = 1879 * 1024 * 1024_u64;
+            let mut seq = 0_u64;
+
+            // 首轮流式装载至 ~1,879 MiB 顶点 / ~1,250 MiB 索引（模拟 2048m 稳态建图）。
+            while total_v < target_v {
+                let v_bytes = 256 * 1024 + ((seq % 7) * 64 * 1024);
+                let i_bytes = (v_bytes * 2) / 3;
+                let (vs, is) = bridge.allocate_paired(v_bytes, i_bytes);
+                let slot_data = TerrainSlotGpu::new_active(
+                    ChunkCoord::new(seq as i64, 0, 0),
+                    Vec3::ZERO,
+                    Vec3::splat(16.0),
+                    0,
+                    vs.pool_id,
+                    is.pool_id,
+                    (vs.offset / VERTEX_POOL_ALIGN_BYTES) as u32,
+                    (is.offset / 2) as u32,
+                    (i_bytes / 2) as u32,
+                    false,
+                    true,
+                );
+                let slot_id = bridge.slots.alloc(slot_data);
+                live.push((slot_id, vs, is));
+                total_v += v_bytes;
+                seq += 1;
+            }
+
+            // 模拟 4 轮漫游淘汰与再分配（每轮交错释放约 25% 区块并在延迟到期后重新填入不同大小区块）。
+            for round in 0..4_u64 {
+                let mut freed = Vec::new();
+                let mut kept = Vec::new();
+                for (idx, item) in live.into_iter().enumerate() {
+                    if (idx as u64 + round).is_multiple_of(4) {
+                        bridge.slots.free_deferred(
+                            item.0,
+                            bridge.current_frame,
+                            FREE_RECLAIM_DELAY_FRAMES,
+                        );
+                        bridge.vertex_alloc.free_deferred(
+                            item.1,
+                            bridge.current_frame,
+                            FREE_RECLAIM_DELAY_FRAMES,
+                        );
+                        bridge.index_alloc.free_deferred(
+                            item.2,
+                            bridge.current_frame,
+                            FREE_RECLAIM_DELAY_FRAMES,
+                        );
+                        freed.push(item.1.size);
+                    } else {
+                        kept.push(item);
+                    }
+                }
+                live = kept;
+                for _ in 0..=FREE_RECLAIM_DELAY_FRAMES {
+                    bridge.advance_frame_and_reclaim();
+                }
+                for (k, _) in freed.into_iter().enumerate() {
+                    let v_bytes = 192 * 1024 + (((seq + k as u64) % 9) * 48 * 1024);
+                    let i_bytes = (v_bytes * 2) / 3;
+                    let (vs, is) = bridge.allocate_paired(v_bytes, i_bytes);
+                    let slot_data = TerrainSlotGpu::new_active(
+                        ChunkCoord::new((seq + k as u64) as i64, 0, 0),
+                        Vec3::ZERO,
+                        Vec3::splat(16.0),
+                        0,
+                        vs.pool_id,
+                        is.pool_id,
+                        (vs.offset / VERTEX_POOL_ALIGN_BYTES) as u32,
+                        (is.offset / 2) as u32,
+                        (i_bytes / 2) as u32,
+                        false,
+                        true,
+                    );
+                    let slot_id = bridge.slots.alloc(slot_data);
+                    live.push((slot_id, vs, is));
+                }
+                seq += 10_000;
+            }
+
+            let delta = bridge.drain_frame_delta();
+            apply_dirty_slots_to_shadow(
+                &mut shadow,
+                &mut buckets,
+                &delta.dirty_slots,
+                delta.needed_slots,
+            );
+            let pool_pairs = bridge.vertex_alloc.active_pool_count();
+            assert!(
+                buckets.len() <= max_expected_buckets,
+                "硬件上限 ({max_storage}, {max_buffer}) 下桶数 {} 超出预期 {max_expected_buckets}",
+                buckets.len()
+            );
+            assert_eq!(
+                buckets.len(),
+                pool_pairs,
+                "同格式下所有活跃区块应严格落在 O(P) 对角桶内，零 V×I 交叉分裂"
+            );
+            for &(pool_ids, _) in buckets.keys() {
+                let vp = (pool_ids & 0xFFFF) as u16;
+                let ip = (pool_ids >> 16) as u16;
+                assert_eq!(vp, ip, "预期对角配对 v_pool == i_pool，实际 ({vp}, {ip})");
+            }
+        }
+
+        // 2) 端到端 upload_chunk / free_chunk 多轮交错分配验证（含 u16 + u32 混存）。
+        let mut small = TerrainArenaBridge::new(4096, 16384);
+        let mut chunks = Vec::new();
+        for i in 0..40_u32 {
+            let v_len = 768 + (i as usize % 5) * 128;
+            let is_u32 = i % 10 == 0;
+            let i_len = if is_u32 { v_len / 2 } else { (v_len * 2) / 3 };
+            let (sid, alloc, _) = small.upload_chunk(
+                vec![0_u8; v_len],
+                vec![0_u8; i_len],
+                (v_len / 16) as u32,
+                (i_len / if is_u32 { 4 } else { 2 }) as u32,
+                is_u32,
+                ChunkCoord::new(i as i64, 0, 0),
+                Vec3::ZERO,
+                Vec3::splat(16.0),
+                0,
+                true,
+            );
+            assert_eq!(alloc.vertex.pool_id, alloc.index.pool_id);
+            chunks.push((sid, alloc));
+        }
+        for (idx, (sid, alloc)) in chunks.iter().enumerate() {
+            if idx % 3 == 0 {
+                small.free_chunk(*sid, *alloc);
+            }
+        }
+        for _ in 0..=FREE_RECLAIM_DELAY_FRAMES {
+            small.advance_frame_and_reclaim();
+        }
+        for i in 40..60_u32 {
+            let v_len = 640 + (i as usize % 4) * 192;
+            let (_, alloc, _) = small.upload_chunk(
+                vec![0_u8; v_len],
+                vec![0_u8; (v_len * 2) / 3],
+                (v_len / 16) as u32,
+                ((v_len * 2) / 6) as u32,
+                false,
+                ChunkCoord::new(i as i64, 0, 0),
+                Vec3::ZERO,
+                Vec3::splat(16.0),
+                0,
+                true,
+            );
+            assert_eq!(alloc.vertex.pool_id, alloc.index.pool_id);
+        }
+        let mut shadow = Vec::new();
+        let mut buckets = BTreeMap::new();
+        let delta = small.drain_frame_delta();
+        apply_dirty_slots_to_shadow(
+            &mut shadow,
+            &mut buckets,
+            &delta.dirty_slots,
+            delta.needed_slots,
+        );
+        let p_count = small.vertex_alloc.active_pool_count();
+        assert!(
+            buckets.len() <= p_count * 2,
+            "含 u16/u32 混合时桶数 {} 不得超过 2*P ({p_count})",
+            buckets.len()
+        );
+    }
+
+    #[test]
+    fn stepped_pool_capacity_stays_lightweight_for_small_scenes_and_respects_hw_limits() {
+        let mut bridge = TerrainArenaBridge::default();
+        assert_eq!(bridge.vertex_alloc.default_pool_bytes(), 64 * 1024 * 1024);
+        assert_eq!(bridge.index_alloc.default_pool_bytes(), 48 * 1024 * 1024);
+
+        // 小场景仅上传少量区块时，首池必须维持 64 MiB + 48 MiB，绝不预占 1 GiB 上限。
+        let _ = bridge.allocate_paired(4096, 2048);
+        let (v_created, _) = bridge.vertex_alloc.take_lifecycle_events();
+        let (i_created, _) = bridge.index_alloc.take_lifecycle_events();
+        assert_eq!(v_created, vec![(0, 64 * 1024 * 1024)]);
+        assert_eq!(i_created, vec![(0, 48 * 1024 * 1024)]);
+        assert!(bridge.last_stats.total_capacity_bytes() < DEFAULT_MAX_POOL_BYTES);
+
+        // 触发阶梯扩容：64 -> 128 -> 256 -> 512 -> 1024 MiB（索引按 0.75× 跟随）。
+        let expected_v = [64, 128, 256, 512, 1024];
+        let expected_i = [48, 96, 192, 384, 768];
+        for step in 1..expected_v.len() {
+            let v_fill = expected_v[step - 1] * 1024 * 1024;
+            let i_fill = expected_i[step - 1] * 1024 * 1024;
+            let _ = bridge.allocate_paired(v_fill, i_fill);
+            let (vc, _) = bridge.vertex_alloc.take_lifecycle_events();
+            let (ic, _) = bridge.index_alloc.take_lifecycle_events();
+            assert_eq!(vc, vec![(step as u16, expected_v[step] * 1024 * 1024)]);
+            assert_eq!(ic, vec![(step as u16, expected_i[step] * 1024 * 1024)]);
+        }
+
+        // 清空重建后必须重新从轻量首池 64 / 48 MiB 开始，且严格受硬件上限钳制。
+        bridge.clear_all();
+        let _ = bridge.vertex_alloc.take_lifecycle_events();
+        let _ = bridge.index_alloc.take_lifecycle_events();
+        bridge.apply_hardware_limits(128 * 1024 * 1024, 256 * 1024 * 1024);
+        assert_eq!(bridge.vertex_alloc.max_pool_bytes(), 128 * 1024 * 1024);
+        assert_eq!(bridge.index_alloc.max_pool_bytes(), 256 * 1024 * 1024);
+        assert_eq!(bridge.index_alloc.step_cap_bytes(), 96 * 1024 * 1024);
+
+        let _ = bridge.allocate_paired(64 * 1024 * 1024, 48 * 1024 * 1024);
+        let _ = bridge.allocate_paired(128 * 1024 * 1024, 96 * 1024 * 1024);
+        let _ = bridge.allocate_paired(64 * 1024 * 1024, 48 * 1024 * 1024);
+        let (vc, _) = bridge.vertex_alloc.take_lifecycle_events();
+        let (ic, _) = bridge.index_alloc.take_lifecycle_events();
+        assert_eq!(
+            vc,
+            vec![
+                (0, 64 * 1024 * 1024),
+                (1, 128 * 1024 * 1024),
+                (2, 128 * 1024 * 1024),
+            ]
+        );
+        assert_eq!(
+            ic,
+            vec![
+                (0, 48 * 1024 * 1024),
+                (1, 96 * 1024 * 1024),
+                (2, 96 * 1024 * 1024),
+            ]
+        );
+    }
+
+    #[test]
+    fn large_pool_vertex_and_index_offsets_align_without_u32_overflow() {
+        let mut bridge = TerrainArenaBridge::default();
+        // 填满前 4 个阶梯池（64+128+256+512 = 960 MiB），进入第 5 个 1 GiB 物理大池。
+        for cap_mb in [64_u64, 128, 256, 512] {
+            let v_bytes = cap_mb * 1024 * 1024;
+            let i_bytes = (v_bytes * 3) / 4;
+            let _ = bridge.allocate_paired(v_bytes, i_bytes);
+        }
+        // 在 1 GiB 物理池内部继续切分至接近池顶，验证对齐与 u32 元素索引无溢出。
+        let (vs_a, is_a) = bridge.allocate_paired(512 * 1024 * 1024, 384 * 1024 * 1024);
+        let (vs_b, is_b) = bridge.allocate_paired(512 * 1024 * 1024 - 16, 384 * 1024 * 1024 - 4);
+        assert_eq!((vs_a.pool_id, is_a.pool_id), (4, 4));
+        assert_eq!((vs_b.pool_id, is_b.pool_id), (4, 4));
+        assert_eq!(vs_b.offset % VERTEX_POOL_ALIGN_BYTES, 0);
+        assert_eq!(is_b.offset % INDEX_POOL_ALIGN_BYTES, 0);
+
+        let alloc_u16 = GeometryAllocation {
+            vertex: vs_b,
+            index: is_b,
+            vertex_count: 1,
+            index_count: 3,
+            index_is_u32: false,
+        };
+        assert_eq!(u64::from(alloc_u16.first_vertex()) * 16, vs_b.offset);
+        assert_eq!(u64::from(alloc_u16.first_index()) * 2, is_b.offset);
+
+        // 极限 1 GiB 末尾偏移下，u16 与 u32 索引偏移均保持在 u32 范围内且精确可逆。
+        let max_v = PoolSlice {
+            pool_id: 4,
+            offset: DEFAULT_MAX_POOL_BYTES - VERTEX_POOL_ALIGN_BYTES,
+            size: VERTEX_POOL_ALIGN_BYTES,
+        };
+        let max_i = PoolSlice {
+            pool_id: 4,
+            offset: DEFAULT_MAX_POOL_BYTES - INDEX_POOL_ALIGN_BYTES,
+            size: INDEX_POOL_ALIGN_BYTES,
+        };
+        let alloc_edge_u16 = GeometryAllocation {
+            vertex: max_v,
+            index: max_i,
+            vertex_count: 1,
+            index_count: 2,
+            index_is_u32: false,
+        };
+        let alloc_edge_u32 = GeometryAllocation {
+            vertex: max_v,
+            index: max_i,
+            vertex_count: 1,
+            index_count: 1,
+            index_is_u32: true,
+        };
+        assert_eq!(u64::from(alloc_edge_u16.first_vertex()) * 16, max_v.offset);
+        assert_eq!(u64::from(alloc_edge_u16.first_index()) * 2, max_i.offset);
+        assert_eq!(u64::from(alloc_edge_u32.first_index()) * 4, max_i.offset);
+
+        let slot = TerrainSlotGpu::new_active(
+            ChunkCoord::default(),
+            Vec3::ZERO,
+            Vec3::ONE,
+            0,
+            max_v.pool_id,
+            max_i.pool_id,
+            alloc_edge_u16.first_vertex(),
+            alloc_edge_u16.first_index(),
+            2,
+            false,
+            true,
+        );
+        assert_eq!((slot.vertex_pool(), slot.index_pool()), (4, 4));
+        assert_eq!(slot.first_vertex, alloc_edge_u16.first_vertex());
+        assert_eq!(slot.first_index, alloc_edge_u16.first_index());
     }
 }

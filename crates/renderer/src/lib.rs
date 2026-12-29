@@ -23,6 +23,7 @@ use content::ContentRegistry;
 use voxel::NaturalId;
 use worldgen::{TerrainConfig, TerrainGenerator, TerrainPalette};
 
+pub use arena_render::terrain_render_plugin;
 pub use lighting::{
     ChunkLight, ChunkLightSummary, LIGHT_EDGE, LightChunkUpdate, LightTileData, LightWorld,
     OpaqueMask,

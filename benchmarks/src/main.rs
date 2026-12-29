@@ -701,6 +701,7 @@ fn run() -> ExitCode {
     let thread_budget = active_thread_budget();
     app.add_plugins(
         DefaultPlugins
+            .set(renderer::terrain_render_plugin())
             .set(TaskPoolPlugin {
                 task_pool_options: build_task_pool_options(thread_budget),
             })

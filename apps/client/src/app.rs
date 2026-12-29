@@ -222,6 +222,7 @@ pub(crate) fn run(opts: CliOptions) -> ExitCode {
     app.insert_resource(data_paths.clone());
     app.add_plugins(
         DefaultPlugins
+            .set(renderer::terrain_render_plugin())
             .set(LogPlugin {
                 custom_layer: file_log::build_log_layer,
                 ..default()
