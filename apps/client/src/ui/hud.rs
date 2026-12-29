@@ -1121,8 +1121,6 @@ fn update_hud(
         + stats.in_flight_gen
         + stats.pending_mesh
         + stats.in_flight_mesh
-        + queues.pending_pack
-        + queues.in_flight_pack
         + queues.pending_install;
     let queue_busy = active_queue_jobs > 0;
 
@@ -1230,9 +1228,8 @@ fn update_hud(
                 } else {
                     let gen_q = stats.pending_gen + stats.in_flight_gen;
                     let mesh_q = stats.pending_mesh + stats.in_flight_mesh;
-                    let pack_q =
-                        queues.pending_pack + queues.in_flight_pack + queues.pending_install;
-                    let _ = write!(text.0, "gen {gen_q} / mesh {mesh_q} / pk {pack_q}");
+                    let inst_q = queues.pending_install;
+                    let _ = write!(text.0, "gen {gen_q} / mesh {mesh_q} / inst {inst_q}");
                     color.0 = COLOR_WARN;
                 }
             }

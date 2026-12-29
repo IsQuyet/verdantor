@@ -84,7 +84,6 @@ pub(super) fn dummy_spike(frame_index: u64, frame_ms: f32) -> SpikeEvent {
         in_flight_gen: 0,
         pending_mesh: 0,
         in_flight_mesh: 0,
-        pending_pack: 0,
         pending_install: 0,
         superseded: 0,
     }

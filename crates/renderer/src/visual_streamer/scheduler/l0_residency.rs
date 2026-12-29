@@ -7,7 +7,7 @@ use world::VoxelWorld;
 
 use crate::{
     lighting::ChunkLightSummary,
-    mesh_cache::L0GeometryStamp,
+    mesh_cache::{CachedMesh, L0GeometryStamp},
     visual_streamer::{
         L0NeighborSlots, VisualStreamer,
         delivery_key::{DeliveredNode, DeliveryKey},
@@ -248,13 +248,13 @@ impl VisualStreamer {
                 unreachable!("L0 节点的 DeliveryKey 必为 L0Full");
             };
             if !self.is_delivered_or_staged_matching(lod, target) {
-                if let Some(geom) = self
+                if let CachedMesh::Hit(mesh) = self
                     .scheduling
                     .cache_get_l0(coord, L0GeometryStamp::new(input_rev))
                 {
                     self.cancel_l0_mesh(coord);
                     self.scheduling.remove_in_flight_mesh(coord);
-                    self.stage_node(world, lod, target, geom);
+                    self.stage_node(world, lod, target, mesh);
                 } else if !self.is_in_flight_key_current(world, lod) {
                     self.scheduling.remove_in_flight_mesh(coord);
                     self.schedule_l0_mesh(world, coord);

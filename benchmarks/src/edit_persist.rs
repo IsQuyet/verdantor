@@ -1177,23 +1177,18 @@ fn verify_persist_stage_b_in_process(
         if vworld.vdb_has_chunk(brick_chunk) {
             return Err("persist L1 远景视角不应提前物化目标 L0 块".to_owned());
         }
-        let l1_geom = events
+        let l1_mesh = events
             .iter()
             .rev()
             .find_map(|ev| match ev {
-                VisualEvent::MeshReady { coord, geometry } if *coord == l1_coord => Some(geometry),
-                VisualEvent::MeshSwap(batch) => batch
-                    .install
-                    .iter()
-                    .find_map(|(coord, geometry)| (*coord == l1_coord).then_some(geometry)),
+                VisualEvent::MeshReady { coord, mesh } if *coord == l1_coord => mesh.as_ref(),
+                VisualEvent::MeshSwap(batch) => batch.install.iter().find_map(|(coord, mesh)| {
+                    (*coord == l1_coord).then_some(mesh.as_ref()).flatten()
+                }),
                 _ => None,
             })
             .ok_or_else(|| "persist L1 远景未产出目标粗网格".to_owned())?;
-        if !l1_geom
-            .vertices
-            .iter()
-            .any(|v| mesher::is_block_material(v.materials[0]))
-        {
+        if !l1_mesh.has_block_material() {
             return Err("persist L1 远景网格未显现存档中的硬方块".to_owned());
         }
         cold_l1_overlay_verified = true;
@@ -1264,28 +1259,31 @@ fn collect_l0_mesh_dims(events: &[VisualEvent]) -> HashMap<ChunkCoord, (usize, u
     let mut dims = HashMap::new();
     let record = |dims: &mut HashMap<ChunkCoord, (usize, usize)>,
                   coord: LodCoord,
-                  geometry: &Arc<mesher::SurfaceGeometry>| {
+                  mesh: &Option<Arc<renderer::mesh_pack::PackedTerrainMesh>>| {
         if coord.level != 0 {
             return;
         }
-        if geometry.is_empty() {
-            dims.remove(&coord.coord);
-        } else {
-            dims.insert(
-                coord.coord,
-                (geometry.vertices.len(), geometry.indices.len()),
-            );
+        match mesh {
+            None => {
+                dims.remove(&coord.coord);
+            }
+            Some(packed) => {
+                dims.insert(
+                    coord.coord,
+                    (packed.stats.input_vertices, packed.index_count as usize),
+                );
+            }
         }
     };
     for ev in events {
         match ev {
-            VisualEvent::MeshReady { coord, geometry } => record(&mut dims, *coord, geometry),
+            VisualEvent::MeshReady { coord, mesh } => record(&mut dims, *coord, mesh),
             VisualEvent::MeshUnloaded(coord) if coord.level == 0 => {
                 dims.remove(&coord.coord);
             }
             VisualEvent::MeshSwap(batch) => {
-                for (coord, geometry) in &batch.install {
-                    record(&mut dims, *coord, geometry);
+                for (coord, mesh) in &batch.install {
+                    record(&mut dims, *coord, mesh);
                 }
                 for coord in &batch.unload {
                     if coord.level == 0 {
@@ -1335,7 +1333,7 @@ fn verify_persist_world_matches(
         let actual = meshes
             .get(&cc)
             .copied()
-            .ok_or_else(|| format!("[{stage}] 目标块 {cc:?} 未产出非空 SurfaceGeometry"))?;
+            .ok_or_else(|| format!("[{stage}] 目标块 {cc:?} 未产出非空网格"))?;
         if actual.0 == 0 || actual.1 == 0 {
             return Err(format!("[{stage}] 目标块 {cc:?} 几何为空"));
         }

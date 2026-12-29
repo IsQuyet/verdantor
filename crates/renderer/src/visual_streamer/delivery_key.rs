@@ -5,11 +5,12 @@
 
 use std::sync::Arc;
 
-use mesher::{SurfaceGeometry, TransitionSpec};
+use mesher::TransitionSpec;
 use voxel::LodCoord;
 use world::VoxelWorld;
 
 use super::VisualStreamer;
+use crate::mesh_pack::PackedTerrainMesh;
 
 /// 单个 LOD 节点（视觉 `L0` 或粗尺度 `L1..=L4`）的不可分割视觉交付版本键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,7 +69,7 @@ impl DeliveredNode {
 /// 单个等待原子换挡栅栏（`staged_meshes`）的暂存网格条目。
 #[derive(Debug, Clone)]
 pub(in crate::visual_streamer) struct StagedNode {
-    pub(in crate::visual_streamer) geometry: Arc<SurfaceGeometry>,
+    pub(in crate::visual_streamer) mesh: Option<Arc<PackedTerrainMesh>>,
     pub(in crate::visual_streamer) key: DeliveryKey,
 }
 

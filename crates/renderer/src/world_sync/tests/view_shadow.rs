@@ -24,7 +24,7 @@ use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig};
 
 use super::super::view_stream::{INTERACTIVE_MAX_PENDING_INSTALL, streaming_in_flight_limits};
 use super::super::*;
-use super::harness::{SyncHarness, sample_enclosed_packed, sample_geometry, sample_packed};
+use super::harness::{SyncHarness, sample_enclosed_packed, sample_packed, sample_packed_arc};
 
 #[test]
 fn projection_and_lod_settings_bypass_movement_throttle() {
@@ -495,7 +495,7 @@ fn rebase_is_o1_zero_slot_writes_and_preserves_aabb_and_motion_vector_consistenc
             alloc: alloc_inst,
             slot_gpu: slot_gpu_inst,
             enclosed_underground: false,
-            source_geom: Weak::new(),
+            source_mesh: Weak::new(),
             input_vertices: 0,
             output_vertices: 0,
             triangles: 0,
@@ -510,7 +510,7 @@ fn rebase_is_o1_zero_slot_writes_and_preserves_aabb_and_motion_vector_consistenc
             alloc: alloc_nb,
             slot_gpu: slot_gpu_nb,
             enclosed_underground: false,
-            source_geom: Weak::new(),
+            source_mesh: Weak::new(),
             input_vertices: 0,
             output_vertices: 0,
             triangles: 0,
@@ -602,8 +602,8 @@ fn rebase_is_o1_zero_slot_writes_and_preserves_aabb_and_motion_vector_consistenc
 fn light_unload_and_gpu_lru_restore_resync_casts_shadow_and_slot_flags() {
     let mut h = SyncHarness::new(false);
     let coord = LodCoord::l0(ChunkCoord::new(3, -1, 0));
-    let arc = sample_geometry();
-    h.finish_pack_arc(coord, &arc);
+    let arc = sample_packed_arc();
+    h.ready_arc(coord, Arc::clone(&arc));
     h.step_ecs();
 
     // 1. 置为零天光（关闭阴影）。
@@ -651,10 +651,7 @@ fn light_unload_and_gpu_lru_restore_resync_casts_shadow_and_slot_flags() {
             valid: 0,
         },
     });
-    h.apply_event(VisualEvent::MeshReady {
-        coord,
-        geometry: Arc::clone(&arc),
-    });
+    h.ready_arc(coord, Arc::clone(&arc));
     h.step_ecs();
     assert!(!h.sync.installed[&coord].casts_shadow);
     assert!(h.sync.installed[&coord].slot_gpu.is_active());

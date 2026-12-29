@@ -78,8 +78,6 @@ pub(crate) struct PipelineEndSnapshot {
     pub(crate) in_flight_gen: usize,
     pub(crate) pending_mesh: usize,
     pub(crate) in_flight_mesh: usize,
-    pub(crate) pending_pack: usize,
-    pub(crate) in_flight_pack: usize,
     pub(crate) pending_install: usize,
     pub(crate) superseded: usize,
     pub(crate) is_settled: bool,
@@ -96,8 +94,6 @@ impl PipelineEndSnapshot {
             in_flight_gen: stats.in_flight_gen,
             pending_mesh: stats.pending_mesh,
             in_flight_mesh: stats.in_flight_mesh,
-            pending_pack: q.pending_pack,
-            in_flight_pack: q.in_flight_pack,
             pending_install: q.pending_install,
             superseded: q.superseded,
             is_settled: sync.is_settled(),
@@ -112,8 +108,6 @@ impl PipelineEndSnapshot {
             + self.in_flight_gen
             + self.pending_mesh
             + self.in_flight_mesh
-            + self.pending_pack
-            + self.in_flight_pack
             + self.pending_install
             + self.superseded
     }

@@ -1,21 +1,21 @@
+use std::sync::Arc;
+
 use content::ContentRegistry;
 use voxel::{ChunkCoord, LodCoord};
 
 use crate::visual_streamer::{VisualEvent, VisualSwapBatch};
 
 use super::super::*;
-use super::harness::{SyncHarness, make_l0_pair, sample_geometry};
+use super::harness::{
+    SyncHarness, coarse_lod1_view, fine_lod1_view, make_l0_pair, make_lod1_pair, sample_packed_arc,
+};
 
 #[test]
-fn refinement_holds_parent_until_all_children_pack_then_swaps_atomically() {
+fn refinement_holds_parent_until_budget_allows_then_swaps_atomically() {
     let mut h = SyncHarness::new(false);
 
-    let anc = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
-    h.apply_event(VisualEvent::MeshReady {
-        coord: anc,
-        geometry: sample_geometry(),
-    });
-    h.finish_pack_sample(anc);
+    let anc = LodCoord::new(2, ChunkCoord::new(5, 0, 0));
+    h.ready_sample(anc);
     h.step_ecs();
 
     assert_eq!(h.world.entities().len(), h.baseline_entities);
@@ -25,39 +25,53 @@ fn refinement_holds_parent_until_all_children_pack_then_swaps_atomically() {
     assert_eq!(h.sync.installed[&anc].slot_gpu.scale(), 4.0);
     assert!(h.sync.installed[&anc].slot_gpu.casts_shadow());
 
-    // 细化为 3 个 L1 子块：通过权威 MeshSwapBatch 交接，在最后一个子块完成打包前，粗祖先保持可见且先打包好的子块不提前安装。
+    // 先提交一个更近的 3 块换挡批次占满单帧上传预算（3 块/帧），迫使较远的 anc 细化批次跨帧滞留 pending_swaps。
+    let closer_old = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+    h.ready_sample(closer_old);
+    h.step_ecs();
+    let closer_children = [
+        LodCoord::l0(ChunkCoord::new(0, 0, 0)),
+        LodCoord::l0(ChunkCoord::new(1, 0, 0)),
+        LodCoord::l0(ChunkCoord::new(0, 0, 1)),
+    ];
+    h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
+        install: closer_children
+            .into_iter()
+            .map(|c| (c, Some(sample_packed_arc())))
+            .collect(),
+        unload: vec![closer_old],
+    }));
+
+    // 细化 anc -> 3 个 L1 子块：跨帧节流期间粗祖先保持在屏且先到子块不得提前安装。
     let children = [
-        LodCoord::new(1, ChunkCoord::new(0, 0, 0)),
-        LodCoord::new(1, ChunkCoord::new(1, 0, 0)),
-        LodCoord::new(1, ChunkCoord::new(0, 0, 1)),
+        LodCoord::new(1, ChunkCoord::new(10, 0, 0)),
+        LodCoord::new(1, ChunkCoord::new(11, 0, 0)),
+        LodCoord::new(1, ChunkCoord::new(10, 0, 1)),
     ];
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
         install: children
             .into_iter()
-            .map(|c| (c, sample_geometry()))
+            .map(|c| (c, Some(sample_packed_arc())))
             .collect(),
         unload: vec![anc],
     }));
-    assert_eq!(h.sync.superseded_count(), 1);
-    assert_eq!(h.sync.installed.len(), 1);
+    assert_eq!(h.sync.superseded_count(), 2);
 
-    for c in children[..2].iter().copied() {
-        h.finish_pack_sample(c);
-    }
-    // children[2] 仍在 pending_pack 中。
+    // 第 1 帧仅提交更近的 3 块批次；anc 细化批次整批延后到第 2 帧。
     h.step_ecs();
-    assert_eq!(h.sync.installed.len(), 1);
+    assert!(h.sync.installed.contains_key(&anc));
     assert_eq!(h.sync.installed[&anc].slot_id, anc_slot);
+    for c in children {
+        assert!(!h.sync.installed.contains_key(&c));
+    }
     assert_eq!(h.sync.superseded_count(), 1);
 
-    // 最后一个子块完成打包：同一帧原子安装全部子块并即时释放粗祖先槽位（零白洞、零 Z-fighting）。
-    h.finish_pack_sample(children[2]);
+    // 第 2 帧：整批原子安装全部子块并即时释放粗祖先槽位（零白洞、零 Z-fighting）。
     h.step_ecs();
-
     assert!(!h.sync.installed.contains_key(&anc));
     assert_eq!(h.sync.superseded_count(), 0);
-    assert_eq!(h.sync.lod_mesh_counts(), [0, 3, 0, 0, 0]);
-    assert_eq!(h.arena().stats_snapshot().active_slots, 3);
+    assert_eq!(h.sync.lod_mesh_counts(), [3, 3, 0, 0, 0]);
+    assert_eq!(h.arena().stats_snapshot().active_slots, 6);
     assert_eq!(h.world.entities().len(), h.baseline_entities);
 }
 
@@ -65,34 +79,56 @@ fn refinement_holds_parent_until_all_children_pack_then_swaps_atomically() {
 fn coarsening_and_out_of_range_unloads_never_leak_entities_or_holes() {
     let mut h = SyncHarness::new(false);
 
-    let c0 = LodCoord::new(0, ChunkCoord::new(0, 0, 0));
-    let c1 = LodCoord::new(0, ChunkCoord::new(1, 0, 0));
-    let far = LodCoord::new(3, ChunkCoord::new(5, 0, 0));
-    for coord in [c0, c1, far] {
-        h.finish_pack_sample(coord);
+    let t_src = LodCoord::l0(ChunkCoord::new(0, 0, 0));
+    let c0 = LodCoord::l0(ChunkCoord::new(10, 0, 0));
+    let c1 = LodCoord::l0(ChunkCoord::new(11, 0, 0));
+    for coord in [t_src, c0, c1] {
+        h.ready_sample(coord);
     }
     h.step_ecs();
-    assert_eq!(h.sync.lod_mesh_counts(), [2, 0, 0, 1, 0]);
+    let far = LodCoord::new(3, ChunkCoord::new(5, 0, 0));
+    h.ready_sample(far);
+    h.step_ecs();
+    assert_eq!(h.sync.lod_mesh_counts(), [3, 0, 0, 1, 0]);
 
-    // 粗化替换 c0/c1 -> anc (L1) 通过 MeshSwapBatch 交接，同时远景 far 离开视距立即释放槽位入延迟回收队列。
-    let anc = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+    // 更近的粗化批次占满第 1 帧 3 块预算；较远的 c0/c1 -> anc (L1) 在 pending_swaps 跨帧等待，far 立即卸载。
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(anc, sample_geometry())],
+        install: vec![
+            (
+                LodCoord::new(1, ChunkCoord::new(0, 0, 0)),
+                Some(sample_packed_arc()),
+            ),
+            (
+                LodCoord::new(1, ChunkCoord::new(0, 1, 0)),
+                Some(sample_packed_arc()),
+            ),
+            (
+                LodCoord::new(1, ChunkCoord::new(0, 2, 0)),
+                Some(sample_packed_arc()),
+            ),
+        ],
+        unload: vec![t_src],
+    }));
+    let anc = LodCoord::new(1, ChunkCoord::new(5, 0, 0));
+    h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
+        install: vec![(anc, Some(sample_packed_arc()))],
         unload: vec![c0, c1],
     }));
     h.apply_event(VisualEvent::MeshUnloaded(far));
-    assert_eq!(h.sync.superseded_count(), 2);
-    assert_eq!(h.arena().stats_snapshot().active_slots, 2);
+    assert_eq!(h.sync.superseded_count(), 3);
+    assert_eq!(h.arena().stats_snapshot().active_slots, 3);
 
+    // 第 1 帧提交更近的 3 块粗化；c0/c1 仍保留在屏等待下一帧预算。
     h.step_ecs();
     assert_eq!(h.sync.superseded_count(), 2);
+    assert!(h.sync.installed.contains_key(&c0));
+    assert!(h.sync.installed.contains_key(&c1));
 
-    h.finish_pack_sample(anc);
+    // 第 2 帧提交 c0/c1 -> anc。
     h.step_ecs();
-
     assert_eq!(h.sync.superseded_count(), 0);
-    assert_eq!(h.sync.lod_mesh_counts(), [0, 1, 0, 0, 0]);
-    assert_eq!(h.arena().stats_snapshot().active_slots, 1);
+    assert_eq!(h.sync.lod_mesh_counts(), [0, 4, 0, 0, 0]);
+    assert_eq!(h.arena().stats_snapshot().active_slots, 4);
     assert_eq!(h.world.entities().len(), h.baseline_entities);
 }
 
@@ -101,50 +137,58 @@ fn edit_during_refinement_shares_superseded_swap_rule_without_parent_child_overl
     let content = ContentRegistry::builtin_core_arc();
     let brick = content.block_id_by_name("core:brick").unwrap();
     let mut h = SyncHarness::new(false);
-    let (mut vworld, mut streamer) = make_l0_pair(&content);
-    streamer.update_focus(&vworld, ChunkCoord::new(0, 0, 0), 1);
+    let (mut vworld, mut streamer) = make_lod1_pair(&content);
+
+    // 1. 先在粗视距下安装 L1 父块 anc。
+    let anc = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
+    streamer.update_view(&vworld, coarse_lod1_view());
     let mut ev = Vec::new();
     streamer.wait_until_idle(&vworld, &mut ev);
-    ev.clear();
-    streamer.poll(&vworld, &mut ev);
+    for e in ev.drain(..) {
+        h.apply_event(e);
+    }
+    while !h.sync.pending_install.is_empty() || !h.sync.pending_swaps.is_empty() {
+        h.step_ecs();
+    }
+    assert!(h.sync.installed.contains_key(&anc));
 
-    // 1. 安装 L1 粗父块。
-    let anc = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
-    h.finish_pack_sample(anc);
-    h.step_ecs();
+    // 2. 切入近距细化并暂停流式构网，使兄弟块尚未齐备，粗父块保持在屏等待。
+    streamer.set_in_flight_limits(1, 0);
+    streamer.update_view(&vworld, fine_lod1_view());
 
-    // 2. 开始细化为 2 个 L0 子块：通过权威 VisualSwapBatch 入队打包，粗父块保持在屏等待。
-    let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
-    let c1 = LodCoord::l0(ChunkCoord::new(1, 0, 0));
-    h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(c0, sample_geometry()), (c1, sample_geometry())],
-        unload: vec![anc],
-    }));
-    assert_eq!(h.sync.superseded_count(), 1);
-    assert_eq!(h.sync.installed.len(), 1);
-
-    // 3. 在兄弟块 c1 仍在 pending_pack 时，即时编辑 c0 并经 poll() 唯一出口交付：
-    //    必须与流式安装共用换挡规则——不得提前安装 c0 导致父子同屏重叠！
-    let report = vworld.edit_block([4, 16, 4], brick).unwrap();
+    // 3. 在兄弟块尚未齐备时即时编辑子块 c0：不得提前安装造成父子同屏重叠。
+    let c0 = LodCoord::l0(ChunkCoord::new(2, 0, 0));
+    let report = vworld.edit_block([2 * 32 + 4, 16, 4], brick).unwrap();
     assert_eq!(report.modified_voxels, 1);
     assert!(report.dirty_chunks.contains(&c0.coord));
     let lights = streamer.notify_world_edits(&vworld, &report);
     h.apply_edit_full_immediately(&vworld, &mut streamer, &lights, &report.dirty_chunks, None);
     assert!(
         !h.sync.installed.contains_key(&c0),
-        "兄弟块未打包完成前，编辑子块不得提前安装造成父子 Z-fighting"
+        "兄弟块未齐备前，编辑子块不得提前安装造成父子 Z-fighting"
     );
-    assert!(h.sync.pending_install.contains_key(&c0));
     assert!(h.sync.installed.contains_key(&anc));
+    h.assert_installed_no_overlap_and_bytes_conserved();
 
-    // 4. 兄弟块 c1 完成打包：整组（含编辑后的 c0）原子替换并退役粗父块。
-    h.finish_pack_sample(c1);
-    h.step_ecs();
-
+    // 4. 放开构网限流：整组（含编辑后的 c0）原子替换并退役粗父块，全程零重叠。
+    streamer.set_in_flight_limits(16, 16);
+    for _ in 0..512 {
+        ev.clear();
+        streamer.wait_one_done_and_poll(&vworld, &mut ev);
+        for e in ev.drain(..) {
+            h.apply_event(e);
+        }
+        h.step_ecs();
+        h.assert_installed_no_overlap_and_bytes_conserved();
+        h.sync.streamer_idle = streamer.is_idle();
+        if h.sync.is_settled() {
+            break;
+        }
+    }
+    assert!(h.sync.is_settled());
     assert!(!h.sync.installed.contains_key(&anc));
     assert_eq!(h.sync.superseded_count(), 0);
     assert!(h.sync.installed.contains_key(&c0));
-    assert!(h.sync.installed.contains_key(&c1));
     assert!(h.sync.installed[&c0].triangles > 0);
 }
 
@@ -152,24 +196,44 @@ fn edit_during_refinement_shares_superseded_swap_rule_without_parent_child_overl
 fn cross_neighbor_transition_spec_swap_commits_atomically_same_frame() {
     let mut h = SyncHarness::new(false);
 
-    // 1. 初始安装两个相邻 L1 粗块：anc (0,0,0) 与跨邻块 nb (1,0,0)。
-    let anc = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
-    let nb = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
-    for coord in [anc, nb] {
-        h.finish_pack_sample(coord);
+    // 1. 初始安装两个相邻 L1 粗块：anc (5,0,0) 与跨邻块 nb (6,0,0)，以及近处占位父块。
+    let closer_old = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+    let anc = LodCoord::new(1, ChunkCoord::new(5, 0, 0));
+    let nb = LodCoord::new(1, ChunkCoord::new(6, 0, 0));
+    for coord in [closer_old, anc, nb] {
+        h.ready_sample(coord);
     }
     h.step_ecs();
     let orig_nb_slot = h.sync.installed[&nb].slot_id;
 
-    // 2. 权威流式器发出单一原子换挡批次：细化 anc -> c0，并同步更新跨邻块 nb 的过渡面网格。
-    let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
+    // 2. 更近的 3 块细化批次占满第 1 帧上传预算，使 anc -> {c0, nb(new)} 跨帧等待。
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(c0, sample_geometry()), (nb, sample_geometry())],
+        install: vec![
+            (
+                LodCoord::l0(ChunkCoord::new(0, 0, 0)),
+                Some(sample_packed_arc()),
+            ),
+            (
+                LodCoord::l0(ChunkCoord::new(1, 0, 0)),
+                Some(sample_packed_arc()),
+            ),
+            (
+                LodCoord::l0(ChunkCoord::new(0, 0, 1)),
+                Some(sample_packed_arc()),
+            ),
+        ],
+        unload: vec![closer_old],
+    }));
+    let c0 = LodCoord::l0(ChunkCoord::new(10, 0, 0));
+    h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
+        install: vec![
+            (c0, Some(sample_packed_arc())),
+            (nb, Some(sample_packed_arc())),
+        ],
         unload: vec![anc],
     }));
 
-    // 仅 nb 先打包完成，c0 仍在 pending_pack：跨邻块 nb 不得提前热替，anc 不得提前销毁（零单边缝）。
-    h.finish_pack_sample(nb);
+    // 第 1 帧仅提交近处批次：跨邻块 nb 不得提前热替，anc 不得提前销毁（零单边缝）。
     h.step_ecs();
     assert_eq!(
         h.sync.installed[&nb].slot_id, orig_nb_slot,
@@ -178,8 +242,7 @@ fn cross_neighbor_transition_spec_swap_commits_atomically_same_frame() {
     assert!(h.sync.installed.contains_key(&anc));
     assert!(!h.sync.installed.contains_key(&c0));
 
-    // c0 打包完成：同帧一次性提交 c0 + 新 nb 并退役 anc。
-    h.finish_pack_sample(c0);
+    // 第 2 帧：同帧一次性提交 c0 + 新 nb 并退役 anc。
     h.step_ecs();
     assert!(!h.sync.installed.contains_key(&anc));
     assert!(h.sync.installed.contains_key(&c0));
@@ -192,50 +255,77 @@ fn cross_neighbor_transition_spec_swap_commits_atomically_same_frame() {
 fn chained_and_reversed_swap_batches_compose_cleanly_without_overlap_or_leak() {
     let mut h = SyncHarness::new(false);
 
-    // 安装初始 L2 祖块 A（保留强引用以验证快速折返零重打包）。
+    // 安装初始 L2 祖块 A（保留强引用以验证快速折返与 GPU LRU 恢复）。
     let a = LodCoord::new(2, ChunkCoord::new(0, 0, 0));
-    let a_geom = sample_geometry();
-    h.finish_pack_arc(a, &a_geom);
+    let a_mesh = sample_packed_arc();
+    h.ready_arc(a, Arc::clone(&a_mesh));
     h.step_ecs();
     let orig_a_slot = h.sync.installed[&a].slot_id;
 
-    // 1. 快速折返：A -> {B0, B1} 尚未打包完成时，立即逆转 {B0, B1} -> A（同一 Arc）。
+    // 1. 尚未提交时快速折返：A -> {B0, B1} 立即逆转 {B0, B1} -> A（同一 Arc）直接抵消。
     let b0 = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
     let b1 = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(b0, sample_geometry()), (b1, sample_geometry())],
+        install: vec![
+            (b0, Some(sample_packed_arc())),
+            (b1, Some(sample_packed_arc())),
+        ],
         unload: vec![a],
     }));
     assert_eq!(h.sync.superseded_count(), 1);
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(a, Arc::clone(&a_geom))],
+        install: vec![(a, Some(Arc::clone(&a_mesh)))],
         unload: vec![b0, b1],
     }));
     assert!(
-        h.sync.pending_swaps.is_empty() && h.sync.pending_pack.is_empty(),
-        "快速折返同一 Arc 必须直接抵消换挡批次且零重打包"
+        h.sync.pending_swaps.is_empty(),
+        "快速折返同一 Arc 必须直接抵消换挡批次"
     );
     assert_eq!(h.sync.installed[&a].slot_id, orig_a_slot);
     assert_eq!(h.sync.superseded_count(), 0);
 
-    // 2. 级联细化：A -> {B0, B1} 尚未打包完成时，B0 继续细化为 {C0, C1} -> 合并为净原子替换 A -> {B1, C0, C1}。
+    // 2. 提交 A -> {B0, B1} 使 A 泊入 GPU LRU，再逆转 {B0, B1} -> A（同一 Arc）验证零上传槽位恢复。
+    h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
+        install: vec![
+            (b0, Some(sample_packed_arc())),
+            (b1, Some(sample_packed_arc())),
+        ],
+        unload: vec![a],
+    }));
+    h.step_ecs();
+    assert!(!h.sync.installed.contains_key(&a));
+    assert!(h.sync.gpu_lru.entries.contains_key(&a));
+
+    h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
+        install: vec![(a, Some(Arc::clone(&a_mesh)))],
+        unload: vec![b0, b1],
+    }));
+    h.step_ecs();
+    assert_eq!(h.sync.installed[&a].slot_id, orig_a_slot);
+    assert_eq!(h.sync.gpu_lru_restores_total, 1);
+    assert!(!h.sync.gpu_lru.entries.contains_key(&a));
+
+    // 3. 级联细化：A -> {B0, B1} 尚未提交时，B0 继续细化为 {C0, C1} -> 合并为净原子替换 A -> {B1, C0, C1}。
     let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
     let c1 = LodCoord::l0(ChunkCoord::new(1, 0, 0));
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(b0, sample_geometry()), (b1, sample_geometry())],
+        install: vec![
+            (b0, Some(sample_packed_arc())),
+            (b1, Some(sample_packed_arc())),
+        ],
         unload: vec![a],
     }));
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(c0, sample_geometry()), (c1, sample_geometry())],
+        install: vec![
+            (c0, Some(sample_packed_arc())),
+            (c1, Some(sample_packed_arc())),
+        ],
         unload: vec![b0],
     }));
-    assert!(!h.sync.pending_pack.contains_key(&b0));
+    assert!(!h.sync.is_chunk_queued(b0));
     assert_eq!(h.sync.pending_swaps.len(), 1);
     assert_eq!(h.sync.superseded_count(), 1);
 
-    for coord in [b1, c0, c1] {
-        h.finish_pack_sample(coord);
-    }
     h.step_ecs();
     assert!(!h.sync.installed.contains_key(&a));
     assert!(!h.sync.installed.contains_key(&b0));
@@ -258,28 +348,43 @@ fn independent_child_mesh_ready_and_edit_inherit_pending_ancestor_unload_swap() 
     ev.clear();
     streamer.poll(&vworld, &mut ev);
 
-    // 1. 安装 L1 父块 P。
+    // 1. 安装 L1 父块 P 与用于占满第 1 帧预算的粗化占位块。
     let parent = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
-    h.finish_pack_sample(parent);
+    let throttle_src = LodCoord::l0(ChunkCoord::new(20, 0, 0));
+    h.ready_sample(parent);
+    h.ready_sample(throttle_src);
     h.step_ecs();
     assert!(h.sync.installed.contains_key(&parent));
 
-    // 2. 局部细化：仅 C0 替换 P（P 留在待退役批次，等待 C0 打包）。
+    // 2. 粗化占位批次优先占满第 1 帧 3 块预算，使 P -> C0 滞留于 pending_swaps。
+    h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
+        install: vec![
+            (
+                LodCoord::new(1, ChunkCoord::new(10, 0, 0)),
+                Some(sample_packed_arc()),
+            ),
+            (
+                LodCoord::new(1, ChunkCoord::new(11, 0, 0)),
+                Some(sample_packed_arc()),
+            ),
+            (
+                LodCoord::new(1, ChunkCoord::new(12, 0, 0)),
+                Some(sample_packed_arc()),
+            ),
+        ],
+        unload: vec![throttle_src],
+    }));
     let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
     let c1 = LodCoord::l0(ChunkCoord::new(1, 0, 0));
     let c2 = LodCoord::l0(ChunkCoord::new(0, 0, 1));
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(c0, sample_geometry())],
+        install: vec![(c0, Some(sample_packed_arc()))],
         unload: vec![parent],
     }));
 
     // 3. 视野扩展后视觉层对已退役 P 下的另一子块 C1 发独立 MeshReady：
-    //    必须自动并入 P 的未提交换挡批次，即使 C1 先打包完也不得与 P 同屏重叠。
-    h.apply_event(VisualEvent::MeshReady {
-        coord: c1,
-        geometry: sample_geometry(),
-    });
-    h.finish_pack_sample(c1);
+    //    必须自动并入 P 的未提交换挡批次，跨帧节流期间 C1 不得与 P 同屏重叠。
+    h.ready_sample(c1);
     h.step_ecs();
     assert!(
         h.sync.installed.contains_key(&parent) && !h.sync.installed.contains_key(&c1),
@@ -287,20 +392,12 @@ fn independent_child_mesh_ready_and_edit_inherit_pending_ancestor_unload_swap() 
     );
 
     // 4. 在 P 仍未退役时，另一子块 C2 经即时编辑与 poll() 唯一出口进入 apply_edit_immediately：
-    //    不得被 has_installed_ancestor 吞掉，而应并入 P 的换挡批次，随 C0 就绪后同帧原子上屏。
+    //    不得被 has_installed_ancestor 吞掉，而应并入 P 的换挡批次，同帧整批原子安装 C0/C1/C2 并退役 P。
     let report = vworld.edit_block([4, 16, 36], brick).unwrap();
     assert_eq!(report.modified_voxels, 1);
     assert!(report.dirty_chunks.contains(&c2.coord));
     let lights = streamer.notify_world_edits(&vworld, &report);
     h.apply_edit_full_immediately(&vworld, &mut streamer, &lights, &report.dirty_chunks, None);
-    assert!(
-        h.sync.installed.contains_key(&parent) && !h.sync.installed.contains_key(&c2),
-        "C0 未打包前 C2 必须挂在 P 的换挡批次内等待，不得提前安装也不得被静默丢弃"
-    );
-
-    // 5. C0 完成打包：单帧原子安装 C0/C1/C2 并退役 P（零重叠、零永久缺失）。
-    h.finish_pack_sample(c0);
-    h.step_ecs();
     assert!(!h.sync.installed.contains_key(&parent));
     assert!(h.sync.installed.contains_key(&c0));
     assert!(h.sync.installed.contains_key(&c1));
@@ -316,15 +413,12 @@ fn empty_swap_install_slot_is_visible_via_readonly_queue_observation() {
     let c0 = LodCoord::l0(ChunkCoord::new(0, 0, 0));
     let anc = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
     let nb = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
-    h.finish_pack_sample(c0);
+    h.ready_sample(c0);
     h.step_ecs();
 
-    // 粗化批次：anc 为空几何（SwapInstallSlot::Empty），但同批邻块 nb 仍在等待打包，故 c0 暂留屏幕。
+    // 粗化批次：anc 为空网格（None），在未提交前两者均应出现在只读排队观测中。
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![
-            (anc, Arc::new(SurfaceGeometry::default())),
-            (nb, sample_geometry()),
-        ],
+        install: vec![(anc, None), (nb, Some(sample_packed_arc()))],
         unload: vec![c0],
     }));
 
@@ -337,7 +431,7 @@ fn empty_swap_install_slot_is_visible_via_readonly_queue_observation() {
     assert_eq!(
         queued.len(),
         2,
-        "pending_pack(nb) + SwapInstallSlot::Empty(anc) 必须均出现在只读排队观测中"
+        "换挡批次中的 None(anc) 与 Some(nb) 必须均出现在只读排队观测中"
     );
     assert!(queued.contains(&anc));
     assert!(queued.contains(&nb));

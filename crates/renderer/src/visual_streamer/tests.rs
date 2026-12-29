@@ -62,8 +62,8 @@ fn visual_streamer_streams_voxel_world_and_shuts_down_cleanly() {
     streamer.wait_until_idle(&world, &mut events);
 
     let has_non_empty = events.iter().any(|ev| match ev {
-        VisualEvent::MeshReady { geometry, .. } => !geometry.is_empty(),
-        VisualEvent::MeshSwap(batch) => batch.install.iter().any(|(_, g)| !g.is_empty()),
+        VisualEvent::MeshReady { mesh, .. } => mesh.is_some(),
+        VisualEvent::MeshSwap(batch) => batch.install.iter().any(|(_, m)| m.is_some()),
         VisualEvent::MeshUnloaded(_)
         | VisualEvent::LightUpdated(_)
         | VisualEvent::LightUnloaded(_) => false,
@@ -233,28 +233,54 @@ fn stale_l0_mesh_done_after_newer_edit_is_discarded_without_overwriting() {
     let _ = world.edit_block([4, 16, 4], brick).expect("newer edit");
     assert_ne!(world.surface_input_rev(coord), stale_rev);
 
-    let stale_geom = Arc::new(SurfaceGeometry {
-        vertices: vec![mesher::SurfaceVertex {
-            position: [0.0, 0.0, 0.0],
-            normal: [0.0, 1.0, 0.0],
-            materials: [
-                voxel::NaturalId(1),
-                voxel::NaturalId(0),
-                voxel::NaturalId(0),
-                voxel::NaturalId(0),
-            ],
-            weights: [1.0, 0.0, 0.0, 0.0],
-        }],
-        indices: vec![0, 0, 0],
+    let stale_geom = SurfaceGeometry {
+        vertices: vec![
+            mesher::SurfaceVertex {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                materials: [
+                    voxel::NaturalId(1),
+                    voxel::NaturalId(0),
+                    voxel::NaturalId(0),
+                    voxel::NaturalId(0),
+                ],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            },
+            mesher::SurfaceVertex {
+                position: [1.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                materials: [
+                    voxel::NaturalId(1),
+                    voxel::NaturalId(0),
+                    voxel::NaturalId(0),
+                    voxel::NaturalId(0),
+                ],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            },
+            mesher::SurfaceVertex {
+                position: [0.0, 0.0, 1.0],
+                normal: [0.0, 1.0, 0.0],
+                materials: [
+                    voxel::NaturalId(1),
+                    voxel::NaturalId(0),
+                    voxel::NaturalId(0),
+                    voxel::NaturalId(0),
+                ],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            },
+        ],
+        indices: vec![0, 1, 2],
         enclosed_underground: false,
-    });
+    };
+    let mut scratch = MeshPackScratch::default();
+    let stale_mesh = pack_terrain_mesh(&stale_geom, &mut scratch).map(Arc::new);
     streamer.handle_done(
         &world,
         WorkerDone::Mesh {
             coord,
             ticket: stale_ticket,
             key: stale_key,
-            geometry: Some(stale_geom),
+            mesh: stale_mesh,
         },
     );
 

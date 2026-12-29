@@ -53,7 +53,6 @@ fn capture_frame_telemetry(sources: &DiagnosticSources) -> PrevFrameTelemetry {
         in_flight_gen: stats.in_flight_gen,
         pending_mesh: stats.pending_mesh,
         in_flight_mesh: stats.in_flight_mesh,
-        pending_pack: queues.pending_pack,
         pending_install: queues.pending_install,
         superseded: queues.superseded,
     }

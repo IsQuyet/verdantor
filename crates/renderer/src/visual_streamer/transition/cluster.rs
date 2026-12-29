@@ -2,13 +2,14 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use mesher::{SurfaceGeometry, TransitionSpec};
+use mesher::TransitionSpec;
 use voxel::LodCoord;
 use world::VoxelWorld;
 
 use super::{ClusterAttempt, ClusterScratch, LocalReadiness, TransitionAction, opposite_face};
 use crate::{
     lod_tree::{FastHashMap, LodTree, TRANSITION_FACE_DIRS},
+    mesh_pack::PackedTerrainMesh,
     visual_streamer::{VisualEvent, VisualStreamer, VisualSwapBatch, delivery_key::DeliveredNode},
 };
 
@@ -82,7 +83,7 @@ impl VisualStreamer {
                             .delivery
                             .remove_staged(lod)
                             .expect("方才已确认存在暂存网格");
-                        self.commit_direct_delivery(lod, staged.key, staged.geometry, events);
+                        self.commit_direct_delivery(lod, staged.key, staged.mesh, events);
                         scratch.known_blocked.clear();
                         progressed = true;
                         continue;
@@ -128,7 +129,7 @@ impl VisualStreamer {
                         .remove_staged(lod)
                         .expect("方才已确认存在暂存网格");
                     if !self.is_delivered_key_current(world, lod) {
-                        self.commit_direct_delivery(lod, staged.key, staged.geometry, events);
+                        self.commit_direct_delivery(lod, staged.key, staged.mesh, events);
                         scratch.known_blocked.clear();
                         progressed = true;
                     }
@@ -166,7 +167,7 @@ impl VisualStreamer {
                 .record_failed_attempt(attempt, &scratch.blocked_waiter_edges);
             return false;
         }
-        let mut install: Vec<(LodCoord, Arc<SurfaceGeometry>)> = Vec::new();
+        let mut install: Vec<(LodCoord, Option<Arc<PackedTerrainMesh>>)> = Vec::new();
         let mut unload: Vec<LodCoord> = Vec::new();
 
         for act in scratch.cluster.drain(..) {
@@ -185,7 +186,7 @@ impl VisualStreamer {
                         self.remove_stale_delivered(lod);
                         self.upsert_delivered(
                             lod,
-                            DeliveredNode::new(staged.key, !staged.geometry.is_empty()),
+                            DeliveredNode::new(staged.key, staged.mesh.is_some()),
                         );
                         if lod.level > 0 {
                             if let Some(content_rev) = staged.key.coarse_content_rev() {
@@ -194,7 +195,7 @@ impl VisualStreamer {
                             }
                             self.on_lod_refresh_completed(lod);
                         }
-                        install.push((lod, staged.geometry));
+                        install.push((lod, staged.mesh));
                         if matches!(act, TransitionAction::Deliver(_)) {
                             self.unload_stale_descendants(lod, &mut unload);
                         }
@@ -207,8 +208,8 @@ impl VisualStreamer {
 
         let total_events = install.len() + unload.len();
         if total_events <= 1 {
-            for (coord, geometry) in install {
-                events.push(VisualEvent::MeshReady { coord, geometry });
+            for (coord, mesh) in install {
+                events.push(VisualEvent::MeshReady { coord, mesh });
             }
             for coord in unload {
                 events.push(VisualEvent::MeshUnloaded(coord));
@@ -736,7 +737,7 @@ impl VisualStreamer {
         &mut self,
         world: &VoxelWorld,
         anc: LodCoord,
-        install: &mut Vec<(LodCoord, Arc<SurfaceGeometry>)>,
+        install: &mut Vec<(LodCoord, Option<Arc<PackedTerrainMesh>>)>,
         unload: &mut Vec<LodCoord>,
     ) {
         self.release_staged_descendants(world, anc, install, unload);
@@ -753,7 +754,7 @@ impl VisualStreamer {
         &mut self,
         world: &VoxelWorld,
         lod: LodCoord,
-        install: &mut Vec<(LodCoord, Arc<SurfaceGeometry>)>,
+        install: &mut Vec<(LodCoord, Option<Arc<PackedTerrainMesh>>)>,
         unload: &mut Vec<LodCoord>,
     ) {
         if self.is_desired(lod) {
@@ -763,10 +764,7 @@ impl VisualStreamer {
             }
             if let Some(staged) = self.delivery.remove_staged(lod) {
                 self.remove_stale_delivered(lod);
-                self.upsert_delivered(
-                    lod,
-                    DeliveredNode::new(staged.key, !staged.geometry.is_empty()),
-                );
+                self.upsert_delivered(lod, DeliveredNode::new(staged.key, staged.mesh.is_some()));
                 if lod.level > 0 {
                     if let Some(content_rev) = staged.key.coarse_content_rev() {
                         self.residency
@@ -774,7 +772,7 @@ impl VisualStreamer {
                     }
                     self.on_lod_refresh_completed(lod);
                 }
-                install.push((lod, staged.geometry));
+                install.push((lod, staged.mesh));
                 self.unload_stale_descendants(lod, unload);
                 self.delivery
                     .wake_action_waiters(TransitionAction::Deliver(lod));

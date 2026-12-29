@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use content::ContentRegistry;
-use mesher::SurfaceVertex;
+use mesher::{SurfaceGeometry, SurfaceVertex};
 use voxel::{ChunkCoord, ChunkData, LodCoord, MAX_LOD_LEVEL, NaturalId};
 use world::{ChunkUniformSummary, ColdChunkSource, VoxelWorld};
 use worldgen::{TerrainConfig, TerrainGenerator};
@@ -16,7 +16,6 @@ use crate::mesh_pack::{MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
 use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig};
 
 use super::super::gpu_cache::lod_overlaps;
-use super::super::pack_install::pack_with_tls;
 use super::super::*;
 
 /// 内存态只读冷块源（替代原 `WorldStorage` 单测替身，保持 `renderer` 零 `storage` 依赖）。
@@ -94,6 +93,10 @@ pub(super) fn pack_geom(geom: &SurfaceGeometry) -> PackedTerrainMesh {
 
 pub(super) fn sample_packed() -> PackedTerrainMesh {
     pack_geom(&sample_geometry())
+}
+
+pub(super) fn sample_packed_arc() -> Arc<PackedTerrainMesh> {
+    Arc::new(sample_packed())
 }
 
 pub(super) fn sample_enclosed_packed() -> PackedTerrainMesh {
@@ -177,7 +180,6 @@ pub(super) struct SyncHarness {
     pub(super) world: World,
     pub(super) sync: WorldSyncState,
     pub(super) baseline_entities: u32,
-    next_ticket: u64,
 }
 
 impl SyncHarness {
@@ -189,7 +191,6 @@ impl SyncHarness {
             world,
             sync: WorldSyncState::new(burst_load_budget),
             baseline_entities,
-            next_ticket: 1,
         }
     }
 
@@ -199,7 +200,7 @@ impl SyncHarness {
 
     pub(super) fn apply_event(&mut self, ev: VisualEvent) {
         let arena = self.arena();
-        self.sync.apply_visual_event(ev, Some(&arena));
+        self.sync.apply_stream_event(ev, Some(&arena), None);
     }
 
     pub(super) fn step_ecs(&mut self) {
@@ -210,80 +211,27 @@ impl SyncHarness {
             .install_ready_meshes(&arena, ChunkCoord::default(), now);
     }
 
-    pub(super) fn alloc_ticket(&mut self) -> u64 {
-        let t = self.next_ticket;
-        self.next_ticket += 1;
-        t
+    pub(super) fn ready_sample(&mut self, coord: LodCoord) {
+        self.apply_event(VisualEvent::MeshReady {
+            coord,
+            mesh: Some(sample_packed_arc()),
+        });
     }
 
-    pub(super) fn finish_pack(
-        &mut self,
-        coord: LodCoord,
-        packed: Option<PackedTerrainMesh>,
-        source_geom: Weak<SurfaceGeometry>,
-    ) {
-        self.sync.remove_pending_pack(coord);
-        let ticket = self.alloc_ticket();
-        self.sync.insert_in_flight_pack(coord, ticket);
-        let arena = self.arena();
-        self.sync.apply_pack_done(
-            PackDone {
-                coord,
-                ticket,
-                packed,
-                source_geom,
-            },
-            Some(&arena),
-        );
-    }
-
-    pub(super) fn finish_pack_sample(&mut self, coord: LodCoord) {
-        self.finish_pack(coord, Some(sample_packed()), Weak::new());
-    }
-
-    pub(super) fn finish_pack_arc(
-        &mut self,
-        coord: LodCoord,
-        geom: &Arc<SurfaceGeometry>,
-    ) -> usize {
-        let packed = pack_geom(geom);
-        let gpu_bytes = packed.stats.gpu_bytes;
-        self.finish_pack(coord, Some(packed), Arc::downgrade(geom));
-        gpu_bytes
+    pub(super) fn ready_arc(&mut self, coord: LodCoord, mesh: Arc<PackedTerrainMesh>) {
+        self.apply_event(VisualEvent::MeshReady {
+            coord,
+            mesh: Some(mesh),
+        });
     }
 
     pub(super) fn install_fresh(&mut self, coord: LodCoord, packed: PackedTerrainMesh) {
         let arena = self.arena();
         self.sync.insert_pending_install(
             coord,
-            PendingInstallItem::Fresh {
-                packed: Box::new(packed),
-                source_geom: Weak::new(),
-            },
+            PendingInstallItem::Fresh(Arc::new(packed)),
             Some(&arena),
         );
-    }
-
-    pub(super) fn drain_pending_packs(&mut self, max_count: Option<usize>) {
-        let limit = max_count.unwrap_or(usize::MAX);
-        let batch: Vec<LodCoord> = self.sync.pending_pack.keys().copied().take(limit).collect();
-        let arena = self.arena();
-        for coord in batch {
-            if let Some(geom) = self.sync.remove_pending_pack(coord) {
-                let packed = pack_with_tls(&geom);
-                let ticket = self.alloc_ticket();
-                self.sync.insert_in_flight_pack(coord, ticket);
-                self.sync.apply_pack_done(
-                    PackDone {
-                        coord,
-                        ticket,
-                        packed,
-                        source_geom: Arc::downgrade(&geom),
-                    },
-                    Some(&arena),
-                );
-            }
-        }
     }
 
     pub(super) fn apply_edit_full_immediately(

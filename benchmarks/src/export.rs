@@ -73,7 +73,7 @@ pub(super) fn write_bench_artifacts(
     // - 几何显存：`gpu_geom_mib` 为同帧号+同纪元渲染线程实测值（缺测留空），`gpu_geom_est_mib` 为主世界 O(1) 常驻估算值；
     // - GPU 通道：`gpu_pass_ms` 及 5 组通道桶缺测时均留空（`None`），不输出 `0`。
     let mut csv = String::with_capacity(samples.len() * 512 + 1024);
-    csv.push_str("stage,phase,lap,frame_seq,diag_completed_seq,timestamp_ns,dt_ms,diag_first_interval_ms,diag_main_cpu_ms,pos_x,pos_y,pos_z,lap_distance_m,total_distance_m,overshoot_m,focused,installed_total,unloaded_total,visible_meshes,main_batches,shadow_batches,main_update_ms,main_post_update_ms,bench_last_ms,inter_frame_gap_ms,prev_render_overlap_ms,pre_extract_ms,extract_handoff_ms,post_extract_ms,gpu_geom_mib,gpu_geom_est_mib,ws_view_ms,ws_poll_ms,ws_poll_streamer_ms,ws_poll_light_ms,ws_poll_swap_merge_ms,ws_poll_other_ms,ws_pack_install_ms,ws_pack_dispatch_ms,ws_lru_sweep_ms,ws_install_ready_ms,ws_commit_swap_ms,ws_install_standalone_ms,ws_slot_deactivate_ms,ws_arena_free_ms,ws_arena_upload_ms,ws_gpu_lru_ops_ms,ws_events,ws_swap_recv,ws_swap_merged,ws_swap_overlap_scans,ws_unloads_req,ws_unloads_installed,ws_swaps_committed,ws_inst_fresh,ws_inst_restored,ws_lru_parked,ws_lru_evicted,ws_chunks_unloaded_imm,q_pending_swaps,q_coord_to_swap,q_gpu_lru,q_superseded,q_pending_pack,q_in_flight_pack,q_pending_install,render_cpu_ms,render_mesh_alloc_ms,render_swapchain_acq_ms,render_graph_encode_ms,render_graph_submit_ms,render_post_graph_tail_ms,render_slab_count,render_slabs_mib,render_displaced_keys,render_mesh_adds,render_mesh_removes,prev_render_cpu_ms,prev_render_mesh_alloc_ms,prev_render_swapchain_acq_ms,prev_render_graph_encode_ms,prev_render_graph_submit_ms,prev_render_post_graph_tail_ms,prev_render_displaced_keys,gpu_pass_ms,gpu_main_opaque_ms,gpu_depth_prepass_ms,gpu_shadow_ms,gpu_post_ui_ms,gpu_other_ms\n");
+    csv.push_str("stage,phase,lap,frame_seq,diag_completed_seq,timestamp_ns,dt_ms,diag_first_interval_ms,diag_main_cpu_ms,pos_x,pos_y,pos_z,lap_distance_m,total_distance_m,overshoot_m,focused,installed_total,unloaded_total,visible_meshes,main_batches,shadow_batches,main_update_ms,main_post_update_ms,bench_last_ms,inter_frame_gap_ms,prev_render_overlap_ms,pre_extract_ms,extract_handoff_ms,post_extract_ms,gpu_geom_mib,gpu_geom_est_mib,ws_view_ms,ws_poll_ms,ws_poll_streamer_ms,ws_poll_light_ms,ws_poll_swap_merge_ms,ws_poll_other_ms,ws_pack_install_ms,ws_lru_sweep_ms,ws_install_ready_ms,ws_commit_swap_ms,ws_install_standalone_ms,ws_slot_deactivate_ms,ws_arena_free_ms,ws_arena_upload_ms,ws_gpu_lru_ops_ms,ws_events,ws_swap_recv,ws_swap_merged,ws_swap_overlap_scans,ws_unloads_req,ws_unloads_installed,ws_swaps_committed,ws_inst_fresh,ws_inst_restored,ws_lru_parked,ws_lru_evicted,ws_chunks_unloaded_imm,q_pending_swaps,q_coord_to_swap,q_gpu_lru,q_superseded,q_pending_install,render_cpu_ms,render_mesh_alloc_ms,render_swapchain_acq_ms,render_graph_encode_ms,render_graph_submit_ms,render_post_graph_tail_ms,render_slab_count,render_slabs_mib,render_displaced_keys,render_mesh_adds,render_mesh_removes,prev_render_cpu_ms,prev_render_mesh_alloc_ms,prev_render_swapchain_acq_ms,prev_render_graph_encode_ms,prev_render_graph_submit_ms,prev_render_post_graph_tail_ms,prev_render_displaced_keys,gpu_pass_ms,gpu_main_opaque_ms,gpu_depth_prepass_ms,gpu_shadow_ms,gpu_post_ui_ms,gpu_other_ms\n");
     let fmt_opt_f32 = |v: Option<f32>| v.map_or_else(String::new, |x| format!("{x:.4}"));
     let fmt_opt_ns_ms =
         |ns: Option<u64>| ns.map_or_else(String::new, |x| format!("{:.4}", x as f64 / 1_000_000.0));
@@ -157,7 +157,7 @@ pub(super) fn write_bench_artifacts(
         );
         let _ = write!(
             csv,
-            "{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},",
+            "{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},",
             p.stream_view_ms,
             p.stream_poll_ms,
             p.poll_streamer_ms,
@@ -165,7 +165,6 @@ pub(super) fn write_bench_artifacts(
             p.poll_swap_merge_ms,
             p.poll_other_events_ms,
             p.pack_install_ms,
-            p.pack_recv_dispatch_ms,
             p.lru_sweep_ms,
             p.install_ready_ms,
             p.commit_swap_ms,
@@ -177,7 +176,7 @@ pub(super) fn write_bench_artifacts(
         );
         let _ = write!(
             csv,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
             p.events_drained,
             p.swap_batches_received,
             p.swap_batches_merged,
@@ -194,8 +193,6 @@ pub(super) fn write_bench_artifacts(
             p.coord_to_swap_len,
             p.gpu_lru_len,
             p.superseded,
-            p.pending_pack_len,
-            p.in_flight_pack_len,
             p.pending_install_len,
         );
         let _ = writeln!(

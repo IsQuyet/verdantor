@@ -9,15 +9,14 @@ use worldgen::{TerrainConfig, TerrainGenerator};
 use crate::lod_tree::{LodQuality, LodViewParams};
 use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig, VisualSwapBatch};
 
-use super::super::pack_install::pack_with_tls;
 use super::super::*;
 use super::harness::{
     InMemoryColdSource, SyncHarness, coarse_lod1_view, fine_lod1_view, make_default_pair,
-    make_l0_pair, make_lod1_pair, sample_geometry, sample_packed, sky_4000m_view,
+    make_l0_pair, make_lod1_pair, sample_packed_arc, sky_4000m_view,
 };
 
 #[test]
-fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
+fn immediate_edit_replaces_mesh_same_frame() {
     let content = ContentRegistry::builtin_core_arc();
     let brick = content.block_id_by_name("core:brick").unwrap();
     let mut h = SyncHarness::new(false);
@@ -29,8 +28,7 @@ fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
     for e in ev.drain(..) {
         h.apply_event(e);
     }
-    h.drain_pending_packs(None);
-    while !h.sync.pending_install.is_empty() {
+    while !h.sync.pending_install.is_empty() || !h.sync.pending_swaps.is_empty() {
         h.step_ecs();
     }
 
@@ -38,8 +36,6 @@ fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
     let before_tris = h.sync.installed[&coord].triangles;
     let before_total = h.sync.total_triangles;
 
-    // 模拟存在在途旧异步打包票据 99。
-    h.sync.insert_in_flight_pack(coord, 99);
     let report = vworld.edit_block([4, 16, 4], brick).unwrap();
     assert_eq!(report.modified_voxels, 1);
     assert!(report.dirty_chunks.contains(&coord.coord));
@@ -52,21 +48,9 @@ fn immediate_edit_replaces_mesh_and_invalidates_stale_async_pack() {
         h.sync.total_triangles,
         before_total - before_tris + after_tris
     );
-    assert!(h.sync.in_flight_pack.is_empty());
-
-    // 滞后的旧异步打包结果到达必须被丢弃，不能覆写编辑结果。
-    let arena = h.arena();
-    h.sync.apply_pack_done(
-        PackDone {
-            coord,
-            ticket: 99,
-            packed: Some(sample_packed()),
-            source_geom: Weak::new(),
-        },
-        Some(&arena),
-    );
-    assert_eq!(h.sync.installed[&coord].triangles, after_tris);
     assert!(h.sync.pending_install.is_empty());
+    assert!(h.sync.pending_swaps.is_empty());
+    h.assert_installed_no_overlap_and_bytes_conserved();
 }
 
 #[test]
@@ -84,8 +68,7 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
     for ev in events.drain(..) {
         h.apply_event(ev);
     }
-    h.drain_pending_packs(None);
-    while !h.sync.pending_install.is_empty() {
+    while !h.sync.pending_install.is_empty() || !h.sync.pending_swaps.is_empty() {
         h.step_ecs();
         h.assert_installed_no_overlap_and_bytes_conserved();
     }
@@ -95,7 +78,7 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
     );
     let coarse_l0_count = h.sync.installed_by_level[0];
 
-    // 2. 切入近距触发连续 L1 -> L0 细化，并在打包交错途中对已交付 L0 块执行即时本地编辑。
+    // 2. 切入近距触发连续 L1 -> L0 细化，并在安装交错途中对已交付 L0 块执行即时本地编辑。
     streamer.update_view(&vworld, fine_lod1_view());
     let edited_lod = LodCoord::l0(ChunkCoord::new(0, 0, 0));
     let mut did_edit = false;
@@ -109,9 +92,6 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
         for ev in events.drain(..) {
             h.apply_event(ev);
         }
-
-        // 每次仅打包少量队列，刻意拉长多帧细化换挡窗口并插入即时编辑。
-        h.drain_pending_packs(Some(2));
 
         if !did_edit && h.sync.installed.contains_key(&edited_lod) {
             let report = vworld.edit_block([4, 16, 4], brick).unwrap();
@@ -175,7 +155,6 @@ fn staged_edit_before_siblings_ready_defers_delivery_without_overlap_while_paren
     for ev in events.drain(..) {
         h.apply_event(ev);
     }
-    h.drain_pending_packs(None);
     // 故意先让父块 anc 滞留在客户端 pending_install（尚未安装）。
     assert!(h.sync.pending_install.contains_key(&anc));
 
@@ -213,7 +192,6 @@ fn staged_edit_before_siblings_ready_defers_delivery_without_overlap_while_paren
             }
             h.apply_event(ev);
         }
-        h.drain_pending_packs(None);
         h.step_ecs();
         h.assert_ecs_visible_no_overlap_and_bytes_conserved();
         h.sync.streamer_idle = streamer.is_idle();
@@ -281,33 +259,22 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         streamer.wait_until_idle(&vworld, &mut ev);
         let mut anc_arc = None;
         for e in ev.drain(..) {
-            if let VisualEvent::MeshReady {
-                coord,
-                ref geometry,
-            } = e
+            if let VisualEvent::MeshReady { coord, ref mesh } = e
                 && coord == anc
             {
-                anc_arc = Some(Arc::clone(geometry));
+                anc_arc = mesh.clone();
             }
             h.apply_event(e);
         }
         let anc_arc = anc_arc.expect("粗视距下应交付非空 L1 父块");
-        assert!(!anc_arc.is_empty());
-        while let Some((&coord, _)) = h.sync.pending_pack.iter().next() {
-            let geom = h.sync.remove_pending_pack(coord).unwrap();
-            let packed = pack_with_tls(&geom);
-            let source_geom = if coord == anc && !keep_parent_arc {
-                Weak::new()
-            } else {
-                Arc::downgrade(&geom)
-            };
-            h.finish_pack(coord, packed, source_geom);
-        }
-        while !h.sync.pending_install.is_empty() {
+        while !h.sync.pending_install.is_empty() || !h.sync.pending_swaps.is_empty() {
             h.step_ecs();
         }
         if !keep_parent_arc {
             drop(anc_arc);
+            if let Some(inst) = h.sync.installed.get_mut(&anc) {
+                inst.source_mesh = Weak::new();
+            }
         }
         assert!(h.sync.installed.contains_key(&anc));
         let anc_slot = h.sync.installed[&anc].slot_id;
@@ -345,7 +312,6 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             streamer.is_desired_l0(target_c0),
             "fine_view 下 target_c0 必须属于期望 L0 切面: stats={pre_edit_stats:?}"
         );
-        let pre_edit_pending_pack = h.sync.pending_pack.len();
 
         let report = if carve_to_empty {
             vworld
@@ -372,9 +338,6 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         let lights = streamer.notify_world_edits(&vworld, &report);
         h.apply_edit_full_immediately(&vworld, &mut streamer, &lights, &report.dirty_chunks, None);
 
-        // 单次当帧提交必须通过 `touched_swaps` 处理目标脏块，且绝不因内部编辑触发无关 L1 邻块重算；
-        // 当原子换挡簇保守纳入非空邻块 `L1(1,0,0)` 的 `UpdateSpec` 时，批内尚待客户端异步打包的邻块
-        // 会保持 `anc` 在屏零重叠等待，并在邻块打包完毕后当帧原子隐藏/销毁 `anc`（无需再轮询 streamer）。
         assert!(
             streamer.is_idle(),
             "case=({keep_parent_arc}, {carve_to_empty}) 内部编辑不得触发无关 L1 邻块异步刷新: post_stats={:?}",
@@ -384,7 +347,6 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
             assert!(h.sync.installed.contains_key(&anc));
             assert!(!h.sync.installed.contains_key(&target_lod));
             h.assert_ecs_visible_no_overlap_and_bytes_conserved();
-            h.drain_pending_packs(None);
             h.step_ecs();
         }
         assert!(
@@ -394,11 +356,9 @@ fn edit_completing_refinement_with_seven_empty_siblings_hides_or_despawns_parent
         assert_eq!(
             h.sync.installed.contains_key(&target_lod),
             !carve_to_empty,
-            "case=({keep_parent_arc}, {carve_to_empty}) pre=({pre_edit_stats:?}, pack={pre_edit_pending_pack}) anc_installed={} pending_pack={} pending_install={} in_flight_pack={} post_stats={:?}",
+            "case=({keep_parent_arc}, {carve_to_empty}) pre=({pre_edit_stats:?}) anc_installed={} pending_install={} post_stats={:?}",
             h.sync.installed.contains_key(&anc),
-            h.sync.pending_pack.len(),
             h.sync.pending_install.len(),
-            h.sync.in_flight_pack.len(),
             streamer.stats(),
         );
         assert!(!h.sync.installed.contains_key(&anc));
@@ -441,7 +401,7 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
         }
         h.step_ecs();
         assert!(h.sync.installed.is_empty());
-        assert!(h.sync.pending_swaps.is_empty() && h.sync.pending_pack.is_empty());
+        assert!(h.sync.pending_swaps.is_empty() && h.sync.pending_install.is_empty());
         assert_eq!(streamer.stats().loaded_chunks, 0);
 
         let report = vworld
@@ -453,21 +413,14 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
         h.apply_edit_full_immediately(&vworld, &mut streamer, &lights, &report.dirty_chunks, None);
         assert!(
             h.sync.installed.contains_key(&target_lod),
-            "+4000m 纯空首砖必须在编辑当帧完成客户端 GPU 打包并安装上屏"
-        );
-        assert!(
-            h.sync
-                .pending_swaps
-                .values()
-                .all(|b| b.remaining_packs == 0),
-            "首砖上屏当帧不应残留未打包完成的 pending_swaps"
+            "+4000m 纯空首砖必须在编辑当帧完成安装上屏"
         );
         h.step_ecs();
         assert!(h.sync.pending_swaps.is_empty());
         h.assert_ecs_visible_no_overlap_and_bytes_conserved();
     }
 
-    // 2. 已清空高空 270 历史脏块后放首砖：同样零多余 L0 块，当帧 GPU 打包上屏无上限截断。
+    // 2. 已清空高空 270 历史脏块后放首砖：同样零多余 L0 块，当帧安装上屏无上限截断。
     {
         let air_arc = Arc::new(voxel::ChunkData::uniform(voxel::VoxelSample::AIR));
         let mut cold = InMemoryColdSource::default();
@@ -508,13 +461,6 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
             h.sync.installed.contains_key(&target_lod),
             "已清空高空 270 历史脏块后放首砖必须在编辑当帧上屏"
         );
-        assert!(
-            h.sync
-                .pending_swaps
-                .values()
-                .all(|b| b.remaining_packs == 0),
-            "已清空高空放首砖当帧不应残留未打包完成的 pending_swaps"
-        );
         h.step_ecs();
         assert!(h.sync.pending_swaps.is_empty());
         h.assert_ecs_visible_no_overlap_and_bytes_conserved();
@@ -523,8 +469,7 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
 }
 
 #[test]
-fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively_then_commits_atomically()
- {
+fn empty_ancestor_first_brick_during_in_flight_pending_swap_commits_atomically_same_frame() {
     let mut h = SyncHarness::new(false);
     let content = ContentRegistry::builtin_core_arc();
     let brick = content.block_id_by_name("core:brick").unwrap();
@@ -538,25 +483,17 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     assert!(empty_l1.has_ancestor(old_anc));
     assert!(target_lod.has_ancestor(empty_l1));
 
-    let old_geom = sample_geometry();
-    h.apply_event(VisualEvent::MeshReady {
-        coord: old_anc,
-        geometry: Arc::clone(&old_geom),
-    });
-    h.finish_pack(old_anc, Some(sample_packed()), Arc::downgrade(&old_geom));
+    let old_mesh = sample_packed_arc();
+    h.ready_arc(old_anc, Arc::clone(&old_mesh));
     h.step_ecs();
     assert!(h.sync.installed.contains_key(&old_anc));
 
-    let other_geom = sample_geometry();
+    let other_mesh = sample_packed_arc();
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![
-            (empty_l1, Arc::new(SurfaceGeometry::default())),
-            (other_l1, Arc::clone(&other_geom)),
-        ],
+        install: vec![(empty_l1, None), (other_l1, Some(Arc::clone(&other_mesh)))],
         unload: vec![old_anc],
     }));
     assert_eq!(h.sync.pending_swaps.len(), 1);
-    assert!(h.sync.pending_pack.contains_key(&other_l1));
 
     streamer.update_view(&vworld, sky_4000m_view());
     let mut ev = Vec::new();
@@ -573,16 +510,7 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
     let lights = streamer.notify_world_edits(&vworld, &report);
     h.apply_edit_full_immediately(&vworld, &mut streamer, &lights, &report.dirty_chunks, None);
 
-    assert_eq!(h.sync.pending_swaps.len(), 1);
-    assert!(h.sync.installed.contains_key(&old_anc));
-    assert!(
-        !h.sync.installed.contains_key(&target_lod),
-        "撞上在途 pending_swaps 瞬态窗口时，首砖必须保守等待整批原子提交"
-    );
-    h.assert_ecs_visible_no_overlap_and_bytes_conserved();
-
-    h.finish_pack(other_l1, Some(sample_packed()), Arc::downgrade(&other_geom));
-    h.step_ecs();
+    // 所属全量就绪换挡批次当帧整批原子提交：退役 old_anc 并同时安装 target_lod 与 other_l1（零重叠、零空洞）。
     assert!(h.sync.pending_swaps.is_empty());
     assert!(!h.sync.installed.contains_key(&old_anc));
     assert!(h.sync.installed.contains_key(&target_lod));
@@ -592,7 +520,6 @@ fn empty_ancestor_first_brick_during_in_flight_pending_swap_waits_conservatively
 
 #[test]
 fn cross_chunk_boundary_edit_refreshes_both_sides_same_frame_without_half_seam() {
-    bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
     let content = ContentRegistry::builtin_core_arc();
     let generator = TerrainGenerator::new(TerrainConfig {
         seed: 7,
@@ -618,8 +545,7 @@ fn cross_chunk_boundary_edit_refreshes_both_sides_same_frame_without_half_seam()
     for e in ev.drain(..) {
         h.apply_event(e);
     }
-    h.drain_pending_packs(None);
-    while !h.sync.pending_install.is_empty() {
+    while !h.sync.pending_install.is_empty() || !h.sync.pending_swaps.is_empty() {
         h.step_ecs();
     }
 
@@ -656,7 +582,6 @@ fn cross_chunk_boundary_edit_refreshes_both_sides_same_frame_without_half_seam()
     assert_ne!(after_b.0, before_b.0, "跨界编辑当帧必须刷新 chunk_b 槽位");
     assert_ne!(after_a.1, before_a.1, "chunk_a 三角数必须反映跨界新坑洞");
     assert_ne!(after_b.1, before_b.1, "chunk_b 三角数必须反映跨界新坑洞");
-    assert!(h.sync.pending_pack.is_empty());
     assert!(h.sync.pending_install.is_empty());
     assert!(h.sync.pending_swaps.is_empty());
     h.assert_ecs_visible_no_overlap_and_bytes_conserved();

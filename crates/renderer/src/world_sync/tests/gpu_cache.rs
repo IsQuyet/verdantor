@@ -6,15 +6,15 @@ use worldgen::{TerrainConfig, TerrainGenerator};
 use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig, VisualSwapBatch};
 
 use super::super::*;
-use super::harness::{SyncHarness, sample_geometry, sample_packed};
+use super::harness::{SyncHarness, sample_packed, sample_packed_arc};
 
 #[test]
 fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
     let mut h = SyncHarness::new(false);
 
     let coord = LodCoord::new(1, ChunkCoord::new(2, 0, -1));
-    let cached_arc = sample_geometry();
-    h.finish_pack_arc(coord, &cached_arc);
+    let cached_arc = sample_packed_arc();
+    h.ready_arc(coord, Arc::clone(&cached_arc));
     h.step_ecs();
     assert_eq!(
         h.world.entities().len(),
@@ -36,35 +36,34 @@ fn gpu_lru_parks_hidden_restores_same_arc_invalidates_new_arc_and_clears() {
     assert_eq!(h.sync.resident_gpu_bytes(), packed_bytes);
     assert!(!h.sync.gpu_lru.entries[&coord].chunk.slot_gpu.is_active());
 
-    // 上游折返返回同一 Arc -> 直接 O(1) 恢复原槽位并置回 FLAG_ACTIVE（零打包、零上传）。
-    h.apply_event(VisualEvent::MeshReady {
-        coord,
-        geometry: Arc::clone(&cached_arc),
-    });
+    // 上游折返返回同一 Arc -> 直接 O(1) 恢复原槽位并置回 FLAG_ACTIVE（零上传）。
+    h.ready_arc(coord, Arc::clone(&cached_arc));
     assert!(
-        h.sync.pending_pack.is_empty(),
-        "GPU LRU 命中不得重新入队打包"
+        matches!(
+            h.sync.pending_install.get(&coord),
+            Some(PendingInstallItem::Restored(_))
+        ),
+        "GPU LRU 命中必须进入 Restored 零上传恢复分支"
     );
     h.step_ecs();
     assert_eq!(h.sync.installed[&coord].slot_id, orig_slot);
     assert!(h.sync.installed[&coord].slot_gpu.is_active());
     assert_eq!(h.sync.gpu_lru_restores_total, 1);
 
-    // 再次泊入后，上游发来新编辑后的不同 Arc -> 立即在 Arena 释放旧缓存槽位并走新打包路径。
+    // 再次泊入后，上游发来新编辑后的不同 Arc -> 立即在 Arena 释放旧缓存槽位并走 Fresh 上传路径。
     h.apply_event(VisualEvent::MeshUnloaded(coord));
     h.step_ecs();
-    let edited_arc = sample_geometry();
-    h.apply_event(VisualEvent::MeshReady {
-        coord,
-        geometry: Arc::clone(&edited_arc),
-    });
-    assert!(h.sync.pending_pack.contains_key(&coord));
+    let edited_arc = sample_packed_arc();
+    h.ready_arc(coord, Arc::clone(&edited_arc));
+    assert!(matches!(
+        h.sync.pending_install.get(&coord),
+        Some(PendingInstallItem::Fresh(_))
+    ));
     assert_eq!(h.sync.gpu_lru.entries.len(), 0);
     assert_eq!(h.arena().stats_snapshot().active_slots, 0);
     assert_eq!(h.sync.resident_gpu_bytes(), 0);
 
     // 再次安装并泊入后执行 clear_all -> 零 ECS 实体与 Arena 槽位残留。
-    h.finish_pack_arc(coord, &edited_arc);
     h.step_ecs();
     h.apply_event(VisualEvent::MeshUnloaded(coord));
     h.step_ecs();
@@ -130,14 +129,18 @@ fn mesh_inventory_skips_traversal_when_no_consumer_and_collects_on_demand() {
     h.install_fresh(sup_coord, sup_packed);
     h.step_ecs();
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(LodCoord::l0(ChunkCoord::new(2, 0, 0)), sample_geometry())],
+        install: vec![(
+            LodCoord::l0(ChunkCoord::new(2, 0, 0)),
+            Some(sample_packed_arc()),
+        )],
         unload: vec![sup_coord],
     }));
     assert_eq!(h.sync.superseded_count(), 1);
 
     let lru_coord = LodCoord::new(1, ChunkCoord::new(-1, 0, 0));
-    let lru_arc = sample_geometry();
-    let lru_bytes = h.finish_pack_arc(lru_coord, &lru_arc);
+    let lru_arc = sample_packed_arc();
+    let lru_bytes = lru_arc.stats.gpu_bytes;
+    h.ready_arc(lru_coord, Arc::clone(&lru_arc));
     h.step_ecs();
     h.apply_event(VisualEvent::MeshUnloaded(lru_coord));
     h.step_ecs();
@@ -210,10 +213,10 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
     let mut h = SyncHarness::new(false);
 
     // 1. 安装 4 个带 Arc 的区块并卸载入 gpu_lru，再同时命中返回使其跨帧滞留于 pending_install(Restored)。
-    let arcs: Vec<_> = (0..4).map(|_| sample_geometry()).collect();
+    let arcs: Vec<_> = (0..4).map(|_| sample_packed_arc()).collect();
     for (i, arc) in arcs.iter().enumerate() {
         let coord = LodCoord::new(1, ChunkCoord::new(i as i64, 0, 0));
-        h.finish_pack_arc(coord, arc);
+        h.ready_arc(coord, Arc::clone(arc));
     }
     // 单帧预算 3 个：先分 2 帧安装全部 4 个。
     h.step_ecs();
@@ -233,10 +236,10 @@ fn resident_gpu_bytes_conserves_across_restored_and_immediate_arena_unloads() {
     assert_eq!(h.sync.resident_gpu_bytes(), h.live_ecs_bytes());
 
     for (i, arc) in arcs.iter().enumerate() {
-        h.apply_event(VisualEvent::MeshReady {
-            coord: LodCoord::new(1, ChunkCoord::new(i as i64, 0, 0)),
-            geometry: Arc::clone(arc),
-        });
+        h.ready_arc(
+            LodCoord::new(1, ChunkCoord::new(i as i64, 0, 0)),
+            Arc::clone(arc),
+        );
     }
     assert_eq!(h.sync.pending_install.len(), 4);
     // 预算 3 个 -> 第 1 帧恢复 3 个，剩 1 个 Restored 跨帧滞留于 pending_install，总驻留块数仍必须精确报告为 4。
@@ -326,15 +329,18 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
     h.step_ecs();
     terrain_slots.push(h.sync.installed[&c_sup].slot_id);
     h.apply_event(VisualEvent::MeshSwap(VisualSwapBatch {
-        install: vec![(LodCoord::l0(ChunkCoord::new(2, 0, 0)), sample_geometry())],
+        install: vec![(
+            LodCoord::l0(ChunkCoord::new(2, 0, 0)),
+            Some(sample_packed_arc()),
+        )],
         unload: vec![c_sup],
     }));
     assert!(h.sync.is_pending_swap_unload(c_sup));
 
     // 3. gpu_lru
     let c_lru = LodCoord::new(1, ChunkCoord::new(-1, 0, 0));
-    let arc_lru = sample_geometry();
-    h.finish_pack_arc(c_lru, &arc_lru);
+    let arc_lru = sample_packed_arc();
+    h.ready_arc(c_lru, Arc::clone(&arc_lru));
     h.step_ecs();
     terrain_slots.push(h.sync.installed[&c_lru].slot_id);
     h.apply_event(VisualEvent::MeshUnloaded(c_lru));
@@ -343,16 +349,13 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
 
     // 4. pending_install (Restored)
     let c_restored = LodCoord::new(1, ChunkCoord::new(2, 0, 0));
-    let arc_restored = sample_geometry();
-    h.finish_pack_arc(c_restored, &arc_restored);
+    let arc_restored = sample_packed_arc();
+    h.ready_arc(c_restored, Arc::clone(&arc_restored));
     h.step_ecs();
     terrain_slots.push(h.sync.installed[&c_restored].slot_id);
     h.apply_event(VisualEvent::MeshUnloaded(c_restored));
     h.step_ecs();
-    h.apply_event(VisualEvent::MeshReady {
-        coord: c_restored,
-        geometry: Arc::clone(&arc_restored),
-    });
+    h.ready_arc(c_restored, Arc::clone(&arc_restored));
     assert!(matches!(
         h.sync.pending_install.get(&c_restored),
         Some(PendingInstallItem::Restored(_))
@@ -390,8 +393,8 @@ fn clear_all_removes_only_tracked_terrain_meshes_and_preserves_unrelated_meshes(
 fn empty_geom_evict_gpu_lru_counts_only_when_detailed_profiling_enabled() {
     let mut h = SyncHarness::new(false);
     let c_off = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
-    let arc_off = sample_geometry();
-    h.finish_pack_arc(c_off, &arc_off);
+    let arc_off = sample_packed_arc();
+    h.ready_arc(c_off, Arc::clone(&arc_off));
     h.step_ecs();
     h.apply_event(VisualEvent::MeshUnloaded(c_off));
     h.step_ecs();
@@ -401,7 +404,7 @@ fn empty_geom_evict_gpu_lru_counts_only_when_detailed_profiling_enabled() {
     assert!(!h.sync.detailed_profiling());
     h.apply_event(VisualEvent::MeshReady {
         coord: c_off,
-        geometry: Arc::new(SurfaceGeometry::default()),
+        mesh: None,
     });
     assert_eq!(h.sync.gpu_lru.entries.len(), 0);
     assert_eq!(h.sync.frame_profile_accum.gpu_lru_evicted, 0);
@@ -409,8 +412,8 @@ fn empty_geom_evict_gpu_lru_counts_only_when_detailed_profiling_enabled() {
     // 开启精细剖析后：空几何驱逐必须补齐 gpu_lru_evicted 计数，不漏计。
     h.sync.set_detailed_profiling(true);
     let c_on = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
-    let arc_on = sample_geometry();
-    h.finish_pack_arc(c_on, &arc_on);
+    let arc_on = sample_packed_arc();
+    h.ready_arc(c_on, Arc::clone(&arc_on));
     h.step_ecs();
     h.apply_event(VisualEvent::MeshUnloaded(c_on));
     h.step_ecs();
@@ -418,7 +421,7 @@ fn empty_geom_evict_gpu_lru_counts_only_when_detailed_profiling_enabled() {
     h.sync.frame_profile_accum = SyncFrameProfileAccum::default();
     h.apply_event(VisualEvent::MeshReady {
         coord: c_on,
-        geometry: Arc::new(SurfaceGeometry::default()),
+        mesh: None,
     });
     assert_eq!(h.sync.gpu_lru.entries.len(), 0);
     assert_eq!(h.sync.frame_profile_accum.gpu_lru_evicted, 1);

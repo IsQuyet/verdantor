@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
-use mesher::SurfaceGeometry;
 use voxel::{ChunkCoord, LodCoord};
 
 use crate::arena::{GeometryAllocation, TerrainSlotGpu};
@@ -15,7 +14,7 @@ pub(super) struct InstalledChunk {
     pub(super) alloc: GeometryAllocation,
     pub(super) slot_gpu: TerrainSlotGpu,
     pub(super) enclosed_underground: bool,
-    pub(super) source_geom: Weak<SurfaceGeometry>,
+    pub(super) source_mesh: Weak<PackedTerrainMesh>,
     pub(super) input_vertices: usize,
     pub(super) output_vertices: usize,
     pub(super) triangles: usize,
@@ -24,10 +23,7 @@ pub(super) struct InstalledChunk {
 }
 
 pub(super) enum PendingInstallItem {
-    Fresh {
-        packed: Box<PackedTerrainMesh>,
-        source_geom: Weak<SurfaceGeometry>,
-    },
+    Fresh(Arc<PackedTerrainMesh>),
     Restored(InstalledChunk),
 }
 
@@ -35,7 +31,7 @@ impl PendingInstallItem {
     #[inline]
     pub(super) fn upload_bytes(&self) -> usize {
         match self {
-            Self::Fresh { packed, .. } => packed.stats.gpu_bytes,
+            Self::Fresh(packed) => packed.stats.gpu_bytes,
             Self::Restored(_) => 0,
         }
     }
@@ -46,11 +42,11 @@ pub(super) struct GpuLruEntry {
     stamp: u64,
 }
 
-/// 固定条目与显存预算的 GPU 实体/网格 LRU 驻留缓存（通过 `Weak<SurfaceGeometry>` 零 ABA 校验）。
+/// 固定条目与显存预算的 GPU 实体/网格 LRU 驻留缓存（通过 `Weak<PackedTerrainMesh>` 零 ABA 校验）。
 ///
 /// # Why / Purpose
 /// 与 [`crate::mesh_cache::MeshLruCache`] 配套承接 LOD 边界踱步防抖：离开规范 Render Cut 的网格隐藏
-/// 泊入本缓存；若折返时上游返回同一 `Arc<SurfaceGeometry>`，直接 `O(1)` 复用原槽位，零重新打包与上传。
+/// 泊入本缓存；若折返时上游返回同一 `Arc<PackedTerrainMesh>`，直接 `O(1)` 复用原槽位，零重新上传。
 #[derive(Default)]
 pub(super) struct GpuMeshLru {
     pub(super) entries: HashMap<LodCoord, GpuLruEntry>,
@@ -62,7 +58,7 @@ pub(super) struct GpuMeshLru {
 impl GpuMeshLru {
     #[inline]
     pub(super) fn can_park(chunk: &InstalledChunk) -> bool {
-        chunk.source_geom.strong_count() > 0 && chunk.gpu_bytes <= GPU_LRU_MAX_BYTES / 4
+        chunk.source_mesh.strong_count() > 0 && chunk.gpu_bytes <= GPU_LRU_MAX_BYTES / 4
     }
 
     pub(super) fn park(
@@ -86,14 +82,14 @@ impl GpuMeshLru {
     pub(super) fn try_take_matching(
         &mut self,
         coord: LodCoord,
-        incoming: &Arc<SurfaceGeometry>,
+        incoming: &Arc<PackedTerrainMesh>,
         evicted: &mut Vec<(LodCoord, InstalledChunk)>,
     ) -> Option<InstalledChunk> {
         let entry = self.entries.remove(&coord)?;
         self.total_bytes -= entry.chunk.gpu_bytes;
         if entry
             .chunk
-            .source_geom
+            .source_mesh
             .upgrade()
             .is_some_and(|cached| Arc::ptr_eq(&cached, incoming))
         {
@@ -130,7 +126,7 @@ impl GpuMeshLru {
                 steps += 1;
                 continue;
             }
-            if live.chunk.source_geom.strong_count() == 0 {
+            if live.chunk.source_mesh.strong_count() == 0 {
                 self.order.pop_front();
                 if let Some(removed) = self.entries.remove(&coord) {
                     self.total_bytes -= removed.chunk.gpu_bytes;

@@ -3,7 +3,6 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use mesher::SurfaceGeometry;
 use rayon::prelude::*;
 use voxel::{ChunkCoord, ChunkData, LodCoord};
 use world::{VoxelWorld, WorldEditReport};
@@ -16,6 +15,7 @@ use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate},
     lod_tree::LodViewParams,
     mesh_cache::L0GeometryStamp,
+    mesh_pack::PackedTerrainMesh,
 };
 
 impl VisualStreamer {
@@ -384,39 +384,35 @@ impl VisualStreamer {
             jobs.push((coord, slots));
         }
 
-        let built: Vec<(ChunkCoord, Arc<SurfaceGeometry>)> = if jobs.len() == 1 {
+        let built: Vec<(ChunkCoord, Option<Arc<PackedTerrainMesh>>)> = if jobs.len() == 1 {
             let (coord, slots) = jobs.pop().expect("长度已确认为 1");
-            let geom = if is_guaranteed_empty_l0(&slots) {
-                Arc::clone(&self.empty_geometry)
+            let mesh = if is_guaranteed_empty_l0(&slots) {
+                None
             } else {
-                build_l0_mesh(coord, &slots, &self.empty_geometry).1
+                build_l0_mesh(coord, &slots).1
             };
-            vec![(coord, geom)]
+            vec![(coord, mesh)]
         } else {
-            let empty = &self.empty_geometry;
             streamer_pool().install(|| {
                 jobs.into_par_iter()
                     .map(|(coord, slots)| {
-                        let geom = if is_guaranteed_empty_l0(&slots) {
-                            Arc::clone(empty)
+                        let mesh = if is_guaranteed_empty_l0(&slots) {
+                            None
                         } else {
-                            build_l0_mesh(coord, &slots, empty).1
+                            build_l0_mesh(coord, &slots).1
                         };
-                        (coord, geom)
+                        (coord, mesh)
                     })
                     .collect()
             })
         };
 
-        for (coord, geom) in built {
+        for (coord, mesh) in built {
             let lod = LodCoord::l0(coord);
             let input_rev = world.surface_input_rev(coord);
             let full_key = DeliveryKey::L0Full { input_rev };
-            self.scheduling.cache_insert_l0(
-                coord,
-                L0GeometryStamp::new(input_rev),
-                Arc::clone(&geom),
-            );
+            self.scheduling
+                .cache_insert_l0(coord, L0GeometryStamp::new(input_rev), mesh.clone());
             let visual_desired = self.is_desired(lod);
             let visual_delivered_resident =
                 self.residency.has_chunk(coord) && self.is_delivered(lod);
@@ -425,7 +421,7 @@ impl VisualStreamer {
                     && (self.scheduling.hysteresis_contains(lod.coord)
                         || self.find_desired_ancestor(lod).is_some()))
             {
-                self.stage_node(world, lod, full_key, geom);
+                self.stage_node(world, lod, full_key, mesh);
             }
         }
     }

@@ -287,7 +287,6 @@ pub struct SpikeEvent {
     pub in_flight_gen: usize,
     pub pending_mesh: usize,
     pub in_flight_mesh: usize,
-    pub pending_pack: usize,
     pub pending_install: usize,
     pub superseded: usize,
 }
@@ -387,7 +386,6 @@ struct PrevFrameTelemetry {
     in_flight_gen: usize,
     pending_mesh: usize,
     in_flight_mesh: usize,
-    pending_pack: usize,
     pending_install: usize,
     superseded: usize,
 }
@@ -426,7 +424,6 @@ impl PrevFrameTelemetry {
             in_flight_gen: self.in_flight_gen,
             pending_mesh: self.pending_mesh,
             in_flight_mesh: self.in_flight_mesh,
-            pending_pack: self.pending_pack,
             pending_install: self.pending_install,
             superseded: self.superseded,
         }
@@ -451,7 +448,6 @@ impl PrevFrameTelemetry {
             in_flight_gen: self.in_flight_gen,
             pending_mesh: self.pending_mesh,
             in_flight_mesh: self.in_flight_mesh,
-            pending_pack: self.pending_pack,
             pending_install: self.pending_install,
             superseded: self.superseded,
             gpu_geom_mib: self.gpu_geom_mib,
@@ -484,7 +480,6 @@ struct TraceRow {
     in_flight_gen: usize,
     pending_mesh: usize,
     in_flight_mesh: usize,
-    pending_pack: usize,
     pending_install: usize,
     superseded: usize,
     gpu_geom_mib: f32,
@@ -1197,7 +1192,6 @@ struct FrameQueueSnapshot {
     in_flight_gen: usize,
     pending_mesh: usize,
     in_flight_mesh: usize,
-    pending_pack: usize,
     pending_install: usize,
     superseded: usize,
 }
@@ -1215,7 +1209,6 @@ impl FrameQueueSnapshot {
             in_flight_gen: row.in_flight_gen,
             pending_mesh: row.pending_mesh,
             in_flight_mesh: row.in_flight_mesh,
-            pending_pack: row.pending_pack,
             pending_install: row.pending_install,
             superseded: row.superseded,
         }
@@ -1326,8 +1319,6 @@ struct MemorySection {
     in_flight_gen: usize,
     pending_mesh: usize,
     in_flight_mesh: usize,
-    pending_pack: usize,
-    in_flight_pack: usize,
     pending_install: usize,
     superseded: usize,
     storage_saved_chunks: usize,
@@ -1774,8 +1765,6 @@ fn build_diagnostic_snapshot(
             in_flight_gen: stats.in_flight_gen,
             pending_mesh: stats.pending_mesh,
             in_flight_mesh: stats.in_flight_mesh,
-            pending_pack: queues.pending_pack,
-            in_flight_pack: queues.in_flight_pack,
             pending_install: queues.pending_install,
             superseded: queues.superseded,
             storage_saved_chunks,
@@ -1863,11 +1852,11 @@ fn format_csv_rows<'a>(
     rows: impl Iterator<Item = (&'a TraceRow, &'static str)>,
 ) -> String {
     let mut csv = String::with_capacity(row_count_hint * 176 + 256);
-    csv.push_str("frame,frame_ms,view_ms,poll_ms,pack_ms,edit_ms,main_cpu_ms,render_cpu_ms,gpu_pass_ms,bins,l0,l1,l2,l3,l4,loaded_l0,pending_gen,in_flight_gen,pending_mesh,in_flight_mesh,pending_pack,pending_install,superseded,gpu_geom_mib,pos_x,pos_y,pos_z,mono_ms,context,segment\n");
+    csv.push_str("frame,frame_ms,view_ms,poll_ms,pack_ms,edit_ms,main_cpu_ms,render_cpu_ms,gpu_pass_ms,bins,l0,l1,l2,l3,l4,loaded_l0,pending_gen,in_flight_gen,pending_mesh,in_flight_mesh,pending_install,superseded,gpu_geom_mib,pos_x,pos_y,pos_z,mono_ms,context,segment\n");
     for (r, segment) in rows {
         let _ = writeln!(
             csv,
-            "{},{:.3},{:.4},{:.4},{:.4},{:.4},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3},{:.3},{},{}",
+            "{},{:.3},{:.4},{:.4},{:.4},{:.4},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.3},{:.3},{:.3},{:.3},{},{}",
             r.frame,
             r.frame_ms,
             r.view_ms,
@@ -1888,7 +1877,6 @@ fn format_csv_rows<'a>(
             r.in_flight_gen,
             r.pending_mesh,
             r.in_flight_mesh,
-            r.pending_pack,
             r.pending_install,
             r.superseded,
             r.gpu_geom_mib,

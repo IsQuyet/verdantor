@@ -11,7 +11,7 @@ use crate::{
         DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodContentBounds, LodViewParams,
         TRANSITION_FACE_DIRS, terrain_content_bounds,
     },
-    mesh_cache::L0GeometryStamp,
+    mesh_cache::{CachedMesh, L0GeometryStamp},
     visual_streamer::{
         CAMERA_ROOT_VERT_MARGIN_M, VisualStreamer, delivery_key::DeliveryKey, streamer_pool,
         transition::TransitionAction, within_radius,
@@ -358,13 +358,13 @@ impl VisualStreamer {
                 let DeliveryKey::L0Full { input_rev } = target else {
                     unreachable!("L0 节点的 DeliveryKey 必为 L0Full");
                 };
-                if let Some(geom) = self
+                if let CachedMesh::Hit(mesh) = self
                     .scheduling
                     .cache_get_l0(coord, L0GeometryStamp::new(input_rev))
                 {
                     self.cancel_l0_mesh(coord);
                     self.scheduling.remove_in_flight_mesh(coord);
-                    self.stage_node(world, lod, target, geom);
+                    self.stage_node(world, lod, target, mesh);
                     continue;
                 }
                 if self.is_in_flight_key_current(world, lod) {

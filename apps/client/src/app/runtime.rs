@@ -315,7 +315,7 @@ impl WorldRuntime {
         voxel_world_slot: &mut ActiveVoxelWorld,
         visual_host: &mut VisualHost,
     ) -> Option<String> {
-        if let Some(streamer) = visual_host.take_and_reset_channel() {
+        if let Some(streamer) = visual_host.take() {
             streamer.shutdown();
         }
         let mut world = voxel_world_slot.0.take();
@@ -352,7 +352,7 @@ impl WorldRuntime {
         voxel_world_slot: &mut ActiveVoxelWorld,
         visual_host: &mut VisualHost,
     ) {
-        if let Some(streamer) = visual_host.take_and_reset_channel() {
+        if let Some(streamer) = visual_host.take() {
             streamer.shutdown();
         }
         let _ = voxel_world_slot.0.take();

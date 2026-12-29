@@ -1,9 +1,7 @@
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use bevy::tasks::AsyncComputeTaskPool;
 use bevy::window::PrimaryWindow;
 use voxel::{ChunkCoord, LodCoord, MAX_LOD_LEVEL};
 use world::VoxelWorld;
@@ -18,8 +16,7 @@ use crate::material::TerrainGlobals;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualSwapBatch, visual_worker_threads};
 
-use super::gpu_cache::{PendingInstallItem, chunk_casts_shadow, lod_dist_sq};
-use super::pack_install::{PackDone, pack_with_tls};
+use super::gpu_cache::{PendingInstallItem, chunk_casts_shadow};
 use super::{
     ActiveVoxelWorld, SyncFrameProfile, SyncFrameProfileAccum, VisualHost, WorldSyncState,
 };
@@ -30,9 +27,7 @@ const VIEW_SYNC_MIN_MOVE_DIST_M: f32 = 1.5;
 const VIEW_SYNC_MIN_MOVE_DIST_SQ: f32 = VIEW_SYNC_MIN_MOVE_DIST_M * VIEW_SYNC_MIN_MOVE_DIST_M;
 const VIEW_SYNC_TELEPORT_DIST_SQ: f32 = CHUNK_SIZE_METERS * CHUNK_SIZE_METERS;
 const VIEW_SYNC_MIN_INTERVAL: Duration = Duration::from_millis(33);
-const INTERACTIVE_MAX_IN_FLIGHT_PACK: usize = 6;
 pub(super) const INTERACTIVE_MAX_PENDING_INSTALL: usize = 24;
-const COLD_LOAD_MAX_IN_FLIGHT_PACK: usize = 64;
 
 #[inline]
 pub(super) fn streaming_in_flight_limits(
@@ -124,13 +119,8 @@ pub(super) fn drive_world_streaming(
     mut visual_host: NonSendMut<VisualHost>,
     mut sync: ResMut<WorldSyncState>,
 ) {
-    let VisualHost {
-        streamer,
-        pack_tx,
-        pack_rx,
-    } = &mut *visual_host;
-    let (Some(world), Some(streamer)) = (voxel_world.0.as_ref(), streamer.as_mut()) else {
-        while pack_rx.try_recv().is_ok() {}
+    let (Some(world), Some(streamer)) = (voxel_world.0.as_ref(), visual_host.streamer.as_mut())
+    else {
         return;
     };
 
@@ -141,8 +131,7 @@ pub(super) fn drive_world_streaming(
     if profiling {
         sync.frame_profile_accum = SyncFrameProfileAccum::default();
     }
-    let pack_backlog =
-        sync.pending_pack.len() + sync.in_flight_pack.len() + sync.pending_install.len();
+    let pack_backlog = sync.pending_install_total();
     let (gen_limit, mesh_limit) = streaming_in_flight_limits(
         visual_worker_threads(),
         sync.burst_load_budget,
@@ -236,73 +225,6 @@ pub(super) fn drive_world_streaming(
     let after_poll = Instant::now();
     sync.last_stream_poll_ms = after_poll.duration_since(after_view).as_secs_f32() * 1000.0;
 
-    while let Ok(done) = pack_rx.try_recv() {
-        sync.apply_pack_done(done, Some(&arena));
-    }
-
-    let (max_in_flight_pack, max_pending_install) = if sync.burst_load_budget {
-        (COLD_LOAD_MAX_IN_FLIGHT_PACK, usize::MAX)
-    } else {
-        (
-            INTERACTIVE_MAX_IN_FLIGHT_PACK,
-            INTERACTIVE_MAX_PENDING_INSTALL,
-        )
-    };
-    let raw_pack_slots = max_in_flight_pack.saturating_sub(sync.in_flight_pack.len());
-    let normal_pack_slots = raw_pack_slots.min(
-        max_pending_install.saturating_sub(sync.pending_install.len() + sync.in_flight_pack.len()),
-    );
-    if raw_pack_slots > 0 && !sync.pending_pack.is_empty() {
-        let mut pack_queue: Vec<(bool, i128, LodCoord)> = sync
-            .pending_pack
-            .keys()
-            .copied()
-            .map(|coord| {
-                (
-                    !sync.coord_to_swap.contains_key(&coord),
-                    lod_dist_sq(focus, coord),
-                    coord,
-                )
-            })
-            .collect();
-        pack_queue.sort_unstable_by_key(|&(not_unblock, dist, _)| (not_unblock, dist));
-
-        let mut dispatched = 0_usize;
-        let mut normal_used = 0_usize;
-        for (not_unblock, _, coord) in pack_queue {
-            if dispatched >= raw_pack_slots {
-                break;
-            }
-            if not_unblock {
-                if normal_used >= normal_pack_slots {
-                    continue;
-                }
-                normal_used += 1;
-            }
-            let Some(geometry) = sync.remove_pending_pack(coord) else {
-                continue;
-            };
-            sync.next_pack_ticket += 1;
-            let ticket = sync.next_pack_ticket;
-            sync.insert_in_flight_pack(coord, ticket);
-            dispatched += 1;
-            let tx = pack_tx.clone();
-            let source_geom = Arc::downgrade(&geometry);
-            AsyncComputeTaskPool::get()
-                .spawn(async move {
-                    let packed = pack_with_tls(&geometry);
-                    let _ = tx.send(PackDone {
-                        coord,
-                        ticket,
-                        packed,
-                        source_geom,
-                    });
-                })
-                .detach();
-        }
-    }
-    let after_pack_dispatch = profiling.then(Instant::now);
-
     sync.sweep_dead_gpu_lru(&arena);
     let after_lru_sweep = profiling.then(Instant::now);
 
@@ -311,12 +233,8 @@ pub(super) fn drive_world_streaming(
     sync.last_pack_install_ms = after_install.duration_since(after_poll).as_secs_f32() * 1000.0;
 
     if profiling {
-        let pack_recv_dispatch_ms = after_pack_dispatch
-            .map_or(0.0, |t| t.duration_since(after_poll).as_secs_f32() * 1000.0);
-        let lru_sweep_ms = match (after_pack_dispatch, after_lru_sweep) {
-            (Some(a), Some(b)) => b.duration_since(a).as_secs_f32() * 1000.0,
-            _ => 0.0,
-        };
+        let lru_sweep_ms =
+            after_lru_sweep.map_or(0.0, |t| t.duration_since(after_poll).as_secs_f32() * 1000.0);
         let install_ready_ms = after_lru_sweep.map_or(0.0, |t| {
             after_install.duration_since(t).as_secs_f32() * 1000.0
         });
@@ -329,7 +247,6 @@ pub(super) fn drive_world_streaming(
             poll_swap_merge_ms: acc.poll_swap_merge_ns as f32 / 1_000_000.0,
             poll_other_events_ms: acc.poll_other_events_ns as f32 / 1_000_000.0,
             pack_install_ms: sync.last_pack_install_ms,
-            pack_recv_dispatch_ms,
             lru_sweep_ms,
             install_ready_ms,
             commit_swap_ms: acc.commit_swap_ns as f32 / 1_000_000.0,
@@ -354,9 +271,7 @@ pub(super) fn drive_world_streaming(
             coord_to_swap_len: sync.coord_to_swap.len() as u32,
             gpu_lru_len: sync.gpu_lru.entries.len() as u32,
             superseded: sync.pending_swap_unloads as u32,
-            pending_pack_len: sync.pending_pack.len() as u32,
-            in_flight_pack_len: sync.in_flight_pack.len() as u32,
-            pending_install_len: sync.pending_install.len() as u32,
+            pending_install_len: sync.pending_install_total() as u32,
         };
     }
 }
@@ -409,19 +324,39 @@ impl WorldSyncState {
         streamer.update_view(world, view);
     }
 
-    pub(super) fn apply_visual_event(
+    /// 统一消费单条 `VisualStreamer` 流式事件（常规流式同步与编辑当帧加急通道共用同一套底层分发）。
+    ///
+    /// 返回该事件是否属于光照状态更新/卸载，供常规路径精准统计光照耗时。
+    pub(super) fn apply_stream_event(
         &mut self,
         ev: VisualEvent,
         arena: Option<&SharedTerrainArena>,
-    ) {
+        light_volume: Option<&mut LightVolumeState>,
+    ) -> bool {
         let profiling = self.detailed_profiling;
         match ev {
-            VisualEvent::MeshReady { coord, geometry } => {
+            VisualEvent::LightUpdated(tile) => {
+                self.apply_light_tile_state(&tile, arena, light_volume);
+                true
+            }
+            VisualEvent::LightUnloaded(coord) => {
+                self.l0_skylight.remove(&coord);
+                if let Some(lv) = light_volume {
+                    lv.apply_light_unload(coord);
+                }
+                let lod = LodCoord::l0(coord);
+                if let Some(enclosed) = self.installed.get(&lod).map(|c| c.enclosed_underground) {
+                    let casts_shadow = self.resolve_chunk_casts_shadow(lod, enclosed);
+                    self.sync_installed_chunk_shadow(lod, casts_shadow, arena);
+                }
+                true
+            }
+            VisualEvent::MeshReady { coord, mesh } => {
                 let ev_t0 = profiling.then(Instant::now);
                 if self.has_overlapping_pending_swap_profiled(coord) {
                     self.apply_swap_batch(
                         VisualSwapBatch {
-                            install: vec![(coord, geometry)],
+                            install: vec![(coord, mesh)],
                             unload: Vec::new(),
                         },
                         arena,
@@ -432,18 +367,13 @@ impl WorldSyncState {
                             .poll_swap_merge_ns
                             .saturating_add(t0.elapsed().as_nanos() as u64);
                     }
-                    return;
+                    return false;
                 }
-                self.cancel_pending_pack(coord, arena);
-                if geometry.is_empty() {
-                    self.evict_gpu_lru_to_despawn(coord, arena);
-                    self.retire_live_chunk(coord, arena);
-                } else {
+                self.cancel_pending_install(coord, arena);
+                if let Some(packed) = mesh {
                     let mut evicted = Vec::new();
                     let lru_t0 = profiling.then(Instant::now);
-                    let hit = self
-                        .gpu_lru
-                        .try_take_matching(coord, &geometry, &mut evicted);
+                    let hit = self.gpu_lru.try_take_matching(coord, &packed, &mut evicted);
                     if let Some(t0) = lru_t0 {
                         self.frame_profile_accum.gpu_lru_ops_ns = self
                             .frame_profile_accum
@@ -457,15 +387,14 @@ impl WorldSyncState {
                     for (_, old) in evicted {
                         self.free_retired_chunk(arena, old);
                     }
-                    if let Some(chunk) = hit {
-                        self.insert_pending_install(
-                            coord,
-                            PendingInstallItem::Restored(chunk),
-                            arena,
-                        );
-                    } else {
-                        self.insert_pending_pack(coord, geometry);
-                    }
+                    let item = match hit {
+                        Some(chunk) => PendingInstallItem::Restored(chunk),
+                        None => PendingInstallItem::Fresh(packed),
+                    };
+                    self.insert_pending_install(coord, item, arena);
+                } else {
+                    self.evict_gpu_lru_to_despawn(coord, arena);
+                    self.retire_live_chunk(coord, arena);
                 }
                 if let Some(t0) = ev_t0 {
                     self.frame_profile_accum.poll_other_events_ns = self
@@ -473,6 +402,7 @@ impl WorldSyncState {
                         .poll_other_events_ns
                         .saturating_add(t0.elapsed().as_nanos() as u64);
                 }
+                false
             }
             VisualEvent::MeshUnloaded(coord) => {
                 let ev_t0 = profiling.then(Instant::now);
@@ -490,9 +420,9 @@ impl WorldSyncState {
                             .poll_swap_merge_ns
                             .saturating_add(t0.elapsed().as_nanos() as u64);
                     }
-                    return;
+                    return false;
                 }
-                self.cancel_pending_pack(coord, arena);
+                self.cancel_pending_install(coord, arena);
                 self.chunks_unloaded_total += 1;
                 if profiling {
                     self.frame_profile_accum.logical_unloads_req = self
@@ -515,6 +445,7 @@ impl WorldSyncState {
                         .poll_other_events_ns
                         .saturating_add(t0.elapsed().as_nanos() as u64);
                 }
+                false
             }
             VisualEvent::MeshSwap(batch) => {
                 let swap_t0 = profiling.then(Instant::now);
@@ -525,44 +456,6 @@ impl WorldSyncState {
                         .poll_swap_merge_ns
                         .saturating_add(t0.elapsed().as_nanos() as u64);
                 }
-            }
-            VisualEvent::LightUpdated(tile) => {
-                self.l0_skylight.insert(tile.coord, tile.has_skylight);
-            }
-            VisualEvent::LightUnloaded(coord) => {
-                self.l0_skylight.remove(&coord);
-            }
-        }
-    }
-
-    /// 统一消费单条 `VisualStreamer` 流式事件（常规流式同步与编辑当帧加急通道共用同一套底层分发）。
-    ///
-    /// 返回该事件是否属于光照状态更新/卸载，供常规路径精准统计光照耗时。
-    pub(super) fn apply_stream_event(
-        &mut self,
-        ev: VisualEvent,
-        arena: Option<&SharedTerrainArena>,
-        light_volume: Option<&mut LightVolumeState>,
-    ) -> bool {
-        match ev {
-            VisualEvent::LightUpdated(tile) => {
-                self.apply_light_tile_state(&tile, arena, light_volume);
-                true
-            }
-            VisualEvent::LightUnloaded(coord) => {
-                self.l0_skylight.remove(&coord);
-                if let Some(lv) = light_volume {
-                    lv.apply_light_unload(coord);
-                }
-                let lod = LodCoord::l0(coord);
-                if let Some(enclosed) = self.installed.get(&lod).map(|c| c.enclosed_underground) {
-                    let casts_shadow = self.resolve_chunk_casts_shadow(lod, enclosed);
-                    self.sync_installed_chunk_shadow(lod, casts_shadow, arena);
-                }
-                true
-            }
-            other => {
-                self.apply_visual_event(other, arena);
                 false
             }
         }

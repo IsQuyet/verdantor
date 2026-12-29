@@ -152,7 +152,7 @@ impl BenchWorldRuntime {
     ) -> Result<(), String> {
         let storage = self.storage.take();
         let mut vworld = voxel_world_slot.0.take();
-        if let Some(streamer) = visual_host.take_and_reset_channel() {
+        if let Some(streamer) = visual_host.take() {
             streamer.shutdown();
         }
         self.physics.clear();
@@ -195,7 +195,7 @@ impl BenchWorldRuntime {
         voxel_world_slot: &mut ActiveVoxelWorld,
         visual_host: &mut VisualHost,
     ) {
-        if let Some(streamer) = visual_host.take_and_reset_channel() {
+        if let Some(streamer) = visual_host.take() {
             streamer.shutdown();
         }
         let _ = voxel_world_slot.0.take();

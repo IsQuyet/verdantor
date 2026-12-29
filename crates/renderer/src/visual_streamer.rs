@@ -38,6 +38,7 @@ use self::{
 use crate::{
     lighting::{ChunkLightSummary, LightChunkUpdate},
     lod_tree::LodQuality,
+    mesh_pack::{MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh},
 };
 
 /// 交互游玩期主线程光照消费默认毫秒预算（按时间限流，跨硬件自适应）。
@@ -142,12 +143,14 @@ pub fn visual_worker_threads() -> usize {
 thread_local! {
     static GEN_SCRATCH: RefCell<WorldgenScratch> = RefCell::new(WorldgenScratch::default());
     static MESH_SCRATCH: RefCell<SurfaceScratch> = RefCell::new(SurfaceScratch::default());
+    static SURFACE_SCRATCH: RefCell<SurfaceGeometry> = RefCell::new(SurfaceGeometry::default());
+    static PACK_SCRATCH: RefCell<MeshPackScratch> = RefCell::new(MeshPackScratch::default());
 }
 
 /// 视觉流式器计算完成的单次原子换挡批次（含父子细化/粗化与跨邻块过渡面同步更新）。
 #[derive(Debug, Clone)]
 pub struct VisualSwapBatch {
-    pub install: Vec<(LodCoord, Arc<SurfaceGeometry>)>,
+    pub install: Vec<(LodCoord, Option<Arc<PackedTerrainMesh>>)>,
     pub unload: Vec<LodCoord>,
 }
 
@@ -156,7 +159,7 @@ pub struct VisualSwapBatch {
 pub enum VisualEvent {
     MeshReady {
         coord: LodCoord,
-        geometry: Arc<SurfaceGeometry>,
+        mesh: Option<Arc<PackedTerrainMesh>>,
     },
     MeshUnloaded(LodCoord),
     MeshSwap(VisualSwapBatch),
@@ -211,13 +214,13 @@ enum WorkerDone {
         coord: ChunkCoord,
         ticket: u64,
         key: DeliveryKey,
-        geometry: Option<Arc<SurfaceGeometry>>,
+        mesh: Option<Arc<PackedTerrainMesh>>,
     },
     LodMesh {
         coord: LodCoord,
         ticket: u64,
         key: DeliveryKey,
-        geometry: Option<Arc<SurfaceGeometry>>,
+        mesh: Option<Arc<PackedTerrainMesh>>,
     },
 }
 
@@ -232,7 +235,6 @@ pub struct VisualStreamer {
     lighting: LightingScheduler,
     scheduling: ViewScheduler,
     delivery: VisualDelivery,
-    empty_geometry: Arc<SurfaceGeometry>,
     done_tx: Sender<WorkerDone>,
     done_rx: Receiver<WorkerDone>,
 }
@@ -259,7 +261,6 @@ impl VisualStreamer {
             lighting: LightingScheduler::new(),
             scheduling: ViewScheduler::new(),
             delivery: VisualDelivery::new(),
-            empty_geometry: Arc::new(SurfaceGeometry::default()),
             done_tx,
             done_rx,
         }
@@ -612,26 +613,44 @@ fn extract_chunk_mesh(
     mesher::extract_surface_into(&nb, scratch, out);
 }
 
+fn with_surface_scratch<R>(f: impl FnOnce(&mut SurfaceScratch, &mut SurfaceGeometry) -> R) -> R {
+    MESH_SCRATCH.with(|mesh_cell| {
+        SURFACE_SCRATCH.with(|surf_cell| {
+            match (mesh_cell.try_borrow_mut(), surf_cell.try_borrow_mut()) {
+                (Ok(mut ms), Ok(mut out)) => f(&mut ms, &mut out),
+                _ => f(
+                    &mut SurfaceScratch::default(),
+                    &mut SurfaceGeometry::default(),
+                ),
+            }
+        })
+    })
+}
+
+fn pack_surface_with_tls(geometry: &SurfaceGeometry) -> Option<Arc<PackedTerrainMesh>> {
+    if geometry.is_empty() || geometry.vertices.is_empty() {
+        return None;
+    }
+    PACK_SCRATCH.with(|cell| {
+        let packed = if let Ok(mut scratch) = cell.try_borrow_mut() {
+            pack_terrain_mesh(geometry, &mut scratch)
+        } else {
+            let mut fallback = MeshPackScratch::default();
+            pack_terrain_mesh(geometry, &mut fallback)
+        };
+        packed.map(Arc::new)
+    })
+}
+
 fn build_l0_mesh(
     coord: ChunkCoord,
     slots: &[Option<Arc<ChunkData>>; 27],
-    empty: &Arc<SurfaceGeometry>,
-) -> (ChunkCoord, Arc<SurfaceGeometry>) {
-    let geometry = MESH_SCRATCH.with(|cell| {
-        let mut out = SurfaceGeometry::default();
-        if let Ok(mut scratch) = cell.try_borrow_mut() {
-            extract_chunk_mesh(slots, &mut scratch, &mut out);
-        } else {
-            let mut fallback = SurfaceScratch::default();
-            extract_chunk_mesh(slots, &mut fallback, &mut out);
-        }
-        out
+) -> (ChunkCoord, Option<Arc<PackedTerrainMesh>>) {
+    let mesh = with_surface_scratch(|scratch, out| {
+        extract_chunk_mesh(slots, scratch, out);
+        pack_surface_with_tls(out)
     });
-    if geometry.is_empty() {
-        (coord, Arc::clone(empty))
-    } else {
-        (coord, Arc::new(geometry))
-    }
+    (coord, mesh)
 }
 
 #[inline]

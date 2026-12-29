@@ -1,6 +1,6 @@
 use bevy::camera::primitives::Aabb;
 use bevy::math::Vec3;
-use bevy::mesh::{Mesh, MeshVertexAttribute};
+use bevy::mesh::MeshVertexAttribute;
 use bevy::render::render_resource::VertexFormat;
 use mesher::{SurfaceGeometry, SurfaceVertex, decode_block_material};
 use voxel::NaturalId;
@@ -41,12 +41,6 @@ pub const ATTRIBUTE_PACKED_VERTEX: MeshVertexAttribute = MeshVertexAttribute::ne
 );
 
 const _: () = assert!(VertexFormat::Uint32x4.size() as usize == TERRAIN_VERTEX_STRIDE_BYTES);
-
-/// 直接从 Bevy `Mesh` 的顶点属性与索引缓冲计算真实 GPU 几何字节数（顶点缓冲 + 索引缓冲）。
-#[must_use]
-pub fn mesh_gpu_bytes(mesh: &Mesh) -> usize {
-    mesh.get_vertex_buffer_size() + mesh.get_index_buffer_bytes().map_or(0, <[_]>::len)
-}
 
 /// 可跨 Chunk 复用的网格打包工作区，避免反复分配哈希表与临时索引缓冲。
 #[derive(Default)]
@@ -333,6 +327,7 @@ pub struct VertexPackStats {
 }
 
 /// 准备上传 GPU 的紧凑地形网格及精确包围盒（零冗余 Bevy `Mesh` 副本）。
+#[derive(Debug)]
 pub struct PackedTerrainMesh {
     /// 紧凑 16 B × `vertex_count` 小端字节流（严格 16 B 对齐）。
     pub vertex_bytes: Vec<u8>,
@@ -348,6 +343,24 @@ pub struct PackedTerrainMesh {
 }
 
 impl PackedTerrainMesh {
+    /// 返回结构体自身与顶点/索引缓冲容量之和，供 CPU 驻留 LRU 统计字节预算。
+    #[inline]
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.vertex_bytes.capacity() + self.index_bytes.capacity()
+    }
+
+    /// 检查已打包顶点流中是否包含任意硬方块单材质顶点（通过 `word1` 第 30 位判定）。
+    #[inline]
+    #[must_use]
+    pub fn has_block_material(&self) -> bool {
+        self.vertex_bytes
+            .chunks_exact(TERRAIN_VERTEX_STRIDE_BYTES)
+            .any(|c| {
+                let word1 = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                (word1 & WORD1_IS_BLOCK_BIT) != 0
+            })
+    }
     /// 按 16 B 步长读取原始打包顶点词（`[u32; 4]`）。
     #[cfg(test)]
     #[must_use]

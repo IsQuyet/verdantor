@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
-use mesher::SurfaceGeometry;
 use voxel::{ChunkCoord, LodCoord};
 use world::VoxelWorld;
 
 use super::TransitionAction;
-use crate::visual_streamer::{VisualStreamer, delivery_key::DeliveryKey};
+use crate::{
+    mesh_pack::PackedTerrainMesh,
+    visual_streamer::{VisualStreamer, delivery_key::DeliveryKey},
+};
 
 impl VisualStreamer {
     #[inline]
@@ -38,9 +40,9 @@ impl VisualStreamer {
         world: &VoxelWorld,
         lod: LodCoord,
         key: DeliveryKey,
-        geometry: Arc<SurfaceGeometry>,
+        mesh: Option<Arc<PackedTerrainMesh>>,
     ) {
-        self.delivery.insert_staged(lod, key, geometry);
+        self.delivery.insert_staged(lod, key, mesh);
         self.on_mesh_staged(world, lod);
     }
 

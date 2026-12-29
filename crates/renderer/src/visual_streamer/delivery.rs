@@ -5,13 +5,14 @@ use std::{
     sync::Arc,
 };
 
-use mesher::{SurfaceGeometry, TransitionSpec};
+use mesher::TransitionSpec;
 use voxel::{ChunkCoord, LOD_LEVEL_COUNT, LodCoord, MAX_LOD_LEVEL};
 
 use super::{
     delivery_key::{DeliveredNode, DeliveryKey, StagedNode},
     transition::{ClusterAttempt, ClusterScratch, TransitionAction, TransitionDirtyState},
 };
+use crate::mesh_pack::PackedTerrainMesh;
 
 /// 视觉交付表、暂存换挡表与增量过渡状态机（全部字段严格私有）。
 pub(super) struct VisualDelivery {
@@ -147,13 +148,13 @@ impl VisualDelivery {
         &mut self,
         lod: LodCoord,
         key: DeliveryKey,
-        geometry: Arc<SurfaceGeometry>,
+        mesh: Option<Arc<PackedTerrainMesh>>,
     ) {
         debug_assert!(
             (lod.level == 0) == !matches!(key, DeliveryKey::Coarse { .. }),
             "暂存节点 DeliveryKey 变体必须与层级一致: {lod:?} vs {key:?}"
         );
-        self.staged_meshes.insert(lod, StagedNode { geometry, key });
+        self.staged_meshes.insert(lod, StagedNode { mesh, key });
     }
 
     #[inline]

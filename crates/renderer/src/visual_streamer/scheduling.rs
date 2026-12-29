@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use mesher::{SurfaceGeometry, TransitionSpec};
+use mesher::TransitionSpec;
 use voxel::{ChunkCoord, LodCoord, RegionClass};
 use worldgen::TerrainGenerator;
 
@@ -17,8 +17,10 @@ use crate::{
         RootGridBounds,
     },
     mesh_cache::{
-        DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, L0GeometryStamp, MeshLruCache,
+        CachedMesh, DEFAULT_MESH_LRU_MAX_BYTES, DEFAULT_MESH_LRU_MAX_ENTRIES, L0GeometryStamp,
+        MeshLruCache,
     },
+    mesh_pack::PackedTerrainMesh,
 };
 
 /// 正在后台执行的视觉 `L0` 单飞构网任务凭证。
@@ -839,11 +841,7 @@ impl ViewScheduler {
     }
 
     #[inline]
-    pub(super) fn cache_get_l0(
-        &mut self,
-        coord: ChunkCoord,
-        stamp: L0GeometryStamp,
-    ) -> Option<Arc<SurfaceGeometry>> {
+    pub(super) fn cache_get_l0(&mut self, coord: ChunkCoord, stamp: L0GeometryStamp) -> CachedMesh {
         self.mesh_cache.get_l0(coord, stamp)
     }
 
@@ -852,17 +850,13 @@ impl ViewScheduler {
         &mut self,
         coord: ChunkCoord,
         stamp: L0GeometryStamp,
-        geometry: Arc<SurfaceGeometry>,
+        mesh: Option<Arc<PackedTerrainMesh>>,
     ) {
-        self.mesh_cache.insert_l0(coord, stamp, geometry);
+        self.mesh_cache.insert_l0(coord, stamp, mesh);
     }
 
     #[inline]
-    pub(super) fn cache_get(
-        &mut self,
-        lod: LodCoord,
-        spec: TransitionSpec,
-    ) -> Option<Arc<SurfaceGeometry>> {
+    pub(super) fn cache_get(&mut self, lod: LodCoord, spec: TransitionSpec) -> CachedMesh {
         self.mesh_cache.get(lod, spec)
     }
 
@@ -871,9 +865,9 @@ impl ViewScheduler {
         &mut self,
         lod: LodCoord,
         spec: TransitionSpec,
-        geometry: Arc<SurfaceGeometry>,
+        mesh: Option<Arc<PackedTerrainMesh>>,
     ) {
-        self.mesh_cache.insert(lod, spec, geometry);
+        self.mesh_cache.insert(lod, spec, mesh);
     }
 
     #[inline]

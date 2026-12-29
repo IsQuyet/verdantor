@@ -6,12 +6,10 @@ mod view_stream;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use bevy::prelude::*;
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
-use mesher::SurfaceGeometry;
 use voxel::{ChunkCoord, LOD_LEVEL_COUNT, LodCoord};
 use world::VoxelWorld;
 
@@ -28,7 +26,6 @@ use crate::lod_tree::{LodQuality, LodViewParams};
 use crate::visual_streamer::{VisualEvent, VisualStats, VisualStreamer};
 
 use gpu_cache::{GpuMeshLru, InstalledChunk, PendingInstallItem};
-use pack_install::PackDone;
 pub use render_telemetry::{
     ExtractedTerrainMeshes, RENDER_CPU_RING_CAP, RenderCpuFrameTimer, RenderCpuSample,
     RenderSnapshot, RenderTelemetry, SharedRenderTelemetry, mark_render_cpu_start,
@@ -40,7 +37,7 @@ use render_telemetry::{
     mark_render_graph_submit_start, mark_render_system_end, mark_render_system_start,
     mark_swapchain_acquire_end, mark_swapchain_acquire_start, record_render_done,
 };
-use swaps::{PendingSwapBatch, SwapInstallSlot};
+use swaps::PendingSwapBatch;
 use view_stream::{drive_world_streaming, rebase_world_origin};
 
 /// 无头默认 SSE 参考视口高度（像素）；存在主窗口时实际使用 3D 渲染像素高度。
@@ -51,11 +48,9 @@ pub(crate) const SSE_REFERENCE_HEIGHT_PX: f32 = crate::lod_tree::DEFAULT_SSE_VIE
 #[derive(Default)]
 pub struct ActiveVoxelWorld(pub Option<VoxelWorld>);
 
-/// 单帧主线程流式子系统耗时与打包/安装队列只读快照（供 HUD 与诊断包读取）。
+/// 单帧主线程流式子系统耗时与安装队列只读快照（供 HUD 与诊断包读取）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SyncQueueSnapshot {
-    pub pending_pack: usize,
-    pub in_flight_pack: usize,
     pub pending_install: usize,
     pub superseded: usize,
     pub total_triangles: usize,
@@ -74,7 +69,6 @@ pub struct SyncFrameProfile {
     pub poll_swap_merge_ms: f32,
     pub poll_other_events_ms: f32,
     pub pack_install_ms: f32,
-    pub pack_recv_dispatch_ms: f32,
     pub lru_sweep_ms: f32,
     pub install_ready_ms: f32,
     pub commit_swap_ms: f32,
@@ -99,8 +93,6 @@ pub struct SyncFrameProfile {
     pub coord_to_swap_len: u32,
     pub gpu_lru_len: u32,
     pub superseded: u32,
-    pub pending_pack_len: u32,
-    pub in_flight_pack_len: u32,
     pub pending_install_len: u32,
 }
 
@@ -128,49 +120,33 @@ pub(super) struct SyncFrameProfileAccum {
     pub(super) chunks_unloaded_immediate: u32,
 }
 
-/// 纯视觉流式宿主（仅持有 `VisualStreamer` 与异步打包通道，不托管权威世界、物理或存储）。
+/// 纯视觉流式宿主（仅持有 `VisualStreamer`，不托管权威世界、物理或存储）。
+#[derive(Default)]
 pub struct VisualHost {
     pub streamer: Option<VisualStreamer>,
-    pack_tx: Sender<PackDone>,
-    pack_rx: Receiver<PackDone>,
 }
 
 impl VisualHost {
     #[must_use]
-    pub fn empty() -> Self {
-        let (pack_tx, pack_rx) = mpsc::channel();
-        Self {
-            streamer: None,
-            pack_tx,
-            pack_rx,
-        }
+    pub const fn empty() -> Self {
+        Self { streamer: None }
     }
 
     #[cfg(test)]
-    pub(crate) fn from_streamer(streamer: VisualStreamer) -> Self {
-        let (pack_tx, pack_rx) = mpsc::channel();
+    #[must_use]
+    pub(crate) const fn from_streamer(streamer: VisualStreamer) -> Self {
         Self {
             streamer: Some(streamer),
-            pack_tx,
-            pack_rx,
         }
     }
 
-    /// 绑定新的纯视觉流式生产器并重置打包回传通道，丢弃前一个世界的在途旧包。
+    /// 绑定新的纯视觉流式生产器。
     pub fn attach(&mut self, streamer: VisualStreamer) {
-        let (pack_tx, pack_rx) = mpsc::channel();
-        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
-        self.pack_tx = pack_tx;
-        while old_rx.try_recv().is_ok() {}
         self.streamer = Some(streamer);
     }
 
-    /// 取出当前视觉流式生产器并重置打包回传通道。
-    pub fn take_and_reset_channel(&mut self) -> Option<VisualStreamer> {
-        let (pack_tx, pack_rx) = mpsc::channel();
-        let old_rx = std::mem::replace(&mut self.pack_rx, pack_rx);
-        self.pack_tx = pack_tx;
-        while old_rx.try_recv().is_ok() {}
+    /// 取出当前视觉流式生产器。
+    pub fn take(&mut self) -> Option<VisualStreamer> {
         self.streamer.take()
     }
 }
@@ -178,14 +154,12 @@ impl VisualHost {
 #[derive(Resource)]
 pub struct WorldSyncState {
     events: Vec<VisualEvent>,
-    pending_pack: HashMap<LodCoord, Arc<SurfaceGeometry>>,
-    in_flight_pack: HashMap<LodCoord, u64>,
-    next_pack_ticket: u64,
     pending_install: HashMap<LodCoord, PendingInstallItem>,
     pending_restored_count: usize,
     next_swap_id: u64,
     pending_swaps: HashMap<u64, PendingSwapBatch>,
     coord_to_swap: HashMap<LodCoord, u64>,
+    pending_swap_installs: usize,
     pending_swap_unloads: usize,
     gpu_lru: GpuMeshLru,
     installed: HashMap<LodCoord, InstalledChunk>,
@@ -221,14 +195,12 @@ impl WorldSyncState {
     pub fn new(burst_load_budget: bool) -> Self {
         Self {
             events: Vec::with_capacity(512),
-            pending_pack: HashMap::new(),
-            in_flight_pack: HashMap::new(),
-            next_pack_ticket: 0,
             pending_install: HashMap::new(),
             pending_restored_count: 0,
             next_swap_id: 0,
             pending_swaps: HashMap::new(),
             coord_to_swap: HashMap::new(),
+            pending_swap_installs: 0,
             pending_swap_unloads: 0,
             gpu_lru: GpuMeshLru::default(),
             installed: HashMap::new(),
@@ -261,11 +233,14 @@ impl WorldSyncState {
         }
     }
 
+    #[inline]
+    pub(super) fn pending_install_total(&self) -> usize {
+        self.pending_install.len() + self.pending_swap_installs
+    }
+
     pub fn queue_snapshot(&self) -> SyncQueueSnapshot {
         SyncQueueSnapshot {
-            pending_pack: self.pending_pack.len(),
-            in_flight_pack: self.in_flight_pack.len(),
-            pending_install: self.pending_install.len(),
+            pending_install: self.pending_install_total(),
             superseded: self.pending_swap_unloads,
             total_triangles: self.total_triangles,
             stream_view_ms: self.last_stream_view_ms,
@@ -380,13 +355,11 @@ impl WorldSyncState {
         self.installed.contains_key(&coord)
     }
 
-    /// 判断指定 LOD 区块是否位于待打包/待安装/待提交换挡批次队列中（只读观测，零堆分配）。
+    /// 判断指定 LOD 区块是否位于待安装或待提交换挡批次队列中（只读观测，零堆分配）。
     #[inline]
     #[must_use]
     pub fn is_chunk_queued(&self, coord: LodCoord) -> bool {
-        self.pending_pack.contains_key(&coord)
-            || self.in_flight_pack.contains_key(&coord)
-            || self.pending_install.contains_key(&coord)
+        self.pending_install.contains_key(&coord)
             || self
                 .coord_to_swap
                 .get(&coord)
@@ -394,43 +367,30 @@ impl WorldSyncState {
                 .is_some_and(|batch| batch.installs.contains_key(&coord))
     }
 
-    /// 逐一访问正在等待打包、安装或处于待提交空几何换挡槽中的 LOD 区块坐标（只读观测，零堆分配）。
+    /// 逐一访问正在等待安装或处于待提交换挡槽中的目标 LOD 区块坐标（只读观测，零堆分配）。
     pub fn visit_queued_target_chunks(&self, mut visit: impl FnMut(LodCoord)) {
-        for &coord in self.pending_pack.keys() {
-            visit(coord);
-        }
-        for &coord in self.in_flight_pack.keys() {
-            visit(coord);
-        }
         for &coord in self.pending_install.keys() {
             visit(coord);
         }
         for batch in self.pending_swaps.values() {
-            for (&coord, slot) in &batch.installs {
-                if matches!(slot, SwapInstallSlot::Empty) {
-                    visit(coord);
-                }
+            for &coord in batch.installs.keys() {
+                visit(coord);
             }
         }
     }
 
     pub fn is_settled(&self) -> bool {
-        self.streamer_idle
-            && self.pending_pack.is_empty()
-            && self.in_flight_pack.is_empty()
-            && self.pending_install.is_empty()
-            && self.pending_swaps.is_empty()
+        self.streamer_idle && self.pending_install.is_empty() && self.pending_swaps.is_empty()
     }
 
-    /// 切世界/退回标题页时彻底清空全部 Arena 槽位/物理池与视觉同步状态（保留单调 `next_pack_ticket` 防旧任务串台）。
+    /// 切世界/退回标题页时彻底清空全部 Arena 槽位/物理池与视觉同步状态。
     pub fn clear_all(&mut self, arena: &SharedTerrainArena) {
         self.events.clear();
-        self.pending_pack.clear();
-        self.in_flight_pack.clear();
         self.pending_install.clear();
         self.pending_restored_count = 0;
         self.pending_swaps.clear();
         self.coord_to_swap.clear();
+        self.pending_swap_installs = 0;
         self.pending_swap_unloads = 0;
         self.gpu_lru.clear();
         self.installed.clear();

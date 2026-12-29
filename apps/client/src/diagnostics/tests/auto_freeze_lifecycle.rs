@@ -291,6 +291,9 @@ fn auto_freeze_thresholds_instant_10s_pre_snapshot_3s_post_tail_and_late_render_
     let csv_text = fs::read_to_string(dir.freeze_dir().join(csv_name)).unwrap();
     let lines: Vec<&str> = csv_text.lines().collect();
     assert!(lines[0].ends_with(",mono_ms,context,segment"));
+    let header: Vec<&str> = lines[0].split(',').collect();
+    let idx_mono = header.iter().position(|&h| h == "mono_ms").unwrap();
+    let idx_seg = header.iter().position(|&h| h == "segment").unwrap();
     let mut pre_count = 0_usize;
     let mut event_count = 0_usize;
     let mut post_count = 0_usize;
@@ -302,8 +305,8 @@ fn auto_freeze_thresholds_instant_10s_pre_snapshot_3s_post_tail_and_late_render_
         let f: u64 = cols[0].parse().unwrap();
         assert!(f > prev_frame, "CSV frames must strictly increase");
         prev_frame = f;
-        let mono: f64 = cols[27].parse().unwrap();
-        match cols[29] {
+        let mono: f64 = cols[idx_mono].parse().unwrap();
+        match cols[idx_seg] {
             "pre" => {
                 pre_count += 1;
                 if first_pre_mono.is_none() {
@@ -732,24 +735,28 @@ fn auto_freeze_gpu_pass_backfills_exact_frame_seq_during_tail_without_misattribu
 
     let csv_name = val["capture"]["timeline_csv"].as_str().unwrap();
     let csv_text = fs::read_to_string(dir.freeze_dir().join(csv_name)).unwrap();
+    let mut csv_lines = csv_text.lines();
+    let header: Vec<&str> = csv_lines.next().unwrap().split(',').collect();
+    let idx_seg = header.iter().position(|&h| h == "segment").unwrap();
+    let idx_gpu = header.iter().position(|&h| h == "gpu_pass_ms").unwrap();
     let mut saw_pre_old = false;
     let mut saw_event = false;
     let mut saw_post = false;
-    for line in csv_text.lines().skip(1) {
+    for line in csv_lines {
         let cols: Vec<&str> = line.split(',').collect();
         let f: u64 = cols[0].parse().unwrap();
-        if cols[29] == "event" {
+        if cols[idx_seg] == "event" {
             saw_event = true;
             assert_eq!(f, seq_stall);
-            assert_eq!(cols[8], "14.750");
+            assert_eq!(cols[idx_gpu], "14.750");
         } else if f == seq_pre_old {
             saw_pre_old = true;
-            assert_eq!(cols[29], "pre");
-            assert_eq!(cols[8], "4.250");
+            assert_eq!(cols[idx_seg], "pre");
+            assert_eq!(cols[idx_gpu], "4.250");
         } else if f == seq_post {
             saw_post = true;
-            assert_eq!(cols[29], "post");
-            assert_eq!(cols[8], "2.100");
+            assert_eq!(cols[idx_seg], "post");
+            assert_eq!(cols[idx_gpu], "2.100");
         }
     }
     assert!(saw_pre_old, "CSV must contain pre row for seq_pre_old");

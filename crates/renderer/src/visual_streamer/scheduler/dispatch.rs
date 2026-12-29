@@ -2,22 +2,22 @@
 
 use std::sync::Arc;
 
-use mesher::{SurfaceGeometry, SurfaceScratch};
 use voxel::{ChunkCoord, LodCoord};
 use world::VoxelWorld;
 use worldgen::WorldgenScratch;
 
 use crate::{
     lighting::ChunkLightSummary,
-    mesh_cache::L0GeometryStamp,
+    mesh_cache::{CachedMesh, L0GeometryStamp},
+    mesh_pack::PackedTerrainMesh,
     visual_streamer::{
-        GEN_SCRATCH, MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH, MESH_SCRATCH, VisualEvent,
-        VisualStreamer, WorkerDone, build_l0_mesh,
+        GEN_SCRATCH, MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH, VisualEvent, VisualStreamer, WorkerDone,
+        build_l0_mesh,
         coarse_mesh::CoarseMeshJob,
         delivery_key::{DeliveredNode, DeliveryKey},
-        is_guaranteed_empty_l0, load_or_generate_chunk,
+        is_guaranteed_empty_l0, load_or_generate_chunk, pack_surface_with_tls,
         scheduling::{InFlightL0Mesh, InFlightLodMesh},
-        streamer_pool,
+        streamer_pool, with_surface_scratch,
     },
 };
 
@@ -62,7 +62,7 @@ impl VisualStreamer {
                 coord,
                 ticket,
                 key,
-                geometry,
+                mesh,
             } => {
                 if !self
                     .scheduling
@@ -79,11 +79,10 @@ impl VisualStreamer {
                 let need_visual = self.scheduling.lod_tree().contains_l0(coord);
                 if !need_visual {
                     if input_rev == current_rev {
-                        let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                         self.scheduling.cache_insert_l0(
                             coord,
                             L0GeometryStamp::new(input_rev),
-                            geom,
+                            mesh,
                         );
                     }
                     return;
@@ -94,11 +93,10 @@ impl VisualStreamer {
                     return;
                 }
 
-                let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
                 self.scheduling.cache_insert_l0(
                     coord,
                     L0GeometryStamp::new(current_rev),
-                    Arc::clone(&geom),
+                    mesh.clone(),
                 );
                 self.stage_node(
                     world,
@@ -106,14 +104,14 @@ impl VisualStreamer {
                     DeliveryKey::L0Full {
                         input_rev: current_rev,
                     },
-                    geom,
+                    mesh,
                 );
             }
             WorkerDone::LodMesh {
                 coord,
                 ticket,
                 key,
-                geometry,
+                mesh,
             } => {
                 if !self
                     .scheduling
@@ -134,8 +132,7 @@ impl VisualStreamer {
                     }
                     return;
                 }
-                let geom = geometry.unwrap_or_else(|| Arc::clone(&self.empty_geometry));
-                self.scheduling.cache_insert(coord, spec, Arc::clone(&geom));
+                self.scheduling.cache_insert(coord, spec, mesh.clone());
                 if !self.is_desired(coord) {
                     if !self.is_delivered(coord) {
                         self.residency.clear_coarse_refresh(coord);
@@ -151,7 +148,7 @@ impl VisualStreamer {
                     }
                     return;
                 }
-                self.stage_node(world, coord, key, geom);
+                self.stage_node(world, coord, key, mesh);
             }
         }
     }
@@ -170,9 +167,9 @@ impl VisualStreamer {
             unreachable!("enqueue_or_stage_cached_lod 仅用于粗节点");
         };
         if !self.residency.has_coarse_refresh(lod)
-            && let Some(geom) = self.scheduling.cache_get(lod, spec)
+            && let CachedMesh::Hit(mesh) = self.scheduling.cache_get(lod, spec)
         {
-            self.stage_node(world, lod, target, geom);
+            self.stage_node(world, lod, target, mesh);
         } else if !self.scheduling.has_in_flight_lod(lod) {
             self.enqueue_pending_lod(lod, focus_chunk, false);
         }
@@ -183,23 +180,20 @@ impl VisualStreamer {
         &mut self,
         lod: LodCoord,
         key: DeliveryKey,
-        geom: Arc<SurfaceGeometry>,
+        mesh: Option<Arc<PackedTerrainMesh>>,
         events: &mut Vec<VisualEvent>,
     ) {
         if self.is_desired(lod) {
             self.remove_stale_delivered(lod);
         }
-        self.upsert_delivered(lod, DeliveredNode::new(key, !geom.is_empty()));
+        self.upsert_delivered(lod, DeliveredNode::new(key, mesh.is_some()));
         if lod.level > 0
             && let Some(content_rev) = key.coarse_content_rev()
         {
             self.residency
                 .complete_coarse_refresh_if_matches(lod, content_rev);
         }
-        events.push(VisualEvent::MeshReady {
-            coord: lod,
-            geometry: geom,
-        });
+        events.push(VisualEvent::MeshReady { coord: lod, mesh });
         if lod.level > 0 {
             self.unload_stale_descendants_events(lod, events);
             self.on_lod_refresh_completed(lod);
@@ -299,13 +293,13 @@ impl VisualStreamer {
 
                 let input_rev = world.surface_input_rev(coord);
                 let mesh_key = DeliveryKey::L0Full { input_rev };
-                if let Some(geom) = self
+                if let CachedMesh::Hit(mesh) = self
                     .scheduling
                     .cache_get_l0(coord, L0GeometryStamp::new(input_rev))
                 {
                     self.cancel_l0_mesh(coord);
                     if !self.is_delivered_or_staged_matching(lod, mesh_key) {
-                        self.stage_node(world, lod, mesh_key, geom);
+                        self.stage_node(world, lod, mesh_key, mesh);
                     }
                     continue;
                 }
@@ -320,13 +314,12 @@ impl VisualStreamer {
                 if is_guaranteed_empty_l0(&slots) {
                     if short_circuited < MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH {
                         self.cancel_l0_mesh(coord);
-                        let empty = Arc::clone(&self.empty_geometry);
                         self.scheduling.cache_insert_l0(
                             coord,
                             L0GeometryStamp::new(input_rev),
-                            Arc::clone(&empty),
+                            None,
                         );
-                        self.stage_node(world, lod, mesh_key, empty);
+                        self.stage_node(world, lod, mesh_key, None);
                         short_circuited += 1;
                     }
                     continue;
@@ -344,19 +337,17 @@ impl VisualStreamer {
                     },
                 );
                 let tx = self.done_tx.clone();
-                let empty = Arc::clone(&self.empty_geometry);
                 streamer_pool().spawn(move || {
-                    let geometry = if is_guaranteed_empty_l0(&slots) {
+                    let mesh = if is_guaranteed_empty_l0(&slots) {
                         None
                     } else {
-                        let (_, geom) = build_l0_mesh(coord, &slots, &empty);
-                        if geom.is_empty() { None } else { Some(geom) }
+                        build_l0_mesh(coord, &slots).1
                     };
                     let _ = tx.send(WorkerDone::Mesh {
                         coord,
                         ticket,
                         key: mesh_key,
-                        geometry,
+                        mesh,
                     });
                 });
                 spawned_visual_l0 += 1;
@@ -409,7 +400,7 @@ impl VisualStreamer {
                 && !world.lod_overlay().has_dirty_in_node(coord)
                 && !self.classify_lod_node_cached(coord).may_have_surface()
             {
-                self.stage_node(world, coord, target, Arc::clone(&self.empty_geometry));
+                self.stage_node(world, coord, target, None);
                 continue;
             }
             let ticket = self.scheduling.alloc_ticket();
@@ -438,34 +429,31 @@ impl VisualStreamer {
             );
             let tx = self.done_tx.clone();
             streamer_pool().spawn(move || {
-                let geometry = GEN_SCRATCH.with(|gen_cell| {
-                    MESH_SCRATCH.with(|mesh_cell| {
-                        let mut out = SurfaceGeometry::default();
-                        let build = |gs: &mut WorldgenScratch, ms: &mut SurfaceScratch| {
+                let mesh = GEN_SCRATCH.with(|gen_cell| {
+                    with_surface_scratch(|ms, out| {
+                        if let Ok(mut gs) = gen_cell.try_borrow_mut() {
                             CoarseMeshJob::run_or_procedural(
-                                coarse_job, &generator, coord, gs, ms, spec, &mut out,
+                                coarse_job, &generator, coord, &mut gs, ms, spec, out,
                             );
-                        };
-                        match (gen_cell.try_borrow_mut(), mesh_cell.try_borrow_mut()) {
-                            (Ok(mut gs), Ok(mut ms)) => build(&mut gs, &mut ms),
-                            _ => build(
+                        } else {
+                            CoarseMeshJob::run_or_procedural(
+                                coarse_job,
+                                &generator,
+                                coord,
                                 &mut WorldgenScratch::default(),
-                                &mut SurfaceScratch::default(),
-                            ),
+                                ms,
+                                spec,
+                                out,
+                            );
                         }
-                        out
+                        pack_surface_with_tls(out)
                     })
                 });
-                let payload = if geometry.is_empty() {
-                    None
-                } else {
-                    Some(Arc::new(geometry))
-                };
                 let _ = tx.send(WorkerDone::LodMesh {
                     coord,
                     ticket,
                     key: target,
-                    geometry: payload,
+                    mesh,
                 });
             });
         }

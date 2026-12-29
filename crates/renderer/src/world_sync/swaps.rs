@@ -2,33 +2,48 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use mesher::SurfaceGeometry;
 use voxel::{LodCoord, MAX_LOD_LEVEL};
 
 use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
+use crate::mesh_pack::PackedTerrainMesh;
 use crate::visual_streamer::VisualSwapBatch;
 
 use super::WorldSyncState;
 use super::gpu_cache::{GpuMeshLru, PendingInstallItem};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SwapInstallSlot {
-    /// 等待异步打包或即时编辑同步打包。
-    Packing,
-    /// 已在 `pending_install` 就绪（异步/同步打包完成或 GPU LRU 零打包恢复）。
-    Ready,
-    /// 空几何（提交换挡时仅清理该坐标可能存在的旧实体）。
-    Empty,
-}
-
 #[derive(Default)]
 pub(super) struct PendingSwapBatch {
-    pub(super) installs: HashMap<LodCoord, SwapInstallSlot>,
+    pub(super) installs: HashMap<LodCoord, Option<PendingInstallItem>>,
     pub(super) unloads: HashSet<LodCoord>,
-    pub(super) remaining_packs: usize,
 }
 
 impl WorldSyncState {
+    fn set_merged_swap_install(
+        &mut self,
+        merged: &mut PendingSwapBatch,
+        coord: LodCoord,
+        slot: Option<PendingInstallItem>,
+        arena: Option<&SharedTerrainArena>,
+    ) {
+        if let Some(ref item) = slot {
+            self.on_insert_pending_item(item);
+        }
+        if let Some(Some(prev)) = merged.installs.insert(coord, slot) {
+            self.retire_displaced_pending_item(prev, arena);
+        }
+    }
+
+    fn remove_merged_swap_install(
+        &mut self,
+        merged: &mut PendingSwapBatch,
+        coord: LodCoord,
+        arena: Option<&SharedTerrainArena>,
+    ) {
+        if let Some(Some(prev)) = merged.installs.remove(&coord) {
+            self.retire_displaced_pending_item(prev, arena);
+        }
+    }
+
     pub(super) fn apply_swap_batch(
         &mut self,
         batch: VisualSwapBatch,
@@ -43,33 +58,27 @@ impl WorldSyncState {
         }
         let mut merged = self.take_overlapping_swaps(&batch.install, &batch.unload);
 
-        for (coord, geometry) in batch.install {
+        for (coord, mesh) in batch.install {
             let was_unloading = merged.unloads.remove(&coord);
             if was_unloading
-                && !geometry.is_empty()
+                && let Some(ref packed) = mesh
                 && self.installed.get(&coord).is_some_and(|inst| {
-                    inst.source_geom
+                    inst.source_mesh
                         .upgrade()
-                        .is_some_and(|arc| Arc::ptr_eq(&arc, &geometry))
+                        .is_some_and(|arc| Arc::ptr_eq(&arc, packed))
                 })
             {
-                // 目标坐标仍是屏幕上同一份 Arc<SurfaceGeometry>（如快速折返），直接保留在屏零重打包。
+                // 目标坐标仍是屏幕上同一份 Arc<PackedTerrainMesh>（如快速折返），直接保留在屏零重传。
+                self.remove_merged_swap_install(&mut merged, coord, arena);
+                self.cancel_pending_install(coord, arena);
                 continue;
             }
-            if let Some(SwapInstallSlot::Packing) = merged.installs.remove(&coord) {
-                merged.remaining_packs -= 1;
-            }
-            self.cancel_pending_pack(coord, arena);
+            self.cancel_pending_install(coord, arena);
 
-            if geometry.is_empty() {
-                self.evict_gpu_lru_to_despawn(coord, arena);
-                merged.installs.insert(coord, SwapInstallSlot::Empty);
-            } else {
+            if let Some(packed) = mesh {
                 let mut evicted = Vec::new();
                 let lru_t0 = profiling.then(Instant::now);
-                let hit = self
-                    .gpu_lru
-                    .try_take_matching(coord, &geometry, &mut evicted);
+                let hit = self.gpu_lru.try_take_matching(coord, &packed, &mut evicted);
                 if let Some(t0) = lru_t0 {
                     self.frame_profile_accum.gpu_lru_ops_ns = self
                         .frame_profile_accum
@@ -83,14 +92,14 @@ impl WorldSyncState {
                 for (_, old) in evicted {
                     self.free_retired_chunk(arena, old);
                 }
-                if let Some(chunk) = hit {
-                    self.insert_pending_install(coord, PendingInstallItem::Restored(chunk), arena);
-                    merged.installs.insert(coord, SwapInstallSlot::Ready);
-                } else {
-                    self.insert_pending_pack(coord, geometry);
-                    merged.installs.insert(coord, SwapInstallSlot::Packing);
-                    merged.remaining_packs += 1;
-                }
+                let item = match hit {
+                    Some(chunk) => PendingInstallItem::Restored(chunk),
+                    None => PendingInstallItem::Fresh(packed),
+                };
+                self.set_merged_swap_install(&mut merged, coord, Some(item), arena);
+            } else {
+                self.evict_gpu_lru_to_despawn(coord, arena);
+                self.set_merged_swap_install(&mut merged, coord, None, arena);
             }
         }
 
@@ -102,12 +111,8 @@ impl WorldSyncState {
                     .logical_unloads_req
                     .saturating_add(1);
             }
-            if let Some(prev_slot) = merged.installs.remove(&coord)
-                && matches!(prev_slot, SwapInstallSlot::Packing)
-            {
-                merged.remaining_packs -= 1;
-            }
-            self.cancel_pending_pack(coord, arena);
+            self.remove_merged_swap_install(&mut merged, coord, arena);
+            self.cancel_pending_install(coord, arena);
             if self.installed.contains_key(&coord) {
                 if profiling {
                     self.frame_profile_accum.logical_unloads_installed = self
@@ -205,33 +210,16 @@ impl WorldSyncState {
         }
     }
 
-    pub(super) fn find_overlapping_ancestor_swap(&self, coord: LodCoord) -> Option<u64> {
-        if self.pending_swaps.is_empty() {
-            return None;
-        }
-        let mut cur = coord;
-        loop {
-            if let Some(&id) = self.coord_to_swap.get(&cur) {
-                return Some(id);
-            }
-            if cur.level >= MAX_LOD_LEVEL {
-                break;
-            }
-            cur = cur.parent();
-        }
-        None
-    }
-
     pub(super) fn take_overlapping_swaps(
         &mut self,
-        install: &[(LodCoord, Arc<SurfaceGeometry>)],
+        install: &[(LodCoord, Option<Arc<PackedTerrainMesh>>)],
         unload: &[LodCoord],
     ) -> PendingSwapBatch {
         let profiling = self.detailed_profiling;
         let mut touched_ids = Vec::new();
         let mut scans = 0_u32;
-        for &(coord, _) in install {
-            let s = self.collect_overlapping_swap_ids(coord, &mut touched_ids);
+        for (coord, _) in install {
+            let s = self.collect_overlapping_swap_ids(*coord, &mut touched_ids);
             if profiling {
                 scans = scans.saturating_add(s);
             }
@@ -259,7 +247,6 @@ impl WorldSyncState {
                 }
                 merged.installs.extend(old.installs);
                 merged.unloads.extend(old.unloads);
-                merged.remaining_packs += old.remaining_packs;
             }
         }
         merged
@@ -267,6 +254,7 @@ impl WorldSyncState {
 
     pub(super) fn take_swap_batch(&mut self, swap_id: u64) -> Option<PendingSwapBatch> {
         let batch = self.pending_swaps.remove(&swap_id)?;
+        self.pending_swap_installs -= batch.installs.len();
         self.pending_swap_unloads -= batch.unloads.len();
         for &c in batch.installs.keys() {
             self.coord_to_swap.remove(&c);
@@ -286,6 +274,7 @@ impl WorldSyncState {
         for &u in &batch.unloads {
             self.coord_to_swap.insert(u, id);
         }
+        self.pending_swap_installs += batch.installs.len();
         self.pending_swap_unloads += batch.unloads.len();
         self.pending_swaps.insert(id, batch);
         id
@@ -319,18 +308,13 @@ impl WorldSyncState {
         let mut installed_count = 0_usize;
         let mut installed_bytes = 0_usize;
         for (coord, slot) in batch.installs {
-            match slot {
-                SwapInstallSlot::Ready => {
-                    if let Some(pending) = self.remove_pending_install(coord) {
-                        installed_bytes += pending.upload_bytes();
-                        self.install_pending_item(arena, coord, pending);
-                        installed_count += 1;
-                    }
-                }
-                SwapInstallSlot::Empty => {
-                    self.retire_live_immediately(arena, coord);
-                }
-                SwapInstallSlot::Packing => {}
+            if let Some(pending) = slot {
+                self.take_pending_item_restored_count(&pending);
+                installed_bytes += pending.upload_bytes();
+                self.install_pending_item(arena, coord, pending);
+                installed_count += 1;
+            } else {
+                self.retire_live_immediately(arena, coord);
             }
         }
         for u in batch.unloads {

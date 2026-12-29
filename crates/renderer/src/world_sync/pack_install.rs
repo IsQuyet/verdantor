@@ -1,102 +1,58 @@
-use std::cell::RefCell;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Instant;
 
 use bevy::prelude::*;
-use bevy::tasks::AsyncComputeTaskPool;
-use mesher::SurfaceGeometry;
 use voxel::{ChunkCoord, LodCoord, MAX_LOD_LEVEL};
 use world::VoxelWorld;
 
 use crate::arena::{SharedTerrainArena, TerrainSlotGpu};
 use crate::light_volume::LightVolumeState;
 use crate::lighting::LightChunkUpdate;
-use crate::mesh_pack::{MeshPackScratch, PackedTerrainMesh, pack_terrain_mesh};
-use crate::visual_streamer::{VisualEvent, VisualStreamer};
+use crate::mesh_pack::PackedTerrainMesh;
+use crate::visual_streamer::VisualStreamer;
 
 use super::WorldSyncState;
 use super::gpu_cache::{GpuMeshLru, InstalledChunk, PendingInstallItem, lod_dist_sq};
-use super::swaps::SwapInstallSlot;
 
 const INTERACTIVE_INSTALL_COUNT_BUDGET: usize = 3;
 const INTERACTIVE_INSTALL_BYTES_BUDGET: usize = 480 * 1024;
 const INTERACTIVE_FRAME_BUDGET_MS: f64 = 1.2;
 const COLD_LOAD_INSTALL_BATCH: usize = 128;
 
-thread_local! {
-    static PACK_SCRATCH: RefCell<MeshPackScratch> = RefCell::new(MeshPackScratch::default());
-}
-
-pub(super) struct PackDone {
-    pub(super) coord: LodCoord,
-    pub(super) ticket: u64,
-    pub(super) packed: Option<PackedTerrainMesh>,
-    pub(super) source_geom: Weak<SurfaceGeometry>,
-}
-
-#[inline]
-pub(super) fn pack_with_tls(geometry: &SurfaceGeometry) -> Option<PackedTerrainMesh> {
-    PACK_SCRATCH.with(|cell| {
-        if let Ok(mut scratch) = cell.try_borrow_mut() {
-            pack_terrain_mesh(geometry, &mut scratch)
-        } else {
-            let mut fallback = MeshPackScratch::default();
-            pack_terrain_mesh(geometry, &mut fallback)
-        }
-    })
-}
-
 impl WorldSyncState {
-    pub(super) fn apply_pack_done(&mut self, done: PackDone, arena: Option<&SharedTerrainArena>) {
-        if self.in_flight_pack.get(&done.coord) != Some(&done.ticket) {
-            return;
-        }
-        self.remove_in_flight_pack(done.coord);
-        if let Some(&swap_id) = self.coord_to_swap.get(&done.coord)
-            && let Some(batch) = self.pending_swaps.get_mut(&swap_id)
-            && let Some(slot) = batch.installs.get_mut(&done.coord)
-        {
-            if matches!(*slot, SwapInstallSlot::Packing) {
-                batch.remaining_packs -= 1;
-            }
-            if let Some(packed) = done.packed {
-                *slot = SwapInstallSlot::Ready;
-                self.insert_pending_install(
-                    done.coord,
-                    PendingInstallItem::Fresh {
-                        packed: Box::new(packed),
-                        source_geom: done.source_geom,
-                    },
-                    arena,
-                );
-            } else {
-                *slot = SwapInstallSlot::Empty;
-            }
-            return;
-        }
-        if let Some(packed) = done.packed {
-            self.insert_pending_install(
-                done.coord,
-                PendingInstallItem::Fresh {
-                    packed: Box::new(packed),
-                    source_geom: done.source_geom,
-                },
-                arena,
-            );
-        } else {
-            self.retire_live_chunk(done.coord, arena);
+    #[inline]
+    pub(super) fn on_insert_pending_item(&mut self, item: &PendingInstallItem) {
+        if matches!(item, PendingInstallItem::Restored(_)) {
+            self.pending_restored_count += 1;
         }
     }
 
-    pub(super) fn cancel_pending_pack(
+    #[inline]
+    pub(super) fn take_pending_item_restored_count(&mut self, item: &PendingInstallItem) {
+        if matches!(item, PendingInstallItem::Restored(_)) {
+            self.pending_restored_count -= 1;
+        }
+    }
+
+    #[inline]
+    pub(super) fn retire_displaced_pending_item(
+        &mut self,
+        item: PendingInstallItem,
+        arena: Option<&SharedTerrainArena>,
+    ) {
+        if let PendingInstallItem::Restored(chunk) = item {
+            self.pending_restored_count -= 1;
+            self.free_retired_chunk(arena, chunk);
+        }
+    }
+
+    pub(super) fn cancel_pending_install(
         &mut self,
         coord: LodCoord,
         arena: Option<&SharedTerrainArena>,
     ) {
-        self.remove_pending_pack(coord);
-        self.remove_in_flight_pack(coord);
-        if let Some(PendingInstallItem::Restored(chunk)) = self.remove_pending_install(coord) {
-            self.free_retired_chunk(arena, chunk);
+        if let Some(prev) = self.pending_install.remove(&coord) {
+            self.retire_displaced_pending_item(prev, arena);
         }
     }
 
@@ -217,16 +173,13 @@ impl WorldSyncState {
 
         let profiling = self.detailed_profiling;
 
-        // 1. 优先按距焦点由近到远提交打包全部就绪的权威原子换挡批次（单帧整批安装并退役旧网格）。
+        // 1. 优先按距焦点由近到远提交全量就绪的权威原子换挡批次（单帧整批安装并退役旧网格）。
         if !self.pending_swaps.is_empty() {
             let swap_t0 = profiling.then(Instant::now);
             let mut ready_swaps: Vec<(bool, i128, u64)> = self
                 .pending_swaps
                 .iter()
-                .filter_map(|(&id, batch)| {
-                    if batch.remaining_packs != 0 {
-                        return None;
-                    }
+                .map(|(&id, batch)| {
                     let min_dist = batch
                         .installs
                         .keys()
@@ -235,7 +188,7 @@ impl WorldSyncState {
                         .unwrap_or(0);
                     let is_coarsen = batch.installs.keys().any(|c| c.level > 0)
                         && batch.unloads.iter().any(|u| u.level == 0);
-                    Some((!is_coarsen, min_dist, id))
+                    (!is_coarsen, min_dist, id)
                 })
                 .collect();
             ready_swaps.sort_unstable();
@@ -271,9 +224,11 @@ impl WorldSyncState {
             let mut candidates = std::mem::take(&mut self.candidates);
             candidates.clear();
             for &coord in self.pending_install.keys() {
-                if !self.coord_to_swap.contains_key(&coord) {
-                    candidates.push((lod_dist_sq(focus, coord), coord));
-                }
+                debug_assert!(
+                    !self.coord_to_swap.contains_key(&coord),
+                    "pending_install 仅存放独立非换挡条目: {coord:?}"
+                );
+                candidates.push((lod_dist_sq(focus, coord), coord));
             }
             candidates.sort_unstable();
 
@@ -319,11 +274,8 @@ impl WorldSyncState {
         pending: PendingInstallItem,
     ) {
         match pending {
-            PendingInstallItem::Fresh {
-                packed,
-                source_geom,
-            } => {
-                self.install_single_mesh(arena, coord, *packed, source_geom);
+            PendingInstallItem::Fresh(packed) => {
+                self.install_single_mesh(arena, coord, packed);
             }
             PendingInstallItem::Restored(mut chunk) => {
                 if let Some(prev) = self.installed.remove(&coord) {
@@ -358,13 +310,13 @@ impl WorldSyncState {
         &mut self,
         arena: &SharedTerrainArena,
         coord: LodCoord,
-        packed: PackedTerrainMesh,
-        source_geom: Weak<SurfaceGeometry>,
+        packed: Arc<PackedTerrainMesh>,
     ) {
         if let Some(prev) = self.installed.remove(&coord) {
             self.retire_installed_immediately(arena, coord, prev);
         }
 
+        let source_mesh = Arc::downgrade(&packed);
         let level = coord.level;
         let l0_coord = ChunkCoord::new(
             coord.coord.x << level,
@@ -375,8 +327,8 @@ impl WorldSyncState {
         let spawn_t0 = self.detailed_profiling.then(Instant::now);
         let (slot_id, alloc, slot_gpu) = arena.with_bridge(|b| {
             b.upload_chunk(
-                packed.vertex_bytes,
-                packed.index_bytes,
+                packed.vertex_bytes.clone(),
+                packed.index_bytes.clone(),
                 packed.vertex_count,
                 packed.index_count,
                 packed.index_is_u32,
@@ -410,7 +362,7 @@ impl WorldSyncState {
                 alloc,
                 slot_gpu,
                 enclosed_underground: packed.enclosed_underground,
-                source_geom,
+                source_mesh,
                 input_vertices: packed.stats.input_vertices,
                 output_vertices: packed.stats.output_vertices,
                 triangles: packed.stats.triangle_count,
@@ -434,12 +386,12 @@ impl WorldSyncState {
         self.installed_by_level[level as usize] += 1;
     }
 
-    /// 当帧同步提交编辑产生的光照切片、统一消费本次 `poll()` 的全部流式事件并加急同步打包脏 L0 网格。
+    /// 当帧同步提交编辑产生的光照切片、统一消费本次 `poll()` 的全部流式事件并加急提交脏 L0 网格。
     ///
     /// - 先同步应用 `updated_lights`，再通过 `streamer.poll()` 经与常规流式完全一致的 `apply_stream_event`
     ///   消费全部网格与光照事件（含 `LightUpdated` / `LightUnloaded`），最后一次性刷入 GPU 光照上传队列；
-    /// - 仅对本轮 `poll()` 中落入 `dirty_chunks` 的 L0 网格执行当帧同步打包与原位/换挡提交，
-    ///   不把远处常规流式 L0 拖入同步打包，且保留对在途 `pending_swaps` 的保守原子等待。
+    /// - 对落入 `dirty_chunks` 且已进入独立 `pending_install` 或所属 `pending_swaps` 批次的 L0 网格，
+    ///   当帧绕过数量预算立即安装或整批原子提交，同时保留未就绪兄弟块由 `VisualStreamer` 暂存的保守原子契约。
     pub fn apply_edit_immediately(
         &mut self,
         world: &VoxelWorld,
@@ -458,34 +410,7 @@ impl WorldSyncState {
         streamer.poll(world, &mut events);
         self.last_stats = streamer.stats();
         self.streamer_idle = streamer.is_idle();
-        let mut poll_dirty_geoms: std::collections::HashMap<LodCoord, Arc<SurfaceGeometry>> =
-            std::collections::HashMap::new();
         for ev in events.drain(..) {
-            if !dirty_chunks.is_empty() {
-                match &ev {
-                    VisualEvent::MeshReady { coord, geometry }
-                        if coord.level == 0 && dirty_chunks.contains(&coord.coord) =>
-                    {
-                        poll_dirty_geoms.insert(*coord, Arc::clone(geometry));
-                    }
-                    VisualEvent::MeshSwap(batch) => {
-                        for (coord, geometry) in &batch.install {
-                            if coord.level == 0 && dirty_chunks.contains(&coord.coord) {
-                                poll_dirty_geoms.insert(*coord, Arc::clone(geometry));
-                            }
-                        }
-                        for coord in &batch.unload {
-                            if coord.level == 0 {
-                                poll_dirty_geoms.remove(coord);
-                            }
-                        }
-                    }
-                    VisualEvent::MeshUnloaded(coord) if coord.level == 0 => {
-                        poll_dirty_geoms.remove(coord);
-                    }
-                    _ => {}
-                }
-            }
             self.apply_stream_event(ev, Some(arena), light_volume.as_deref_mut());
         }
         if let Some(lv) = light_volume {
@@ -493,89 +418,24 @@ impl WorldSyncState {
         }
         self.events = events;
 
-        let mut pack_targets: Vec<(LodCoord, &Arc<SurfaceGeometry>)> =
-            Vec::with_capacity(poll_dirty_geoms.len());
         let mut touched_swaps = Vec::new();
-        for (&coord, geometry) in &poll_dirty_geoms {
-            self.cancel_pending_pack(coord, Some(arena));
-            self.evict_gpu_lru_to_despawn(coord, Some(arena));
-            if let Some(swap_id) = self.find_overlapping_ancestor_swap(coord) {
+        for &c in dirty_chunks {
+            let coord = LodCoord::l0(c);
+            if let Some(&swap_id) = self.coord_to_swap.get(&coord) {
                 if !touched_swaps.contains(&swap_id) {
                     touched_swaps.push(swap_id);
-                }
-                self.coord_to_swap.insert(coord, swap_id);
-                if let Some(batch) = self.pending_swaps.get_mut(&swap_id) {
-                    if let Some(SwapInstallSlot::Packing) = batch.installs.get(&coord) {
-                        batch.remaining_packs -= 1;
-                    }
-                    if batch.unloads.remove(&coord) {
-                        self.pending_swap_unloads -= 1;
-                    }
-                    if geometry.is_empty() {
-                        batch.installs.insert(coord, SwapInstallSlot::Empty);
-                    } else {
-                        pack_targets.push((coord, geometry));
-                    }
                 }
                 continue;
             }
             if self.has_installed_ancestor(coord) {
                 continue;
             }
-            if geometry.is_empty() {
-                self.retire_live_immediately(arena, coord);
-            } else {
-                pack_targets.push((coord, geometry));
+            if let Some(pending) = self.remove_pending_install(coord) {
+                self.install_pending_item(arena, coord, pending);
             }
         }
-        let packed_results: Vec<(LodCoord, Option<PackedTerrainMesh>, Weak<SurfaceGeometry>)> =
-            if pack_targets.len() <= 1 {
-                pack_targets
-                    .into_iter()
-                    .map(|(coord, geom)| (coord, pack_with_tls(geom), Arc::downgrade(geom)))
-                    .collect()
-            } else {
-                AsyncComputeTaskPool::get().scope(|s| {
-                    for (coord, geom) in pack_targets {
-                        let weak = Arc::downgrade(geom);
-                        s.spawn(async move { (coord, pack_with_tls(geom), weak) });
-                    }
-                })
-            };
-        for (coord, packed, source_geom) in packed_results {
-            if let Some(&swap_id) = self.coord_to_swap.get(&coord) {
-                if let Some(batch) = self.pending_swaps.get_mut(&swap_id) {
-                    if let Some(packed_mesh) = packed {
-                        batch.installs.insert(coord, SwapInstallSlot::Ready);
-                        self.insert_pending_install(
-                            coord,
-                            PendingInstallItem::Fresh {
-                                packed: Box::new(packed_mesh),
-                                source_geom,
-                            },
-                            Some(arena),
-                        );
-                    } else {
-                        batch.installs.insert(coord, SwapInstallSlot::Empty);
-                    }
-                }
-                continue;
-            }
-            if let Some(packed_mesh) = packed {
-                self.replace_or_install_immediate(arena, coord, packed_mesh, source_geom);
-            } else {
-                self.retire_live_immediately(arena, coord);
-            }
-        }
-        // 若即时编辑令所属权威换挡批次全部打包就绪，当帧整批原子提交并退役旧网格（零重叠、零空洞）。
         for swap_id in touched_swaps {
-            if self
-                .pending_swaps
-                .get(&swap_id)
-                .is_some_and(|b| b.remaining_packs == 0)
-            {
-                let _ = self.commit_swap_batch(swap_id, arena);
-            }
+            let _ = self.commit_swap_batch(swap_id, arena);
         }
     }
 
@@ -583,56 +443,6 @@ impl WorldSyncState {
         if let Some(prev) = self.installed.remove(&coord) {
             self.retire_installed_immediately(arena, coord, prev);
         }
-    }
-
-    fn replace_or_install_immediate(
-        &mut self,
-        arena: &SharedTerrainArena,
-        coord: LodCoord,
-        packed: PackedTerrainMesh,
-        source_geom: Weak<SurfaceGeometry>,
-    ) {
-        if let Some(mut prev) = self.installed.remove(&coord) {
-            self.subtract_installed_stats(coord, &prev);
-            let level = coord.level;
-            let l0_coord = ChunkCoord::new(
-                coord.coord.x << level,
-                coord.coord.y << level,
-                coord.coord.z << level,
-            );
-            let casts_shadow = self.resolve_chunk_casts_shadow(coord, packed.enclosed_underground);
-            let (new_slot_id, new_alloc, new_slot_gpu) = arena.with_bridge(|b| {
-                b.free_chunk(prev.slot_id, prev.alloc);
-                b.upload_chunk(
-                    packed.vertex_bytes,
-                    packed.index_bytes,
-                    packed.vertex_count,
-                    packed.index_count,
-                    packed.index_is_u32,
-                    l0_coord,
-                    Vec3::from(packed.aabb.min()),
-                    Vec3::from(packed.aabb.max()),
-                    level,
-                    casts_shadow,
-                )
-            });
-            self.add_installed_stats(coord.level, &packed.stats);
-            self.resident_gpu_bytes =
-                self.resident_gpu_bytes - prev.gpu_bytes + packed.stats.gpu_bytes;
-            prev.slot_id = new_slot_id;
-            prev.alloc = new_alloc;
-            prev.slot_gpu = new_slot_gpu;
-            prev.enclosed_underground = packed.enclosed_underground;
-            prev.source_geom = source_geom;
-            prev.input_vertices = packed.stats.input_vertices;
-            prev.output_vertices = packed.stats.output_vertices;
-            prev.triangles = packed.stats.triangle_count;
-            prev.gpu_bytes = packed.stats.gpu_bytes;
-            prev.casts_shadow = casts_shadow;
-            self.installed.insert(coord, prev);
-            return;
-        }
-        self.install_single_mesh(arena, coord, packed, source_geom);
     }
 
     fn has_installed_ancestor(&self, lod: LodCoord) -> bool {
@@ -685,55 +495,34 @@ impl WorldSyncState {
         self.free_retired_chunk(Some(arena), prev);
     }
 
-    pub(super) fn insert_pending_pack(&mut self, coord: LodCoord, geometry: Arc<SurfaceGeometry>) {
-        self.pending_pack.insert(coord, geometry);
-    }
-
-    pub(super) fn remove_pending_pack(&mut self, coord: LodCoord) -> Option<Arc<SurfaceGeometry>> {
-        self.pending_pack.remove(&coord)
-    }
-
-    pub(super) fn insert_in_flight_pack(&mut self, coord: LodCoord, ticket: u64) {
-        self.in_flight_pack.insert(coord, ticket);
-    }
-
-    pub(super) fn remove_in_flight_pack(&mut self, coord: LodCoord) -> Option<u64> {
-        self.in_flight_pack.remove(&coord)
-    }
-
     pub(super) fn insert_pending_install(
         &mut self,
         coord: LodCoord,
         item: PendingInstallItem,
         arena: Option<&SharedTerrainArena>,
     ) {
-        if matches!(item, PendingInstallItem::Restored(_)) {
-            self.pending_restored_count += 1;
-        }
-        if let Some(PendingInstallItem::Restored(chunk)) = self.pending_install.insert(coord, item)
-        {
-            self.pending_restored_count -= 1;
-            self.free_retired_chunk(arena, chunk);
+        self.on_insert_pending_item(&item);
+        if let Some(prev) = self.pending_install.insert(coord, item) {
+            self.retire_displaced_pending_item(prev, arena);
         }
     }
 
     pub(super) fn remove_pending_install(&mut self, coord: LodCoord) -> Option<PendingInstallItem> {
         let item = self.pending_install.remove(&coord)?;
-        if matches!(item, PendingInstallItem::Restored(_)) {
-            self.pending_restored_count -= 1;
-        }
+        self.take_pending_item_restored_count(&item);
         Some(item)
     }
 
     #[cfg(test)]
     pub(crate) fn install_meshes_for_test(
         &mut self,
-        ready: &[(LodCoord, Arc<SurfaceGeometry>)],
+        ready: &[(LodCoord, Arc<mesher::SurfaceGeometry>)],
         arena: &SharedTerrainArena,
     ) {
+        let mut scratch = crate::mesh_pack::MeshPackScratch::default();
         for (coord, geom) in ready {
-            if let Some(packed) = pack_with_tls(geom) {
-                self.replace_or_install_immediate(arena, *coord, packed, Arc::downgrade(geom));
+            if let Some(packed) = crate::mesh_pack::pack_terrain_mesh(geom, &mut scratch) {
+                self.install_single_mesh(arena, *coord, Arc::new(packed));
             } else {
                 self.retire_live_immediately(arena, *coord);
             }
