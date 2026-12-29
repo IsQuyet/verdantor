@@ -4,9 +4,9 @@
 
 | 有效视距 | 原生 2K 稳态 (`Borderless`) | 主 / 阴影批次 | 几何显存 / 体素内存 | 工作区体量 |
 | --- | --- | --- | --- | --- |
-| **`2,048 m`** (`L0–L4`，360° 真实视口 SSE) | **`76.3 FPS`** *(P50 `13.11 ms` · GPU `12.19 ms`)* | **`10` / `20`** 间接提交 | **`2,826 MiB` / `377.6 MiB`** | **9 库 + `apps/client` + `benchmarks/`** |
+| **`2,048 m`** (`L0–L4`，360° 真实视口 SSE) | **`183.5 FPS`** *(P50 `5.45 ms` · P99 `6.76 ms` · GPU `4.70 ms`)* | **`6` / `12`** 间接提交 | **`305.9 MiB` / `56.3 MiB`** (`0.179 B/v`) | **9 库 + `apps/client` + `benchmarks/`** |
 
-> 以上为 **`33e795d3`**（九库架构重整 + 对角合桶 + Tipsify/粗层锁边界 QEM + 3D 误差 LOD + 两阶段 POT Hi-Z 2-bit 异步反馈）在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m`（1.96 亿驻留三角形）下的真机实测；历史里程碑（`v0 → M8 封版 → 架构重整 → 性能优化`）完整对比见 [LEDGER.md](LEDGER.md)。
+> 以上为 **`dde4301e`**（九库架构重整 + 表面驱动惰性体积生成 + 对角合桶 + Tipsify/粗层锁边界 QEM + 3D 误差 LOD + 两阶段 POT Hi-Z 2-bit 异步反馈）在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m`（1,916 万驻留三角形，`valid=true accept=true`）下的真机实测；历史里程碑（`v0 → M8 封版 → 架构重整 → 性能优化 → 惰性体积`）完整对比见 [LEDGER.md](LEDGER.md)。
 
 ---
 
