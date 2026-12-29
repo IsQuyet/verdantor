@@ -71,11 +71,17 @@ fn cargo_manifest_pack_candidates(env: &CorePackEnv) -> Vec<PathBuf> {
             &mut candidates,
             manifest_dir.join(PACKS_SUBDIR).join(CORE_PACK_SUBDIR),
         );
-        if let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) {
+        if let Some(repo_root) = manifest_dir.parent() {
             push_unique(
                 &mut candidates,
                 repo_root.join(PACKS_SUBDIR).join(CORE_PACK_SUBDIR),
             );
+            if let Some(outer_root) = repo_root.parent() {
+                push_unique(
+                    &mut candidates,
+                    outer_root.join(PACKS_SUBDIR).join(CORE_PACK_SUBDIR),
+                );
+            }
         }
     }
     candidates
@@ -369,9 +375,9 @@ ao_map = "textures/rock_ao.png"
         assert!(warning.is_none());
         assert_eq!(reg.pack_dir(), Some(mac_pack.as_path()));
 
-        // 3. 开发期 Cargo 运行时环境：CARGO_MANIFEST_DIR 定位 <manifest>/packs/core 与 <manifest>/../../packs/core。
+        // 3. 开发期 Cargo 运行时环境：CARGO_MANIFEST_DIR 定位 <manifest>/packs/core、../packs/core 与 ../../packs/core。
         let repo = temp.0.join("repo");
-        let crate_dir = repo.join("crates").join("bench");
+        let crate_dir = repo.join("apps").join("client");
         fs::create_dir_all(&crate_dir).unwrap();
         let repo_pack = repo.join("packs").join("core");
         write_minimal_textured_pack(&repo_pack);
@@ -390,6 +396,23 @@ ao_map = "textures/rock_ao.png"
         );
         assert!(warning.is_none());
         assert_eq!(reg.pack_dir(), Some(repo_pack.as_path()));
+
+        // 一层深度子包（如 benchmarks/）应通过 <manifest>/../packs/core 定位工作区核心包。
+        let bench_dir = repo.join("benchmarks");
+        fs::create_dir_all(&bench_dir).unwrap();
+        let bench_env = CorePackEnv {
+            cargo_manifest_dir: Some(bench_dir.as_os_str().to_os_string()),
+            xdg_data_dirs: None,
+        };
+        let (reg_bench, warning) = load_base_content_from(
+            None,
+            OsPlatform::Windows,
+            Err("unused when CARGO_MANIFEST_DIR hits"),
+            &bench_env,
+        )
+        .expect("one-level manifest dir must locate workspace packs/core");
+        assert!(warning.is_none());
+        assert_eq!(reg_bench.pack_dir(), Some(repo_pack.as_path()));
 
         // <manifest>/packs/core 优先于 <manifest>/../../packs/core。
         let local_pack = crate_dir.join("packs").join("core");

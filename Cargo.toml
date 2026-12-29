@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/voxel", "crates/mesher", "crates/worldgen", "crates/physics", "crates/content", "crates/storage", "crates/world", "crates/simulation", "crates/renderer", "crates/client", "crates/bench"]
+members = ["crates/voxel", "crates/mesher", "crates/worldgen", "crates/physics", "crates/content", "crates/storage", "crates/world", "crates/simulation", "crates/renderer", "apps/client", "benchmarks"]
 
 [workspace.package]
 version = "0.1.0"
