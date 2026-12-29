@@ -2,23 +2,23 @@
 
 **Verdantor** 是一款用 **Rust + Bevy 0.20** 构建的高性能体素沙盒引擎，聚焦在同一 **`0.5m` 实时可编辑世界**中统一融合**平滑自然地形、人工硬方块与（演进中的）体素流体**。
 
-| 有效视距 | 原生 2K 稳态 (`Borderless`) | 实时编辑端到端 (`P50`) | 主 / 阴影批次 | 体素驻留内存 | 工作区体量 |
-| --- | --- | --- | --- | --- | --- |
-| **`2,048 m`** (`L0–L4`) | **`178.4 FPS`** *(P50 `5.61 ms` · P99 `7.13 ms`)* | **`13.23` / `13.29 ms`** *(`< 16 ms`)* | **`1` / `4`** 批 | **`27.83 MiB`** *(稀疏 L0 池)* | **4 Crates · 0 `unsafe`** |
+| 有效视距 | 原生 2K 稳态 (`Borderless`) | 主 / 阴影批次 | 体素驻留内存 | 工作区体量 |
+| --- | --- | --- | --- | --- |
+| **`2,048 m`** (`L0–L4`，360° 真实视口 SSE) | **`65.0 FPS`** *(P50 `15.39 ms` · P99 `18.88 ms`)* | **`204` / `408`** 间接提交 | **`377.58 MiB`** *(26,016 L0 块)* | **9 库 + `apps/client` + `benchmarks/`** |
 
-> 以上为 **M8 封版（`4a79af5`）** 在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m` 水密 Transvoxel + VDB 稀疏目录 + 统一多尺度滤波金字塔下的 8 阶段硬件实测；从旧版 `v0`（`32 Crates` / `128m` / `28.8 FPS` / `417` 批 / `125.6 ms` 编辑）演进至 M8 的完整版本化记录见 [LEDGER.md](LEDGER.md)。
+> 以上为 **`c9db2d3e`**（九库架构重整 + 360° 真实视口 SSE + 两阶段 POT Hi-Z GPU 遮挡剔除）在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m`（2.17 亿驻留三角形）下的真机实测；历史里程碑（`v0 → M8 封版 → 架构重整`）完整对比见 [LEDGER.md](LEDGER.md)。
 
 ---
 
 ## 核心特性
 
-- **克制 6-Crate 架构，纯 Rust 引擎核**：`voxel`、`mesher`、`world` 零 Bevy 依赖、全仓零 `unsafe` 业务代码；`renderer`（独立渲染与流式网格同步）、`client`（交互玩家端）与 `bench`（独立基准二进制 `verdantor-bench`）按真实边界物理隔离；单机唯一权威世界，线程间直接共享不可变 `Arc<ChunkData>` 与 `Arc<SurfaceGeometry>`。
-- **水密多尺度构网与共享碰撞**：唯一表面重建主线 **Marching Cubes + Transvoxel**（自然曲面与 1:2 水密过渡，见 [ADR-0004](docs/adr/0004-mc-transvoxel-primary-mesher.md)）+ **BlockMesh**（人工硬边）+ **ContactSurface**（交界裁剪）；渲染与物理碰撞严格复用同一份几何提取结果，绝不重复构网。
-- **VDB 宽分支稀疏目录与单层原子换挡**：`32³` 写页宽分支稀疏目录与 O(1) 区间剪枝（见 [ADR-0005](docs/adr/0005-vdb32-simple-summary-and-o1-pruning.md)），配合统一多尺度滤波金字塔与 `MeshSwapBatch` 单层原子换挡（见 [ADR-0006](docs/adr/0006-unified-filter-pyramid-and-single-layer-swap.md)），支持 `2,048m (L0–L4)` 360° 旋转无关流式加载、`redb` 单文件 ACID 持久化（见 [ADR-0001](docs/adr/0001-redb-domain-agnostic-persistence.md)）与跨重启可见的稀疏脏块远景叠加。
-- **单批次 GPU 渲染管线与光照彻底解耦**：
-  - `24 B/vertex` 紧凑 GPU 打包（`Unorm16x4` 位置 + 八面体法线 + 材质权重）与 `u16` 索引；
+- **能力导向的九库 Workspace，纯 Rust 核心域**：`crates/` 下按领域能力拆分为 `voxel`、`worldgen`、`world`、`mesher`、`physics`、`storage`、`content`、`simulation`、`renderer` 九个无循环依赖能力库，`apps/client`（`verdantor`）与 `benchmarks/`（`verdantor-bench`）均为独立二进制消费方，全仓零 `unsafe` 业务代码。
+- **权威世界与物理/渲染彻底解耦**：`crates/world::VoxelWorld` 维护唯一权威多尺度体素数据与稀疏编辑覆盖；`crates/mesher` 提供纯无状态表面提取库（**Marching Cubes + Transvoxel** 1:2 水密过渡 + **BlockMesh** + **ContactSurface**，见 [ADR-0004](docs/adr/0004-mc-transvoxel-primary-mesher.md)）；`crates/physics::PhysicsWorld` 与 `crates/renderer::VisualStreamer` 各自独立按需从权威体素派生碰撞与视觉几何，不再跨消费者强制共享几何缓存或受视觉 LOD 生命周期绑架。
+- **VDB 宽分支稀疏目录与单层原子换挡**：`32³` 写页宽分支稀疏目录与 O(1) 区间剪枝（见 [ADR-0005](docs/adr/0005-vdb32-simple-summary-and-o1-pruning.md)），配合统一多尺度滤波金字塔与单层原子换挡（见 [ADR-0006](docs/adr/0006-unified-filter-pyramid-and-single-layer-swap.md)），支持 `2,048m (L0–L4)` 360° 旋转无关流式加载、`crates/storage` 的 `redb` 单文件 ACID 持久化（见 [ADR-0001](docs/adr/0001-redb-domain-agnostic-persistence.md)）与跨重启可见的稀疏脏块远景叠加。
+- **页式 GPU Arena + 两阶段 Hi-Z 间接绘制 + 光照解耦**：
+  - `24 B/vertex` 紧凑 GPU 打包（`Unorm16x4` 位置 + 八面体法线 + 材质权重）与 `u16`/`u32` 索引，支持 GPU Compute 视锥裁剪、两阶段 POT Hi-Z 遮挡剔除与 `multi_draw_indexed_indirect_count` 间接绘制；
   - 独立 **GPU 3D 环形光照体**（`256×192×256` = `60 MiB`）与硬件三线性防漏采样，修改光源/地形光照零重构网；
-  - 动态全局渲染参数经 Bevy 0.20 原生持久 **`ShaderBuffer`** 原地更新，零材质脏标、零 BindGroup 重建，搭配 `DepthPrepass + SMAA High / TAA+CAS + HDR Bloom` 与 12 分钟连续昼夜循环。
+  - 动态全局渲染参数经 Bevy 0.20 原生持久 **`ShaderBuffer`** 原地更新，搭配 `DepthPrepass + SMAA High / TAA+CAS + HDR Bloom` 与 12 分钟连续昼夜循环。
 - **数据驱动内容包与三层可观测体系**：`packs/core/` 零 Rust 改动扩展 15 种双形态 PBR 物质、配方与 10×8 空间背包 / Dock 轮盘；内置两态 `F3` 性能卡片、`F4` 地表 LOD/光照覆盖层、`F9` 连续帧 CSV 录制、`F10`/自动冻结诊断包、诚实多阶段基准脚本与可选 Tracy / GPU Pass 时间戳剖析（见 [ADR-0004（可观测性）](docs/adr/0004-three-tier-observability-and-honest-benchmarks.md)）。
 
 ---
@@ -74,16 +74,15 @@ cargo run --release -p client
 > 完整纵向演进（`v0 → M8.3 → M8 封版`）见 [LEDGER.md](LEDGER.md)。注：本次 8 阶段 `full` 实测 `correctness_passed = true` 且稳态/常规移动/编辑/持久化均 0 严重掉帧，但 `ex_catch_up` 阶段出现 5 帧 `>= 50ms` 尖峰，按基准门禁口径该轮记为 `is_valid = false / acceptance_eligible = false`（仅作封版性能观测，不以正确性通过代替整轮通过）。
 
 ```sh
-# 静态检查与全仓测试（419 tests）
+# 静态检查与全仓测试
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 
-# 前台真机多阶段基准（构建独立 verdantor-bench，2K Borderless 全显式参数，PowerShell）
-cargo build --release -p bench
-# 如需采集 GPU Pass 时间戳：cargo build --release -p bench --features bench/gpu-timing
+# 前台真机多阶段基准（构建独立 verdantor-bench，PowerShell）
+cargo build --release -p bench --bin verdantor-bench --features gpu-timing
 # scripts/bench_runner.ps1 默认自动补传 --pack <repo>/packs/core（显式 --pack 优先）
-./scripts/bench_runner.ps1 -Suite full -WarmupSecs 3.0 -SteadySecs 10.0 -ExpectedRes "2560x1440" -LodMax 4 -ExtraArgs @("--lod-quality","med","--render-scale","100","--aa","smaa","--vsync","off","--max-fps","off")
+./scripts/bench_runner.ps1 -Suite render -ProfileFeatures gpu-timing -ExtraArgs @("--bench-timeout-secs","420")
 ```
 
 ---
@@ -92,35 +91,55 @@ cargo build --release -p bench
 
 ```mermaid
 flowchart LR
-    voxel["crates/voxel\n32³ Chunk / 8³ Brick 三列压缩 · VDB 稀疏目录"]
+    voxel["crates/voxel\n32³ Chunk / 8³ Brick · VDB · 米制与 LOD 值类型"]
+    worldgen["crates/worldgen\n程序化噪声 · 地形生成 · 安全出生查询"]
     mesher["crates/mesher\nMarching Cubes + Transvoxel + BlockMesh + ContactSurface"]
-    world["crates/world\n世界生成 · 多尺度 LOD · 光照 · 碰撞 · 编辑 · redb 持久化"]
-    renderer["crates/renderer\n相机 · 昼夜 · 统一 PBR 着色器 · 3D 光照体 · 流式网格同步"]
-    client["crates/client\n玩家端 verdantor · 交互 · UI · 诊断与自动冻结"]
-    bench["crates/bench\n独立基准 verdantor-bench · 多阶段报告与校验"]
+    content["crates/content\n内容注册表 · packs/core 加载"]
+    physics["crates/physics\n近身 L0 碰撞体 · 射线 · 角色胶囊"]
+    storage["crates/storage\nredb ACID 持久化 · 存档元数据与玩家状态"]
+    world["crates/world\n权威 VoxelWorld · 多尺度编辑覆盖 · 脏集与撤销"]
+    simulation["crates/simulation\n无头模拟规则 · 背包 · 建造事务 · SDF 塑形"]
+    renderer["crates/renderer\n视觉流式 LOD · 光照体 · 页式 GPU Arena · Hi-Z 间接绘制"]
+    client["apps/client\n玩家端 verdantor · 输入 · 交互 · UI · 诊断"]
+    bench["benchmarks/\n独立基准 verdantor-bench · 多阶段报告与校验"]
 
+    voxel --> worldgen
     voxel --> mesher
+    voxel --> content
+    voxel --> physics
+    mesher --> physics
+    voxel --> storage
+    content --> storage
     voxel --> world
-    mesher --> world
+    worldgen --> world
+    voxel --> simulation
+    content --> simulation
+    physics --> simulation
+    world --> simulation
     voxel --> renderer
+    worldgen --> renderer
     mesher --> renderer
+    content --> renderer
     world --> renderer
+    simulation --> client
+    storage --> client
     renderer --> client
-    world --> client
-    mesher --> client
-    voxel --> client
+    simulation --> bench
+    storage --> bench
     renderer --> bench
-    world --> bench
-    mesher --> bench
-    voxel --> bench
 ```
 
-- [`crates/voxel`](crates/voxel)：`32³` Chunk / `8³` Brick 三列压缩体素内核与宽分支 VDB 稀疏目录（纯 Rust）。
-- [`crates/mesher`](crates/mesher)：Marching Cubes + Transvoxel（1:2 水密过渡）、BlockMesh 与 ContactSurface 统一表面重建（纯 Rust）。
-- [`crates/world`](crates/world)：世界生成、统一滤波金字塔与多尺度 LOD、稀疏脏块叠加、体素光照、共享碰撞、编辑事务与 `redb` ACID 持久化（纯 Rust）。
-- [`crates/renderer`](crates/renderer)：Bevy 0.20 单材质合批渲染管线、GPU 3D 环形光照体、持久 `ShaderBuffer` 全局参数、昼夜循环、相机缩放、只读核心包定位与底层帧/GPU 计时原语。
-- [`crates/client`](crates/client)：玩家端二进制 `verdantor`，承载标题页、设置、背包、编辑、持久化生命周期、`F3`/`F4`/`F9`/`F10` 诊断与自动冻结（不含任何基准分支）。
-- [`crates/bench`](crates/bench)：独立基准二进制 `verdantor-bench`，承载单进程多阶段真实 GPU 基准、严格有效性校验与 TOML/CSV 报告输出（零依赖 `crates/client`）。
+- [`crates/voxel`](crates/voxel)：`32³` Chunk / `8³` Brick 三列压缩体素内核、宽分支 VDB 与基础空间/LOD 值类型（零依赖纯 Rust）。
+- [`crates/worldgen`](crates/worldgen)：程序化地形生成、区域分类、多尺度求值与确定性安全出生查询（仅依赖 `voxel`）。
+- [`crates/mesher`](crates/mesher)：无状态表面提取库（Marching Cubes + Transvoxel 1:2 水密过渡、BlockMesh 与 ContactSurface，仅依赖 `voxel`）。
+- [`crates/content`](crates/content)：材质、方块、物品、配方注册表与核心内容包定位加载（依赖 `voxel`）。
+- [`crates/physics`](crates/physics)：独立近身 L0 碰撞体缓存 `PhysicsWorld`、射线求交与角色胶囊运动（依赖 `voxel`、`mesher`）。
+- [`crates/storage`](crates/storage)：唯一绑定 `redb` 的持久化能力库，负责世界元数据、结构化玩家状态、净差异脏块事务与坏档隔离（依赖 `voxel`、`content`）。
+- [`crates/world`](crates/world)：纯净权威世界数据核 `VoxelWorld`，管理多尺度编辑覆盖、撤销与检查点脏集协议（仅依赖 `voxel`、`worldgen`）。
+- [`crates/simulation`](crates/simulation)：可无头运行的玩法机制库，涵盖空间背包、Dock、多形状建造事务、SDF 塑形与体素拾取破坏（依赖 `voxel`、`content`、`physics`、`world`，零 Bevy/渲染/存储依赖）。
+- [`crates/renderer`](crates/renderer)：完整视觉生产链，包含 360° 视口 SSE `LodTree`、独立视觉流式管线、GPU 3D 环形光照体、页式 GPU Arena、Compute 视锥/两阶段 Hi-Z 遮挡剔除与间接绘制。
+- [`apps/client`](apps/client)：玩家端二进制 `verdantor`，承载标题页、设置、输入、交互、UI、`F3`/`F4`/`F9`/`F10` 诊断与单机世界装配。
+- [`benchmarks`](benchmarks)：独立基准二进制 `verdantor-bench`，承载单进程多阶段真实 GPU 基准、严格有效性校验与 TOML/CSV 报告输出（零依赖 `apps/client`）。
 - [`packs/core`](packs/core)：官方核心内容包（`pack.toml` / `materials.toml` / `recipes.toml`）。
 
 ---
