@@ -445,7 +445,11 @@ fn v1_meta_and_redb_are_explicitly_rejected_and_display_name_bounds_enforced() {
         ..WorldMeta::with_seed(99)
     };
     let mut tampered = valid_meta.encode().unwrap();
-    let name_pos = tampered.len() - 4 - "我的世界".len();
+    let name_bytes = "我的世界".as_bytes();
+    let name_pos = tampered
+        .windows(name_bytes.len())
+        .position(|w| w == name_bytes)
+        .expect("find display_name bytes");
     tampered[name_pos] ^= 0x01;
     let crc_err = WorldMeta::decode(&tampered).unwrap_err();
     assert_eq!(crc_err.kind(), io::ErrorKind::InvalidData);
@@ -467,4 +471,39 @@ fn v1_meta_and_redb_are_explicitly_rejected_and_display_name_bounds_enforced() {
     let ctrl_err = WorldMeta::decode(&forged).unwrap_err();
     assert_eq!(ctrl_err.kind(), io::ErrorKind::InvalidData);
     assert!(ctrl_err.to_string().contains("control"));
+
+    // 显式验证 v2 旧版头被 v3 拒载，且解码侧带合法 CRC 的 generator_version=0 / 非法 preset 均返回 InvalidData。
+    let mut v2_forged = valid_meta.encode().unwrap();
+    v2_forged[4..8].copy_from_slice(&2_u32.to_le_bytes());
+    let v2_hdr_crc = crc32(&v2_forged[0..37]);
+    v2_forged[37..41].copy_from_slice(&v2_hdr_crc.to_le_bytes());
+    let v2_err = WorldMeta::decode(&v2_forged).unwrap_err();
+    assert_eq!(v2_err.kind(), io::ErrorKind::InvalidData);
+    assert!(v2_err.to_string().contains("v2"));
+
+    let mut zero_ver = valid_meta.encode().unwrap();
+    let preset_bytes = valid_meta.generator_preset.as_bytes();
+    let preset_pos = zero_ver
+        .windows(preset_bytes.len())
+        .position(|w| w == preset_bytes)
+        .expect("find preset bytes");
+    let ver_pos = preset_pos - 6;
+    zero_ver[ver_pos..ver_pos + 4].copy_from_slice(&0_u32.to_le_bytes());
+    let z_crc_off = zero_ver.len() - 4;
+    let z_crc = crc32(&zero_ver[META_SIZE..z_crc_off]);
+    zero_ver[z_crc_off..].copy_from_slice(&z_crc.to_le_bytes());
+    assert_eq!(
+        WorldMeta::decode(&zero_ver).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    let mut bad_preset = valid_meta.encode().unwrap();
+    bad_preset[preset_pos] = b'!';
+    let bp_crc_off = bad_preset.len() - 4;
+    let bp_crc = crc32(&bad_preset[META_SIZE..bp_crc_off]);
+    bad_preset[bp_crc_off..].copy_from_slice(&bp_crc.to_le_bytes());
+    assert_eq!(
+        WorldMeta::decode(&bad_preset).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }

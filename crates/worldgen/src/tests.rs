@@ -1349,11 +1349,17 @@ fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
 fn preset_parsing_and_display_roundtrip() {
     for preset in TerrainPreset::ALL {
         let s = preset.as_str();
+        assert_eq!(TerrainPreset::from_canonical_str(s), Some(preset));
         assert_eq!(TerrainPreset::parse(s), Some(preset));
         assert_eq!(s.parse::<TerrainPreset>(), Ok(preset));
         assert_eq!(preset.to_string(), s);
         assert!(!preset.label().is_empty());
     }
+    // 持久化规范解析必须拒绝短别名与非规范大小写/连字符变体
+    assert_eq!(TerrainPreset::parse("SKY"), Some(TerrainPreset::SkyIslands));
+    assert_eq!(TerrainPreset::from_canonical_str("SKY"), None);
+    assert_eq!(TerrainPreset::from_canonical_str("sky-islands"), None);
+    assert_eq!(TerrainPreset::from_canonical_str("pillars"), None);
     assert!(TerrainPreset::parse("unknown_preset").is_none());
 }
 
@@ -1670,4 +1676,43 @@ fn preset_3d_classification_zero_false_negatives_and_orthogonal_geometry() {
         found_canopy_overhang,
         "CanopyPillars 必须存在地面 -> 开放空隙 -> 悬空冠层的真 3D 镂空结构"
     );
+
+    // 6. 单调包含不变量与 band_voxels 边界/非有限防御回归（涵盖 caves=false、band=24/64/INF/MAX）。
+    let cavern_no_caves = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        preset: TerrainPreset::CavernLabyrinth,
+        caves: false,
+        ..TerrainConfig::default()
+    });
+    let node_c = LodCoord::l0(ChunkCoord::new(0, -5, 0));
+    assert_eq!(
+        cavern_no_caves.classify_lod_node(node_c),
+        RegionClass::AlwaysSolid
+    );
+    assert_eq!(
+        cavern_no_caves.classify_macro_lod_node_with_band(node_c, 0.0),
+        RegionClass::AlwaysSolid
+    );
+
+    let sky_below = LodCoord::new(1, ChunkCoord::new(0, -3, 0));
+    assert_eq!(sky.classify_lod_node(sky_below), RegionClass::AlwaysAir);
+    assert_eq!(
+        sky.classify_macro_lod_node_with_band(sky_below, 24.0),
+        RegionClass::AlwaysAir
+    );
+
+    let cavern_deep = LodCoord::new(2, ChunkCoord::new(0, -4, 0));
+    assert_eq!(
+        cavern.classify_lod_node(cavern_deep),
+        RegionClass::AlwaysSolid
+    );
+    for band in [0.0_f32, 24.0, 64.0, f32::MAX, f32::INFINITY, f32::NAN] {
+        assert_eq!(
+            cavern.classify_macro_lod_node_with_band(cavern_deep, band),
+            RegionClass::AlwaysSolid,
+            "CavernLabyrinth 深岩在 band={band} 下必须保持单调包含且不得溢出"
+        );
+        let (bmin, bmax) = cavern.macro_non_uniform_y_bounds_m_with_band(band);
+        assert!(bmin.is_finite() && bmax.is_finite() && bmax > bmin);
+    }
 }

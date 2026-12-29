@@ -153,6 +153,9 @@ impl MaterialVoteCounter {
 }
 
 /// 基础地形生成参数。
+///
+/// `base_height`、`sea_level` 与 `relief` 仅作用于 [`TerrainPreset::ClassicHills`]；
+/// 其余真 3D 预设采用固定几何配方，仅由 `seed`、`preset` 与 `caves` 驱动。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerrainConfig {
     pub seed: u64,

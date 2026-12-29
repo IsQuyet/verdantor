@@ -64,7 +64,21 @@ impl TerrainPreset {
         }
     }
 
-    /// 按规范短标识符（忽略大小写与连字符/下划线差异）解析预设。
+    /// 严格按持久化规范短标识符（与 [`Self::as_str`] 逐字一致）解析预设，不接受别名或大小写变体。
+    #[inline]
+    #[must_use]
+    pub fn from_canonical_str(s: &str) -> Option<Self> {
+        match s {
+            "classic_hills" => Some(Self::ClassicHills),
+            "alpine_canyons" => Some(Self::AlpineCanyons),
+            "sky_islands" => Some(Self::SkyIslands),
+            "cavern_labyrinth" => Some(Self::CavernLabyrinth),
+            "canopy_pillars" => Some(Self::CanopyPillars),
+            _ => None,
+        }
+    }
+
+    /// 按 CLI 宽容短标识符（忽略大小写、连字符/下划线与常用短别名）解析预设。
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         let norm = s.trim().to_ascii_lowercase().replace('-', "_");
@@ -475,6 +489,33 @@ pub(super) fn sample_preset_3d_voxel(
     }
 }
 
+/// 计算真 3D 预设在给定细节模式与表面带余量下的保守有效下界（体素坐标，单一事实来源）。
+///
+/// 当预设无独立细节洞穴层（`detail_y_range.is_none()`）或请求全量求值时，宏观与全量共享 `full_min_y`；
+/// 仅在含独立细节层且请求宏观带时按 `band_voxels` 下延并严格以 `full_min_y` 钳制，杜绝非有限/超大余量溢出。
+#[inline]
+pub(super) fn preset_3d_effective_min_y(
+    preset: TerrainPreset,
+    caves: bool,
+    include_detail: bool,
+    band_voxels: f32,
+) -> i128 {
+    let bounds = preset_3d_bounds(preset, caves);
+    let full_min = i128::from(bounds.full_min_y);
+    if include_detail || bounds.detail_y_range.is_none() {
+        return full_min;
+    }
+    if !band_voxels.is_finite() || band_voxels >= 1_000_000.0 {
+        return full_min;
+    }
+    let band_pad = (band_voxels.max(0.0).ceil() as i128)
+        .saturating_mul(4)
+        .saturating_add(8);
+    i128::from(bounds.macro_min_y)
+        .saturating_sub(band_pad)
+        .max(full_min)
+}
+
 /// 真 3D 预设 O(1) 全局解析分类（零噪声采样，严格保守不漏判）。
 #[inline]
 pub(super) fn try_classify_preset_3d_analytic(
@@ -486,16 +527,7 @@ pub(super) fn try_classify_preset_3d_analytic(
     band_voxels: f32,
 ) -> Option<RegionClass> {
     let bounds = preset_3d_bounds(preset, caves);
-    let band_pad = if include_detail {
-        0
-    } else {
-        band_voxels.max(0.0).ceil() as i128 * 4 + 8
-    };
-    let min_y = if include_detail {
-        i128::from(bounds.full_min_y)
-    } else {
-        i128::from(bounds.macro_min_y) - band_pad
-    };
+    let min_y = preset_3d_effective_min_y(preset, caves, include_detail, band_voxels);
     let max_y = i128::from(bounds.macro_max_y);
 
     // 1. 严格高于最高可能实心体素
@@ -546,7 +578,7 @@ pub(super) fn classify_preset_3d_local(
     let [lx, ly, lz] = bounds.macro_lipschitz;
     let lip = lx * hx + ly * hy + lz * hz;
 
-    let burial_threshold = if include_detail {
+    let burial_threshold = if include_detail || bounds.detail_y_range.is_none() {
         4.0
     } else {
         band_voxels.max(0.0) + 4.0

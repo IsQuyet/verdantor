@@ -85,6 +85,19 @@ impl Default for BenchWorldRuntime {
     }
 }
 
+/// 严格按持久化规范预设标识符与生成器版本解析基准存档地形配置，拒绝别名、未知预设与不匹配版本。
+pub(crate) fn resolve_bench_generator_config(meta: &WorldMeta) -> Result<TerrainConfig, String> {
+    if meta.generator_version != GENERATOR_VERSION {
+        return Err(format!(
+            "Unsupported terrain generator version v{} (expected v{GENERATOR_VERSION})",
+            meta.generator_version
+        ));
+    }
+    let preset = TerrainPreset::from_canonical_str(&meta.generator_preset)
+        .ok_or_else(|| format!("Unknown world terrain preset '{}'", meta.generator_preset))?;
+    Ok(TerrainConfig::with_preset(meta.seed, preset))
+}
+
 impl BenchWorldRuntime {
     #[must_use]
     pub(crate) fn new(seed: u64) -> Self {
@@ -117,25 +130,13 @@ impl BenchWorldRuntime {
         lod_max: u8,
         content: &Arc<ContentRegistry>,
     ) -> Result<(), String> {
-        let (effective_seed, effective_preset) = match storage.as_ref() {
-            Some(s) => {
-                let meta = s.meta();
-                if meta.generator_version != GENERATOR_VERSION {
-                    return Err(format!(
-                        "不支持的地形生成器版本 v{}（当前支持 v{GENERATOR_VERSION}）",
-                        meta.generator_version
-                    ));
-                }
-                let parsed_preset = TerrainPreset::parse(&meta.generator_preset)
-                    .ok_or_else(|| format!("未知存档地形预设 '{}'", meta.generator_preset))?;
-                (meta.seed, parsed_preset)
-            }
-            None => (seed, preset),
+        let terrain_cfg = match storage.as_ref() {
+            Some(s) => resolve_bench_generator_config(&s.meta())?,
+            None => TerrainConfig::with_preset(seed, preset),
         };
-        let generator = terrain_generator_from_registry(
-            TerrainConfig::with_preset(effective_seed, effective_preset),
-            content,
-        )?;
+        let effective_seed = terrain_cfg.seed;
+        let effective_preset = terrain_cfg.preset;
+        let generator = terrain_generator_from_registry(terrain_cfg, content)?;
         let emissive = content.emissive_rules();
         let vworld = match &storage {
             Some(s) => {
@@ -223,5 +224,35 @@ impl BenchWorldRuntime {
         if let Some(storage) = self.storage.take() {
             storage.shutdown_without_flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_bench_generator_config_enforces_canonical_preset_and_version() {
+        let valid = WorldMeta::with_seed_and_preset(
+            0x1234_5678,
+            TerrainPreset::AlpineCanyons.as_str(),
+            GENERATOR_VERSION,
+        );
+        let cfg = resolve_bench_generator_config(&valid).expect("canonical preset succeeds");
+        assert_eq!(cfg.seed, 0x1234_5678);
+        assert_eq!(cfg.preset, TerrainPreset::AlpineCanyons);
+
+        let alias = WorldMeta::with_seed_and_preset(1, "ALPINE", GENERATOR_VERSION);
+        assert!(resolve_bench_generator_config(&alias).is_err());
+
+        let unknown = WorldMeta::with_seed_and_preset(1, "unknown_world", GENERATOR_VERSION);
+        assert!(resolve_bench_generator_config(&unknown).is_err());
+
+        let bad_ver = WorldMeta::with_seed_and_preset(
+            1,
+            TerrainPreset::SkyIslands.as_str(),
+            GENERATOR_VERSION + 1,
+        );
+        assert!(resolve_bench_generator_config(&bad_ver).is_err());
     }
 }

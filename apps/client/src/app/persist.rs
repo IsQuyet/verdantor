@@ -939,8 +939,44 @@ mod tests {
                 &Arc::new(bad_bound),
             )
             .unwrap_err();
-        assert!(err.contains("future_unknown_preset"), "err={err}");
+        assert!(
+            err.is_ascii() && err.contains("future_unknown_preset"),
+            "err={err}"
+        );
         bad_storage.flush_and_shutdown().expect("shutdown");
+
+        // 磁盘元数据严禁接受非规范短别名（如 "SKY"）
+        let alias_dir = storage::create_world_dir_with_generator(
+            saves_root.path(),
+            "alias-preset",
+            42,
+            "SKY",
+            GENERATOR_VERSION,
+            base_reg.natural_palette(),
+            base_reg.block_palette(),
+            None,
+        )
+        .expect("create alias preset world");
+        let (alias_storage, _, alias_bound) =
+            open_world_storage(&alias_dir, base_reg).expect("open alias preset");
+        let alias_err = runtime
+            .attach_world(
+                &mut vworld_slot,
+                &mut visual_host,
+                &mut sync,
+                Some(Arc::clone(&alias_storage)),
+                None,
+                42,
+                TerrainPreset::ClassicHills,
+                0,
+                &Arc::new(alias_bound),
+            )
+            .unwrap_err();
+        assert!(
+            alias_err.is_ascii() && alias_err.contains("SKY"),
+            "err={alias_err}"
+        );
+        alias_storage.flush_and_shutdown().expect("shutdown");
 
         let bad_ver_dir = storage::create_world_dir_with_generator(
             saves_root.path(),
@@ -968,7 +1004,10 @@ mod tests {
                 &Arc::new(ver_bound),
             )
             .unwrap_err();
-        assert!(ver_err.contains("v100"), "err={ver_err}");
+        assert!(
+            ver_err.is_ascii() && ver_err.contains("v100"),
+            "err={ver_err}"
+        );
         ver_storage.flush_and_shutdown().expect("shutdown");
     }
 }

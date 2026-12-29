@@ -26,7 +26,7 @@ use crate::app::persist::{
     OpenWorldError, discard_active_world, format_db_fault_reason, format_io_save_error,
     open_world_storage, save_and_shutdown_world, shutdown_saved_world,
 };
-use crate::app::runtime::WorldRuntime;
+use crate::app::runtime::{WorldRuntime, resolve_saved_generator_config};
 use crate::interaction::editing::EditState;
 use crate::interaction::player::PlayerState;
 use crate::ui::inventory::PlayerInventory;
@@ -1356,6 +1356,11 @@ fn load_world(
 
     let (storage, meta, bound_registry) =
         open_world_storage(world_dir, &lifecycle.base_registry.0)?;
+    // 在改写任何客户端相机/背包/材质运行态前，先完成地形生成器版本与规范预设校验。
+    let _ = resolve_saved_generator_config(&meta).map_err(|message| OpenWorldError {
+        message,
+        confirmed_db_fault: None,
+    })?;
     let bound_arc = Arc::new(bound_registry);
     let raw_player = storage.load_player_state().map_err(|err| {
         let confirmed_db_fault =

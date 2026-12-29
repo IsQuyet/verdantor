@@ -96,6 +96,19 @@ impl Default for WorldRuntime {
     }
 }
 
+/// 校验持久化存档元数据中的生成器版本与规范预设名，拒绝未知预设、非规范别名或版本不匹配。
+pub(crate) fn resolve_saved_generator_config(meta: &WorldMeta) -> Result<TerrainConfig, String> {
+    if meta.generator_version != GENERATOR_VERSION {
+        return Err(format!(
+            "Unsupported terrain generator version v{} (expected v{GENERATOR_VERSION})",
+            meta.generator_version
+        ));
+    }
+    let preset = TerrainPreset::from_canonical_str(&meta.generator_preset)
+        .ok_or_else(|| format!("Unknown world terrain preset '{}'", meta.generator_preset))?;
+    Ok(TerrainConfig::with_preset(meta.seed, preset))
+}
+
 impl WorldRuntime {
     #[must_use]
     pub(crate) fn new(seed: u64) -> Self {
@@ -208,25 +221,13 @@ impl WorldRuntime {
         lod_max: u8,
         content: &Arc<ContentRegistry>,
     ) -> Result<(), String> {
-        let (effective_seed, effective_preset) = match storage.as_ref() {
-            Some(s) => {
-                let meta = s.meta();
-                if meta.generator_version != GENERATOR_VERSION {
-                    return Err(format!(
-                        "不支持的地形生成器版本 v{}（当前支持 v{GENERATOR_VERSION}）",
-                        meta.generator_version
-                    ));
-                }
-                let parsed_preset = TerrainPreset::parse(&meta.generator_preset)
-                    .ok_or_else(|| format!("未知存档地形预设 '{}'", meta.generator_preset))?;
-                (meta.seed, parsed_preset)
-            }
-            None => (seed, preset),
+        let terrain_cfg = match storage.as_ref() {
+            Some(s) => resolve_saved_generator_config(&s.meta())?,
+            None => TerrainConfig::with_preset(seed, preset),
         };
-        let generator = terrain_generator_from_registry(
-            TerrainConfig::with_preset(effective_seed, effective_preset),
-            content,
-        )?;
+        let effective_seed = terrain_cfg.seed;
+        let effective_preset = terrain_cfg.preset;
+        let generator = terrain_generator_from_registry(terrain_cfg, content)?;
         let emissive = content.emissive_rules();
         let vworld = match &storage {
             Some(s) => {

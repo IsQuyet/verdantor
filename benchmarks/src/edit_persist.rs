@@ -14,7 +14,6 @@ use voxel::{
     BlockId, ChunkCoord, LodCoord, MAX_LOD_LEVEL, NaturalId, NaturalSample, VOXEL_SIZE_METERS,
 };
 use world::{BLOCK_AIR, ColdChunkSource, VoxelWorld, WorldEditReport};
-use worldgen::TerrainConfig;
 
 use renderer::camera::{CameraState, FlyCamera};
 use renderer::light_volume::LightVolumeState;
@@ -23,7 +22,9 @@ use renderer::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfi
 use renderer::world_sync::{ActiveVoxelWorld, SharedRenderTelemetry, VisualHost, WorldSyncState};
 use renderer::{terrain_generator_from_registry, terrain_palette_from_registry};
 
-use super::world_host::{BenchStorageColdSource, BenchWorldRuntime};
+use super::world_host::{
+    BenchStorageColdSource, BenchWorldRuntime, resolve_bench_generator_config,
+};
 
 use super::config::{
     ACK_ENDPOINT_DESCRIPTION, EDIT_BENCH_SCULPT_RADIUS_M, EDIT_BENCH_SETTLE_FRAMES,
@@ -1139,13 +1140,8 @@ fn verify_persist_stage_b_in_process(
         ));
     }
 
-    let generator = terrain_generator_from_registry(
-        TerrainConfig {
-            seed: recovered_meta.seed,
-            ..TerrainConfig::default()
-        },
-        &bound_registry,
-    )?;
+    let terrain_cfg = resolve_bench_generator_config(&recovered_meta)?;
+    let generator = terrain_generator_from_registry(terrain_cfg, &bound_registry)?;
     let _ = terrain_palette_from_registry(&bound_registry)?;
     let bound_arc = Arc::new(bound_registry);
     let cold: Arc<dyn ColdChunkSource> = Arc::new(BenchStorageColdSource(Arc::clone(&storage)));

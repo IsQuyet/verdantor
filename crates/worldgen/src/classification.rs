@@ -5,7 +5,7 @@ use super::{
     noise::{CAVE_MAX_REL_Y, CAVE_MIN_REL_Y, HEIGHT_OCTAVES},
     presets::{
         classify_preset_3d_local, preset_3d_bounds, preset_3d_coarse_uniform_y_range,
-        try_classify_preset_3d_analytic,
+        preset_3d_effective_min_y, try_classify_preset_3d_analytic,
     },
     water_sample,
 };
@@ -58,16 +58,12 @@ impl TerrainGenerator {
     ) -> (f32, f32) {
         if self.config.preset != TerrainPreset::ClassicHills {
             let bounds = preset_3d_bounds(self.config.preset, self.config.caves);
-            let band_pad = if include_detail {
-                0.0
-            } else {
-                f64::from(band_voxels.max(0.0).ceil()) * 4.0 + 16.0
-            };
-            let min_v = if include_detail {
-                bounds.full_min_y as f64
-            } else {
-                bounds.macro_min_y as f64 - band_pad
-            };
+            let min_v = preset_3d_effective_min_y(
+                self.config.preset,
+                self.config.caves,
+                include_detail,
+                band_voxels,
+            ) as f64;
             let max_v = if include_detail {
                 bounds.full_max_y as f64
             } else {
