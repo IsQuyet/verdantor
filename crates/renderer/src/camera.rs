@@ -232,13 +232,12 @@ impl Default for ViewConfig {
 }
 
 impl ViewConfig {
+    /// 返回当前生效的归一化 SSE 分裂阈值（非有限覆盖自动回退至 `self.lod_quality` 预设）。
     #[inline]
     #[must_use]
     pub fn effective_sse_threshold(self) -> f32 {
-        self.sse_threshold_override.map_or_else(
-            || self.lod_quality.sse_threshold(),
-            crate::lod_tree::clamp_sse_threshold,
-        )
+        crate::lod_tree::sanitize_sse_threshold_override(self.sse_threshold_override)
+            .unwrap_or_else(|| self.lod_quality.sse_threshold())
     }
     pub fn l0_radius_meters(self) -> f32 {
         self.radius_chunks as f32 * CHUNK_SIZE_METERS

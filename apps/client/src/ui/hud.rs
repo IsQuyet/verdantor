@@ -1270,12 +1270,13 @@ fn update_hud(
                 let _ = write!(text.0, "{yaw_deg:.0}d / {pitch_deg:.0}d");
             }
             HudField::ViewInfo => {
-                if let Some(raw) = sources.view_config.sse_threshold_override {
+                if let Some(tau) = renderer::sanitize_sse_threshold_override(
+                    sources.view_config.sse_threshold_override,
+                ) {
                     let _ = write!(
                         text.0,
-                        "{:.0}m L0-L{lod_max} SSE={:.4}",
+                        "{:.0}m L0-L{lod_max} SSE={tau:.4}",
                         sources.view_config.effective_radius_meters(),
-                        renderer::clamp_sse_threshold(raw),
                     );
                 } else {
                     let _ = write!(

@@ -379,11 +379,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(custom_sse.sse_threshold, Some(0.0055));
+        assert_eq!(
+            parse_args_from(["--sse-threshold", "0.0005"])
+                .unwrap()
+                .unwrap()
+                .sse_threshold,
+            Some(renderer::MIN_SSE_THRESHOLD)
+        );
+        assert_eq!(
+            parse_args_from(["--sse-threshold", "0.25"])
+                .unwrap()
+                .unwrap()
+                .sse_threshold,
+            Some(renderer::MAX_SSE_THRESHOLD)
+        );
+        // 双参双向顺序传入均保留双方值，运行时由 ViewConfig::effective_sse_threshold 恒优先采用精细阈值。
+        for args in [
+            ["--lod-quality", "high", "--sse-threshold", "0.01"],
+            ["--sse-threshold", "0.01", "--lod-quality", "high"],
+        ] {
+            let both = parse_args_from(args).unwrap().unwrap();
+            assert_eq!(both.lod_quality, Some(LodQuality::High));
+            assert_eq!(both.sse_threshold, Some(0.01));
+            let vc = ViewConfig {
+                lod_quality: both.lod_quality.unwrap(),
+                sse_threshold_override: both.sse_threshold,
+                ..ViewConfig::default()
+            };
+            assert_eq!(vc.effective_sse_threshold(), 0.01);
+        }
         assert!(parse_args_from(["--sse-threshold"]).is_err());
-        assert!(parse_args_from(["--sse-threshold", "0.0"]).is_err());
-        assert!(parse_args_from(["--sse-threshold", "0.5"]).is_err());
-        assert!(parse_args_from(["--sse-threshold", "NaN"]).is_err());
-        assert!(parse_args_from(["--sse-threshold", "inf"]).is_err());
+        for bad in [
+            "0.0", "-0.0", "-0.01", "0.00049", "0.2501", "0.5", "NaN", "inf", "-inf",
+        ] {
+            assert!(
+                parse_args_from(["--sse-threshold", bad]).is_err(),
+                "must reject --sse-threshold '{bad}'"
+            );
+        }
 
         // --resolution 解析合法与非法用例。
         for (arg, expected) in [

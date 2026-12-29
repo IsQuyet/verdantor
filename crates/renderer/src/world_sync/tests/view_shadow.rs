@@ -14,9 +14,7 @@ use crate::camera::{
 };
 use crate::config::{RenderScale, scaled_3d_size};
 use crate::lighting::{LightChunkUpdate, LightTileData};
-use crate::lod_tree::{
-    DEFAULT_FOV_Y_RAD, DEFAULT_SSE_THRESHOLD, LodContentBounds, LodQuality, LodTree, LodViewParams,
-};
+use crate::lod_tree::{DEFAULT_FOV_Y_RAD, LodContentBounds, LodQuality, LodTree, LodViewParams};
 use crate::material::SharedTerrainMaterial;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig};
@@ -84,9 +82,14 @@ fn projection_and_lod_settings_bypass_movement_throttle() {
         sync.last_view,
         Some(LodViewParams {
             fov_y_rad: DEFAULT_FOV_Y_RAD,
-            sse_threshold_override: Some(DEFAULT_SSE_THRESHOLD),
+            sse_threshold_override: None,
             ..expanded
         })
+    );
+    assert_eq!(
+        sync.last_view.unwrap().effective_sse_threshold(),
+        LodQuality::High.sse_threshold(),
+        "非有限覆盖应退回当前 quality (High) 预设而非覆写为全局 Medium"
     );
 }
 

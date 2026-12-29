@@ -875,9 +875,10 @@ fn spawn_pause_menu(
 
                     // LOD Quality row
                     spawn_setting_row(settings, "LOD Quality", |row| {
+                        let quality_label = format_lod_quality_label(*view_config);
                         spawn_compact_button(
                             row,
-                            view_config.lod_quality.label(),
+                            &quality_label,
                             MenuAction::CycleLodQuality,
                             Val::Px(110.0),
                             MenuTextSlot::LodQuality,
@@ -1657,12 +1658,20 @@ fn apply_menu_action(
             }
         }
         (Some(UiPage::Settings), MenuAction::CycleLodQuality) => {
-            view_config.lod_quality = view_config.lod_quality.next();
-            view_config.sse_threshold_override = None;
-            if let Some(state) = targets.settings.as_deref_mut() {
-                state.clear_lod_quality_cli_override();
+            if renderer::sanitize_sse_threshold_override(view_config.sse_threshold_override)
+                .is_some()
+            {
+                // 处于会话级 --sse-threshold 精细覆盖时，首次点击先解除覆盖并退回当前预设，
+                // 不跳档也不改动 settings.toml 持久化值。
+                view_config.sse_threshold_override = None;
+            } else {
+                view_config.sse_threshold_override = None;
+                view_config.lod_quality = view_config.lod_quality.next();
+                if let Some(state) = targets.settings.as_deref_mut() {
+                    state.clear_lod_quality_cli_override();
+                }
+                persist_non_display_setting = true;
             }
-            persist_non_display_setting = true;
         }
         (Some(UiPage::Settings), MenuAction::CycleTimeMode) => {
             if let Some(tod) = targets.time_of_day.as_deref_mut() {
@@ -1825,7 +1834,13 @@ fn sync_menu_ui(
             MenuAction::ToggleVsync if vsync_on => ButtonTone::Accent,
             MenuAction::CycleMaxFps if max_fps != MaxFps::UNLIMITED => ButtonTone::Accent,
             MenuAction::ViewDistance(lod) if view_config.lod_max == lod => ButtonTone::Accent,
-            MenuAction::CycleLodQuality if view_config.lod_quality == LodQuality::High => {
+            MenuAction::CycleLodQuality
+                if renderer::sanitize_sse_threshold_override(
+                    view_config.sse_threshold_override,
+                )
+                .is_some()
+                    || view_config.lod_quality == LodQuality::High =>
+            {
                 ButtonTone::Accent
             }
             MenuAction::CycleTimeMode if time_mode != TimeMode::Auto => ButtonTone::Accent,
@@ -1920,7 +1935,8 @@ fn sync_menu_ui(
                 set_text(&mut text, &format_view_distance(*view_config, lod));
             }
             MenuTextSlot::LodQuality if active_page == Some(UiPage::Settings) => {
-                set_text(&mut text, view_config.lod_quality.label());
+                let label = format_lod_quality_label(*view_config);
+                set_text(&mut text, &label);
             }
             MenuTextSlot::TimeMode if active_page == Some(UiPage::Settings) => {
                 set_text(&mut text, time_mode.label());
@@ -2013,6 +2029,16 @@ pub(crate) fn sanitize_ascii_ui(raw: &str) -> String {
         })
         .collect();
     sanitized.trim().to_owned()
+}
+
+#[inline]
+fn format_lod_quality_label(view_config: ViewConfig) -> std::borrow::Cow<'static, str> {
+    if let Some(tau) = renderer::sanitize_sse_threshold_override(view_config.sse_threshold_override)
+    {
+        std::borrow::Cow::Owned(format!("SSE {tau:.4}"))
+    } else {
+        std::borrow::Cow::Borrowed(view_config.lod_quality.label())
+    }
 }
 
 fn format_view_distance(view_config: ViewConfig, lod: u8) -> String {
@@ -2174,5 +2200,111 @@ mod tests {
                 .is_none()
         );
         reopened.flush_and_shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn settings_lod_quality_shows_override_and_exits_override_before_cycling_preset() {
+        use crate::app::data_paths::LocalDataPaths;
+        use crate::settings::{CliOverrideFlags, UserSettings};
+
+        let dir = TempWorldDir::prepare().expect("temp dir");
+        let data_paths = LocalDataPaths::from_root(dir.path().to_path_buf());
+        let settings_path = data_paths.settings_path();
+        let settings_state = SettingsState::with_cli_isolation(
+            UserSettings {
+                lod_quality: LodQuality::Medium,
+                ..UserSettings::default()
+            },
+            UserSettings {
+                lod_quality: LodQuality::Medium,
+                ..UserSettings::default()
+            },
+            CliOverrideFlags::default(),
+            data_paths,
+        );
+        let initial_vc = ViewConfig {
+            lod_quality: LodQuality::Medium,
+            sse_threshold_override: Some(0.0055),
+            ..ViewConfig::default()
+        };
+        assert_eq!(format_lod_quality_label(initial_vc).as_ref(), "SSE 0.0055");
+        assert_eq!(
+            format_lod_quality_label(ViewConfig {
+                sse_threshold_override: None,
+                ..initial_vc
+            })
+            .as_ref(),
+            "Medium"
+        );
+
+        let mut app = App::new();
+        app.init_resource::<Messages<UnloadToTitle>>()
+            .init_resource::<Messages<AppExit>>()
+            .init_resource::<PauseSaveError>()
+            .init_resource::<PersistExitGuard>()
+            .insert_resource(initial_vc)
+            .insert_resource(CameraState::new(true))
+            .insert_resource(WorldRuntime::new(42))
+            .insert_resource(settings_state)
+            .insert_non_send(ActiveVoxelWorld(None))
+            .insert_non_send(VisualHost::empty());
+
+        let mut menu = PauseMenuState::for_mode(GameMode::Paused);
+        menu.goto_page(UiPage::Settings, false);
+        app.insert_resource(menu);
+
+        #[derive(Resource, Clone, Copy)]
+        struct PendingAction(MenuAction);
+
+        app.add_systems(
+            Update,
+            |action: Res<PendingAction>,
+             mut menu: ResMut<PauseMenuState>,
+             mut save_error: ResMut<PauseSaveError>,
+             mut cam_state: ResMut<CameraState>,
+             mut view_config: ResMut<ViewConfig>,
+             mut targets: MenuActionTargets,
+             mut runtime: ResMut<WorldRuntime>,
+             mut voxel_world_slot: NonSendMut<ActiveVoxelWorld>,
+             mut visual_host: NonSendMut<VisualHost>,
+             mut unload_to_title: MessageWriter<UnloadToTitle>,
+             mut exit: MessageWriter<AppExit>| {
+                apply_menu_action(
+                    action.0,
+                    &mut menu,
+                    &mut save_error,
+                    &mut cam_state,
+                    &mut view_config,
+                    &mut targets,
+                    &mut runtime,
+                    &mut voxel_world_slot,
+                    &mut visual_host,
+                    &mut unload_to_title,
+                    &mut exit,
+                    false,
+                );
+            },
+        );
+
+        // 首次点击：仅退出精细 SSE 覆盖并回到当前基线预设 Medium，不跳档也不改写 settings.toml。
+        app.insert_resource(PendingAction(MenuAction::CycleLodQuality));
+        app.update();
+        let after_first = *app.world().resource::<ViewConfig>();
+        assert_eq!(after_first.sse_threshold_override, None);
+        assert_eq!(after_first.lod_quality, LodQuality::Medium);
+        assert_eq!(format_lod_quality_label(after_first).as_ref(), "Medium");
+        assert!(
+            !settings_path.exists(),
+            "仅解除临时 CLI 覆盖不应改写 settings.toml"
+        );
+
+        // 再次点击：正常轮转预设 Medium -> High 并同步持久化。
+        app.update();
+        let after_second = *app.world().resource::<ViewConfig>();
+        assert_eq!(after_second.sse_threshold_override, None);
+        assert_eq!(after_second.lod_quality, LodQuality::High);
+        assert!(settings_path.exists());
+        let saved = UserSettings::load_or_default_from_path_with_warnings(&settings_path);
+        assert_eq!(saved.settings.lod_quality, LodQuality::High);
     }
 }

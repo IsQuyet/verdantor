@@ -11,7 +11,7 @@ use crate::camera::{CameraState, FlyCamera, RenderScalePresenter, ViewConfig, sh
 use crate::config::scaled_3d_size;
 use crate::light_volume::LightVolumeState;
 use crate::lighting::LightChunkUpdate;
-use crate::lod_tree::{DEFAULT_FOV_Y_RAD, LodViewParams, clamp_sse_threshold};
+use crate::lod_tree::{DEFAULT_FOV_Y_RAD, LodViewParams, sanitize_sse_threshold_override};
 use crate::material::TerrainGlobals;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
 use crate::visual_streamer::{
@@ -398,7 +398,7 @@ impl WorldSyncState {
         if !view.fov_y_rad.is_finite() {
             view.fov_y_rad = DEFAULT_FOV_Y_RAD;
         }
-        view.sse_threshold_override = view.sse_threshold_override.map(clamp_sse_threshold);
+        view.sse_threshold_override = sanitize_sse_threshold_override(view.sse_threshold_override);
 
         // 投影、LOD 配置、精细误差阈值、纯 L0 跨块、瞬移与 Hi-Z 遮挡唤醒立即生效。仅对普通位移合并节流。
         if let Some(prev) = self.last_view {

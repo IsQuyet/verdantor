@@ -2682,3 +2682,46 @@ fn all_3d_presets_generate_valid_l0_to_l2_meshes_via_streamer() {
         streamer.shutdown();
     }
 }
+
+#[test]
+fn set_lod_quality_clears_active_sse_threshold_override_including_same_tier() {
+    let (generator, content, world) = setup_flat_world();
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 2,
+            ..Default::default()
+        },
+    );
+    let base_view = LodViewParams {
+        camera_pos: [8.0, 20.0, 8.0],
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        sse_threshold_override: Some(0.0025),
+        root_radius: 4,
+    };
+    streamer.reconcile_view_inner(&world, base_view, true, false);
+    let overridden_l0 = streamer.scheduling.lod_tree().desired_l0().len();
+
+    // 同档位（Medium）调用 set_lod_quality 也必须解除精细覆盖并立即按 Medium 预设重算切面。
+    streamer.set_lod_quality(&world, LodQuality::Medium);
+    let after_same = streamer.scheduling.view().expect("view present");
+    assert_eq!(after_same.quality, LodQuality::Medium);
+    assert_eq!(after_same.sse_threshold_override, None);
+    let medium_l0 = streamer.scheduling.lod_tree().desired_l0().len();
+    assert!(
+        medium_l0 < overridden_l0,
+        "解除 0.0025 精细覆盖回到 Medium (0.007) 后应缩减 L0 细分数量: {medium_l0} vs {overridden_l0}"
+    );
+
+    // 异档位（Low）调用同样清除覆盖并切换到 Low 切面。
+    streamer.reconcile_view_inner(&world, base_view, true, false);
+    streamer.set_lod_quality(&world, LodQuality::Low);
+    let after_low = streamer.scheduling.view().expect("view present");
+    assert_eq!(after_low.quality, LodQuality::Low);
+    assert_eq!(after_low.sse_threshold_override, None);
+    assert!(streamer.scheduling.lod_tree().desired_l0().len() < medium_l0);
+    streamer.shutdown();
+}

@@ -15,16 +15,13 @@ pub const MAX_SSE_THRESHOLD: f32 = 0.25;
 /// 默认归一化 SSE 分裂阈值（对应 `LodQuality::Medium`，与物理分辨率及 Render Scale 解耦）。
 pub const DEFAULT_SSE_THRESHOLD: f32 = LodQuality::Medium.sse_threshold();
 
-/// 将任意外部输入的归一化 SSE 阈值安全钳制至 `[MIN_SSE_THRESHOLD, MAX_SSE_THRESHOLD]`；
-/// 非有限值回退至 [`DEFAULT_SSE_THRESHOLD`]。
+/// 校验并钳制可选的外部归一化 SSE 阈值覆盖：
+/// 有限值夹紧至 `[MIN_SSE_THRESHOLD, MAX_SSE_THRESHOLD]`，非有限值视作无效覆盖并返回 `None`（回退当前 `LodQuality` 预设）。
 #[inline]
 #[must_use]
-pub fn clamp_sse_threshold(raw: f32) -> f32 {
-    if raw.is_finite() {
-        raw.clamp(MIN_SSE_THRESHOLD, MAX_SSE_THRESHOLD)
-    } else {
-        DEFAULT_SSE_THRESHOLD
-    }
+pub fn sanitize_sse_threshold_override(raw: Option<f32>) -> Option<f32> {
+    raw.filter(|v| v.is_finite())
+        .map(|v| v.clamp(MIN_SSE_THRESHOLD, MAX_SSE_THRESHOLD))
 }
 /// 相机近身 360° 全精度保护圈半径（米）：距离小于该值的节点强制 `error_scale = 1.0` 且不抑制细分。
 pub const ADAPTIVE_LOD_NEAR_PROTECT_M: f32 = 64.0;
@@ -238,12 +235,12 @@ impl Default for LodViewParams {
 }
 
 impl LodViewParams {
-    /// 返回当前生效且安全钳制后的归一化 SSE 分裂阈值。
+    /// 返回当前生效且安全钳制后的归一化 SSE 分裂阈值（非有限覆盖自动回退至 `self.quality` 预设）。
     #[inline]
     #[must_use]
     pub fn effective_sse_threshold(self) -> f32 {
-        self.sse_threshold_override
-            .map_or_else(|| self.quality.sse_threshold(), clamp_sse_threshold)
+        sanitize_sse_threshold_override(self.sse_threshold_override)
+            .unwrap_or_else(|| self.quality.sse_threshold())
     }
 
     /// 基于焦点块坐标与显式观察投影参数构造全向视图参数。
@@ -455,7 +452,7 @@ pub struct LodTree {
 
 impl LodTree {
     /// 在各轴内容边界内，按相机到节点包围盒的最短距离计算真实视口 SSE。
-    /// 单态区域停止细分，可能含表面的区域按像素阈值细分并维持 2:1 平衡，返回精确叶子增量。
+    /// 单态区域停止细分，可能含表面的区域按归一化 SSE 阈值细分并维持 2:1 平衡，返回精确叶子增量。
     pub fn update(
         &mut self,
         view: LodViewParams,

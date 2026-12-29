@@ -1071,6 +1071,7 @@ struct CrashContext {
     yaw_pitch: [f32; 2],
     lod_max: u8,
     lod_quality: String,
+    sse_threshold_effective: f32,
     loaded_chunks: usize,
     visible_meshes: usize,
     p50_ms: f32,
@@ -1347,9 +1348,8 @@ pub(crate) fn format_repro_command(
     } else {
         format!(" --world-preset {}", preset.as_str())
     };
-    let sse_flag = view_config
-        .sse_threshold_override
-        .map(|raw| format!(" --sse-threshold {}", renderer::clamp_sse_threshold(raw)))
+    let sse_flag = renderer::sanitize_sse_threshold_override(view_config.sse_threshold_override)
+        .map(|val| format!(" --sse-threshold {val}"))
         .unwrap_or_default();
     format!(
         "verdantor --seed 0x{seed:016x}{preset_flag} --repro-pose {:.4},{:.4},{:.4},{:.3},{:.3} --lod-max {} --lod-quality {quality}{sse_flag} --radius {} --render-scale {render_scale_pct} --aa {aa_cli}",

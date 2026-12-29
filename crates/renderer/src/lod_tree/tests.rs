@@ -208,7 +208,7 @@ fn omnidirectional_sse_splits_equally_along_all_six_axes() {
 #[test]
 fn subdivision_strictly_obeys_unified_sse_without_forced_near_l0_ring() {
     // 验证拆除强制近身 L0 圈特权后，近距节点仅在满足 SSE 判据时细分（Low 档 + 较宽 FOV 同样满足站立脚下 L0，
-    // 而小参考视口下 SSE 不足的邻近节点不再被强制拉入 L0）。
+    // 而宽松归一化 SSE 阈值下未达标的邻近节点不再被强制拉入 L0）。
     let mut wide_low_tree = LodTree::default();
     let wide_low_view = LodViewParams {
         camera_pos: [8.0, 15.5, 8.0],
@@ -365,7 +365,7 @@ fn dirty_chunks_use_uniform_1x_sse_and_bypass_terrain_band_pruning() {
     let generator = worldgen::TerrainGenerator::new(worldgen::TerrainConfig::default());
     let content = terrain_content_bounds(&generator);
     // (a) 生成器非均匀带内：节点 L1(0, 0, -10) 在 z ∈ [-320, -288]，距相机 z=8 为 d=296m；
-    // 无论干净还是含脏块均按统一 1.0x SSE (≈ 2.94 <= 3.5) 保持 L1；近距节点也遵循同一 1.0x 阈值。
+    // 无论干净还是含脏块均按统一 1.0x 归一化 SSE (≈ 0.00408 <= 0.007) 保持 L1；近距节点也遵循同一 1.0x 阈值。
     let far_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -10));
     let view = LodViewParams {
         camera_pos: [8.0, 16.0, 8.0],
@@ -1499,10 +1499,31 @@ fn non_monotonic_clean_parent_collapses_prev_balance_subtree_matching_cold_start
 fn normalized_sse_thresholds_zoom_and_fine_override_invariants() {
     assert!(LodQuality::High.sse_threshold() < LodQuality::Medium.sse_threshold());
     assert!(LodQuality::Medium.sse_threshold() < LodQuality::Low.sse_threshold());
-    assert_eq!(clamp_sse_threshold(f32::NAN), DEFAULT_SSE_THRESHOLD);
-    assert_eq!(clamp_sse_threshold(f32::INFINITY), DEFAULT_SSE_THRESHOLD);
-    assert_eq!(clamp_sse_threshold(-1.0), MIN_SSE_THRESHOLD);
-    assert_eq!(clamp_sse_threshold(10.0), MAX_SSE_THRESHOLD);
+    assert_eq!(sanitize_sse_threshold_override(None), None);
+    assert_eq!(sanitize_sse_threshold_override(Some(f32::NAN)), None);
+    assert_eq!(sanitize_sse_threshold_override(Some(f32::INFINITY)), None);
+    assert_eq!(
+        sanitize_sse_threshold_override(Some(f32::NEG_INFINITY)),
+        None
+    );
+    assert_eq!(
+        sanitize_sse_threshold_override(Some(-1.0)),
+        Some(MIN_SSE_THRESHOLD)
+    );
+    assert_eq!(
+        sanitize_sse_threshold_override(Some(10.0)),
+        Some(MAX_SSE_THRESHOLD)
+    );
+    // 非有限覆盖不得覆盖当前 quality（如 High）为全局 Medium。
+    let high_with_nan = LodViewParams {
+        quality: LodQuality::High,
+        sse_threshold_override: Some(f32::NAN),
+        ..LodViewParams::default()
+    };
+    assert_eq!(
+        high_with_nan.effective_sse_threshold(),
+        LodQuality::High.sse_threshold()
+    );
 
     // 1. 望远镜拉近（缩小 fov_y）必须在无视物理分辨率的情况下显著提高远距细分精度：
     // 296m 处的 L1(0, 0, -10) (z ∈ [-320, -288))：

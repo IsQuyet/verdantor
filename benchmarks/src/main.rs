@@ -42,7 +42,9 @@ use voxel::{ChunkCoord, MAX_LOD_LEVEL};
 use renderer::camera::{
     CameraPlugin, CameraState, FlyCamera, RenderScalePresenter, RenderSyncStep, ViewConfig,
 };
-use renderer::config::{AntiAliasing, MaxFps, RenderScale, TimeMode, parse_sse_threshold_str};
+use renderer::config::{
+    AntiAliasing, MaxFps, RenderScale, TimeMode, parse_lod_quality_str, parse_sse_threshold_str,
+};
 use renderer::day_night::{
     DayNightPlugin, DayNightStep, HandheldLightStep, TimeOfDay, sample_lighting,
 };
@@ -493,16 +495,9 @@ where
                     "--lod-quality",
                     "--lod-quality 缺少档位参数（应为 low / med / high）",
                 )?;
-                lod_quality = Some(match val.as_str() {
-                    "low" => LodQuality::Low,
-                    "med" | "medium" => LodQuality::Medium,
-                    "high" => LodQuality::High,
-                    other => {
-                        return Err(format!(
-                            "--lod-quality 参数 '{other}' 无效（应为 low / med / high）"
-                        ));
-                    }
-                });
+                lod_quality = Some(
+                    parse_lod_quality_str(&val).map_err(|err| format!("--lod-quality: {err}"))?,
+                );
             }
             "--sse-threshold" => {
                 let val = next_utf8_arg(

@@ -359,14 +359,19 @@ impl VisualStreamer {
         self.scheduling.lod_quality()
     }
 
-    /// 运行时切换 LOD 质量档位，并立即基于权威世界重新计算八叉树 SSE Cut。
+    /// 运行时切换 LOD 质量档位（同时清除精细 SSE 阈值覆盖），并立即基于权威世界重新计算八叉树 SSE Cut。
     pub fn set_lod_quality(&mut self, world: &VoxelWorld, quality: LodQuality) {
-        if self.scheduling.lod_quality() == quality {
+        let has_override = self
+            .scheduling
+            .view()
+            .is_some_and(|view| view.sse_threshold_override.is_some());
+        if self.scheduling.lod_quality() == quality && !has_override {
             return;
         }
         self.scheduling.set_lod_quality(quality);
         if let Some(mut view) = self.scheduling.view() {
             view.quality = quality;
+            view.sse_threshold_override = None;
             self.reconcile_view(world, view, true);
         }
     }

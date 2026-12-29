@@ -239,6 +239,7 @@ pub(super) fn sample_frame_diagnostics(
             ctx.yaw_pitch = cur.yaw_pitch;
             ctx.lod_max = sources.view_config.lod_max;
             ctx.lod_quality = sources.view_config.lod_quality.label().to_owned();
+            ctx.sse_threshold_effective = sources.view_config.effective_sse_threshold();
             ctx.loaded_chunks = cur.loaded_chunks;
             ctx.visible_meshes = cur.visible_meshes;
             ctx.p50_ms = perf.p50_ms;

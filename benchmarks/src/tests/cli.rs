@@ -95,9 +95,28 @@ fn bench_cli_parses_suites_stages_flags_and_rejects_invalid_combinations() {
     assert_eq!(full.lod_max, Some(4));
     assert_eq!(full.lod_quality, Some(LodQuality::High));
     assert_eq!(full.sse_threshold, Some(0.0055));
-    assert!(parse_args_from(["--bench-scene", "--sse-threshold", "0.0"]).is_err());
-    assert!(parse_args_from(["--bench-scene", "--sse-threshold", "NaN"]).is_err());
-    assert!(parse_args_from(["--bench-scene", "--sse-threshold", "0.5"]).is_err());
+    assert_eq!(
+        parse_args_from(["--bench-scene", "--sse-threshold", "0.0005"])
+            .unwrap()
+            .unwrap()
+            .sse_threshold,
+        Some(renderer::MIN_SSE_THRESHOLD)
+    );
+    assert_eq!(
+        parse_args_from(["--bench-scene", "--sse-threshold", "0.25"])
+            .unwrap()
+            .unwrap()
+            .sse_threshold,
+        Some(renderer::MAX_SSE_THRESHOLD)
+    );
+    for bad in [
+        "0.0", "-0.0", "-0.01", "0.00049", "0.2501", "0.5", "NaN", "inf", "-inf",
+    ] {
+        assert!(
+            parse_args_from(["--bench-scene", "--sse-threshold", bad]).is_err(),
+            "must reject --sse-threshold '{bad}'"
+        );
+    }
     assert_eq!(full.render_scale, Some(RenderScale::Scale75));
     assert_eq!(full.anti_aliasing, Some(AntiAliasing::Taa));
     assert_eq!(full.resolution, Some((1920, 1080)));
