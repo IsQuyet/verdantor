@@ -31,6 +31,7 @@ use voxel::{
 use world::{ColdChunkSource, VoxelWorld};
 use worldgen::{TerrainGenerator, WorldgenScratch};
 
+pub use self::scheduling::SchedulingFrustum;
 use self::{
     delivery::VisualDelivery, delivery_key::DeliveryKey, lighting_state::LightingScheduler,
     residency::VisualResidency, scheduling::ViewScheduler,

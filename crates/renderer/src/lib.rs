@@ -33,9 +33,9 @@ pub use lod_tree::{
     LodTree, LodViewParams, terrain_content_bounds,
 };
 pub use visual_streamer::{
-    DEFAULT_INTERACTIVE_LIGHT_BUDGET, ThreadBudget, VisualEvent, VisualStats, VisualStreamer,
-    VisualStreamerConfig, VisualSwapBatch, active_thread_budget, compute_thread_budget,
-    visual_worker_threads,
+    DEFAULT_INTERACTIVE_LIGHT_BUDGET, SchedulingFrustum, ThreadBudget, VisualEvent, VisualStats,
+    VisualStreamer, VisualStreamerConfig, VisualSwapBatch, active_thread_budget,
+    compute_thread_budget, visual_worker_threads,
 };
 pub use world_sync::{ActiveVoxelWorld, VisualHost};
 

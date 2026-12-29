@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -173,10 +174,12 @@ impl WorldSyncState {
 
         let profiling = self.detailed_profiling;
 
-        // 1. 优先按距焦点由近到远提交全量就绪的权威原子换挡批次（单帧整批安装并退役旧网格）。
+        let frustum = self.scheduling_frustum;
+
+        // 1. 优先按视锥分层与距焦点由近到远提交全量就绪的权威原子换挡批次（单帧整批安装并退役旧网格）。
         if !self.pending_swaps.is_empty() {
             let swap_t0 = profiling.then(Instant::now);
-            let mut ready_swaps: Vec<(bool, i128, u64)> = self
+            let mut ready_swaps: Vec<(u8, bool, i128, u64)> = self
                 .pending_swaps
                 .iter()
                 .map(|(&id, batch)| {
@@ -186,14 +189,24 @@ impl WorldSyncState {
                         .map(|&c| lod_dist_sq(focus, c))
                         .min()
                         .unwrap_or(0);
+                    let frustum_tier = match frustum.as_ref() {
+                        None => 0,
+                        Some(f) => {
+                            let any_in_installs =
+                                batch.installs.keys().any(|&c| f.tier_for_lod(c) == 0);
+                            let any_in_unloads = batch.installs.is_empty()
+                                && batch.unloads.iter().any(|&c| f.tier_for_lod(c) == 0);
+                            u8::from(!(any_in_installs || any_in_unloads))
+                        }
+                    };
                     let is_coarsen = batch.installs.keys().any(|c| c.level > 0)
                         && batch.unloads.iter().any(|u| u.level == 0);
-                    (!is_coarsen, min_dist, id)
+                    (frustum_tier, !is_coarsen, min_dist, id)
                 })
                 .collect();
             ready_swaps.sort_unstable();
 
-            for (_, _, swap_id) in ready_swaps {
+            for (_, _, _, swap_id) in ready_swaps {
                 if installed_this_frame >= 1 {
                     if installed_this_frame >= max_count {
                         break;
@@ -218,7 +231,7 @@ impl WorldSyncState {
             }
         }
 
-        // 2. 安装不隶属于换挡批次的独立新网格（如冷加载与远景新增块）。
+        // 2. 安装不隶属于换挡批次的独立新网格（视锥内粗层优先铺满地平线，再由近到远细化）。
         if !self.pending_install.is_empty() {
             let standalone_t0 = profiling.then(Instant::now);
             let mut candidates = std::mem::take(&mut self.candidates);
@@ -228,11 +241,17 @@ impl WorldSyncState {
                     !self.coord_to_swap.contains_key(&coord),
                     "pending_install 仅存放独立非换挡条目: {coord:?}"
                 );
-                candidates.push((lod_dist_sq(focus, coord), coord));
+                let frustum_tier = frustum.as_ref().map_or(0, |f| f.tier_for_lod(coord));
+                candidates.push((
+                    frustum_tier,
+                    Reverse(coord.level),
+                    lod_dist_sq(focus, coord),
+                    coord,
+                ));
             }
             candidates.sort_unstable();
 
-            for &(_, coord) in &candidates {
+            for &(_, _, _, coord) in &candidates {
                 if !self.pending_install.contains_key(&coord) {
                     continue;
                 }

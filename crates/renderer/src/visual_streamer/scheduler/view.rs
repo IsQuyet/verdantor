@@ -15,8 +15,8 @@ use crate::{
     },
     mesh_cache::{CachedMesh, L0GeometryStamp},
     visual_streamer::{
-        CAMERA_ROOT_VERT_MARGIN_M, VisualStreamer, delivery_key::DeliveryKey, streamer_pool,
-        transition::TransitionAction, within_radius,
+        CAMERA_ROOT_VERT_MARGIN_M, VisualStreamer, delivery_key::DeliveryKey,
+        scheduling::SchedulingFrustum, streamer_pool, transition::TransitionAction, within_radius,
     },
 };
 
@@ -60,6 +60,35 @@ impl VisualStreamer {
     /// 使用完整相机视图参数更新自顶向下八叉树 SSE Cut，延后至同帧紧随其后的 `poll_with_budget` 统一派发一次。
     pub fn update_view_for_poll(&mut self, world: &VoxelWorld, view: LodViewParams) {
         self.update_view_inner(world, view, false);
+    }
+
+    /// 返回当前生效的轻量调度视锥（若为 `None` 则退化为纯距离与粗层优先调度）。
+    #[must_use]
+    pub const fn scheduling_frustum(&self) -> Option<SchedulingFrustum> {
+        self.scheduling.frustum()
+    }
+
+    /// 轻量更新调度优先级视锥（朝向或位置变化超阈值时置脏调度堆标记，绝不触发 `reconcile_view`）。
+    pub fn update_frustum(&mut self, frustum: Option<SchedulingFrustum>) {
+        match (self.scheduling.frustum(), frustum) {
+            (None, None) => return,
+            (Some(prev), Some(next)) => {
+                if !prev.exceeds_update_threshold(&next) {
+                    if prev.origin_chunk != next.origin_chunk {
+                        self.scheduling.set_frustum(Some(next));
+                        self.lighting.set_frustum(Some(next));
+                    }
+                    return;
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {}
+        }
+        self.scheduling.set_frustum(frustum);
+        self.scheduling.mark_frustum_dirty();
+        self.lighting.set_frustum(frustum);
+        if !self.delivery.stale_ancestor_counts_is_empty() {
+            self.delivery.mark_coarsening_priorities_dirty();
+        }
     }
 
     fn update_view_inner(

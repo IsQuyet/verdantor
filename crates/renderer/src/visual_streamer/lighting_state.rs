@@ -9,7 +9,7 @@ use voxel::{ChunkCoord, ChunkData, RegionState};
 use world::VoxelWorld;
 use worldgen::TerrainGenerator;
 
-use super::{LIGHT_MICRO_BATCH_SEEDS, VisualEvent, distance_sq};
+use super::{LIGHT_MICRO_BATCH_SEEDS, VisualEvent, distance_sq, scheduling::SchedulingFrustum};
 use crate::lighting::{ChunkLightSummary, LightChunkUpdate, LightWorld};
 
 /// `relight_dirty_chunks` 所需的跨子系统只读体素视图。
@@ -20,9 +20,10 @@ pub(super) struct SkyOcclusionContext<'a> {
     pub(super) supply: &'a HashMap<ChunkCoord, Arc<ChunkData>>,
 }
 
-/// 最小距离优先堆条目（`dist2` 越小优先级越高）。
+/// 视锥感知最小距离优先堆条目（`frustum_tier` 越小、同层 `dist2` 越小优先级越高）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DistanceEntry {
+    frustum_tier: u8,
     dist2: i128,
     coord: ChunkCoord,
 }
@@ -30,7 +31,10 @@ struct DistanceEntry {
 impl Ord for DistanceEntry {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other.dist2.cmp(&self.dist2)
+        other
+            .frustum_tier
+            .cmp(&self.frustum_tier)
+            .then_with(|| other.dist2.cmp(&self.dist2))
     }
 }
 
@@ -99,6 +103,7 @@ fn dist_heapify(heap: &mut [DistanceEntry]) {
 /// 光照调度器（内部状态字段严格私有）。
 pub(super) struct LightingScheduler {
     light: LightWorld,
+    frustum: Option<SchedulingFrustum>,
     pending_light_dirty_set: HashSet<ChunkCoord>,
     pending_light_dirty_heap: Vec<DistanceEntry>,
     pending_light_dirty_focus: Option<ChunkCoord>,
@@ -115,6 +120,7 @@ impl LightingScheduler {
     pub(super) fn new() -> Self {
         Self {
             light: LightWorld::new(),
+            frustum: None,
             pending_light_dirty_set: HashSet::new(),
             pending_light_dirty_heap: Vec::new(),
             pending_light_dirty_focus: None,
@@ -129,6 +135,7 @@ impl LightingScheduler {
     }
 
     pub(super) fn clear_pending_and_sky_cache(&mut self) {
+        self.frustum = None;
         self.pending_light_dirty_set.clear();
         self.pending_light_dirty_heap.clear();
         self.pending_light_dirty_focus = None;
@@ -139,6 +146,21 @@ impl LightingScheduler {
         self.pending_summary_order_dirty = false;
         self.pending_light_unloads.clear();
         self.dirty_sky_col_blocked.clear();
+    }
+
+    #[inline]
+    fn frustum_tier(&self, coord: ChunkCoord) -> u8 {
+        self.frustum.as_ref().map_or(0, |f| f.tier_for_chunk(coord))
+    }
+
+    pub(super) fn set_frustum(&mut self, frustum: Option<SchedulingFrustum>) {
+        self.frustum = frustum;
+        if !self.pending_light_dirty_set.is_empty() {
+            self.pending_light_dirty_heap_dirty = true;
+        }
+        if !self.pending_summary_extract.is_empty() {
+            self.pending_summary_order_dirty = true;
+        }
     }
 
     #[inline]
@@ -170,16 +192,21 @@ impl LightingScheduler {
         if let Some(focus) = self.pending_light_dirty_focus
             && !self.pending_light_dirty_heap_dirty
         {
+            let frustum_tier = self.frustum_tier(coord);
             dist_heap_push(
                 &mut self.pending_light_dirty_heap,
                 DistanceEntry {
+                    frustum_tier,
                     dist2: distance_sq(focus, coord),
                     coord,
                 },
             );
         } else {
-            self.pending_light_dirty_heap
-                .push(DistanceEntry { dist2: 0, coord });
+            self.pending_light_dirty_heap.push(DistanceEntry {
+                frustum_tier: 0,
+                dist2: 0,
+                coord,
+            });
             self.pending_light_dirty_heap_dirty = true;
         }
     }
@@ -222,16 +249,21 @@ impl LightingScheduler {
             if let Some(focus) = self.pending_summary_order_focus
                 && !self.pending_summary_order_dirty
             {
+                let frustum_tier = self.frustum_tier(coord);
                 dist_heap_push(
                     &mut self.pending_summary_heap,
                     DistanceEntry {
+                        frustum_tier,
                         dist2: distance_sq(focus, coord),
                         coord,
                     },
                 );
             } else {
-                self.pending_summary_heap
-                    .push(DistanceEntry { dist2: 0, coord });
+                self.pending_summary_heap.push(DistanceEntry {
+                    frustum_tier: 0,
+                    dist2: 0,
+                    coord,
+                });
                 self.pending_summary_order_dirty = true;
             }
         }
@@ -503,12 +535,14 @@ impl LightingScheduler {
             self.pending_summary_extract
                 .retain(|c, _| is_chunk_resident(*c));
             self.pending_summary_heap.clear();
+            let frustum = self.frustum.as_ref();
             self.pending_summary_heap
                 .extend(
                     self.pending_summary_extract
                         .keys()
                         .copied()
                         .map(|coord| DistanceEntry {
+                            frustum_tier: frustum.map_or(0, |f| f.tier_for_chunk(coord)),
                             dist2: distance_sq(focus_chunk, coord),
                             coord,
                         }),
@@ -615,10 +649,12 @@ impl LightingScheduler {
         {
             self.pending_light_dirty_heap.clear();
             let light = &self.light;
+            let frustum = self.frustum.as_ref();
             let heap = &mut self.pending_light_dirty_heap;
             self.pending_light_dirty_set.retain(|&c| {
                 if is_chunk_resident(c) || light.has_column_below(c) {
                     heap.push(DistanceEntry {
+                        frustum_tier: frustum.map_or(0, |f| f.tier_for_chunk(c)),
                         dist2: distance_sq(focus_chunk, c),
                         coord: c,
                     });

@@ -14,7 +14,8 @@ use world::VoxelWorld;
 
 use super::{
     DEFAULT_INTERACTIVE_LIGHT_BUDGET, INTERACTIVE_GEN_LIMIT_THRESHOLD, LIGHT_MICRO_BATCH_SEEDS,
-    VisualEvent, VisualStreamer, streamer_pool, transition::TransitionAction, world_distance_sq,
+    VisualEvent, VisualStreamer, delivery::CoarsenPriority, streamer_pool,
+    transition::TransitionAction, world_distance_sq,
 };
 use crate::{lighting::ChunkLightSummary, lod_tree::FastHashMap};
 
@@ -49,6 +50,7 @@ const MANHATTAN_2_OFFSETS: [[i64; 3]; 25] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CoarsenEntry {
+    frustum_tier: u8,
     level: u8,
     dist2: i128,
     lod: LodCoord,
@@ -57,8 +59,10 @@ struct CoarsenEntry {
 impl Ord for CoarsenEntry {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.level
-            .cmp(&other.level)
+        other
+            .frustum_tier
+            .cmp(&self.frustum_tier)
+            .then_with(|| self.level.cmp(&other.level))
             .then_with(|| other.dist2.cmp(&self.dist2))
     }
 }
@@ -72,6 +76,9 @@ impl PartialOrd for CoarsenEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RegularEntry {
+    is_backed: bool,
+    frustum_tier: u8,
+    level: u8,
     dist2: i128,
     lod: LodCoord,
 }
@@ -79,7 +86,20 @@ struct RegularEntry {
 impl Ord for RegularEntry {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other.dist2.cmp(&self.dist2)
+        other.is_backed.cmp(&self.is_backed).then_with(|| {
+            if !self.is_backed {
+                other
+                    .frustum_tier
+                    .cmp(&self.frustum_tier)
+                    .then_with(|| self.level.cmp(&other.level))
+                    .then_with(|| other.dist2.cmp(&self.dist2))
+            } else {
+                other
+                    .frustum_tier
+                    .cmp(&self.frustum_tier)
+                    .then_with(|| other.dist2.cmp(&self.dist2))
+            }
+        })
     }
 }
 
@@ -174,17 +194,16 @@ fn heap_pop<T: Ord>(
     pos: &mut HashMap<LodCoord, (bool, usize)>,
     is_coarsen: bool,
     coord_of: fn(&T) -> LodCoord,
-) -> Option<LodCoord> {
+) -> Option<T> {
     if heap.is_empty() {
         return None;
     }
     let root = heap.swap_remove(0);
-    let coord = coord_of(&root);
-    pos.remove(&coord);
+    pos.remove(&coord_of(&root));
     if !heap.is_empty() {
         heap_sift_down(heap, pos, is_coarsen, 0, coord_of);
     }
-    Some(coord)
+    Some(root)
 }
 
 fn heap_remove_at<T: Ord>(
@@ -203,12 +222,15 @@ fn heap_remove_at<T: Ord>(
     }
 }
 
-/// 粗尺度（`L1..=L4`）待构网双索引二叉堆（消除远景粗化饥饿与每帧全表重排）。
+/// 粗尺度（`L1..=L4`）待构网双索引二叉堆（区分粗化过渡、无兜底空白粗节点与已有粗壳细化节点）。
 #[derive(Default, Clone)]
 pub(super) struct PendingLodQueue {
     coarsen: Vec<CoarsenEntry>,
     regular: Vec<RegularEntry>,
     pos: HashMap<LodCoord, (bool, usize)>,
+    blank_count: usize,
+    scratch_coarsen: Vec<CoarsenEntry>,
+    scratch_regular: Vec<RegularEntry>,
 }
 
 impl PendingLodQueue {
@@ -223,6 +245,11 @@ impl PendingLodQueue {
     }
 
     #[inline]
+    pub(super) const fn has_blank(&self) -> bool {
+        self.blank_count > 0
+    }
+
+    #[inline]
     pub(super) fn contains(&self, lod: LodCoord) -> bool {
         self.pos.contains_key(&lod)
     }
@@ -231,24 +258,50 @@ impl PendingLodQueue {
         self.coarsen.clear();
         self.regular.clear();
         self.pos.clear();
+        self.blank_count = 0;
     }
 
-    pub(super) fn push_coarsen(&mut self, level: u8, dist2: i128, lod: LodCoord) -> bool {
+    pub(super) fn push_coarsen(
+        &mut self,
+        prio: CoarsenPriority,
+        dist2: i128,
+        lod: LodCoord,
+    ) -> bool {
         if self.pos.contains_key(&lod) {
             return false;
         }
         let idx = self.coarsen.len();
-        self.coarsen.push(CoarsenEntry { level, dist2, lod });
+        self.coarsen.push(CoarsenEntry {
+            frustum_tier: prio.frustum_tier,
+            level: prio.level,
+            dist2,
+            lod,
+        });
         heap_sift_up(&mut self.coarsen, &mut self.pos, true, idx, coarsen_coord);
         true
     }
 
-    pub(super) fn push_regular(&mut self, dist2: i128, lod: LodCoord) -> bool {
+    pub(super) fn push_regular(
+        &mut self,
+        is_backed: bool,
+        frustum_tier: u8,
+        dist2: i128,
+        lod: LodCoord,
+    ) -> bool {
         if self.pos.contains_key(&lod) {
             return false;
         }
+        if !is_backed {
+            self.blank_count += 1;
+        }
         let idx = self.regular.len();
-        self.regular.push(RegularEntry { dist2, lod });
+        self.regular.push(RegularEntry {
+            is_backed,
+            frustum_tier,
+            level: lod.level,
+            dist2,
+            lod,
+        });
         heap_sift_up(&mut self.regular, &mut self.pos, false, idx, regular_coord);
         true
     }
@@ -260,18 +313,32 @@ impl PendingLodQueue {
         if is_coarsen {
             heap_remove_at(&mut self.coarsen, &mut self.pos, true, idx, coarsen_coord);
         } else {
+            if !self.regular[idx].is_backed {
+                self.blank_count -= 1;
+            }
             heap_remove_at(&mut self.regular, &mut self.pos, false, idx, regular_coord);
         }
         true
     }
 
+    fn pop_coarsen(&mut self) -> Option<LodCoord> {
+        heap_pop(&mut self.coarsen, &mut self.pos, true, coarsen_coord).map(|e| e.lod)
+    }
+
+    fn pop_regular(&mut self) -> Option<LodCoord> {
+        heap_pop(&mut self.regular, &mut self.pos, false, regular_coord).map(|e| {
+            if !e.is_backed {
+                self.blank_count -= 1;
+            }
+            e.lod
+        })
+    }
+
     pub(super) fn pop_fair(&mut self, prefer_coarsen: bool) -> Option<LodCoord> {
         if prefer_coarsen {
-            heap_pop(&mut self.coarsen, &mut self.pos, true, coarsen_coord)
-                .or_else(|| heap_pop(&mut self.regular, &mut self.pos, false, regular_coord))
+            self.pop_coarsen().or_else(|| self.pop_regular())
         } else {
-            heap_pop(&mut self.regular, &mut self.pos, false, regular_coord)
-                .or_else(|| heap_pop(&mut self.coarsen, &mut self.pos, true, coarsen_coord))
+            self.pop_regular().or_else(|| self.pop_coarsen())
         }
     }
 
@@ -292,12 +359,16 @@ impl PendingLodQueue {
                 false
             }
         });
+        let blank_count = &mut self.blank_count;
         let mut regular_changed = false;
         self.regular.retain(|entry| {
             if keep(entry.lod) {
                 true
             } else {
                 pos.remove(&entry.lod);
+                if !entry.is_backed {
+                    *blank_count -= 1;
+                }
                 regular_changed = true;
                 false
             }
@@ -312,40 +383,40 @@ impl PendingLodQueue {
 
     pub(super) fn reclassify_and_sort(
         &mut self,
-        mut classify: impl FnMut(LodCoord) -> (Option<u8>, i128),
+        mut classify: impl FnMut(LodCoord) -> (Option<CoarsenPriority>, bool, u8, i128),
     ) {
         if self.pos.is_empty() {
             return;
         }
-        let mut prev_coarsen = std::mem::take(&mut self.coarsen);
-        let mut prev_regular = std::mem::take(&mut self.regular);
-        for entry in prev_coarsen.drain(..) {
-            let (coarsen_lvl, dist2) = classify(entry.lod);
-            if let Some(level) = coarsen_lvl {
+        self.scratch_coarsen.clear();
+        self.scratch_regular.clear();
+        self.blank_count = 0;
+        std::mem::swap(&mut self.coarsen, &mut self.scratch_coarsen);
+        std::mem::swap(&mut self.regular, &mut self.scratch_regular);
+        for entry in self
+            .scratch_coarsen
+            .drain(..)
+            .map(|e| e.lod)
+            .chain(self.scratch_regular.drain(..).map(|e| e.lod))
+        {
+            let (coarsen_prio, is_backed, frustum_tier, dist2) = classify(entry);
+            if let Some(prio) = coarsen_prio {
                 self.coarsen.push(CoarsenEntry {
-                    level,
+                    frustum_tier: prio.frustum_tier,
+                    level: prio.level,
                     dist2,
-                    lod: entry.lod,
+                    lod: entry,
                 });
             } else {
+                if !is_backed {
+                    self.blank_count += 1;
+                }
                 self.regular.push(RegularEntry {
+                    is_backed,
+                    frustum_tier,
+                    level: entry.level,
                     dist2,
-                    lod: entry.lod,
-                });
-            }
-        }
-        for entry in prev_regular.drain(..) {
-            let (coarsen_lvl, dist2) = classify(entry.lod);
-            if let Some(level) = coarsen_lvl {
-                self.coarsen.push(CoarsenEntry {
-                    level,
-                    dist2,
-                    lod: entry.lod,
-                });
-            } else {
-                self.regular.push(RegularEntry {
-                    dist2,
-                    lod: entry.lod,
+                    lod: entry,
                 });
             }
         }
@@ -356,7 +427,13 @@ impl PendingLodQueue {
         self.coarsen.iter().map(|entry| entry.lod).collect()
     }
 
-    pub(super) fn reclassify_single(&mut self, lod: LodCoord, new_level: Option<u8>) {
+    pub(super) fn reclassify_single(
+        &mut self,
+        lod: LodCoord,
+        new_coarsen: Option<CoarsenPriority>,
+        is_backed: bool,
+        frustum_tier: u8,
+    ) {
         let Some(&(is_coarsen, idx)) = self.pos.get(&lod) else {
             return;
         };
@@ -366,19 +443,24 @@ impl PendingLodQueue {
             self.regular[idx].dist2
         };
         if is_coarsen
-            && let Some(lvl) = new_level
-            && self.coarsen[idx].level == lvl
+            && let Some(prio) = new_coarsen
+            && self.coarsen[idx].frustum_tier == prio.frustum_tier
+            && self.coarsen[idx].level == prio.level
         {
             return;
         }
-        if !is_coarsen && new_level.is_none() {
+        if !is_coarsen
+            && new_coarsen.is_none()
+            && self.regular[idx].is_backed == is_backed
+            && self.regular[idx].frustum_tier == frustum_tier
+        {
             return;
         }
         self.remove(lod);
-        if let Some(lvl) = new_level {
-            self.push_coarsen(lvl, dist2, lod);
+        if let Some(prio) = new_coarsen {
+            self.push_coarsen(prio, dist2, lod);
         } else {
-            self.push_regular(dist2, lod);
+            self.push_regular(is_backed, frustum_tier, dist2, lod);
         }
     }
 }
@@ -614,13 +696,19 @@ impl VisualStreamer {
     }
 
     pub(super) fn refresh_coarsening_priorities(&mut self) {
-        let mut best_act: FastHashMap<TransitionAction, u8> = FastHashMap::default();
-        let mut buckets: [Vec<TransitionAction>; voxel::LOD_LEVEL_COUNT] = Default::default();
+        let frustum = self.scheduling.frustum();
+        let mut best_act: FastHashMap<TransitionAction, CoarsenPriority> = FastHashMap::default();
+        let mut buckets: [[Vec<TransitionAction>; voxel::LOD_LEVEL_COUNT]; 2] = Default::default();
         for anc in self.delivery.stale_ancestor_counts_iter() {
             if anc.level > 0 && self.is_desired(anc) && !self.is_delivered(anc) {
+                let tier = frustum.map_or(0, |f| f.tier_for_lod(anc));
+                let prio = CoarsenPriority {
+                    frustum_tier: tier,
+                    level: anc.level,
+                };
                 let root = TransitionAction::Deliver(anc);
-                best_act.insert(root, anc.level);
-                buckets[anc.level as usize].push(root);
+                best_act.insert(root, prio);
+                buckets[tier as usize][anc.level as usize].push(root);
             }
         }
         if best_act.is_empty() {
@@ -635,51 +723,63 @@ impl VisualStreamer {
         }
         let include_l0_leaves = !self.delivery.pending_spec_updates_is_empty();
         let mut memo = super::transition::PriorityDepMemo::default();
-        let mut priorities: HashMap<LodCoord, u8> = HashMap::new();
-        for prio in (1..voxel::LOD_LEVEL_COUNT).rev() {
-            let prio_u8 = prio as u8;
-            while let Some(act) = buckets[prio].pop() {
-                if best_act.get(&act).copied().unwrap_or(0) > prio_u8 {
-                    continue;
-                }
-                match act {
-                    TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
-                        if lod.level > 0 {
-                            priorities
-                                .entry(lod)
-                                .and_modify(|p| *p = (*p).max(prio_u8))
-                                .or_insert(prio_u8);
-                        }
-                        self.push_action_dependencies_memoized(act, &mut memo, &mut |dep| {
-                            if prio_u8 > best_act.get(&dep).copied().unwrap_or(0) {
-                                best_act.insert(dep, prio_u8);
-                                buckets[prio].push(dep);
-                            }
-                        });
+        let mut priorities: HashMap<LodCoord, CoarsenPriority> = HashMap::new();
+        for (tier, tier_buckets) in buckets.iter_mut().enumerate() {
+            for prio in (1..voxel::LOD_LEVEL_COUNT).rev() {
+                let prio_val = CoarsenPriority {
+                    frustum_tier: tier as u8,
+                    level: prio as u8,
+                };
+                while let Some(act) = tier_buckets[prio].pop() {
+                    if best_act.get(&act).copied().is_some_and(|b| b > prio_val) {
+                        continue;
                     }
-                    TransitionAction::Refine(anc) => {
-                        self.for_each_desired_leaf_for_priority(
-                            anc,
-                            include_l0_leaves,
-                            &mut |leaf| {
-                                if leaf.level > 0 && !self.is_delivered(leaf) {
-                                    priorities
-                                        .entry(leaf)
-                                        .and_modify(|p| *p = (*p).max(prio_u8))
-                                        .or_insert(prio_u8);
+                    match act {
+                        TransitionAction::Deliver(lod) | TransitionAction::UpdateSpec(lod) => {
+                            if lod.level > 0 {
+                                priorities
+                                    .entry(lod)
+                                    .and_modify(|p| *p = (*p).max(prio_val))
+                                    .or_insert(prio_val);
+                            }
+                            self.push_action_dependencies_memoized(act, &mut memo, &mut |dep| {
+                                if prio_val
+                                    > best_act.get(&dep).copied().unwrap_or(CoarsenPriority::MIN)
+                                {
+                                    best_act.insert(dep, prio_val);
+                                    tier_buckets[prio].push(dep);
                                 }
-                                self.push_leaf_boundary_deps_memoized(
-                                    leaf,
-                                    &mut memo,
-                                    &mut |dep| {
-                                        if prio_u8 > best_act.get(&dep).copied().unwrap_or(0) {
-                                            best_act.insert(dep, prio_u8);
-                                            buckets[prio].push(dep);
-                                        }
-                                    },
-                                );
-                            },
-                        );
+                            });
+                        }
+                        TransitionAction::Refine(anc) => {
+                            self.for_each_desired_leaf_for_priority(
+                                anc,
+                                include_l0_leaves,
+                                &mut |leaf| {
+                                    if leaf.level > 0 && !self.is_delivered(leaf) {
+                                        priorities
+                                            .entry(leaf)
+                                            .and_modify(|p| *p = (*p).max(prio_val))
+                                            .or_insert(prio_val);
+                                    }
+                                    self.push_leaf_boundary_deps_memoized(
+                                        leaf,
+                                        &mut memo,
+                                        &mut |dep| {
+                                            if prio_val
+                                                > best_act
+                                                    .get(&dep)
+                                                    .copied()
+                                                    .unwrap_or(CoarsenPriority::MIN)
+                                            {
+                                                best_act.insert(dep, prio_val);
+                                                tier_buckets[prio].push(dep);
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -706,16 +806,24 @@ impl VisualStreamer {
         if self.scheduling.pending_lod_needs_reclassify(focus) {
             return;
         }
+        let frustum = self.scheduling.frustum();
         for &lod in changed_lods {
-            let new_level = self.delivery.coarsening_priority_level(lod);
+            let tier = frustum.as_ref().map_or(0, |f| f.tier_for_lod(lod));
+            let new_prio = self.delivery.coarsening_priority(lod, tier);
+            let is_backed = self.delivery.is_lod_backed(lod);
             self.scheduling
-                .reclassify_pending_lod_single(lod, new_level);
+                .reclassify_pending_lod_single(lod, new_prio, is_backed, tier);
         }
         if had_ancestor_flip {
             let delivery = &self.delivery;
             self.scheduling
                 .reclassify_pending_lod_coarsen_entries(|lod| {
-                    delivery.coarsening_priority_level(lod)
+                    let tier = frustum.as_ref().map_or(0, |f| f.tier_for_lod(lod));
+                    (
+                        delivery.coarsening_priority(lod, tier),
+                        delivery.is_lod_backed(lod),
+                        tier,
+                    )
                 });
         }
     }
@@ -728,7 +836,14 @@ impl VisualStreamer {
     }
 
     pub(super) fn coarsening_priority_level(&self, lod: LodCoord) -> Option<u8> {
-        self.delivery.coarsening_priority_level(lod)
+        let tier = self
+            .scheduling
+            .frustum()
+            .as_ref()
+            .map_or(0, |f| f.tier_for_lod(lod));
+        self.delivery
+            .coarsening_priority(lod, tier)
+            .map(|p| p.level)
     }
 
     pub(super) fn enqueue_pending_lod(
@@ -741,30 +856,36 @@ impl VisualStreamer {
             return;
         }
         let dist2 = world_distance_sq(focus_chunk, lod);
+        let tier = self
+            .scheduling
+            .frustum()
+            .as_ref()
+            .map_or(0, |f| f.tier_for_lod(lod));
+        let is_backed = self.delivery.is_lod_backed(lod);
         if !sort_immediately {
-            if let Some(lvl) = self.coarsening_priority_level(lod) {
+            if let Some(prio) = self.delivery.coarsening_priority(lod, tier) {
                 self.scheduling
-                    .push_pending_lod_coarsen(lvl, dist2, lod, focus_chunk);
+                    .push_pending_lod_coarsen(prio, dist2, lod, focus_chunk);
             } else {
                 self.scheduling
-                    .push_pending_lod_regular(dist2, lod, focus_chunk);
+                    .push_pending_lod_regular(is_backed, tier, dist2, lod, focus_chunk);
             }
             return;
         }
         if self.delivery.coarsening_priorities_dirty() {
             self.scheduling
-                .push_pending_lod_regular(dist2, lod, focus_chunk);
+                .push_pending_lod_regular(is_backed, tier, dist2, lod, focus_chunk);
             self.reclassify_and_sort_pending_lod(focus_chunk);
             return;
         }
-        if let Some(lvl) = self.coarsening_priority_level(lod) {
+        if let Some(prio) = self.delivery.coarsening_priority(lod, tier) {
             let _ = self
                 .scheduling
-                .push_pending_lod_coarsen(lvl, dist2, lod, focus_chunk);
+                .push_pending_lod_coarsen(prio, dist2, lod, focus_chunk);
         } else {
-            let _ = self
-                .scheduling
-                .push_pending_lod_regular(dist2, lod, focus_chunk);
+            let _ =
+                self.scheduling
+                    .push_pending_lod_regular(is_backed, tier, dist2, lod, focus_chunk);
         }
     }
 
@@ -778,10 +899,14 @@ impl VisualStreamer {
             return;
         }
         let delivery = &self.delivery;
+        let frustum = self.scheduling.frustum();
         self.scheduling
             .reclassify_and_sort_pending_lod(focus_chunk, |lod| {
+                let tier = frustum.as_ref().map_or(0, |f| f.tier_for_lod(lod));
                 (
-                    delivery.coarsening_priority_level(lod),
+                    delivery.coarsening_priority(lod, tier),
+                    delivery.is_lod_backed(lod),
+                    tier,
                     world_distance_sq(focus_chunk, lod),
                 )
             });

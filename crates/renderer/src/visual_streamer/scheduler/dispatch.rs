@@ -203,8 +203,107 @@ impl VisualStreamer {
     /// 派发后台视觉生成/构网任务，并将缓存命中与纯均匀空块短路写入 `staged_meshes`。
     pub(in crate::visual_streamer) fn dispatch_pending(&mut self, world: &VoxelWorld) {
         let center = self.scheduling.focus_chunk();
+        if self.scheduling.view().is_some()
+            && !self.scheduling.pending_lod_is_empty()
+            && (self.delivery.coarsening_priorities_dirty()
+                || self.scheduling.pending_lod_needs_reclassify(center))
+        {
+            self.reclassify_and_sort_pending_lod(center);
+        }
 
-        while self.scheduling.in_flight_gen_len() < self.config.max_in_flight_gen {
+        let has_blank_coarse =
+            self.scheduling.view().is_some() && self.scheduling.has_pending_blank_lod();
+
+        if has_blank_coarse {
+            let visual_mesh_slots = self
+                .config
+                .max_in_flight_mesh
+                .saturating_sub(self.scheduling.total_mesh_in_flight());
+            if visual_mesh_slots > 0 {
+                // 存在无屏幕兜底的空白粗节点时，优先将大部分构网槽位与线程池算力喂给粗层铺底，
+                // 同时为近景/视锥内 L0 保留确定保底槽位（1/4 并发），防止脚下区域饿死。
+                let l0_floor = if self.config.max_in_flight_mesh >= 4 {
+                    (self.config.max_in_flight_mesh / 4).max(1)
+                } else if self.config.max_in_flight_mesh >= 2 {
+                    1
+                } else {
+                    0
+                };
+                let l0_reserve = l0_floor
+                    .saturating_sub(self.scheduling.in_flight_mesh_len())
+                    .min(self.scheduling.ready_mesh_len())
+                    .min(visual_mesh_slots);
+                let lod_budget = visual_mesh_slots.saturating_sub(l0_reserve);
+                let mut dispatched_lod = self.dispatch_pending_lod(world, lod_budget);
+                let visual_l0_budget = visual_mesh_slots.saturating_sub(dispatched_lod);
+                let spawned_visual_l0 =
+                    if visual_l0_budget > 0 && !self.scheduling.ready_mesh_is_empty() {
+                        self.dispatch_ready_l0_meshes(world, center, visual_l0_budget)
+                    } else {
+                        0
+                    };
+                let remaining_slots =
+                    visual_mesh_slots.saturating_sub(dispatched_lod + spawned_visual_l0);
+                if remaining_slots > 0 && !self.scheduling.pending_lod_is_empty() {
+                    dispatched_lod += self.dispatch_pending_lod(world, remaining_slots);
+                }
+                let _ = dispatched_lod;
+            }
+            let blank_gen_limit = (self.config.max_in_flight_gen / 4).clamp(1, 32);
+            self.dispatch_pending_gen(world, blank_gen_limit);
+            return;
+        }
+
+        self.dispatch_pending_gen(world, self.config.max_in_flight_gen);
+
+        let total_mesh_in_flight = self.scheduling.total_mesh_in_flight();
+        let visual_mesh_slots = self
+            .config
+            .max_in_flight_mesh
+            .saturating_sub(total_mesh_in_flight);
+        if visual_mesh_slots == 0
+            || (self.scheduling.ready_mesh_is_empty() && self.scheduling.pending_lod_is_empty())
+        {
+            return;
+        }
+
+        // 按总并发配额与当前 `in_flight_lod` 差额为待构网粗节点保底并发槽位，
+        // 避免交互稳态下粗尺度与远景粗化队列被近景 L0 持续饿死。
+        let target_lod_in_flight =
+            if self.scheduling.view().is_some() && !self.scheduling.pending_lod_is_empty() {
+                if self.config.max_in_flight_mesh >= 4 {
+                    (self.config.max_in_flight_mesh / 3).max(2)
+                } else if self.config.max_in_flight_mesh >= 2 {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+        let lod_reserve = target_lod_in_flight
+            .saturating_sub(self.scheduling.in_flight_lod_len())
+            .min(self.scheduling.pending_lod_len())
+            .min(visual_mesh_slots);
+        let visual_l0_budget = visual_mesh_slots.saturating_sub(lod_reserve);
+        let spawned_visual_l0 = if visual_l0_budget > 0 && !self.scheduling.ready_mesh_is_empty() {
+            self.dispatch_ready_l0_meshes(world, center, visual_l0_budget)
+        } else {
+            0
+        };
+
+        if self.scheduling.view().is_none() {
+            return;
+        }
+
+        let lod_slots = visual_mesh_slots.saturating_sub(spawned_visual_l0);
+        if lod_slots > 0 && !self.scheduling.pending_lod_is_empty() {
+            let _ = self.dispatch_pending_lod(world, lod_slots);
+        }
+    }
+
+    fn dispatch_pending_gen(&mut self, world: &VoxelWorld, gen_limit: usize) {
+        while self.scheduling.in_flight_gen_len() < gen_limit {
             let Some(coord) = self.pop_pending_gen() else {
                 break;
             };
@@ -249,129 +348,96 @@ impl VisualStreamer {
                 });
             });
         }
+    }
 
-        let total_mesh_in_flight = self.scheduling.total_mesh_in_flight();
-        let visual_mesh_slots = self
-            .config
-            .max_in_flight_mesh
-            .saturating_sub(total_mesh_in_flight);
-        if visual_mesh_slots == 0
-            || (self.scheduling.ready_mesh_is_empty() && self.scheduling.pending_lod_is_empty())
-        {
-            return;
-        }
-
-        // 按总并发配额与当前 `in_flight_lod` 差额为待构网粗节点保底并发槽位，
-        // 避免交互稳态下粗尺度与远景粗化队列被近景 L0 持续饿死。
-        let target_lod_in_flight =
-            if self.scheduling.view().is_some() && !self.scheduling.pending_lod_is_empty() {
-                if self.config.max_in_flight_mesh >= 4 {
-                    (self.config.max_in_flight_mesh / 3).max(2)
-                } else if self.config.max_in_flight_mesh >= 2 {
-                    1
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-        let lod_reserve = target_lod_in_flight
-            .saturating_sub(self.scheduling.in_flight_lod_len())
-            .min(visual_mesh_slots);
-        let visual_l0_budget = visual_mesh_slots.saturating_sub(lod_reserve);
+    fn dispatch_ready_l0_meshes(
+        &mut self,
+        world: &VoxelWorld,
+        center: ChunkCoord,
+        visual_l0_budget: usize,
+    ) -> usize {
+        let ready = self.scheduling.take_sorted_ready_mesh_scratch(center);
         let mut spawned_visual_l0 = 0_usize;
-        if !self.scheduling.ready_mesh_is_empty() && visual_l0_budget > 0 {
-            let ready = self.scheduling.take_sorted_ready_mesh_scratch(center);
-            let mut short_circuited = 0_usize;
-            let mut requeued_gen_for_mesh = false;
-            for &(_, coord) in &ready {
-                if spawned_visual_l0 >= visual_l0_budget
-                    && short_circuited >= MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH
-                {
-                    break;
-                }
-                let lod = LodCoord::l0(coord);
-                if !self.scheduling.lod_tree().contains_l0(coord) {
-                    self.cancel_l0_mesh(coord);
-                    continue;
-                }
-
-                let input_rev = world.surface_input_rev(coord);
-                let mesh_key = DeliveryKey::L0Full { input_rev };
-                if let CachedMesh::Hit(mesh) = self
-                    .scheduling
-                    .cache_get_l0(coord, L0GeometryStamp::new(input_rev))
-                {
-                    self.cancel_l0_mesh(coord);
-                    if !self.is_delivered_or_staged_matching(lod, mesh_key) {
-                        self.stage_node(world, lod, mesh_key, mesh);
-                    }
-                    continue;
-                }
-
-                let Some(slots) = self.try_collect_l0_neighborhood_ready(world, coord) else {
-                    self.scheduling.mark_mesh_needs(coord);
-                    requeued_gen_for_mesh |= self.ensure_closure_gen_queued(world, coord);
-                    continue;
-                };
-                if is_guaranteed_empty_l0(&slots) {
-                    if short_circuited < MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH {
-                        self.cancel_l0_mesh(coord);
-                        self.scheduling.cache_insert_l0(
-                            coord,
-                            L0GeometryStamp::new(input_rev),
-                            None,
-                        );
-                        self.stage_node(world, lod, mesh_key, None);
-                        short_circuited += 1;
-                    }
-                    continue;
-                }
-                if spawned_visual_l0 >= visual_l0_budget {
-                    break;
-                }
+        let mut short_circuited = 0_usize;
+        let mut requeued_gen_for_mesh = false;
+        for &(_, _, coord) in &ready {
+            if spawned_visual_l0 >= visual_l0_budget
+                && short_circuited >= MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH
+            {
+                break;
+            }
+            let lod = LodCoord::l0(coord);
+            if !self.scheduling.lod_tree().contains_l0(coord) {
                 self.cancel_l0_mesh(coord);
-                let ticket = self.scheduling.alloc_ticket();
-                self.scheduling.insert_in_flight_mesh(
+                continue;
+            }
+
+            let input_rev = world.surface_input_rev(coord);
+            let mesh_key = DeliveryKey::L0Full { input_rev };
+            if let CachedMesh::Hit(mesh) = self
+                .scheduling
+                .cache_get_l0(coord, L0GeometryStamp::new(input_rev))
+            {
+                self.cancel_l0_mesh(coord);
+                if !self.is_delivered_or_staged_matching(lod, mesh_key) {
+                    self.stage_node(world, lod, mesh_key, mesh);
+                }
+                continue;
+            }
+
+            let Some(slots) = self.try_collect_l0_neighborhood_ready(world, coord) else {
+                self.scheduling.mark_mesh_needs(coord);
+                requeued_gen_for_mesh |= self.ensure_closure_gen_queued(world, coord);
+                continue;
+            };
+            if is_guaranteed_empty_l0(&slots) {
+                if short_circuited < MAX_EMPTY_SHORT_CIRCUIT_PER_DISPATCH {
+                    self.cancel_l0_mesh(coord);
+                    self.scheduling
+                        .cache_insert_l0(coord, L0GeometryStamp::new(input_rev), None);
+                    self.stage_node(world, lod, mesh_key, None);
+                    short_circuited += 1;
+                }
+                continue;
+            }
+            if spawned_visual_l0 >= visual_l0_budget {
+                break;
+            }
+            self.cancel_l0_mesh(coord);
+            let ticket = self.scheduling.alloc_ticket();
+            self.scheduling.insert_in_flight_mesh(
+                coord,
+                InFlightL0Mesh {
+                    ticket,
+                    key: mesh_key,
+                },
+            );
+            let tx = self.done_tx.clone();
+            streamer_pool().spawn(move || {
+                let mesh = if is_guaranteed_empty_l0(&slots) {
+                    None
+                } else {
+                    build_l0_mesh(coord, &slots).1
+                };
+                let _ = tx.send(WorkerDone::Mesh {
                     coord,
-                    InFlightL0Mesh {
-                        ticket,
-                        key: mesh_key,
-                    },
-                );
-                let tx = self.done_tx.clone();
-                streamer_pool().spawn(move || {
-                    let mesh = if is_guaranteed_empty_l0(&slots) {
-                        None
-                    } else {
-                        build_l0_mesh(coord, &slots).1
-                    };
-                    let _ = tx.send(WorkerDone::Mesh {
-                        coord,
-                        ticket,
-                        key: mesh_key,
-                        mesh,
-                    });
+                    ticket,
+                    key: mesh_key,
+                    mesh,
                 });
-                spawned_visual_l0 += 1;
-            }
-            self.scheduling.restore_ready_mesh_scratch(ready);
-            if requeued_gen_for_mesh {
-                self.sort_pending_gen();
-            }
+            });
+            spawned_visual_l0 += 1;
         }
-
-        if self.scheduling.view().is_none() {
-            return;
+        self.scheduling.restore_ready_mesh_scratch(ready);
+        if requeued_gen_for_mesh {
+            self.sort_pending_gen();
         }
+        spawned_visual_l0
+    }
 
-        let lod_slots = visual_mesh_slots.saturating_sub(spawned_visual_l0);
-        if lod_slots > 0
-            && !self.scheduling.pending_lod_is_empty()
-            && (self.delivery.coarsening_priorities_dirty()
-                || self.scheduling.pending_lod_needs_reclassify(center))
-        {
-            self.reclassify_and_sort_pending_lod(center);
+    fn dispatch_pending_lod(&mut self, world: &VoxelWorld, lod_slots: usize) -> usize {
+        if lod_slots == 0 || self.scheduling.pending_lod_is_empty() {
+            return 0;
         }
         let mut in_flight_coarsen = self.scheduling.count_in_flight_coarsen();
         let mut in_flight_regular = self
@@ -461,5 +527,6 @@ impl VisualStreamer {
                 });
             });
         }
+        dispatched_lod
     }
 }

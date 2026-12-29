@@ -14,7 +14,9 @@ use crate::lighting::LightChunkUpdate;
 use crate::lod_tree::{DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodViewParams};
 use crate::material::TerrainGlobals;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
-use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualSwapBatch, visual_worker_threads};
+use crate::visual_streamer::{
+    SchedulingFrustum, VisualEvent, VisualStreamer, VisualSwapBatch, visual_worker_threads,
+};
 
 use super::gpu_cache::{PendingInstallItem, chunk_casts_shadow};
 use super::{
@@ -142,21 +144,33 @@ pub(super) fn drive_world_streaming(
     let (cam_tf, cam_proj) = *env.camera;
     let focus = env.camera_state.chunk_coord(cam_tf.translation);
     let camera_pos = env.camera_state.world_meters_f32(cam_tf.translation);
-    let fov_y_rad = match *cam_proj {
-        Projection::Perspective(ref p) => p.fov,
-        _ => DEFAULT_FOV_Y_RAD,
+    let (fov_y_rad, near, far) = match *cam_proj {
+        Projection::Perspective(ref p) => (p.fov, p.near, p.far),
+        _ => (DEFAULT_FOV_Y_RAD, 0.25, env.view_config.far_clip()),
     };
-    let viewport_height_px = match env.primary_window.single() {
+    let (w3d, h3d) = match env.primary_window.single() {
         Ok(win) if win.physical_width() > 0 && win.physical_height() > 0 => {
             let phys_w = win.physical_width();
             let phys_h = win.physical_height();
-            let (_, h3d) = env.render_scale.as_deref().map_or((phys_w, phys_h), |p| {
+            env.render_scale.as_deref().map_or((phys_w, phys_h), |p| {
                 scaled_3d_size((phys_w, phys_h), p.scale)
-            });
-            h3d as f32
+            })
         }
-        _ => DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        _ => (1280, DEFAULT_SSE_VIEWPORT_HEIGHT_PX as u32),
     };
+    let viewport_height_px = h3d as f32;
+    let aspect_ratio = (w3d as f32 / h3d.max(1) as f32).max(0.01);
+    let frustum = SchedulingFrustum::from_perspective(
+        env.camera_state.anchor,
+        cam_tf.translation.to_array(),
+        cam_tf.rotation,
+        fov_y_rad,
+        aspect_ratio,
+        near,
+        far,
+    );
+    sync.scheduling_frustum = frustum;
+    streamer.update_frustum(frustum);
     let view = LodViewParams {
         camera_pos,
         fov_y_rad,

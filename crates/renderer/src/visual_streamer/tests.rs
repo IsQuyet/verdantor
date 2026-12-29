@@ -420,3 +420,431 @@ fn update_view_for_poll_plus_poll_matches_update_view() {
     direct.shutdown();
     deferred.shutdown();
 }
+
+#[test]
+fn pending_lod_prioritizes_blank_high_levels_before_backed_and_preserves_l0_floor_quota() {
+    use crate::visual_streamer::delivery_key::DeliveredNode;
+
+    // 1. 直接验证 PendingLodQueue 排序契约：空白无兜底粗节点 (L4 -> L3 -> L1) 优先于已有粗壳兜底的细化节点。
+    let mut queue = scheduler::PendingLodQueue::default();
+    let backed_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, 0));
+    let blank_l1 = LodCoord::new(1, ChunkCoord::new(1, 0, 0));
+    let blank_l3 = LodCoord::new(3, ChunkCoord::new(0, 0, 0));
+    let blank_l4 = LodCoord::new(4, ChunkCoord::new(0, 0, 0));
+
+    // 即使 backed_l1 距离更近且先入队，空白粗节点仍按 Reverse(level) 优先弹出，且 backed_l1 最后弹出。
+    queue.push_regular(true, 0, 1, backed_l1);
+    queue.push_regular(false, 0, 100, blank_l1);
+    queue.push_regular(false, 0, 400, blank_l3);
+    queue.push_regular(false, 0, 900, blank_l4);
+    assert!(queue.has_blank());
+
+    assert_eq!(queue.pop_fair(false), Some(blank_l4));
+    assert_eq!(queue.pop_fair(false), Some(blank_l3));
+    assert_eq!(queue.pop_fair(false), Some(blank_l1));
+    assert!(!queue.has_blank());
+    assert_eq!(queue.pop_fair(false), Some(backed_l1));
+    assert_eq!(queue.pop_fair(false), None);
+
+    // 2. 端到端验证：有已交付粗壳祖先兜底的节点与无兜底空白节点并存时，
+    //    空白粗节点优先于兜底细节点、L4/L3 优先于同条件 L1，且近景 L0 保底配额不被饿死。
+    let (generator, content, world) = setup_flat_world();
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_in_flight_gen: 8,
+            max_in_flight_mesh: 8,
+            unload_hysteresis: 0,
+            max_lod: 4,
+        },
+    );
+    let view = LodViewParams {
+        camera_pos: [8.0, 20.0, 8.0],
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: crate::lod_tree::DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 4,
+        quality: LodQuality::Low,
+        root_radius: 6,
+    };
+    streamer.reconcile_view_inner(&world, view, true, false);
+
+    // 找一个 desired 中的地表 L1 节点，假定其 L3 祖先已在屏作为旧粗壳兜底（stale_delivered）。
+    let desired_l1 = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .find(|&lod| lod.level == 1 && streamer.classify_lod_node_cached(lod).may_have_surface())
+        .expect("应存在带地表表面的 desired L1 节点");
+    assert!(
+        streamer
+            .scheduling
+            .lod_tree()
+            .desired()
+            .iter()
+            .any(|&lod| lod.level >= 3 && streamer.classify_lod_node_cached(lod).may_have_surface()),
+        "测试视图应包含 L3/L4 地表空白粗节点"
+    );
+    let backed_anc = desired_l1.parent().parent();
+    assert_eq!(backed_anc.level, 3);
+    let dummy_key = DeliveryKey::coarse(
+        mesher::TransitionSpec::NONE,
+        streamer.residency.coarse_content_rev(backed_anc),
+    );
+    streamer
+        .delivery
+        .insert_delivered(backed_anc, DeliveredNode::new(dummy_key, true));
+    streamer.insert_stale_delivered(backed_anc);
+    streamer.scheduling.mark_pending_lod_reclassify_dirty();
+
+    // 确保同时存在至少两个就绪 L0 地表构网任务与若干 pending_gen，以验证近景 L0 保底配额不被饿死。
+    let mut ready_l0_count = 0_usize;
+    let desired_l0s: Vec<ChunkCoord> = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .filter(|lod| lod.level == 0 && streamer.classify_lod_node_cached(**lod).may_have_surface())
+        .map(|lod| lod.coord)
+        .collect();
+    for coord in desired_l0s.into_iter().take(4) {
+        for dz in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    if let Some(nb) = coord.offset(dx, dy, dz)
+                        && !streamer.residency.has_chunk(nb)
+                    {
+                        let data = world.sample_chunk(nb).expect("sample nb");
+                        streamer.install_loaded_l0_chunk(&world, nb, data, None);
+                    }
+                }
+            }
+        }
+        streamer.scheduling.mark_mesh_ready(coord);
+        ready_l0_count += 1;
+    }
+    assert!(
+        ready_l0_count >= 2,
+        "测试场景应至少准备 2 个就绪地表 L0 构网任务"
+    );
+
+    streamer.reclassify_and_sort_pending_lod(streamer.scheduling.focus_chunk());
+    assert!(
+        streamer.scheduling.has_pending_blank_lod(),
+        "应存在无兜底空白粗节点"
+    );
+
+    streamer.dispatch_pending(&world);
+    let stats = streamer.stats();
+    assert!(
+        stats.in_flight_mesh >= 1,
+        "存在空白粗节点时仍必须为近景 L0 保留保底构网配额，实得 {stats:?}"
+    );
+    assert!(
+        streamer.scheduling.in_flight_lod_len() > streamer.scheduling.in_flight_mesh_len(),
+        "空白粗节点存在时大部分构网槽位应优先分配给粗层铺底，实得 lod={} vs l0={}",
+        streamer.scheduling.in_flight_lod_len(),
+        streamer.scheduling.in_flight_mesh_len()
+    );
+    assert!(
+        stats.in_flight_gen >= 1 && stats.in_flight_gen <= 2,
+        "存在空白粗节点时 pending_gen 应受限流配额约束且保底不被饿死，实得 {}",
+        stats.in_flight_gen
+    );
+    let dispatched_lods = streamer.scheduling.in_flight_lod_keys();
+    let max_dispatched_lvl = dispatched_lods.iter().map(|l| l.level).max().unwrap_or(0);
+    assert!(
+        max_dispatched_lvl >= 3,
+        "首批派发的空白粗节点应包含 L3/L4 高层级节点，实得 {dispatched_lods:?}"
+    );
+    assert!(
+        !dispatched_lods.contains(&desired_l1),
+        "有粗壳兜底的 L1 细化节点不得先于空白高层节点派发"
+    );
+
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+    assert!(streamer.is_idle());
+    streamer.shutdown();
+}
+
+#[test]
+fn scheduling_frustum_prioritizes_in_frustum_queues_and_converges_to_idle() {
+    use std::f32::consts::FRAC_PI_4;
+
+    let (generator, content, world) = setup_flat_world();
+    let mut streamer = VisualStreamer::new(
+        generator,
+        Arc::clone(&content),
+        VisualStreamerConfig {
+            max_in_flight_gen: 2,
+            max_in_flight_mesh: 2,
+            unload_hysteresis: 0,
+            max_lod: 2,
+        },
+    );
+    let mut ref_streamer = VisualStreamer::new(
+        generator,
+        Arc::clone(&content),
+        VisualStreamerConfig {
+            max_in_flight_gen: 16,
+            max_in_flight_mesh: 16,
+            unload_hysteresis: 0,
+            max_lod: 2,
+        },
+    );
+
+    let view = LodViewParams {
+        camera_pos: [8.0, 20.0, 8.0],
+        fov_y_rad: FRAC_PI_4,
+        viewport_height_px: 720.0,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 2,
+    };
+    let frustum = SchedulingFrustum::from_perspective(
+        ChunkCoord::default(),
+        view.camera_pos,
+        bevy::math::Quat::IDENTITY,
+        FRAC_PI_4,
+        16.0 / 9.0,
+        0.25,
+        2000.0,
+    )
+    .expect("valid frustum");
+
+    // 1. 验证 PendingGenQueue / ready_mesh / LightingScheduler 同距离视锥内先于视锥外。
+    let front = ChunkCoord::new(0, 0, -4);
+    let back = ChunkCoord::new(0, 0, 4);
+    assert_eq!(frustum.tier_for_chunk(front), 0);
+    assert_eq!(frustum.tier_for_chunk(back), 1);
+
+    streamer.update_frustum(Some(frustum));
+    let focus = ChunkCoord::new(0, 1, 0);
+    streamer.scheduling.set_focus_chunk(focus);
+    // 故意先入队背向区块，再入队前向区块。
+    assert!(streamer.scheduling.enqueue_gen(back));
+    assert!(streamer.scheduling.enqueue_gen(front));
+    assert_eq!(streamer.scheduling.pop_pending_gen(), Some(front));
+    assert_eq!(streamer.scheduling.pop_pending_gen(), Some(back));
+
+    streamer.scheduling.mark_mesh_ready(back);
+    streamer.scheduling.mark_mesh_ready(front);
+    let sorted_ready = streamer.scheduling.take_sorted_ready_mesh_scratch(focus);
+    assert_eq!(sorted_ready[0].2, front);
+    assert_eq!(sorted_ready[1].2, back);
+    streamer.scheduling.restore_ready_mesh_scratch(sorted_ready);
+    streamer.scheduling.remove_pending_mesh(front);
+    streamer.scheduling.remove_pending_mesh(back);
+
+    let air_summary = ChunkLightSummary::extract(&ChunkData::uniform(VoxelSample::AIR), &content);
+    streamer
+        .lighting
+        .upsert_summary_and_mark_dirty(back, air_summary.clone());
+    streamer
+        .lighting
+        .upsert_summary_and_mark_dirty(front, air_summary);
+    assert!(streamer.lighting.prepare_interactive_dirty(focus, |_| true));
+    let mut light_batch = Vec::new();
+    streamer
+        .lighting
+        .pop_interactive_batch(&mut light_batch, |_| true);
+    assert_eq!(light_batch, vec![front, back]);
+    streamer.lighting.clear_pending_and_sky_cache();
+
+    // 2. 端到端切面调度与完全收敛等价性：视锥外任务最终全部完成且 LodTree/交付统计完全等价。
+    streamer.reconcile_view_inner(&world, view, true, false);
+    streamer.update_frustum(Some(frustum));
+    streamer.dispatch_pending(&world);
+    for lod in streamer.scheduling.in_flight_lod_keys() {
+        assert_eq!(
+            frustum.tier_for_lod(lod),
+            0,
+            "受限槽位下首批派发应优先命中外扩视锥内节点: {lod:?}"
+        );
+    }
+
+    let mut events_frustum = Vec::new();
+    streamer.wait_until_idle(&world, &mut events_frustum);
+    assert!(streamer.is_idle());
+
+    let mut events_ref = Vec::new();
+    ref_streamer.update_view(&world, view);
+    ref_streamer.wait_until_idle(&world, &mut events_ref);
+    assert!(ref_streamer.is_idle());
+
+    assert_eq!(
+        streamer.scheduling.lod_tree().desired(),
+        ref_streamer.scheduling.lod_tree().desired()
+    );
+    assert_eq!(
+        streamer.spatial_demand_counts(&world),
+        ref_streamer.spatial_demand_counts(&world)
+    );
+    assert_eq!(streamer.stats().lod_chunks, ref_streamer.stats().lod_chunks);
+
+    streamer.shutdown();
+    ref_streamer.shutdown();
+}
+
+#[test]
+fn update_frustum_threshold_and_coarsening_priority_propagation() {
+    use std::f32::consts::{FRAC_PI_4, PI};
+
+    let (generator, content, world) = setup_flat_world();
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 2,
+            ..Default::default()
+        },
+    );
+    let view = LodViewParams {
+        camera_pos: [8.0, 20.0, 8.0],
+        fov_y_rad: FRAC_PI_4,
+        viewport_height_px: 720.0,
+        max_lod: 2,
+        quality: LodQuality::Medium,
+        root_radius: 2,
+    };
+    streamer.update_view(&world, view);
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+    let desired_before = streamer.scheduling.lod_tree().desired().clone();
+
+    let make_frustum = |yaw_rad: f32| {
+        SchedulingFrustum::from_perspective(
+            ChunkCoord::default(),
+            view.camera_pos,
+            bevy::math::Quat::from_rotation_y(yaw_rad),
+            FRAC_PI_4,
+            16.0 / 9.0,
+            0.25,
+            2000.0,
+        )
+        .unwrap()
+    };
+
+    let f0 = make_frustum(0.0);
+    let f_small = make_frustum(2.0_f32.to_radians());
+    let f_turn = make_frustum(PI);
+
+    streamer.update_frustum(Some(f0));
+    assert_eq!(streamer.scheduling_frustum(), Some(f0));
+
+    // < 5° 微小抖动不得替换视锥，也不得触发重切。
+    streamer.update_frustum(Some(f_small));
+    assert_eq!(streamer.scheduling_frustum(), Some(f0));
+    assert_eq!(streamer.scheduling.lod_tree().desired(), &desired_before);
+
+    // > 5° 旋转更新视锥并置脏调度队列，同时绝不触发 LodTree 重切。
+    let front = ChunkCoord::new(0, 0, -4);
+    let back = ChunkCoord::new(0, 0, 4);
+    let focus = ChunkCoord::new(0, 1, 0);
+    streamer.scheduling.set_focus_chunk(focus);
+    assert!(streamer.scheduling.enqueue_gen(front));
+    assert!(streamer.scheduling.enqueue_gen(back));
+    assert_eq!(streamer.scheduling.pop_pending_gen(), Some(front));
+    assert!(streamer.scheduling.enqueue_gen(front));
+
+    streamer.update_frustum(Some(f_turn));
+    assert_eq!(streamer.scheduling_frustum(), Some(f_turn));
+    assert_eq!(
+        streamer.scheduling.lod_tree().desired(),
+        &desired_before,
+        "纯旋转更新调度视锥绝不得触发 LodTree::update 重切"
+    );
+    assert_eq!(
+        streamer.scheduling.pop_pending_gen(),
+        Some(back),
+        "旋转 180° 后待生成堆应按新视锥优先弹出背转后的前向区块"
+    );
+
+    // 验证 refresh_coarsening_priorities 会把视锥边缘内粗化根的 frustum_tier=0 传播到视锥外依赖邻居。
+    let (root, nb, dir, opp_face) = streamer
+        .scheduling
+        .lod_tree()
+        .desired()
+        .iter()
+        .copied()
+        .filter(|lod| lod.level > 0)
+        .find_map(|r| {
+            for (face, d) in [
+                (mesher::TransitionFace::NegX, [1_i64, 0, 0]),
+                (mesher::TransitionFace::PosX, [-1_i64, 0, 0]),
+                (mesher::TransitionFace::NegZ, [0_i64, 0, 1]),
+                (mesher::TransitionFace::PosZ, [0_i64, 0, -1]),
+            ] {
+                if let Some(nc) = r.coord.offset(d[0], d[1], d[2]) {
+                    let nb = LodCoord::new(r.level, nc);
+                    if streamer.is_desired(nb) {
+                        return Some((r, nb, d, face));
+                    }
+                }
+            }
+            None
+        })
+        .expect("LodTree 中应存在同层水平邻接的粗尺度节点对");
+    let edge_m = voxel::CHUNK_SIZE_METERS * (1_u32 << root.level) as f32;
+    let rc = bevy::math::Vec3::new(
+        (root.coord.x as f32 + 0.5) * edge_m,
+        (root.coord.y as f32 + 0.5) * edge_m,
+        (root.coord.z as f32 + 0.5) * edge_m,
+    );
+    let dir_v = bevy::math::Vec3::new(dir[0] as f32, dir[1] as f32, dir[2] as f32);
+    let cam_pos = (rc - dir_v * (edge_m * 1.4)).to_array();
+    let rot = bevy::math::Quat::from_rotation_arc(-bevy::math::Vec3::Z, -dir_v);
+    let edge_frustum = SchedulingFrustum::from_perspective(
+        ChunkCoord::default(),
+        cam_pos,
+        rot,
+        FRAC_PI_4,
+        16.0 / 9.0,
+        0.25,
+        2000.0,
+    )
+    .unwrap();
+    assert_eq!(edge_frustum.tier_for_lod(root), 0);
+    assert_eq!(edge_frustum.tier_for_lod(nb), 1);
+
+    streamer.update_frustum(Some(edge_frustum));
+    let child = root.children()[0];
+    let dummy_l1 = DeliveryKey::coarse(
+        mesher::TransitionSpec::NONE,
+        streamer.residency.coarse_content_rev(child),
+    );
+    streamer
+        .delivery
+        .insert_delivered(child, delivery_key::DeliveredNode::new(dummy_l1, true));
+    streamer.insert_stale_delivered(child);
+    let _ = streamer.delivery.remove_delivered(root);
+
+    // 邻居 nb 已交付的过渡面规格与当前期望（面向 root 的面 opp_face）不同，构成 root 的 UpdateSpec 依赖。
+    let cur_nb_spec = streamer.scheduling.lod_tree().transition_spec(nb);
+    let old_nb_spec = mesher::TransitionSpec {
+        faces: cur_nb_spec.faces ^ opp_face.bit(),
+        neighbor_faces: cur_nb_spec.neighbor_faces,
+    };
+    streamer.delivery.insert_delivered(
+        nb,
+        delivery_key::DeliveredNode::new(
+            DeliveryKey::coarse(old_nb_spec, streamer.residency.coarse_content_rev(nb)),
+            true,
+        ),
+    );
+    assert!(streamer.sync_pending_spec_update(nb));
+    streamer.refresh_coarsening_priorities();
+    assert_eq!(
+        streamer
+            .delivery
+            .coarsening_priority(nb, edge_frustum.tier_for_lod(nb))
+            .map(|p| p.frustum_tier),
+        Some(0),
+        "被视锥内粗化根依赖的视锥外邻居必须自动继承 frustum_tier=0"
+    );
+
+    streamer.shutdown();
+}

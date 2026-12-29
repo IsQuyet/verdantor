@@ -13,6 +13,37 @@ use super::{
 };
 use crate::mesh_pack::PackedTerrainMesh;
 
+/// 粗化与过渡依赖优先级键（视锥命中层优先于视锥外，同层内高层级优先）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CoarsenPriority {
+    pub(super) frustum_tier: u8,
+    pub(super) level: u8,
+}
+
+impl CoarsenPriority {
+    pub(super) const MIN: Self = Self {
+        frustum_tier: u8::MAX,
+        level: 0,
+    };
+}
+
+impl Ord for CoarsenPriority {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .frustum_tier
+            .cmp(&self.frustum_tier)
+            .then_with(|| self.level.cmp(&other.level))
+    }
+}
+
+impl PartialOrd for CoarsenPriority {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// 视觉交付表、暂存换挡表与增量过渡状态机（全部字段严格私有）。
 pub(super) struct VisualDelivery {
     delivered: [HashMap<ChunkCoord, DeliveredNode>; LOD_LEVEL_COUNT],
@@ -21,7 +52,7 @@ pub(super) struct VisualDelivery {
     stale_ancestor_counts: HashMap<LodCoord, u32>,
     empty_stale_refine_candidates: HashSet<LodCoord>,
     pending_spec_updates: HashSet<LodCoord>,
-    coarsening_priorities: HashMap<LodCoord, u8>,
+    coarsening_priorities: HashMap<LodCoord, CoarsenPriority>,
     coarsening_priorities_dirty: bool,
     stale_ancestor_classification_dirty: bool,
     transitions: TransitionDirtyState,
@@ -61,6 +92,21 @@ impl VisualDelivery {
     #[inline]
     pub(super) fn is_delivered(&self, lod: LodCoord) -> bool {
         self.delivered[lod.level as usize].contains_key(&lod.coord)
+    }
+
+    #[inline]
+    pub(super) fn is_lod_backed(&self, lod: LodCoord) -> bool {
+        if self.is_delivered(lod) {
+            return true;
+        }
+        let mut cur = lod;
+        while cur.level < MAX_LOD_LEVEL {
+            cur = cur.parent();
+            if self.is_delivered(cur) {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
@@ -381,13 +427,13 @@ impl VisualDelivery {
 
     pub(super) fn replace_coarsening_priorities_collecting(
         &mut self,
-        priorities: HashMap<LodCoord, u8>,
+        priorities: HashMap<LodCoord, CoarsenPriority>,
         mut affects_pending: impl FnMut(LodCoord) -> bool,
         changed_lods: &mut Vec<LodCoord>,
     ) -> bool {
         let had_ancestor_flip = self.stale_ancestor_classification_dirty;
-        for (&lod, &new_lvl) in &priorities {
-            if self.coarsening_priorities.get(&lod).copied() != Some(new_lvl)
+        for (&lod, &new_prio) in &priorities {
+            if self.coarsening_priorities.get(&lod).copied() != Some(new_prio)
                 && affects_pending(lod)
             {
                 changed_lods.push(lod);
@@ -410,14 +456,27 @@ impl VisualDelivery {
     }
 
     #[inline]
-    pub(super) fn coarsening_priority_level(&self, lod: LodCoord) -> Option<u8> {
+    pub(super) fn coarsening_priority(
+        &self,
+        lod: LodCoord,
+        own_frustum_tier: u8,
+    ) -> Option<CoarsenPriority> {
         if lod.level == 0 {
             return None;
         }
+        let from_map = self.coarsening_priorities.get(&lod).copied();
         if self.stale_ancestor_count(lod) > 0 {
-            return Some(lod.level);
+            let own = CoarsenPriority {
+                frustum_tier: own_frustum_tier,
+                level: lod.level,
+            };
+            Some(match from_map {
+                Some(mapped) => own.max(mapped),
+                None => own,
+            })
+        } else {
+            from_map
         }
-        self.coarsening_priorities.get(&lod).copied()
     }
 
     #[inline]

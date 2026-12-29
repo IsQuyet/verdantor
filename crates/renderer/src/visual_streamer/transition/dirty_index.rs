@@ -102,10 +102,16 @@ impl VisualStreamer {
 
     pub(in crate::visual_streamer) fn on_lod_delivered(&mut self, lod: LodCoord) {
         self.delivery.on_lod_delivered(lod);
+        if lod.level > 0 && !self.scheduling.pending_lod_is_empty() {
+            self.scheduling.mark_pending_lod_reclassify_dirty();
+        }
     }
 
     pub(in crate::visual_streamer) fn on_lod_unloaded(&mut self, lod: LodCoord) {
         self.delivery.on_lod_unloaded(lod);
+        if lod.level > 0 && !self.scheduling.pending_lod_is_empty() {
+            self.scheduling.mark_pending_lod_reclassify_dirty();
+        }
     }
 
     pub(in crate::visual_streamer) fn on_lod_refresh_completed(&mut self, lod: LodCoord) {

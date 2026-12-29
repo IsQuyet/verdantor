@@ -4,6 +4,7 @@ mod render_telemetry;
 mod swaps;
 mod view_stream;
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,7 +24,7 @@ use crate::arena_render::{
 use crate::camera::RenderSyncStep;
 use crate::light_volume::LightVolumeUniformParams;
 use crate::lod_tree::{LodQuality, LodViewParams};
-use crate::visual_streamer::{VisualEvent, VisualStats, VisualStreamer};
+use crate::visual_streamer::{SchedulingFrustum, VisualEvent, VisualStats, VisualStreamer};
 
 use gpu_cache::{GpuMeshLru, InstalledChunk, PendingInstallItem};
 pub use render_telemetry::{
@@ -166,7 +167,8 @@ pub struct WorldSyncState {
     installed_by_level: [usize; LOD_LEVEL_COUNT],
     l0_skylight: HashMap<ChunkCoord, bool>,
     last_light_vol_params: Option<LightVolumeUniformParams>,
-    candidates: Vec<(i128, LodCoord)>,
+    candidates: Vec<(u8, Reverse<u8>, i128, LodCoord)>,
+    scheduling_frustum: Option<SchedulingFrustum>,
     pub last_focus: Option<ChunkCoord>,
     pub last_lod_max: Option<u8>,
     pub last_lod_quality: Option<LodQuality>,
@@ -208,6 +210,7 @@ impl WorldSyncState {
             l0_skylight: HashMap::new(),
             last_light_vol_params: None,
             candidates: Vec::with_capacity(512),
+            scheduling_frustum: None,
             last_focus: None,
             last_lod_max: None,
             last_lod_quality: None,
@@ -400,6 +403,7 @@ impl WorldSyncState {
         self.l0_skylight.clear();
         self.last_light_vol_params = None;
         self.candidates.clear();
+        self.scheduling_frustum = None;
         self.last_focus = None;
         self.last_lod_max = None;
         self.last_lod_quality = None;

@@ -658,3 +658,122 @@ fn light_unload_and_gpu_lru_restore_resync_casts_shadow_and_slot_flags() {
     assert!(!h.sync.installed[&coord].slot_gpu.casts_shadow());
     assert_eq!(h.world.entities().len(), h.baseline_entities);
 }
+
+#[test]
+fn rotating_camera_updates_scheduling_frustum_without_resending_view() {
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    let (mut app, camera) = streaming_app();
+    app.world_mut().spawn((
+        PrimaryWindow,
+        Window {
+            resolution: WindowResolution::new(1280, 720),
+            ..default()
+        },
+    ));
+    app.update();
+
+    let base_view = app.world().resource::<WorldSyncState>().last_view.unwrap();
+    let base_sent = app
+        .world()
+        .resource::<WorldSyncState>()
+        .last_view_sync_at
+        .unwrap();
+    let base_frustum = app
+        .world()
+        .resource::<WorldSyncState>()
+        .scheduling_frustum
+        .expect("首帧后应提取调度视锥");
+    assert_eq!(
+        app.world()
+            .non_send::<VisualHost>()
+            .streamer
+            .as_ref()
+            .unwrap()
+            .scheduling_frustum(),
+        Some(base_frustum)
+    );
+
+    for yaw in [FRAC_PI_2, PI] {
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .unwrap()
+            .rotation = Quat::from_rotation_y(yaw);
+        app.update();
+
+        let sync = app.world().resource::<WorldSyncState>();
+        assert_eq!(sync.last_view, Some(base_view));
+        assert_eq!(sync.last_view_sync_at, Some(base_sent));
+        let updated_frustum = sync.scheduling_frustum.expect("旋转后应持有新视锥");
+        assert_ne!(updated_frustum.forward, base_frustum.forward);
+        assert_eq!(
+            app.world()
+                .non_send::<VisualHost>()
+                .streamer
+                .as_ref()
+                .unwrap()
+                .scheduling_frustum(),
+            Some(updated_frustum)
+        );
+    }
+}
+
+#[test]
+fn install_ready_meshes_prioritizes_in_frustum_coarse_layers_then_converges() {
+    use std::f32::consts::FRAC_PI_4;
+
+    use crate::visual_streamer::SchedulingFrustum;
+
+    let mut h = SyncHarness::new(false);
+    let frustum = SchedulingFrustum::from_perspective(
+        ChunkCoord::default(),
+        [8.0, 16.0, 8.0],
+        Quat::IDENTITY,
+        FRAC_PI_4,
+        16.0 / 9.0,
+        0.25,
+        2000.0,
+    )
+    .expect("valid frustum");
+    h.sync.scheduling_frustum = Some(frustum);
+
+    let out_l3 = LodCoord::new(3, ChunkCoord::new(0, 0, 5));
+    let out_l0 = LodCoord::l0(ChunkCoord::new(0, 0, 5));
+    let in_l0 = LodCoord::l0(ChunkCoord::new(0, 0, -2));
+    let in_l1 = LodCoord::new(1, ChunkCoord::new(0, 0, -2));
+    let in_l2 = LodCoord::new(2, ChunkCoord::new(0, 0, -2));
+    let in_l3 = LodCoord::new(3, ChunkCoord::new(0, 0, -3));
+
+    assert_eq!(frustum.tier_for_lod(out_l3), 1);
+    assert_eq!(frustum.tier_for_lod(out_l0), 1);
+    for lod in [in_l0, in_l1, in_l2, in_l3] {
+        assert_eq!(frustum.tier_for_lod(lod), 0, "{lod:?} 应命中视锥");
+    }
+
+    for lod in [out_l3, out_l0, in_l0, in_l1, in_l2, in_l3] {
+        h.ready_sample(lod);
+    }
+    assert_eq!(h.sync.pending_install.len(), 6);
+
+    // 交互每帧 3 块预算：第 1 帧必须优先安装视锥内最高粗层 (L3, L2, L1)。
+    h.step_ecs();
+    for expected in [in_l3, in_l2, in_l1] {
+        assert!(
+            h.sync.is_chunk_installed(expected),
+            "第 1 帧应先安装视锥内粗层 {expected:?}"
+        );
+    }
+    for deferred in [in_l0, out_l3, out_l0] {
+        assert!(
+            !h.sync.is_chunk_installed(deferred),
+            "{deferred:?} 应延后到第 2 帧安装"
+        );
+    }
+
+    // 第 2 帧：剩余视锥内 L0 与视锥外节点全部完成安装并清空 pending_install。
+    h.step_ecs();
+    assert!(h.sync.pending_install.is_empty());
+    for lod in [out_l3, out_l0, in_l0, in_l1, in_l2, in_l3] {
+        assert!(h.sync.is_chunk_installed(lod));
+    }
+}
