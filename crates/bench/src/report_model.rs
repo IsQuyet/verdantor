@@ -1,5 +1,5 @@
 use serde::Serialize;
-use world::LOD_LEVEL_COUNT;
+use voxel::LOD_LEVEL_COUNT;
 
 use renderer::world_sync::{
     RenderCpuSample, SpatialDemandSnapshot, SyncFrameProfile, SyncQueueSnapshot, WorldSyncState,

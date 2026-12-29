@@ -6,18 +6,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
+use content::ContentRegistry;
+use physics::{CHARACTER_EYE_HEIGHT, PhysicsWorld};
+use simulation::WorldPhysicsSource;
 use storage::{WorldMeta, WorldStorage};
-use voxel::{BlockId, ChunkCoord, LocalPos, NaturalId, NaturalSample};
-use world::{
-    BLOCK_AIR, CHARACTER_EYE_HEIGHT, ContentRegistry, LodCoord, MAX_LOD_LEVEL, StreamerConfig,
-    TerrainConfig, VOXEL_SIZE_METERS, WorldEvent, WorldStreamer, terrain_generator_from_registry,
-    terrain_palette_from_registry,
+use voxel::{
+    BlockId, ChunkCoord, LodCoord, MAX_LOD_LEVEL, NaturalId, NaturalSample, VOXEL_SIZE_METERS,
 };
+use world::{BLOCK_AIR, ColdChunkSource, VoxelWorld, WorldEditReport};
+use worldgen::TerrainConfig;
 
 use renderer::camera::{CameraState, FlyCamera};
 use renderer::light_volume::LightVolumeState;
 use renderer::material::SharedTerrainMaterial;
-use renderer::world_sync::{SharedRenderTelemetry, StreamerHost, WorldSyncState};
+use renderer::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig};
+use renderer::world_sync::{ActiveVoxelWorld, SharedRenderTelemetry, VisualHost, WorldSyncState};
+use renderer::{terrain_generator_from_registry, terrain_palette_from_registry};
+
+use super::world_host::{BenchStorageColdSource, BenchWorldRuntime};
 
 use super::config::{
     ACK_ENDPOINT_DESCRIPTION, EDIT_BENCH_SCULPT_RADIUS_M, EDIT_BENCH_SETTLE_FRAMES,
@@ -163,48 +169,26 @@ pub(super) fn create_bench_world_storage(
     Ok((Arc::new(storage), meta, bound))
 }
 
-fn format_io_save_error(context: &str, err: &std::io::Error) -> String {
-    let msg = err.to_string();
-    if msg.is_ascii() && !msg.chars().any(|c| c.is_ascii_control()) {
-        format!("{context}: {msg}")
-    } else {
-        format!("{context}: {:?}", err.kind())
-    }
-}
-
-fn save_and_shutdown_bench_streamer(
-    mut streamer: WorldStreamer,
+fn save_and_shutdown_bench_world(
+    runtime: &mut BenchWorldRuntime,
+    voxel_world_slot: &mut ActiveVoxelWorld,
+    visual_host: &mut VisualHost,
     cam_state: &CameraState,
     walk_mode: bool,
     camera_tf: &Transform,
 ) -> Result<(), String> {
-    let commit_res = if let Some(storage) = streamer.storage() {
-        let prev_meta = storage.meta();
-        let updated_meta = WorldMeta {
-            player_pos: cam_state.world_meters_f32(camera_tf.translation),
-            player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
-            walk_mode,
-            ..prev_meta
-        };
-        streamer
-            .save_snapshot(updated_meta, None)
-            .map_err(|err| format_io_save_error("Failed to save world state", &err))
-    } else {
-        Ok(())
+    let prev_meta = runtime
+        .storage
+        .as_ref()
+        .map(|s| s.meta())
+        .ok_or_else(|| "persist 阶段 B 缺少活跃 WorldStorage".to_owned())?;
+    let updated_meta = WorldMeta {
+        player_pos: cam_state.world_meters_f32(camera_tf.translation),
+        player_yaw_pitch: [cam_state.yaw, cam_state.pitch],
+        walk_mode,
+        ..prev_meta
     };
-    let shutdown_res = match &commit_res {
-        Ok(()) => streamer
-            .shutdown()
-            .map_err(|err| format_io_save_error("Failed to flush and close world storage", &err)),
-        Err(_) => {
-            streamer.shutdown_discard();
-            Ok(())
-        }
-    };
-    match (commit_res, shutdown_res) {
-        (Err(e), _) | (Ok(()), Err(e)) => Err(e),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    runtime.save_and_shutdown(voxel_world_slot, visual_host, updated_meta)
 }
 
 #[derive(Default)]
@@ -242,7 +226,9 @@ pub(super) fn step_benchmark_edit(
     shared_mat: Option<Res<SharedTerrainMaterial>>,
     telemetry: Res<SharedRenderTelemetry>,
     arena: Res<renderer::arena::SharedTerrainArena>,
-    mut streamer_host: Option<NonSendMut<StreamerHost>>,
+    mut runtime: Option<ResMut<BenchWorldRuntime>>,
+    mut voxel_world: Option<NonSendMut<ActiveVoxelWorld>>,
+    mut visual_host: Option<NonSendMut<VisualHost>>,
     mut sync: ResMut<WorldSyncState>,
     mut light_volume: Option<ResMut<LightVolumeState>>,
     mut camera: Single<&mut Transform, With<FlyCamera>>,
@@ -261,7 +247,8 @@ pub(super) fn step_benchmark_edit(
             runner.edit_exec.stage_start_ns = now_ns;
             let setup_res = prepare_edit_stage_ops(
                 &runner.content,
-                streamer_host.as_deref().and_then(|h| h.streamer.as_ref()),
+                runtime.as_deref_mut(),
+                voxel_world.as_deref().and_then(|w| w.0.as_ref()),
                 &cam_state,
                 &mut camera,
             );
@@ -305,10 +292,12 @@ pub(super) fn step_benchmark_edit(
                     mat_ref,
                     &telemetry,
                     &arena,
-                    streamer_host.as_deref_mut(),
+                    runtime.as_deref_mut(),
+                    voxel_world.as_deref_mut(),
+                    visual_host.as_deref_mut(),
                     &mut sync,
                     light_volume.as_deref_mut(),
-                    |s| s.edit_block(voxel, block),
+                    |w| w.edit_block(voxel, block),
                 ) {
                     Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, _outcome, _mesh_dims)) => {
                         runner.world_dirty = true;
@@ -363,10 +352,12 @@ pub(super) fn step_benchmark_edit(
                     mat_ref,
                     &telemetry,
                     &arena,
-                    streamer_host.as_deref_mut(),
+                    runtime.as_deref_mut(),
+                    voxel_world.as_deref_mut(),
+                    visual_host.as_deref_mut(),
                     &mut sync,
                     light_volume.as_deref_mut(),
-                    |s| s.edit_natural_sphere(center, EDIT_BENCH_SCULPT_RADIUS_M, delta, mat),
+                    |w| w.edit_natural_sphere(center, EDIT_BENCH_SCULPT_RADIUS_M, delta, mat),
                 ) {
                     Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, _outcome, _mesh_dims)) => {
                         runner.world_dirty = true;
@@ -400,7 +391,8 @@ pub(super) fn step_benchmark_edit(
             runner.persist_exec.stage_start_ns = now_ns;
             let setup_res = prepare_persist_stage_ops(
                 &runner.content,
-                streamer_host.as_deref().and_then(|h| h.streamer.as_ref()),
+                runtime.as_deref_mut(),
+                voxel_world.as_deref().and_then(|w| w.0.as_ref()),
                 &mut cam_state,
                 &mut camera,
             );
@@ -449,10 +441,12 @@ pub(super) fn step_benchmark_edit(
                     mat_ref,
                     &telemetry,
                     &arena,
-                    streamer_host.as_deref_mut(),
+                    runtime.as_deref_mut(),
+                    voxel_world.as_deref_mut(),
+                    visual_host.as_deref_mut(),
                     &mut sync,
                     light_volume.as_deref_mut(),
-                    |s| s.edit_block(voxel, block),
+                    |w| w.edit_block(voxel, block),
                 ) {
                     Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, outcome, mesh_dims)) => {
                         runner.world_dirty = true;
@@ -498,10 +492,12 @@ pub(super) fn step_benchmark_edit(
                 mat_ref,
                 &telemetry,
                 &arena,
-                streamer_host.as_deref_mut(),
+                runtime.as_deref_mut(),
+                voxel_world.as_deref_mut(),
+                visual_host.as_deref_mut(),
                 &mut sync,
                 light_volume.as_deref_mut(),
-                |s| s.edit_natural_sphere(center, PERSIST_SCULPT_RADIUS_M, 255, NaturalId(0)),
+                |w| w.edit_natural_sphere(center, PERSIST_SCULPT_RADIUS_M, 255, NaturalId(0)),
             ) {
                 Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, outcome, mesh_dims)) => {
                     runner.world_dirty = true;
@@ -537,6 +533,7 @@ pub(super) fn step_benchmark_edit(
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::type_complexity,
     reason = "基准局部辅助返回序号、分项耗时、编辑结果与受影响 L0 几何尺寸"
 )]
@@ -544,59 +541,70 @@ fn execute_live_edit(
     _shared_mat: &SharedTerrainMaterial,
     telemetry: &SharedRenderTelemetry,
     arena: &renderer::arena::SharedTerrainArena,
-    streamer_host: Option<&mut StreamerHost>,
+    runtime: Option<&mut BenchWorldRuntime>,
+    voxel_world: Option<&mut ActiveVoxelWorld>,
+    visual_host: Option<&mut VisualHost>,
     sync: &mut WorldSyncState,
     light_volume: Option<&mut LightVolumeState>,
-    op: impl FnOnce(&mut WorldStreamer) -> world::EditOutcome,
+    op: impl FnOnce(&mut VoxelWorld) -> std::io::Result<WorldEditReport>,
 ) -> Result<
     (
         u64,
         f64,
         f64,
-        world::EditOutcome,
+        WorldEditReport,
         Vec<(ChunkCoord, (usize, usize))>,
     ),
     String,
 > {
-    let streamer = streamer_host
+    let runtime = runtime.ok_or_else(|| "编辑/持久化基准缺少活跃 BenchWorldRuntime".to_owned())?;
+    let vworld = voxel_world
+        .and_then(|w| w.0.as_mut())
+        .ok_or_else(|| "编辑/持久化基准缺少活跃 VoxelWorld".to_owned())?;
+    let streamer = visual_host
         .and_then(|h| h.streamer.as_mut())
-        .ok_or_else(|| "编辑/持久化基准缺少活跃 WorldStreamer".to_owned())?;
+        .ok_or_else(|| "编辑/持久化基准缺少活跃 VisualStreamer".to_owned())?;
     let t0 = Instant::now();
-    let outcome = op(streamer);
+    let report = op(vworld).map_err(|e| format!("基准体素编辑失败: {e}"))?;
     let cpu_edit_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if outcome.modified_voxels == 0 {
+    if report.modified_voxels == 0 {
         return Err("基准编辑操作未修改任何体素 (modified_voxels == 0)".to_owned());
     }
     let t1 = Instant::now();
+    runtime
+        .physics
+        .invalidate_chunks(report.dirty_chunks.iter().copied());
+    let lights = streamer.notify_world_edits(vworld, &report);
     sync.apply_edit_immediately(
+        vworld,
         streamer,
-        &outcome.updated_lights,
-        &outcome.dirty_chunks,
+        &lights,
+        &report.dirty_chunks,
         arena,
         light_volume,
     );
     let gpu_pack_swap_cpu_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let mesh_dims = outcome
-        .dirty_chunks
-        .iter()
-        .map(|&c| {
-            let dims = streamer
-                .collider()
-                .get(c)
-                .map(|entry| {
-                    let g = entry.geometry();
-                    (g.vertices.len(), g.indices.len())
-                })
-                .unwrap_or((0, 0));
-            (c, dims)
-        })
-        .collect();
+    let phys_src = WorldPhysicsSource(vworld);
+    let mut mesh_dims = Vec::with_capacity(report.dirty_chunks.len());
+    for &c in &report.dirty_chunks {
+        let _ = runtime.physics.ensure_chunk(c, &phys_src);
+        let dims = runtime
+            .physics
+            .collider()
+            .get(c)
+            .map(|entry| {
+                let g = entry.geometry();
+                (g.vertices.len(), g.indices.len())
+            })
+            .unwrap_or((0, 0));
+        mesh_dims.push((c, dims));
+    }
     let seq = telemetry
         .0
         .submitted_edit_seq
         .fetch_add(1, Ordering::Release)
         + 1;
-    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, outcome, mesh_dims))
+    Ok((seq, cpu_edit_ms, gpu_pack_swap_cpu_ms, report, mesh_dims))
 }
 
 #[expect(
@@ -605,14 +613,18 @@ fn execute_live_edit(
 )]
 fn prepare_edit_stage_ops(
     content: &ContentRegistry,
-    streamer: Option<&WorldStreamer>,
+    runtime: Option<&mut BenchWorldRuntime>,
+    vworld: Option<&VoxelWorld>,
     cam_state: &CameraState,
     camera: &mut Transform,
 ) -> Result<(Vec<([i64; 3], BlockId)>, Vec<([f32; 3], i16, NaturalId)>), String> {
-    let streamer = streamer.ok_or_else(|| "edit 阶段缺少活跃 WorldStreamer".to_owned())?;
-    let collider = streamer.collider();
-    let center_hit = collider
-        .raycast([8.25, 24.0, 2.25], [0.0, -1.0, 0.0], 32.0)
+    let runtime = runtime.ok_or_else(|| "edit 阶段缺少活跃 BenchWorldRuntime".to_owned())?;
+    let vworld = vworld.ok_or_else(|| "edit 阶段缺少活跃 VoxelWorld".to_owned())?;
+    let phys_src = WorldPhysicsSource(vworld);
+    let center_hit = runtime
+        .physics
+        .raycast_aim([8.25, 24.0, 2.25], [0.0, -1.0, 0.0], 32.0, &phys_src)
+        .map_err(|e| format!("edit 阶段射线失败: {e}"))?
         .ok_or_else(|| "edit 阶段未能命中近景地表".to_owned())?;
     let vx = center_hit.place_voxel[0];
     let vz = center_hit.place_voxel[2];
@@ -620,7 +632,11 @@ fn prepare_edit_stage_ops(
     for (i, dx) in [-1_i64, 0, 1].into_iter().enumerate() {
         let rx = (vx + dx) as f32 * VOXEL_SIZE_METERS + 0.25;
         let rz = vz as f32 * VOXEL_SIZE_METERS + 0.25;
-        if let Some(h) = collider.raycast([rx, 24.0, rz], [0.0, -1.0, 0.0], 32.0) {
+        if let Ok(Some(h)) =
+            runtime
+                .physics
+                .raycast_aim([rx, 24.0, rz], [0.0, -1.0, 0.0], 32.0, &phys_src)
+        {
             col_y[i] = h.place_voxel[1];
         }
     }
@@ -650,12 +666,16 @@ fn prepare_edit_stage_ops(
         ([vx + 1, col_y[2] + 3, vz], brick),
     ];
 
-    let sculpt_hit = collider
-        .raycast(
+    let sculpt_hit = runtime
+        .physics
+        .raycast_aim(
             [center_hit.point_m[0] - 3.0, 24.0, center_hit.point_m[2]],
             [0.0, -1.0, 0.0],
             32.0,
+            &phys_src,
         )
+        .ok()
+        .flatten()
         .unwrap_or(center_hit);
     let sp = sculpt_hit.point_m;
     let sculpt_ops = vec![
@@ -691,14 +711,18 @@ struct PersistStagePlan {
 
 fn prepare_persist_stage_ops(
     content: &ContentRegistry,
-    streamer: Option<&WorldStreamer>,
+    runtime: Option<&mut BenchWorldRuntime>,
+    vworld: Option<&VoxelWorld>,
     cam_state: &mut CameraState,
     camera: &mut Transform,
 ) -> Result<PersistStagePlan, String> {
-    let streamer = streamer.ok_or_else(|| "persist 阶段缺少活跃 WorldStreamer".to_owned())?;
-    let collider = streamer.collider();
-    let center_hit = collider
-        .raycast([8.25, 24.0, 2.25], [0.0, -1.0, 0.0], 32.0)
+    let runtime = runtime.ok_or_else(|| "persist 阶段缺少活跃 BenchWorldRuntime".to_owned())?;
+    let vworld = vworld.ok_or_else(|| "persist 阶段缺少活跃 VoxelWorld".to_owned())?;
+    let phys_src = WorldPhysicsSource(vworld);
+    let center_hit = runtime
+        .physics
+        .raycast_aim([8.25, 24.0, 2.25], [0.0, -1.0, 0.0], 32.0, &phys_src)
+        .map_err(|e| format!("persist 阶段射线失败: {e}"))?
         .ok_or_else(|| "persist 阶段未能命中近景地表".to_owned())?;
     let vx = center_hit.place_voxel[0];
     let vz = center_hit.place_voxel[2];
@@ -706,7 +730,11 @@ fn prepare_persist_stage_ops(
     for (i, dx) in [-1_i64, 0, 1].into_iter().enumerate() {
         let rx = (vx + dx) as f32 * VOXEL_SIZE_METERS + 0.25;
         let rz = vz as f32 * VOXEL_SIZE_METERS + 0.25;
-        if let Some(h) = collider.raycast([rx, 24.0, rz], [0.0, -1.0, 0.0], 32.0) {
+        if let Ok(Some(h)) =
+            runtime
+                .physics
+                .raycast_aim([rx, 24.0, rz], [0.0, -1.0, 0.0], 32.0, &phys_src)
+        {
             col_y[i] = h.place_voxel[1];
         }
     }
@@ -744,21 +772,28 @@ fn prepare_persist_stage_ops(
         })
         .collect();
 
-    let sculpt_hit = collider
-        .raycast(
+    let sculpt_hit = runtime
+        .physics
+        .raycast_aim(
             [center_hit.point_m[0] - 3.5, 24.0, center_hit.point_m[2]],
             [0.0, -1.0, 0.0],
             32.0,
+            &phys_src,
         )
+        .ok()
+        .flatten()
         .unwrap_or(center_hit);
     let sp = sculpt_hit.point_m;
     let sculpt_ray_origin = [sp[0], sp[1] + 4.0, sp[2]];
-    let before = collider
-        .raycast(sculpt_ray_origin, [0.0, -1.0, 0.0], 24.0)
+    let before = runtime
+        .physics
+        .raycast_aim(sculpt_ray_origin, [0.0, -1.0, 0.0], 24.0, &phys_src)
+        .map_err(|e| format!("persist 阶段雕刻前射线失败: {e}"))?
         .ok_or_else(|| "persist 阶段雕刻前射线未命中地表".to_owned())?;
 
-    let stand_hit = collider
-        .raycast(
+    let stand_hit = runtime
+        .physics
+        .raycast_aim(
             [
                 center_hit.point_m[0] + 1.5,
                 24.0,
@@ -766,7 +801,10 @@ fn prepare_persist_stage_ops(
             ],
             [0.0, -1.0, 0.0],
             32.0,
+            &phys_src,
         )
+        .ok()
+        .flatten()
         .unwrap_or(center_hit);
     let eye_pos = [
         stand_hit.point_m[0],
@@ -820,10 +858,11 @@ pub(super) fn finalize_persist_stage(
     if completed_normally && err.is_none() {
         let stage_a_res = build_persist_expectation(
             &runner.persist_exec,
+            world_env.runtime.as_deref_mut(),
             world_env
-                .streamer_host
+                .voxel_world_slot
                 .as_deref()
-                .and_then(|h| h.streamer.as_ref()),
+                .and_then(|w| w.0.as_ref()),
             &world_env.cam_state,
             &audit_env.camera.0,
         );
@@ -839,21 +878,24 @@ pub(super) fn finalize_persist_stage(
                 }
 
                 // 阶段 B：同进程排空落盘关闭 -> 原地重开 WorldStorage -> L1 校验 + 384m 卸载重载校验。
-                // 仅当后续没有下一阶段时在此清理 ECS 实体；有下一阶段时由 reset_world_for_stage 执行唯一一次 clear_all，避免同帧重复入队 despawn。
                 let t_stage_b = Instant::now();
-                let streamer = world_env
-                    .streamer_host
-                    .as_deref_mut()
-                    .and_then(StreamerHost::take_and_reset_channel);
                 let t_flush = Instant::now();
-                let shutdown_res = match streamer {
-                    Some(s) => save_and_shutdown_bench_streamer(
-                        s,
-                        &world_env.cam_state,
-                        runner.persist_exec.walk_mode,
-                        &audit_env.camera.0,
-                    ),
-                    None => Err("persist 阶段 B 缺少活跃 WorldStreamer".to_owned()),
+                let shutdown_res = match (
+                    world_env.runtime.as_deref_mut(),
+                    world_env.voxel_world_slot.as_deref_mut(),
+                    world_env.visual_host.as_deref_mut(),
+                ) {
+                    (Some(runtime), Some(vworld_slot), Some(visual_host)) => {
+                        save_and_shutdown_bench_world(
+                            runtime,
+                            vworld_slot,
+                            visual_host,
+                            &world_env.cam_state,
+                            runner.persist_exec.walk_mode,
+                            &audit_env.camera.0,
+                        )
+                    }
+                    _ => Err("persist 阶段 B 缺少活跃世界宿主".to_owned()),
                 };
                 flush_close_ms = Some(t_flush.elapsed().as_secs_f64() * 1000.0);
 
@@ -900,11 +942,13 @@ pub(super) fn finalize_persist_stage(
         }
     }
 
-    // 确保无论成功或失败均先释放可能存活的 storage-backed streamer，再显式清理临时目录并报告清理错误。
-    if let Some(host) = world_env.streamer_host.as_deref_mut()
-        && let Some(leftover) = host.take_and_reset_channel()
-    {
-        leftover.shutdown_discard();
+    // 确保无论成功或失败均先释放可能存活的存储宿主，再显式清理临时目录并报告清理错误。
+    if let (Some(runtime), Some(vworld_slot), Some(visual_host)) = (
+        world_env.runtime.as_deref_mut(),
+        world_env.voxel_world_slot.as_deref_mut(),
+        world_env.visual_host.as_deref_mut(),
+    ) {
+        runtime.shutdown_discard(vworld_slot, visual_host);
     }
     if let Some(temp_dir) = runner.persist_exec.temp_dir.take()
         && let Err(cleanup_err) = temp_dir.cleanup()
@@ -955,20 +999,25 @@ pub(super) fn finalize_persist_stage(
 
 fn build_persist_expectation(
     exec: &PersistExecState,
-    streamer: Option<&WorldStreamer>,
+    runtime: Option<&mut BenchWorldRuntime>,
+    vworld: Option<&VoxelWorld>,
     cam_state: &CameraState,
     camera: &Transform,
 ) -> Result<PersistExpectation, String> {
-    let streamer = streamer.ok_or_else(|| "persist 阶段 A 缺少活跃 WorldStreamer".to_owned())?;
-    let collider = streamer.collider();
-    let storage = streamer
-        .storage()
+    let runtime = runtime.ok_or_else(|| "persist 阶段 A 缺少活跃 BenchWorldRuntime".to_owned())?;
+    let vworld = vworld.ok_or_else(|| "persist 阶段 A 缺少活跃 VoxelWorld".to_owned())?;
+    let storage = runtime
+        .storage
+        .as_ref()
         .ok_or_else(|| "persist 阶段 A 必须绑定 WorldStorage".to_owned())?;
+    let phys_src = WorldPhysicsSource(vworld);
 
     let mut brick_ray_checks = Vec::with_capacity(exec.brick_ray_probes.len());
     for &(origin, dir, expected_voxel) in &exec.brick_ray_probes {
-        let hit = collider
-            .raycast(origin, dir, 24.0)
+        let hit = runtime
+            .physics
+            .raycast_aim(origin, dir, 24.0, &phys_src)
+            .map_err(|e| format!("persist 阶段 A 射线查询失败: {e}"))?
             .ok_or_else(|| format!("persist 阶段 A 硬砖块顶部射线未命中: {origin:?}"))?;
         if !hit.is_block {
             return Err(format!("persist 阶段 A 射线命中未识别为硬方块: {origin:?}"));
@@ -982,8 +1031,10 @@ fn build_persist_expectation(
         brick_ray_checks.push((origin, dir, expected_voxel));
     }
 
-    let sculpt_after = collider
-        .raycast(exec.sculpt_ray_origin, [0.0, -1.0, 0.0], 24.0)
+    let sculpt_after = runtime
+        .physics
+        .raycast_aim(exec.sculpt_ray_origin, [0.0, -1.0, 0.0], 24.0, &phys_src)
+        .map_err(|e| format!("persist 阶段 A 雕刻坑射线查询失败: {e}"))?
         .ok_or_else(|| "persist 阶段 A 雕刻坑射线未命中坑底自然表面".to_owned())?;
     if sculpt_after.is_block {
         return Err("persist 阶段 A 雕刻坑底必须保持自然表面属性".to_owned());
@@ -1005,10 +1056,8 @@ fn build_persist_expectation(
         for dy in -1_i64..=1 {
             for dx in -1_i64..=1 {
                 let wv = [sc_vox[0] + dx, sc_vox[1] + dy, sc_vox[2] + dz];
-                let cc = ChunkCoord::from_world_voxel(wv[0], wv[1], wv[2]);
-                let lp = LocalPos::from_world_voxel(wv[0], wv[1], wv[2]);
-                if let Some(chunk) = streamer.chunk(cc) {
-                    sculpt_voxel_samples.push((wv, chunk.get(lp.index()).natural));
+                if let Ok(sample) = vworld.sample_voxel(wv) {
+                    sculpt_voxel_samples.push((wv, sample.natural));
                 }
             }
         }
@@ -1096,15 +1145,18 @@ fn verify_persist_stage_b_in_process(
         &bound_registry,
     )?;
     let _ = terrain_palette_from_registry(&bound_registry)?;
-    let mut streamer = WorldStreamer::with_storage(
+    let bound_arc = Arc::new(bound_registry);
+    let cold: Arc<dyn ColdChunkSource> = Arc::new(BenchStorageColdSource(Arc::clone(&storage)));
+    let vworld = VoxelWorld::with_cold_source(generator, bound_arc.emissive_rules(), cold);
+    let mut physics = PhysicsWorld::new();
+    let mut streamer = VisualStreamer::new(
         generator,
-        StreamerConfig {
+        bound_arc,
+        VisualStreamerConfig {
             max_lod: lod_max.min(MAX_LOD_LEVEL),
-            ..StreamerConfig::default()
+            ..VisualStreamerConfig::default()
         },
-        Arc::clone(&storage),
-    )
-    .with_content(Arc::new(bound_registry));
+    );
     let mut events = Vec::with_capacity(256);
 
     let mut cold_l1_overlay_verified = false;
@@ -1115,23 +1167,22 @@ fn verify_persist_stage_b_in_process(
         let l1_focus = brick_chunk
             .offset(20, 0, 0)
             .ok_or_else(|| "persist L1 远景焦点溢出".to_owned())?;
-        // 720p Medium (tau = 3.5) 下 L1 细分半径约 248m；距目标 20 区块 (320m) 确保保留 L1 粗网格。
         let l1_root_radius = match lod_max {
             1 => 11,
             2 => 6,
             _ => 3,
         };
-        streamer.update_focus(l1_focus, l1_root_radius);
-        streamer.wait_until_idle(&mut events);
-        if streamer.chunk(brick_chunk).is_some() {
-            return Err("persist L1 远景视角不应提前加载目标 L0 块".to_owned());
+        streamer.update_focus(&vworld, l1_focus, l1_root_radius);
+        streamer.wait_until_idle(&vworld, &mut events);
+        if vworld.vdb_has_chunk(brick_chunk) {
+            return Err("persist L1 远景视角不应提前物化目标 L0 块".to_owned());
         }
         let l1_geom = events
             .iter()
             .rev()
             .find_map(|ev| match ev {
-                WorldEvent::MeshReady { coord, geometry } if *coord == l1_coord => Some(geometry),
-                WorldEvent::MeshSwap(batch) => batch
+                VisualEvent::MeshReady { coord, geometry } if *coord == l1_coord => Some(geometry),
+                VisualEvent::MeshSwap(batch) => batch
                     .install
                     .iter()
                     .find_map(|(coord, geometry)| (*coord == l1_coord).then_some(geometry)),
@@ -1150,38 +1201,53 @@ fn verify_persist_stage_b_in_process(
     }
 
     let t_reload = Instant::now();
-    streamer.update_focus(expectation.focus_chunk, 3);
-    streamer.wait_until_idle(&mut events);
+    streamer.update_focus(&vworld, expectation.focus_chunk, 3);
+    streamer.wait_until_idle(&vworld, &mut events);
     let reboot_reload_ms = t_reload.elapsed().as_secs_f64() * 1000.0;
     let reload_meshes = collect_l0_mesh_dims(&events);
-    verify_persist_world_matches(&streamer, &reload_meshes, expectation, "reboot_reload")?;
+    verify_persist_world_matches(
+        &vworld,
+        &mut physics,
+        &reload_meshes,
+        expectation,
+        "reboot_reload",
+    )?;
 
     events.clear();
     let far_focus = expectation
         .focus_chunk
         .offset(24, 0, 0)
         .ok_or_else(|| "persist 384m 远距卸载焦点溢出".to_owned())?;
-    streamer.update_focus(far_focus, 3);
-    streamer.wait_until_idle(&mut events);
+    streamer.update_focus(&vworld, far_focus, 3);
+    streamer.wait_until_idle(&vworld, &mut events);
+    physics.clear();
     for &coord in &expectation.target_chunks {
-        if streamer.chunk(coord).is_some() {
-            return Err(format!("移出 384m 后目标区块 {coord:?} 未从内存中卸载"));
+        if vworld.vdb_has_chunk(coord) {
+            return Err(format!("移出 384m 后目标区块 {coord:?} 不应滞留内存 VDB"));
         }
-        if streamer.collider().contains(coord) {
+        if physics.collider().contains(coord) {
             return Err(format!("移出 384m 后目标区块 {coord:?} 碰撞体未卸载"));
         }
     }
 
     events.clear();
     let t_reenter = Instant::now();
-    streamer.update_focus(expectation.focus_chunk, 3);
-    streamer.wait_until_idle(&mut events);
+    streamer.update_focus(&vworld, expectation.focus_chunk, 3);
+    streamer.wait_until_idle(&vworld, &mut events);
     let evict_384m_reload_ms = t_reenter.elapsed().as_secs_f64() * 1000.0;
     let reenter_meshes = collect_l0_mesh_dims(&events);
-    verify_persist_world_matches(&streamer, &reenter_meshes, expectation, "evict_and_reload")?;
+    verify_persist_world_matches(
+        &vworld,
+        &mut physics,
+        &reenter_meshes,
+        expectation,
+        "evict_and_reload",
+    )?;
 
-    streamer
-        .shutdown_storage()
+    streamer.shutdown();
+    drop(vworld);
+    storage
+        .flush_and_shutdown()
         .map_err(|e| format!("Failed to close storage in persist stage B: {e}"))?;
 
     Ok(PersistStageBMetrics {
@@ -1194,7 +1260,7 @@ fn verify_persist_stage_b_in_process(
     })
 }
 
-fn collect_l0_mesh_dims(events: &[WorldEvent]) -> HashMap<ChunkCoord, (usize, usize)> {
+fn collect_l0_mesh_dims(events: &[VisualEvent]) -> HashMap<ChunkCoord, (usize, usize)> {
     let mut dims = HashMap::new();
     let record = |dims: &mut HashMap<ChunkCoord, (usize, usize)>,
                   coord: LodCoord,
@@ -1213,11 +1279,11 @@ fn collect_l0_mesh_dims(events: &[WorldEvent]) -> HashMap<ChunkCoord, (usize, us
     };
     for ev in events {
         match ev {
-            WorldEvent::MeshReady { coord, geometry } => record(&mut dims, *coord, geometry),
-            WorldEvent::MeshUnloaded(coord) if coord.level == 0 => {
+            VisualEvent::MeshReady { coord, geometry } => record(&mut dims, *coord, geometry),
+            VisualEvent::MeshUnloaded(coord) if coord.level == 0 => {
                 dims.remove(&coord.coord);
             }
-            WorldEvent::MeshSwap(batch) => {
+            VisualEvent::MeshSwap(batch) => {
                 for (coord, geometry) in &batch.install {
                     record(&mut dims, *coord, geometry);
                 }
@@ -1234,18 +1300,17 @@ fn collect_l0_mesh_dims(events: &[WorldEvent]) -> HashMap<ChunkCoord, (usize, us
 }
 
 fn verify_persist_world_matches(
-    streamer: &WorldStreamer,
+    vworld: &VoxelWorld,
+    physics: &mut PhysicsWorld,
     meshes: &HashMap<ChunkCoord, (usize, usize)>,
     expectation: &PersistExpectation,
     stage: &str,
 ) -> Result<(), String> {
     for &(wv, expected_block) in &expectation.brick_checks {
-        let cc = ChunkCoord::from_world_voxel(wv[0], wv[1], wv[2]);
-        let lp = LocalPos::from_world_voxel(wv[0], wv[1], wv[2]);
-        let chunk = streamer
-            .chunk(cc)
-            .ok_or_else(|| format!("[{stage}] 目标方块区块 {cc:?} 未加载"))?;
-        let actual = chunk.get(lp.index()).block;
+        let actual = vworld
+            .sample_voxel(wv)
+            .map_err(|e| format!("[{stage}] 读取方块 {wv:?} 失败: {e}"))?
+            .block;
         if actual != expected_block {
             return Err(format!(
                 "[{stage}] 方块 {wv:?} 持久化恢复不匹配: expected={expected_block:?}, actual={actual:?}"
@@ -1254,12 +1319,10 @@ fn verify_persist_world_matches(
     }
 
     for &(wv, expected_nat) in &expectation.sculpt_voxel_samples {
-        let cc = ChunkCoord::from_world_voxel(wv[0], wv[1], wv[2]);
-        let lp = LocalPos::from_world_voxel(wv[0], wv[1], wv[2]);
-        let chunk = streamer
-            .chunk(cc)
-            .ok_or_else(|| format!("[{stage}] 目标雕刻区块 {cc:?} 未加载"))?;
-        let actual = chunk.get(lp.index()).natural;
+        let actual = vworld
+            .sample_voxel(wv)
+            .map_err(|e| format!("[{stage}] 读取雕刻体素 {wv:?} 失败: {e}"))?
+            .natural;
         if actual != expected_nat {
             return Err(format!(
                 "[{stage}] 雕刻体素 {wv:?} 持久化恢复不匹配: expected={expected_nat:?}, actual={actual:?}"
@@ -1267,6 +1330,7 @@ fn verify_persist_world_matches(
         }
     }
 
+    let phys_src = WorldPhysicsSource(vworld);
     for (&cc, &expected_dims) in &expectation.expected_non_empty_meshes {
         let actual = meshes
             .get(&cc)
@@ -1280,15 +1344,18 @@ fn verify_persist_world_matches(
                 "[{stage}] 目标块 {cc:?} 几何顶点数/索引数不一致: expected={expected_dims:?}, actual={actual:?}"
             ));
         }
-        if !streamer.collider().contains(cc) {
+        physics
+            .ensure_chunk(cc, &phys_src)
+            .map_err(|e| format!("[{stage}] 碰撞体 {cc:?} 构建失败: {e}"))?;
+        if !physics.collider().contains(cc) {
             return Err(format!("[{stage}] 目标块 {cc:?} 碰撞体缺失"));
         }
     }
 
-    let collider = streamer.collider();
     for &(origin, dir, expected_voxel) in &expectation.brick_ray_checks {
-        let hit = collider
-            .raycast(origin, dir, 24.0)
+        let hit = physics
+            .raycast_aim(origin, dir, 24.0, &phys_src)
+            .map_err(|e| format!("[{stage}] 硬砖块射线 {origin:?} 查询失败: {e}"))?
             .ok_or_else(|| format!("[{stage}] 硬砖块射线 {origin:?} 未命中"))?;
         if !hit.is_block {
             return Err(format!("[{stage}] 砖块碰撞未识别为硬方块"));
@@ -1302,8 +1369,9 @@ fn verify_persist_world_matches(
     }
 
     let (sc_origin, sc_dir, sc_point) = expectation.sculpt_ray_check;
-    let sc_hit = collider
-        .raycast(sc_origin, sc_dir, 24.0)
+    let sc_hit = physics
+        .raycast_aim(sc_origin, sc_dir, 24.0, &phys_src)
+        .map_err(|e| format!("[{stage}] 雕刻坑射线查询失败: {e}"))?
         .ok_or_else(|| format!("[{stage}] 雕刻坑射线未命中"))?;
     if sc_hit.is_block {
         return Err(format!("[{stage}] 雕刻坑底必须为自然曲面"));

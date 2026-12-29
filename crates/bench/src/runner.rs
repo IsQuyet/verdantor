@@ -6,7 +6,7 @@ use std::time::Instant;
 use bevy::diagnostic::DiagnosticsStore;
 use bevy::prelude::*;
 use bevy_framepace::FramepaceSettings;
-use world::ContentRegistry;
+use content::ContentRegistry;
 
 use renderer::camera::{CameraState, RenderScalePresenter};
 use renderer::config::scaled_3d_size;
@@ -117,8 +117,6 @@ pub(super) struct BenchRunner {
     #[cfg(test)]
     pub(super) test_clock_ns: Option<u64>,
     #[cfg(test)]
-    pub(super) test_assume_settled: bool,
-    #[cfg(test)]
     pub(super) test_require_render_ack: bool,
     #[cfg(test)]
     pub(super) test_gpu_timing_enabled: Option<bool>,
@@ -206,8 +204,6 @@ impl BenchRunner {
             last_gpu_sample_batch_time: None,
             #[cfg(test)]
             test_clock_ns: None,
-            #[cfg(test)]
-            test_assume_settled: false,
             #[cfg(test)]
             test_require_render_ack: false,
             #[cfg(test)]
@@ -434,10 +430,6 @@ impl BenchRunner {
 
     #[inline]
     pub(super) fn is_world_settled(&self, sync: &WorldSyncState) -> bool {
-        #[cfg(test)]
-        if self.test_assume_settled {
-            return true;
-        }
         sync.is_settled()
     }
 

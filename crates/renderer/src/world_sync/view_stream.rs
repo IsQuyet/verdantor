@@ -16,13 +16,13 @@ use crate::lighting::LightChunkUpdate;
 use crate::lod_tree::{DEFAULT_FOV_Y_RAD, DEFAULT_SSE_VIEWPORT_HEIGHT_PX, LodViewParams};
 use crate::material::TerrainGlobals;
 use crate::mesh_pack::CHUNK_SIZE_METERS;
-use crate::visual_streamer::{
-    VisualEvent, VisualStreamer, VisualSwapBatch, visual_worker_threads,
-};
+use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualSwapBatch, visual_worker_threads};
 
 use super::gpu_cache::{PendingInstallItem, chunk_casts_shadow, lod_dist_sq};
 use super::pack_install::{PackDone, pack_with_tls};
-use super::{ActiveVoxelWorld, SyncFrameProfile, SyncFrameProfileAccum, VisualHost, WorldSyncState};
+use super::{
+    ActiveVoxelWorld, SyncFrameProfile, SyncFrameProfileAccum, VisualHost, WorldSyncState,
+};
 
 const INTERACTIVE_LIGHT_BUDGET: Duration = Duration::from_micros(1_500);
 const INTERACTIVE_LIGHT_MIN_BUDGET: Duration = Duration::from_micros(400);
@@ -143,8 +143,11 @@ pub(super) fn drive_world_streaming(
     }
     let pack_backlog =
         sync.pending_pack.len() + sync.in_flight_pack.len() + sync.pending_install.len();
-    let (gen_limit, mesh_limit) =
-        streaming_in_flight_limits(visual_worker_threads(), sync.burst_load_budget, pack_backlog);
+    let (gen_limit, mesh_limit) = streaming_in_flight_limits(
+        visual_worker_threads(),
+        sync.burst_load_budget,
+        pack_backlog,
+    );
     streamer.set_in_flight_limits(gen_limit, mesh_limit);
 
     let (cam_tf, cam_proj) = *env.camera;

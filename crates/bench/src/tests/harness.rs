@@ -5,14 +5,14 @@ use std::sync::atomic::AtomicU64;
 use bevy::app::AppExit;
 use bevy::window::{PresentMode, WindowMode, WindowResolution};
 use voxel::ChunkCoord;
-use world::{
-    LodCoord, LodQuality, LodViewParams, StreamerConfig, TerrainConfig, TerrainGenerator,
-    WorldEvent, WorldStreamer, terrain_generator_from_registry,
-};
+use world::VoxelWorld;
+use worldgen::TerrainConfig;
 
 use super::super::*;
 use renderer::arena::SharedTerrainArena;
-use renderer::world_sync::RenderTelemetry;
+use renderer::terrain_generator_from_registry;
+use renderer::visual_streamer::{VisualStreamer, VisualStreamerConfig};
+use renderer::world_sync::{ActiveVoxelWorld, RenderTelemetry, VisualHost};
 
 pub(super) const DT_60: u64 = 16_666_667;
 
@@ -142,34 +142,6 @@ impl BenchHarnessOpts {
             ..Default::default()
         }
     }
-
-    pub(super) fn real_streamer_stages(stages: Vec<BenchStage>, report_path: PathBuf) -> Self {
-        let mut opts = Self::fast_stages(stages, 1, None, Some(report_path));
-        opts.visible_mesh = false;
-        opts.config.warmup_secs = 0.03;
-        opts.config.warmup_min_frames = 2;
-        opts.config.view_config = ViewConfig {
-            radius_chunks: 2,
-            lod_max: 1,
-            lod_quality: LodQuality::Low,
-        };
-        opts
-    }
-
-    pub(super) fn turnaround_real_streamer(report_path: PathBuf) -> Self {
-        let mut opts = Self::fast_stages(
-            vec![BenchStage::Turnaround],
-            1,
-            Some(48.0),
-            Some(report_path),
-        );
-        opts.config.view_config = ViewConfig {
-            radius_chunks: 4,
-            lod_max: 1,
-            lod_quality: LodQuality::Low,
-        };
-        opts
-    }
 }
 
 #[derive(Resource, Default)]
@@ -188,6 +160,96 @@ fn observe_stream_step(
     }
 }
 
+/// 仅在无 GPU 渲染线程的无头单元测试中驱动真实 `VoxelWorld` + `VisualStreamer`（L0 平面）完成首帧交付与 `is_settled` 收敛。
+fn drive_real_visual_sync_test(
+    arena: Res<SharedTerrainArena>,
+    cam_state: Res<CameraState>,
+    camera: Single<&Transform, With<FlyCamera>>,
+    telemetry: Res<SharedRenderTelemetry>,
+    voxel_world: NonSend<ActiveVoxelWorld>,
+    mut visual_host: NonSendMut<VisualHost>,
+    mut sync: ResMut<WorldSyncState>,
+) {
+    let (Some(vworld), Some(streamer)) = (voxel_world.0.as_ref(), visual_host.streamer.as_mut())
+    else {
+        return;
+    };
+    let focus = cam_state.chunk_coord(camera.translation);
+    if sync.last_focus != Some(focus) {
+        let view = renderer::LodViewParams {
+            camera_pos: cam_state.world_meters_f32(camera.translation),
+            fov_y_rad: std::f32::consts::FRAC_PI_4,
+            viewport_height_px: 720.0,
+            max_lod: 0,
+            quality: LodQuality::Low,
+            root_radius: 1,
+        };
+        streamer.update_view(vworld, view);
+        let mut dirty_l0: Vec<ChunkCoord> = Vec::with_capacity(27);
+        for dy in -1_i64..=1 {
+            for dz in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    if let Some(c) = focus.offset(dx, dy, dz) {
+                        dirty_l0.push(c);
+                    }
+                }
+            }
+        }
+        let report = world::WorldEditReport {
+            modified_voxels: 0,
+            modified_chunks: Vec::new(),
+            dirty_chunks: dirty_l0.clone(),
+            affected_lods: Vec::new(),
+            world_rev: vworld.world_rev(),
+        };
+        let lights = streamer.notify_world_edits(vworld, &report);
+        sync.last_focus = Some(focus);
+        sync.apply_edit_immediately(vworld, streamer, &lights, &dirty_l0, &arena, None);
+        let mut rest = Vec::new();
+        streamer.wait_until_idle(vworld, &mut rest);
+        sync.apply_edit_immediately(vworld, streamer, &[], &[], &arena, None);
+    }
+    let visible = sync.visible_mesh_count();
+    let gpu_bytes = sync.resident_gpu_bytes();
+    telemetry.0.update_published_metrics(|m| {
+        m.gpu_ready_meshes = visible;
+        m.gpu_geom_bytes = gpu_bytes;
+    });
+}
+
+fn build_test_flat_world(seed: u64) -> (BenchWorldRuntime, ActiveVoxelWorld, VisualHost) {
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = terrain_generator_from_registry(
+        TerrainConfig {
+            seed,
+            base_height: 0,
+            relief: 0.0,
+            caves: false,
+            sea_level: -64,
+        },
+        &content,
+    )
+    .expect("构建无头测试地形生成器");
+    let vworld = VoxelWorld::new(generator, content.emissive_rules());
+    let streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_in_flight_gen: 16,
+            max_in_flight_mesh: 16,
+            unload_hysteresis: 0,
+            max_lod: 0,
+        },
+    );
+    let mut host = VisualHost::empty();
+    host.attach(streamer);
+    (
+        BenchWorldRuntime::new(seed),
+        ActiveVoxelWorld(Some(vworld)),
+        host,
+    )
+}
+
 pub(super) fn build_headless_bench_app(
     opts: BenchHarnessOpts,
     outcome: Arc<Mutex<Option<BenchOutcome>>>,
@@ -198,16 +260,11 @@ pub(super) fn build_headless_bench_app(
     telemetry.update_published_metrics(|m| {
         m.main_opaque_batches = opts.main_batches;
         m.shadow_batches = 4;
-        m.gpu_ready_meshes = usize::from(opts.visible_mesh);
-        m.gpu_geom_bytes = if opts.visible_mesh { 4096 } else { 0 };
+        m.gpu_ready_meshes = 0;
+        m.gpu_geom_bytes = 0;
     });
 
-    let mut sync = WorldSyncState::new(opts.config.max_throughput);
-    if opts.visible_mesh {
-        sync.seed_test_installed_bytes(LodCoord::new(0, ChunkCoord::new(0, 0, 0)), 4096);
-    }
-    sync.set_active_world(None, opts.config.world_seed_requested);
-
+    let sync = WorldSyncState::new(opts.config.max_throughput);
     let initial_stage = opts
         .config
         .stages
@@ -303,12 +360,25 @@ pub(super) fn build_headless_bench_app(
         }
     });
 
+    let seed = opts.config.world_seed_requested;
+    let visible_mesh = opts.visible_mesh;
     app.add_plugins(BenchPlugin {
         config: opts.config,
         content: ContentRegistry::builtin_core_arc(),
         outcome,
     })
     .add_systems(Update, observe_stream_step.in_set(ClientStep::Stream));
+
+    if visible_mesh {
+        let (runtime, vworld_slot, visual_host) = build_test_flat_world(seed);
+        app.insert_resource(runtime)
+            .insert_non_send(vworld_slot)
+            .insert_non_send(visual_host)
+            .add_systems(
+                Update,
+                drive_real_visual_sync_test.in_set(ClientStep::Stream),
+            );
+    }
 
     if let Some(surface_key) = spawned_window_key {
         let resolved_pm = opts.resolved_present_mode.unwrap_or(
@@ -323,103 +393,8 @@ pub(super) fn build_headless_bench_app(
             .set_resolved_present_mode(surface_key, resolved_pm);
     }
 
-    let mut runner = app.world_mut().resource_mut::<BenchRunner>();
-    runner.test_clock_ns = Some(0);
-    runner.test_assume_settled = opts.visible_mesh;
+    app.world_mut().resource_mut::<BenchRunner>().test_clock_ns = Some(0);
     app
-}
-
-pub(super) fn attach_real_streamer_sync(app: &mut App, max_lod: u8) {
-    let content = ContentRegistry::builtin_core_arc();
-    let generator = terrain_generator_from_registry(TerrainConfig::default(), &content).unwrap();
-    let streamer = WorldStreamer::new(
-        generator,
-        StreamerConfig {
-            max_lod,
-            ..StreamerConfig::default()
-        },
-    )
-    .with_content(content);
-    app.insert_non_send(StreamerHost::from_streamer(streamer))
-        .add_systems(
-            Update,
-            drive_real_streamer_sync_test.in_set(ClientStep::Stream),
-        );
-}
-
-pub(super) fn attach_no_caves_lod1_streamer(app: &mut App) {
-    let generator = TerrainGenerator::new(TerrainConfig {
-        caves: false,
-        ..TerrainConfig::default()
-    });
-    let streamer = WorldStreamer::new(
-        generator,
-        StreamerConfig {
-            max_lod: 1,
-            ..StreamerConfig::default()
-        },
-    );
-    app.insert_non_send(StreamerHost::from_streamer(streamer));
-    app.world_mut()
-        .resource_mut::<WorldSyncState>()
-        .test_apply_mesh_event(
-            WorldEvent::MeshUnloaded(LodCoord::new(0, ChunkCoord::new(0, 0, 0))),
-            false,
-        );
-    app.world_mut()
-        .resource_mut::<BenchRunner>()
-        .test_assume_settled = false;
-}
-
-pub(super) fn setup_real_streamer_surface_probe() -> (
-    WorldStreamer,
-    WorldSyncState,
-    ChunkCoord,
-    Arc<mesher::SurfaceGeometry>,
-    [f32; 3],
-) {
-    let generator = TerrainGenerator::new(TerrainConfig {
-        caves: false,
-        ..TerrainConfig::default()
-    });
-    let mut streamer = WorldStreamer::new(
-        generator,
-        StreamerConfig {
-            max_lod: 1,
-            ..StreamerConfig::default()
-        },
-    );
-    let mut sync = WorldSyncState::new(false);
-    let view = LodViewParams {
-        camera_pos: [8.0, 15.5, 8.0],
-        fov_y_rad: std::f32::consts::FRAC_PI_4,
-        viewport_height_px: 720.0,
-        max_lod: 1,
-        quality: LodQuality::Low,
-        root_radius: 3,
-    };
-    streamer.update_view(view);
-    let mut events = Vec::new();
-    streamer.wait_until_idle(&mut events);
-    let mut surface_l0 = None;
-    for ev in events.drain(..) {
-        if let WorldEvent::MeshReady { coord, geometry } = &ev
-            && coord.level == 0
-            && !geometry.is_empty()
-            && surface_l0.is_none()
-        {
-            surface_l0 = Some((coord.coord, Arc::clone(geometry)));
-        }
-        sync.test_apply_mesh_event(ev, false);
-    }
-    sync.test_sync_from_streamer(&streamer);
-    let (l0_c, geom_arc) = surface_l0.expect("real streamer yields non-empty L0 surface chunk");
-    let surface_pt = [
-        (l0_c.x as f32 + 0.5) * renderer::mesh_pack::CHUNK_SIZE_METERS,
-        (l0_c.y as f32 + 0.5) * renderer::mesh_pack::CHUNK_SIZE_METERS,
-        (l0_c.z as f32 + 0.5) * renderer::mesh_pack::CHUNK_SIZE_METERS,
-    ];
-    (streamer, sync, l0_c, geom_arc, surface_pt)
 }
 
 pub(super) fn step_dt(app: &mut App, dt_ns: u64) {
@@ -447,80 +422,14 @@ pub(super) fn run_opts(
     let outcome = Arc::new(Mutex::new(None));
     let mut app = build_headless_bench_app(opts, Arc::clone(&outcome));
     run_until_done(&mut app, dt_ns, max_steps);
-    let out = outcome.lock().unwrap().take().expect("bench outcome");
+    let out = outcome
+        .lock()
+        .unwrap()
+        .take()
+        .expect("bench outcome produced");
     (app, out)
 }
 
 pub(super) fn parse_toml(path: &Path) -> toml::Value {
     toml::from_str(&fs::read_to_string(path).unwrap()).unwrap()
-}
-
-pub(super) fn seed_mock_probe_coverage(
-    app: &mut App,
-    anchor_pos_m: [f32; 3],
-    view_config: ViewConfig,
-) {
-    let mut sync = app.world_mut().resource_mut::<WorldSyncState>();
-    for pt in build_spatial_probe_points(anchor_pos_m, view_config) {
-        let coord = ChunkCoord::new(
-            (pt[0] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
-            (pt[1] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
-            (pt[2] / renderer::mesh_pack::CHUNK_SIZE_METERS).floor() as i64,
-        );
-        sync.seed_test_installed_bytes(LodCoord::l0(coord), 4096);
-    }
-    let visible = sync.visible_mesh_count();
-    app.world()
-        .resource::<SharedRenderTelemetry>()
-        .0
-        .update_published_metrics(|m| m.gpu_ready_meshes = visible);
-}
-
-/// 驱动真实 `WorldStreamer` 在无头单测中同步完成视图更新与 Arena 网格安装（无 GPU 渲染线程时）。
-fn drive_real_streamer_sync_test(
-    arena: Res<SharedTerrainArena>,
-    cam_state: Res<CameraState>,
-    view_config: Res<ViewConfig>,
-    camera: Single<&Transform, With<FlyCamera>>,
-    telemetry: Res<SharedRenderTelemetry>,
-    mut host: NonSendMut<StreamerHost>,
-    mut sync: ResMut<WorldSyncState>,
-) {
-    let Some(streamer) = host.streamer.as_mut() else {
-        return;
-    };
-    let cam_pos = cam_state.world_meters_f32(camera.translation);
-    let focus = cam_state.chunk_coord(camera.translation);
-    let needs_update = sync.last_focus != Some(focus) || sync.visible_mesh_count() == 0;
-    if needs_update {
-        let view = LodViewParams {
-            camera_pos: cam_pos,
-            fov_y_rad: std::f32::consts::FRAC_PI_4,
-            viewport_height_px: 720.0,
-            max_lod: view_config.lod_max,
-            quality: view_config.lod_quality,
-            root_radius: view_config.radius_chunks,
-        };
-        streamer.update_view(view);
-        let mut events = Vec::new();
-        streamer.wait_until_idle(&mut events);
-        let mut ready = Vec::new();
-        for ev in events {
-            match ev {
-                WorldEvent::MeshReady { coord, geometry } => ready.push((coord, geometry)),
-                WorldEvent::MeshSwap(batch) => {
-                    ready.extend(batch.install);
-                }
-                _ => {}
-            }
-        }
-        if !ready.is_empty() {
-            sync.install_meshes_immediately_for_test(&ready, &arena);
-        }
-        sync.last_focus = Some(focus);
-    }
-    sync.test_sync_from_streamer(streamer);
-    telemetry
-        .0
-        .update_published_metrics(|m| m.gpu_ready_meshes = sync.visible_mesh_count());
 }

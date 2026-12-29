@@ -431,7 +431,7 @@ impl BenchConfig {
             vsync_requested: false,
             max_fps_requested: MaxFps::UNLIMITED,
             pack_dir_requested: None,
-            world_seed_requested: world::TerrainConfig::default().seed,
+            world_seed_requested: worldgen::TerrainConfig::default().seed,
             start_pos_override: None,
             start_yaw: CameraState::DEFAULT_YAW,
             start_pitch: CameraState::DEFAULT_PITCH,

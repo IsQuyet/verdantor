@@ -16,8 +16,9 @@ use bevy::window::{
     WindowPosition,
 };
 use bevy_framepace::{FramepaceSettings, FrametimeLimit, Limiter};
+use renderer::LodQuality;
 use serde::{Deserialize, Serialize};
-use world::{LodQuality, MAX_LOD_LEVEL};
+use voxel::MAX_LOD_LEVEL;
 
 use crate::data_paths::LocalDataPaths;
 pub use crate::data_paths::SETTINGS_FILE_NAME;
@@ -1578,7 +1579,7 @@ mod tests {
             UserSettings::default()
         );
 
-        // 即使误放入 saves/ 目录，顶层 settings.toml 普通文件仍被 world::list_worlds 安全忽略。
+        // 即使误放入 saves/ 目录，顶层 settings.toml 普通文件仍被 storage::list_worlds 安全忽略。
         custom.save_to_dir(&missing_dir).unwrap();
         assert!(list_worlds(&missing_dir).is_empty());
     }

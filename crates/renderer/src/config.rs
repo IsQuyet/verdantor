@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 
+use crate::lod_tree::LodQuality;
+use crate::visual_streamer::ThreadBudget;
 use bevy::app::{TaskPoolOptions, TaskPoolThreadAssignmentPolicy};
 use bevy::render::view::Msaa;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use crate::lod_tree::LodQuality;
-use crate::visual_streamer::ThreadBudget;
 
 pub const MIN_WINDOW_WIDTH: u32 = 320;
 pub const MAX_WINDOW_WIDTH: u32 = 7680;

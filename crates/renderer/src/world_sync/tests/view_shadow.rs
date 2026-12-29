@@ -262,11 +262,9 @@ fn window_resize_and_render_scale_drive_real_viewport_height() {
     assert_eq!(baseline_view.viewport_height_px, 720.0);
 
     let mut tree = LodTree::default();
-    let initial_diff = tree.update(
-        baseline_view,
-        LodContentBounds::default(),
-        |_, _, _| RegionClass::MaybeSurface,
-    );
+    let initial_diff = tree.update(baseline_view, LodContentBounds::default(), |_, _, _| {
+        RegionClass::MaybeSurface
+    });
     assert!(!initial_diff.is_empty());
 
     for (w, h, mode, scale) in [

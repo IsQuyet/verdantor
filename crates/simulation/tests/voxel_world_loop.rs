@@ -82,7 +82,12 @@ fn voxel_world_physics_and_simulation_closed_loop() {
 
     let ray_origin = [8.25, 6.0, 8.25];
     let ground_hit = physics
-        .raycast_aim(ray_origin, [0.0, -1.0, 0.0], 12.0, &WorldPhysicsSource(&world))
+        .raycast_aim(
+            ray_origin,
+            [0.0, -1.0, 0.0],
+            12.0,
+            &WorldPhysicsSource(&world),
+        )
         .expect("射线查询")
         .expect("应命中程序化地面");
     let picked = pick_voxel_from_hit(&world, ground_hit).expect("地面格定位");
@@ -117,7 +122,12 @@ fn voxel_world_physics_and_simulation_closed_loop() {
 
     // PhysicsWorld 无需手动通知，仅凭 surface_input_rev 自动失效重建并命中新增硬方块。
     let built_hit = physics
-        .raycast_aim(ray_origin, [0.0, -1.0, 0.0], 12.0, &WorldPhysicsSource(&world))
+        .raycast_aim(
+            ray_origin,
+            [0.0, -1.0, 0.0],
+            12.0,
+            &WorldPhysicsSource(&world),
+        )
         .expect("建造后射线查询")
         .expect("应命中新建硬方块");
     assert!(built_hit.is_block);
@@ -194,7 +204,12 @@ fn voxel_world_physics_and_simulation_closed_loop() {
         )])
         .expect("提交 VDB 方块");
     let pillar_hit = physics
-        .raycast_aim(pillar_origin, [0.0, -1.0, 0.0], 10.0, &WorldPhysicsSource(&world))
+        .raycast_aim(
+            pillar_origin,
+            [0.0, -1.0, 0.0],
+            10.0,
+            &WorldPhysicsSource(&world),
+        )
         .expect("撤销前射线")
         .expect("应命中 VDB 新方块");
     assert!(pillar_hit.is_block);
@@ -202,7 +217,12 @@ fn voxel_world_physics_and_simulation_closed_loop() {
 
     world.apply_vdb_undo(undo).expect("应用 VDB 撤销");
     let after_undo_hit = physics
-        .raycast_aim(pillar_origin, [0.0, -1.0, 0.0], 10.0, &WorldPhysicsSource(&world))
+        .raycast_aim(
+            pillar_origin,
+            [0.0, -1.0, 0.0],
+            10.0,
+            &WorldPhysicsSource(&world),
+        )
         .expect("撤销后射线")
         .expect("撤销后应回到地面");
     assert!(!after_undo_hit.is_block);

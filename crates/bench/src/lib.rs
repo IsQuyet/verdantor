@@ -8,6 +8,7 @@ mod report_model;
 mod runner;
 mod stats;
 mod validity;
+mod world_host;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -32,17 +33,19 @@ use bevy::window::{
 };
 use bevy::winit::WinitSettings;
 use bevy_framepace::{FramepacePlugin, FramepaceSettings, Limiter};
+use content::ContentRegistry;
 use content::core_pack::{is_blank_os, load_base_content};
-use voxel::ChunkCoord;
-use world::{ContentRegistry, LodQuality, MAX_LOD_LEVEL, active_thread_budget};
+use voxel::{ChunkCoord, MAX_LOD_LEVEL};
 
+use renderer::LodQuality;
+use renderer::active_thread_budget;
 use renderer::camera::{
     CameraPlugin, CameraState, ClientStep, FlyCamera, RenderScalePresenter, ViewConfig,
 };
 use renderer::config::{
     AntiAliasing, MaxFps, RenderScale, ReproPose, TimeMode, build_task_pool_options,
-    parse_anti_aliasing_arg, parse_cli_seed_arg, parse_max_fps_arg, parse_render_scale_arg,
-    parse_repro_pose_arg, parse_resolution_arg,
+    parse_anti_aliasing_arg, parse_max_fps_arg, parse_render_scale_arg, parse_repro_pose_arg,
+    parse_resolution_arg,
 };
 use renderer::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use renderer::light_volume::LightVolumeState;
@@ -52,9 +55,10 @@ use renderer::telemetry::{
     MainCpuFrameTimer, mark_main_cpu_start, mark_main_update_end, record_main_cpu_end,
 };
 use renderer::world_sync::{
-    InitialWorldSeed, SharedRenderTelemetry, StreamerHost, WorldSyncPlugin, WorldSyncState,
+    ActiveVoxelWorld, SharedRenderTelemetry, VisualHost, WorldSyncPlugin, WorldSyncState,
     register_detailed_render_profiling,
 };
+use world_host::{BenchWorldRuntime, parse_cli_seed_arg};
 
 #[cfg(test)]
 pub use config::TerminationStatus;
@@ -65,12 +69,8 @@ pub use config::{
 };
 #[cfg(test)]
 use config::{
-    EDIT_EXPECTED_BLOCK_OPS, EDIT_EXPECTED_SCULPT_OPS, EXPLORE_SEGMENT_COUNT,
-    EXPLORE_SEGMENT_DISTANCE_M, EXPLORE_TARGET_DISTANCE_M, IN_PROCESS_COLD_LOAD_NOTE,
-    IN_PROCESS_COLD_LOAD_SCOPE, IN_PROCESS_PERSIST_REOPEN_NOTE, IN_PROCESS_PERSIST_REOPEN_SCOPE,
-    MAX_MOVING_LAPS, MIN_MOVING_SAMPLES, QUALITY_STANDARD_SINGLE_STRICT, ROOT_JITTER_CROSSINGS,
-    ROOT_JITTER_HALF_SPAN_M, ROOT_JITTER_SPAN_M, WARMUP_DEFAULT_MIN_FRAMES,
-    default_timeout_for_stages, stage_requires_world_reset,
+    MAX_MOVING_LAPS, MIN_MOVING_SAMPLES, ROOT_JITTER_HALF_SPAN_M, ROOT_JITTER_SPAN_M,
+    WARMUP_DEFAULT_MIN_FRAMES, default_timeout_for_stages, stage_requires_world_reset,
 };
 pub(crate) use config::{STEADY_DEFAULT_SECS, WARMUP_DEFAULT_SECS};
 use edit_persist::step_benchmark_edit;
@@ -81,9 +81,7 @@ use export::default_bench_output_dir_from;
 use lifecycle::{handle_bench_early_exit, step_benchmark};
 use move_stage::step_benchmark_move;
 #[cfg(test)]
-use move_stage::{
-    advance_bench_flight, advance_root_jitter, bench_flight_forward, build_spatial_probe_points,
-};
+use move_stage::{advance_bench_flight, advance_root_jitter};
 #[cfg(feature = "gpu-timing")]
 use render_bridge::{
     ExtractedBenchGpuPhaseTag, extract_bench_gpu_phase_tag, record_bench_gpu_phase_tag,
@@ -98,9 +96,7 @@ use report_model::BenchPhase;
 use report_model::SamplePhase;
 use runner::BenchRunner;
 #[cfg(test)]
-use stats::{
-    DeliveryProbeTracker, ExploreSegmentTracker, encode_bench_gpu_phase_tag, ols_slope, summarize,
-};
+use stats::{DeliveryProbeTracker, encode_bench_gpu_phase_tag, summarize};
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BenchStep {
@@ -699,9 +695,10 @@ pub fn run() -> ExitCode {
     if let Some(msg) = &content_warning {
         warn!("{msg}");
     }
-    if let Some(seed) = opts.seed {
-        app.insert_resource(InitialWorldSeed(seed));
-    }
+    let requested_seed = opts
+        .seed
+        .unwrap_or_else(|| worldgen::TerrainConfig::default().seed);
+    let mut bench_runtime = BenchWorldRuntime::new(requested_seed);
 
     app.insert_resource(ClearColor(sample_lighting(initial_time.phase).sky_color))
         .insert_resource(GlobalAmbientLight {
@@ -718,14 +715,36 @@ pub fn run() -> ExitCode {
             },
             WorldSyncPlugin {
                 burst_load_budget: resolve_bench_burst_budget(&opts),
-                lod_max,
-                load_initial_world: !bench_starts_with_persist,
-                storage: None,
-                content: Arc::clone(&content),
             },
             CameraPlugin,
             DayNightPlugin,
         ));
+
+    if !bench_starts_with_persist {
+        let mut active_world = app
+            .world_mut()
+            .remove_non_send::<ActiveVoxelWorld>()
+            .unwrap();
+        let mut visual_host = app.world_mut().remove_non_send::<VisualHost>().unwrap();
+        let mut sync_state = app.world_mut().remove_resource::<WorldSyncState>().unwrap();
+        if let Err(err) = bench_runtime.attach_world(
+            &mut active_world,
+            &mut visual_host,
+            &mut sync_state,
+            None,
+            requested_seed,
+            lod_max,
+            &content,
+        ) {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+        app.insert_non_send(active_world);
+        app.insert_non_send(visual_host);
+        app.insert_resource(sync_state);
+    }
+    let active_seed = bench_runtime.active_seed;
+    app.insert_resource(bench_runtime);
 
     app.world()
         .resource::<SharedRenderTelemetry>()
@@ -740,7 +759,6 @@ pub fn run() -> ExitCode {
     if let Some(r) = opts.bench_runner_id.clone() {
         runner_identity.runner_id = Some(r);
     }
-    let active_seed = app.world().resource::<WorldSyncState>().active_seed();
     let mut cfg = BenchConfig::for_stages(suite_label, stages, lod_max, opts.bench_speed_mps);
     cfg.pipelined_rendering = true;
     cfg.max_throughput = resolve_bench_burst_budget(&opts);
@@ -952,7 +970,9 @@ type CameraMetaQuery<'w, 's> = Single<
 struct BenchWorldEnv<'w> {
     arena: Res<'w, renderer::arena::SharedTerrainArena>,
     sync: ResMut<'w, WorldSyncState>,
-    streamer_host: Option<NonSendMut<'w, StreamerHost>>,
+    runtime: Option<ResMut<'w, BenchWorldRuntime>>,
+    voxel_world_slot: Option<NonSendMut<'w, ActiveVoxelWorld>>,
+    visual_host: Option<NonSendMut<'w, VisualHost>>,
     cam_state: ResMut<'w, CameraState>,
     light_volume: Option<ResMut<'w, LightVolumeState>>,
     terrain_globals: Option<ResMut<'w, TerrainGlobals>>,

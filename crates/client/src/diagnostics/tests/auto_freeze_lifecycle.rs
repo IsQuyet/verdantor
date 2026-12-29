@@ -13,8 +13,10 @@ struct ExplicitDiagHarness {
 impl ExplicitDiagHarness {
     fn new(data_root: Option<&Path>, with_menu: bool, world_label: Option<(&str, u64)>) -> Self {
         let mut sync = WorldSyncState::new(false);
+        let mut runtime = crate::world_runtime::WorldRuntime::new(default_world_seed());
         if let Some((name, seed)) = world_label {
-            sync.set_active_world(Some(name.to_owned()), seed);
+            runtime.set_test_world_identity(Some(name.to_owned()), seed);
+            sync.bump_world_epoch();
         }
         let mut world = World::new();
         world.insert_resource(Time::<Real>::default());
@@ -23,6 +25,7 @@ impl ExplicitDiagHarness {
         world.init_resource::<ButtonInput<KeyCode>>();
         world.init_resource::<ViewConfig>();
         world.insert_resource(CameraState::new(with_menu));
+        world.insert_resource(runtime);
         world.insert_resource(sync);
         world.insert_resource(SharedRenderTelemetry(Arc::new(
             renderer::world_sync::RenderTelemetry::default(),
@@ -423,8 +426,9 @@ fn expected_pauses_are_tagged_and_excluded_from_auto_freeze() {
 
     // 4. 切世界 500ms：记入 expected_pauses.world_switch。
     h.world
-        .resource_mut::<WorldSyncState>()
-        .set_active_world(Some("world-b".to_owned()), 0x5678);
+        .resource_mut::<crate::world_runtime::WorldRuntime>()
+        .set_test_world_identity(Some("world-b".to_owned()), 0x5678);
+    h.world.resource_mut::<WorldSyncState>().bump_world_epoch();
     h.step_schedule(500_000);
 
     let pauses = h.diag().expected_pauses();
@@ -449,8 +453,9 @@ fn world_switch_mid_tail_and_app_exit_finalize_without_losing_pre_history() {
     assert!(h.diag().has_active_freeze_capture());
 
     h.world
-        .resource_mut::<WorldSyncState>()
-        .set_active_world(Some("world-b".to_owned()), 0x9999);
+        .resource_mut::<crate::world_runtime::WorldRuntime>()
+        .set_test_world_identity(Some("world-b".to_owned()), 0x9999);
+    h.world.resource_mut::<WorldSyncState>().bump_world_epoch();
     h.step_schedule(5_000);
     assert!(!h.diag().has_active_freeze_capture());
     h.wait_idle();

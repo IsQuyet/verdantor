@@ -9,8 +9,8 @@ use bevy::render::render_resource::{
     Extent3d, TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
     TextureViewDescriptor, TextureViewDimension,
 };
-use image::{GrayImage, RgbaImage, imageops::FilterType};
 use content::{ContentRegistry, MaterialDef};
+use image::{GrayImage, RgbaImage, imageops::FilterType};
 
 /// 默认自适应贴图数组单边分辨率上限（像素）。
 pub const DEFAULT_MAX_TEXTURE_SIZE: u32 = 1024;

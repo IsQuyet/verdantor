@@ -5,8 +5,9 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::FontSize;
 
+use content::MaterialForm;
 use simulation::{DockSlotStatus, NaturalPlacementMode, PlacementShape, SculptMode};
-use world::{LOD_LEVEL_COUNT, MaterialForm};
+use voxel::LOD_LEVEL_COUNT;
 
 use crate::diagnostics::{DebugViewMode, FrameDiagnostics, SPARKLINE_BARS};
 use crate::editing::EditState;
@@ -129,6 +130,7 @@ struct HudSources<'w, 's> {
     camera: Single<'w, 's, &'static Transform, With<FlyCamera>>,
     window: Query<'w, 's, &'static Window, With<bevy::window::PrimaryWindow>>,
     sync: Res<'w, WorldSyncState>,
+    runtime: Option<Res<'w, crate::world_runtime::WorldRuntime>>,
     telemetry: Res<'w, SharedRenderTelemetry>,
     pbr_stats: Option<Res<'w, PbrAtlasStats>>,
     time_of_day: Option<Res<'w, TimeOfDay>>,
@@ -955,8 +957,16 @@ fn update_hud(
         .as_deref()
         .and_then(|d| d.active_toast(now_real));
 
-    let storage_fatal = sources.sync.is_storage_fatal();
-    let save_failed = !storage_fatal && sources.sync.last_save_error().is_some();
+    let storage_fatal = sources
+        .runtime
+        .as_deref()
+        .is_some_and(crate::world_runtime::WorldRuntime::is_storage_fatal);
+    let save_failed = !storage_fatal
+        && sources
+            .runtime
+            .as_deref()
+            .and_then(crate::world_runtime::WorldRuntime::last_save_error)
+            .is_some();
     let save_alert_state = if storage_fatal {
         2_u8
     } else if save_failed {
@@ -1274,18 +1284,34 @@ fn update_hud(
             }
             HudField::SaveInfo => {
                 if storage_fatal {
-                    let name = sources.sync.active_world_name().unwrap_or("World");
+                    let name = sources
+                        .runtime
+                        .as_deref()
+                        .and_then(crate::world_runtime::WorldRuntime::active_world_name)
+                        .unwrap_or("World");
                     let _ = write!(text.0, "{name} (READ-ONLY)");
                     color.0 = COLOR_BAD;
                 } else if save_failed {
-                    let name = sources.sync.active_world_name().unwrap_or("World");
+                    let name = sources
+                        .runtime
+                        .as_deref()
+                        .and_then(crate::world_runtime::WorldRuntime::active_world_name)
+                        .unwrap_or("World");
                     let _ = write!(text.0, "{name} (SAVE FAILED)");
                     color.0 = COLOR_WARN;
                 } else {
                     color.0 = COLOR_TEXT_PRIMARY;
-                    match sources.sync.storage_stats() {
+                    match sources
+                        .runtime
+                        .as_deref()
+                        .and_then(crate::world_runtime::WorldRuntime::storage_stats)
+                    {
                         Some(s) => {
-                            let name = sources.sync.active_world_name().unwrap_or("World");
+                            let name = sources
+                                .runtime
+                                .as_deref()
+                                .and_then(crate::world_runtime::WorldRuntime::active_world_name)
+                                .unwrap_or("World");
                             if s.pending_dirty > 0 {
                                 let _ = write!(
                                     text.0,
@@ -1433,21 +1459,16 @@ mod tests {
     }
 
     #[test]
-    fn hud_reopen_first_frame_reads_resident_bytes_until_render_refreshes() {
+    fn hud_reopen_first_frame_ignores_stale_gpu_bytes_until_render_refreshes() {
+        use content::ContentRegistry;
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
-        use voxel::ChunkCoord;
-        use world::ContentRegistry;
 
         let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
         // 模拟隐藏前遗留的旧正值（1 MiB），但当前已过时（fresh=false）。
         telemetry.update_published_metrics(|m| m.gpu_geom_bytes = 1024 * 1024);
 
-        let mut sync = WorldSyncState::new(false);
-        sync.seed_test_installed_bytes(
-            world::LodCoord::l0(ChunkCoord::new(0, 0, 0)),
-            4 * 1024 * 1024,
-        );
+        let sync = WorldSyncState::new(false);
 
         let mut app = App::new();
         app.insert_resource(Time::<Real>::default())
@@ -1466,7 +1487,7 @@ mod tests {
         app.update();
         assert!(!telemetry.needs_mesh_inventory());
 
-        // 按 F3 重开 HUD 首帧（渲染线程尚未完成新盘点）：必须立即显示 4 MiB 驻留值而非旧正值 1 MiB。
+        // 按 F3 重开 HUD 首帧（渲染线程尚未完成新盘点）：必须忽略过时旧正值 1 MiB，显示真实驻留值 0 MiB。
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::F3);
@@ -1485,7 +1506,7 @@ mod tests {
                 .map(|(_, t)| t.0.clone())
                 .unwrap()
         };
-        assert_eq!(vram_text(&mut app), "4 + 0 MiB");
+        assert_eq!(vram_text(&mut app), "0 + 0 MiB");
 
         // 渲染线程完成新盘点并置位 gpu_geom_bytes_fresh=true 后，后续刷新切回渲染实测值 6 MiB。
         telemetry.update_published_metrics(|m| m.gpu_geom_bytes = 6 * 1024 * 1024);
@@ -1509,8 +1530,8 @@ mod tests {
 
     #[test]
     fn hud_distinguishes_wait_loading_and_fault_hover_in_mode_tag_and_top_banner() {
+        use content::ContentRegistry;
         use std::sync::Arc;
-        use world::ContentRegistry;
 
         let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
         let mut player = PlayerState::from_meta([8.0, 16.0, 8.0], true);
@@ -1557,12 +1578,13 @@ mod tests {
 
     #[test]
     fn hud_shows_save_alert_banner_for_transient_and_fatal_errors_and_clears_on_reset() {
+        use content::ContentRegistry;
         use std::sync::Arc;
-        use world::ContentRegistry;
 
         let telemetry = Arc::new(renderer::world_sync::RenderTelemetry::default());
-        let mut sync = WorldSyncState::new(false);
-        sync.set_active_world(Some("Demo".to_owned()), 1);
+        let sync = WorldSyncState::new(false);
+        let mut runtime = crate::world_runtime::WorldRuntime::new(1);
+        runtime.set_test_world_identity(Some("Demo".to_owned()), 1);
 
         let mut app = App::new();
         app.insert_resource(Time::<Real>::default())
@@ -1574,6 +1596,7 @@ mod tests {
             .insert_resource(EditState::from_registry(Arc::new(
                 ContentRegistry::builtin_core().clone(),
             )))
+            .insert_resource(runtime)
             .insert_resource(sync)
             .insert_resource(SharedRenderTelemetry(telemetry))
             .add_plugins(HudPlugin { enabled: false });
@@ -1609,7 +1632,7 @@ mod tests {
 
         // 1. 可恢复瞬态保存失败：独立于 F3 弹出琥珀色提示。
         app.world_mut()
-            .resource_mut::<WorldSyncState>()
+            .resource_mut::<crate::world_runtime::WorldRuntime>()
             .set_test_save_status(Some("disk full".to_owned()), None);
         app.update();
         let (disp, text) = alert_banner(&mut app);
@@ -1619,7 +1642,7 @@ mod tests {
 
         // 2. 不可恢复损坏：升级为只读红色提示。
         app.world_mut()
-            .resource_mut::<WorldSyncState>()
+            .resource_mut::<crate::world_runtime::WorldRuntime>()
             .set_test_save_status(
                 Some("corrupt record".to_owned()),
                 Some("corrupt record".to_owned()),
@@ -1644,9 +1667,14 @@ mod tests {
         assert_eq!(frozen_color, COLOR_BAD);
 
         // 模拟返回标题并打开新健康世界：横幅收起、SaveInfo 恢复默认色。
+        let mut rt = app
+            .world_mut()
+            .resource_mut::<crate::world_runtime::WorldRuntime>();
+        rt.set_test_world_identity(Some("Fresh".to_owned()), 2);
+        rt.set_test_save_status(None, None);
         app.world_mut()
             .resource_mut::<WorldSyncState>()
-            .set_active_world(Some("Fresh".to_owned()), 2);
+            .bump_world_epoch();
         app.update();
         assert_eq!(alert_banner(&mut app).0, Display::None);
         let (fresh_text, fresh_color) = save_info(&mut app);

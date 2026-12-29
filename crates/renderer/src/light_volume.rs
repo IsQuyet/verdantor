@@ -11,6 +11,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::lighting::{LIGHT_EDGE, LightChunkUpdate, LightTileData};
+use crate::mesh_pack::CHUNK_SIZE_METERS;
+use crate::visual_streamer::VisualStreamer;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
@@ -23,9 +26,6 @@ use bevy::render::renderer::RenderQueue;
 use bevy::render::texture::GpuImage;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use voxel::ChunkCoord;
-use crate::lighting::{LIGHT_EDGE, LightChunkUpdate, LightTileData};
-use crate::mesh_pack::CHUNK_SIZE_METERS;
-use crate::visual_streamer::VisualStreamer;
 
 pub const LIGHT_VOL_CHUNKS_XZ: i64 = 16;
 pub const LIGHT_VOL_CHUNKS_Y: i64 = 12;

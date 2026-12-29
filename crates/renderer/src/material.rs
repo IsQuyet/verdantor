@@ -15,9 +15,9 @@ use bevy::render::render_resource::{
 };
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::{ShaderDefVal, ShaderRef, load_shader_library};
+use content::ContentRegistry;
 use voxel::ChunkCoord;
 use voxel::{BlockId, NaturalId};
-use content::ContentRegistry;
 
 use crate::light_volume::{
     LightVolumeUniformParams, build_light_volume_images, init_light_volume_resources,

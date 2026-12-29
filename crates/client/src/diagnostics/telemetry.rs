@@ -215,7 +215,10 @@ pub(super) fn sample_frame_diagnostics(
             let (gpu, backend) = render
                 .adapter
                 .unwrap_or_else(|| ("unknown".to_owned(), "unknown".to_owned()));
-            let seed = sources.sync.active_seed();
+            let seed = sources.runtime.as_deref().map_or_else(
+                super::default_world_seed,
+                crate::world_runtime::WorldRuntime::active_seed,
+            );
             let scale_pct = sources
                 .render_scale
                 .as_deref()
@@ -227,8 +230,9 @@ pub(super) fn sample_frame_diagnostics(
             ctx.gpu_adapter = gpu;
             ctx.gpu_backend = backend;
             ctx.world_name = sources
-                .sync
-                .active_world_name()
+                .runtime
+                .as_deref()
+                .and_then(crate::world_runtime::WorldRuntime::active_world_name)
                 .unwrap_or("memory")
                 .to_owned();
             ctx.seed_hex = format!("0x{seed:016x}");

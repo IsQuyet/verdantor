@@ -157,10 +157,7 @@ fn interleaved_refinement_and_single_channel_edits_have_no_overlap_holes_or_byte
     assert_eq!(h.sync.superseded_count(), 0);
     assert!(!h.sync.installed.contains_key(&anc), "粗祖先细化后必须退役");
     assert!(h.sync.installed_by_level[0] > coarse_l0_count);
-    assert_eq!(
-        vworld.sample_voxel([4, 16, 4]).unwrap().block,
-        brick
-    );
+    assert_eq!(vworld.sample_voxel([4, 16, 4]).unwrap().block, brick);
 }
 
 #[test]
@@ -452,8 +449,11 @@ fn first_brick_in_empty_sky_4000m_and_cleared_high_sky_packs_and_installs_same_f
         let mut vworld =
             VoxelWorld::with_cold_source(generator, content.emissive_rules(), Arc::new(cold));
         let mut h = SyncHarness::new(false);
-        let mut streamer =
-            VisualStreamer::new(generator, Arc::clone(&content), VisualStreamerConfig::default());
+        let mut streamer = VisualStreamer::new(
+            generator,
+            Arc::clone(&content),
+            VisualStreamerConfig::default(),
+        );
         streamer.update_view(&vworld, sky_view);
         let mut ev = Vec::new();
         streamer.wait_until_idle(&vworld, &mut ev);

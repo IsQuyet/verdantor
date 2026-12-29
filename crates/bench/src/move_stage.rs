@@ -2,12 +2,13 @@
 use bevy::diagnostic::DiagnosticsStore;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use world::WorldStreamer;
+use world::VoxelWorld;
 
 use renderer::camera::{CameraState, FlyCamera, ViewConfig};
 use renderer::telemetry::MainCpuFrameTimer;
+use renderer::visual_streamer::VisualStreamer;
 use renderer::world_sync::{
-    SharedRenderTelemetry, SpatialProbeStatus, StreamerHost, WorldSyncState,
+    ActiveVoxelWorld, SharedRenderTelemetry, SpatialProbeStatus, VisualHost, WorldSyncState,
 };
 
 use super::config::{
@@ -30,7 +31,8 @@ use super::stats::{DeliveryProbeTracker, ExploreSegmentTracker, MovingTracker};
 pub(super) fn step_benchmark_move(
     mut runner: ResMut<BenchRunner>,
     sync: Res<WorldSyncState>,
-    streamer_host: Option<NonSend<StreamerHost>>,
+    voxel_world: Option<NonSend<ActiveVoxelWorld>>,
+    visual_host: Option<NonSend<VisualHost>>,
     telemetry: Res<SharedRenderTelemetry>,
     adapter_details: Res<SharedGpuAdapterDetails>,
     cam_state: Res<CameraState>,
@@ -78,7 +80,8 @@ pub(super) fn step_benchmark_move(
     let has_render_app = adapter_details.has_render_app();
     let render = telemetry.0.snapshot();
     let resident_gpu_bytes_est = sync.resident_gpu_bytes();
-    let streamer_ref = streamer_host.as_deref().and_then(|h| h.streamer.as_ref());
+    let world_ref = voxel_world.as_deref().and_then(|w| w.0.as_ref());
+    let streamer_ref = visual_host.as_deref().and_then(|h| h.streamer.as_ref());
 
     match runner.phase {
         BenchPhase::WarmupAnchor => {
@@ -293,6 +296,7 @@ pub(super) fn step_benchmark_move(
                     let anchor = [pos_m[0] as f32, pos_m[1] as f32, pos_m[2] as f32];
                     runner.probe.move_end = Some(capture_delivery_leg_snapshot(
                         &sync,
+                        world_ref,
                         streamer_ref,
                         anchor,
                         *view_config,
@@ -342,6 +346,7 @@ pub(super) fn step_benchmark_move(
                 let anchor = [pos_m[0] as f32, pos_m[1] as f32, pos_m[2] as f32];
                 runner.probe.outbound_end = Some(capture_delivery_leg_snapshot(
                     &sync,
+                    world_ref,
                     streamer_ref,
                     anchor,
                     *view_config,
@@ -416,6 +421,7 @@ pub(super) fn step_benchmark_move(
                 let anchor = [pos_m[0] as f32, pos_m[1] as f32, pos_m[2] as f32];
                 runner.probe.return_end = Some(capture_delivery_leg_snapshot(
                     &sync,
+                    world_ref,
                     streamer_ref,
                     anchor,
                     *view_config,
@@ -454,8 +460,13 @@ pub(super) fn step_benchmark_move(
                     pos_m[1] as f32,
                     pos_m[2] as f32,
                 ]);
-                let final_snap =
-                    capture_delivery_leg_snapshot(&sync, streamer_ref, anchor, *view_config);
+                let final_snap = capture_delivery_leg_snapshot(
+                    &sync,
+                    world_ref,
+                    streamer_ref,
+                    anchor,
+                    *view_config,
+                );
                 if final_snap.spatial_probes.all_target_or_valid_empty() {
                     if runner.probe.coverage_recovery_ms.is_none() {
                         let elapsed_ms = runner
@@ -628,7 +639,8 @@ pub(super) fn build_spatial_probe_points(
 
 pub(super) fn sample_spatial_probes(
     sync: &WorldSyncState,
-    streamer: Option<&WorldStreamer>,
+    world: Option<&VoxelWorld>,
+    streamer: Option<&VisualStreamer>,
     anchor_pos_m: [f32; 3],
     view_config: ViewConfig,
 ) -> SpatialProbeSummary {
@@ -639,7 +651,7 @@ pub(super) fn sample_spatial_probes(
         ..SpatialProbeSummary::default()
     };
     for pt in points {
-        match sync.probe_spatial_point(pt, streamer) {
+        match sync.probe_spatial_point(pt, world, streamer) {
             SpatialProbeStatus::TargetPrecisionReady => summary.target_precision_ready += 1,
             SpatialProbeStatus::ValidParentFallback => summary.valid_parent_fallback += 1,
             SpatialProbeStatus::ValidEmptyAir => summary.valid_empty_air += 1,
@@ -651,14 +663,15 @@ pub(super) fn sample_spatial_probes(
 
 fn capture_delivery_leg_snapshot(
     sync: &WorldSyncState,
-    streamer: Option<&WorldStreamer>,
+    world: Option<&VoxelWorld>,
+    streamer: Option<&VisualStreamer>,
     anchor_pos_m: [f32; 3],
     view_config: ViewConfig,
 ) -> DeliveryLegSnapshot {
     let pipeline = PipelineEndSnapshot::capture(sync);
     let unfinished_work_total = pipeline.total_unfinished_work();
-    let spatial_demand = sync.spatial_demand_snapshot(streamer);
-    let spatial_probes = sample_spatial_probes(sync, streamer, anchor_pos_m, view_config);
+    let spatial_demand = sync.spatial_demand_snapshot(world, streamer);
+    let spatial_probes = sample_spatial_probes(sync, world, streamer, anchor_pos_m, view_config);
     DeliveryLegSnapshot {
         unfinished_work_total,
         pipeline,

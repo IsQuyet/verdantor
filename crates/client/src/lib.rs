@@ -11,6 +11,7 @@ mod player;
 mod radial_ui;
 mod settings;
 mod title;
+mod world_runtime;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -25,7 +26,7 @@ use bevy::prelude::*;
 use bevy::window::{MonitorSelection, PresentMode, WindowMode, WindowPosition, WindowResolution};
 use bevy_framepace::{FramepacePlugin, FramepaceSettings};
 use content::core_pack::{is_blank_os, load_base_content};
-use world::{LodQuality, MAX_LOD_LEVEL, active_thread_budget};
+use voxel::MAX_LOD_LEVEL;
 
 use crate::data_paths::LocalDataPaths;
 use crate::diagnostics::{
@@ -49,14 +50,17 @@ use crate::settings::{
     parse_render_scale_arg, parse_resolution_arg,
 };
 use crate::title::{BaseContentRegistry, TitlePlugin};
+use crate::world_runtime::{WorldRuntime, parse_cli_seed_arg};
+use renderer::LodQuality;
+use renderer::active_thread_budget;
 use renderer::camera::{
     CameraPlugin, CameraState, DEFAULT_LOOK_SENSITIVITY, RenderScalePresenter, ViewConfig,
 };
-use renderer::config::{build_task_pool_options, parse_cli_seed_arg, parse_lod_quality_arg};
+use renderer::config::{build_task_pool_options, parse_lod_quality_arg};
 use renderer::day_night::{DayNightPlugin, TimeOfDay, sample_lighting};
 use renderer::material::TerrainPlugin;
 use renderer::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
-use renderer::world_sync::{InitialWorldSeed, WorldSyncPlugin};
+use renderer::world_sync::{ActiveVoxelWorld, VisualHost, WorldSyncPlugin, WorldSyncState};
 
 struct CliOptions {
     radius_chunks: i64,
@@ -501,11 +505,8 @@ pub fn run() -> ExitCode {
     } else {
         PlayerState::default()
     };
-    if let Some(seed) = opts.seed {
-        app.insert_resource(InitialWorldSeed(seed));
-    } else if is_repro {
-        app.insert_resource(InitialWorldSeed(default_world_seed()));
-    }
+    let initial_seed = opts.seed.unwrap_or_else(default_world_seed);
+    let mut world_runtime = WorldRuntime::new(initial_seed);
 
     let mut menu_state = PauseMenuState::for_mode(initial_game_mode);
     menu_state.sensitivity_scale = resolved.effective.sensitivity_scale;
@@ -530,10 +531,6 @@ pub fn run() -> ExitCode {
             },
             WorldSyncPlugin {
                 burst_load_budget: false,
-                lod_max,
-                load_initial_world: is_repro,
-                storage: None,
-                content: Arc::clone(&content),
             },
             CameraPlugin,
             PlayerPlugin,
@@ -557,6 +554,32 @@ pub fn run() -> ExitCode {
             InventoryUiPlugin,
             PersistExitPlugin,
         ));
+
+    if is_repro {
+        let mut active_world = app
+            .world_mut()
+            .remove_non_send::<ActiveVoxelWorld>()
+            .unwrap();
+        let mut visual_host = app.world_mut().remove_non_send::<VisualHost>().unwrap();
+        let mut sync_state = app.world_mut().remove_resource::<WorldSyncState>().unwrap();
+        if let Err(err) = world_runtime.attach_world(
+            &mut active_world,
+            &mut visual_host,
+            &mut sync_state,
+            None,
+            None,
+            initial_seed,
+            lod_max,
+            &content,
+        ) {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+        app.insert_non_send(active_world);
+        app.insert_non_send(visual_host);
+        app.insert_resource(sync_state);
+    }
+    app.insert_resource(world_runtime);
 
     match app.run() {
         AppExit::Success => ExitCode::SUCCESS,

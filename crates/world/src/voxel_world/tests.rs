@@ -325,5 +325,3 @@ fn checkpoint_failure_restores_dirty_chunks_and_success_evicts_cold_pages() {
             .is_err()
     );
 }
-
-

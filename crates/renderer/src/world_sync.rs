@@ -309,7 +309,6 @@ impl WorldSyncState {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     #[must_use]
     pub const fn detailed_profiling(&self) -> bool {

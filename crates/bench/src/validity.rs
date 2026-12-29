@@ -89,7 +89,10 @@ fn build_meta(
             }),
         ),
     };
-    let active_seed = world_env.sync.active_seed();
+    let active_seed = world_env
+        .runtime
+        .as_deref()
+        .map_or(cfg.world_seed_requested, |r| r.active_seed);
     let max_fps_effective = audit_env
         .framepace
         .as_deref()

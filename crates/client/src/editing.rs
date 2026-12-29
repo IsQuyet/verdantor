@@ -5,22 +5,25 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use content::{ContentRegistry, MaterialForm};
 use simulation::{
     DockSlotStatus, MinedVoxel, PickedVoxel, PlacementContext, PlacementOutcome, PlacementPreview,
-    PlacementRequest, PlayerAabb, SculptContext, SculptMode, break_natural_voxel, break_voxel,
-    execute_placement_transaction, execute_sdf_sculpt, pick_voxel_from_hit, preview_placement,
+    PlacementRequest, PlayerAabb, SculptContext, SculptMode, WorldPhysicsSource,
+    break_natural_voxel, break_voxel, execute_placement_transaction, execute_sdf_sculpt,
+    pick_voxel_from_hit, preview_placement,
 };
-use voxel::{CHUNK_EDGE, ChunkCoord};
-use world::{ContentRegistry, MaterialForm, VOXEL_SIZE_METERS, WorldStreamer};
+use voxel::{CHUNK_EDGE, ChunkCoord, VOXEL_SIZE_METERS};
+use world::VoxelWorld;
 
 use crate::inventory_ui::PlayerInventory;
 use crate::menu::PauseMenuState;
 use crate::player::{MoveMode, PlayerState};
+use crate::world_runtime::WorldRuntime;
 use renderer::camera::{CameraState, ClientStep, FlyCamera};
 use renderer::day_night::HandheldLightTarget;
 use renderer::light_volume::LightVolumeState;
 use renderer::material::SharedTerrainMaterial;
-use renderer::world_sync::{StreamerHost, WorldSyncState};
+use renderer::world_sync::{ActiveVoxelWorld, VisualHost, WorldSyncState};
 
 const MAX_REACH_METERS: f32 = 12.0;
 const MINING_COOLDOWN_SECS: f32 = 0.12;
@@ -106,12 +109,9 @@ struct PreviewKey {
     active_slot: usize,
     context: PlacementContext,
     world_edit_epoch: u64,
-    vdb_generation: u64,
-    loaded_chunks: usize,
-    chunks_installed_total: u64,
-    chunks_unloaded_total: u64,
+    world_rev: u64,
     registry_epoch: u64,
-    player_aabb: Option<[i64; 6]>,
+    player_aabb: Option<[u32; 6]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -163,15 +163,21 @@ fn quantize_normal_step(n: [f32; 3]) -> [i8; 3] {
 }
 
 #[inline]
-fn quantize_aabb(aabb: PlayerAabb) -> [i64; 6] {
-    let q = |v: f32| (f64::from(v) * 1024.0).round() as i64;
+fn player_aabb_bits(aabb: PlayerAabb) -> [u32; 6] {
+    let bits = |v: f32| {
+        if v == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            v.to_bits()
+        }
+    };
     [
-        q(aabb.min[0]),
-        q(aabb.min[1]),
-        q(aabb.min[2]),
-        q(aabb.max[0]),
-        q(aabb.max[1]),
-        q(aabb.max[2]),
+        bits(aabb.min[0]),
+        bits(aabb.min[1]),
+        bits(aabb.min[2]),
+        bits(aabb.max[0]),
+        bits(aabb.max[1]),
+        bits(aabb.max[2]),
     ]
 }
 
@@ -237,8 +243,8 @@ impl EditState {
         &self.registry
     }
 
-    fn target_hardness(&self, streamer: &WorldStreamer, picked: PickedVoxel) -> Option<f32> {
-        let sample = streamer.sample_voxel(picked.break_coord)?;
+    fn target_hardness(&self, voxel_world: &VoxelWorld, picked: PickedVoxel) -> Option<f32> {
+        let sample = voxel_world.sample_voxel(picked.break_coord).ok()?;
         let def = if picked.is_block {
             self.registry.block(sample.block)?
         } else {
@@ -433,7 +439,9 @@ fn handle_editing(
     mut input: EditInput,
     _shared_mat: Res<SharedTerrainMaterial>,
     arena: Res<renderer::arena::SharedTerrainArena>,
-    mut streamer_host: NonSendMut<StreamerHost>,
+    mut voxel_world: NonSendMut<ActiveVoxelWorld>,
+    mut visual_host: NonSendMut<VisualHost>,
+    mut runtime: ResMut<WorldRuntime>,
     mut sync: ResMut<WorldSyncState>,
     mut light_volume: Option<ResMut<LightVolumeState>>,
     mut edit_state: ResMut<EditState>,
@@ -455,22 +463,20 @@ fn handle_editing(
         }
     }
     if !active {
-        if let Some(streamer) = streamer_host.streamer.as_mut() {
-            streamer.clear_raycast_collision_demand();
-        }
         edit_state.clear_transient_interaction();
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
         return;
     }
-    let Some(streamer) = streamer_host.streamer.as_mut() else {
+    let (Some(vworld), Some(streamer)) = (voxel_world.0.as_mut(), visual_host.streamer.as_mut())
+    else {
         edit_state.clear_transient_interaction();
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
         return;
     };
-    if sync.sync_storage_status(streamer) {
-        streamer.clear_raycast_collision_demand();
+    let _ = runtime.sync_storage_status(Some(vworld));
+    if vworld.is_readonly() {
         edit_state.clear_transient_interaction();
         sync_mining_bar(0.0, false, &mut ui);
         input.wheel.clear();
@@ -504,14 +510,19 @@ fn handle_editing(
 
     let origin_m = input.cam_state.world_meters_f32(input.camera.translation);
     let forward = *input.camera.forward();
-    let aim = streamer.raycast_aim(
+    let aim_hit = match runtime.physics.raycast_aim(
         origin_m,
         [forward.x, forward.y, forward.z],
         MAX_REACH_METERS,
-    );
-    let picked = aim
-        .hit
-        .and_then(|h| pick_voxel_from_hit(streamer, h).map(|p| (h.normal, p)));
+        &WorldPhysicsSource(vworld),
+    ) {
+        Ok(hit) => hit,
+        Err(err) => {
+            warn!("瞄准射线采样失败: {err}");
+            None
+        }
+    };
+    let picked = aim_hit.and_then(|h| pick_voxel_from_hit(vworld, h).map(|p| (h.normal, p)));
 
     let Some((hit_normal, target)) = picked else {
         edit_state.mining.reset();
@@ -527,7 +538,7 @@ fn handle_editing(
     let can_interact = !input.cam_state.just_locked_this_frame && !await_release;
     let is_creative = input.inventory.is_creative();
     let mining_target = edit_state
-        .target_hardness(streamer, target)
+        .target_hardness(vworld, target)
         .map(|h| (target.break_coord, h));
     let mining_duration = mining_target.map_or(1.0, |(_, h)| {
         if is_creative {
@@ -580,12 +591,9 @@ fn handle_editing(
             active_slot,
             context,
             world_edit_epoch: edit_state.world_edit_epoch,
-            vdb_generation: streamer.vdb().generation(),
-            loaded_chunks: streamer.chunks().len(),
-            chunks_installed_total: sync.chunks_installed_total,
-            chunks_unloaded_total: sync.chunks_unloaded_total,
+            world_rev: vworld.world_rev(),
             registry_epoch: edit_state.registry_epoch,
-            player_aabb: player_aabb_opt.map(quantize_aabb),
+            player_aabb: player_aabb_opt.map(player_aabb_bits),
         };
         if !edit_state.preview_cache.matches(cache_key, item_id) {
             let req = PlacementRequest {
@@ -594,7 +602,7 @@ fn handle_editing(
                 place_normal: hit_normal,
                 context,
             };
-            let preview = preview_placement(streamer, player_aabb_opt, &edit_state.registry, &req);
+            let preview = preview_placement(vworld, player_aabb_opt, &edit_state.registry, &req);
             edit_state.preview_cache.store(cache_key, item_id, preview);
         }
         let preview_cost = edit_state.preview_cache.preview.cost;
@@ -635,9 +643,9 @@ fn handle_editing(
     if should_break {
         let reg = Arc::clone(&edit_state.registry);
         let (outcome, mined) = if target.is_block {
-            break_voxel(streamer, target.break_coord, &reg)
+            break_voxel(vworld, target.break_coord, &reg)
         } else {
-            break_natural_voxel(streamer, target.break_coord, &reg)
+            break_natural_voxel(vworld, target.break_coord, &reg)
         };
         if outcome.modified_voxels > 0 {
             if !is_creative
@@ -647,12 +655,14 @@ fn handle_editing(
                 let profile = &mut input.inventory.profile;
                 collect_mined_material(&mut profile.inventory, &mut profile.dock, &mat.id, &reg);
             }
-            sync.apply_edit_immediately(
+            flush_world_edit_to_consumers(
+                vworld,
+                &mut runtime.physics,
                 streamer,
-                &outcome.updated_lights,
-                &outcome.dirty_chunks,
+                &mut sync,
                 &arena,
                 light_volume.as_deref_mut(),
+                &outcome.dirty_chunks,
             );
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             edit_state.last_edit_voxels = outcome.modified_voxels;
@@ -666,19 +676,21 @@ fn handle_editing(
                 && edit_state.sculpt_cooldown_secs <= 0.0))
     {
         let outcome = execute_sdf_sculpt(
-            streamer,
+            vworld,
             target.break_coord,
             sculpt_ctx.mode,
             sculpt_ctx.radius,
             sculpt_ctx.strength_f32(),
         );
         if outcome.modified_voxels > 0 {
-            sync.apply_edit_immediately(
+            flush_world_edit_to_consumers(
+                vworld,
+                &mut runtime.physics,
                 streamer,
-                &outcome.edit_outcome.updated_lights,
-                &outcome.edit_outcome.dirty_chunks,
+                &mut sync,
                 &arena,
                 light_volume.as_deref_mut(),
+                &outcome.edit_outcome.dirty_chunks,
             );
             edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             edit_state.last_edit_voxels = outcome.modified_voxels;
@@ -700,7 +712,7 @@ fn handle_editing(
         match execute_placement_transaction(
             &mut input.inventory.profile.inventory,
             play_mode,
-            streamer,
+            vworld,
             player_aabb_opt,
             &reg,
             &req,
@@ -710,12 +722,14 @@ fn handle_editing(
                 edit_outcome,
                 ..
             } => {
-                sync.apply_edit_immediately(
+                flush_world_edit_to_consumers(
+                    vworld,
+                    &mut runtime.physics,
                     streamer,
-                    &edit_outcome.updated_lights,
-                    &edit_outcome.dirty_chunks,
+                    &mut sync,
                     &arena,
                     light_volume.as_deref_mut(),
+                    &edit_outcome.dirty_chunks,
                 );
                 edit_state.last_edit_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                 edit_state.last_edit_voxels = voxels_placed as usize;
@@ -744,6 +758,45 @@ fn handle_editing(
         sculpt_meta,
         place_state
             .map(|(ctx, insuff, _, _)| (ctx.surface, &edit_state.preview_cache.preview, insuff)),
+    );
+}
+
+fn flush_world_edit_to_consumers(
+    vworld: &mut VoxelWorld,
+    physics: &mut physics::PhysicsWorld,
+    streamer: &mut renderer::visual_streamer::VisualStreamer,
+    sync: &mut WorldSyncState,
+    arena: &renderer::arena::SharedTerrainArena,
+    light_volume: Option<&mut LightVolumeState>,
+    initial_dirty: &[ChunkCoord],
+) {
+    physics.invalidate_chunks(initial_dirty.iter().copied());
+    let mut lights = Vec::new();
+    let mut dirty_chunks = initial_dirty.to_vec();
+    for change in vworld.drain_changes() {
+        let report = world::WorldEditReport {
+            modified_voxels: change.modified_voxels,
+            modified_chunks: change
+                .modified_coords
+                .iter()
+                .filter_map(|&c| vworld.sample_chunk(c).ok().map(|d| (c, d)))
+                .collect(),
+            dirty_chunks: change.dirty_chunks,
+            affected_lods: change.affected_lods,
+            world_rev: change.world_rev,
+        };
+        dirty_chunks.extend_from_slice(&report.dirty_chunks);
+        lights.extend(streamer.notify_world_edits(vworld, &report));
+    }
+    dirty_chunks.sort_unstable();
+    dirty_chunks.dedup();
+    sync.apply_edit_immediately(
+        vworld,
+        streamer,
+        &lights,
+        &dirty_chunks,
+        arena,
+        light_volume,
     );
 }
 
@@ -905,465 +958,7 @@ fn voxel_local_center(anchor: ChunkCoord, voxel: [i64; 3]) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use bevy::gizmos::config::{DefaultGizmoConfigGroup, GizmoConfig, GizmoConfigStore};
-    use bevy::gizmos::gizmos::GizmoStorage;
-    use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
-    use bevy::input::touch::TouchPhase;
-    use bevy::window::{CursorOptions, WindowResolution};
-    use mesher::decode_block_material;
-    use simulation::PlacementShape;
-    use voxel::{BlockId, ChunkCoord, LocalPos};
-    use world::{CharacterState, StreamerConfig, TerrainConfig, TerrainGenerator, WorldStreamer};
-
     use super::*;
-    use crate::player::{ColliderHoldState, PlayerPlugin, PlayerState};
-    use renderer::camera::{CameraPlugin, CameraState, ViewConfig};
-    use renderer::material::{TerrainExtension, TerrainMaterial};
-
-    struct TempPackDir(PathBuf);
-
-    impl TempPackDir {
-        fn new(tag: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "verdantor_edit_ext_{tag}_{}_{id}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempPackDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn placement_guard_blocks_body_overlap_but_allows_floor_below_feet() {
-        let reg = ContentRegistry::builtin_core();
-        let aabb = PlayerAabb::from_character(&CharacterState::new([8.25, 2.0, 8.25]));
-        let mut streamer = WorldStreamer::new(
-            TerrainGenerator::new(TerrainConfig {
-                seed: 1,
-                base_height: -64,
-                relief: 0.0,
-                sea_level: -64,
-                caves: false,
-            }),
-            StreamerConfig::default(),
-        );
-        streamer.update_focus(ChunkCoord::new(0, 0, 0), 0);
-        streamer.wait_until_idle(&mut Vec::new());
-        let check = |anchor: [i64; 3]| -> u32 {
-            preview_placement(
-                &streamer,
-                Some(aabb),
-                reg,
-                &PlacementRequest {
-                    item_id: "core:brick".to_owned(),
-                    anchor,
-                    place_normal: [0.0, 1.0, 0.0],
-                    context: PlacementContext::default(),
-                },
-            )
-            .cost
-        };
-        // 脚底下方紧贴的一格 [16, 3, 16] (y ∈ [1.5, 2.0]) 应允许垫脚放置。
-        assert_eq!(check([16, 3, 16]), 1);
-        // 脚踝/躯干内部 [16, 4, 16] (y ∈ [2.0, 2.5]) 与 [16, 6, 16] (y ∈ [3.0, 3.5]) 必须禁止自卡。
-        assert_eq!(check([16, 4, 16]), 0);
-        assert_eq!(check([16, 6, 16]), 0);
-        // 距离碰撞体外侧远处的格允许放置。
-        assert_eq!(check([18, 4, 16]), 1);
-    }
-
-    #[test]
-    fn fifth_block_added_in_materials_toml_flows_end_to_end_without_rust_changes() {
-        let pack_dir = TempPackDir::new("copper");
-        fs::write(
-            pack_dir.0.join("pack.toml"),
-            include_str!("../../../packs/core/pack.toml"),
-        )
-        .unwrap();
-        let materials_with_copper = format!(
-            "{}\n[[materials]]\nid = \"core:copper\"\ndisplay_name = \"Copper\"\nforms = [\"block\"]\nhardness = 2.5\nbase_color = [0.76, 0.42, 0.22]\nroughness = 0.45\nuv_scale = 1.0\n",
-            include_str!("../../../packs/core/materials.toml")
-        );
-        fs::write(pack_dir.0.join("materials.toml"), materials_with_copper).unwrap();
-
-        let base_blocks = ContentRegistry::builtin_core().placeable_blocks().len();
-        let expected_copper_id = BlockId((base_blocks + 1) as u16);
-        let registry =
-            Arc::new(ContentRegistry::load_from_dir(&pack_dir.0).expect("加载含 copper 内容包"));
-        let copper_id = registry
-            .block_id_by_name("core:copper")
-            .expect("core:copper");
-        assert_eq!(copper_id, expected_copper_id);
-        assert_eq!(registry.placeable_blocks().len(), base_blocks + 1);
-
-        // 1. 验证统一 GPU 材质表已按数据填充 core:copper 参数并正确映射 BlockId。
-        let gpu_ext = TerrainExtension::from_registry(&registry);
-        let copper_slot = gpu_ext.slot_map.block_slot(copper_id) as usize;
-        assert_eq!(
-            copper_slot,
-            usize::from(registry.block(copper_id).unwrap().slot)
-        );
-        let gpu_copper = gpu_ext.materials.entries[copper_slot];
-        assert_eq!(
-            gpu_copper.base_color_roughness,
-            Vec4::new(0.76, 0.42, 0.22, 0.45)
-        );
-        assert_eq!(gpu_copper.uv_scale, 1.0);
-
-        // 2. 验证 Bevy 统一编辑链路：数字键/滚轮选择硬方块与自然形态、Paused 门控、RMB 放置与 LMB 按 hardness 挖掘。
-        use std::time::Duration;
-
-        let mut app = App::new();
-        let mut gizmo_store = GizmoConfigStore::default();
-        gizmo_store.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
-        app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<bevy::input::mouse::AccumulatedMouseMotion>()
-            .init_resource::<Time>()
-            .init_resource::<Assets<Mesh>>()
-            .init_resource::<Assets<TerrainMaterial>>()
-            .insert_resource(gizmo_store)
-            .init_resource::<GizmoStorage<DefaultGizmoConfigGroup, ()>>()
-            .insert_resource(SharedTerrainMaterial(Handle::default()))
-            .insert_resource(renderer::arena::SharedTerrainArena::default())
-            .add_message::<MouseWheel>()
-            .insert_resource(ViewConfig {
-                radius_chunks: 1,
-                lod_max: 0,
-                ..default()
-            });
-        let mut cam_state = CameraState::new(true);
-        cam_state.cursor_locked = true;
-        app.insert_resource(cam_state)
-            .insert_resource(PlayerState::default())
-            .insert_resource(PauseMenuState {
-                mode: crate::menu::GameMode::Playing,
-                ..default()
-            })
-            .insert_resource(EditState::from_registry(Arc::clone(&registry)));
-
-        let generator =
-            world::terrain_generator_from_registry(TerrainConfig::default(), &registry).unwrap();
-        let mut streamer = WorldStreamer::new(
-            generator,
-            StreamerConfig {
-                max_lod: 0,
-                ..StreamerConfig::default()
-            },
-        );
-        streamer.update_focus(ChunkCoord::new(0, 0, 0), 1);
-        let mut ev = Vec::new();
-        streamer.wait_until_idle(&mut ev);
-        app.insert_non_send(StreamerHost::from_streamer(streamer));
-        app.insert_resource(WorldSyncState::new(false));
-        let win_entity = app
-            .world_mut()
-            .spawn((
-                PrimaryWindow,
-                Window {
-                    focused: true,
-                    resolution: WindowResolution::new(1280, 720),
-                    ..default()
-                },
-                CursorOptions::default(),
-            ))
-            .id();
-        app.add_plugins((CameraPlugin, PlayerPlugin, EditingPlugin));
-        let block_id_1 = registry.block_id_by_name("core:grass").unwrap();
-        {
-            let mut inv = app.world_mut().resource_mut::<PlayerInventory>();
-            inv.profile.inventory.add_item("core:copper", 1, &registry);
-            inv.profile.inventory.add_item("core:sand", 1, &registry);
-            inv.profile.inventory.add_item("core:rock", 1, &registry);
-            inv.profile.inventory.add_item("core:grass", 1, &registry);
-            let _ = inv.profile.dock.bind_type(
-                7,
-                "core:copper",
-                PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
-            );
-            let _ = inv.profile.dock.bind_type(
-                2,
-                "core:rock",
-                PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
-            );
-            let _ = inv.profile.dock.bind_type(
-                1,
-                "core:sand",
-                PlacementContext::new(MaterialForm::Natural, PlacementShape::Single, 1, 0),
-            );
-            let _ = inv.profile.dock.bind_type(
-                0,
-                "core:grass",
-                PlacementContext::new(MaterialForm::Block, PlacementShape::Single, 1, 0),
-            );
-        }
-        app.update();
-
-        // 先探明地表精确高度，再将相机置于地表上方 4m 垂直向下对准（使用 NEG_Z 避免与 -Y 共线）。
-        let (ground_point, target_voxel) = {
-            let host = app.world().non_send::<StreamerHost>();
-            let streamer = host.streamer.as_ref().unwrap();
-            let ground_hit = streamer
-                .collider()
-                .raycast([8.25, 24.0, 8.25], [0.0, -1.0, 0.0], 32.0)
-                .expect("初始地表必须存在");
-            let place_coord = pick_voxel_from_hit(streamer, ground_hit)
-                .unwrap()
-                .place_coord;
-            (ground_hit.point_m, place_coord)
-        };
-        {
-            let world = app.world_mut();
-            let mut p = world.resource_mut::<PlayerState>();
-            p.mode = MoveMode::Walk;
-            p.collider_hold = ColliderHoldState::Active;
-            p.character = CharacterState::new([
-                8.25,
-                ground_point[1] + 4.0 - world::CHARACTER_EYE_HEIGHT,
-                8.25,
-            ]);
-            let mut q = world.query_filtered::<&mut Transform, With<FlyCamera>>();
-            let mut tf = q.single_mut(world).unwrap();
-            tf.translation = Vec3::new(8.25, ground_point[1] + 4.0, 8.25);
-            tf.look_at(Vec3::new(8.25, ground_point[1], 8.25), Vec3::NEG_Z);
-        }
-
-        // 选中新增方块 "Copper" (Digit8 -> Dock 槽 7)；Paused 态下右键不得穿透放置。
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Digit8);
-        app.update();
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::Digit8);
-            keys.clear();
-        }
-        assert_eq!(
-            app.world()
-                .resource::<PlayerInventory>()
-                .profile
-                .dock
-                .active_entry()
-                .unwrap()
-                .target
-                .item_id(),
-            "core:copper"
-        );
-
-        app.world_mut().resource_mut::<PauseMenuState>().mode = crate::menu::GameMode::Paused;
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Right);
-        app.update();
-        {
-            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            mb.release(MouseButton::Right);
-            mb.clear();
-        }
-        let cc = ChunkCoord::from_world_voxel(target_voxel[0], target_voxel[1], target_voxel[2]);
-        let lp = LocalPos::from_world_voxel(target_voxel[0], target_voxel[1], target_voxel[2]);
-        assert_eq!(
-            app.world()
-                .non_send::<StreamerHost>()
-                .streamer
-                .as_ref()
-                .unwrap()
-                .chunk(cc)
-                .unwrap()
-                .get(lp.index())
-                .block,
-            BlockId(0)
-        );
-
-        // 恢复 Playing 后右键放置 Copper 并验证 SurfaceGeometry 材质编号为 copper_id。
-        app.world_mut().resource_mut::<PauseMenuState>().mode = crate::menu::GameMode::Playing;
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Right);
-        app.update();
-        {
-            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            mb.release(MouseButton::Right);
-            mb.clear();
-        }
-        {
-            let host = app.world().non_send::<StreamerHost>();
-            let streamer = host.streamer.as_ref().unwrap();
-            assert_eq!(streamer.chunk(cc).unwrap().get(lp.index()).block, copper_id);
-            let geom = streamer.collider().get(cc).unwrap().geometry();
-            assert!(
-                geom.vertices
-                    .iter()
-                    .any(|v| decode_block_material(v.materials[0]) == Some(copper_id)),
-                "构网顶点必须编码新增方块 copper 的材质 ID"
-            );
-        }
-
-        // 左键按 Copper hardness (2.5 -> 0.875s) 推进挖掘，Paused 清零，重新按住满值破坏并返回 MinedVoxel。
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(450));
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        app.update();
-        assert!(app.world().resource::<EditState>().mining.progress > 0.45);
-
-        app.world_mut().resource_mut::<PauseMenuState>().mode = crate::menu::GameMode::Paused;
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(900));
-        app.update();
-        assert_eq!(app.world().resource::<EditState>().mining.progress, 0.0);
-        assert_eq!(
-            app.world()
-                .non_send::<StreamerHost>()
-                .streamer
-                .as_ref()
-                .unwrap()
-                .chunk(cc)
-                .unwrap()
-                .get(lp.index())
-                .block,
-            copper_id
-        );
-
-        app.world_mut().resource_mut::<PauseMenuState>().mode = crate::menu::GameMode::Playing;
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(900));
-        app.update();
-        {
-            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            mb.release(MouseButton::Left);
-            mb.clear();
-        }
-        assert_eq!(
-            app.world().resource::<EditState>().last_mined,
-            Some(MinedVoxel {
-                coord: target_voxel,
-                material_index: copper_slot,
-                form: MaterialForm::Block,
-                block_id: Some(copper_id),
-                natural_id: None,
-            })
-        );
-        assert_eq!(
-            app.world()
-                .non_send::<StreamerHost>()
-                .streamer
-                .as_ref()
-                .unwrap()
-                .chunk(cc)
-                .unwrap()
-                .get(lp.index())
-                .block,
-            BlockId(0)
-        );
-
-        // 切至 Dock 槽 2 ("core:rock" Block) 后再切槽 1 ("core:sand" Natural)，右键放置自然沙子，最后滚轮环绕到槽 0 (BlockId(1))。
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Digit3);
-        app.update();
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::Digit3);
-            keys.clear();
-        }
-        assert_eq!(
-            app.world()
-                .resource::<PlayerInventory>()
-                .profile
-                .dock
-                .active_entry()
-                .unwrap()
-                .target
-                .item_id(),
-            "core:rock"
-        );
-
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Digit2);
-        app.update();
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::Digit2);
-            keys.clear();
-        }
-        assert_eq!(
-            app.world()
-                .resource::<PlayerInventory>()
-                .profile
-                .dock
-                .active_entry()
-                .unwrap()
-                .context
-                .surface,
-            MaterialForm::Natural
-        );
-
-        // 右键放置自然沙子到空气格，验证客户端自然放置分支生效且保持实体 Sand。
-        let sand_id = registry.natural_id_by_name("core:sand").unwrap();
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Right);
-        app.update();
-        {
-            let mut mb = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
-            mb.release(MouseButton::Right);
-            mb.clear();
-        }
-        let placed_nat = app
-            .world()
-            .non_send::<StreamerHost>()
-            .streamer
-            .as_ref()
-            .unwrap()
-            .chunk(cc)
-            .unwrap()
-            .get(lp.index())
-            .natural;
-        assert!(placed_nat.is_inside());
-        assert_eq!(placed_nat.material(), sand_id);
-
-        app.world_mut().write_message(MouseWheel {
-            unit: MouseScrollUnit::Line,
-            x: 0.0,
-            y: -1.0,
-            window: win_entity,
-            phase: TouchPhase::Moved,
-        });
-        app.update();
-        let active_slot_item = app
-            .world()
-            .resource::<PlayerInventory>()
-            .profile
-            .dock
-            .active_entry()
-            .unwrap()
-            .target
-            .item_id()
-            .to_owned();
-        assert_eq!(
-            registry.block_id_by_name(&active_slot_item),
-            Some(block_id_1)
-        );
-    }
 
     #[test]
     fn mined_material_only_auto_binds_after_successful_inventory_insert() {

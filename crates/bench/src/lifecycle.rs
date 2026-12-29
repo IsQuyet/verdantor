@@ -5,10 +5,6 @@ use std::time::Instant;
 use bevy::app::AppExit;
 use bevy::prelude::*;
 use bevy::window::WindowCloseRequested;
-#[cfg(test)]
-use voxel::ChunkCoord;
-#[cfg(test)]
-use world::LodCoord;
 
 use renderer::camera::CameraState;
 use renderer::world_sync::{RenderSnapshot, WorldSyncState};
@@ -399,13 +395,6 @@ pub(super) fn step_benchmark(
 
             if runner.settled_ticks >= 3 {
                 let stats = world_env.sync.stats();
-                #[cfg(test)]
-                let loaded_chunks = if runner.test_assume_settled {
-                    stats.loaded_chunks.max(visible)
-                } else {
-                    stats.loaded_chunks
-                };
-                #[cfg(not(test))]
                 let loaded_chunks = stats.loaded_chunks;
                 let inflation = if world_env.sync.total_input_vertices > 0 {
                     world_env.sync.total_output_vertices as f64
@@ -463,12 +452,17 @@ pub(super) fn step_benchmark(
             if runner.probe.coverage_recovery_ms.is_none()
                 && let Some(anchor) = runner.probe.catch_up_anchor_pos_m
             {
+                let world_ref = world_env
+                    .voxel_world_slot
+                    .as_deref()
+                    .and_then(|w| w.0.as_ref());
                 let streamer_ref = world_env
-                    .streamer_host
+                    .visual_host
                     .as_deref()
                     .and_then(|h| h.streamer.as_ref());
                 let probes = sample_spatial_probes(
                     &world_env.sync,
+                    world_ref,
                     streamer_ref,
                     anchor,
                     *audit_env.view_config,
@@ -689,10 +683,12 @@ fn reset_world_for_stage(
         return Err("simulated persist temp dir creation failure".to_owned());
     }
 
-    if let Some(host) = world_env.streamer_host.as_deref_mut()
-        && let Some(prev_streamer) = host.take_and_reset_channel()
-    {
-        prev_streamer.shutdown_discard();
+    if let (Some(runtime), Some(vworld_slot), Some(visual_host)) = (
+        world_env.runtime.as_deref_mut(),
+        world_env.voxel_world_slot.as_deref_mut(),
+        world_env.visual_host.as_deref_mut(),
+    ) {
+        runtime.shutdown_discard(vworld_slot, visual_host);
     }
 
     world_env.sync.clear_all(&world_env.arena);
@@ -713,7 +709,11 @@ fn reset_world_for_stage(
         globals.set_world_offset(world_env.cam_state.anchor);
     }
 
-    if let Some(host) = world_env.streamer_host.as_deref_mut() {
+    if let (Some(runtime), Some(vworld_slot), Some(visual_host)) = (
+        world_env.runtime.as_deref_mut(),
+        world_env.voxel_world_slot.as_deref_mut(),
+        world_env.visual_host.as_deref_mut(),
+    ) {
         if next_stage == BenchStage::Persist {
             let temp_dir = BenchPersistDir::prepare()?;
             let (storage, meta, bound_content) = create_bench_world_storage(
@@ -721,39 +721,29 @@ fn reset_world_for_stage(
                 runner.config.world_seed_requested,
                 &runner.content,
             )?;
-            world_env.sync.set_active_world(None, meta.seed);
-            host.install_new_with_seed(
-                audit_env.view_config.lod_max,
+            runtime.attach_world(
+                vworld_slot,
+                visual_host,
+                &mut world_env.sync,
                 Some(storage),
-                None,
-                &bound_content,
-            );
+                meta.seed,
+                audit_env.view_config.lod_max,
+                &std::sync::Arc::new(bound_content),
+            )?;
             runner.persist_exec.temp_dir = Some(temp_dir);
         } else {
-            world_env
-                .sync
-                .set_active_world(None, runner.config.world_seed_requested);
-            host.install_new_with_seed(
-                audit_env.view_config.lod_max,
+            runtime.attach_world(
+                vworld_slot,
+                visual_host,
+                &mut world_env.sync,
                 None,
-                Some(runner.config.world_seed_requested),
+                runner.config.world_seed_requested,
+                audit_env.view_config.lod_max,
                 &runner.content,
-            );
+            )?;
         }
     } else {
-        world_env
-            .sync
-            .set_active_world(None, runner.config.world_seed_requested);
-        #[cfg(test)]
-        if runner.test_assume_settled {
-            world_env
-                .sync
-                .seed_test_installed_bytes(LodCoord::new(0, ChunkCoord::new(0, 0, 0)), 4096);
-            audit_env.telemetry.0.update_published_metrics(|m| {
-                m.gpu_ready_meshes = 1;
-                m.gpu_geom_bytes = 4096;
-            });
-        }
+        world_env.sync.bump_world_epoch();
     }
 
     runner.world_resets_performed += 1;
@@ -1252,10 +1242,12 @@ fn finalize_and_emit(
 
     // 确保临时持久化目录在进程退出前不留未关闭句柄，并汇报清理异常。
     if runner.persist_exec.temp_dir.is_some() {
-        if let Some(host) = world_env.streamer_host.as_deref_mut()
-            && let Some(leftover) = host.take_and_reset_channel()
-        {
-            leftover.shutdown_discard();
+        if let (Some(runtime), Some(vworld_slot), Some(visual_host)) = (
+            world_env.runtime.as_deref_mut(),
+            world_env.voxel_world_slot.as_deref_mut(),
+            world_env.visual_host.as_deref_mut(),
+        ) {
+            runtime.shutdown_discard(vworld_slot, visual_host);
         }
         if let Some(temp_dir) = runner.persist_exec.temp_dir.take()
             && let Err(cleanup_err) = temp_dir.cleanup()

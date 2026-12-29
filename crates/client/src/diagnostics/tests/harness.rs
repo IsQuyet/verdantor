@@ -123,8 +123,10 @@ pub(super) fn build_plugin_diag_app(
     world_label: Option<(&str, u64)>,
 ) -> App {
     let mut sync = WorldSyncState::new(false);
+    let mut runtime = crate::world_runtime::WorldRuntime::new(default_world_seed());
     if let Some((name, seed)) = world_label {
-        sync.set_active_world(Some(name.to_owned()), seed);
+        runtime.set_test_world_identity(Some(name.to_owned()), seed);
+        sync.bump_world_epoch();
     }
     let mut app = App::new();
     app.insert_resource(Time::<Real>::default())
@@ -133,6 +135,7 @@ pub(super) fn build_plugin_diag_app(
         .init_resource::<ButtonInput<KeyCode>>()
         .init_resource::<ViewConfig>()
         .insert_resource(CameraState::new(with_menu))
+        .insert_resource(runtime)
         .insert_resource(sync)
         .insert_resource(SharedRenderTelemetry(telemetry))
         .add_plugins(DiagnosticsPlugin);

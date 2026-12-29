@@ -46,9 +46,11 @@ use bevy::app::{AppExit, OnAppExitSystems};
 use bevy::diagnostic::DiagnosticsStore;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use renderer::LodQuality;
 use serde::Serialize;
 use voxel::ChunkCoord;
-use world::{LOD_LEVEL_COUNT, TerrainConfig};
+use voxel::LOD_LEVEL_COUNT;
+use worldgen::TerrainConfig;
 
 use crate::data_paths::LocalDataPaths;
 use crate::editing::EditState;
@@ -1313,9 +1315,9 @@ pub(crate) fn format_repro_command(
     aa_cli: &str,
 ) -> String {
     let quality = match view_config.lod_quality {
-        world::LodQuality::Low => "low",
-        world::LodQuality::Medium => "med",
-        world::LodQuality::High => "high",
+        LodQuality::Low => "low",
+        LodQuality::Medium => "med",
+        LodQuality::High => "high",
     };
     format!(
         "verdantor --seed 0x{seed:016x} --repro-pose {:.4},{:.4},{:.4},{:.3},{:.3} --lod-max {} --lod-quality {quality} --radius {} --render-scale {render_scale_pct} --aa {aa_cli}",
@@ -1383,6 +1385,7 @@ struct DiagnosticSources<'w, 's> {
     camera: Query<'w, 's, &'static Transform, With<FlyCamera>>,
     window: Query<'w, 's, &'static Window, With<bevy::window::PrimaryWindow>>,
     sync: Res<'w, WorldSyncState>,
+    runtime: Option<Res<'w, crate::world_runtime::WorldRuntime>>,
     telemetry: Res<'w, SharedRenderTelemetry>,
     pbr_stats: Option<Res<'w, PbrAtlasStats>>,
     render_scale: Option<Res<'w, RenderScalePresenter>>,
@@ -1612,7 +1615,10 @@ fn build_diagnostic_snapshot(
         sources.cam_state.chunk_coord(tf.translation)
     });
     let yaw_pitch = [sources.cam_state.yaw, sources.cam_state.pitch];
-    let seed = sources.sync.active_seed();
+    let seed = sources.runtime.as_deref().map_or_else(
+        default_world_seed,
+        crate::world_runtime::WorldRuntime::active_seed,
+    );
     let play_mode = if sources
         .inventory
         .as_deref()
@@ -1628,8 +1634,9 @@ fn build_diagnostic_snapshot(
         None => "Unknown",
     };
     let (storage_saved_chunks, storage_pending_dirty) = sources
-        .sync
-        .storage_stats()
+        .runtime
+        .as_deref()
+        .and_then(crate::world_runtime::WorldRuntime::storage_stats)
         .map_or((0, 0), |s| (s.saved_chunks, s.pending_dirty));
     let pbr_vram_mib = sources
         .pbr_stats
@@ -1672,8 +1679,9 @@ fn build_diagnostic_snapshot(
         },
         world: WorldSection {
             world_name: sources
-                .sync
-                .active_world_name()
+                .runtime
+                .as_deref()
+                .and_then(crate::world_runtime::WorldRuntime::active_world_name)
                 .unwrap_or("memory")
                 .to_owned(),
             seed_hex: format!("0x{seed:016x}"),

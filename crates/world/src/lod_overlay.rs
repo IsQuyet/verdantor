@@ -272,7 +272,10 @@ mod tests {
         assert!(!overlay.has_dirty_in_node(untouched_l1));
         assert!(overlay.dirty_coords_for_lod(untouched_l1).is_empty());
 
-        let affected = overlay.upsert_dirty_batch(&[(origin, Arc::clone(&dirty_chunk)), (far, dirty_chunk)], MAX_LOD_LEVEL);
+        let affected = overlay.upsert_dirty_batch(
+            &[(origin, Arc::clone(&dirty_chunk)), (far, dirty_chunk)],
+            MAX_LOD_LEVEL,
+        );
         assert!(!affected.is_empty());
         assert!(overlay.has_dirty_in_node(LodCoord::l0(origin)));
         assert!(overlay.has_dirty_in_node(LodCoord::l0(origin).parent()));
@@ -283,7 +286,11 @@ mod tests {
             .dirty_axis_bounds_in_range_m(0, -16.0, 32.0, MAX_LOD_LEVEL)
             .expect("origin 脏块应落在视窗包围区间内");
         assert!(bounds_x.0 <= -16.0 && bounds_x.1 >= 32.0);
-        assert!(overlay.dirty_axis_bounds_in_range_m(0, 256.0, 512.0, MAX_LOD_LEVEL).is_none());
+        assert!(
+            overlay
+                .dirty_axis_bounds_in_range_m(0, 256.0, 512.0, MAX_LOD_LEVEL)
+                .is_none()
+        );
 
         let removed = overlay.remove_dirty_coord(origin, MAX_LOD_LEVEL);
         assert!(!removed.is_empty());

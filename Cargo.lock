@@ -360,12 +360,15 @@ dependencies = [
  "bevy_framepace",
  "content",
  "mesher",
+ "physics",
  "renderer",
  "serde",
+ "simulation",
  "storage",
  "toml",
  "voxel",
  "world",
+ "worldgen",
 ]
 
 [[package]]
@@ -1789,6 +1792,7 @@ dependencies = [
  "content",
  "image",
  "mesher",
+ "physics",
  "redb",
  "renderer",
  "serde",
@@ -1797,6 +1801,7 @@ dependencies = [
  "toml",
  "voxel",
  "world",
+ "worldgen",
 ]
 
 [[package]]
@@ -3915,7 +3920,6 @@ dependencies = [
  "mesher",
  "rayon",
  "serde",
- "storage",
  "thread-priority",
  "toml",
  "voxel",
@@ -4109,6 +4113,7 @@ dependencies = [
  "physics",
  "voxel",
  "world",
+ "worldgen",
 ]
 
 [[package]]
@@ -5248,13 +5253,6 @@ dependencies = [
 name = "world"
 version = "0.1.0"
 dependencies = [
- "content",
- "mesher",
- "physics",
- "rayon",
- "serde",
- "storage",
- "thread-priority",
  "voxel",
  "worldgen",
 ]

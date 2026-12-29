@@ -1373,8 +1373,8 @@ mod tests {
     fn extract_terrain_draws_and_arena_delta_stay_synchronized_across_rebase() {
         use bevy::render::{ExtractSchedule, MainWorld};
         use mesher::{SurfaceGeometry, SurfaceVertex};
-        use voxel::{ChunkCoord, NaturalId};
         use voxel::LodCoord;
+        use voxel::{ChunkCoord, NaturalId};
 
         let mut main_world = World::new();
         let baseline_entities = main_world.entities().len();

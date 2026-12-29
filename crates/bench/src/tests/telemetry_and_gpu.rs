@@ -869,10 +869,6 @@ fn default_world_sync_leaves_detailed_profiling_disabled_until_bench_enables_it(
     app.insert_sub_app(RenderApp, SubApp::new());
     app.add_plugins(renderer::world_sync::WorldSyncPlugin {
         burst_load_budget: false,
-        lod_max: 0,
-        load_initial_world: false,
-        storage: None,
-        content: ContentRegistry::builtin_core_arc(),
     });
 
     {

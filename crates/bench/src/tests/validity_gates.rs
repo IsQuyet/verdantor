@@ -171,7 +171,7 @@ fn bench_meta_records_complete_effective_settings_snapshot_in_toml_roundtrip() {
     opts.config.view_config = ViewConfig {
         radius_chunks: 6,
         lod_max: 3,
-        lod_quality: world::LodQuality::High,
+        lod_quality: renderer::LodQuality::High,
     };
     opts.config.render_scale = RenderScale::Scale75;
     opts.config.anti_aliasing = AntiAliasing::Msaa4x;

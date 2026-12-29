@@ -43,9 +43,7 @@ fn cold_authoritative_preview_and_sculpt_decoupled_from_vdb_residency() {
     };
     let candidates = sample_placement_candidates(&world, None, reg, &req);
     assert_eq!(candidates.cost, 1);
-    assert!(
-        !preview_sdf_sculpt(&world, picked.break_coord, SculptMode::Smooth, 1, 0.6).is_empty()
-    );
+    assert!(!preview_sdf_sculpt(&world, picked.break_coord, SculptMode::Smooth, 1, 0.6).is_empty());
 
     let preview = preview_placement(&world, None, reg, &req);
     assert_eq!(preview.cost, 1);
