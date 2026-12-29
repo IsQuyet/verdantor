@@ -16,7 +16,7 @@
 - **权威世界与物理/渲染彻底解耦**：`crates/world::VoxelWorld` 维护唯一权威多尺度体素数据与稀疏编辑覆盖；`crates/mesher` 提供纯无状态表面提取库（**Marching Cubes + Transvoxel** 1:2 水密过渡 + **BlockMesh** + **ContactSurface**，见 [ADR-0004](docs/adr/0004-mc-transvoxel-primary-mesher.md)）；`crates/physics::PhysicsWorld` 与 `crates/renderer::VisualStreamer` 各自独立按需从权威体素派生碰撞与视觉几何，不再跨消费者强制共享几何缓存或受视觉 LOD 生命周期绑架。
 - **VDB 宽分支稀疏目录与单层原子换挡**：`32³` 写页宽分支稀疏目录与 O(1) 区间剪枝（见 [ADR-0005](docs/adr/0005-vdb32-simple-summary-and-o1-pruning.md)），配合统一多尺度滤波金字塔与单层原子换挡（见 [ADR-0006](docs/adr/0006-unified-filter-pyramid-and-single-layer-swap.md)），支持 `2,048m (L0–L4)` 360° 旋转无关流式加载、`crates/storage` 的 `redb` 单文件 ACID 持久化（见 [ADR-0001](docs/adr/0001-redb-domain-agnostic-persistence.md)）与跨重启可见的稀疏脏块远景叠加。
 - **页式 GPU Arena + 两阶段 Hi-Z 间接绘制 + 光照解耦**：
-  - `24 B/vertex` 紧凑 GPU 打包（`Unorm16x4` 位置 + 八面体法线 + 材质权重）与 `u16`/`u32` 索引，支持 GPU Compute 视锥裁剪、两阶段 POT Hi-Z 遮挡剔除与 `multi_draw_indexed_indirect_count` 间接绘制；
+  - `16 B/vertex` 紧凑 GPU 打包（`Uint32x4` 位置 + 八面体法线 + 材质权重）与 `u16`/`u32` 索引，支持 GPU Compute 视锥裁剪、两阶段 POT Hi-Z 遮挡剔除与 `multi_draw_indexed_indirect_count` 间接绘制；
   - 独立 **GPU 3D 环形光照体**（`256×192×256` = `60 MiB`）与硬件三线性防漏采样，修改光源/地形光照零重构网；
   - 动态全局渲染参数经 Bevy 0.20 原生持久 **`ShaderBuffer`** 原地更新，搭配 `DepthPrepass + SMAA High / TAA+CAS + HDR Bloom` 与 12 分钟连续昼夜循环。
 - **数据驱动内容包与三层可观测体系**：`packs/core/` 零 Rust 改动扩展 15 种双形态 PBR 物质、配方与 10×8 空间背包 / Dock 轮盘；内置两态 `F3` 性能卡片、`F4` 地表 LOD/光照覆盖层、`F9` 连续帧 CSV 录制、`F10`/自动冻结诊断包、诚实多阶段基准脚本与可选 Tracy / GPU Pass 时间戳剖析（见 [ADR-0004（可观测性）](docs/adr/0004-three-tier-observability-and-honest-benchmarks.md)）。

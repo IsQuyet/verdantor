@@ -276,6 +276,13 @@ impl SyncHarness {
                 total += chunk.gpu_bytes;
             }
         }
+        for batch in self.sync.pending_swaps.values() {
+            for item in batch.installs.values().flatten() {
+                if let PendingInstallItem::Restored(chunk) = item {
+                    total += chunk.gpu_bytes;
+                }
+            }
+        }
         total
     }
 

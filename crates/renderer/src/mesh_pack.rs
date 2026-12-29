@@ -1158,6 +1158,10 @@ mod tests {
             enclosed_underground: false,
         };
         let multi_packed = pack_terrain_mesh(&multi_geom, &mut scratch).expect("应成功打包");
+        assert!(
+            !multi_packed.has_block_material(),
+            "纯自然顶点（含高权重位）不得误判为包含硬方块材质"
+        );
         for v in unpack_packed_vertices(&multi_packed) {
             let PackedMaterial::Natural { ids, weights } = v.material else {
                 panic!("期望自然模式");
@@ -1218,6 +1222,10 @@ mod tests {
 
         let mut scratch = MeshPackScratch::default();
         let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("混合网格应成功打包");
+        assert!(
+            packed.has_block_material(),
+            "包含硬方块三角形的混合网格必须识别为包含硬方块材质"
+        );
         assert_eq!(packed.vertex_bytes.len(), 6 * TERRAIN_VERTEX_STRIDE_BYTES);
         let verts = unpack_packed_vertices(&packed);
         assert_eq!(verts.len(), 6);

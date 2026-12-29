@@ -297,7 +297,7 @@ impl WorldSyncState {
         self.installed_by_level
     }
 
-    /// 当前因等待权威换挡批次打包就绪而暂留屏幕的旧网格数量（O(1)）。
+    /// 当前因等待权威换挡批次提交而暂留屏幕的旧网格数量（O(1)）。
     pub fn superseded_count(&self) -> usize {
         self.pending_swap_unloads
     }
@@ -307,7 +307,7 @@ impl WorldSyncState {
         self.last_stats.mesh_cache_bytes
     }
 
-    /// O(1) 返回全部常驻 GPU Arena 区块数（含在屏 `installed`、`gpu_lru` 隐藏泊位与待恢复 `pending_install::Restored`）。
+    /// O(1) 返回全部常驻 GPU Arena 区块数（含在屏 `installed`、`gpu_lru` 隐藏泊位与待恢复 `pending_install`/`pending_swaps` 中的 `Restored`）。
     #[inline]
     #[must_use]
     pub fn resident_chunk_count(&self) -> usize {
