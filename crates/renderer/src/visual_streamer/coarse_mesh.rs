@@ -147,7 +147,6 @@ impl CoarseMeshJob {
     ) -> f32 {
         out.vertices.clear();
         out.indices.clear();
-        out.enclosed_underground = false;
         let Some(lod_origin) = self.coord.origin_voxel() else {
             return 1.0;
         };
@@ -351,7 +350,6 @@ pub(super) fn generate_lod_mesh_into(
 ) -> f32 {
     out.vertices.clear();
     out.indices.clear();
-    out.enclosed_underground = false;
     if volume_tag.is_unevaluated() {
         return 1.0;
     }
@@ -410,7 +408,7 @@ pub(super) fn generate_lod_mesh_into(
                 }
             }
         }
-        LodHaloFill::SunlitSurface => {
+        LodHaloFill::HasSurface => {
             fill_slabs(surf_scratch, &mut sampler);
             surf_scratch.extract_mc_transvoxel_bisected(
                 lod.level,
@@ -419,17 +417,6 @@ pub(super) fn generate_lod_mesh_into(
                 |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
                 out,
             );
-        }
-        LodHaloFill::EnclosedUnderground => {
-            fill_slabs(surf_scratch, &mut sampler);
-            surf_scratch.extract_mc_transvoxel_bisected(
-                lod.level,
-                origin_l0,
-                spec,
-                |wx, wy, wz| sampler.sample_natural(wx, wy, wz),
-                out,
-            );
-            out.enclosed_underground = true;
         }
     }
 

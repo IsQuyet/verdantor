@@ -318,11 +318,7 @@ mod tests {
             });
             indices.push(i as u32);
         }
-        let geom = SurfaceGeometry {
-            vertices,
-            indices,
-            enclosed_underground: false,
-        };
+        let geom = SurfaceGeometry { vertices, indices };
         let mut scratch = MeshPackScratch::default();
         pack_terrain_mesh(&geom, &mut scratch).map(Arc::new)
     }

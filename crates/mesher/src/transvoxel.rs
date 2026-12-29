@@ -267,7 +267,6 @@ pub fn extract_mc_transvoxel_into(
 ) {
     out.vertices.clear();
     out.indices.clear();
-    out.enclosed_underground = false;
     scratch.reset_regular_index_end();
 
     let center_has_blocks = neighborhood.center_has_potential_blocks();

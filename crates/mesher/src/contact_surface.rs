@@ -946,7 +946,6 @@ mod tests {
                 make_v([11.0, 6.5, 20.0], 3, 4),
             ],
             indices: vec![0, 1, 2],
-            enclosed_underground: false,
         };
         let (mut nv, mut ni, mut remap, mut boxes, mut frags, mut next) = (
             Vec::new(),

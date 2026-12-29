@@ -349,8 +349,6 @@ pub struct PackedTerrainMesh {
     pub index_is_u32: bool,
     pub aabb: Aabb,
     pub stats: VertexPackStats,
-    /// 粗 LOD 地下封闭洞穴免太阳阴影标记（直接透传自 `SurfaceGeometry::enclosed_underground`，零顶点开销）。
-    pub enclosed_underground: bool,
     /// 粗 LOD 简化前几何误差缩放因子（`∈ [0.35, 1.0]`，L0 与默认情况恒为 `1.0`，随 `MeshLruCache` 复用）。
     pub error_scale: f32,
 }
@@ -566,7 +564,6 @@ pub fn pack_terrain_mesh(
         index_is_u32,
         aabb,
         stats,
-        enclosed_underground: geometry.enclosed_underground,
         error_scale: 1.0,
     })
 }
@@ -874,7 +871,6 @@ mod tests {
                 make_vertex([1.0, 0.0, 1.0], &[(2, 0.9), (1, 0.1)]),
             ],
             indices: vec![0, 1, 2, 1, 3, 2],
-            enclosed_underground: false,
         };
 
         let mut scratch = MeshPackScratch::default();
@@ -922,7 +918,6 @@ mod tests {
                 make_vertex([1.0, 0.0, 1.0], &[(3, 0.6), (4, 0.3), (5, 0.1)]),
             ],
             indices: vec![0, 2, 1, 1, 2, 3],
-            enclosed_underground: false,
         };
 
         let mut scratch = MeshPackScratch::default();
@@ -1025,12 +1020,10 @@ mod tests {
             SurfaceGeometry {
                 vertices: natural_vertices,
                 indices: natural_indices,
-                enclosed_underground: false,
             },
             SurfaceGeometry {
                 vertices: mixed_vertices,
                 indices: mixed_indices,
-                enclosed_underground: false,
             },
         ]
     }
@@ -1278,7 +1271,6 @@ mod tests {
                 make_vertex([0.0, 0.0, 1.0], &[(1, f32::INFINITY), (2, 1.0)]),
             ],
             indices: vec![0, 1, 2],
-            enclosed_underground: false,
         };
         let inf_packed = pack_terrain_mesh(&inf_geom, &mut scratch).expect("应成功打包");
         for v in unpack_packed_vertices(&inf_packed) {
@@ -1297,7 +1289,6 @@ mod tests {
                 make_vertex([0.0, 0.0, 1.0], &[(1, f32::MAX), (2, f32::MAX)]),
             ],
             indices: vec![0, 1, 2],
-            enclosed_underground: false,
         };
         let max_packed = pack_terrain_mesh(&max_geom, &mut scratch).expect("应成功打包");
         for v in unpack_packed_vertices(&max_packed) {
@@ -1322,7 +1313,6 @@ mod tests {
                 make_vertex([0.0, 0.0, 1.0], &[(1, 0.5), (256, 0.5)]),
             ],
             indices: vec![0, 1, 2],
-            enclosed_underground: false,
         };
         let packed = pack_terrain_mesh(&geom, &mut scratch).expect("应成功打包");
         for v in unpack_packed_vertices(&packed) {
@@ -1341,7 +1331,6 @@ mod tests {
                 make_vertex([0.0, 0.0, 1.0], &[(1, 0.4), (256, 0.3), (257, 0.3)]),
             ],
             indices: vec![0, 1, 2],
-            enclosed_underground: false,
         };
         let multi_packed = pack_terrain_mesh(&multi_geom, &mut scratch).expect("应成功打包");
         assert!(
@@ -1403,7 +1392,6 @@ mod tests {
                 },
             ],
             indices: vec![0, 1, 2, 3, 4, 5],
-            enclosed_underground: false,
         };
 
         let mut scratch = MeshPackScratch::default();
@@ -1474,7 +1462,6 @@ mod tests {
             SurfaceGeometry {
                 vertices,
                 indices: vec![0, 1, (n - 1) as u32],
-                enclosed_underground: false,
             }
         };
 
@@ -1547,7 +1534,6 @@ mod tests {
                     ),
                 ],
                 indices: vec![0, 1, 2],
-                enclosed_underground: false,
             };
             let packed = pack_terrain_mesh(&geometry, &mut scratch).expect("应成功打包");
             let verts = unpack_packed_vertices(&packed);
@@ -1644,7 +1630,6 @@ mod tests {
         let geometry = SurfaceGeometry {
             vertices,
             indices: shuffled_indices,
-            enclosed_underground: false,
         };
 
         let mut scratch = MeshPackScratch::default();

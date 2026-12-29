@@ -304,8 +304,7 @@ impl WorldSyncState {
                     self.retire_installed_immediately(arena, coord, prev);
                 }
                 let level = coord.level;
-                let casts_shadow =
-                    self.resolve_chunk_casts_shadow(coord, chunk.enclosed_underground);
+                let casts_shadow = self.resolve_chunk_casts_shadow(coord);
                 chunk.slot_gpu.flags |= TerrainSlotGpu::FLAG_ACTIVE;
                 if casts_shadow {
                     chunk.slot_gpu.flags |= TerrainSlotGpu::FLAG_CASTS_SHADOW;
@@ -348,7 +347,7 @@ impl WorldSyncState {
             coord.coord.y << level,
             coord.coord.z << level,
         );
-        let casts_shadow = self.resolve_chunk_casts_shadow(coord, packed.enclosed_underground);
+        let casts_shadow = self.resolve_chunk_casts_shadow(coord);
         let spawn_t0 = self.detailed_profiling.then(Instant::now);
         let (slot_id, alloc, slot_gpu) = arena.with_bridge(|b| {
             b.upload_chunk(
@@ -386,7 +385,6 @@ impl WorldSyncState {
                 slot_id,
                 alloc,
                 slot_gpu,
-                enclosed_underground: packed.enclosed_underground,
                 source_mesh,
                 input_vertices: packed.stats.input_vertices,
                 output_vertices: packed.stats.output_vertices,

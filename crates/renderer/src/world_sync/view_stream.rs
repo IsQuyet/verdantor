@@ -454,8 +454,8 @@ impl WorldSyncState {
                     lv.apply_light_unload(coord);
                 }
                 let lod = LodCoord::l0(coord);
-                if let Some(enclosed) = self.installed.get(&lod).map(|c| c.enclosed_underground) {
-                    let casts_shadow = self.resolve_chunk_casts_shadow(lod, enclosed);
+                if self.installed.contains_key(&lod) {
+                    let casts_shadow = self.resolve_chunk_casts_shadow(lod);
                     self.sync_installed_chunk_shadow(lod, casts_shadow, arena);
                 }
                 true
@@ -609,15 +609,11 @@ impl WorldSyncState {
     }
 
     #[inline]
-    pub(super) fn resolve_chunk_casts_shadow(
-        &self,
-        coord: LodCoord,
-        enclosed_underground: bool,
-    ) -> bool {
+    pub(super) fn resolve_chunk_casts_shadow(&self, coord: LodCoord) -> bool {
         let has_skylight = if coord.level == 0 {
             self.l0_skylight.get(&coord.coord).copied().unwrap_or(true)
         } else {
-            !enclosed_underground
+            true
         };
         chunk_casts_shadow(has_skylight)
     }

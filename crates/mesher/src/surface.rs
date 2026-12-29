@@ -30,8 +30,6 @@ const _: () = assert!(size_of::<SurfaceVertex>() == 48);
 pub struct SurfaceGeometry {
     pub vertices: Vec<SurfaceVertex>,
     pub indices: Vec<u32>,
-    /// 仅对程序化完整埋藏于地表以下的粗 LOD 洞穴块置 `true`，供渲染层物理免太阳阴影投射（零顶点开销）。
-    pub enclosed_underground: bool,
 }
 
 impl SurfaceGeometry {

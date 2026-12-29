@@ -82,7 +82,6 @@ pub(super) fn sample_geometry() -> Arc<SurfaceGeometry> {
             sample_vertex([0.0, 0.0, 1.0]),
         ],
         indices: vec![0, 1, 2],
-        enclosed_underground: false,
     })
 }
 
@@ -97,12 +96,6 @@ pub(super) fn sample_packed() -> PackedTerrainMesh {
 
 pub(super) fn sample_packed_arc() -> Arc<PackedTerrainMesh> {
     Arc::new(sample_packed())
-}
-
-pub(super) fn sample_enclosed_packed() -> PackedTerrainMesh {
-    let mut geom = (*sample_geometry()).clone();
-    geom.enclosed_underground = true;
-    pack_geom(&geom)
 }
 
 pub(super) fn make_lod1_pair(content: &Arc<ContentRegistry>) -> (VoxelWorld, VisualStreamer) {

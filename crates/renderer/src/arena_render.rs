@@ -1442,15 +1442,23 @@ mod tests {
                 },
             ],
             indices: vec![0, 1, 2],
-            enclosed_underground: false,
-        });
-        let geom_dark = std::sync::Arc::new(SurfaceGeometry {
-            enclosed_underground: true,
-            ..(*geom_lit).clone()
         });
         let c_lit = LodCoord::l0(anchor);
-        let c_dark = LodCoord::new(1, ChunkCoord::new(anchor.x >> 1, -2, anchor.z >> 1));
-        sync.install_meshes_for_test(&[(c_lit, geom_lit), (c_dark, geom_dark)], &arena);
+        let dark_coord = ChunkCoord::new(anchor.x, -2, anchor.z);
+        let c_dark = LodCoord::l0(dark_coord);
+        sync.apply_light_tile_state(
+            &crate::lighting::LightChunkUpdate {
+                coord: dark_coord,
+                has_skylight: false,
+                data: crate::lighting::LightTileData::Uniform {
+                    rgba: [0, 0, 0, 0],
+                    valid: 0,
+                },
+            },
+            Some(&arena),
+            None,
+        );
+        sync.install_meshes_for_test(&[(c_lit, geom_lit.clone()), (c_dark, geom_lit)], &arena);
         assert_eq!(main_world.entities().len(), baseline_entities);
 
         main_world.insert_resource(arena.clone());

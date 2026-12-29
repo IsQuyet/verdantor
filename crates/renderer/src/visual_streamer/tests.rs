@@ -271,7 +271,6 @@ fn stale_l0_mesh_done_after_newer_edit_is_discarded_without_overwriting() {
             },
         ],
         indices: vec![0, 1, 2],
-        enclosed_underground: false,
     };
     let mut scratch = MeshPackScratch::default();
     let stale_mesh = pack_terrain_mesh(&stale_geom, &mut scratch).map(Arc::new);
@@ -1129,10 +1128,6 @@ fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
             spec_multi,
             volume_state::NodeVolumeTag::FullVolume,
             &mut overlay_out,
-        );
-        assert_eq!(
-            overlay_out.enclosed_underground, proc_out.enclosed_underground,
-            "L{level} 无差异脏叠加 enclosed_underground 必须与纯程序化一致"
         );
         assert_eq!(
             overlay_out.vertices.len(),

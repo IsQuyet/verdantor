@@ -1202,11 +1202,7 @@ mod tests {
                 indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
             }
         }
-        SurfaceGeometry {
-            vertices,
-            indices,
-            enclosed_underground: false,
-        }
+        SurfaceGeometry { vertices, indices }
     }
 
     fn open_edges_quantized(geom: &SurfaceGeometry) -> BTreeSet<([i64; 3], [i64; 3])> {
@@ -1579,7 +1575,6 @@ mod tests {
                 4, 5, 6, 4, 6, 7, // -Y
                 8, 9, 10, 8, 10, 11, // +X
             ],
-            enclosed_underground: true,
         };
         assert_eq!(estimate_coarse_error_scale(&cave_box, 2), 1.0);
 

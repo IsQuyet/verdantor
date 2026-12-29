@@ -402,10 +402,8 @@ pub enum LodHaloFill {
     EmptyNoBuffers,
     /// 已写入 `36³` 缓冲但整块无符号穿越；布尔值为粗块侧是否为空气（`true` 为纯空气）。
     EmptyWithBuffers(bool),
-    /// 包含表面且未完整埋藏于地表以下（需参与天光与阴影投射）。
-    SunlitSurface,
-    /// 包含表面且完整埋藏于程序化地表高程带以下（零天光地下洞穴块）。
-    EnclosedUnderground,
+    /// 包含表面（存在符号穿越）。
+    HasSurface,
 }
 
 impl TerrainGenerator {
@@ -1182,12 +1180,7 @@ impl TerrainGenerator {
         if !(has_inside && has_outside) {
             return (LodHaloFill::EmptyWithBuffers(!has_inside), cave_meta);
         }
-        let fill = if deep_below_surface || rel_max_y <= min_rel_h - 4.0 * max_norm {
-            LodHaloFill::EnclosedUnderground
-        } else {
-            LodHaloFill::SunlitSurface
-        };
-        (fill, cave_meta)
+        (LodHaloFill::HasSurface, cave_meta)
     }
 
     /// 采样 L0 精确程序化三列体素（含自然密度/材质与海平面以下水体，与 `generate_chunk_with` 逐比特一致）。

@@ -24,9 +24,7 @@ use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig};
 
 use super::super::view_stream::{INTERACTIVE_MAX_PENDING_INSTALL, streaming_in_flight_limits};
 use super::super::*;
-use super::harness::{
-    SyncHarness, sample_enclosed_packed, sample_geometry, sample_packed, sample_packed_arc,
-};
+use super::harness::{SyncHarness, sample_geometry, sample_packed, sample_packed_arc};
 
 #[test]
 fn projection_and_lod_settings_bypass_movement_throttle() {
@@ -396,32 +394,17 @@ fn zero_skylight_chunks_skip_shadow_casting_and_restore_on_in_place_edit() {
         "重新封闭为零天光后必须关闭槽位阴影标志"
     );
 
-    // L1 地下封闭洞穴块同样直接凭 enclosed_underground 免投射太阳阴影。
-    let l1_coord = LodCoord::new(1, ChunkCoord::new(0, -2, 0));
-    let l1_packed = sample_enclosed_packed();
-    assert!(l1_packed.enclosed_underground);
-    h.install_fresh(l1_coord, l1_packed);
-    h.step_ecs();
-    assert!(!h.sync.installed[&l1_coord].casts_shadow);
-    assert!(
-        !h.sync.installed[&l1_coord].slot_gpu.casts_shadow(),
-        "L1 地下封闭洞穴块必须关闭槽位阴影标志"
-    );
-
-    // 暴露在地表的 L2 粗块与 L0/L1 一样参与阴影投射，封闭地下 L2 则跳过阴影投射（阴影与 LOD 层级解耦）。
-    let l2_exposed = LodCoord::new(2, ChunkCoord::new(1, 0, 0));
-    h.install_fresh(l2_exposed, sample_packed());
-    let l2_enclosed = LodCoord::new(2, ChunkCoord::new(1, -2, 0));
-    h.install_fresh(l2_enclosed, sample_enclosed_packed());
-    h.step_ecs();
-    assert!(
-        h.sync.installed[&l2_exposed].slot_gpu.casts_shadow(),
-        "地表暴露 L2 块必须参与阴影投射"
-    );
-    assert!(
-        !h.sync.installed[&l2_enclosed].slot_gpu.casts_shadow(),
-        "封闭地下 L2 块必须跳过阴影投射"
-    );
+    // L1–L4 粗 LOD 统一默认投射太阳阴影（不再按程序化 2D 高度特判免阴影）。
+    for level in 1..=4 {
+        let lod_coord = LodCoord::new(level, ChunkCoord::new(1, -2, 0));
+        h.install_fresh(lod_coord, sample_packed());
+        h.step_ecs();
+        assert!(h.sync.installed[&lod_coord].casts_shadow);
+        assert!(
+            h.sync.installed[&lod_coord].slot_gpu.casts_shadow(),
+            "L{level} 粗块必须默认开启槽位太阳阴影标志"
+        );
+    }
     assert_eq!(h.world.entities().len(), h.baseline_entities);
 }
 
@@ -496,7 +479,6 @@ fn rebase_is_o1_zero_slot_writes_and_preserves_aabb_and_motion_vector_consistenc
             slot_id: slot_inst,
             alloc: alloc_inst,
             slot_gpu: slot_gpu_inst,
-            enclosed_underground: false,
             source_mesh: Weak::new(),
             input_vertices: 0,
             output_vertices: 0,
@@ -513,7 +495,6 @@ fn rebase_is_o1_zero_slot_writes_and_preserves_aabb_and_motion_vector_consistenc
             slot_id: slot_nb,
             alloc: alloc_nb,
             slot_gpu: slot_gpu_nb,
-            enclosed_underground: false,
             source_mesh: Weak::new(),
             input_vertices: 0,
             output_vertices: 0,

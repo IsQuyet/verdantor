@@ -920,7 +920,6 @@ emissive_light = [3, 9, 14]
                 },
             ],
             indices: vec![0, 1, 2],
-            enclosed_underground: false,
         };
 
         let mut scratch = MeshPackScratch::default();

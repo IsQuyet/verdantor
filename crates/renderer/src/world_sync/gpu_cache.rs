@@ -13,7 +13,6 @@ pub(super) struct InstalledChunk {
     pub(super) slot_id: u32,
     pub(super) alloc: GeometryAllocation,
     pub(super) slot_gpu: TerrainSlotGpu,
-    pub(super) enclosed_underground: bool,
     pub(super) source_mesh: Weak<PackedTerrainMesh>,
     pub(super) input_vertices: usize,
     pub(super) output_vertices: usize,
