@@ -166,7 +166,6 @@ fn character_walks_smoothly_across_1_2_lod_seam_without_snag_or_drop() {
             })
             .collect(),
         indices: l1_geom.indices,
-        ..Default::default()
     };
 
     let make_l0 = |origin: [i32; 3]| {
