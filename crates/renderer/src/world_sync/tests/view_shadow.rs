@@ -912,20 +912,57 @@ fn hiz_occlusion_feedback_enforces_streak_aba_guard_unload_clear_and_in_place_wa
     );
     assert!(!sync.is_hiz_suppressed(coarse));
 
-    // 6. 卸载同步清除抑制；clear_all 同步清空抑制与邮箱旧纪元快照。
+    // 6. 静止期受抑制粗节点经历原位替换（如 TransitionSpec 更新重装）：清抑制必须立即置位唤醒，
+    // 即使相机未移动（< 1.5m / < 33ms）且随后才转头收到 hiz=1，也不得永久卡死在未细化状态。
     for seq in 27..=30 {
         let _ = sync.apply_hiz_visibility_feedback(0, seq, &[word_occluded]);
+    }
+    assert!(sync.is_hiz_suppressed(coarse));
+    sync.sync_streamer_view_at(
+        &vworld,
+        &mut streamer,
+        view.focus_chunk(),
+        view,
+        t0 + Duration::from_millis(5),
+    );
+    assert!(streamer.is_hiz_suppressed(coarse));
+    assert!(!streamer.is_lod_split_for_test(coarse));
+
+    let (_replaced_slot, word_occluded_replaced, word_visible_replaced) =
+        install_coarse(&mut sync, 31);
+    assert!(!sync.is_hiz_suppressed(coarse));
+    let t_replace_wake = t0 + Duration::from_millis(6);
+    sync.sync_streamer_view_at(
+        &vworld,
+        &mut streamer,
+        view.focus_chunk(),
+        view,
+        t_replace_wake,
+    );
+    assert_eq!(sync.last_view_sync_at, Some(t_replace_wake));
+    assert!(!streamer.is_hiz_suppressed(coarse));
+    assert!(
+        streamer.is_lod_split_for_test(coarse),
+        "静止期原位替换清抑制后必须穿透 1.5m/33ms 节流唤醒细化，避免卡死"
+    );
+    // 随后收到新槽位 hiz=1 亦保持正常细分状态（不误回退）。
+    let _ = sync.apply_hiz_visibility_feedback(0, 35, &[word_visible_replaced]);
+    assert!(streamer.is_lod_split_for_test(coarse));
+
+    // 7. 卸载同步清除抑制；clear_all 同步清空抑制与邮箱旧纪元快照。
+    for seq in 36..=39 {
+        let _ = sync.apply_hiz_visibility_feedback(0, seq, &[word_occluded_replaced]);
     }
     assert!(sync.is_hiz_suppressed(coarse));
     sync.apply_stream_event(VisualEvent::MeshUnloaded(coarse), Some(&arena), None);
     assert!(!sync.is_hiz_suppressed(coarse));
 
-    let (_slot2, word_occluded2, _) = install_coarse(&mut sync, 31);
-    for seq in 34..=37 {
+    let (_slot2, word_occluded2, _) = install_coarse(&mut sync, 40);
+    for seq in 43..=46 {
         let _ = sync.apply_hiz_visibility_feedback(0, seq, &[word_occluded2]);
     }
     assert!(sync.is_hiz_suppressed(coarse));
-    arena.publish_hiz_visibility_feedback(0, 38, vec![word_occluded2]);
+    arena.publish_hiz_visibility_feedback(0, 47, vec![word_occluded2]);
     sync.clear_all(&arena);
     assert!(!sync.is_hiz_suppressed(coarse));
     assert_eq!(sync.world_epoch(), 1);

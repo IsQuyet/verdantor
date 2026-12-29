@@ -306,6 +306,7 @@ impl WorldSyncState {
     pub(super) fn clear_hiz_suppression(&mut self, coord: LodCoord) {
         if coord.level > 0 && self.hiz_suppressed_coarse.remove(&coord) {
             self.hiz_suppressed_dirty = true;
+            self.hiz_view_wakeup = true;
         }
     }
 
@@ -314,11 +315,12 @@ impl WorldSyncState {
     pub fn bump_world_epoch(&mut self) {
         self.world_epoch = self.world_epoch.wrapping_add(1);
         self.last_hiz_feedback_seq = 0;
-        if !self.hiz_suppressed_coarse.is_empty() {
+        let had_suppressed = !self.hiz_suppressed_coarse.is_empty();
+        if had_suppressed {
             self.hiz_suppressed_coarse.clear();
             self.hiz_suppressed_dirty = true;
         }
-        self.hiz_view_wakeup = false;
+        self.hiz_view_wakeup = had_suppressed;
     }
 
     #[inline]
