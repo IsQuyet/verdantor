@@ -22,12 +22,24 @@ impl TerrainGenerator {
     /// 以 `f64` 求值并向两侧外扩取整到 `f32`，防止大绝对 `base_height` 下 `f32` 尾数舍入将上下界压成空区间。
     #[must_use]
     pub fn non_uniform_y_bounds_m(&self) -> (f32, f32) {
+        self.non_uniform_y_bounds_m_with_detail(true)
+    }
+
+    /// 返回宏观地形外包络（仅地表与海面，不含纯地下洞穴下探带）的解析世界垂直包围区间（米）。
+    ///
+    /// 保持单调包含性质：宏观下界 `>= non_uniform_y_bounds_m().0`，上界与 `non_uniform_y_bounds_m().1` 一致。
+    #[must_use]
+    pub fn macro_non_uniform_y_bounds_m(&self) -> (f32, f32) {
+        self.non_uniform_y_bounds_m_with_detail(false)
+    }
+
+    fn non_uniform_y_bounds_m_with_detail(&self, include_detail: bool) -> (f32, f32) {
         let base = self.config.base_height as f64;
         let sea = self.config.sea_level as f64;
         let max_relief = f64::from(self.max_relief);
         let max_norm = f64::from(self.max_normalizer);
         let surface_min_v = base - max_relief - 4.0 * max_norm;
-        let min_v = if self.config.caves {
+        let min_v = if include_detail && self.config.caves {
             surface_min_v.min(base + f64::from(CAVE_MIN_REL_Y) - 4.0)
         } else {
             surface_min_v
@@ -82,7 +94,7 @@ impl TerrainGenerator {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
             return Some(RegionClass::MaybeSurface);
         };
-        let params = self.region_box_params(min_v, max_excl, true);
+        let params = self.region_box_params_with_detail(min_v, max_excl, true, true);
         self.try_classify_analytic(&params)
     }
 
@@ -92,7 +104,40 @@ impl TerrainGenerator {
         let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
             return RegionClass::MaybeSurface;
         };
-        let params = self.region_box_params(min_v, max_excl, true);
+        let params = self.region_box_params_with_detail(min_v, max_excl, true, true);
+        self.classify_local(&params)
+    }
+
+    /// 直接按精确整数体素坐标对任意 LOD 节点执行宏观地形外包络分类（含构网 Halo 边带，忽略地下洞穴带）。
+    ///
+    /// 满足单调包含不变量：若本方法返回 `AlwaysAir` / `AlwaysWater` / `MaybeSurface`，
+    /// 则 [`Self::classify_lod_node`] 必返回完全一致的结果；仅 `AlwaysSolid` 节点内部可能因洞穴变为 `MaybeSurface`。
+    #[must_use]
+    pub fn classify_macro_lod_node(&self, node: LodCoord) -> RegionClass {
+        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
+            return RegionClass::MaybeSurface;
+        };
+        self.classify_voxel_box_with_detail(min_v, max_excl, true, false)
+    }
+
+    /// 尝试仅凭宏观高度包络 O(1) 解析判定节点分类（忽略地下洞穴带，无需 5×5 噪声求值与缓存驻留）。
+    #[inline]
+    #[must_use]
+    pub fn try_classify_macro_lod_node_analytic(&self, node: LodCoord) -> Option<RegionClass> {
+        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
+            return Some(RegionClass::MaybeSurface);
+        };
+        let params = self.region_box_params_with_detail(min_v, max_excl, true, false);
+        self.try_classify_analytic(&params)
+    }
+
+    /// 在已排除 O(1) 解析早退后执行局部 5×5 宏观高度包络分类（忽略地下洞穴带，供分类缓存未命中路径复用）。
+    #[must_use]
+    pub fn classify_macro_lod_node_local(&self, node: LodCoord) -> RegionClass {
+        let Some((min_v, max_excl)) = lod_node_voxel_box(node) else {
+            return RegionClass::MaybeSurface;
+        };
+        let params = self.region_box_params_with_detail(min_v, max_excl, true, false);
         self.classify_local(&params)
     }
 
@@ -113,7 +158,23 @@ impl TerrainGenerator {
         max_excl_voxel: [i128; 3],
         include_halo: bool,
     ) -> RegionClass {
-        let params = self.region_box_params(min_voxel, max_excl_voxel, include_halo);
+        self.classify_voxel_box_with_detail(min_voxel, max_excl_voxel, include_halo, true)
+    }
+
+    #[must_use]
+    fn classify_voxel_box_with_detail(
+        &self,
+        min_voxel: [i128; 3],
+        max_excl_voxel: [i128; 3],
+        include_halo: bool,
+        include_detail: bool,
+    ) -> RegionClass {
+        let params = self.region_box_params_with_detail(
+            min_voxel,
+            max_excl_voxel,
+            include_halo,
+            include_detail,
+        );
         if let Some(class) = self.try_classify_analytic(&params) {
             return class;
         }
@@ -121,11 +182,12 @@ impl TerrainGenerator {
     }
 
     #[inline]
-    fn region_box_params(
+    fn region_box_params_with_detail(
         &self,
         min_voxel: [i128; 3],
         max_excl_voxel: [i128; 3],
         include_halo: bool,
+        include_detail: bool,
     ) -> RegionBoxParams {
         let ox = min_voxel[0].min(max_excl_voxel[0]);
         let oy = min_voxel[1].min(max_excl_voxel[1]);
@@ -151,7 +213,8 @@ impl TerrainGenerator {
         let sea_i = i128::from(self.config.sea_level);
         let rel_min_y = (halo_min_y - base_i) as f32;
         let rel_max_y = (halo_max_y - base_i) as f32;
-        let in_cave_band = self.config.caves
+        let in_cave_band = include_detail
+            && self.config.caves
             && rel_max_y >= CAVE_MIN_REL_Y - 4.0
             && rel_min_y <= CAVE_MAX_REL_Y + 4.0;
 

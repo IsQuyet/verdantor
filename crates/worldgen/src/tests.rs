@@ -762,3 +762,131 @@ fn lod_halo_and_cached_sampler_match_l0_bit_exact_across_biomes_and_levels() {
         "[worldgen bit-exact] verified {total_blocks} coarse 36^3 blocks in {elapsed_ms:.2} ms (fill_lod_halo_into avg {fill_avg_us:.1} us/block, total w/ ref avg {avg_us:.1} us/block)"
     );
 }
+
+#[test]
+fn macro_classification_preserves_monotonic_inclusion_invariant() {
+    let configs = [
+        ("default_caves", TerrainConfig::default()),
+        (
+            "alpine_ocean_caves",
+            TerrainConfig {
+                seed: 0x1234_5678_9ABC_DEF0,
+                base_height: -8,
+                sea_level: 12,
+                relief: 36.0,
+                caves: true,
+            },
+        ),
+        (
+            "no_caves",
+            TerrainConfig {
+                caves: false,
+                ..TerrainConfig::default()
+            },
+        ),
+    ];
+
+    for (label, cfg) in configs {
+        let generator = TerrainGenerator::new(cfg);
+        let (full_min_y, full_max_y) = generator.non_uniform_y_bounds_m();
+        let (macro_min_y, macro_max_y) = generator.macro_non_uniform_y_bounds_m();
+        assert!(
+            macro_min_y >= full_min_y && macro_max_y == full_max_y,
+            "{label}: macro y bounds ({macro_min_y}, {macro_max_y}) must stay within full bounds ({full_min_y}, {full_max_y})"
+        );
+        if !cfg.caves {
+            assert_eq!(
+                (macro_min_y, macro_max_y),
+                (full_min_y, full_max_y),
+                "{label}: without caves macro and full y bounds must match"
+            );
+        }
+
+        let mut saw_cave_solid_to_surface = false;
+        for level in 0..=4_u8 {
+            for cz in -2..=2_i64 {
+                for cx in -2..=2_i64 {
+                    for cy in -4..=2_i64 {
+                        let node = LodCoord::new(level, ChunkCoord::new(cx, cy, cz));
+                        let macro_cls = generator.classify_macro_lod_node(node);
+                        let full_cls = generator.classify_lod_node(node);
+
+                        match macro_cls {
+                            RegionClass::AlwaysAir
+                            | RegionClass::AlwaysWater
+                            | RegionClass::MaybeSurface => {
+                                assert_eq!(
+                                    full_cls, macro_cls,
+                                    "{label} {node:?}: macro={macro_cls:?} must equal full={full_cls:?}"
+                                );
+                            }
+                            RegionClass::AlwaysSolid => {
+                                assert!(
+                                    matches!(
+                                        full_cls,
+                                        RegionClass::AlwaysSolid | RegionClass::MaybeSurface
+                                    ),
+                                    "{label} {node:?}: macro=AlwaysSolid became unexpected full={full_cls:?}"
+                                );
+                                if full_cls == RegionClass::MaybeSurface {
+                                    saw_cave_solid_to_surface = true;
+                                }
+                            }
+                        }
+
+                        if let Some(macro_ana) =
+                            generator.try_classify_macro_lod_node_analytic(node)
+                        {
+                            let full_ana = generator.try_classify_lod_node_analytic(node);
+                            match macro_ana {
+                                RegionClass::AlwaysAir
+                                | RegionClass::AlwaysWater
+                                | RegionClass::MaybeSurface => {
+                                    assert_eq!(full_ana, Some(macro_ana), "{label} {node:?}");
+                                }
+                                RegionClass::AlwaysSolid => {
+                                    assert!(
+                                        matches!(
+                                            full_ana,
+                                            Some(
+                                                RegionClass::AlwaysSolid
+                                                    | RegionClass::MaybeSurface
+                                            )
+                                        ),
+                                        "{label} {node:?}: analytic macro=AlwaysSolid -> {full_ana:?}"
+                                    );
+                                }
+                            }
+                        } else {
+                            let macro_loc = generator.classify_macro_lod_node_local(node);
+                            let full_loc = generator.classify_lod_node_local(node);
+                            match macro_loc {
+                                RegionClass::AlwaysAir
+                                | RegionClass::AlwaysWater
+                                | RegionClass::MaybeSurface => {
+                                    assert_eq!(full_loc, macro_loc, "{label} {node:?}");
+                                }
+                                RegionClass::AlwaysSolid => {
+                                    assert!(
+                                        matches!(
+                                            full_loc,
+                                            RegionClass::AlwaysSolid | RegionClass::MaybeSurface
+                                        ),
+                                        "{label} {node:?}: local macro=AlwaysSolid -> {full_loc:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if cfg.caves {
+            assert!(
+                saw_cave_solid_to_surface,
+                "{label}: expected at least one cave-band node to transition from macro AlwaysSolid to full MaybeSurface"
+            );
+        }
+    }
+}
