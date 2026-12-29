@@ -175,39 +175,46 @@ fn drive_real_visual_sync_test(
         return;
     };
     let focus = cam_state.chunk_coord(camera.translation);
-    if sync.last_focus != Some(focus) {
-        let view = renderer::LodViewParams {
-            camera_pos: cam_state.world_meters_f32(camera.translation),
-            fov_y_rad: std::f32::consts::FRAC_PI_4,
-            viewport_height_px: 720.0,
-            max_lod: 0,
-            quality: LodQuality::Low,
-            root_radius: 1,
-        };
-        streamer.update_view(vworld, view);
-        let mut dirty_l0: Vec<ChunkCoord> = Vec::with_capacity(27);
-        for dy in -1_i64..=1 {
-            for dz in -1_i64..=1 {
-                for dx in -1_i64..=1 {
-                    if let Some(c) = focus.offset(dx, dy, dz) {
-                        dirty_l0.push(c);
+    if sync.last_focus.is_none() || sync.visible_mesh_count() == 0 {
+        // 仅在冷载或世界重置后初始化最小充分真实 L0 网格，避免移动阶段每次跨块重复重造 27 块。
+        let radii_and_spans: &[(i64, std::ops::RangeInclusive<i64>)] = &[(0, 0..=0), (1, -1..=1)];
+        for &(root_radius, ref dy_range) in radii_and_spans {
+            let view = renderer::LodViewParams {
+                camera_pos: cam_state.world_meters_f32(camera.translation),
+                fov_y_rad: std::f32::consts::FRAC_PI_4,
+                viewport_height_px: 720.0,
+                max_lod: 0,
+                quality: LodQuality::Low,
+                root_radius,
+            };
+            streamer.update_view(vworld, view);
+            let mut dirty_l0: Vec<ChunkCoord> = Vec::new();
+            for dy in dy_range.clone() {
+                for dz in -root_radius..=root_radius {
+                    for dx in -root_radius..=root_radius {
+                        if let Some(c) = focus.offset(dx, dy, dz) {
+                            dirty_l0.push(c);
+                        }
                     }
                 }
             }
+            let report = world::WorldEditReport {
+                modified_voxels: 0,
+                modified_chunks: Vec::new(),
+                dirty_chunks: dirty_l0.clone(),
+                affected_lods: Vec::new(),
+                world_rev: vworld.world_rev(),
+            };
+            let lights = streamer.notify_world_edits(vworld, &report);
+            sync.last_focus = Some(focus);
+            sync.apply_edit_immediately(vworld, streamer, &lights, &dirty_l0, &arena, None);
+            let mut rest = Vec::new();
+            streamer.wait_until_idle(vworld, &mut rest);
+            sync.apply_edit_immediately(vworld, streamer, &[], &[], &arena, None);
+            if sync.visible_mesh_count() > 0 {
+                break;
+            }
         }
-        let report = world::WorldEditReport {
-            modified_voxels: 0,
-            modified_chunks: Vec::new(),
-            dirty_chunks: dirty_l0.clone(),
-            affected_lods: Vec::new(),
-            world_rev: vworld.world_rev(),
-        };
-        let lights = streamer.notify_world_edits(vworld, &report);
-        sync.last_focus = Some(focus);
-        sync.apply_edit_immediately(vworld, streamer, &lights, &dirty_l0, &arena, None);
-        let mut rest = Vec::new();
-        streamer.wait_until_idle(vworld, &mut rest);
-        sync.apply_edit_immediately(vworld, streamer, &[], &[], &arena, None);
     }
     let visible = sync.visible_mesh_count();
     let gpu_bytes = sync.resident_gpu_bytes();
@@ -222,7 +229,7 @@ fn build_test_flat_world(seed: u64) -> (BenchWorldRuntime, ActiveVoxelWorld, Vis
     let generator = terrain_generator_from_registry(
         TerrainConfig {
             seed,
-            base_height: 0,
+            base_height: 16,
             relief: 0.0,
             caves: false,
             sea_level: -64,

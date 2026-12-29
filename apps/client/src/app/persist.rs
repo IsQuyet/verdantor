@@ -776,4 +776,86 @@ mod tests {
             player_before
         );
     }
+
+    #[test]
+    fn save_and_shutdown_failure_preserves_session_and_recovers_on_retry() {
+        let dir = TempWorldDir::prepare().expect("temp dir");
+        let base_reg = ContentRegistry::builtin_core();
+        let seed = TerrainConfig::default().seed;
+        let (storage, _, _) = create_world_storage(dir.path(), seed, base_reg).expect("create");
+        let generator = renderer::terrain_generator_from_registry(
+            TerrainConfig {
+                seed,
+                base_height: 16,
+                relief: 0.0,
+                caves: false,
+                sea_level: -64,
+            },
+            base_reg,
+        )
+        .expect("generator");
+        let brick = base_reg.block_id_by_name("core:brick").expect("core:brick");
+        let mut vworld = VoxelWorld::with_cold_source(
+            generator,
+            base_reg.emissive_rules(),
+            Arc::new(crate::app::runtime::StorageColdSource(Arc::clone(&storage))),
+        );
+        let target = [4_i64, 20, 4];
+        let report = vworld.edit_block(target, brick).expect("edit dirty voxel");
+        assert_eq!(report.modified_voxels, 1);
+        assert_eq!(vworld.pending_dirty_chunks(), 1);
+
+        let mut runtime = WorldRuntime::new(seed);
+        runtime.storage = Some(Arc::clone(&storage));
+        let mut vworld_slot = ActiveVoxelWorld(Some(vworld));
+        let mut visual_host = VisualHost::empty();
+        let player = PlayerState::default();
+        let mut cam_state = CameraState::new(false);
+        cam_state.yaw = f32::NAN;
+
+        // 1. 事务前编码校验失败：必须返回 Err、保留活跃世界与脏块，绝不静默刷盘或销毁会话。
+        let err = save_and_shutdown_world(
+            &mut runtime,
+            &mut vworld_slot,
+            &mut visual_host,
+            &cam_state,
+            &player,
+            None,
+            None,
+        )
+        .expect_err("non-finite yaw must abort save_and_shutdown_world");
+        assert!(!err.is_empty());
+        assert!(vworld_slot.0.is_some());
+        assert!(runtime.storage().is_some());
+        assert_eq!(vworld_slot.0.as_ref().unwrap().pending_dirty_chunks(), 1);
+        assert_eq!(storage.saved_chunk_count(), 0);
+
+        // 2. 修复合法位姿后重试：一次性提交脏块与元数据并干净关闭，重开核验零丢失。
+        cam_state.yaw = 0.75;
+        save_and_shutdown_world(
+            &mut runtime,
+            &mut vworld_slot,
+            &mut visual_host,
+            &cam_state,
+            &player,
+            None,
+            None,
+        )
+        .expect("retry save_and_shutdown_world must succeed");
+        assert!(vworld_slot.0.is_none());
+        assert!(runtime.storage().is_none());
+
+        let (reopened, meta, _) = open_world_storage(dir.path(), base_reg).expect("reopen");
+        assert_eq!(reopened.saved_chunk_count(), 1);
+        assert!((meta.player_yaw_pitch[0] - 0.75).abs() < 1e-6);
+        let chunk = reopened
+            .load_chunk(ChunkCoord::from_world_voxel(
+                target[0], target[1], target[2],
+            ))
+            .expect("load chunk")
+            .expect("saved chunk exists");
+        let idx = voxel::LocalPos::from_world_voxel(target[0], target[1], target[2]).index();
+        assert_eq!(chunk.get(idx).block, brick);
+        reopened.flush_and_shutdown().expect("shutdown");
+    }
 }

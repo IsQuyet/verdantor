@@ -2017,3 +2017,160 @@ pub(crate) fn sanitize_ascii_ui(raw: &str) -> String {
 fn format_view_distance(view_config: ViewConfig, lod: u8) -> String {
     format!("{:.0}m (L{lod})", view_config.radius_for_lod(lod))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use content::ContentRegistry;
+    use voxel::ChunkCoord;
+    use world::VoxelWorld;
+    use worldgen::TerrainConfig;
+
+    use crate::app::persist::{TempWorldDir, create_world_storage, open_world_storage};
+    use crate::app::runtime::StorageColdSource;
+
+    use super::*;
+
+    #[test]
+    fn two_phase_save_gate_preserves_session_on_failure_and_allows_retry_or_discard() {
+        let dir = TempWorldDir::prepare().expect("temp dir");
+        let reg = ContentRegistry::builtin_core();
+        let seed = TerrainConfig::default().seed;
+        let brick = reg.block_id_by_name("core:brick").expect("core:brick");
+        let (storage, _, _) = create_world_storage(dir.path(), seed, reg).expect("create");
+        let generator = renderer::terrain_generator_from_registry(
+            TerrainConfig {
+                seed,
+                base_height: 16,
+                relief: 0.0,
+                caves: false,
+                sea_level: -64,
+            },
+            reg,
+        )
+        .expect("generator");
+        let mut vworld = VoxelWorld::with_cold_source(
+            generator,
+            reg.emissive_rules(),
+            Arc::new(StorageColdSource(Arc::clone(&storage))),
+        );
+        vworld.edit_block([4, 20, 4], brick).expect("edit 1");
+
+        let mut runtime = WorldRuntime::new(seed);
+        runtime.storage = Some(Arc::clone(&storage));
+        let mut cam_state = CameraState::new(true);
+        cam_state.yaw = f32::NAN;
+
+        let mut app = App::new();
+        app.init_resource::<Messages<UnloadToTitle>>()
+            .init_resource::<Messages<AppExit>>()
+            .init_resource::<PauseSaveError>()
+            .init_resource::<ViewConfig>()
+            .init_resource::<PersistExitGuard>()
+            .insert_resource(PauseMenuState::for_mode(GameMode::Paused))
+            .insert_resource(cam_state)
+            .insert_resource(runtime)
+            .insert_non_send(ActiveVoxelWorld(Some(vworld)))
+            .insert_non_send(VisualHost::empty());
+
+        #[derive(Resource, Clone, Copy)]
+        struct PendingAction(MenuAction);
+
+        app.add_systems(
+            Update,
+            |action: Res<PendingAction>,
+             mut menu: ResMut<PauseMenuState>,
+             mut save_error: ResMut<PauseSaveError>,
+             mut cam_state: ResMut<CameraState>,
+             mut view_config: ResMut<ViewConfig>,
+             mut targets: MenuActionTargets,
+             mut runtime: ResMut<WorldRuntime>,
+             mut voxel_world_slot: NonSendMut<ActiveVoxelWorld>,
+             mut visual_host: NonSendMut<VisualHost>,
+             mut unload_to_title: MessageWriter<UnloadToTitle>,
+             mut exit: MessageWriter<AppExit>| {
+                apply_menu_action(
+                    action.0,
+                    &mut menu,
+                    &mut save_error,
+                    &mut cam_state,
+                    &mut view_config,
+                    &mut targets,
+                    &mut runtime,
+                    &mut voxel_world_slot,
+                    &mut visual_host,
+                    &mut unload_to_title,
+                    &mut exit,
+                    false,
+                );
+            },
+        );
+
+        // 1. SaveAndTitle 失败：写入错误、保留会话、不发射 UnloadToTitle / AppExit。
+        app.insert_resource(PendingAction(MenuAction::SaveAndTitle));
+        app.update();
+        assert_eq!(
+            app.world().resource::<PauseSaveError>().target(),
+            Some(SaveExitTarget::Title)
+        );
+        assert!(app.world().non_send::<ActiveVoxelWorld>().0.is_some());
+        assert!(app.world().resource::<Messages<UnloadToTitle>>().is_empty());
+        assert!(app.world().resource::<Messages<AppExit>>().is_empty());
+        assert_eq!(storage.saved_chunk_count(), 0);
+
+        // 2. 修复位姿后 RetrySave：清除错误并发射 CompleteSavedReturn，脏块已提交。
+        app.world_mut().resource_mut::<CameraState>().yaw = 0.5;
+        app.insert_resource(PendingAction(MenuAction::RetrySave));
+        app.update();
+        assert_eq!(app.world().resource::<PauseSaveError>().target(), None);
+        let title_msgs: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<UnloadToTitle>>()
+            .drain()
+            .collect();
+        assert!(matches!(
+            title_msgs.as_slice(),
+            [UnloadToTitle::CompleteSavedReturn]
+        ));
+        assert_eq!(storage.saved_chunk_count(), 1);
+        assert!((storage.meta().player_yaw_pitch[0] - 0.5).abs() < 1e-6);
+
+        // 3. 再次编辑后 SaveAndQuit 失败 -> 保留会话不写 AppExit；DiscardAndQuit -> 不落盘直接退出。
+        app.world_mut()
+            .non_send_mut::<ActiveVoxelWorld>()
+            .0
+            .as_mut()
+            .unwrap()
+            .edit_block([40, 20, 4], brick)
+            .expect("edit 2");
+        app.world_mut().resource_mut::<CameraState>().yaw = f32::NAN;
+        app.insert_resource(PendingAction(MenuAction::SaveAndQuit));
+        app.update();
+        assert_eq!(
+            app.world().resource::<PauseSaveError>().target(),
+            Some(SaveExitTarget::Quit)
+        );
+        assert!(app.world().resource::<Messages<AppExit>>().is_empty());
+        assert!(app.world().non_send::<ActiveVoxelWorld>().0.is_some());
+
+        app.insert_resource(PendingAction(MenuAction::DiscardAndQuit));
+        app.update();
+        assert_eq!(app.world().resource::<PauseSaveError>().target(), None);
+        assert!(!app.world().resource::<Messages<AppExit>>().is_empty());
+        assert!(app.world().non_send::<ActiveVoxelWorld>().0.is_none());
+        assert!(app.world().resource::<WorldRuntime>().storage().is_none());
+        drop(storage);
+
+        let (reopened, meta, _) = open_world_storage(dir.path(), reg).expect("reopen");
+        assert_eq!(reopened.saved_chunk_count(), 1);
+        assert!((meta.player_yaw_pitch[0] - 0.5).abs() < 1e-6);
+        assert!(
+            reopened
+                .load_chunk(ChunkCoord::from_world_voxel(40, 20, 4))
+                .expect("load discarded chunk")
+                .is_none()
+        );
+        reopened.flush_and_shutdown().expect("shutdown");
+    }
+}
