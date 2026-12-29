@@ -3,7 +3,7 @@
 //! 仅服务于纯视觉管线，100% 独立于权威 `VoxelWorld` 与物理碰撞：
 //! - `FullVolume`：位于与 L0 对齐的 `ActiveBox` 内核 `[anchor - 3, anchor + 3]`，全量使用权威 `f_final`；
 //! - `ActiveShell`：位于 `ActiveBox` 最外圈壳层或跨界粗节点，使用统一连续 `LazyVolumeEval` 在壳层内 `d_in ∈ [2, 6]` 平滑收口；
-//! - `SurfaceBand`：`ActiveBox` 外节点（含远端脏编辑/邻域脏块），程序化基线仅在宏观表面 `<= 12.0m` 内雕刻洞穴，脏块从 `VDB` / 冷块源叠加；
+//! - `SurfaceBand`：`ActiveBox` 外节点（含远端脏编辑/邻域脏块），程序化基线按默认细节带（当前为 `0.0` 即纯宏观地形）求值，脏块从 `VDB` / 冷块源叠加；
 //! - `Unevaluated`：`ActiveBox` 外、无脏编辑（`L0` 查 3×3×3 邻域）且宏观含表面带余量为 `AlwaysSolid` 节点，零生成、零供给引用、零构网。
 
 use bevy::platform::collections::HashSet;
@@ -15,11 +15,13 @@ use worldgen::{FIELD_EDGE, LazyVolumeEval};
 use super::{VisualStreamer, delivery_key::DeliveryKey};
 use crate::mesh_cache::{CachedMesh, L0GeometryStamp};
 
-/// 近身全量活动盒半边长（L0 区块数）：`[anchor - 4, anchor + 4]` 共 `9×9×9` 块（`144m³`）。
+/// 当前默认近身全量活动盒半边长（L0 区块数）：`[anchor - 4, anchor + 4]` 共 `9×9×9` 块（`144m³`）。
+/// 属于可演进调优默认值，后续可与模拟侧近身活跃区块半径对齐。
 pub(super) const ACTIVE_BOX_HALF_EXTENT_CHUNKS: i64 = 4;
 
-/// 活动盒外宏观表面带细节深度（体素）：`24.0` 格 = `12.0` 米。
-pub(super) const VISUAL_SURFACE_DETAIL_BAND_VOXELS: f32 = 24.0;
+/// 当前默认活动盒外宏观表面带细节深度（体素）：`0.0`（盒外仅渲染宏观包络 `f_macro`，零远场细洞穴开销）。
+/// 属于可演进调优默认值，待多尺度 3D 史诗地形落地后按特征尺度自然分层。
+pub(super) const VISUAL_SURFACE_DETAIL_BAND_VOXELS: f32 = 0.0;
 
 /// 垂直根网格围绕相机保留的最小覆盖余量（米），确保深潜任意深度时覆盖活动盒及邻域。
 pub(super) const CAMERA_ROOT_VERT_MARGIN_M: f32 =

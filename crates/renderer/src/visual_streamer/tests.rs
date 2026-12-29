@@ -1933,7 +1933,7 @@ fn lazy_volume_six_faces_and_vertical_transition_are_watertight() {
 }
 
 #[test]
-fn shallow_underground_2m_to_12m_stays_continuous_without_truncation() {
+fn underground_outside_surface_band_skips_far_and_materializes_inside_active_box() {
     let generator = TerrainGenerator::new(TerrainConfig {
         seed: 0x5645_5244_414E_5431,
         base_height: 40, // 地表位于 y = 40 * 0.5 = 20.0m
@@ -1980,7 +1980,12 @@ fn shallow_underground_2m_to_12m_stays_continuous_without_truncation() {
     assert_ne!(
         generator.classify_macro_lod_node_with_band(shallow_l0, 24.0),
         voxel::RegionClass::AlwaysSolid,
-        "距地表 4m..12m 的 cy=0 区块不得被 classify_macro_with_band 误判为 AlwaysSolid"
+        "距地表 4m..12m 的 cy=0 区块在 band=24 格下不得被误判为 AlwaysSolid"
+    );
+    assert_eq!(
+        generator.classify_macro_lod_node_with_band(shallow_l0, 0.0),
+        voxel::RegionClass::AlwaysSolid,
+        "距地表 >= 4m 的 cy=0 区块在 band=0 格下应归类为 AlwaysSolid"
     );
 
     let mut streamer = VisualStreamer::new(
@@ -2005,17 +2010,52 @@ fn shallow_underground_2m_to_12m_stays_continuous_without_truncation() {
         root_radius: 20,
     };
     streamer.update_view(&world, view);
+    let expected_far_tag = if generator.classify_macro_lod_node_with_band(
+        shallow_l0,
+        volume_state::VISUAL_SURFACE_DETAIL_BAND_VOXELS,
+    ) == voxel::RegionClass::AlwaysSolid
+    {
+        volume_state::NodeVolumeTag::Unevaluated
+    } else {
+        volume_state::NodeVolumeTag::SurfaceBand
+    };
     assert_eq!(
         streamer.node_volume_tag(&world, shallow_l0),
-        volume_state::NodeVolumeTag::SurfaceBand,
-        "活动盒外浅地下 2m..12m 区块必须归类为 SurfaceBand 而非 Unevaluated"
+        expected_far_tag,
+        "活动盒外浅地下区块的分类必须与当前默认表面带一致"
     );
 
     let mut events = Vec::new();
     streamer.wait_until_idle(&world, &mut events);
+    assert_eq!(
+        streamer.delivered_non_empty(shallow_l0),
+        expected_far_tag != volume_state::NodeVolumeTag::Unevaluated,
+        "活动盒外交付状态必须与表面带裁剪策略一致"
+    );
+
+    // 相机靠近进入 ActiveBox 内核后，同一地下洞穴块必须转为 FullVolume 并交付完整网格。
+    let near_cam = [
+        (shallow_coord.x as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
+        (shallow_coord.y as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
+        (shallow_coord.z as f32 + 0.5) * voxel::CHUNK_SIZE_METERS,
+    ];
+    streamer.update_view(
+        &world,
+        LodViewParams {
+            camera_pos: near_cam,
+            ..view
+        },
+    );
+    assert_eq!(
+        streamer.node_volume_tag(&world, shallow_l0),
+        volume_state::NodeVolumeTag::FullVolume,
+        "进入 ActiveBox 内核后必须转为 FullVolume"
+    );
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
     assert!(
         streamer.delivered_non_empty(shallow_l0),
-        "活动盒外浅地下 4m..12m 洞口区块必须交付连续完整的洞穴网格，不得截断"
+        "进入 ActiveBox 后地下洞穴块必须交付完整网格"
     );
 
     streamer.shutdown();
@@ -2409,20 +2449,22 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
         },
     );
 
-    // 场景 A（活动盒移动）：平地地表 y = 3.0m（cy=0），SurfaceBand 覆盖 cy=-1（y ∈ [-16, 0)）与 cy=-2 浅层边界外：
-    // 令 anchor = (0, -7, 0)（活动盒 y ∈ [-11..=-3]），nb = (0, -2, 0) 在盒外（若其为 SurfaceBand）或使用 base_height=6 精确构造：
-    // base_height=6 -> 地表 y=3m，12m 表面带下界 y=-9m，14m 宏观分类下界 y=-11m，故 cy=-1 ([-16,0)) 为 SurfaceBand，cy=-2 ([-32,-16)) 宏观为 AlwaysSolid！
-    // 令 anchor = (0, -6, 0) -> 活动盒 y ∈ [-10..=-2]：coord = (0, -2, 0) 为盒顶 ActiveShell，其上方 nb = (0, -1, 0) 为盒外 SurfaceBand！
+    // 场景 A（活动盒移动）：平地地表 y = 3.0m（cy = 0）始终为盒外 SurfaceBand，
+    // 其下方紧邻块 cy = -1（y ∈ [-16, 0)）在默认 band=0 下距地表 >= 3m，盒外宏观归类为 AlwaysSolid。
+    // 令 anchor = (0, -5, 0)（活动盒 y ∈ [-9..=-1]）：coord = (0, -1, 0) 为盒顶 ActiveShell，
+    // 上方 nb = (0, 0, 0) 为盒外 SurfaceBand；相机下移 1 块后 coord 瞬间退回 Unevaluated。
+    let r = volume_state::ACTIVE_BOX_HALF_EXTENT_CHUNKS;
+    let anchor_y_a = -1 - r;
     let view_a = LodViewParams {
-        camera_pos: [8.0, -6.0 * 16.0 + 8.0, 8.0], // anchor = (0, -6, 0)
+        camera_pos: [8.0, anchor_y_a as f32 * 16.0 + 8.0, 8.0],
         fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
         viewport_height_px: 1440.0,
         max_lod: 1,
         quality: LodQuality::Medium,
-        root_radius: 2,
+        root_radius: 3,
     };
-    let coord_a = ChunkCoord::new(0, -2, 0);
-    let nb_a = ChunkCoord::new(0, -1, 0);
+    let coord_a = ChunkCoord::new(0, -1, 0);
+    let nb_a = ChunkCoord::new(0, 0, 0);
     // 用 update_view_for_poll 建立切面与 needs_mesh/supply_ref 闭包而不等待后台生成完成（had_visual=false, had_supply=false）
     streamer.update_view_for_poll(&world, view_a);
     assert!(
@@ -2449,9 +2491,9 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
         "nb_a 等待未生成的 ActiveShell 块 coord_a 时必须已登记 supply_ref"
     );
 
-    // 相机下移 1 块至 anchor = (0, -7, 0)（活动盒 y ∈ [-11..=-3]），使 coord_a 瞬间退回 Unevaluated：
+    // 相机下移 1 块，使 coord_a 脱离活动盒退回 Unevaluated：
     let view_b = LodViewParams {
-        camera_pos: [8.0, -7.0 * 16.0 + 8.0, 8.0],
+        camera_pos: [8.0, (anchor_y_a - 1) as f32 * 16.0 + 8.0, 8.0],
         ..view_a
     };
     streamer.update_view_for_poll(&world, view_b);
@@ -2505,9 +2547,9 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
     events.clear();
     streamer.wait_until_idle(&world, &mut events);
 
-    let c_edit = ChunkCoord::new(6, -3, 0);
-    let n1 = ChunkCoord::new(6, -2, 0);
-    let n2 = ChunkCoord::new(6, -1, 0);
+    let c_edit = ChunkCoord::new(6, -2, 0);
+    let n1 = ChunkCoord::new(6, -1, 0);
+    let n2 = ChunkCoord::new(6, 0, 0);
     assert!(streamer.scheduling.lod_tree().contains_l0(n2));
     assert!(
         streamer
@@ -2515,7 +2557,7 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
             .is_unevaluated()
     );
 
-    let edit_vox = [6 * 32 + 16, -3 * 32 + 16, 16];
+    let edit_vox = [6 * 32 + 16, -2 * 32 + 16, 16];
     let rep_place = world.edit_block(edit_vox, BlockId(1)).unwrap();
     let _ = streamer.notify_world_edits(&world, &rep_place);
     assert!(
