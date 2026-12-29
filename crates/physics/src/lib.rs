@@ -1,4 +1,4 @@
-//! Verdantor 共享几何 BVH 碰撞查询、射线拾取与运动学胶囊角色控制内核。
+//! Verdantor 独立近身碰撞派生、BVH 查询、射线拾取与运动学胶囊角色控制内核。
 
 mod character;
 mod collision;

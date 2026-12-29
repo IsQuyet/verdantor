@@ -22,7 +22,7 @@ pub enum MoveMode {
     Walk,
 }
 
-/// 步行模式下的局部碰撞就绪保护状态（完全由 `AabbCollisionReadiness` 状态驱动，无任意超时）。
+/// 步行模式下的局部碰撞就绪保护状态（完全由 `PhysicsWorld` 局部碰撞就绪状态驱动，无任意超时）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColliderHoldState {
     /// 局部碰撞就绪（或处于飞行模式），正常推进运动。

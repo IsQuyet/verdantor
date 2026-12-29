@@ -24,13 +24,3 @@ pub use storage::{
     PeekedUniformSummary, REDB_FILE, SaveCheckpoint, StorageStats, WorldMeta, WorldStorage,
     WorldStorageInspection, crc32, inspect_world_storage,
 };
-
-#[cfg(feature = "test-support")]
-pub mod test_support {
-    //! 仅供跨 crate 集成测试使用的 `redb` 故障注入与载荷构造辅助函数。
-
-    pub use super::storage::{
-        corrupt_live_chunk, create_toggleable_storage, inject_corrupt_chunk_record,
-        make_valid_crc_bad_payload_chunk_record,
-    };
-}

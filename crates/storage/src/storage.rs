@@ -45,12 +45,12 @@ pub use meta::{DEFAULT_WORLD_SEED, META_FILE, META_FORMAT_VERSION, REDB_FILE, Wo
 pub(crate) use meta::{
     MAX_WORLD_DISPLAY_NAME_BYTES, MetaReadOutcome, WORLD_ARTIFACT_FILES, read_meta_outcome,
 };
-#[cfg(any(test, feature = "test-support"))]
-use redb_io::ToggleableFileBackend;
-#[cfg(any(test, feature = "test-support"))]
-pub use redb_io::{inject_corrupt_chunk_record, make_valid_crc_bad_payload_chunk_record};
+#[cfg(test)]
+use redb_io::{
+    ToggleableFileBackend, inject_corrupt_chunk_record, make_valid_crc_bad_payload_chunk_record,
+};
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 type DbOpener = dyn Fn(&Path) -> io::Result<Database> + Send + Sync;
 
 use crate::player_state::PersistedPlayerState;
@@ -114,7 +114,7 @@ pub struct WorldStorage {
     authoritative_instance_id: [u8; 16],
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     db_opener: Option<Arc<DbOpener>>,
     closed: Arc<AtomicBool>,
     fatal_atomic: Arc<AtomicBool>,
@@ -148,12 +148,12 @@ impl WorldStorage {
             },
             init_new_db_tables,
             write_initial_meta_exclusive,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             None,
         )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn create_new_with_opener_for_test(
         dir: impl AsRef<Path>,
         meta: WorldMeta,
@@ -183,7 +183,7 @@ impl WorldStorage {
         open_db: FOpen,
         init_db: FInit,
         write_meta: FMeta,
-        #[cfg(any(test, feature = "test-support"))] db_opener: Option<Arc<DbOpener>>,
+        #[cfg(test)] db_opener: Option<Arc<DbOpener>>,
     ) -> io::Result<Self>
     where
         FOpen: FnOnce(fs::File) -> io::Result<Database>,
@@ -249,7 +249,7 @@ impl WorldStorage {
             db,
             meta,
             HashSet::new(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             db_opener,
         ) {
             Ok(storage) => Ok(storage),
@@ -290,7 +290,7 @@ impl WorldStorage {
             db,
             meta,
             saved_coords,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             None,
         )
     }
@@ -313,7 +313,7 @@ impl WorldStorage {
         db: Database,
         meta: WorldMeta,
         saved_coords: HashSet<ChunkCoord>,
-        #[cfg(any(test, feature = "test-support"))] db_opener: Option<Arc<DbOpener>>,
+        #[cfg(test)] db_opener: Option<Arc<DbOpener>>,
     ) -> io::Result<Self> {
         let db_bytes = fs::metadata(&db_path).map_or(0, |m| m.len());
         let meta_lock = Arc::new(Mutex::new(meta));
@@ -333,7 +333,7 @@ impl WorldStorage {
             authoritative_instance_id,
             meta: Arc::clone(&meta_lock),
             db: Arc::clone(&db_lock),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             db_opener: db_opener.clone(),
             closed: Arc::clone(&closed),
             fatal_atomic: Arc::clone(&fatal_atomic),
@@ -351,7 +351,7 @@ impl WorldStorage {
             authoritative_instance_id,
             meta: meta_lock,
             db: db_lock,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             db_opener,
             closed,
             fatal_atomic,
@@ -434,7 +434,7 @@ impl WorldStorage {
             &self.shared,
             &self.cvar,
             &mut db_guard,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             self.db_opener.as_deref(),
         ) {
             return Err(map_and_latch(Err(io_err)));
@@ -535,7 +535,7 @@ impl WorldStorage {
             authoritative_instance_id: self.authoritative_instance_id,
             meta: Arc::clone(&self.meta),
             db: Arc::clone(&self.db),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             db_opener: self.db_opener.clone(),
             closed: Arc::clone(&self.closed),
             fatal_atomic: Arc::clone(&self.fatal_atomic),
@@ -744,7 +744,7 @@ impl WorldStorage {
                 &self.shared,
                 &self.cvar,
                 &mut db_guard,
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(test)]
                 self.db_opener.as_deref(),
             )?;
             if let Some(db_mut) = db_guard.as_mut()
@@ -806,20 +806,6 @@ impl WorldStorage {
         self.close()
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn corrupt_live_chunk_for_test(&self, coord: ChunkCoord, raw: &[u8]) {
-        let db_guard = self.db.write().expect("db write lock");
-        let db = db_guard.as_ref().expect("db open");
-        let txn = db.begin_write().expect("begin write");
-        {
-            let mut table = txn.open_table(CHUNK_DIFFS_TABLE).expect("open chunk_diffs");
-            table
-                .insert(&encode_chunk_key(coord), raw)
-                .expect("overwrite chunk record");
-        }
-        txn.commit().expect("commit live corruption");
-    }
-
     /// 退出后台写者线程并关闭 `world.redb`（丢弃尚未执行的后台检查点）。
     pub fn shutdown_without_flush(&self) {
         if let Ok(mut state) = self.shared.lock() {
@@ -838,41 +824,13 @@ impl Drop for WorldStorage {
     }
 }
 
-/// 测试辅助：创建可按需注入真实写盘 `io::Error` 并统计打开次数的 [`WorldStorage`]。
-#[cfg(feature = "test-support")]
-pub fn create_toggleable_storage(
-    dir: &Path,
-    meta: WorldMeta,
-    fail_writes: Arc<AtomicBool>,
-    open_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
-) -> io::Result<WorldStorage> {
-    let opener = Arc::new(move |db_path: &Path| {
-        if let Some(counter) = open_count.as_ref() {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }
-        let backend = ToggleableFileBackend::open_path(db_path, Arc::clone(&fail_writes))?;
-        redb::Builder::new()
-            .set_cache_size(REDB_CACHE_BYTES)
-            .set_check_integrity_on_open(true)
-            .create_with_backend(backend)
-            .map_err(|e| redb_err_to_io(e.into()))
-    });
-    WorldStorage::create_new_with_opener_for_test(dir, meta, opener)
-}
-
-/// 测试辅助：向已打开的 `WorldStorage` 实时覆写指定区块记录原始字节。
-#[cfg(feature = "test-support")]
-pub fn corrupt_live_chunk(storage: &WorldStorage, coord: ChunkCoord, raw: &[u8]) {
-    storage.corrupt_live_chunk_for_test(coord, raw);
-}
-
 struct WriterCtx {
     dir: PathBuf,
     db_path: PathBuf,
     authoritative_instance_id: [u8; 16],
     meta: Arc<Mutex<WorldMeta>>,
     db: Arc<RwLock<Option<Database>>>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     db_opener: Option<Arc<DbOpener>>,
     closed: Arc<AtomicBool>,
     fatal_atomic: Arc<AtomicBool>,
@@ -962,7 +920,7 @@ fn verify_reopened_identity(
 }
 
 #[cfg_attr(
-    any(test, feature = "test-support"),
+    test,
     expect(
         clippy::too_many_arguments,
         reason = "测试构建额外传入可选 db_opener 注入点以验证 PreviousIo 重开与身份校验"
@@ -976,7 +934,7 @@ fn reopen_db_locked(
     shared: &Mutex<WriterShared>,
     cvar: &Condvar,
     db_guard: &mut Option<Database>,
-    #[cfg(any(test, feature = "test-support"))] db_opener: Option<&DbOpener>,
+    #[cfg(test)] db_opener: Option<&DbOpener>,
 ) -> io::Result<()> {
     if closed.load(Ordering::Acquire) {
         return Err(io::Error::other("world.redb closed"));
@@ -1021,7 +979,7 @@ fn reopen_db_locked(
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     let open_res = match db_opener {
         Some(open_fn) => open_fn(db_path),
         None => redb::Builder::new()
@@ -1030,7 +988,7 @@ fn reopen_db_locked(
             .open(db_path)
             .map_err(|e| redb_err_to_io(e.into())),
     };
-    #[cfg(not(any(test, feature = "test-support")))]
+    #[cfg(not(test))]
     let open_res = redb::Builder::new()
         .set_cache_size(REDB_CACHE_BYTES)
         .set_check_integrity_on_open(true)
@@ -1144,7 +1102,7 @@ fn execute_checkpoint_commit(ctx: &WriterCtx, cp: &SaveCheckpoint) -> Checkpoint
         &ctx.shared,
         &ctx.cvar,
         &mut db_guard,
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         ctx.db_opener.as_deref(),
     ) {
         if !ctx.fatal_atomic.load(Ordering::Acquire) {

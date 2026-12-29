@@ -678,11 +678,6 @@ fn reset_world_for_stage(
     audit_env: &mut BenchAuditEnv,
     now_ns: u64,
 ) -> Result<(), String> {
-    #[cfg(test)]
-    if next_stage == BenchStage::Persist && runner.test_fail_persist_dir {
-        return Err("simulated persist temp dir creation failure".to_owned());
-    }
-
     if let (Some(runtime), Some(vworld_slot), Some(visual_host)) = (
         world_env.runtime.as_deref_mut(),
         world_env.voxel_world_slot.as_deref_mut(),

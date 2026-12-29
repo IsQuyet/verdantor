@@ -11,9 +11,9 @@ use redb::{
 };
 use voxel::ChunkCoord;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use super::codec::encode_chunk_key;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use super::meta::REDB_FILE;
 use super::{
     WorldStorage,
@@ -328,8 +328,8 @@ pub(super) fn compact_db(db_mut: &mut Database) -> Result<(), redb::Error> {
 }
 
 /// 测试辅助：向指定世界目录的 `world.redb` 注入原始坏区块记录字节。
-#[cfg(any(test, feature = "test-support"))]
-pub fn inject_corrupt_chunk_record(dir: &Path, coord: ChunkCoord, raw: &[u8]) {
+#[cfg(test)]
+pub(super) fn inject_corrupt_chunk_record(dir: &Path, coord: ChunkCoord, raw: &[u8]) {
     let db = Database::open(dir.join(REDB_FILE)).expect("open redb for fault injection");
     let txn = db.begin_write().expect("begin write");
     {
@@ -342,9 +342,12 @@ pub fn inject_corrupt_chunk_record(dir: &Path, coord: ChunkCoord, raw: &[u8]) {
 }
 
 /// 测试辅助：构造包头与 CRC32 合法但内部体素载荷非法的 `VDCK` 记录字节。
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 #[must_use]
-pub fn make_valid_crc_bad_payload_chunk_record(coord: ChunkCoord, bad_payload: &[u8]) -> Vec<u8> {
+pub(super) fn make_valid_crc_bad_payload_chunk_record(
+    coord: ChunkCoord,
+    bad_payload: &[u8],
+) -> Vec<u8> {
     let key = encode_chunk_key(coord);
     let mut out = Vec::with_capacity(8 + bad_payload.len());
     out.extend_from_slice(b"VDCK");
@@ -356,14 +359,14 @@ pub fn make_valid_crc_bad_payload_chunk_record(coord: ChunkCoord, bad_payload: &
 }
 
 /// 可在测试中按需注入真实 `io::Error` 的 `FileBackend` 包装器，用于验证 `redb 5.0.0` `PreviousIo` 丢句柄重开恢复。
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct ToggleableFileBackend {
     inner: redb::backends::FileBackend,
     fail_writes: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl ToggleableFileBackend {
     pub(crate) fn open_path(
         path: &Path,
@@ -385,7 +388,7 @@ impl ToggleableFileBackend {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl redb::StorageBackend for ToggleableFileBackend {
     fn len(&self) -> Result<u64, redb::BackendError> {
         self.inner.len()

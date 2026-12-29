@@ -120,8 +120,6 @@ pub(super) struct BenchRunner {
     pub(super) test_require_render_ack: bool,
     #[cfg(test)]
     pub(super) test_gpu_timing_enabled: Option<bool>,
-    #[cfg(test)]
-    pub(super) test_fail_persist_dir: bool,
 }
 
 impl BenchRunner {
@@ -208,8 +206,6 @@ impl BenchRunner {
             test_require_render_ack: false,
             #[cfg(test)]
             test_gpu_timing_enabled: None,
-            #[cfg(test)]
-            test_fail_persist_dir: false,
         }
     }
 
