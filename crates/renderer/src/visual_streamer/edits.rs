@@ -411,24 +411,22 @@ impl VisualStreamer {
                 queued += 1;
             }
         }
-        // 远端脏编辑使此前 `Unevaluated` 的自身与 3×3×3 邻域节点转入 `SurfaceBand` 时，同步刷新 L0 期望节点。
+        // 远端脏编辑使此前 `Unevaluated` 的自身与 3×3×3 邻域节点转入/退回 `SurfaceBand` 时，同步刷新 L0 期望节点及外侧等待邻块。
         let empty_added = HashSet::new();
-        let mut flipped_dummy = Vec::new();
+        let mut flipped_l0 = Vec::new();
         for (coord, _) in &report.modified_chunks {
             for dz in -1_i64..=1 {
                 for dy in -1_i64..=1 {
                     for dx in -1_i64..=1 {
                         if let Some(nb) = coord.offset(dx, dy, dz) {
-                            self.reconcile_l0_volume_node(
-                                world,
-                                nb,
-                                &empty_added,
-                                &mut flipped_dummy,
-                            );
+                            self.reconcile_l0_volume_node(world, nb, &empty_added, &mut flipped_l0);
                         }
                     }
                 }
             }
+        }
+        if !flipped_l0.is_empty() {
+            self.refresh_mode_flipped_l0_neighbors(world, &flipped_l0);
         }
         if queued > 0
             && (self.delivery.coarsening_priorities_dirty()

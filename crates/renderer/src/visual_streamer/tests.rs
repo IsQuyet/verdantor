@@ -2386,3 +2386,170 @@ fn high_altitude_4000m_and_deep_mine_neg1000m_cold_l1_overlay_regression() {
 
     streamer.shutdown();
 }
+
+#[test]
+fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without_leak() {
+    let generator = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 0.0,
+        caves: true,
+    });
+    let content = ContentRegistry::builtin_core_arc();
+    let world = VoxelWorld::new(generator, content.emissive_rules());
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 1,
+            max_in_flight_gen: 1,
+            max_in_flight_mesh: 1,
+            unload_hysteresis: 0,
+        },
+    );
+
+    // 场景 A（活动盒移动）：平地地表 y = 3.0m（cy=0），SurfaceBand 覆盖 cy=-1（y ∈ [-16, 0)）与 cy=-2 浅层边界外：
+    // 令 anchor = (0, -7, 0)（活动盒 y ∈ [-11..=-3]），nb = (0, -2, 0) 在盒外（若其为 SurfaceBand）或使用 base_height=6 精确构造：
+    // base_height=6 -> 地表 y=3m，12m 表面带下界 y=-9m，14m 宏观分类下界 y=-11m，故 cy=-1 ([-16,0)) 为 SurfaceBand，cy=-2 ([-32,-16)) 宏观为 AlwaysSolid！
+    // 令 anchor = (0, -6, 0) -> 活动盒 y ∈ [-10..=-2]：coord = (0, -2, 0) 为盒顶 ActiveShell，其上方 nb = (0, -1, 0) 为盒外 SurfaceBand！
+    let view_a = LodViewParams {
+        camera_pos: [8.0, -6.0 * 16.0 + 8.0, 8.0], // anchor = (0, -6, 0)
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: 1440.0,
+        max_lod: 1,
+        quality: LodQuality::Medium,
+        root_radius: 2,
+    };
+    let coord_a = ChunkCoord::new(0, -2, 0);
+    let nb_a = ChunkCoord::new(0, -1, 0);
+    // 用 update_view_for_poll 建立切面与 needs_mesh/supply_ref 闭包而不等待后台生成完成（had_visual=false, had_supply=false）
+    streamer.update_view_for_poll(&world, view_a);
+    assert!(
+        streamer.scheduling.lod_tree().contains_l0(nb_a),
+        "盒外地表块 nb_a 必须在 L0 切面内"
+    );
+    assert!(
+        !streamer
+            .node_volume_tag(&world, LodCoord::l0(nb_a))
+            .is_unevaluated()
+    );
+    assert!(
+        !streamer
+            .node_volume_tag(&world, LodCoord::l0(coord_a))
+            .is_unevaluated()
+    );
+    assert!(
+        !streamer.residency.has_chunk(coord_a)
+            && streamer.residency.get_supply_chunk(coord_a).is_none()
+    );
+    let _ = streamer.schedule_l0_mesh_deferred(&world, nb_a);
+    assert!(
+        streamer.residency.has_supply_ref(coord_a),
+        "nb_a 等待未生成的 ActiveShell 块 coord_a 时必须已登记 supply_ref"
+    );
+
+    // 相机下移 1 块至 anchor = (0, -7, 0)（活动盒 y ∈ [-11..=-3]），使 coord_a 瞬间退回 Unevaluated：
+    let view_b = LodViewParams {
+        camera_pos: [8.0, -7.0 * 16.0 + 8.0, 8.0],
+        ..view_a
+    };
+    streamer.update_view_for_poll(&world, view_b);
+    assert!(
+        streamer
+            .node_volume_tag(&world, LodCoord::l0(coord_a))
+            .is_unevaluated(),
+        "活动盒下移后 coord_a 必须变为 Unevaluated"
+    );
+    assert!(
+        !streamer.residency.has_supply_ref(coord_a),
+        "未生成完的 ActiveShell 块转 Unevaluated 后必须唤醒外侧 nb_a 并彻底释放 supply_ref"
+    );
+    let mut events = Vec::new();
+    streamer.wait_until_idle(&world, &mut events);
+    assert!(streamer.is_idle());
+    assert!(!streamer.residency.has_supply_ref(coord_a));
+
+    // 场景 B（远端编辑撤销）：在 ActiveBox 外纯实心深地下块 C=(6, -3, 0) 放置硬方块使其上方邻块 N1=(6, -2, 0) 升格为 SurfaceBand，
+    // 令盒外 N2=(6, -1, 0) 等待未生成完的 N1，随后将 C 恢复为 BLOCK_AIR（折叠回均匀深岩基线清除脏索引）使 N1 退回 Unevaluated，
+    // 验证 edits.rs 刷新 flipped_l0 邻块闭包后 N1 零泄漏且可收敛至 is_idle()。
+    streamer.shutdown();
+    let generator_b = TerrainGenerator::new(TerrainConfig {
+        seed: 0x5645_5244_414E_5431,
+        base_height: 6,
+        sea_level: 0,
+        relief: 0.0,
+        caves: false,
+    });
+    let content_b = ContentRegistry::builtin_core_arc();
+    let mut world = VoxelWorld::new(generator_b, content_b.emissive_rules());
+    let mut streamer = VisualStreamer::new(
+        generator_b,
+        content_b,
+        VisualStreamerConfig {
+            max_lod: 1,
+            max_in_flight_gen: 1,
+            max_in_flight_mesh: 1,
+            unload_hysteresis: 0,
+        },
+    );
+    let far_view = LodViewParams {
+        camera_pos: [8.0, 8.0, 8.0], // anchor = (0, 0, 0), 盒 x ∈ [-4..=4]
+        fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+        viewport_height_px: 1440.0,
+        max_lod: 1,
+        quality: LodQuality::Medium,
+        root_radius: 4,
+    };
+    streamer.update_view(&world, far_view);
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+
+    let c_edit = ChunkCoord::new(6, -3, 0);
+    let n1 = ChunkCoord::new(6, -2, 0);
+    let n2 = ChunkCoord::new(6, -1, 0);
+    assert!(streamer.scheduling.lod_tree().contains_l0(n2));
+    assert!(
+        streamer
+            .node_volume_tag(&world, LodCoord::l0(n1))
+            .is_unevaluated()
+    );
+
+    let edit_vox = [6 * 32 + 16, -3 * 32 + 16, 16];
+    let rep_place = world.edit_block(edit_vox, BlockId(1)).unwrap();
+    let _ = streamer.notify_world_edits(&world, &rep_place);
+    assert!(
+        !streamer
+            .node_volume_tag(&world, LodCoord::l0(n1))
+            .is_unevaluated(),
+        "远端深地下编辑应通过 3×3×3 脏邻域将 N1 升格"
+    );
+    // 模拟 N1 尚未生成完成而 N2 已在 needs_mesh 中为其登记 supply_ref
+    let _ = streamer.remove_chunk(&world, n1);
+    streamer.residency.remove_supply_chunk(n1);
+    streamer.scheduling.remove_in_flight_gen(n1);
+    streamer.scheduling.remove_pending_gen_fast(n1);
+    let _ = streamer.schedule_l0_mesh_deferred(&world, n2);
+    assert!(streamer.residency.has_supply_ref(n1));
+
+    // 撤销 C 的编辑（恢复为 BLOCK_AIR），使 N1 退回 Unevaluated
+    let rep_undo = world.edit_block(edit_vox, voxel::BlockId(0)).unwrap();
+    let _ = streamer.notify_world_edits(&world, &rep_undo);
+    assert!(
+        streamer
+            .node_volume_tag(&world, LodCoord::l0(n1))
+            .is_unevaluated(),
+        "撤销远端编辑后 N1 必须退回 Unevaluated"
+    );
+    assert!(
+        !streamer.residency.has_supply_ref(n1),
+        "edits.rs 必须刷新 flipped_l0 邻块闭包并释放 N1 的 supply_ref"
+    );
+    let _ = c_edit;
+    events.clear();
+    streamer.wait_until_idle(&world, &mut events);
+    assert!(streamer.is_idle());
+    assert!(!streamer.residency.has_supply_ref(n1));
+
+    streamer.shutdown();
+}

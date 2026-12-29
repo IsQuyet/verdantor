@@ -979,7 +979,6 @@ fn lazy_volume_surface_band_and_active_box_are_bit_exact_across_all_paths() {
     let mut densities = vec![0_u8; FIELD_VOLUME];
     let mut materials = vec![NaturalId(0); FIELD_VOLUME];
     let base_i = i128::from(generator.config().base_height);
-    let rock_mat = generator.palette().rock;
 
     // 1. 纯表面带模式：距宏观表面 <= 11m (-22 体素) 与全量逐位一致，> 13m (-26 体素) 折叠为饱和实心岩。
     let pure_band = LazyVolumeEval {
@@ -1108,5 +1107,4 @@ fn lazy_volume_surface_band_and_active_box_are_bit_exact_across_all_paths() {
         };
         assert_eq!(materials[f_idx], expected_mat);
     }
-    let _ = rock_mat;
 }

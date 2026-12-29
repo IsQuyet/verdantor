@@ -119,7 +119,7 @@ impl ActiveBox {
             let o = i128::from(origin[a]);
             let lo = o - halo_neg;
             let hi = o + max_off;
-            if lo < box_min[a] + 6 || hi > box_max_excl[a] - 6 {
+            if lo < box_min[a] + 6 || hi > box_max_excl[a] - 7 {
                 return false;
             }
         }
@@ -321,27 +321,7 @@ impl VisualStreamer {
         }
 
         if !mode_flipped_l0.is_empty() {
-            for flipped in mode_flipped_l0 {
-                for dz in -1_i64..=1 {
-                    for dy in -1_i64..=1 {
-                        for dx in -1_i64..=1 {
-                            let Some(nb) = flipped.offset(dx, dy, dz) else {
-                                continue;
-                            };
-                            let nb_lod = LodCoord::l0(nb);
-                            if self.scheduling.lod_tree().contains_l0(nb)
-                                && !self.node_volume_tag(world, nb_lod).is_unevaluated()
-                                && !self.scheduling.has_in_flight_mesh(nb)
-                            {
-                                let target = self.desired_delivery_key(world, nb_lod);
-                                if !self.is_delivered_or_staged_matching(nb_lod, target) {
-                                    let _ = self.schedule_l0_mesh_deferred(world, nb);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            self.refresh_mode_flipped_l0_neighbors(world, &mode_flipped_l0);
         }
 
         let max_lod = self.config.max_lod;
@@ -389,6 +369,37 @@ impl VisualStreamer {
         }
     }
 
+    pub(super) fn refresh_mode_flipped_l0_neighbors(
+        &mut self,
+        world: &VoxelWorld,
+        mode_flipped_l0: &[ChunkCoord],
+    ) {
+        for &flipped in mode_flipped_l0 {
+            for dz in -1_i64..=1 {
+                for dy in -1_i64..=1 {
+                    for dx in -1_i64..=1 {
+                        let Some(nb) = flipped.offset(dx, dy, dz) else {
+                            continue;
+                        };
+                        let nb_lod = LodCoord::l0(nb);
+                        if !self.scheduling.lod_tree().contains_l0(nb)
+                            || self.node_volume_tag(world, nb_lod).is_unevaluated()
+                            || self.scheduling.has_in_flight_mesh(nb)
+                        {
+                            continue;
+                        }
+                        let target = self.desired_delivery_key(world, nb_lod);
+                        if self.is_delivered_or_staged_matching(nb_lod, target) {
+                            self.cancel_l0_mesh(nb);
+                        } else {
+                            let _ = self.schedule_l0_mesh_deferred(world, nb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn reconcile_l0_volume_node(
         &mut self,
         world: &VoxelWorld,
@@ -400,13 +411,14 @@ impl VisualStreamer {
         if desired_gen_tag.is_none() {
             let had_visual = self.residency.has_chunk(coord);
             let had_supply = self.residency.get_supply_chunk(coord).is_some();
+            let had_supply_ref = self.residency.has_supply_ref(coord);
             self.cancel_l0_mesh(coord);
             self.scheduling.remove_in_flight_mesh(coord);
             let _ = self.remove_chunk(world, coord);
             self.residency.remove_supply_chunk(coord);
             self.scheduling.remove_in_flight_gen(coord);
             self.scheduling.remove_pending_gen_fast(coord);
-            if had_visual || had_supply {
+            if had_visual || had_supply || had_supply_ref {
                 mode_flipped_l0.push(coord);
             }
         } else if let Some(existing_origin) = self.residency.chunk_gen_origin(coord)

@@ -45,17 +45,19 @@ impl VisualStreamer {
                     return;
                 }
 
+                let current_tag = self.effective_l0_gen_tag(world, coord);
+                if current_tag.is_none() {
+                    return;
+                }
+
                 // 若该区块在权威 VDB 中已存在更新快照，则优先采用权威快照并重提光照摘要。
                 let (auth_data, vdb_override) = match world.vdb_chunk_arc(coord) {
                     Some(vdb_chunk) => (vdb_chunk, true),
                     None => (data, false),
                 };
 
-                let current_tag = self.effective_l0_gen_tag(world, coord);
                 if !vdb_override && !origin.matches_desired(current_tag) {
-                    if current_tag.is_some() {
-                        self.enqueue_gen(coord);
-                    }
+                    self.enqueue_gen(coord);
                     return;
                 }
                 let eff_origin = if vdb_override {
