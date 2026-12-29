@@ -229,6 +229,36 @@ impl VoxelWorld {
         &self.lod_overlay
     }
 
+    /// 只读借用已绑定的冷块只读源（供消费方异步读取落盘快照）。
+    #[inline]
+    #[must_use]
+    pub fn cold_source(&self) -> Option<&Arc<dyn ColdChunkSource>> {
+        self.cold_source.as_ref()
+    }
+
+    /// 查询指定 L0 区块当前是否已物化在内存 `VdbVolume` 中。
+    #[inline]
+    #[must_use]
+    pub fn vdb_has_chunk(&self, coord: ChunkCoord) -> bool {
+        self.vdb_present.contains(&coord)
+    }
+
+    /// 若指定 L0 区块当前已物化在内存 `VdbVolume` 中，返回其不可变快照指针；否则返回 `None`。
+    #[inline]
+    #[must_use]
+    pub fn vdb_chunk_arc(&self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        self.vdb_present
+            .contains(&coord)
+            .then(|| self.vdb.get_chunk_arc_or_uniform(coord))
+    }
+
+    /// 查询指定 L0 区块是否位于冷源历史持久化脏索引中。
+    #[inline]
+    #[must_use]
+    pub fn has_persisted_dirty(&self, coord: ChunkCoord) -> bool {
+        self.persisted_dirty.contains(&coord)
+    }
+
     /// 返回底层 `VdbVolume` 的结构代次。
     #[inline]
     #[must_use]
