@@ -1,7 +1,7 @@
 use voxel::{CHUNK_EDGE, ChunkCoord, LodCoord, RegionClass, VOXEL_SIZE_METERS, VoxelSample};
 
 use super::{
-    TerrainGenerator,
+    ProceduralL0Sampler, TerrainGenerator,
     noise::{CAVE_MAX_REL_Y, CAVE_MIN_REL_Y, HEIGHT_OCTAVES},
     water_sample,
 };
@@ -416,7 +416,8 @@ impl TerrainGenerator {
     /// 按权威程序化体素场计算垂直区块列 `(cx, cz)` 在未驻留区块区间 `[cy_lo, cy_hi_incl]`
     /// （跳过 `dirty_ys` 中已由 `VdbVolume` 覆写的区块）上的 16×16（1.0m 单元）天光遮挡位掩码。
     ///
-    /// 用于将 `LightWorld` 列顶天光入射基线彻底解耦于视觉 `L0` 驻留，同时保持与 `ChunkLightSummary::extract`
+    /// 基于通用 3D 区域分类与自顶向下 `MaybeSurface` 块 8/8 不透明单元探测，
+    /// 不依赖单调 2D 高度图假设，同时保持与 `ChunkLightSummary::extract`
     /// 逐位等价的精确不透明语义（程序化体素中自然实心 `natural.is_inside()` 为不透明，液体透明）。
     #[must_use]
     pub fn column_procedural_sky_blocked_mask(
@@ -432,8 +433,8 @@ impl TerrainGenerator {
             return [0; 4];
         }
         let edge = i128::from(CHUNK_EDGE);
-        let base_i = i128::from(self.config.base_height);
-        let max_solid_v = base_i + (self.max_relief + 2.5 * self.max_normalizer).ceil() as i128;
+        let (_, max_bound_m) = self.non_uniform_y_bounds_m();
+        let max_solid_v = (f64::from(max_bound_m) / f64::from(VOXEL_SIZE_METERS)).ceil() as i128;
         let proc_top_cy = max_solid_v
             .div_euclid(edge)
             .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
@@ -445,124 +446,70 @@ impl TerrainGenerator {
         let ox = i128::from(cx) * edge;
         let oz = i128::from(cz) * edge;
 
-        // 1. O(1) 保守实心快路径：找到区间内最底部的未脏区块；若整块（或底板 2 体素岩层）保证为无洞实心岩，直接全遮断。
-        let mut probe_cy = cy_lo;
-        while probe_cy <= eff_hi && dirty_ys.contains(&probe_cy) {
-            if probe_cy == eff_hi {
-                return [0; 4];
+        // 1. 通用 3D 区间分类：先自底向上扫描未脏区块；遇到任意 AlwaysSolid 立即 O(1) 全列遮断，
+        //    跳过 AlwaysAir / AlwaysWater，并收集 MaybeSurface 区块以供自顶向下精细探测。
+        let mut maybe_cys = Vec::new();
+        for cy in cy_lo..=eff_hi {
+            if dirty_ys.contains(&cy) {
+                continue;
             }
-            probe_cy += 1;
-        }
-        if probe_cy <= eff_hi {
-            let oy = i128::from(probe_cy) * edge;
-            let full_class = self.classify_voxel_box_opt_halo(
+            let oy = i128::from(cy) * edge;
+            match self.classify_voxel_box_opt_halo(
                 [ox, oy, oz],
                 [ox + edge, oy + edge, oz + edge],
                 false,
-            );
-            if full_class.is_solid() {
-                return [u64::MAX; 4];
-            }
-            let slab_class = self.classify_voxel_box_opt_halo(
-                [ox, oy, oz],
-                [ox + edge, oy + 2, oz + edge],
-                false,
-            );
-            if slab_class.is_solid() {
-                return [u64::MAX; 4];
+            ) {
+                RegionClass::AlwaysSolid => return [u64::MAX; 4],
+                RegionClass::AlwaysAir | RegionClass::AlwaysWater => {}
+                RegionClass::MaybeSurface => maybe_cys.push(cy),
             }
         }
+        if maybe_cys.is_empty() {
+            return [0; 4];
+        }
 
-        // 2. 16×16 精确 1.0m 列判定：仅检查 remaining_beam 仍透光的列，且跳过 dirty_ys 脏块。
+        // 2. 自顶向下对 MaybeSurface 区块执行 16×16 精确 8/8 实心单元探测，命中即清位并支持全遮断早退。
         let mut blocked = [0_u64; 4];
-        let cave_min_wy = base_i + CAVE_MIN_REL_Y.floor() as i128;
-        let cave_max_wy = base_i + CAVE_MAX_REL_Y.ceil() as i128;
+        let mut remaining = remaining_beam;
+        let mut sampler = ProceduralL0Sampler::new(self);
 
-        let is_cell_opaque = |wx0: i128, wy0: i128, wz0: i128| -> bool {
-            for dz in 0..2_i128 {
-                for dy in 0..2_i128 {
-                    for dx in 0..2_i128 {
-                        if !self
-                            .sample_l0_voxel_i128(wx0 + dx, wy0 + dy, wz0 + dz)
-                            .natural
-                            .is_inside()
-                        {
-                            return false;
-                        }
+        'chunks: for &cy in maybe_cys.iter().rev() {
+            let oy = i128::from(cy) * edge;
+            for lz in 0..16_usize {
+                let wz0 = oz + (lz as i128) * 2;
+                for lx in 0..16_usize {
+                    let bit = lx + 16 * lz;
+                    let word = bit >> 6;
+                    let mask = 1_u64 << (bit & 63);
+                    if (remaining[word] & mask) == 0 {
+                        continue;
                     }
-                }
-            }
-            true
-        };
-
-        for lz in 0..16_usize {
-            let wz0 = oz + (lz as i128) * 2;
-            for lx in 0..16_usize {
-                let bit = lx + 16 * lz;
-                let word = bit >> 6;
-                let mask = 1_u64 << (bit & 63);
-                if (remaining_beam[word] & mask) == 0 {
-                    continue;
-                }
-                let wx0 = ox + (lx as i128) * 2;
-                let h00 = self.eval_height_at_i128(wx0, wz0).0;
-                let h10 = self.eval_height_at_i128(wx0 + 1, wz0).0;
-                let h01 = self.eval_height_at_i128(wx0, wz0 + 1).0;
-                let h11 = self.eval_height_at_i128(wx0 + 1, wz0 + 1).0;
-                let min_rel_h = h00.min(h10).min(h01).min(h11);
-                let col_top_wy = base_i + (min_rel_h - 1.5).floor() as i128;
-                let col_top_even = col_top_wy - col_top_wy.rem_euclid(2);
-                let min_allowed_wy = i128::from(cy_lo) * edge;
-                if col_top_even < min_allowed_wy {
-                    continue;
-                }
-                let col_top_cy = col_top_even
-                    .div_euclid(edge)
-                    .clamp(i128::from(i64::MIN), i128::from(eff_hi))
-                    as i64;
-
-                let mut cy = col_top_cy;
-                let mut hit = false;
-                while cy >= cy_lo {
-                    if !dirty_ys.contains(&cy) {
-                        let chunk_wy0 = i128::from(cy) * edge;
-                        let chunk_top_even = (chunk_wy0 + edge - 2).min(col_top_even);
-                        if chunk_top_even >= chunk_wy0 {
-                            if !self.config.caves
-                                || chunk_top_even > cave_max_wy
-                                || chunk_wy0 + 1 < cave_min_wy
-                            {
-                                let test_wy = if !self.config.caves || chunk_top_even > cave_max_wy
-                                {
-                                    chunk_top_even
-                                } else {
-                                    chunk_wy0
-                                };
-                                if is_cell_opaque(wx0, test_wy, wz0) {
-                                    hit = true;
-                                    break;
+                    let wx0 = ox + (lx as i128) * 2;
+                    for ly in (0..16_usize).rev() {
+                        let wy0 = oy + (ly as i128) * 2;
+                        let mut opaque = true;
+                        'cell: for dz in 0..2_i128 {
+                            for dy in 0..2_i128 {
+                                for dx in 0..2_i128 {
+                                    if !sampler
+                                        .sample_natural(wx0 + dx, wy0 + dy, wz0 + dz)
+                                        .is_inside()
+                                    {
+                                        opaque = false;
+                                        break 'cell;
+                                    }
                                 }
                             }
-                            let mut wy0 = chunk_top_even;
-                            while wy0 >= chunk_wy0 {
-                                if is_cell_opaque(wx0, wy0, wz0) {
-                                    hit = true;
-                                    break;
-                                }
-                                wy0 -= 2;
+                        }
+                        if opaque {
+                            blocked[word] |= mask;
+                            remaining[word] &= !mask;
+                            if remaining == [0; 4] {
+                                break 'chunks;
                             }
-                            if hit {
-                                break;
-                            }
+                            break;
                         }
                     }
-                    if cy == cy_lo {
-                        break;
-                    }
-                    cy -= 1;
-                }
-                if hit {
-                    blocked[word] |= mask;
                 }
             }
         }

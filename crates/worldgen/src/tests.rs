@@ -1108,3 +1108,152 @@ fn lazy_volume_surface_band_and_active_box_are_bit_exact_across_all_paths() {
         assert_eq!(materials[f_idx], expected_mat);
     }
 }
+
+#[test]
+fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
+    fn reference_col_blocked(
+        generator: &TerrainGenerator,
+        cx: i64,
+        cz: i64,
+        cy_lo: i64,
+        cy_hi_incl: i64,
+        dirty_ys: &[i64],
+    ) -> [u64; 4] {
+        let mut scratch = WorldgenScratch::default();
+        let mut blocked = [0_u64; 4];
+        for cy in cy_lo..=cy_hi_incl {
+            if dirty_ys.contains(&cy) {
+                continue;
+            }
+            let chunk = generator.generate_chunk_with(ChunkCoord::new(cx, cy, cz), &mut scratch);
+            for lz in 0..16_u8 {
+                for lx in 0..16_u8 {
+                    let bit = usize::from(lx) + 16 * usize::from(lz);
+                    let word = bit >> 6;
+                    let mask = 1_u64 << (bit & 63);
+                    if (blocked[word] & mask) != 0 {
+                        continue;
+                    }
+                    for ly in 0..16_u8 {
+                        let mut solid = 0_u8;
+                        for dz in 0..2_u8 {
+                            for dy in 0..2_u8 {
+                                for dx in 0..2_u8 {
+                                    let idx = ChunkIndex::from_coords(
+                                        lx * 2 + dx,
+                                        ly * 2 + dy,
+                                        lz * 2 + dz,
+                                    )
+                                    .unwrap();
+                                    if chunk.get(idx).natural.is_inside() {
+                                        solid += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if solid == 8 {
+                            blocked[word] |= mask;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        blocked
+    }
+
+    let configs = [
+        (
+            "flat",
+            TerrainConfig {
+                seed: 7,
+                base_height: 4,
+                sea_level: -16,
+                relief: 0.0,
+                caves: false,
+            },
+        ),
+        ("default_caves", TerrainConfig::default()),
+        (
+            "steep_ocean_caves",
+            TerrainConfig {
+                seed: 0x55AA_1234_9876_FEDC,
+                base_height: -4,
+                sea_level: 18,
+                relief: 42.0,
+                caves: true,
+            },
+        ),
+    ];
+    let cols = [(0, 0), (1, -2), (-3, 4), (5, 7)];
+    let dirty_cases: &[&[i64]] = &[&[], &[0], &[-1, 0], &[-3, -2, -1, 0, 1, 2]];
+    let y_ranges = [(-3, Some(3)), (-2, Some(1)), (0, Some(2)), (4, Some(6))];
+
+    for (label, cfg) in configs {
+        let generator = TerrainGenerator::new(cfg);
+
+        // 边界输入：cy_lo > eff_hi 与 remaining_beam == [0; 4] 必须直接返回 [0; 4]。
+        assert_eq!(
+            generator.column_procedural_sky_blocked_mask(0, 0, 4, Some(2), &[], [u64::MAX; 4]),
+            [0; 4],
+            "{label}: cy_lo > cy_hi_incl 必须返回 [0; 4]"
+        );
+        assert_eq!(
+            generator.column_procedural_sky_blocked_mask(0, 0, -4, Some(4), &[], [0; 4]),
+            [0; 4],
+            "{label}: 空 remaining_beam 必须返回 [0; 4]"
+        );
+
+        for &(cx, cz) in &cols {
+            for &(cy_lo, cy_hi_opt) in &y_ranges {
+                let ref_hi = cy_hi_opt.unwrap_or(6);
+                for &dirty_ys in dirty_cases {
+                    let expected =
+                        reference_col_blocked(&generator, cx, cz, cy_lo, ref_hi, dirty_ys);
+                    let actual = generator.column_procedural_sky_blocked_mask(
+                        cx,
+                        cz,
+                        cy_lo,
+                        cy_hi_opt,
+                        dirty_ys,
+                        [u64::MAX; 4],
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "{label}: col=({cx},{cz}) y=[{cy_lo},{cy_hi_opt:?}] dirty={dirty_ys:?} 必须与逐块 8/8 参考掩码逐位一致"
+                    );
+                }
+            }
+
+            // 部分 remaining_beam 仅检查透光列并正确屏蔽未请求位（在非 AlwaysSolid 表面带验证）。
+            let partial_beam = [
+                0xAAAA_5555_AAAA_5555,
+                0x0F0F_F0F0_0F0F_F0F0,
+                0x00FF_00FF_FF00_FF00,
+                0x1234_5678_9ABC_DEF0,
+            ];
+            let full_ref = reference_col_blocked(&generator, cx, cz, 0, 2, &[]);
+            let partial_actual =
+                generator.column_procedural_sky_blocked_mask(cx, cz, 0, Some(2), &[], partial_beam);
+            let expected_partial = [
+                full_ref[0] & partial_beam[0],
+                full_ref[1] & partial_beam[1],
+                full_ref[2] & partial_beam[2],
+                full_ref[3] & partial_beam[3],
+            ];
+            assert_eq!(
+                partial_actual, expected_partial,
+                "{label}: col=({cx},{cz}) 部分 remaining_beam 必须逐位一致"
+            );
+        }
+
+        // cy_hi_incl == None 同样需覆盖程序化顶界并与高上界参考一致。
+        let unbounded_expected = reference_col_blocked(&generator, 1, -2, -2, 8, &[0]);
+        let unbounded_actual =
+            generator.column_procedural_sky_blocked_mask(1, -2, -2, None, &[0], [u64::MAX; 4]);
+        assert_eq!(
+            unbounded_actual, unbounded_expected,
+            "{label}: cy_hi_incl=None 必须与无上界参考逐位一致"
+        );
+    }
+}
