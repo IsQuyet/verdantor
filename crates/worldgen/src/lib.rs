@@ -2,6 +2,7 @@
 
 mod classification;
 mod noise;
+mod presets;
 mod sampling;
 
 #[cfg(test)]
@@ -12,6 +13,7 @@ use std::num::NonZeroU16;
 use voxel::{CHUNK_EDGE_USIZE, LiquidId, NaturalId, NaturalSample, VoxelSample};
 
 use self::noise::HEIGHT_OCTAVES;
+pub use self::presets::{GENERATOR_VERSION, TerrainPreset};
 pub use self::sampling::{CaveGridMeta, LodHaloFill, ProceduralL0Sampler};
 
 /// 视觉惰性体积求值选项：在权威 `f_final` 上施加连续平滑的洞穴封口包络，保证全 6 向与全 LOD 过渡面严格水密。
@@ -154,16 +156,30 @@ impl MaterialVoteCounter {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerrainConfig {
     pub seed: u64,
+    pub preset: TerrainPreset,
     pub base_height: i64,
     pub sea_level: i64,
     pub relief: f32,
     pub caves: bool,
 }
 
+impl TerrainConfig {
+    /// 按指定种子与地形预设构造默认参数。
+    #[must_use]
+    pub fn with_preset(seed: u64, preset: TerrainPreset) -> Self {
+        Self {
+            seed,
+            preset,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for TerrainConfig {
     fn default() -> Self {
         Self {
             seed: 0x5645_5244_414E_5431,
+            preset: TerrainPreset::ClassicHills,
             base_height: 6,
             sea_level: 0,
             relief: 20.0,

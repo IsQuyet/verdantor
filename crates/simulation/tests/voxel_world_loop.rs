@@ -37,6 +37,7 @@ fn voxel_world_physics_and_simulation_closed_loop() {
             relief: 0.0,
             caves: false,
             sea_level: -64,
+            ..TerrainConfig::default()
         },
         content,
     );

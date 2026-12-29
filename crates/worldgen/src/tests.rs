@@ -189,6 +189,7 @@ fn high_relief_3d_lipschitz_pruning_has_zero_false_negatives_and_prunes_valley_s
         sea_level: -400,
         relief: 400.0,
         caves: false,
+        ..TerrainConfig::default()
     });
     let mut scratch = WorldgenScratch::default();
     let (min_band_m, max_band_m) = generator.non_uniform_y_bounds_m();
@@ -365,6 +366,7 @@ fn classify_region_covers_l1_to_l4_halo_footprint_and_counterexample() {
         relief: 0.0,
         sea_level: -64,
         caves: false,
+        ..TerrainConfig::default()
     });
     let l4_zero = LodCoord::new(4, ChunkCoord::new(0, 0, 0));
     assert!(
@@ -393,6 +395,7 @@ fn classify_region_covers_l1_to_l4_halo_footprint_and_counterexample() {
             relief: 0.0,
             sea_level: -2048,
             caves: false,
+            ..TerrainConfig::default()
         });
         let node_above = LodCoord::new(level, ChunkCoord::new(0, 0, 0));
         assert!(
@@ -417,6 +420,7 @@ fn classify_region_covers_l1_to_l4_halo_footprint_and_counterexample() {
             relief: 0.0,
             sea_level: -2048,
             caves: false,
+            ..TerrainConfig::default()
         });
         assert!(!has_surface(
             &neg_outside_gen,
@@ -437,6 +441,7 @@ fn classify_region_covers_l1_to_l4_halo_footprint_and_counterexample() {
             relief: 0.0,
             sea_level: -2048,
             caves: false,
+            ..TerrainConfig::default()
         });
         let node_below = LodCoord::new(level, ChunkCoord::new(0, -1, 0));
         assert!(
@@ -461,6 +466,7 @@ fn classify_region_covers_l1_to_l4_halo_footprint_and_counterexample() {
             relief: 0.0,
             sea_level: -2048,
             caves: false,
+            ..TerrainConfig::default()
         });
         assert!(!has_surface(
             &pos_outside_gen,
@@ -485,6 +491,7 @@ fn classify_region_distinguishes_air_water_and_solid_and_sample_l0_voxel_matches
         relief: 8.0,
         sea_level: 80,
         caves: false,
+        ..TerrainConfig::default()
     });
     assert_eq!(
         ocean_gen.classify_region([0.0, 64.0, 0.0], [16.0, 80.0, 16.0]),
@@ -573,6 +580,7 @@ fn extreme_base_height_classify_and_non_uniform_bounds_stay_conservative() {
         sea_level: 0,
         relief: 0.0,
         caves: false,
+        ..TerrainConfig::default()
     });
     let surface_cc = ChunkCoord::new(0, 16_777_216, 0);
     let below_cc = ChunkCoord::new(0, 16_777_215, 0);
@@ -618,6 +626,7 @@ fn extreme_base_height_classify_and_non_uniform_bounds_stay_conservative() {
         sea_level: 0,
         relief: 0.0,
         caves: false,
+        ..TerrainConfig::default()
     });
     let (min_band_m, max_band_m) = flat_high_gen.non_uniform_y_bounds_m();
     let exact_surface_m = 100_663_296.0_f64 * f64::from(VOXEL_SIZE_METERS);
@@ -646,6 +655,7 @@ fn lod_halo_and_cached_sampler_match_l0_bit_exact_across_biomes_and_levels() {
                 sea_level: 12,
                 relief: 36.0,
                 caves: true,
+                ..TerrainConfig::default()
             },
         ),
         (
@@ -656,6 +666,7 @@ fn lod_halo_and_cached_sampler_match_l0_bit_exact_across_biomes_and_levels() {
                 sea_level: -12,
                 relief: 48.0,
                 caves: false,
+                ..TerrainConfig::default()
             },
         ),
     ];
@@ -775,6 +786,7 @@ fn macro_classification_preserves_monotonic_inclusion_invariant() {
                 sea_level: 12,
                 relief: 36.0,
                 caves: true,
+                ..TerrainConfig::default()
             },
         ),
         (
@@ -900,6 +912,7 @@ fn macro_classification_with_band_bounds_and_solid_guarantee() {
         sea_level: 0,
         relief: 36.0,
         caves: true,
+        ..TerrainConfig::default()
     };
     let extreme_gen = TerrainGenerator::new(extreme_cfg);
     let (full_min, full_max) = extreme_gen.non_uniform_y_bounds_m();
@@ -915,6 +928,7 @@ fn macro_classification_with_band_bounds_and_solid_guarantee() {
         sea_level: 0,
         relief: 20.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let mut scratch = WorldgenScratch::default();
     let mut densities = vec![0_u8; FIELD_VOLUME];
@@ -974,6 +988,7 @@ fn lazy_volume_surface_band_and_active_box_are_bit_exact_across_all_paths() {
         sea_level: 0,
         relief: 20.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let mut scratch = WorldgenScratch::default();
     let mut densities = vec![0_u8; FIELD_VOLUME];
@@ -1109,59 +1124,56 @@ fn lazy_volume_surface_band_and_active_box_are_bit_exact_across_all_paths() {
     }
 }
 
-#[test]
-fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
-    fn reference_col_blocked(
-        generator: &TerrainGenerator,
-        cx: i64,
-        cz: i64,
-        cy_lo: i64,
-        cy_hi_incl: i64,
-        dirty_ys: &[i64],
-    ) -> [u64; 4] {
-        let mut scratch = WorldgenScratch::default();
-        let mut blocked = [0_u64; 4];
-        for cy in cy_lo..=cy_hi_incl {
-            if dirty_ys.contains(&cy) {
-                continue;
-            }
-            let chunk = generator.generate_chunk_with(ChunkCoord::new(cx, cy, cz), &mut scratch);
-            for lz in 0..16_u8 {
-                for lx in 0..16_u8 {
-                    let bit = usize::from(lx) + 16 * usize::from(lz);
-                    let word = bit >> 6;
-                    let mask = 1_u64 << (bit & 63);
-                    if (blocked[word] & mask) != 0 {
-                        continue;
-                    }
-                    for ly in 0..16_u8 {
-                        let mut solid = 0_u8;
-                        for dz in 0..2_u8 {
-                            for dy in 0..2_u8 {
-                                for dx in 0..2_u8 {
-                                    let idx = ChunkIndex::from_coords(
-                                        lx * 2 + dx,
-                                        ly * 2 + dy,
-                                        lz * 2 + dz,
-                                    )
-                                    .unwrap();
-                                    if chunk.get(idx).natural.is_inside() {
-                                        solid += 1;
-                                    }
+fn reference_col_blocked(
+    generator: &TerrainGenerator,
+    cx: i64,
+    cz: i64,
+    cy_lo: i64,
+    cy_hi_incl: i64,
+    dirty_ys: &[i64],
+) -> [u64; 4] {
+    let mut scratch = WorldgenScratch::default();
+    let mut blocked = [0_u64; 4];
+    for cy in cy_lo..=cy_hi_incl {
+        if dirty_ys.contains(&cy) {
+            continue;
+        }
+        let chunk = generator.generate_chunk_with(ChunkCoord::new(cx, cy, cz), &mut scratch);
+        for lz in 0..16_u8 {
+            for lx in 0..16_u8 {
+                let bit = usize::from(lx) + 16 * usize::from(lz);
+                let word = bit >> 6;
+                let mask = 1_u64 << (bit & 63);
+                if (blocked[word] & mask) != 0 {
+                    continue;
+                }
+                for ly in 0..16_u8 {
+                    let mut solid = 0_u8;
+                    for dz in 0..2_u8 {
+                        for dy in 0..2_u8 {
+                            for dx in 0..2_u8 {
+                                let idx =
+                                    ChunkIndex::from_coords(lx * 2 + dx, ly * 2 + dy, lz * 2 + dz)
+                                        .unwrap();
+                                if chunk.get(idx).natural.is_inside() {
+                                    solid += 1;
                                 }
                             }
                         }
-                        if solid == 8 {
-                            blocked[word] |= mask;
-                            break;
-                        }
+                    }
+                    if solid == 8 {
+                        blocked[word] |= mask;
+                        break;
                     }
                 }
             }
         }
-        blocked
     }
+    blocked
+}
 
+#[test]
+fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
     let configs = [
         (
             "flat",
@@ -1171,6 +1183,7 @@ fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
                 sea_level: -16,
                 relief: 0.0,
                 caves: false,
+                ..TerrainConfig::default()
             },
         ),
         ("default_caves", TerrainConfig::default()),
@@ -1182,6 +1195,7 @@ fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
                 sea_level: 18,
                 relief: 42.0,
                 caves: true,
+                ..TerrainConfig::default()
             },
         ),
     ];
@@ -1293,6 +1307,7 @@ fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
         sea_level: 128,
         relief: 8.0,
         caves: false,
+        ..TerrainConfig::default()
     });
     assert_eq!(
         ocean_gen.classify_lod_node(LodCoord::l0(ChunkCoord::new(0, 1, 0))),
@@ -1311,6 +1326,7 @@ fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
         sea_level: -128,
         relief: 120.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     for &(cx, cz) in &[(0, 0), (2, -3), (-4, 5)] {
         let expected = reference_col_blocked(&high_relief_gen, cx, cz, -4, 6, &[0, 2]);
@@ -1327,4 +1343,331 @@ fn column_procedural_sky_blocked_mask_matches_chunk_8x8_reference_bit_exact() {
             "高起伏多区块山谷 col=({cx},{cz}) 必须与逐块参考掩码逐位一致"
         );
     }
+}
+
+#[test]
+fn preset_parsing_and_display_roundtrip() {
+    for preset in TerrainPreset::ALL {
+        let s = preset.as_str();
+        assert_eq!(TerrainPreset::parse(s), Some(preset));
+        assert_eq!(s.parse::<TerrainPreset>(), Ok(preset));
+        assert_eq!(preset.to_string(), s);
+        assert!(!preset.label().is_empty());
+    }
+    assert!(TerrainPreset::parse("unknown_preset").is_none());
+}
+
+#[test]
+fn preset_3d_bit_exact_consistency_across_all_paths() {
+    let presets = [
+        TerrainPreset::AlpineCanyons,
+        TerrainPreset::SkyIslands,
+        TerrainPreset::CavernLabyrinth,
+        TerrainPreset::CanopyPillars,
+    ];
+    let lazy_cases = [
+        None,
+        Some(LazyVolumeEval {
+            surface_band_voxels: 0.0,
+            active_box_voxels: None,
+        }),
+        Some(LazyVolumeEval {
+            surface_band_voxels: 16.0,
+            active_box_voxels: Some(([-32, -96, -32], [64, 64, 64])),
+        }),
+    ];
+    let mut scratch = WorldgenScratch::default();
+    let mut densities = vec![0_u8; FIELD_VOLUME];
+    let mut materials = vec![NaturalId(0); FIELD_VOLUME];
+
+    for preset in presets {
+        let generator = TerrainGenerator::new(TerrainConfig::with_preset(0x1234_5678, preset));
+        for lazy in lazy_cases {
+            for &coord in &[
+                ChunkCoord::new(0, 0, 0),
+                ChunkCoord::new(1, -2, -1),
+                ChunkCoord::new(-2, 4, 2),
+                ChunkCoord::new(0, 7, 0),
+            ] {
+                let chunk = match lazy {
+                    None => generator.generate_chunk_with(coord, &mut scratch),
+                    Some(lv) => generator.generate_chunk_with_lazy_volume(coord, lv, &mut scratch),
+                };
+                let (fill, _) = generator.fill_lod_halo_with_lazy_volume(
+                    LodCoord::l0(coord),
+                    lazy,
+                    &mut scratch,
+                    &mut densities,
+                    &mut materials,
+                    true,
+                    false,
+                );
+                let mut sampler = ProceduralL0Sampler::new(&generator).with_lazy_volume(lazy);
+                let [ox, oy, oz] = coord.origin_voxel().unwrap();
+                let mut saw_in = false;
+                let mut saw_out = false;
+                for lz in (0..32_u8).step_by(5) {
+                    for ly in (0..32_u8).step_by(5) {
+                        for lx in (0..32_u8).step_by(5) {
+                            let wx = i128::from(ox) + i128::from(lx);
+                            let wy = i128::from(oy) + i128::from(ly);
+                            let wz = i128::from(oz) + i128::from(lz);
+                            let from_chunk =
+                                chunk.get(ChunkIndex::from_coords(lx, ly, lz).unwrap());
+                            let from_sampler = sampler.sample_natural(wx, wy, wz);
+                            assert_eq!(
+                                from_chunk.natural, from_sampler,
+                                "{preset:?} lazy={lazy:?} coord={coord:?} ({lx},{ly},{lz}) chunk vs sampler"
+                            );
+                            if lazy.is_none() {
+                                let from_l0 = generator.sample_l0_voxel_i128(wx, wy, wz);
+                                assert_eq!(
+                                    from_chunk, from_l0,
+                                    "{preset:?} coord={coord:?} ({lx},{ly},{lz}) chunk vs sample_l0"
+                                );
+                            }
+                            let idx = (usize::from(lx) + FIELD_HALO)
+                                + FIELD_EDGE * (usize::from(ly) + FIELD_HALO)
+                                + FIELD_EDGE2 * (usize::from(lz) + FIELD_HALO);
+                            assert_eq!(
+                                densities[idx],
+                                from_chunk.natural.density(),
+                                "{preset:?} lazy={lazy:?} halo density mismatch"
+                            );
+                            if from_chunk.natural.is_inside() {
+                                saw_in = true;
+                                assert_eq!(materials[idx], from_chunk.natural.material());
+                            } else {
+                                saw_out = true;
+                                assert_eq!(materials[idx], NaturalId(0));
+                            }
+                        }
+                    }
+                }
+                if saw_in && saw_out {
+                    assert_eq!(
+                        fill,
+                        LodHaloFill::HasSurface,
+                        "{preset:?} 含穿越块不得被早退为空"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn preset_3d_classification_zero_false_negatives_and_orthogonal_geometry() {
+    let presets = [
+        TerrainPreset::AlpineCanyons,
+        TerrainPreset::SkyIslands,
+        TerrainPreset::CavernLabyrinth,
+        TerrainPreset::CanopyPillars,
+    ];
+
+    // 1. 全部 3D 预设在 L0..=L4 跨高度盒子的保守分类（含 macro/band）严格零漏判。
+    for preset in presets {
+        let generator =
+            TerrainGenerator::new(TerrainConfig::with_preset(0x5645_5244_414E_5431, preset));
+        let (min_m, max_m) = generator.non_uniform_y_bounds_m();
+        assert!(min_m.is_finite() && max_m.is_finite() && max_m > min_m);
+        let (m_min_m, m_max_m) = generator.macro_non_uniform_y_bounds_m_with_band(0.0);
+        assert!(m_min_m >= min_m && m_max_m <= max_m);
+
+        for level in 0..=3_u8 {
+            for cy in [-12_i64, -4, -1, 0, 2, 5, 8, 12, 20] {
+                for &(cx, cz) in &[(0, 0), (1, -1), (-2, 1)] {
+                    let node = LodCoord::new(level, ChunkCoord::new(cx, cy, cz));
+                    let full_class = generator.classify_lod_node(node);
+                    let macro_class = generator.classify_macro_lod_node_with_band(node, 0.0);
+                    // 单调包含不变量：非 AlwaysSolid 时宏观与全量一致
+                    if macro_class != RegionClass::AlwaysSolid {
+                        assert_eq!(
+                            full_class, macro_class,
+                            "{preset:?} {node:?} macro={macro_class:?} vs full={full_class:?}"
+                        );
+                    }
+                    let origin = node.origin_voxel().unwrap();
+                    let step = i128::from(node.step());
+                    let span = i128::from(CHUNK_EDGE) * step;
+                    let verify_class = |class: RegionClass, lazy: Option<LazyVolumeEval>| {
+                        if class == RegionClass::MaybeSurface {
+                            return;
+                        }
+                        let mut sampler =
+                            ProceduralL0Sampler::new(&generator).with_lazy_volume(lazy);
+                        for iz in 0..=4_i128 {
+                            let wz =
+                                i128::from(origin[2]) - 2 * step + ((span + 3 * step) * iz) / 4;
+                            for iy in 0..=4_i128 {
+                                let wy =
+                                    i128::from(origin[1]) - 2 * step + ((span + 3 * step) * iy) / 4;
+                                for ix in 0..=4_i128 {
+                                    let wx = i128::from(origin[0]) - 2 * step
+                                        + ((span + 3 * step) * ix) / 4;
+                                    let nat = sampler.sample_natural(wx, wy, wz);
+                                    match class {
+                                        RegionClass::AlwaysAir | RegionClass::AlwaysWater => {
+                                            assert!(
+                                                !nat.is_inside(),
+                                                "{preset:?} {node:?} 误判 {class:?} 在 ({wx},{wy},{wz}) 存在实心"
+                                            );
+                                            if lazy.is_none() {
+                                                let v = generator.sample_l0_voxel_i128(wx, wy, wz);
+                                                if class == RegionClass::AlwaysAir {
+                                                    assert_eq!(v.liquid.0, 0);
+                                                } else {
+                                                    assert_eq!(v.liquid, WATER_ID);
+                                                }
+                                            }
+                                        }
+                                        RegionClass::AlwaysSolid => {
+                                            assert!(
+                                                nat.is_inside(),
+                                                "{preset:?} {node:?} 误判 AlwaysSolid 在 ({wx},{wy},{wz}) 存在空气 (lazy={lazy:?})"
+                                            );
+                                        }
+                                        RegionClass::MaybeSurface => {}
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    verify_class(full_class, None);
+                    verify_class(
+                        macro_class,
+                        Some(LazyVolumeEval {
+                            surface_band_voxels: 0.0,
+                            active_box_voxels: None,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. AlpineCanyons：真实存在 > 150m（300 格）大高差山峰与低谷。
+    let alpine = TerrainGenerator::new(TerrainConfig::with_preset(
+        0x5645_5244_414E_5431,
+        TerrainPreset::AlpineCanyons,
+    ));
+    let mut highest_solid_y = i128::MIN;
+    let mut lowest_air_y = i128::MAX;
+    for wz in (-512..=512_i128).step_by(32) {
+        for wx in (-512..=512_i128).step_by(32) {
+            for wy in (-120..=480_i128).step_by(8) {
+                let s = alpine.sample_l0_voxel_i128(wx, wy, wz);
+                if s.natural.is_inside() {
+                    highest_solid_y = highest_solid_y.max(wy);
+                } else {
+                    lowest_air_y = lowest_air_y.min(wy);
+                }
+            }
+        }
+    }
+    assert!(
+        highest_solid_y - lowest_air_y >= 300,
+        "AlpineCanyons 必须具备 >= 150m 高差，实得 solid_max={highest_solid_y}, air_min={lowest_air_y}"
+    );
+
+    // 3. SkyIslands：真实存在上方实心、下方纯空的悬空岛，深部为 AlwaysAir，且 3D 天光列遮挡等价并能遮挡下方。
+    let sky = TerrainGenerator::new(TerrainConfig::with_preset(
+        0x5645_5244_414E_5431,
+        TerrainPreset::SkyIslands,
+    ));
+    assert_eq!(
+        sky.classify_lod_node(LodCoord::l0(ChunkCoord::new(0, -10, 0))),
+        RegionClass::AlwaysAir,
+        "SkyIslands 底部深处必须归类为 AlwaysAir 而非实心岩床"
+    );
+    assert_eq!(
+        sky.coarse_uniform_y_range(-400, -100),
+        Some(VoxelSample::AIR),
+        "SkyIslands coarse_uniform_y_range 下界必须返回纯空气"
+    );
+    let mut found_floating_col = None;
+    'sky_search: for cz in -4..=4_i64 {
+        for cx in -4..=4_i64 {
+            let wx = i128::from(cx) * 32 + 16;
+            let wz = i128::from(cz) * 32 + 16;
+            let mut saw_air_below = false;
+            let mut saw_solid_above = false;
+            for wy in (-64..=280_i128).step_by(4) {
+                let inside = sky.sample_l0_voxel_i128(wx, wy, wz).natural.is_inside();
+                if !inside && !saw_solid_above {
+                    saw_air_below = true;
+                } else if inside && saw_air_below {
+                    saw_solid_above = true;
+                    break;
+                }
+            }
+            if saw_solid_above {
+                found_floating_col = Some((cx, cz));
+                break 'sky_search;
+            }
+        }
+    }
+    let (sky_cx, sky_cz) = found_floating_col.expect("SkyIslands 必须存在下方悬空的真实浮空岛");
+    let sky_blocked =
+        sky.column_procedural_sky_blocked_mask(sky_cx, sky_cz, -3, Some(10), &[], [u64::MAX; 4]);
+    let sky_ref = reference_col_blocked(&sky, sky_cx, sky_cz, -3, 10, &[]);
+    assert_eq!(
+        sky_blocked, sky_ref,
+        "SkyIslands 浮空岛列 3D 天光遮挡必须与逐块 8/8 参考逐位一致"
+    );
+    assert!(
+        sky_blocked.iter().any(|&w| w != 0),
+        "SkyIslands 浮空岛必须实际遮挡其下方空域天光"
+    );
+
+    // 4. CavernLabyrinth：深地下存在真实大空腔，且满足宏观 AlwaysSolid vs 全量 MaybeSurface。
+    let cavern = TerrainGenerator::new(TerrainConfig::with_preset(
+        0x5645_5244_414E_5431,
+        TerrainPreset::CavernLabyrinth,
+    ));
+    let mut found_deep_air = false;
+    'cavern_search: for wz in (-128..=128_i128).step_by(8) {
+        for wx in (-128..=128_i128).step_by(8) {
+            for wy in (-280..=-140_i128).step_by(8) {
+                if !cavern.sample_l0_voxel_i128(wx, wy, wz).natural.is_inside() {
+                    found_deep_air = true;
+                    break 'cavern_search;
+                }
+            }
+        }
+    }
+    assert!(found_deep_air, "CavernLabyrinth 深地下必须存在真实大空腔");
+    let deep_node = LodCoord::l0(ChunkCoord::new(0, -6, 0));
+    assert_eq!(
+        cavern.classify_macro_lod_node_with_band(deep_node, 0.0),
+        RegionClass::AlwaysSolid
+    );
+    assert_eq!(
+        cavern.classify_lod_node(deep_node),
+        RegionClass::MaybeSurface
+    );
+
+    // 5. CanopyPillars：真实存在地面实心 -> 中层开放空气 -> 上层冠层实心的垂直 3D 镂空结构。
+    let canopy = TerrainGenerator::new(TerrainConfig::with_preset(
+        0x5645_5244_414E_5431,
+        TerrainPreset::CanopyPillars,
+    ));
+    let mut found_canopy_overhang = false;
+    'canopy_search: for wz in (-160..=160_i128).step_by(8) {
+        for wx in (-160..=160_i128).step_by(8) {
+            let ground = canopy.sample_l0_voxel_i128(wx, -8, wz).natural.is_inside();
+            let mid_air = !canopy.sample_l0_voxel_i128(wx, 100, wz).natural.is_inside();
+            let upper_solid = (180..=248_i128)
+                .step_by(6)
+                .any(|wy| canopy.sample_l0_voxel_i128(wx, wy, wz).natural.is_inside());
+            if ground && mid_air && upper_solid {
+                found_canopy_overhang = true;
+                break 'canopy_search;
+            }
+        }
+    }
+    assert!(
+        found_canopy_overhang,
+        "CanopyPillars 必须存在地面 -> 开放空隙 -> 悬空冠层的真 3D 镂空结构"
+    );
 }

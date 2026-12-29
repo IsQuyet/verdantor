@@ -637,3 +637,66 @@ fn noise3(seed: u64, domain: u64, shift: u8, wx: i128, wy: i128, wz: i128) -> f3
 
     (y0 + fz * (y1 - y0)) * 0.85
 }
+
+/// 带显式相位偏移的 2D 五次平滑梯度噪声（严格满足 `|n| <= 0.75` 且每轴 Lipschitz `<= 3.8 / cell`）。
+#[inline]
+pub(super) fn noise2_shifted(
+    seed: u64,
+    domain: u64,
+    shift: u8,
+    offset_x: i128,
+    offset_z: i128,
+    wx: i128,
+    wz: i128,
+) -> f32 {
+    let sx = wx + offset_x;
+    let sz = wz + offset_z;
+    let cell = 1_i128 << shift;
+    let mask = cell - 1;
+    let inv = 1.0_f32 / cell as f32;
+
+    let ix = (sx >> shift) as i64;
+    let iz = (sz >> shift) as i64;
+    let ix1 = ix.wrapping_add(1);
+    let iz1 = iz.wrapping_add(1);
+
+    let tx = ((sx & mask) as f32 + 0.5) * inv;
+    let tz = ((sz & mask) as f32 + 0.5) * inv;
+    let fx = fade(tx);
+    let fz = fade(tz);
+
+    let g00 = grad2(seed, domain, ix, iz);
+    let g10 = grad2(seed, domain, ix1, iz);
+    let g01 = grad2(seed, domain, ix, iz1);
+    let g11 = grad2(seed, domain, ix1, iz1);
+
+    let d00 = g00[0] * tx + g00[1] * tz;
+    let d10 = g10[0] * (tx - 1.0) + g10[1] * tz;
+    let d01 = g01[0] * tx + g01[1] * (tz - 1.0);
+    let d11 = g11[0] * (tx - 1.0) + g11[1] * (tz - 1.0);
+
+    let nx0 = d00 + fx * (d10 - d00);
+    let nx1 = d01 + fx * (d11 - d01);
+    nx0 + fz * (nx1 - nx0)
+}
+
+/// 带显式三维素数相位偏移的 3D 五次平滑梯度噪声（避免多通道零相位晶格角点气泡；`|n| <= 0.90`，每轴 Lipschitz `<= 4.2 / cell`）。
+#[inline]
+pub(super) fn noise3_shifted(
+    seed: u64,
+    domain: u64,
+    shift: u8,
+    offset: [i128; 3],
+    wx: i128,
+    wy: i128,
+    wz: i128,
+) -> f32 {
+    noise3(
+        seed,
+        domain,
+        shift,
+        wx + offset[0],
+        wy + offset[1],
+        wz + offset[2],
+    )
+}

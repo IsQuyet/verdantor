@@ -1,8 +1,12 @@
 use voxel::{CHUNK_EDGE, ChunkCoord, LodCoord, RegionClass, VOXEL_SIZE_METERS, VoxelSample};
 
 use super::{
-    ProceduralL0Sampler, TerrainGenerator,
+    ProceduralL0Sampler, TerrainGenerator, TerrainPreset,
     noise::{CAVE_MAX_REL_Y, CAVE_MIN_REL_Y, HEIGHT_OCTAVES},
+    presets::{
+        classify_preset_3d_local, preset_3d_bounds, preset_3d_coarse_uniform_y_range,
+        try_classify_preset_3d_analytic,
+    },
     water_sample,
 };
 
@@ -52,6 +56,31 @@ impl TerrainGenerator {
         include_detail: bool,
         band_voxels: f32,
     ) -> (f32, f32) {
+        if self.config.preset != TerrainPreset::ClassicHills {
+            let bounds = preset_3d_bounds(self.config.preset, self.config.caves);
+            let band_pad = if include_detail {
+                0.0
+            } else {
+                f64::from(band_voxels.max(0.0).ceil()) * 4.0 + 16.0
+            };
+            let min_v = if include_detail {
+                bounds.full_min_y as f64
+            } else {
+                bounds.macro_min_y as f64 - band_pad
+            };
+            let max_v = if include_detail {
+                bounds.full_max_y as f64
+            } else {
+                bounds.macro_max_y as f64
+            };
+            let voxel_m = f64::from(VOXEL_SIZE_METERS);
+            let min_m = round_f64_down_to_f32(min_v * voxel_m);
+            let mut max_m = round_f64_up_to_f32(max_v * voxel_m);
+            if min_m.is_finite() && max_m.is_finite() && max_m <= min_m {
+                max_m = min_m.next_up();
+            }
+            return (min_m, max_m);
+        }
         let base = self.config.base_height as f64;
         let sea = self.config.sea_level as f64;
         let max_relief = f64::from(self.max_relief);
@@ -297,11 +326,23 @@ impl TerrainGenerator {
             sea_i,
             in_cave_band,
             burial_threshold,
+            include_detail,
+            band_voxels,
         }
     }
 
     #[inline]
     fn try_classify_analytic(&self, params: &RegionBoxParams) -> Option<RegionClass> {
+        if self.config.preset != TerrainPreset::ClassicHills {
+            return try_classify_preset_3d_analytic(
+                self.config.preset,
+                self.config.caves,
+                params.halo_min_y,
+                params.halo_max_y,
+                params.include_detail,
+                params.band_voxels,
+            );
+        }
         // 1. O(1) 全局高空纯空天或纯深水早退（相对 base_height 整数差值，避免大绝对高度 f32 舍入失精）。
         if params.rel_min_y >= self.max_relief + 2.5 * self.max_normalizer {
             if params.halo_min_y >= params.sea_i {
@@ -325,6 +366,27 @@ impl TerrainGenerator {
     }
 
     fn classify_local(&self, params: &RegionBoxParams) -> RegionClass {
+        if self.config.preset != TerrainPreset::ClassicHills {
+            let box_min = [
+                params.ox - params.halo_neg,
+                params.halo_min_y,
+                params.oz - params.halo_neg,
+            ];
+            let box_max_incl = [
+                params.ox + params.span_x + params.halo_pos,
+                (params.halo_max_y - 1).max(params.halo_min_y),
+                params.oz + params.span_z + params.halo_pos,
+            ];
+            return classify_preset_3d_local(
+                self.config.preset,
+                self.config.seed,
+                self.config.caves,
+                box_min,
+                box_max_incl,
+                params.include_detail,
+                params.band_voxels,
+            );
+        }
         // 局部 5×5 宏观倍频 + 高频解析幅值包络，计算保守局部地表高度边界。
         let (local_min_rel_h, local_max_rel_h) = self.local_height_bounds(
             params.ox - params.halo_neg,
@@ -442,7 +504,7 @@ impl TerrainGenerator {
             return [0; 4];
         }
         let edge = i128::from(CHUNK_EDGE);
-        let (_, max_bound_m) = self.non_uniform_y_bounds_m();
+        let (min_bound_m, max_bound_m) = self.non_uniform_y_bounds_m();
         let eff_hi = if max_bound_m.is_finite() {
             let max_solid_v =
                 (f64::from(max_bound_m) / f64::from(VOXEL_SIZE_METERS)).ceil() as i128;
@@ -457,7 +519,20 @@ impl TerrainGenerator {
             };
             hi
         };
-        if cy_lo > eff_hi {
+        let scan_lo = if self.config.preset != TerrainPreset::ClassicHills
+            && !preset_3d_bounds(self.config.preset, self.config.caves).below_min_is_solid
+            && min_bound_m.is_finite()
+        {
+            let min_solid_v =
+                (f64::from(min_bound_m) / f64::from(VOXEL_SIZE_METERS)).floor() as i128;
+            let proc_bot_cy = (min_solid_v.div_euclid(edge) - 1)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                as i64;
+            cy_lo.max(proc_bot_cy)
+        } else {
+            cy_lo
+        };
+        if scan_lo > eff_hi {
             return [0; 4];
         }
 
@@ -467,7 +542,7 @@ impl TerrainGenerator {
             let mut v: Vec<i64> = dirty_ys
                 .iter()
                 .copied()
-                .filter(|&cy| cy >= cy_lo && cy <= eff_hi)
+                .filter(|&cy| cy >= scan_lo && cy <= eff_hi)
                 .collect();
             v.sort_unstable();
             v.dedup();
@@ -477,12 +552,12 @@ impl TerrainGenerator {
         let ox = i128::from(cx) * edge;
         let oz = i128::from(cz) * edge;
 
-        // 1. 通用 3D 区间分类：先自底向上扫描未脏区块，同列仅计算一次 5×5 局部高度包络；
-        //    遇到任意 AlwaysSolid 立即 O(1) 返回 remaining_beam，跳过 AlwaysAir / AlwaysWater。
+        // 1. 通用 3D 区间分类：先自底向上扫描未脏区块；ClassicHills 同列仅计算一次 5×5 局部高度包络，
+        //    真 3D 预设走通用 3D Lipschitz 局部分类；遇 AlwaysSolid 立即 O(1) 返回 remaining_beam。
         let mut dirty_idx = 0_usize;
         let mut maybe_cys = Vec::new();
         let mut local_bounds: Option<(f32, f32)> = None;
-        for cy in cy_lo..=eff_hi {
+        for cy in scan_lo..=eff_hi {
             if dirty_sorted.get(dirty_idx) == Some(&cy) {
                 dirty_idx += 1;
                 continue;
@@ -497,10 +572,12 @@ impl TerrainGenerator {
             );
             let class = if let Some(c) = self.try_classify_analytic(&params) {
                 c
-            } else {
+            } else if self.config.preset == TerrainPreset::ClassicHills {
                 let (min_h, max_h) = *local_bounds
                     .get_or_insert_with(|| self.local_height_bounds(ox, oz, edge, edge));
                 self.classify_local_with_bounds(&params, min_h, max_h)
+            } else {
+                self.classify_local(&params)
             };
             match class {
                 RegionClass::AlwaysSolid => return remaining_beam,
@@ -561,6 +638,15 @@ impl TerrainGenerator {
         if min_y > max_incl_y {
             return None;
         }
+        if self.config.preset != TerrainPreset::ClassicHills {
+            return preset_3d_coarse_uniform_y_range(
+                self.config.preset,
+                self.config.caves,
+                self.rock_sample(),
+                min_y,
+                max_incl_y,
+            );
+        }
         let rel_min_y = (i128::from(min_y) - i128::from(self.config.base_height)) as f32 + 0.5;
         let rel_max_y = (i128::from(max_incl_y) - i128::from(self.config.base_height)) as f32 + 0.5;
 
@@ -601,6 +687,8 @@ struct RegionBoxParams {
     sea_i: i128,
     in_cave_band: bool,
     burial_threshold: f32,
+    include_detail: bool,
+    band_voxels: f32,
 }
 
 #[inline]

@@ -527,6 +527,7 @@ fn cross_chunk_boundary_edit_refreshes_both_sides_same_frame_without_half_seam()
         sea_level: 0,
         relief: 0.0,
         caves: false,
+        ..TerrainConfig::default()
     });
     let mut vworld = VoxelWorld::new(generator, content.emissive_rules());
     let mut streamer = VisualStreamer::new(

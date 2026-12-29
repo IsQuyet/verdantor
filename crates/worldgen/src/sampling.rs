@@ -4,11 +4,15 @@ use voxel::{
 };
 
 use super::{
-    COARSE_EDGE, COARSE_STEP, FIELD_EDGE, FIELD_EDGE2, LazyVolumeEval, TerrainGenerator, WATER_ID,
-    WorldgenScratch, classify_material, encode_distance_f32,
+    COARSE_EDGE, COARSE_STEP, FIELD_EDGE, FIELD_EDGE2, LazyVolumeEval, TerrainGenerator,
+    TerrainPreset, WATER_ID, WorldgenScratch, classify_material, encode_distance_f32,
     noise::{
         CAVE_MAX_REL_Y, CAVE_MIN_REL_Y, eval_cave_raw, eval_cave_raw_above_neg2,
         sample_coarse_trilinear, sample_l0_cave_grid,
+    },
+    presets::{
+        classify_preset_3d_local, sample_preset_3d_natural, sample_preset_3d_voxel,
+        try_classify_preset_3d_analytic,
     },
     water_sample,
 };
@@ -232,6 +236,17 @@ impl<'a> ProceduralL0Sampler<'a> {
 
     #[inline]
     pub fn sample_natural(&mut self, wx: i128, wy: i128, wz: i128) -> NaturalSample {
+        if self.generator.config.preset != TerrainPreset::ClassicHills {
+            return sample_preset_3d_natural(
+                self.generator.config.preset,
+                self.generator.config.seed,
+                self.generator.config.caves,
+                &self.generator.nz,
+                [wx, wy, wz],
+                self.lazy_volume,
+            )
+            .0;
+        }
         let base_i = i128::from(self.generator.config.base_height);
         let rel_y = (wy - base_i) as f32 + 0.5;
         if rel_y >= self.generator.max_relief + 2.5 * self.generator.max_normalizer {
@@ -453,6 +468,14 @@ impl TerrainGenerator {
             [ox_i128, oy_i128, oz_i128],
             [ox_i128 + span_m1, oy_i128 + span_m1, oz_i128 + span_m1],
         );
+
+        if self.config.preset != TerrainPreset::ClassicHills {
+            return self.generate_preset_3d_chunk(
+                [ox_i128, oy_i128, oz_i128],
+                [ox_i128 + span_m1, oy_i128 + span_m1, oz_i128 + span_m1],
+                eff_lazy,
+            );
+        }
 
         if eff_lazy.is_none()
             && let Some(uniform) = self.coarse_uniform_chunk(oy)
@@ -712,6 +735,17 @@ impl TerrainGenerator {
                 halo_oz + max_span_off,
             ],
         );
+
+        if self.config.preset != TerrainPreset::ClassicHills {
+            return self.fill_preset_3d_lod_halo(
+                [halo_ox, halo_oy, halo_oz],
+                step,
+                eff_lazy,
+                densities,
+                materials,
+                fill_uniform,
+            );
+        }
 
         let base_i = i128::from(self.config.base_height);
         let sea_i = i128::from(self.config.sea_level);
@@ -1193,6 +1227,16 @@ impl TerrainGenerator {
     #[inline]
     #[must_use]
     pub fn sample_l0_voxel_i128(&self, wx: i128, wy: i128, wz: i128) -> VoxelSample {
+        if self.config.preset != TerrainPreset::ClassicHills {
+            return sample_preset_3d_voxel(
+                self.config.preset,
+                self.config.seed,
+                self.config.caves,
+                &self.nz,
+                [wx, wy, wz],
+                None,
+            );
+        }
         let base_i = i128::from(self.config.base_height);
         let sea_i = i128::from(self.config.sea_level);
         let rel_y = (wy - base_i) as f32 + 0.5;
@@ -1231,5 +1275,157 @@ impl TerrainGenerator {
             liquid,
             ..VoxelSample::AIR
         }
+    }
+
+    fn generate_preset_3d_chunk(
+        &self,
+        box_min: [i128; 3],
+        box_max_incl: [i128; 3],
+        eff_lazy: Option<LazyVolumeEval>,
+    ) -> ChunkData {
+        let preset = self.config.preset;
+        let seed = self.config.seed;
+        let caves = self.config.caves;
+        let include_detail = eff_lazy.is_none_or(|l| l.active_box_voxels.is_some());
+        let band_voxels = eff_lazy.map_or(0.0, |l| l.surface_band_voxels);
+
+        let class = try_classify_preset_3d_analytic(
+            preset,
+            caves,
+            box_min[1],
+            box_max_incl[1] + 1,
+            include_detail,
+            band_voxels,
+        )
+        .unwrap_or_else(|| {
+            classify_preset_3d_local(
+                preset,
+                seed,
+                caves,
+                box_min,
+                box_max_incl,
+                include_detail,
+                band_voxels,
+            )
+        });
+        if let Some(uniform) = self.uniform_sample_for_class(class) {
+            return ChunkData::uniform(uniform);
+        }
+
+        let nz = self.nz;
+        ChunkData::from_fn(|index| {
+            let [lx, ly, lz] = index.coords();
+            sample_preset_3d_voxel(
+                preset,
+                seed,
+                caves,
+                &nz,
+                [
+                    box_min[0] + i128::from(lx),
+                    box_min[1] + i128::from(ly),
+                    box_min[2] + i128::from(lz),
+                ],
+                eff_lazy,
+            )
+        })
+    }
+
+    fn fill_preset_3d_lod_halo(
+        &self,
+        halo_origin: [i128; 3],
+        step: i128,
+        eff_lazy: Option<LazyVolumeEval>,
+        densities: &mut [u8],
+        materials: &mut [NaturalId],
+        fill_uniform: bool,
+    ) -> (LodHaloFill, Option<CaveGridMeta>) {
+        let vol = FIELD_EDGE2 * FIELD_EDGE;
+        let preset = self.config.preset;
+        let seed = self.config.seed;
+        let caves = self.config.caves;
+        let max_off = (FIELD_EDGE as i128 - 1) * step;
+        let box_max_incl = [
+            halo_origin[0] + max_off,
+            halo_origin[1] + max_off,
+            halo_origin[2] + max_off,
+        ];
+        let include_detail = eff_lazy.is_none_or(|l| l.active_box_voxels.is_some());
+        let band_voxels = eff_lazy.map_or(0.0, |l| l.surface_band_voxels);
+
+        let class = try_classify_preset_3d_analytic(
+            preset,
+            caves,
+            halo_origin[1],
+            box_max_incl[1] + 1,
+            include_detail,
+            band_voxels,
+        )
+        .unwrap_or_else(|| {
+            classify_preset_3d_local(
+                preset,
+                seed,
+                caves,
+                halo_origin,
+                box_max_incl,
+                include_detail,
+                band_voxels,
+            )
+        });
+        match class {
+            voxel::RegionClass::AlwaysAir | voxel::RegionClass::AlwaysWater => {
+                if fill_uniform {
+                    densities[..vol].fill(u8::MAX);
+                    materials[..vol].fill(NaturalId(0));
+                }
+                return (LodHaloFill::EmptyNoBuffers, None);
+            }
+            voxel::RegionClass::AlwaysSolid => {
+                if fill_uniform {
+                    densities[..vol].fill(0);
+                    materials[..vol].fill(self.palette.rock);
+                }
+                return (LodHaloFill::EmptyNoBuffers, None);
+            }
+            voxel::RegionClass::MaybeSurface => {}
+        }
+
+        let mut and_acc = u8::MAX;
+        let mut or_acc = 0_u8;
+        for fz in 0..FIELD_EDGE {
+            let wz = halo_origin[2] + fz as i128 * step;
+            let z_off = fz * FIELD_EDGE2;
+            for fy in 0..FIELD_EDGE {
+                let wy = halo_origin[1] + fy as i128 * step;
+                let yz_off = z_off + fy * FIELD_EDGE;
+                for fx in 0..FIELD_EDGE {
+                    let wx = halo_origin[0] + fx as i128 * step;
+                    let (nat, _) = sample_preset_3d_natural(
+                        preset,
+                        seed,
+                        caves,
+                        &self.nz,
+                        [wx, wy, wz],
+                        eff_lazy,
+                    );
+                    let idx = yz_off + fx;
+                    let d = nat.density();
+                    densities[idx] = d;
+                    materials[idx] = if nat.is_inside() {
+                        nat.material()
+                    } else {
+                        NaturalId(0)
+                    };
+                    and_acc &= d;
+                    or_acc |= d;
+                }
+            }
+        }
+
+        let has_inside = (and_acc & 0x80) == 0;
+        let has_outside = (or_acc & 0x80) != 0;
+        if !(has_inside && has_outside) {
+            return (LodHaloFill::EmptyWithBuffers(!has_inside), None);
+        }
+        (LodHaloFill::HasSurface, None)
     }
 }

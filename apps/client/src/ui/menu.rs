@@ -2046,6 +2046,7 @@ mod tests {
                 relief: 0.0,
                 caves: false,
                 sea_level: -64,
+                ..TerrainConfig::default()
             },
             reg,
         )

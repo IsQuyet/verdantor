@@ -77,6 +77,7 @@ fn cross_chunk_slab_preview_and_transaction_keep_strict_one_to_one_cost() {
         relief: 0.0,
         sea_level: -64,
         caves: false,
+        ..TerrainConfig::default()
     });
     let mut world = VoxelWorld::new(generator, reg.emissive_rules());
     let brick = reg.block_id_by_name("core:brick").unwrap();

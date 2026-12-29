@@ -668,6 +668,7 @@ mod tests {
             relief: 0.0,
             sea_level: 0,
             caves: false,
+            ..TerrainConfig::default()
         });
         let mut world = VoxelWorld::new(generator, content.emissive_rules());
         let mut streamer = VisualStreamer::new(

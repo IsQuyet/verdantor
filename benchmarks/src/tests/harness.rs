@@ -233,6 +233,7 @@ fn build_test_flat_world(seed: u64) -> (BenchWorldRuntime, ActiveVoxelWorld, Vis
             relief: 0.0,
             caves: false,
             sea_level: -64,
+            ..TerrainConfig::default()
         },
         &content,
     )

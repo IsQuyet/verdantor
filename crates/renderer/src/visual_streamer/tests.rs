@@ -15,6 +15,7 @@ fn setup_flat_world() -> (TerrainGenerator, Arc<ContentRegistry>, VoxelWorld) {
         sea_level: 0,
         relief: 0.0,
         caves: false,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let world = VoxelWorld::new(generator, content.emissive_rules());
@@ -1074,6 +1075,7 @@ fn coarse_mesh_dirty_overlay_preserves_transition_slabs_and_blocks() {
         sea_level: 0,
         relief: 24.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let brick = core_brick(&content);
@@ -1293,6 +1295,7 @@ fn distant_deep_caves_stay_unevaluated_and_switch_to_full_volume_on_approach() {
         sea_level: 0,
         relief: 20.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let world = VoxelWorld::new(generator, content.emissive_rules());
@@ -1407,6 +1410,7 @@ fn active_shell_to_full_volume_and_surface_band_neighbor_remesh_seamlessly() {
         sea_level: 0,
         relief: 20.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let world = VoxelWorld::new(generator, content.emissive_rules());
@@ -1599,6 +1603,7 @@ fn distant_dirty_edit_uses_surface_band_baseline_and_overlays_real_edits() {
         sea_level: 0,
         relief: 20.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let brick = core_brick(&content);
@@ -1715,6 +1720,7 @@ fn lazy_volume_six_faces_and_vertical_transition_are_watertight() {
         sea_level: 0,
         relief: 20.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let mut gen_scratch = WorldgenScratch::default();
     let mut surf_scratch = SurfaceScratch::default();
@@ -1935,6 +1941,7 @@ fn underground_outside_surface_band_skips_far_and_materializes_inside_active_box
         sea_level: -10,
         relief: 0.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let world = VoxelWorld::new(generator, content.emissive_rules());
@@ -2064,6 +2071,7 @@ fn active_box_boundary_pacing_converges_with_zero_supply_leaks() {
         sea_level: 0,
         relief: 20.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let world = VoxelWorld::new(generator, content.emissive_rules());
@@ -2154,6 +2162,7 @@ fn sub_16m_cross_chunk_step_and_distant_boundary_edit_neighbor_preserved() {
         sea_level: 0,
         relief: 20.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let mut world = VoxelWorld::new(generator, content.emissive_rules());
@@ -2334,6 +2343,7 @@ fn high_altitude_4000m_and_deep_mine_neg1000m_cold_l1_overlay_regression() {
         sea_level: 0,
         relief: 20.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let brick = core_brick(&content);
@@ -2430,6 +2440,7 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
         sea_level: 0,
         relief: 0.0,
         caves: true,
+        ..TerrainConfig::default()
     });
     let content = ContentRegistry::builtin_core_arc();
     let world = VoxelWorld::new(generator, content.emissive_rules());
@@ -2517,6 +2528,7 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
         sea_level: 0,
         relief: 0.0,
         caves: false,
+        ..TerrainConfig::default()
     });
     let content_b = ContentRegistry::builtin_core_arc();
     let mut world = VoxelWorld::new(generator_b, content_b.emissive_rules());
@@ -2589,4 +2601,87 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
     assert!(!streamer.residency.has_supply_ref(n1));
 
     streamer.shutdown();
+}
+
+#[test]
+fn all_3d_presets_generate_valid_l0_to_l2_meshes_via_streamer() {
+    use worldgen::TerrainPreset;
+
+    let presets = [
+        TerrainPreset::AlpineCanyons,
+        TerrainPreset::SkyIslands,
+        TerrainPreset::CavernLabyrinth,
+        TerrainPreset::CanopyPillars,
+    ];
+    for preset in presets {
+        let generator =
+            TerrainGenerator::new(TerrainConfig::with_preset(0x5645_5244_414E_5431, preset));
+        let content = ContentRegistry::builtin_core_arc();
+        let world = VoxelWorld::new(generator, content.emissive_rules());
+        let mut streamer = VisualStreamer::new(
+            generator,
+            content,
+            VisualStreamerConfig {
+                max_lod: 2,
+                unload_hysteresis: 0,
+                ..Default::default()
+            },
+        );
+        let view = LodViewParams {
+            camera_pos: [8.0, 24.0, 8.0],
+            fov_y_rad: crate::lod_tree::DEFAULT_FOV_Y_RAD,
+            viewport_height_px: 240.0,
+            max_lod: 2,
+            quality: LodQuality::Low,
+            root_radius: 1,
+        };
+        streamer.update_view(&world, view);
+        let mut events = Vec::new();
+        streamer.wait_until_idle(&world, &mut events);
+        assert!(streamer.is_idle(), "{preset:?} 必须收敛至 idle");
+
+        let mut non_empty_meshes = 0_usize;
+        for ev in &events {
+            let mut check_mesh = |mesh: &crate::mesh_pack::PackedTerrainMesh| {
+                if mesh.vertex_count > 0 {
+                    non_empty_meshes += 1;
+                }
+                assert!(
+                    mesh.aabb.center.is_finite() && mesh.aabb.half_extents.is_finite(),
+                    "{preset:?} AABB 包含非有限值"
+                );
+                assert_eq!(mesh.index_count % 3, 0);
+                let vcount = mesh.vertex_count;
+                if mesh.index_is_u32 {
+                    for idx_b in mesh.index_bytes[..(mesh.index_count as usize * 4)].chunks_exact(4)
+                    {
+                        let i = u32::from_le_bytes([idx_b[0], idx_b[1], idx_b[2], idx_b[3]]);
+                        assert!(i < vcount, "{preset:?} u32 索引越界 {i} >= {vcount}");
+                    }
+                } else {
+                    for idx_b in mesh.index_bytes[..(mesh.index_count as usize * 2)].chunks_exact(2)
+                    {
+                        let i = u32::from(u16::from_le_bytes([idx_b[0], idx_b[1]]));
+                        assert!(i < vcount, "{preset:?} u16 索引越界 {i} >= {vcount}");
+                    }
+                }
+            };
+            match ev {
+                VisualEvent::MeshReady { mesh: Some(m), .. } => check_mesh(m),
+                VisualEvent::MeshSwap(batch) => {
+                    for (_, m) in &batch.install {
+                        if let Some(m) = m {
+                            check_mesh(m);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            non_empty_meshes > 0,
+            "{preset:?} 在 L0..L2 流式视图下必须产出有效非空网格"
+        );
+        streamer.shutdown();
+    }
 }
