@@ -317,6 +317,7 @@ pub struct ExtractedTerrainMeshes {
     pub(super) collect_inventory: bool,
     edit_seq: u64,
     pub frame_seq: u64,
+    pub sync_frame_seq: u64,
     pub world_epoch: u64,
     pub extract_enter_ns: u64,
 }
@@ -510,6 +511,7 @@ pub(super) fn extract_terrain_meshes(
     extracted.frame_seq = main_timer
         .as_deref()
         .map_or(0, MainCpuFrameTimer::current_seq);
+    extracted.sync_frame_seq = sync.as_deref().map_or(0, WorldSyncState::frame_seq);
     extracted.world_epoch = sync.as_deref().map_or(0, WorldSyncState::world_epoch);
 }
 

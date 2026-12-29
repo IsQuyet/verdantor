@@ -5,7 +5,7 @@ mod swaps;
 mod view_stream;
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -191,6 +191,11 @@ pub struct WorldSyncState {
     frame_profile_accum: SyncFrameProfileAccum,
     last_frame_profile: SyncFrameProfile,
     world_epoch: u64,
+    frame_seq: u64,
+    last_hiz_feedback_seq: u64,
+    hiz_suppressed_coarse: HashSet<LodCoord>,
+    hiz_suppressed_dirty: bool,
+    hiz_view_wakeup: bool,
 }
 
 impl WorldSyncState {
@@ -233,6 +238,11 @@ impl WorldSyncState {
             frame_profile_accum: SyncFrameProfileAccum::default(),
             last_frame_profile: SyncFrameProfile::default(),
             world_epoch: 0,
+            frame_seq: 0,
+            last_hiz_feedback_seq: 0,
+            hiz_suppressed_coarse: HashSet::new(),
+            hiz_suppressed_dirty: false,
+            hiz_view_wakeup: false,
         }
     }
 
@@ -280,10 +290,35 @@ impl WorldSyncState {
         self.world_epoch
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn frame_seq(&self) -> u64 {
+        self.frame_seq
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_hiz_suppressed(&self, coord: LodCoord) -> bool {
+        self.hiz_suppressed_coarse.contains(&coord)
+    }
+
+    #[inline]
+    pub(super) fn clear_hiz_suppression(&mut self, coord: LodCoord) {
+        if coord.level > 0 && self.hiz_suppressed_coarse.remove(&coord) {
+            self.hiz_suppressed_dirty = true;
+        }
+    }
+
     /// 切换活动世界时递增视觉同步代次（与 `clear_all` 独立可用）。
     #[inline]
     pub fn bump_world_epoch(&mut self) {
         self.world_epoch = self.world_epoch.wrapping_add(1);
+        self.last_hiz_feedback_seq = 0;
+        if !self.hiz_suppressed_coarse.is_empty() {
+            self.hiz_suppressed_coarse.clear();
+            self.hiz_suppressed_dirty = true;
+        }
+        self.hiz_view_wakeup = false;
     }
 
     #[inline]
@@ -424,6 +459,7 @@ impl WorldSyncState {
         self.frame_profile_accum = SyncFrameProfileAccum::default();
         self.last_frame_profile = SyncFrameProfile::default();
         self.bump_world_epoch();
+        arena.reset_hiz_visibility_feedback(self.world_epoch);
     }
 }
 

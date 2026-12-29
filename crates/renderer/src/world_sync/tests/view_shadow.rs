@@ -24,7 +24,9 @@ use crate::visual_streamer::{VisualEvent, VisualStreamer, VisualStreamerConfig};
 
 use super::super::view_stream::{INTERACTIVE_MAX_PENDING_INSTALL, streaming_in_flight_limits};
 use super::super::*;
-use super::harness::{SyncHarness, sample_enclosed_packed, sample_packed, sample_packed_arc};
+use super::harness::{
+    SyncHarness, sample_enclosed_packed, sample_geometry, sample_packed, sample_packed_arc,
+};
 
 #[test]
 fn projection_and_lod_settings_bypass_movement_throttle() {
@@ -501,6 +503,8 @@ fn rebase_is_o1_zero_slot_writes_and_preserves_aabb_and_motion_vector_consistenc
             triangles: 0,
             gpu_bytes: alloc_inst.gpu_bytes(),
             casts_shadow: true,
+            installed_frame_seq: 0,
+            hiz_occluded_streak: 0,
         },
     );
     sync.installed.insert(
@@ -516,6 +520,8 @@ fn rebase_is_o1_zero_slot_writes_and_preserves_aabb_and_motion_vector_consistenc
             triangles: 0,
             gpu_bytes: alloc_nb.gpu_bytes(),
             casts_shadow: true,
+            installed_frame_seq: 0,
+            hiz_occluded_streak: 0,
         },
     );
     // 清空初始上传的脏槽位：验证后续 O(1) rebase 产生零槽位改写。
@@ -776,4 +782,152 @@ fn install_ready_meshes_prioritizes_in_frustum_coarse_layers_then_converges() {
     for lod in [out_l3, out_l0, in_l0, in_l1, in_l2, in_l3] {
         assert!(h.sync.is_chunk_installed(lod));
     }
+}
+
+#[test]
+fn hiz_occlusion_feedback_enforces_streak_aba_guard_unload_clear_and_in_place_wakeup() {
+    let content = ContentRegistry::builtin_core_arc();
+    let generator = TerrainGenerator::new(TerrainConfig::default());
+    let vworld = VoxelWorld::new(generator, content.emissive_rules());
+    let mut streamer = VisualStreamer::new(
+        generator,
+        content,
+        VisualStreamerConfig {
+            max_lod: 4,
+            ..VisualStreamerConfig::default()
+        },
+    );
+    let arena = crate::arena::SharedTerrainArena::default();
+    let mut sync = WorldSyncState::new(false);
+
+    // 相机在 [8, 15.5, 8]，coarse = L1(4, 0, 0) (x ∈ [128, 160), d_min = 120m >= 64m)，默认会被细分为 L0。
+    let view = LodViewParams {
+        camera_pos: [8.0, 15.5, 8.0],
+        fov_y_rad: DEFAULT_FOV_Y_RAD,
+        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 4,
+        quality: LodQuality::Medium,
+        root_radius: 4,
+    };
+    let t0 = Instant::now();
+    sync.sync_streamer_view_at(&vworld, &mut streamer, view.focus_chunk(), view, t0);
+    let coarse = LodCoord::new(1, ChunkCoord::new(4, 0, 0));
+    assert!(
+        streamer.is_lod_split_for_test(coarse),
+        "未抑制前远距 L1(4,0,0) 应处于细分状态"
+    );
+
+    let install_coarse = |sync: &mut WorldSyncState, installed_seq: u64| -> (u32, u32, u32) {
+        sync.frame_seq = installed_seq;
+        sync.install_meshes_for_test(&[(coarse, sample_geometry())], &arena);
+        let slot_id = sync.installed[&coarse].slot_id;
+        let word_idx = (slot_id >> 4) as usize;
+        assert_eq!(word_idx, 0);
+        let shift = (slot_id & 15) * 2;
+        (slot_id, 0b01_u32 << shift, 0b11_u32 << shift)
+    };
+    let word_out_of_frustum = 0_u32; // frustum=0, hiz=0
+
+    // 1. Slot ABA 守卫：installed_frame_seq = 10，前 3 帧 (10, 11, 12) 不得累计遮挡计数。
+    let (_slot_id, word_occluded, word_visible) = install_coarse(&mut sync, 10);
+    for seq in 10..=12 {
+        assert!(!sync.apply_hiz_visibility_feedback(0, seq, &[word_occluded]));
+        assert_eq!(sync.installed[&coarse].hiz_occluded_streak, 0);
+        assert!(!sync.is_hiz_suppressed(coarse));
+    }
+
+    // 2. 连续 3 帧遮挡 (13, 14, 15) 尚不足 4 帧阈值，不抑制。
+    for seq in 13..=15 {
+        assert!(!sync.apply_hiz_visibility_feedback(0, seq, &[word_occluded]));
+        assert!(!sync.is_hiz_suppressed(coarse));
+    }
+    assert_eq!(sync.installed[&coarse].hiz_occluded_streak, 3);
+
+    // 转出视锥重置连击计数。
+    assert!(!sync.apply_hiz_visibility_feedback(0, 16, &[word_out_of_frustum]));
+    assert_eq!(sync.installed[&coarse].hiz_occluded_streak, 0);
+    assert!(!sync.is_hiz_suppressed(coarse));
+
+    // 3. 重新连续 4 帧遮挡 (17, 18, 19, 20)：第 4 帧进入 hiz_suppressed_coarse。
+    for seq in 17..=20 {
+        let _ = sync.apply_hiz_visibility_feedback(0, seq, &[word_occluded]);
+    }
+    assert!(sync.is_hiz_suppressed(coarse));
+    // 相机原地静止 (< 1.5m & < 33ms) 即可同步抑制策略到 VisualStreamer 并收拢细分。
+    sync.sync_streamer_view_at(
+        &vworld,
+        &mut streamer,
+        view.focus_chunk(),
+        view,
+        t0 + Duration::from_millis(1),
+    );
+    assert!(streamer.is_hiz_suppressed(coarse));
+    assert!(!streamer.is_lod_split_for_test(coarse));
+
+    // 转出视锥 (21)：重置 streak 但保持已抑制状态。
+    assert!(!sync.apply_hiz_visibility_feedback(0, 21, &[word_out_of_frustum]));
+    assert_eq!(sync.installed[&coarse].hiz_occluded_streak, 0);
+    assert!(sync.is_hiz_suppressed(coarse));
+
+    // 4. 原地转头重新可见 (hiz=1)：立即解除抑制并穿透 1.5m/33ms 节流当帧触发 update_view 恢复细化。
+    assert!(sync.apply_hiz_visibility_feedback(0, 22, &[word_visible]));
+    assert!(!sync.is_hiz_suppressed(coarse));
+    let t_wakeup = t0 + Duration::from_millis(2);
+    sync.sync_streamer_view_at(&vworld, &mut streamer, view.focus_chunk(), view, t_wakeup);
+    assert_eq!(sync.last_view_sync_at, Some(t_wakeup));
+    assert!(!streamer.is_hiz_suppressed(coarse));
+    assert!(
+        streamer.is_lod_split_for_test(coarse),
+        "原地转头恢复可见必须穿透 1.5m/33ms 节流当帧恢复子树细分"
+    );
+
+    // 5. notify_world_edits 对 affected_lods 及祖先清除抑制并同步恢复细化。
+    for seq in 23..=26 {
+        let _ = sync.apply_hiz_visibility_feedback(0, seq, &[word_occluded]);
+    }
+    assert!(sync.is_hiz_suppressed(coarse));
+    sync.sync_streamer_view_at(
+        &vworld,
+        &mut streamer,
+        view.focus_chunk(),
+        view,
+        t0 + Duration::from_millis(3),
+    );
+    assert!(streamer.is_hiz_suppressed(coarse));
+    let edit_report = world::WorldEditReport {
+        modified_voxels: 1,
+        affected_lods: vec![coarse],
+        world_rev: 1,
+        ..Default::default()
+    };
+    let _ = streamer.notify_world_edits(&vworld, &edit_report);
+    assert!(!streamer.is_hiz_suppressed(coarse));
+    assert!(streamer.is_lod_split_for_test(coarse));
+    sync.sync_streamer_view_at(
+        &vworld,
+        &mut streamer,
+        view.focus_chunk(),
+        view,
+        t0 + Duration::from_millis(4),
+    );
+    assert!(!sync.is_hiz_suppressed(coarse));
+
+    // 6. 卸载同步清除抑制；clear_all 同步清空抑制与邮箱旧纪元快照。
+    for seq in 27..=30 {
+        let _ = sync.apply_hiz_visibility_feedback(0, seq, &[word_occluded]);
+    }
+    assert!(sync.is_hiz_suppressed(coarse));
+    sync.apply_stream_event(VisualEvent::MeshUnloaded(coarse), Some(&arena), None);
+    assert!(!sync.is_hiz_suppressed(coarse));
+
+    let (_slot2, word_occluded2, _) = install_coarse(&mut sync, 31);
+    for seq in 34..=37 {
+        let _ = sync.apply_hiz_visibility_feedback(0, seq, &[word_occluded2]);
+    }
+    assert!(sync.is_hiz_suppressed(coarse));
+    arena.publish_hiz_visibility_feedback(0, 38, vec![word_occluded2]);
+    sync.clear_all(&arena);
+    assert!(!sync.is_hiz_suppressed(coarse));
+    assert_eq!(sync.world_epoch(), 1);
+    assert!(arena.take_hiz_visibility_feedback(1, 0).is_none());
 }

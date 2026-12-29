@@ -43,7 +43,7 @@ impl WorldSyncState {
     ) {
         if let PendingInstallItem::Restored(chunk) = item {
             self.pending_restored_count -= 1;
-            self.free_retired_chunk(arena, chunk);
+            self.free_retired_chunk(arena, *chunk);
         }
     }
 
@@ -62,6 +62,7 @@ impl WorldSyncState {
         coord: LodCoord,
         arena: Option<&SharedTerrainArena>,
     ) {
+        self.clear_hiz_suppression(coord);
         if let Some(prev) = self.installed.remove(&coord) {
             self.subtract_installed_stats(coord, &prev);
             self.free_retired_chunk(arena, prev);
@@ -296,7 +297,9 @@ impl WorldSyncState {
             PendingInstallItem::Fresh(packed) => {
                 self.install_single_mesh(arena, coord, packed);
             }
-            PendingInstallItem::Restored(mut chunk) => {
+            PendingInstallItem::Restored(chunk) => {
+                let mut chunk = *chunk;
+                self.clear_hiz_suppression(coord);
                 if let Some(prev) = self.installed.remove(&coord) {
                     self.retire_installed_immediately(arena, coord, prev);
                 }
@@ -310,6 +313,8 @@ impl WorldSyncState {
                     chunk.slot_gpu.flags &= !TerrainSlotGpu::FLAG_CASTS_SHADOW;
                 }
                 chunk.casts_shadow = casts_shadow;
+                chunk.installed_frame_seq = self.frame_seq;
+                chunk.hiz_occluded_streak = 0;
                 arena.with_bridge(|b| b.update_slot(chunk.slot_id, chunk.slot_gpu));
                 self.add_installed_chunk_stats(level, &chunk);
                 self.chunks_installed_total += 1;
@@ -331,6 +336,7 @@ impl WorldSyncState {
         coord: LodCoord,
         packed: Arc<PackedTerrainMesh>,
     ) {
+        self.clear_hiz_suppression(coord);
         if let Some(prev) = self.installed.remove(&coord) {
             self.retire_installed_immediately(arena, coord, prev);
         }
@@ -387,6 +393,8 @@ impl WorldSyncState {
                 triangles: packed.stats.triangle_count,
                 gpu_bytes,
                 casts_shadow,
+                installed_frame_seq: self.frame_seq,
+                hiz_occluded_streak: 0,
             },
         );
     }
@@ -459,6 +467,7 @@ impl WorldSyncState {
     }
 
     pub(super) fn retire_live_immediately(&mut self, arena: &SharedTerrainArena, coord: LodCoord) {
+        self.clear_hiz_suppression(coord);
         if let Some(prev) = self.installed.remove(&coord) {
             self.retire_installed_immediately(arena, coord, prev);
         }

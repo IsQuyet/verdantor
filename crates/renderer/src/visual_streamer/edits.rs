@@ -303,14 +303,19 @@ impl VisualStreamer {
         for &lod in &report.affected_lods {
             self.scheduling
                 .invalidate_coarse_error_scale_and_ancestors(lod);
+            self.scheduling.clear_hiz_suppressed_and_ancestors(lod);
         }
         for &coord in &report.dirty_chunks {
+            let lod = LodCoord::l0(coord);
             self.scheduling
-                .invalidate_coarse_error_scale_and_ancestors(LodCoord::l0(coord));
+                .invalidate_coarse_error_scale_and_ancestors(lod);
+            self.scheduling.clear_hiz_suppressed_and_ancestors(lod);
         }
         for (coord, _) in &report.modified_chunks {
+            let lod = LodCoord::l0(*coord);
             self.scheduling
-                .invalidate_coarse_error_scale_and_ancestors(LodCoord::l0(*coord));
+                .invalidate_coarse_error_scale_and_ancestors(lod);
+            self.scheduling.clear_hiz_suppressed_and_ancestors(lod);
         }
     }
 
@@ -325,6 +330,7 @@ impl VisualStreamer {
             .max(self.delivery.highest_delivered_lod());
         let coverage_changed = self.edit_may_change_lod_cut(world, view, report);
         self.invalidate_coarse_error_scales_for_report(report);
+        let hiz_unsuppressed = self.scheduling.take_hiz_policy_dirty();
 
         let mut impacted_lods = Vec::new();
         for &lod in &report.affected_lods {
@@ -340,7 +346,7 @@ impl VisualStreamer {
         if !self.delivery.stale_ancestor_counts_is_empty() && !impacted_lods.is_empty() {
             self.delivery.mark_coarsening_priorities_dirty();
         }
-        if coverage_changed {
+        if coverage_changed || hiz_unsuppressed {
             self.reconcile_view_inner(world, view, true, false);
         }
 

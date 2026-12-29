@@ -58,6 +58,7 @@ struct Candidates {
 }
 @group(0) @binding(6) var<storage, read_write> candidates: Candidates;
 @group(0) @binding(7) var hiz: texture_2d<f32>;
+@group(0) @binding(8) var<storage, read_write> visibility: array<atomic<u32>>;
 
 fn sub_i64_to_f32(a_lo: u32, a_hi: i32, b_lo: u32, b_hi: i32) -> f32 {
     let diff_lo = a_lo - b_lo;
@@ -167,22 +168,44 @@ fn occluded(slot: TerrainSlot, shift: vec3<f32>) -> bool {
     return nearest < farthest;
 }
 
+fn mark_visibility(slot_id: u32, frustum_vis: bool, hiz_vis: bool) {
+    let shift = (slot_id & 15u) * 2u;
+    var bits = 0u;
+    if frustum_vis {
+        bits |= 1u << shift;
+    }
+    if hiz_vis {
+        bits |= 2u << shift;
+    }
+    if bits != 0u {
+        atomicOr(&visibility[slot_id >> 4u], bits);
+    }
+}
+
 @compute @workgroup_size(64)
 fn occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if (view.flags & RETEST) != 0u {
         if id.x >= atomicLoad(&candidates.count) { return; }
         let index = candidates.ids[id.x];
         let slot = terrain_slots[index];
-        emit(index, slot, !occluded(slot, vec3(0.0)));
+        let pass_retest = !occluded(slot, vec3(0.0));
+        if pass_retest {
+            mark_visibility(index, false, true);
+        }
+        emit(index, slot, pass_retest);
         return;
     }
     if id.x >= view.slot_limit { return; }
     let slot = terrain_slots[id.x];
     if (slot.flags & FLAG_ACTIVE) == 0u || slot.index_count == 0u { return; }
     var keep = visible(slot);
-    if keep && occluded(slot, terrain_frame.rebase_shift.xyz) {
-        candidates.ids[atomicAdd(&candidates.count, 1u)] = id.x;
-        keep = false;
+    if keep {
+        let is_occluded = occluded(slot, terrain_frame.rebase_shift.xyz);
+        if is_occluded {
+            candidates.ids[atomicAdd(&candidates.count, 1u)] = id.x;
+            keep = false;
+        }
+        mark_visibility(id.x, true, !is_occluded);
     }
     emit(id.x, slot, keep);
 }

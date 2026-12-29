@@ -1822,3 +1822,91 @@ fn adaptive_policy_round_trip_has_zero_hysteresis_and_matches_cold_start() {
         "同一 error_scale 表下往返移动必须零滞回震荡"
     );
 }
+
+#[test]
+fn suppress_refine_halts_occluded_coarse_subdivision_with_64m_protect_and_balance() {
+    // target_l1: x ∈ [128, 160), y ∈ [0, 32), z ∈ [0, 32)
+    let target_l1 = LodCoord::new(1, ChunkCoord::new(4, 0, 0));
+    // target_l2: x ∈ [256, 320), y ∈ [0, 64), z ∈ [0, 64)
+    let target_l2 = LodCoord::new(2, ChunkCoord::new(4, 0, 0));
+    // target_l2 的 x-1 邻居是 L2(3, 0, 0) (x ∈ [192, 256))；当 L2(3, 0, 0) 因距离较近进一步细分至 L0 时，
+    // 2:1 水密平衡必须无视 suppress_refine 强拆 target_l2 至 L1。
+    let mut classify = |_, _, _| RegionClass::MaybeSurface;
+
+    // 1. 远距（d_min = 120m >= 64m）：默认细分为 L0，但 suppress_refine(target_l1) 使其停留在 L1。
+    let far_view = LodViewParams {
+        camera_pos: [8.0, 15.5, 8.0],
+        fov_y_rad: DEFAULT_FOV_Y_RAD,
+        viewport_height_px: DEFAULT_SSE_VIEWPORT_HEIGHT_PX,
+        max_lod: 4,
+        quality: LodQuality::Medium,
+        root_radius: 4,
+    };
+    let mut default_tree = LodTree::default();
+    default_tree.update(far_view, LodContentBounds::unbounded(), &mut classify);
+    assert!(default_tree.is_split(target_l1));
+
+    let mut suppressed_tree = LodTree::default();
+    suppressed_tree.update_with_policy(
+        far_view,
+        LodContentBounds::unbounded(),
+        &mut classify,
+        LodSplitPolicy {
+            error_scale: |_| 1.0,
+            suppress_refine: |n| n == target_l1 || n == target_l2,
+        },
+    );
+    assert!(
+        suppressed_tree.is_desired(target_l1),
+        "视锥内持续被遮挡的远距粗节点在 suppress_refine=true 时必须停止细化"
+    );
+    assert_strict_partition(&suppressed_tree);
+    assert_strict_2_to_1_balance_and_tables(&suppressed_tree, &mut classify);
+
+    // 2. 2:1 水密平衡验证：把相机移到 x=188m（距 L2(3,0,0) 仅 4m，距 target_l2 68m >= 64m），
+    //    L2(3,0,0) 会细分出紧邻 target_l2 的 L0 节点，2:1 平衡必须无视 suppress_refine 强拆 target_l2。
+    let balance_view = LodViewParams {
+        camera_pos: [188.0, 15.5, 8.0],
+        ..far_view
+    };
+    let prev_balance = suppressed_tree.desired().clone();
+    let balance_diff = suppressed_tree.update_with_policy(
+        balance_view,
+        LodContentBounds::unbounded(),
+        &mut classify,
+        LodSplitPolicy {
+            error_scale: |_| 1.0,
+            suppress_refine: |n| n == target_l2,
+        },
+    );
+    assert_diff_matches(&prev_balance, &balance_diff, suppressed_tree.desired());
+    assert!(
+        suppressed_tree.is_split(target_l2),
+        "2:1 水密平衡必须无视 suppress_refine 强拆被细邻居夹击的粗节点"
+    );
+    assert_strict_partition(&suppressed_tree);
+    assert_strict_2_to_1_balance_and_tables(&suppressed_tree, &mut classify);
+
+    // 3. 近身 64m 保护圈（camera x=80m -> 距 target_l1 48m < 64m）：即使 suppress_refine=true 也绝不抑制。
+    let near_view = LodViewParams {
+        camera_pos: [80.0, 15.5, 8.0],
+        ..far_view
+    };
+    let prev_near = suppressed_tree.desired().clone();
+    let near_diff = suppressed_tree.update_with_policy(
+        near_view,
+        LodContentBounds::unbounded(),
+        &mut classify,
+        LodSplitPolicy {
+            error_scale: |_| 1.0,
+            suppress_refine: |n| n == target_l1,
+        },
+    );
+    assert_diff_matches(&prev_near, &near_diff, suppressed_tree.desired());
+    assert!(
+        suppressed_tree.is_split(target_l1),
+        "64m 近身保护圈内不得抑制细分"
+    );
+    assert_strict_partition(&suppressed_tree);
+    assert_strict_2_to_1_balance_and_tables(&suppressed_tree, &mut classify);
+}

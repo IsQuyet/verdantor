@@ -68,6 +68,32 @@ impl VisualStreamer {
         self.scheduling.frustum()
     }
 
+    /// 同步 GPU Hi-Z 反馈确认持续被遮挡的粗节点集合，供 `LodSplitPolicy::suppress_refine` 抑制无效细分。
+    pub(crate) fn set_hiz_suppressed_coarse(
+        &mut self,
+        suppressed: &std::collections::HashSet<LodCoord>,
+    ) {
+        self.scheduling.set_hiz_suppressed_coarse(suppressed);
+    }
+
+    /// 取出因世界编辑而解除 Hi-Z 抑制的粗节点及祖先列表。
+    pub(crate) fn take_hiz_cleared_on_edit(&mut self) -> Vec<LodCoord> {
+        self.scheduling.take_hiz_cleared_on_edit()
+    }
+
+    /// 查询指定粗节点当前是否处于 Hi-Z 细分抑制集合中。
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_hiz_suppressed(&self, node: LodCoord) -> bool {
+        self.scheduling.is_hiz_suppressed(node)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_lod_split_for_test(&self, node: LodCoord) -> bool {
+        self.scheduling.lod_tree().is_split(node)
+    }
+
     /// 轻量更新调度优先级视锥（朝向或位置变化超阈值时置脏调度堆标记，绝不触发 `reconcile_view`）。
     pub fn update_frustum(&mut self, frustum: Option<SchedulingFrustum>) {
         match (self.scheduling.frustum(), frustum) {
@@ -123,7 +149,8 @@ impl VisualStreamer {
     ) {
         view.max_lod = view.max_lod.min(MAX_LOD_LEVEL);
         view.root_radius = view.root_radius.max(0);
-        if !force && self.scheduling.view() == Some(view) {
+        let policy_changed = self.scheduling.take_hiz_policy_dirty();
+        if !force && !policy_changed && self.scheduling.view() == Some(view) {
             return;
         }
 

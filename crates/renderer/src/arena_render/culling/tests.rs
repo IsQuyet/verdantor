@@ -75,7 +75,7 @@ fn culling_matches_vertex_shader_coordinates_and_indirect_layout() {
 
 /// 只在离屏测试同步回读。每个视图的计数区后紧跟所有 20 B 命令。
 fn check_output(
-    gpu: &GpuCulling,
+    gpu: &mut GpuCulling,
     device: &RenderDevice,
     queue: &RenderQueue,
     pools: &TerrainGpuPools,
@@ -217,7 +217,7 @@ fn gpu_cull_readback_matches_cpu_across_rebase_free_and_clear() {
                 assert!(batches.iter().all(|b| b.view_index == i));
             }
             gpu.prepare_groups(device, queue, &pools, None);
-            check_output(&gpu, device, queue, &pools, delta.anchor);
+            check_output(&mut gpu, device, queue, &pools, delta.anchor);
         }
     }
     pools.sync_from_delta(device, queue, &mut bridge.drain_frame_delta());
@@ -360,6 +360,28 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
             );
         }
         let mut depth = depth_target(device, 33, 1);
+        let arena = SharedTerrainArena::default();
+        let decode_2bit = |word: u32, slot: u32| -> (bool, bool) {
+            let bits = (word >> (slot * 2)) & 0b11;
+            ((bits & 0b01) != 0, (bits & 0b10) != 0)
+        };
+        let expected_word_for_step = |step: usize| -> u32 {
+            let hole = matches!(step, 1 | 4 | 6);
+            let slot_bits = |slot: u32| -> u32 {
+                let (f, h) = match slot {
+                    _ if step == 9 => (false, false),
+                    0 if step == 10 => (true, true),
+                    0 => (true, false),
+                    1 if step == 10 || hole => (true, true),
+                    1 => (true, false),
+                    2 => (true, true),
+                    _ => (false, false),
+                };
+                u32::from(f) | (u32::from(h) << 1)
+            };
+            (0..4).fold(0_u32, |acc, s| acc | (slot_bits(s) << (s * 2)))
+        };
+        let mut last_fb_seq = 0_u64;
         for step in 0..11 {
             if step == 1 {
                 bridge.record_rebase(next, shift);
@@ -370,6 +392,9 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
             if step == 5 {
                 depth = depth_target(device, 35, 4);
             }
+            if step == 7 {
+                arena.reset_hiz_visibility_feedback(1);
+            }
             let clip = if step == 0 {
                 projection * Mat4::from_translation(-shift)
             } else if step == 9 {
@@ -377,6 +402,21 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
             } else {
                 projection
             };
+            let current_epoch = u64::from(step >= 7);
+            gpu.poll_readback(device, &arena);
+            if let Some(fb) = arena.take_hiz_visibility_feedback(current_epoch, last_fb_seq) {
+                last_fb_seq = fb.frame_seq;
+                let fb_step = (fb.frame_seq - 1) as usize;
+                assert!(
+                    matches!(fb_step, 1 | 2 | 4 | 6 | 9 | 10),
+                    "{mode:?} 非两阶段帧 step {fb_step} 不得发布假遮挡回读"
+                );
+                assert_eq!(
+                    fb.words[0] & 0xFF,
+                    expected_word_for_step(fb_step),
+                    "{mode:?} 异步回读环 step {fb_step} 2-bit 位图不匹配"
+                );
+            }
             pools.sync_from_delta(device, queue, &mut bridge.drain_frame_delta());
             gpu.begin_frame(&pools, device, queue);
             for i in 0..5 {
@@ -393,7 +433,8 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
                 Some(DepthFrame {
                     depth: &depth,
                     clip,
-                    epoch: u64::from(step >= 7),
+                    epoch: current_epoch,
+                    frame_seq: step as u64 + 1,
                     reset: step == 8,
                 }),
             );
@@ -402,7 +443,7 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
             let mut encoder = device.create_command_encoder(&default());
             gpu.encode(&mut encoder);
             draw_wall(device, &mut encoder, &depth, hole);
-            gpu.retest(&mut encoder);
+            gpu.retest(device, &mut encoder);
             // 两种模式都核对命令布局，真实提交遵循设备选择（DX12 禁用 Count）。
             let probe = (hole && mode == native_mode)
                 .then(|| prepass::draw(device, &mut encoder, &depth, &gpu, &pools, step == 1));
@@ -411,9 +452,10 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
             gpu.finish_depth(&mut encoder);
             assert_eq!(gpu.late_buffers(0).is_some(), valid);
             let stride = 4 + 4 * 20;
+            let vis_bytes = if valid { 4_u64 } else { 0_u64 };
             let staging = device.create_buffer(&BufferDescriptor {
                 label: None,
-                size: stride * (5 + u64::from(valid)),
+                size: stride * (5 + u64::from(valid)) + vis_bytes,
                 usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -425,6 +467,10 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
                 encoder.copy_buffer_to_buffer(counts, 0, &staging, i as u64 * stride, 4);
                 encoder.copy_buffer_to_buffer(args, 0, &staging, i as u64 * stride + 4, 80);
             }
+            if valid {
+                let vis_buf = gpu.occlusion.as_ref().unwrap().visibility.buffer().unwrap();
+                encoder.copy_buffer_to_buffer(vis_buf, 0, &staging, stride * 6, vis_bytes);
+            }
             queue.submit([encoder.finish()]);
             if let Some(probe) = probe {
                 prepass::verify(device, probe);
@@ -433,7 +479,8 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
             slice.map_async(MapMode::Read, |r| r.unwrap());
             device.poll(PollType::wait_indefinitely()).unwrap();
             let bytes = slice.get_mapped_range().unwrap();
-            for (i, data) in bytes.chunks_exact(stride as usize).enumerate() {
+            let cmd_len = stride as usize * (5 + usize::from(valid));
+            for (i, data) in bytes[..cmd_len].chunks_exact(stride as usize).enumerate() {
                 let word = |s: &[u8]| u32::from_le_bytes(s[..4].try_into().unwrap());
                 let n = word(data) as usize;
                 assert!(n <= 4);
@@ -454,6 +501,54 @@ fn gpu_hiz_readback_recovers_exposed_slots_without_stale_commands() {
                 };
                 assert_eq!(ids, expected, "{mode:?} step {step} view {i}");
             }
+            if valid {
+                let vis_word = u32::from_le_bytes(bytes[cmd_len..cmd_len + 4].try_into().unwrap());
+                let expected_word = expected_word_for_step(step);
+                assert_eq!(
+                    vis_word & 0xFF,
+                    expected_word,
+                    "{mode:?} step {step} 2-bit visibility mismatch"
+                );
+                // 逐槽核对：0 遮挡(1,0)，1 复检恢复(1,1)或遮挡(1,0)，2 近面放行(1,1)，3 视锥外(0,0)。
+                if step != 9 && step != 10 {
+                    assert_eq!(decode_2bit(vis_word, 0), (true, false));
+                    assert_eq!(decode_2bit(vis_word, 1), (true, hole));
+                    assert_eq!(decode_2bit(vis_word, 2), (true, true));
+                    assert_eq!(decode_2bit(vis_word, 3), (false, false));
+                }
+            }
         }
+        // 冲刷尾拍，验证第 10 步异步环最终完整发布到共享邮箱。
+        for _ in 0..2 {
+            gpu.poll_readback(device, &arena);
+            let _ = device.poll(PollType::wait_indefinitely());
+        }
+        let final_fb = arena
+            .take_hiz_visibility_feedback(1, last_fb_seq)
+            .expect("最终两阶段帧的 2-bit 可见性应通过 3 缓冲环完成异步回传");
+        assert_eq!(final_fb.frame_seq, 11);
+        assert_eq!(final_fb.words[0] & 0xFF, expected_word_for_step(10));
     }
+}
+
+#[test]
+fn hiz_visibility_mailbox_enforces_epoch_and_latest_seq() {
+    let arena = SharedTerrainArena::default();
+    arena.publish_hiz_visibility_feedback(0, 5, vec![0b01]);
+    arena.publish_hiz_visibility_feedback(0, 4, vec![0b11]);
+    // 较旧 seq 不覆盖较新 seq。
+    let fb = arena.take_hiz_visibility_feedback(0, 0).unwrap();
+    assert_eq!(fb.frame_seq, 5);
+    assert_eq!(fb.words, vec![0b01]);
+
+    // 重置世界纪元后旧世界快照被立即丢弃并阻断。
+    arena.publish_hiz_visibility_feedback(0, 6, vec![0b01]);
+    arena.reset_hiz_visibility_feedback(1);
+    arena.publish_hiz_visibility_feedback(0, 7, vec![0b11]);
+    assert!(arena.take_hiz_visibility_feedback(1, 0).is_none());
+    arena.publish_hiz_visibility_feedback(1, 1, vec![0b11]);
+    let fb1 = arena.take_hiz_visibility_feedback(1, 0).unwrap();
+    assert_eq!(fb1.world_epoch, 1);
+    assert_eq!(fb1.frame_seq, 1);
+    assert_eq!(fb1.words, vec![0b11]);
 }

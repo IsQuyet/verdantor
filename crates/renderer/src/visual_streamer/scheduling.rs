@@ -512,6 +512,9 @@ pub(super) struct ViewScheduler {
     lod_tree: LodTree,
     node_class_cache: RefCell<NodeClassCache>,
     coarse_error_scales: HashMap<LodCoord, f32>,
+    hiz_suppressed_coarse: HashSet<LodCoord>,
+    hiz_policy_dirty: bool,
+    hiz_cleared_on_edit: Vec<LodCoord>,
     hysteresis_l0: HashSet<ChunkCoord>,
     pending_gen: PendingGenQueue,
     in_flight_gen: HashMap<ChunkCoord, u64>,
@@ -538,6 +541,9 @@ impl ViewScheduler {
             lod_tree: LodTree::default(),
             node_class_cache: RefCell::new(NodeClassCache::default()),
             coarse_error_scales: HashMap::new(),
+            hiz_suppressed_coarse: HashSet::new(),
+            hiz_policy_dirty: false,
+            hiz_cleared_on_edit: Vec::new(),
             hysteresis_l0: HashSet::new(),
             pending_gen: PendingGenQueue::default(),
             in_flight_gen: HashMap::new(),
@@ -561,6 +567,9 @@ impl ViewScheduler {
         self.lod_tree.clear();
         self.node_class_cache.borrow_mut().clear();
         self.coarse_error_scales.clear();
+        self.hiz_suppressed_coarse.clear();
+        self.hiz_policy_dirty = false;
+        self.hiz_cleared_on_edit.clear();
         self.hysteresis_l0.clear();
         self.pending_gen.clear(self.focus_chunk);
         self.in_flight_gen.clear();
@@ -689,6 +698,53 @@ impl ViewScheduler {
         }
     }
 
+    pub(super) fn set_hiz_suppressed_coarse(
+        &mut self,
+        suppressed: &std::collections::HashSet<LodCoord>,
+    ) {
+        if self.hiz_suppressed_coarse.len() == suppressed.len()
+            && suppressed
+                .iter()
+                .all(|node| self.hiz_suppressed_coarse.contains(node))
+        {
+            return;
+        }
+        self.hiz_suppressed_coarse.clear();
+        self.hiz_suppressed_coarse
+            .extend(suppressed.iter().copied());
+        self.hiz_policy_dirty = true;
+    }
+
+    #[inline]
+    pub(super) fn take_hiz_policy_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.hiz_policy_dirty)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_hiz_suppressed(&self, node: LodCoord) -> bool {
+        node.level > 0 && self.hiz_suppressed_coarse.contains(&node)
+    }
+
+    pub(super) fn clear_hiz_suppressed_and_ancestors(&mut self, lod: LodCoord) {
+        let mut cur = lod;
+        loop {
+            if cur.level > 0 && self.hiz_suppressed_coarse.remove(&cur) {
+                self.hiz_policy_dirty = true;
+                self.hiz_cleared_on_edit.push(cur);
+            }
+            if cur.level >= voxel::MAX_LOD_LEVEL {
+                break;
+            }
+            cur = cur.parent();
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_hiz_cleared_on_edit(&mut self) -> Vec<LodCoord> {
+        std::mem::take(&mut self.hiz_cleared_on_edit)
+    }
+
     pub(super) fn update_lod_tree(
         &mut self,
         view: LodViewParams,
@@ -699,6 +755,7 @@ impl ViewScheduler {
         let prev_roots = self.lod_tree.root_bounds();
         let mut class_cache = self.node_class_cache.borrow_mut();
         let coarse_error_scales = &self.coarse_error_scales;
+        let hiz_suppressed_coarse = &self.hiz_suppressed_coarse;
         let diff = self.lod_tree.update_with_policy(
             view,
             content,
@@ -717,7 +774,9 @@ impl ViewScheduler {
                         coarse_error_scales.get(&node).copied().unwrap_or(1.0)
                     }
                 },
-                suppress_refine: |_: LodCoord| false,
+                suppress_refine: |node: LodCoord| {
+                    node.level > 0 && hiz_suppressed_coarse.contains(&node)
+                },
             },
         );
         let next_roots = self.lod_tree.root_bounds();

@@ -93,7 +93,7 @@ impl WorldSyncState {
                     self.free_retired_chunk(arena, old);
                 }
                 let item = match hit {
-                    Some(chunk) => PendingInstallItem::Restored(chunk),
+                    Some(chunk) => PendingInstallItem::Restored(Box::new(chunk)),
                     None => PendingInstallItem::Fresh(packed),
                 };
                 self.set_merged_swap_install(&mut merged, coord, Some(item), arena);
@@ -126,6 +126,7 @@ impl WorldSyncState {
 
         if merged.installs.is_empty() {
             for u in merged.unloads {
+                self.clear_hiz_suppression(u);
                 if let Some(chunk) = self.installed.remove(&u) {
                     self.retire_to_cache_or_despawn(u, chunk, arena);
                 }
@@ -318,6 +319,7 @@ impl WorldSyncState {
             }
         }
         for u in batch.unloads {
+            self.clear_hiz_suppression(u);
             if let Some(mut old) = self.installed.remove(&u) {
                 if GpuMeshLru::can_park(&old) {
                     self.subtract_installed_stats(u, &old);

@@ -1306,13 +1306,34 @@ impl TerrainArenaBridge {
     }
 }
 
-/// 主世界与渲染世界共享的 Arena 桥接句柄。
+/// 渲染世界回传给主世界的单帧 Hi-Z 2-bit 可见性反馈快照。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HiZVisibilityFeedback {
+    pub world_epoch: u64,
+    pub frame_seq: u64,
+    pub words: Vec<u32>,
+}
+
+/// 渲染世界与主世界之间的 Hi-Z 可见性反馈邮箱（仅保留最新一帧有效快照，世界重置时立刻清零并阻断过期纪元）。
+#[derive(Debug, Default)]
+pub struct HiZVisibilityMailbox {
+    latest: Option<HiZVisibilityFeedback>,
+    min_world_epoch: u64,
+}
+
+/// 主世界与渲染世界共享的 Arena 桥接句柄与 Hi-Z 可见性反馈邮箱。
 #[derive(Resource, Clone)]
-pub struct SharedTerrainArena(pub Arc<Mutex<TerrainArenaBridge>>);
+pub struct SharedTerrainArena(
+    pub Arc<Mutex<TerrainArenaBridge>>,
+    Arc<Mutex<HiZVisibilityMailbox>>,
+);
 
 impl Default for SharedTerrainArena {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(TerrainArenaBridge::default())))
+        Self(
+            Arc::new(Mutex::new(TerrainArenaBridge::default())),
+            Arc::new(Mutex::new(HiZVisibilityMailbox::default())),
+        )
     }
 }
 
@@ -1333,6 +1354,82 @@ impl SharedTerrainArena {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_stats
+    }
+
+    /// 渲染线程发布一帧完整的两阶段 Hi-Z 2-bit 可见性回读快照（仅保留最新一帧并拒绝过期纪元）。
+    pub fn publish_hiz_visibility_feedback(
+        &self,
+        world_epoch: u64,
+        frame_seq: u64,
+        words: Vec<u32>,
+    ) {
+        if frame_seq == 0 {
+            return;
+        }
+        let mut guard = self
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if world_epoch < guard.min_world_epoch {
+            return;
+        }
+        if let Some(cur) = guard.latest.as_ref()
+            && (cur.world_epoch > world_epoch
+                || (cur.world_epoch == world_epoch && cur.frame_seq >= frame_seq))
+        {
+            return;
+        }
+        guard.latest = Some(HiZVisibilityFeedback {
+            world_epoch,
+            frame_seq,
+            words,
+        });
+    }
+
+    /// 主线程拉取当前纪元下比 `min_frame_seq_exclusive` 更新的最新 Hi-Z 可见性快照。
+    #[must_use]
+    pub fn take_hiz_visibility_feedback(
+        &self,
+        expected_world_epoch: u64,
+        min_frame_seq_exclusive: u64,
+    ) -> Option<HiZVisibilityFeedback> {
+        let mut guard = self
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fb = guard.latest.as_ref()?;
+        if fb.world_epoch < expected_world_epoch || fb.world_epoch < guard.min_world_epoch {
+            guard.latest = None;
+            return None;
+        }
+        if fb.world_epoch != expected_world_epoch {
+            return None;
+        }
+        if fb.frame_seq <= min_frame_seq_exclusive {
+            guard.latest = None;
+            return None;
+        }
+        guard.latest.take()
+    }
+
+    /// 世界重置或 `clear_all` 时立即清空邮箱并提升最小有效世界纪元，彻底丢弃旧世界滞留快照。
+    pub fn reset_hiz_visibility_feedback(&self, next_world_epoch: u64) {
+        let mut guard = self
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.latest = None;
+        guard.min_world_epoch = guard.min_world_epoch.max(next_world_epoch);
+    }
+
+    /// 查询给定 `world_epoch` 是否尚未被世界重置淘汰。
+    #[must_use]
+    pub fn is_hiz_world_epoch_current(&self, world_epoch: u64) -> bool {
+        let guard = self
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        world_epoch >= guard.min_world_epoch
     }
 }
 

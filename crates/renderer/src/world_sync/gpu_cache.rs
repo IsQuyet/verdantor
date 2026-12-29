@@ -20,11 +20,13 @@ pub(super) struct InstalledChunk {
     pub(super) triangles: usize,
     pub(super) gpu_bytes: usize,
     pub(super) casts_shadow: bool,
+    pub(super) installed_frame_seq: u64,
+    pub(super) hiz_occluded_streak: u8,
 }
 
 pub(super) enum PendingInstallItem {
     Fresh(Arc<PackedTerrainMesh>),
-    Restored(InstalledChunk),
+    Restored(Box<InstalledChunk>),
 }
 
 impl PendingInstallItem {

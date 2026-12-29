@@ -30,6 +30,8 @@ const VIEW_SYNC_MIN_MOVE_DIST_SQ: f32 = VIEW_SYNC_MIN_MOVE_DIST_M * VIEW_SYNC_MI
 const VIEW_SYNC_TELEPORT_DIST_SQ: f32 = CHUNK_SIZE_METERS * CHUNK_SIZE_METERS;
 const VIEW_SYNC_MIN_INTERVAL: Duration = Duration::from_millis(33);
 pub(super) const INTERACTIVE_MAX_PENDING_INSTALL: usize = 24;
+pub(super) const HIZ_OCCLUDED_STREAK_THRESHOLD: u8 = 4;
+pub(super) const HIZ_SLOT_ABA_GUARD_FRAMES: u64 = 3;
 
 #[inline]
 pub(super) fn streaming_in_flight_limits(
@@ -127,6 +129,9 @@ pub(super) fn drive_world_streaming(
     };
 
     arena.with_bridge(|b| b.set_anchor(env.camera_state.anchor));
+    sync.frame_seq = sync.frame_seq.wrapping_add(1).max(1);
+    sync.reconcile_hiz_edit_clears(streamer);
+    sync.poll_hiz_visibility_feedback(&arena);
 
     let frame_start = Instant::now();
     let profiling = sync.detailed_profiling;
@@ -291,6 +296,88 @@ pub(super) fn drive_world_streaming(
 }
 
 impl WorldSyncState {
+    pub(super) fn reconcile_hiz_edit_clears(&mut self, streamer: &mut VisualStreamer) {
+        for lod in streamer.take_hiz_cleared_on_edit() {
+            if self.hiz_suppressed_coarse.remove(&lod) {
+                self.hiz_view_wakeup = true;
+            }
+            if let Some(chunk) = self.installed.get_mut(&lod) {
+                chunk.hiz_occluded_streak = 0;
+            }
+        }
+    }
+
+    pub(super) fn poll_hiz_visibility_feedback(&mut self, arena: &SharedTerrainArena) -> bool {
+        let Some(fb) =
+            arena.take_hiz_visibility_feedback(self.world_epoch, self.last_hiz_feedback_seq)
+        else {
+            return false;
+        };
+        self.apply_hiz_visibility_feedback(fb.world_epoch, fb.frame_seq, &fb.words)
+    }
+
+    pub(super) fn apply_hiz_visibility_feedback(
+        &mut self,
+        world_epoch: u64,
+        fb_frame_seq: u64,
+        words: &[u32],
+    ) -> bool {
+        if world_epoch != self.world_epoch || fb_frame_seq <= self.last_hiz_feedback_seq {
+            return false;
+        }
+        self.last_hiz_feedback_seq = fb_frame_seq;
+        let mut changed = false;
+        let mut unoccluded_wakeup = false;
+
+        for (&coord, chunk) in &mut self.installed {
+            if coord.level == 0 {
+                continue;
+            }
+            // Slot ABA 守卫：新安装或刚从 GPU LRU 恢复不足 3 帧或越界槽位不判遮挡。
+            if chunk
+                .installed_frame_seq
+                .saturating_add(HIZ_SLOT_ABA_GUARD_FRAMES)
+                > fb_frame_seq
+            {
+                chunk.hiz_occluded_streak = 0;
+                continue;
+            }
+            let word_idx = (chunk.slot_id >> 4) as usize;
+            let Some(&word) = words.get(word_idx) else {
+                chunk.hiz_occluded_streak = 0;
+                continue;
+            };
+            let shift = (chunk.slot_id & 15) * 2;
+            let bits = (word >> shift) & 0b11;
+            let frustum_vis = (bits & 0b01) != 0;
+            let hiz_vis = (bits & 0b10) != 0;
+
+            if hiz_vis {
+                chunk.hiz_occluded_streak = 0;
+                if self.hiz_suppressed_coarse.remove(&coord) {
+                    changed = true;
+                    unoccluded_wakeup = true;
+                }
+            } else if frustum_vis {
+                chunk.hiz_occluded_streak = chunk.hiz_occluded_streak.saturating_add(1);
+                if chunk.hiz_occluded_streak >= HIZ_OCCLUDED_STREAK_THRESHOLD
+                    && self.hiz_suppressed_coarse.insert(coord)
+                {
+                    changed = true;
+                }
+            } else {
+                // 转出视锥：重置连续遮挡计数，但保持既有抑制，防止转走瞬间拆碎刚确认遮挡的粗节点。
+                chunk.hiz_occluded_streak = 0;
+            }
+        }
+
+        if changed {
+            self.hiz_suppressed_dirty = true;
+            self.hiz_view_wakeup = true;
+        }
+        unoccluded_wakeup
+    }
+
     pub(super) fn sync_streamer_view_at(
         &mut self,
         world: &VoxelWorld,
@@ -299,6 +386,13 @@ impl WorldSyncState {
         mut view: LodViewParams,
         now: Instant,
     ) {
+        self.reconcile_hiz_edit_clears(streamer);
+        if self.hiz_suppressed_dirty {
+            streamer.set_hiz_suppressed_coarse(&self.hiz_suppressed_coarse);
+            self.hiz_suppressed_dirty = false;
+        }
+        let hiz_wakeup = std::mem::take(&mut self.hiz_view_wakeup);
+
         if !view.camera_pos.iter().all(|v| v.is_finite()) {
             return;
         }
@@ -311,10 +405,11 @@ impl WorldSyncState {
             DEFAULT_SSE_VIEWPORT_HEIGHT_PX
         };
 
-        // 投影、LOD 配置、纯 L0 跨块和瞬移立即生效。仅对普通位移合并节流。
+        // 投影、LOD 配置、纯 L0 跨块、瞬移与 Hi-Z 遮挡唤醒立即生效。仅对普通位移合并节流。
         if let Some(prev) = self.last_view {
             let move_dist_sq = pos_dist_sq(prev.camera_pos, view.camera_pos);
-            let immediate = self.last_lod_max != Some(view.max_lod)
+            let immediate = hiz_wakeup
+                || self.last_lod_max != Some(view.max_lod)
                 || self.last_lod_quality != Some(view.quality)
                 || self.last_focus.is_none()
                 || (view.max_lod == 0 && self.last_focus != Some(focus))
@@ -402,7 +497,7 @@ impl WorldSyncState {
                         self.free_retired_chunk(arena, old);
                     }
                     let item = match hit {
-                        Some(chunk) => PendingInstallItem::Restored(chunk),
+                        Some(chunk) => PendingInstallItem::Restored(Box::new(chunk)),
                         None => PendingInstallItem::Fresh(packed),
                     };
                     self.insert_pending_install(coord, item, arena);
@@ -437,6 +532,7 @@ impl WorldSyncState {
                     return false;
                 }
                 self.cancel_pending_install(coord, arena);
+                self.clear_hiz_suppression(coord);
                 self.chunks_unloaded_total += 1;
                 if profiling {
                     self.frame_profile_accum.logical_unloads_req = self
