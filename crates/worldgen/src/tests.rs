@@ -1357,6 +1357,16 @@ fn preset_parsing_and_display_roundtrip() {
     }
     // 持久化规范解析必须拒绝短别名与非规范大小写/连字符变体
     assert_eq!(TerrainPreset::parse("SKY"), Some(TerrainPreset::SkyIslands));
+    assert_eq!(
+        TerrainPreset::parse("epic"),
+        Some(TerrainPreset::EpicOverworld)
+    );
+    assert_eq!(
+        TerrainPreset::parse("overworld"),
+        Some(TerrainPreset::EpicOverworld)
+    );
+    assert_eq!(TerrainPreset::from_canonical_str("epic"), None);
+    assert_eq!(TerrainPreset::from_canonical_str("epic-overworld"), None);
     assert_eq!(TerrainPreset::from_canonical_str("SKY"), None);
     assert_eq!(TerrainPreset::from_canonical_str("sky-islands"), None);
     assert_eq!(TerrainPreset::from_canonical_str("pillars"), None);
@@ -1366,6 +1376,7 @@ fn preset_parsing_and_display_roundtrip() {
 #[test]
 fn preset_3d_bit_exact_consistency_across_all_paths() {
     let presets = [
+        TerrainPreset::EpicOverworld,
         TerrainPreset::AlpineCanyons,
         TerrainPreset::SkyIslands,
         TerrainPreset::CavernLabyrinth,
@@ -1465,6 +1476,7 @@ fn preset_3d_bit_exact_consistency_across_all_paths() {
 #[test]
 fn preset_3d_classification_zero_false_negatives_and_orthogonal_geometry() {
     let presets = [
+        TerrainPreset::EpicOverworld,
         TerrainPreset::AlpineCanyons,
         TerrainPreset::SkyIslands,
         TerrainPreset::CavernLabyrinth,
@@ -1715,4 +1727,165 @@ fn preset_3d_classification_zero_false_negatives_and_orthogonal_geometry() {
         let (bmin, bmax) = cavern.macro_non_uniform_y_bounds_m_with_band(band);
         assert!(bmin.is_finite() && bmax.is_finite() && bmax > bmin);
     }
+}
+
+#[test]
+fn epic_overworld_biomes_alpine_lakes_arches_caverns_and_sky_mask() {
+    let generator = TerrainGenerator::new(TerrainConfig::with_preset(
+        0x5645_5244_414E_5431,
+        TerrainPreset::EpicOverworld,
+    ));
+    let pal = generator.palette();
+
+    let mut saw_grass = false;
+    let mut saw_soil = false;
+    let mut saw_rock = false;
+    let mut saw_sand = false;
+    let mut saw_snow = false;
+    let mut saw_sea_water = false;
+    let mut alpine_lake_samples: Vec<[i128; 3]> = Vec::new();
+    let mut overhang_col: Option<(i64, i64)> = None;
+    let mut highest_solid_y = i128::MIN;
+    let mut lowest_surface_air_y = i128::MAX;
+
+    // 1. 大尺度抽样覆盖海岸/平原/雪峰/旱漠/峡谷/高山湖与真 3D 挑檐。
+    for wz in (-3072..=3072_i128).step_by(96) {
+        for wx in (-3072..=3072_i128).step_by(96) {
+            let mut prev_inside = true;
+            let mut transitions_above_sea = 0_u32;
+            for wy in (-48..=420_i128).step_by(6) {
+                let s = generator.sample_l0_voxel_i128(wx, wy, wz);
+                let inside = s.natural.is_inside();
+                if inside {
+                    highest_solid_y = highest_solid_y.max(wy);
+                    let m = s.natural.material();
+                    if m == pal.grass {
+                        saw_grass = true;
+                    } else if m == pal.soil {
+                        saw_soil = true;
+                    } else if m == pal.rock {
+                        saw_rock = true;
+                    } else if m == pal.sand {
+                        saw_sand = true;
+                    } else if m == pal.snow {
+                        saw_snow = true;
+                    }
+                } else {
+                    if wy >= -48 {
+                        lowest_surface_air_y = lowest_surface_air_y.min(wy);
+                    }
+                    if s.liquid == WATER_ID {
+                        if wy < 0 {
+                            saw_sea_water = true;
+                        } else if wy > 10 && alpine_lake_samples.len() < 128 {
+                            alpine_lake_samples.push([wx, wy, wz]);
+                        }
+                    }
+                }
+                if wy >= 12 && prev_inside != inside {
+                    transitions_above_sea += 1;
+                }
+                prev_inside = inside;
+            }
+            if transitions_above_sea >= 3 && overhang_col.is_none() {
+                overhang_col = Some((wx.div_euclid(32) as i64, wz.div_euclid(32) as i64));
+            }
+        }
+    }
+
+    assert!(
+        highest_solid_y - lowest_surface_air_y >= 240,
+        "EpicOverworld 应具备 >= 120m 宏观高差，实得 {highest_solid_y} - {lowest_surface_air_y}"
+    );
+    assert!(saw_grass, "EpicOverworld 应包含草原植被带");
+    assert!(saw_soil, "EpicOverworld 应包含表土层");
+    assert!(saw_rock, "EpicOverworld 应包含裸岩陡崖");
+    assert!(saw_sand, "EpicOverworld 应包含海滩/旱漠沙地");
+    assert!(saw_snow, "EpicOverworld 应包含高海拔积雪带");
+    assert!(saw_sea_water, "EpicOverworld 应包含全局海平面海洋水体");
+
+    // 2. 非单一海平面高山湖存在且严格受实心盆沿包裹（四向水平及底部绝无裸露空气悬空水墙）。
+    assert!(
+        !alpine_lake_samples.is_empty(),
+        "EpicOverworld 应在海平面之上存在真实高山湖水体"
+    );
+    for &[wx, wy, wz] in &alpine_lake_samples {
+        for [dx, dy, dz] in [
+            [1_i128, 0, 0],
+            [-1, 0, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+            [0, -1, 0],
+        ] {
+            let nb = generator.sample_l0_voxel_i128(wx + dx, wy + dy, wz + dz);
+            assert!(
+                nb.natural.is_inside() || nb.liquid == WATER_ID,
+                "高山湖体素 ({wx},{wy},{wz}) 邻接 ({dx},{dy},{dz}) 出现悬空裸露空气"
+            );
+        }
+    }
+    // 对首个命中的高山湖区块验证保守分类与区块生成不误判为 AlwaysAir。
+    let lake_p = alpine_lake_samples[0];
+    let lake_chunk = ChunkCoord::new(
+        lake_p[0].div_euclid(32) as i64,
+        lake_p[1].div_euclid(32) as i64,
+        lake_p[2].div_euclid(32) as i64,
+    );
+    assert_eq!(
+        generator.classify_lod_node(LodCoord::l0(lake_chunk)),
+        RegionClass::MaybeSurface,
+        "包含高山湖水面的 L0 区块不得被保守分类误判为单态空气"
+    );
+    let generated_lake = generator.generate_chunk(lake_chunk);
+    let local_idx = ChunkIndex::from_coords(
+        lake_p[0].rem_euclid(32) as u8,
+        lake_p[1].rem_euclid(32) as u8,
+        lake_p[2].rem_euclid(32) as u8,
+    )
+    .unwrap();
+    assert_eq!(
+        generated_lake.get(local_idx).liquid,
+        WATER_ID,
+        "高山湖区块列缓存生成路径必须与逐点采样水体逐位一致"
+    );
+
+    // 3. 真 3D 悬垂/拱门存在且 3D 天光列遮挡与逐块 8/8 参考逐位一致。
+    let (oh_cx, oh_cz) = overhang_col.expect("EpicOverworld 应存在真实 3D 挑檐/拱门悬空结构");
+    let blocked =
+        generator.column_procedural_sky_blocked_mask(oh_cx, oh_cz, 0, Some(12), &[], [u64::MAX; 4]);
+    let reference = reference_col_blocked(&generator, oh_cx, oh_cz, 0, 12, &[]);
+    assert_eq!(
+        blocked, reference,
+        "EpicOverworld 悬挑列 3D 天光遮挡必须与 8/8 参考逐位一致"
+    );
+
+    // 4. 多层地下洞穴存在且服从惰性体积宏观 AlwaysSolid / 全量 MaybeSurface 单调契约。
+    let mut found_deep_cave = false;
+    'deep_cave: for wz in (-256..=256_i128).step_by(8) {
+        for wx in (-256..=256_i128).step_by(8) {
+            for wy in (-220..=-144_i128).step_by(6) {
+                if !generator
+                    .sample_l0_voxel_i128(wx, wy, wz)
+                    .natural
+                    .is_inside()
+                {
+                    found_deep_cave = true;
+                    break 'deep_cave;
+                }
+            }
+        }
+    }
+    assert!(
+        found_deep_cave,
+        "EpicOverworld 深地下必须存在真实连通洞穴空腔"
+    );
+    let deep_node = LodCoord::l0(ChunkCoord::new(0, -6, 0));
+    assert_eq!(
+        generator.classify_macro_lod_node_with_band(deep_node, 0.0),
+        RegionClass::AlwaysSolid
+    );
+    assert_eq!(
+        generator.classify_lod_node(deep_node),
+        RegionClass::MaybeSurface
+    );
 }

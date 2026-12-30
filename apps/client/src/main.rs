@@ -125,7 +125,7 @@ where
                      --render-scale <pct>      覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀）\n\
                      --aa <mode>               覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 smaa）\n\
                      --seed <seed>             指定可复现内存世界种子（支持 0x 十六进制、十进制或文本）\n\
-                     --world-preset <preset>   指定内存世界地形预设（classic_hills | alpine_canyons | sky_islands | cavern_labyrinth | canopy_pillars）\n\
+                     --world-preset <preset>   指定内存世界地形预设（epic_overworld | classic_hills | alpine_canyons | sky_islands | cavern_labyrinth | canopy_pillars）\n\
                      --repro-pose <...>        直接空投至诊断快照坐标与视角（x,y,z,yaw,pitch；不修改本地存档）\n\
                      --no-hud                  启动时默认隐藏调试 HUD（仍可按 F3 切换显隐）"
                 );

@@ -1,9 +1,19 @@
 //! 真 3D 正交地形预设（闭集枚举静态分发、连续 3D 标量场与严格保守 Lipschitz 区间分类）。
 
+mod epic_overworld;
+
 use std::{fmt, str::FromStr};
 
 use voxel::{LiquidId, NaturalSample, RegionClass, VoxelSample};
 
+use self::epic_overworld::{
+    classify_epic_overworld_local, epic_overworld_bounds, eval_epic_column,
+    eval_epic_overworld_macro, eval_epic_point_from_col, sample_epic_overworld_natural,
+    sample_epic_overworld_voxel,
+};
+pub(super) use self::epic_overworld::{
+    fill_epic_overworld_lod_halo, generate_epic_overworld_chunk,
+};
 use super::{
     LazyVolumeEval, TerrainNz, WATER_ID, encode_distance_f32,
     noise::{noise2_shifted, noise3_shifted},
@@ -18,6 +28,8 @@ pub enum TerrainPreset {
     /// 既有 2D 缓坡 + 浅洞基线（与历史基准保持逐位一致）。
     #[default]
     ClassicHills,
+    /// 综合史诗默认游玩世界：大尺度大陆/雪峰/峡谷/旱漠多生态、真 3D 挑檐与石拱、高山湖非单一水体与惰性多层洞系。
+    EpicOverworld,
     /// 250m+ 大高差山脉、陡崖与反斜坡峡谷（无浮空岛、无深洞，专测山体遮挡与大高差边界）。
     AlpineCanyons,
     /// 多层分离 3D 浮空岛群（上下均纯空、无岩床底板，专破 2D 高度图与单层天光假设）。
@@ -30,7 +42,8 @@ pub enum TerrainPreset {
 
 impl TerrainPreset {
     /// 全部内置预设的有序清单。
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::EpicOverworld,
         Self::ClassicHills,
         Self::AlpineCanyons,
         Self::SkyIslands,
@@ -44,6 +57,7 @@ impl TerrainPreset {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ClassicHills => "classic_hills",
+            Self::EpicOverworld => "epic_overworld",
             Self::AlpineCanyons => "alpine_canyons",
             Self::SkyIslands => "sky_islands",
             Self::CavernLabyrinth => "cavern_labyrinth",
@@ -57,6 +71,7 @@ impl TerrainPreset {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ClassicHills => "Classic Hills",
+            Self::EpicOverworld => "Epic Overworld",
             Self::AlpineCanyons => "Alpine Canyons",
             Self::SkyIslands => "Sky Islands",
             Self::CavernLabyrinth => "Cavern Labyrinth",
@@ -70,6 +85,7 @@ impl TerrainPreset {
     pub fn from_canonical_str(s: &str) -> Option<Self> {
         match s {
             "classic_hills" => Some(Self::ClassicHills),
+            "epic_overworld" => Some(Self::EpicOverworld),
             "alpine_canyons" => Some(Self::AlpineCanyons),
             "sky_islands" => Some(Self::SkyIslands),
             "cavern_labyrinth" => Some(Self::CavernLabyrinth),
@@ -84,6 +100,7 @@ impl TerrainPreset {
         let norm = s.trim().to_ascii_lowercase().replace('-', "_");
         match norm.as_str() {
             "classic_hills" | "classic" => Some(Self::ClassicHills),
+            "epic_overworld" | "epic" | "overworld" => Some(Self::EpicOverworld),
             "alpine_canyons" | "alpine" => Some(Self::AlpineCanyons),
             "sky_islands" | "sky" => Some(Self::SkyIslands),
             "cavern_labyrinth" | "cavern" | "caverns" => Some(Self::CavernLabyrinth),
@@ -96,11 +113,12 @@ impl TerrainPreset {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
+            Self::EpicOverworld => Self::ClassicHills,
             Self::ClassicHills => Self::AlpineCanyons,
             Self::AlpineCanyons => Self::SkyIslands,
             Self::SkyIslands => Self::CavernLabyrinth,
             Self::CavernLabyrinth => Self::CanopyPillars,
-            Self::CanopyPillars => Self::ClassicHills,
+            Self::CanopyPillars => Self::EpicOverworld,
         }
     }
 }
@@ -117,7 +135,7 @@ impl FromStr for TerrainPreset {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s).ok_or_else(|| {
             format!(
-                "未知地形预设 '{s}'（可选: classic_hills, alpine_canyons, sky_islands, cavern_labyrinth, canopy_pillars）"
+                "未知地形预设 '{s}'（可选: epic_overworld, classic_hills, alpine_canyons, sky_islands, cavern_labyrinth, canopy_pillars）"
             )
         })
     }
@@ -173,6 +191,7 @@ const CANOPY_D4: u64 = 0xCA90_4005_911A_0005;
 pub(super) const fn preset_3d_bounds(preset: TerrainPreset, caves: bool) -> Preset3DBounds {
     match preset {
         TerrainPreset::ClassicHills => panic!("ClassicHills 走专用经典生成器路径"),
+        TerrainPreset::EpicOverworld => epic_overworld_bounds(caves),
         TerrainPreset::AlpineCanyons => Preset3DBounds {
             // h ∈ [-122.5, +486.5]，挑檐带 ±72 格 => 非均匀带 [-196, +560]（y ∈ [-98m, +280m]）
             full_min_y: -204,
@@ -368,6 +387,7 @@ pub(super) fn eval_preset_3d_macro(
 ) -> f32 {
     match preset {
         TerrainPreset::ClassicHills => unreachable!(),
+        TerrainPreset::EpicOverworld => eval_epic_overworld_macro(seed, wx, wy, wz),
         TerrainPreset::AlpineCanyons => eval_alpine_canyons_macro(seed, wx, wy, wz),
         TerrainPreset::SkyIslands => eval_sky_islands_macro(seed, wx, wy, wz),
         TerrainPreset::CavernLabyrinth => eval_cavern_labyrinth_macro(seed, wx, wy, wz),
@@ -384,6 +404,10 @@ pub(super) fn eval_preset_3d_point(
     pos: [i128; 3],
     lazy_volume: Option<LazyVolumeEval>,
 ) -> Preset3DSample {
+    if preset == TerrainPreset::EpicOverworld {
+        let col = eval_epic_column(seed, pos[0], pos[2]);
+        return eval_epic_point_from_col(seed, caves, &col, pos, lazy_volume);
+    }
     let [wx, wy, wz] = pos;
     let bounds = preset_3d_bounds(preset, caves);
     let macro_dist = eval_preset_3d_macro(preset, seed, wx, wy, wz);
@@ -436,6 +460,9 @@ pub(super) fn sample_preset_3d_natural(
     pos: [i128; 3],
     lazy_volume: Option<LazyVolumeEval>,
 ) -> (NaturalSample, Preset3DSample) {
+    if preset == TerrainPreset::EpicOverworld {
+        return sample_epic_overworld_natural(seed, caves, nz, pos, lazy_volume);
+    }
     let [wx, wy, wz] = pos;
     let s = eval_preset_3d_point(preset, seed, caves, pos, lazy_volume);
     let density = encode_distance_f32(s.final_dist);
@@ -476,6 +503,9 @@ pub(super) fn sample_preset_3d_voxel(
     pos: [i128; 3],
     lazy_volume: Option<LazyVolumeEval>,
 ) -> VoxelSample {
+    if preset == TerrainPreset::EpicOverworld {
+        return sample_epic_overworld_voxel(seed, caves, nz, pos, lazy_volume);
+    }
     let wy = pos[1];
     let (natural, s) = sample_preset_3d_natural(preset, seed, caves, nz, pos, lazy_volume);
     let liquid = match s.sea_level {
@@ -565,6 +595,16 @@ pub(super) fn classify_preset_3d_local(
     include_detail: bool,
     band_voxels: f32,
 ) -> RegionClass {
+    if preset == TerrainPreset::EpicOverworld {
+        return classify_epic_overworld_local(
+            seed,
+            caves,
+            box_min,
+            box_max_incl,
+            include_detail,
+            band_voxels,
+        );
+    }
     let bounds = preset_3d_bounds(preset, caves);
     let span_x = (box_max_incl[0] - box_min[0]).max(0);
     let span_y = (box_max_incl[1] - box_min[1]).max(0);

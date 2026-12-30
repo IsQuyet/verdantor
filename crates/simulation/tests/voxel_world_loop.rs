@@ -18,11 +18,24 @@ fn terrain_generator(config: TerrainConfig, content: &ContentRegistry) -> Terrai
             .filter(|id| id.0 != 0)
             .expect("内置核心包应包含地形自然材质")
     };
+    let rock = resolve("core:rock");
     let palette = TerrainPalette {
         grass: resolve("core:grass"),
         soil: resolve("core:soil"),
-        rock: resolve("core:rock"),
+        rock,
         sand: resolve("core:sand"),
+        snow: content
+            .natural_id_by_name("core:snow")
+            .filter(|id| id.0 != 0)
+            .unwrap_or(rock),
+        glow_crystal: content
+            .natural_id_by_name("core:glow_crystal")
+            .filter(|id| id.0 != 0)
+            .unwrap_or(rock),
+        magma: content
+            .natural_id_by_name("core:magma")
+            .filter(|id| id.0 != 0)
+            .unwrap_or(rock),
     };
     TerrainGenerator::with_palette(config, palette).expect("构造平坦测试地形生成器")
 }

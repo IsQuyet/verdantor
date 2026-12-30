@@ -98,6 +98,9 @@ pub(crate) struct TitleState {
     confirmed_db_faults: HashMap<PathBuf, ConfirmedDbFault>,
 }
 
+/// 标题页「新建世界」表单默认推荐的综合史诗世界预设（底层 `TerrainPreset::default()` 仍保留 `ClassicHills` 以延续历史基准曲线）。
+const DEFAULT_NEW_WORLD_PRESET: TerrainPreset = TerrainPreset::EpicOverworld;
+
 impl TitleState {
     fn new(saves_root: &Path) -> Self {
         Self {
@@ -107,7 +110,7 @@ impl TitleState {
             focused_field: InputField::Name,
             name_input: String::new(),
             seed_input: String::new(),
-            preset: TerrainPreset::default(),
+            preset: DEFAULT_NEW_WORLD_PRESET,
             error: None,
             confirmed_db_faults: HashMap::new(),
         }
@@ -207,7 +210,7 @@ impl TitleState {
         self.focused_field = InputField::Name;
         self.name_input = next_default_world_name(saves_root);
         self.seed_input.clear();
-        self.preset = TerrainPreset::default();
+        self.preset = DEFAULT_NEW_WORLD_PRESET;
         self.pending_delete = None;
         self.error = None;
     }
@@ -707,7 +710,7 @@ fn spawn_new_world_page(card: &mut ChildSpawnerCommands, show_new_world: bool) {
             ))
             .with_child((
                 TitleTextSlot::PresetField,
-                Text::new(TerrainPreset::default().label()),
+                Text::new(DEFAULT_NEW_WORLD_PRESET.label()),
                 TextFont::from_font_size(FontSize::Px(14.0)),
                 TextColor(TEXT_PRIMARY),
             ));
@@ -1921,4 +1924,21 @@ fn format_modified_utc(secs: u64) -> String {
     let year = y + i64::from(month <= 2);
 
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::persist::TempWorldDir;
+
+    #[test]
+    fn new_world_title_state_defaults_to_epic_overworld_while_engine_default_stays_classic() {
+        assert_eq!(TerrainPreset::default(), TerrainPreset::ClassicHills);
+        let dir = TempWorldDir::prepare().expect("temp dir");
+        let mut title = TitleState::new(dir.path());
+        assert_eq!(title.preset, TerrainPreset::EpicOverworld);
+        title.preset = TerrainPreset::SkyIslands;
+        title.prepare_new_world(dir.path());
+        assert_eq!(title.preset, TerrainPreset::EpicOverworld);
+    }
 }

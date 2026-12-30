@@ -2602,9 +2602,16 @@ fn unevaluated_transition_with_pending_supply_ref_wakes_outer_needs_mesh_without
 
 #[test]
 fn all_3d_presets_generate_valid_l0_to_l2_meshes_via_streamer() {
-    use worldgen::TerrainPreset;
+    use worldgen::{TerrainPalette, TerrainPreset};
+
+    assert_eq!(
+        crate::terrain_palette_from_registry(ContentRegistry::builtin_core()),
+        Ok(TerrainPalette::CORE_DEFAULT),
+        "TerrainPalette::CORE_DEFAULT 必须与内置 core 内容包自然材质槽位逐项对齐"
+    );
 
     let presets = [
+        TerrainPreset::EpicOverworld,
         TerrainPreset::AlpineCanyons,
         TerrainPreset::SkyIslands,
         TerrainPreset::CavernLabyrinth,

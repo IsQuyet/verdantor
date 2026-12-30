@@ -11,8 +11,8 @@ use super::{
         sample_coarse_trilinear, sample_l0_cave_grid,
     },
     presets::{
-        classify_preset_3d_local, sample_preset_3d_natural, sample_preset_3d_voxel,
-        try_classify_preset_3d_analytic,
+        classify_preset_3d_local, fill_epic_overworld_lod_halo, generate_epic_overworld_chunk,
+        sample_preset_3d_natural, sample_preset_3d_voxel, try_classify_preset_3d_analytic,
     },
     water_sample,
 };
@@ -1313,6 +1313,9 @@ impl TerrainGenerator {
         }
 
         let nz = self.nz;
+        if preset == TerrainPreset::EpicOverworld {
+            return generate_epic_overworld_chunk(seed, caves, &nz, box_min, eff_lazy);
+        }
         ChunkData::from_fn(|index| {
             let [lx, ly, lz] = index.coords();
             sample_preset_3d_voxel(
@@ -1387,6 +1390,22 @@ impl TerrainGenerator {
                 return (LodHaloFill::EmptyNoBuffers, None);
             }
             voxel::RegionClass::MaybeSurface => {}
+        }
+
+        if preset == TerrainPreset::EpicOverworld {
+            return (
+                fill_epic_overworld_lod_halo(
+                    seed,
+                    caves,
+                    &self.nz,
+                    halo_origin,
+                    step,
+                    eff_lazy,
+                    densities,
+                    materials,
+                ),
+                None,
+            );
         }
 
         let mut and_acc = u8::MAX;

@@ -41,7 +41,10 @@ pub use visual_streamer::{
 };
 pub use world_sync::{ActiveVoxelWorld, VisualHost};
 
-/// 初始化期从只读 [`ContentRegistry`] 解析地形所需的 4 种基础自然材质。
+/// 初始化期从只读 [`ContentRegistry`] 解析地形所需的自然材质表。
+///
+/// `grass` / `soil` / `rock` / `sand` 为必需基础材质；`snow` / `glow_crystal` / `magma`
+/// 为多生态扩展材质，在最小自定义内容包缺省时安全回退至 `rock`。
 pub fn terrain_palette_from_registry(registry: &ContentRegistry) -> Result<TerrainPalette, String> {
     let resolve = |name: &str| -> Result<NaturalId, String> {
         registry
@@ -49,11 +52,21 @@ pub fn terrain_palette_from_registry(registry: &ContentRegistry) -> Result<Terra
             .filter(|id| id.0 != 0)
             .ok_or_else(|| format!("内容包缺少地形必需自然材质 '{name}'"))
     };
+    let resolve_opt = |name: &str, fallback: NaturalId| -> NaturalId {
+        registry
+            .natural_id_by_name(name)
+            .filter(|id| id.0 != 0)
+            .unwrap_or(fallback)
+    };
+    let rock = resolve("core:rock")?;
     Ok(TerrainPalette {
         grass: resolve("core:grass")?,
         soil: resolve("core:soil")?,
-        rock: resolve("core:rock")?,
+        rock,
         sand: resolve("core:sand")?,
+        snow: resolve_opt("core:snow", rock),
+        glow_crystal: resolve_opt("core:glow_crystal", rock),
+        magma: resolve_opt("core:magma", rock),
     })
 }
 

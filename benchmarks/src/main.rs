@@ -267,7 +267,7 @@ where
                      --render-scale <pct>      覆盖 3D 渲染缩放比例（50 | 75 | 85 | 100，支持 % 后缀）\n\
                      --aa <mode>               覆盖 3D 抗锯齿模式（off | smaa | taa | 2x | 4x，默认 smaa）\n\
                      --seed <seed>             指定可复现内存世界种子（支持 0x 十六进制、十进制或文本）\n\
-                     --world-preset <preset>   指定测试世界地形预设（classic_hills | alpine_canyons | sky_islands | cavern_labyrinth | canopy_pillars，默认 classic_hills）\n\
+                     --world-preset <preset>   指定测试世界地形预设（classic_hills | epic_overworld | alpine_canyons | sky_islands | cavern_labyrinth | canopy_pillars，默认 classic_hills）\n\
                      --repro-pose <...>        指定起始相机位姿（x,y,z,yaw,pitch）"
                 );
                 return Ok(None);
