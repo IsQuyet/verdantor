@@ -13,7 +13,10 @@ use storage::{WorldMeta, WorldStorage};
 use voxel::{
     BlockId, ChunkCoord, LodCoord, MAX_LOD_LEVEL, NaturalId, NaturalSample, VOXEL_SIZE_METERS,
 };
-use world::{BLOCK_AIR, ColdChunkSource, VoxelWorld, WorldEditReport};
+use world::{
+    BLOCK_AIR, ColdChunkSource, DEFAULT_ACTIVE_ANCHOR_RADIUS, LOCAL_PLAYER_ANCHOR, VoxelWorld,
+    WorldEditReport,
+};
 
 use renderer::camera::{CameraState, FlyCamera};
 use renderer::light_volume::LightVolumeState;
@@ -623,6 +626,16 @@ fn prepare_edit_stage_ops(
 ) -> Result<(Vec<([i64; 3], BlockId)>, Vec<([f32; 3], i16, NaturalId)>), String> {
     let runtime = runtime.ok_or_else(|| "edit 阶段缺少活跃 BenchWorldRuntime".to_owned())?;
     let vworld = vworld.ok_or_else(|| "edit 阶段缺少活跃 VoxelWorld".to_owned())?;
+    let probe_chunk = ChunkCoord::from_world_voxel(
+        (8.25_f32 / VOXEL_SIZE_METERS).floor() as i64,
+        (24.0_f32 / VOXEL_SIZE_METERS).floor() as i64,
+        (2.25_f32 / VOXEL_SIZE_METERS).floor() as i64,
+    );
+    vworld.set_active_anchor(
+        LOCAL_PLAYER_ANCHOR,
+        probe_chunk,
+        DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    );
     let phys_src = WorldPhysicsSource(vworld);
     let center_hit = runtime
         .physics
@@ -701,6 +714,11 @@ fn prepare_edit_stage_ops(
         center_hit.point_m[2] + 7.2,
     ]);
     *camera = Transform::from_translation(cam_pos).looking_at(look_target, Vec3::Y);
+    vworld.set_active_anchor(
+        LOCAL_PLAYER_ANCHOR,
+        cam_state.chunk_coord(camera.translation),
+        DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    );
     Ok((block_ops, sculpt_ops))
 }
 
@@ -721,6 +739,16 @@ fn prepare_persist_stage_ops(
 ) -> Result<PersistStagePlan, String> {
     let runtime = runtime.ok_or_else(|| "persist 阶段缺少活跃 BenchWorldRuntime".to_owned())?;
     let vworld = vworld.ok_or_else(|| "persist 阶段缺少活跃 VoxelWorld".to_owned())?;
+    let probe_chunk = ChunkCoord::from_world_voxel(
+        (8.25_f32 / VOXEL_SIZE_METERS).floor() as i64,
+        (24.0_f32 / VOXEL_SIZE_METERS).floor() as i64,
+        (2.25_f32 / VOXEL_SIZE_METERS).floor() as i64,
+    );
+    vworld.set_active_anchor(
+        LOCAL_PLAYER_ANCHOR,
+        probe_chunk,
+        DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    );
     let phys_src = WorldPhysicsSource(vworld);
     let center_hit = runtime
         .physics
@@ -818,6 +846,11 @@ fn prepare_persist_stage_ops(
     cam_state.pitch = -0.24;
     camera.translation = cam_state.local_from_world(eye_pos);
     camera.rotation = Quat::from_euler(EulerRot::YXZ, cam_state.yaw, cam_state.pitch, 0.0);
+    vworld.set_active_anchor(
+        LOCAL_PLAYER_ANCHOR,
+        cam_state.chunk_coord(camera.translation),
+        DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    );
 
     Ok(PersistStagePlan {
         block_ops,
@@ -1170,6 +1203,7 @@ fn verify_persist_stage_b_in_process(
             2 => 6,
             _ => 3,
         };
+        vworld.set_active_anchor(LOCAL_PLAYER_ANCHOR, l1_focus, DEFAULT_ACTIVE_ANCHOR_RADIUS);
         streamer.update_focus(&vworld, l1_focus, l1_root_radius);
         streamer.wait_until_idle(&vworld, &mut events);
         if vworld.vdb_has_chunk(brick_chunk) {
@@ -1193,6 +1227,11 @@ fn verify_persist_stage_b_in_process(
         events.clear();
     }
 
+    vworld.set_active_anchor(
+        LOCAL_PLAYER_ANCHOR,
+        expectation.focus_chunk,
+        DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    );
     let t_reload = Instant::now();
     streamer.update_focus(&vworld, expectation.focus_chunk, 3);
     streamer.wait_until_idle(&vworld, &mut events);
@@ -1211,6 +1250,7 @@ fn verify_persist_stage_b_in_process(
         .focus_chunk
         .offset(24, 0, 0)
         .ok_or_else(|| "persist 384m 远距卸载焦点溢出".to_owned())?;
+    vworld.set_active_anchor(LOCAL_PLAYER_ANCHOR, far_focus, DEFAULT_ACTIVE_ANCHOR_RADIUS);
     streamer.update_focus(&vworld, far_focus, 3);
     streamer.wait_until_idle(&vworld, &mut events);
     physics.clear();
@@ -1224,6 +1264,11 @@ fn verify_persist_stage_b_in_process(
     }
 
     events.clear();
+    vworld.set_active_anchor(
+        LOCAL_PLAYER_ANCHOR,
+        expectation.focus_chunk,
+        DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    );
     let t_reenter = Instant::now();
     streamer.update_focus(&vworld, expectation.focus_chunk, 3);
     streamer.wait_until_idle(&vworld, &mut events);

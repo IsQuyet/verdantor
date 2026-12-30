@@ -13,7 +13,7 @@ use simulation::{
     pick_voxel_from_hit, preview_placement,
 };
 use voxel::{CHUNK_EDGE, ChunkCoord, VOXEL_SIZE_METERS};
-use world::VoxelWorld;
+use world::{DEFAULT_ACTIVE_ANCHOR_RADIUS, LOCAL_PLAYER_ANCHOR, VoxelWorld};
 
 use crate::app::runtime::WorldRuntime;
 use crate::camera::ClientStep;
@@ -510,6 +510,12 @@ fn handle_editing(
     }
 
     let origin_m = input.cam_state.world_meters_f32(input.camera.translation);
+    // 防止首帧未移动直接编辑时活跃区锚点滞后于相机所在区块。
+    vworld.set_active_anchor(
+        LOCAL_PLAYER_ANCHOR,
+        input.cam_state.chunk_coord(input.camera.translation),
+        DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    );
     let forward = *input.camera.forward();
     let aim_hit = match runtime.physics.raycast_aim(
         origin_m,

@@ -8,9 +8,9 @@ mod queries;
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use voxel::{
@@ -103,6 +103,100 @@ pub struct WorldChange {
     pub modified_voxels: usize,
 }
 
+/// 权威近身活跃区锚点唯一标识（单机本地玩家默认使用 [`LOCAL_PLAYER_ANCHOR`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ActiveAnchorId(pub u64);
+
+/// 单机本地玩家默认活跃锚点票据。
+pub const LOCAL_PLAYER_ANCHOR: ActiveAnchorId = ActiveAnchorId(0);
+
+/// 活跃锚点默认切比雪夫半径（区块单位）：`±3` 块覆盖 `±48m`（单块 16m），
+/// 囊括步行 AABB、编辑可达距离、球形雕刻波及块与 `3×3×3` 构网邻域。
+pub const DEFAULT_ACTIVE_ANCHOR_RADIUS: i64 = 3;
+
+/// 淘汰滞回余量（区块单位）：仅淘汰超出所有活跃锚点 `radius + 1` 之外的条目，避免边界往复抖动。
+const ACTIVE_ANCHOR_HYSTERESIS: i64 = 1;
+
+/// 无显式活跃锚点时的突发缓存上限（FIFO 驱逐），避免无锚点调用重复生成且保证内存有界。
+const UNANCHORED_BURST_CAP: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveAnchor {
+    center: ChunkCoord,
+    radius: i64,
+}
+
+impl ActiveAnchor {
+    #[inline]
+    fn contains(self, coord: ChunkCoord, padding: i64) -> bool {
+        let limit = i128::from(self.radius).saturating_add(i128::from(padding));
+        let dx = i128::from(coord.x) - i128::from(self.center.x);
+        let dy = i128::from(coord.y) - i128::from(self.center.y);
+        let dz = i128::from(coord.z) - i128::from(self.center.z);
+        dx.abs() <= limit && dy.abs() <= limit && dz.abs() <= limit
+    }
+}
+
+/// 独立于 `VdbVolume` 与视觉视距的近身活跃区块只读驻留表（缓存未修改基线与已落盘冷块）。
+#[derive(Default)]
+struct ActiveChunkResidency {
+    anchors: HashMap<ActiveAnchorId, ActiveAnchor>,
+    chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
+    /// 仅在 `anchors.is_empty()` 的突发缓存模式下维护，与 `chunks` 保持严格一一对应。
+    burst_order: VecDeque<ChunkCoord>,
+}
+
+impl ActiveChunkResidency {
+    #[inline]
+    fn is_in_any_anchor(&self, coord: ChunkCoord, padding: i64) -> bool {
+        self.anchors
+            .values()
+            .any(|anchor| anchor.contains(coord, padding))
+    }
+
+    fn evict_outside_anchors(&mut self) {
+        if self.anchors.is_empty() {
+            self.chunks.clear();
+            self.burst_order.clear();
+            return;
+        }
+        let anchors = &self.anchors;
+        self.chunks.retain(|&coord, _| {
+            anchors
+                .values()
+                .any(|anchor| anchor.contains(coord, ACTIVE_ANCHOR_HYSTERESIS))
+        });
+    }
+
+    fn remove_chunk(&mut self, coord: ChunkCoord) {
+        if self.chunks.remove(&coord).is_some() && !self.burst_order.is_empty() {
+            self.burst_order.retain(|&c| c != coord);
+        }
+    }
+
+    fn insert_if_eligible(&mut self, coord: ChunkCoord, chunk: Arc<ChunkData>) -> Arc<ChunkData> {
+        if let Some(existing) = self.chunks.get(&coord) {
+            return Arc::clone(existing);
+        }
+        if !self.anchors.is_empty() {
+            if self.is_in_any_anchor(coord, 0) {
+                self.chunks.insert(coord, Arc::clone(&chunk));
+            }
+            return chunk;
+        }
+        while self.chunks.len() >= UNANCHORED_BURST_CAP {
+            let Some(oldest) = self.burst_order.pop_front() else {
+                self.chunks.clear();
+                break;
+            };
+            self.chunks.remove(&oldest);
+        }
+        self.chunks.insert(coord, Arc::clone(&chunk));
+        self.burst_order.push_back(coord);
+        chunk
+    }
+}
+
 /// 纯净的多尺度权威体素世界数据核。
 pub struct VoxelWorld {
     generator: TerrainGenerator,
@@ -110,6 +204,8 @@ pub struct VoxelWorld {
     vdb: VdbVolume,
     /// 当前已物化在 `vdb` 中的 L0 区块集合（含折叠回 `AIR` 但仍待持久化/刷写的页）。
     vdb_present: HashSet<ChunkCoord>,
+    /// 独立于 `vdb_present` 与视觉视距的近身活跃只读区块驻留缓存（未修改基线或已落盘冷块）。
+    active_residency: RwLock<ActiveChunkResidency>,
     /// 尚未转入检查点刷写、严禁从 `vdb` 冷淘汰的内存脏块集合。
     dirty_chunks: HashSet<ChunkCoord>,
     /// 已移交外部检查点写入、等待回执确认前严禁冷淘汰的在途脏块集合。
@@ -142,6 +238,7 @@ impl VoxelWorld {
             cold_source: None,
             vdb: VdbVolume::new(emissive_rules),
             vdb_present: HashSet::new(),
+            active_residency: RwLock::new(ActiveChunkResidency::default()),
             dirty_chunks: HashSet::new(),
             flushing_chunks: HashSet::new(),
             persisted_dirty: HashSet::new(),
@@ -318,6 +415,52 @@ impl VoxelWorld {
         self.dirty_chunks.len() + self.flushing_chunks.len()
     }
 
+    /// 登记或更新权威近身活跃区锚点。
+    ///
+    /// 仅更新锚点表并按 `radius + 1` 滞回余量淘汰越界缓存条目，绝不同步预生成整盒区块。
+    pub fn set_active_anchor(&self, id: ActiveAnchorId, center: ChunkCoord, radius: i64) {
+        let anchor = ActiveAnchor {
+            center,
+            radius: radius.max(0),
+        };
+        if self.read_residency().anchors.get(&id) == Some(&anchor) {
+            return;
+        }
+        let mut residency = self.write_residency();
+        if residency.anchors.get(&id) == Some(&anchor) {
+            return;
+        }
+        let was_empty = residency.anchors.is_empty();
+        residency.anchors.insert(id, anchor);
+        if was_empty {
+            residency.burst_order.clear();
+        }
+        residency.evict_outside_anchors();
+    }
+
+    /// 移除指定活跃锚点，并淘汰超出剩余锚点（含 `+1` 滞回余量）之外的缓存条目。
+    pub fn remove_active_anchor(&self, id: ActiveAnchorId) {
+        let mut residency = self.write_residency();
+        if residency.anchors.remove(&id).is_some() {
+            residency.evict_outside_anchors();
+        }
+    }
+
+    /// 清空全部活跃锚点并立即释放全部驻留缓存条目。
+    pub fn clear_active_anchors(&self) {
+        let mut residency = self.write_residency();
+        residency.anchors.clear();
+        residency.chunks.clear();
+        residency.burst_order.clear();
+    }
+
+    /// 返回当前驻留在近身活跃缓存中的只读区块数量。
+    #[inline]
+    #[must_use]
+    pub fn active_resident_chunk_count(&self) -> usize {
+        self.read_residency().chunks.len()
+    }
+
     /// 返回尚未转入刷写快照的内存脏块数量。
     #[inline]
     #[must_use]
@@ -328,6 +471,57 @@ impl VoxelWorld {
     /// 按 FIFO 顺序一次性取走全部待消费的紧凑变更通知。
     pub fn drain_changes(&mut self) -> Vec<WorldChange> {
         std::mem::take(&mut self.pending_changes)
+    }
+
+    #[inline]
+    fn read_residency(&self) -> RwLockReadGuard<'_, ActiveChunkResidency> {
+        self.active_residency
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    fn write_residency(&self) -> RwLockWriteGuard<'_, ActiveChunkResidency> {
+        self.active_residency
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    pub(super) fn get_active_chunk(&self, coord: ChunkCoord) -> Option<Arc<ChunkData>> {
+        self.read_residency().chunks.get(&coord).cloned()
+    }
+
+    #[inline]
+    pub(super) fn is_in_active_anchor(&self, coord: ChunkCoord) -> bool {
+        let residency = self.read_residency();
+        !residency.anchors.is_empty() && residency.is_in_any_anchor(coord, 0)
+    }
+
+    pub(super) fn insert_active_chunk_if_eligible(
+        &self,
+        coord: ChunkCoord,
+        chunk: Arc<ChunkData>,
+    ) -> Arc<ChunkData> {
+        // 先在读锁下快速排除非锚点外请求，避免远景采样与活跃区争抢写锁。
+        {
+            let residency = self.read_residency();
+            if let Some(existing) = residency.chunks.get(&coord) {
+                return Arc::clone(existing);
+            }
+            if !residency.anchors.is_empty() && !residency.is_in_any_anchor(coord, 0) {
+                return chunk;
+            }
+        }
+        self.write_residency().insert_if_eligible(coord, chunk)
+    }
+
+    #[inline]
+    pub(super) fn invalidate_active_chunk(&mut self, coord: ChunkCoord) {
+        self.active_residency
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_chunk(coord);
     }
 
     #[inline]

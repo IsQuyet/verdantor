@@ -10,13 +10,14 @@ use voxel::{
 use super::{VOXEL_WORLD_GEN_SCRATCH, VoxelWorld};
 
 impl VoxelWorld {
-    /// 只读采样任意世界体素坐标（`VdbVolume` -> 冷块源 -> 程序化基线）；冷读失败明确返回 `Err`。
+    /// 只读采样任意世界体素坐标（`VdbVolume` -> 活跃区驻留 -> 冷块源 -> 程序化基线）；冷读失败明确返回 `Err`。
     pub fn sample_voxel(&self, coord: [i64; 3]) -> io::Result<VoxelSample> {
         let mut cache = None;
         self.sample_voxel_cached(coord, &mut cache)
     }
 
-    /// 带单块冷缓存的只读体素采样；优先命中内存 `VdbVolume`，冷读失败明确返回 `Err` 且不污染缓存。
+    /// 带单块冷缓存的只读体素采样；优先命中内存 `VdbVolume` 与近身活跃区驻留，
+    /// 锚点外单格采样保持轻量回退 `sample_l0_voxel`，冷读失败明确返回 `Err` 且不污染缓存。
     pub fn sample_voxel_cached(
         &self,
         coord: [i64; 3],
@@ -26,8 +27,23 @@ impl VoxelWorld {
         if self.vdb_present.contains(&cc) {
             return Ok(self.vdb.get_voxel(coord[0], coord[1], coord[2]));
         }
+        let lp = LocalPos::from_world_voxel(coord[0], coord[1], coord[2]);
+        if let Some(resident) = self.get_active_chunk(cc) {
+            let sample = resident.get(lp.index());
+            if !cache.as_ref().is_some_and(|(cached_cc, cached)| {
+                *cached_cc == cc && Arc::ptr_eq(cached, &resident)
+            }) {
+                *cache = Some((cc, resident));
+            }
+            return Ok(sample);
+        }
+        if self.is_in_active_anchor(cc) {
+            let loaded = self.sample_chunk(cc)?;
+            let sample = loaded.get(lp.index());
+            *cache = Some((cc, loaded));
+            return Ok(sample);
+        }
         if let Some(cold_source) = self.cold_source.as_deref() {
-            let lp = LocalPos::from_world_voxel(coord[0], coord[1], coord[2]);
             if let Some((cached_cc, cached_chunk)) = cache.as_ref()
                 && *cached_cc == cc
             {
@@ -35,24 +51,31 @@ impl VoxelWorld {
             }
             if let Some(loaded) = cold_source.load_chunk(cc)? {
                 let sample = loaded.get(lp.index());
-                *cache = Some((cc, loaded));
+                let cached = self.insert_active_chunk_if_eligible(cc, loaded);
+                *cache = Some((cc, cached));
                 return Ok(sample);
             }
         }
         Ok(self.generator.sample_l0_voxel(coord[0], coord[1], coord[2]))
     }
 
-    /// 只读获取单个 32³ L0 区块的不可变快照（`VdbVolume` -> 冷块源 -> 程序化基线）；冷读失败明确返回 `Err`。
+    /// 只读获取单个 32³ L0 区块的不可变快照（`VdbVolume` -> 活跃区驻留 -> 冷块源 -> 程序化基线）；
+    /// 冷读失败明确返回 `Err` 且不缓存错误、不回退程序化基线。
     pub fn sample_chunk(&self, coord: ChunkCoord) -> io::Result<Arc<ChunkData>> {
         if self.vdb_present.contains(&coord) {
             return Ok(self.vdb.get_chunk_arc_or_uniform(coord));
         }
-        if let Some(cold_source) = self.cold_source.as_deref()
+        if let Some(resident) = self.get_active_chunk(coord) {
+            return Ok(resident);
+        }
+        let chunk = if let Some(cold_source) = self.cold_source.as_deref()
             && let Some(loaded) = cold_source.load_chunk(coord)?
         {
-            return Ok(loaded);
-        }
-        Ok(self.generate_chunk_arc(coord))
+            loaded
+        } else {
+            self.generate_chunk_arc(coord)
+        };
+        Ok(self.insert_active_chunk_if_eligible(coord, chunk))
     }
 
     /// 只读批量采样轴对齐体素盒 `[min_voxel, min_voxel + dims)`（Z 主序写入 `out`）。
@@ -391,11 +414,17 @@ impl VoxelWorld {
             (ov_max[1] - origin[1]) as u8,
             (ov_max[2] - origin[2]) as u8,
         ];
+        if let Some(resident) = self.get_active_chunk(cc) {
+            return Ok(RegionSummary::from_chunk_subbox(
+                &resident, local_min, local_max, emissive,
+            ));
+        }
         if let Some(cold_source) = self.cold_source.as_deref()
             && let Some(chunk) = cold_source.load_chunk(cc)?
         {
+            let cached = self.insert_active_chunk_if_eligible(cc, chunk);
             return Ok(RegionSummary::from_chunk_subbox(
-                &chunk, local_min, local_max, emissive,
+                &cached, local_min, local_max, emissive,
             ));
         }
         if let Some(uni) = self

@@ -267,6 +267,7 @@ impl VoxelWorld {
             if self.vdb_present.remove(&coord) {
                 self.vdb.set_chunk_arc(coord, Arc::clone(&self.air_chunk));
             }
+            self.invalidate_active_chunk(coord);
         }
     }
 
@@ -305,6 +306,7 @@ impl VoxelWorld {
                 self.vdb.set_chunk_arc(coord, Arc::clone(&chunk));
             }
             self.vdb_present.insert(coord);
+            self.invalidate_active_chunk(coord);
             latest_by_coord.insert(coord, chunk);
         }
 
@@ -395,6 +397,7 @@ impl VoxelWorld {
             if !self.is_chunk_dirty_or_flushing(coord) {
                 self.vdb_present.remove(&coord);
                 self.vdb.set_chunk_arc(coord, Arc::clone(&self.air_chunk));
+                self.invalidate_active_chunk(coord);
             }
         } else {
             if self.cold_source.is_none() {

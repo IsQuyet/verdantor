@@ -5,6 +5,7 @@ use physics::{
     CHARACTER_EYE_HEIGHT, CharacterInput, CharacterState, character_sweep_aabb, step_character,
 };
 use simulation::WorldPhysicsSource;
+use world::{DEFAULT_ACTIVE_ANCHOR_RADIUS, LOCAL_PLAYER_ANCHOR};
 
 use crate::app::runtime::WorldRuntime;
 use crate::camera::ClientStep;
@@ -95,6 +96,14 @@ fn control_player_movement(
 ) {
     let keys = &input.keys;
     let cam_state = &input.cam_state;
+    let current_chunk = cam_state.chunk_coord(camera.translation);
+    if let Some(world) = voxel_world.0.as_ref() {
+        world.set_active_anchor(
+            LOCAL_PLAYER_ANCHOR,
+            current_chunk,
+            DEFAULT_ACTIVE_ANCHOR_RADIUS,
+        );
+    }
     let playing = input.menu.as_deref().is_none_or(PauseMenuState::is_playing);
     let window_focused = input.primary.single().is_ok_and(|w| w.focused);
     if !cam_state.interactive || !playing || !window_focused || !cam_state.cursor_locked {
@@ -158,6 +167,16 @@ fn control_player_movement(
                     FLY_BASE_SPEED_MPS
                 };
                 camera.translation += dir.normalize() * speed * dt;
+                let next_chunk = cam_state.chunk_coord(camera.translation);
+                if next_chunk != current_chunk
+                    && let Some(world) = voxel_world.0.as_ref()
+                {
+                    world.set_active_anchor(
+                        LOCAL_PLAYER_ANCHOR,
+                        next_chunk,
+                        DEFAULT_ACTIVE_ANCHOR_RADIUS,
+                    );
+                }
             }
         }
         MoveMode::Walk => {
@@ -185,6 +204,14 @@ fn control_player_movement(
                         runtime.physics.collider(),
                     );
                     camera.translation = cam_state.local_from_world(player.character.eye_pos());
+                    let next_chunk = cam_state.chunk_coord(camera.translation);
+                    if next_chunk != current_chunk {
+                        world.set_active_anchor(
+                            LOCAL_PLAYER_ANCHOR,
+                            next_chunk,
+                            DEFAULT_ACTIVE_ANCHOR_RADIUS,
+                        );
+                    }
                 }
                 Err(err) => {
                     warn!("步行近身物理采样失败，暂停角色移动: {err}");

@@ -15,8 +15,11 @@ use renderer::world_sync::{ActiveVoxelWorld, VisualHost, WorldSyncState};
 use storage::{
     PersistedPlayerState, SaveCheckpoint, StorageStats, WorldMeta, WorldStorage, parse_seed_input,
 };
-use voxel::{ChunkCoord, ChunkData, MAX_LOD_LEVEL};
-use world::{ChunkUniformSummary, ColdChunkSource, VoxelWorld};
+use voxel::{CHUNK_SIZE_METERS, ChunkCoord, ChunkData, MAX_LOD_LEVEL};
+use world::{
+    ChunkUniformSummary, ColdChunkSource, DEFAULT_ACTIVE_ANCHOR_RADIUS, LOCAL_PLAYER_ANCHOR,
+    VoxelWorld,
+};
 use worldgen::{GENERATOR_VERSION, TerrainConfig, TerrainPreset};
 
 /// 解析 CLI `--seed <seed>` 参数（支持 `0x` 十六进制、十进制或文本）。
@@ -236,6 +239,21 @@ impl WorldRuntime {
             }
             None => VoxelWorld::new(generator, emissive),
         };
+        let initial_pos = storage
+            .as_ref()
+            .map_or(renderer::camera::CameraState::DEFAULT_SPAWN_POS, |s| {
+                s.meta().player_pos
+            });
+        let initial_chunk = ChunkCoord::new(
+            (initial_pos[0] / CHUNK_SIZE_METERS).floor() as i64,
+            (initial_pos[1] / CHUNK_SIZE_METERS).floor() as i64,
+            (initial_pos[2] / CHUNK_SIZE_METERS).floor() as i64,
+        );
+        vworld.set_active_anchor(
+            LOCAL_PLAYER_ANCHOR,
+            initial_chunk,
+            DEFAULT_ACTIVE_ANCHOR_RADIUS,
+        );
         let streamer = VisualStreamer::new(
             generator,
             Arc::clone(content),

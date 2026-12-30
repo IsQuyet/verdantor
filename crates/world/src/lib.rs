@@ -10,5 +10,6 @@ mod voxel_world;
 pub use edit::{BLOCK_AIR, EditOutcome, block_dirty_chunks, natural_dirty_chunks};
 pub use lod_overlay::{LodOverlay, edited_voxels_touch_lod_halo};
 pub use voxel_world::{
-    ChunkUniformSummary, ColdChunkSource, VdbUndoError, VoxelWorld, WorldChange, WorldEditReport,
+    ActiveAnchorId, ChunkUniformSummary, ColdChunkSource, DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    LOCAL_PLAYER_ANCHOR, VdbUndoError, VoxelWorld, WorldChange, WorldEditReport,
 };

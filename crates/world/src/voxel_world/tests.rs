@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -13,11 +13,15 @@ use voxel::{
 };
 use worldgen::{TerrainConfig, TerrainGenerator};
 
-use super::{ChunkUniformSummary, ColdChunkSource, VoxelWorld};
+use super::{
+    ActiveAnchorId, ChunkUniformSummary, ColdChunkSource, DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    LOCAL_PLAYER_ANCHOR, UNANCHORED_BURST_CAP, VoxelWorld,
+};
 use crate::VdbUndoError;
 
 struct MockColdSource {
-    chunks: HashMap<ChunkCoord, Arc<ChunkData>>,
+    chunks: Mutex<HashMap<ChunkCoord, Arc<ChunkData>>>,
+    load_counts: Mutex<HashMap<ChunkCoord, usize>>,
     fail_coord: Option<ChunkCoord>,
     readonly: AtomicBool,
     readonly_reason: Option<String>,
@@ -26,27 +30,42 @@ struct MockColdSource {
 impl MockColdSource {
     fn new() -> Self {
         Self {
-            chunks: HashMap::new(),
+            chunks: Mutex::new(HashMap::new()),
+            load_counts: Mutex::new(HashMap::new()),
             fail_coord: None,
             readonly: AtomicBool::new(false),
             readonly_reason: None,
         }
     }
+
+    fn insert_chunk(&self, coord: ChunkCoord, chunk: Arc<ChunkData>) {
+        self.chunks.lock().unwrap().insert(coord, chunk);
+    }
+
+    fn load_count(&self, coord: ChunkCoord) -> usize {
+        self.load_counts
+            .lock()
+            .unwrap()
+            .get(&coord)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 impl ColdChunkSource for MockColdSource {
     fn load_chunk(&self, coord: ChunkCoord) -> io::Result<Option<Arc<ChunkData>>> {
+        *self.load_counts.lock().unwrap().entry(coord).or_insert(0) += 1;
         if self.fail_coord == Some(coord) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "simulated cold chunk read error",
             ));
         }
-        Ok(self.chunks.get(&coord).cloned())
+        Ok(self.chunks.lock().unwrap().get(&coord).cloned())
     }
 
     fn saved_chunk_coords(&self) -> Vec<ChunkCoord> {
-        let mut coords: Vec<ChunkCoord> = self.chunks.keys().copied().collect();
+        let mut coords: Vec<ChunkCoord> = self.chunks.lock().unwrap().keys().copied().collect();
         coords.sort_unstable();
         coords
     }
@@ -55,9 +74,10 @@ impl ColdChunkSource for MockColdSource {
         &self,
         coords: &[ChunkCoord],
     ) -> HashMap<ChunkCoord, ChunkUniformSummary> {
+        let chunks = self.chunks.lock().unwrap();
         let mut out = HashMap::new();
         for &coord in coords {
-            if let Some(chunk) = self.chunks.get(&coord)
+            if let Some(chunk) = chunks.get(&coord)
                 && (chunk.uniform_value().is_some() || chunk.solid_uniform_value().is_some())
             {
                 out.insert(
@@ -185,14 +205,14 @@ fn cold_read_errors_propagate_without_falling_back_to_baseline() {
     let neighbor_coord = ChunkCoord::new(1, 5, 1);
     let air_baseline_coord = ChunkCoord::new(10, 5, 10);
     let mut mock = MockColdSource::new();
-    mock.chunks.insert(
+    mock.insert_chunk(
         bad_coord,
         Arc::new(ChunkData::uniform(VoxelSample {
             block: BlockId(5),
             ..VoxelSample::AIR
         })),
     );
-    mock.chunks.insert(
+    mock.insert_chunk(
         air_baseline_coord,
         Arc::new(ChunkData::uniform(VoxelSample::AIR)),
     );
@@ -325,4 +345,222 @@ fn checkpoint_failure_restores_dirty_chunks_and_success_evicts_cold_pages() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn active_residency_reuses_arc_and_respects_single_cold_read() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<VoxelWorld>();
+
+    let cold_coord = ChunkCoord::new(1, 0, 1);
+    let baseline_coord = ChunkCoord::new(0, 0, 0);
+    let outside_coord = ChunkCoord::new(10, 0, 10);
+    let mock = Arc::new(MockColdSource::new());
+    mock.insert_chunk(
+        cold_coord,
+        Arc::new(ChunkData::uniform(VoxelSample {
+            block: BlockId(6),
+            ..VoxelSample::AIR
+        })),
+    );
+    let world = VoxelWorld::with_cold_source(
+        flat_generator(),
+        empty_emissive(),
+        Arc::clone(&mock) as Arc<dyn ColdChunkSource>,
+    );
+    // 设置锚点只登记票据与淘汰越界项，绝不同步预生成整盒。
+    world.set_active_anchor(
+        LOCAL_PLAYER_ANCHOR,
+        ChunkCoord::new(0, 0, 0),
+        DEFAULT_ACTIVE_ANCHOR_RADIUS,
+    );
+    assert_eq!(world.active_resident_chunk_count(), 0);
+
+    let c1 = world.sample_chunk(cold_coord).unwrap();
+    let c2 = world.sample_chunk(cold_coord).unwrap();
+    assert!(Arc::ptr_eq(&c1, &c2));
+    assert_eq!(mock.load_count(cold_coord), 1);
+    assert_eq!(world.active_resident_chunk_count(), 1);
+
+    // `sample_voxel_cached` 优先命中活跃驻留并回填单块热缓存，不触发二次冷读。
+    let mut hot = None;
+    let v = world
+        .sample_voxel_cached(cold_coord.origin_voxel().unwrap(), &mut hot)
+        .unwrap();
+    assert_eq!(v.block, BlockId(6));
+    assert_eq!(mock.load_count(cold_coord), 1);
+    assert!(
+        hot.as_ref()
+            .is_some_and(|(cc, arc)| *cc == cold_coord && Arc::ptr_eq(arc, &c1))
+    );
+
+    // 未修改程序化基线块同样只生成一次并复用同一 Arc。
+    let b1 = world.sample_chunk(baseline_coord).unwrap();
+    let b2 = world.sample_chunk(baseline_coord).unwrap();
+    assert!(Arc::ptr_eq(&b1, &b2));
+    assert_eq!(world.active_resident_chunk_count(), 2);
+
+    // 锚点外单格采样保持轻量，不触发整块驻留写入。
+    let _ = world
+        .sample_voxel_cached(outside_coord.origin_voxel().unwrap(), &mut hot)
+        .unwrap();
+    assert_eq!(world.active_resident_chunk_count(), 2);
+
+    // 锚点外冷块即便 `sample_chunk` 读取也不污染活跃驻留表。
+    let _ = world.sample_chunk(outside_coord).unwrap();
+    assert_eq!(world.active_resident_chunk_count(), 2);
+}
+
+#[test]
+fn active_anchor_hysteresis_and_multi_anchor_eviction() {
+    let world = VoxelWorld::new(flat_generator(), empty_emissive());
+    let anchor_b = ActiveAnchorId(1);
+    world.set_active_anchor(LOCAL_PLAYER_ANCHOR, ChunkCoord::new(0, 0, 0), 3);
+
+    let edge = ChunkCoord::new(3, 0, 0);
+    let edge_arc = world.sample_chunk(edge).unwrap();
+    assert_eq!(world.active_resident_chunk_count(), 1);
+
+    // 移至 (-1, 0, 0) 后，edge 距新中心 4 块，仍在 radius(3) + 滞回(1) 内 -> 严禁淘汰。
+    world.set_active_anchor(LOCAL_PLAYER_ANCHOR, ChunkCoord::new(-1, 0, 0), 3);
+    assert_eq!(world.active_resident_chunk_count(), 1);
+    let edge_again = world.sample_chunk(edge).unwrap();
+    assert!(Arc::ptr_eq(&edge_arc, &edge_again));
+
+    // 在滞回带内未命中的块不应主动写入驻留缓存。
+    let hysteresis_miss = ChunkCoord::new(3, 0, 1);
+    let _ = world.sample_chunk(hysteresis_miss).unwrap();
+    assert_eq!(world.active_resident_chunk_count(), 1);
+
+    // 额外登记锚点 B 覆盖 edge，即使主锚点移远仍应保留。
+    world.set_active_anchor(anchor_b, ChunkCoord::new(4, 0, 0), 2);
+    world.set_active_anchor(LOCAL_PLAYER_ANCHOR, ChunkCoord::new(-2, 0, 0), 3);
+    assert_eq!(world.active_resident_chunk_count(), 1);
+
+    // 移除锚点 B 后，edge 距主锚点 5 块（> 3 + 1），应干净淘汰。
+    world.remove_active_anchor(anchor_b);
+    assert_eq!(world.active_resident_chunk_count(), 0);
+
+    // 清空所有锚点同时清空驻留表。
+    let _ = world.sample_chunk(ChunkCoord::new(-2, 0, 0)).unwrap();
+    assert_eq!(world.active_resident_chunk_count(), 1);
+    world.clear_active_anchors();
+    assert_eq!(world.active_resident_chunk_count(), 0);
+}
+
+#[test]
+fn edits_undo_and_checkpoint_eviction_invalidate_active_residency() {
+    let mock = Arc::new(MockColdSource::new());
+    let mut world = VoxelWorld::with_cold_source(
+        flat_generator(),
+        empty_emissive(),
+        Arc::clone(&mock) as Arc<dyn ColdChunkSource>,
+    );
+    let target = [8_i64, 192, 8];
+    let coord = ChunkCoord::from_world_voxel(target[0], target[1], target[2]);
+    world.set_active_anchor(LOCAL_PLAYER_ANCHOR, coord, DEFAULT_ACTIVE_ANCHOR_RADIUS);
+
+    // 预热基线块进活跃驻留表。
+    let base_arc = world.sample_chunk(coord).unwrap();
+    assert_eq!(
+        base_arc
+            .get(LocalPos::from_world_voxel(8, 192, 8).index())
+            .block,
+        BlockId(0)
+    );
+    assert_eq!(world.active_resident_chunk_count(), 1);
+    assert_eq!(mock.load_count(coord), 1);
+
+    // 编辑写入后立即失效驻留旧快照并读到新值（load_cold_bases 直接复用活跃驻留不重读冷盘）；
+    // 撤销折叠回基线同样不返回旧数据。
+    let (_, undo) = world
+        .commit_vdb_edits(&[(
+            WorldVoxel::new(8, 192, 8),
+            VoxelSample {
+                block: BlockId(5),
+                ..VoxelSample::AIR
+            },
+        )])
+        .unwrap();
+    assert_eq!(mock.load_count(coord), 1);
+    assert_eq!(world.active_resident_chunk_count(), 0);
+    assert_eq!(world.sample_voxel(target).unwrap().block, BlockId(5));
+    world.apply_vdb_undo(undo).unwrap();
+    assert_eq!(world.sample_voxel(target).unwrap().block, BlockId(0));
+
+    // 编辑 -> 刷盘成功释放冷页：模拟冷盘已落盘为 BlockId(9)，随后读取绝不能命中旧缓存。
+    let _ = world.edit_block(target, BlockId(9)).unwrap();
+    let batch = world.take_dirty_chunks_for_checkpoint();
+    assert_eq!(batch.len(), 1);
+    mock.insert_chunk(coord, Arc::clone(&batch[0].1));
+    world.apply_checkpoint_result(true, &[]);
+    assert!(!world.vdb_has_chunk(coord));
+    assert_eq!(world.active_resident_chunk_count(), 0);
+
+    let reloaded = world.sample_chunk(coord).unwrap();
+    assert_eq!(
+        reloaded
+            .get(LocalPos::from_world_voxel(8, 192, 8).index())
+            .block,
+        BlockId(9)
+    );
+    // 预热基线时查过 1 次冷盘（未命中），检查点释放后首次重载再查 1 次（命中新值）。
+    assert_eq!(mock.load_count(coord), 2);
+
+    // 再次从驻留命中应直接复用，不重复访问冷盘。
+    let reloaded_again = world.sample_chunk(coord).unwrap();
+    assert!(Arc::ptr_eq(&reloaded, &reloaded_again));
+    assert_eq!(mock.load_count(coord), 2);
+}
+
+#[test]
+fn cold_read_error_inside_active_anchor_is_never_cached_or_masked() {
+    let bad_coord = ChunkCoord::new(0, 5, 0);
+    let mut mock = MockColdSource::new();
+    mock.fail_coord = Some(bad_coord);
+    let mock = Arc::new(mock);
+    let world = VoxelWorld::with_cold_source(
+        flat_generator(),
+        empty_emissive(),
+        Arc::clone(&mock) as Arc<dyn ColdChunkSource>,
+    );
+    world.set_active_anchor(LOCAL_PLAYER_ANCHOR, bad_coord, DEFAULT_ACTIVE_ANCHOR_RADIUS);
+
+    for _ in 0..2 {
+        assert_eq!(
+            world.sample_chunk(bad_coord).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut cache = None;
+        assert_eq!(
+            world
+                .sample_voxel_cached(bad_coord.origin_voxel().unwrap(), &mut cache)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(cache.is_none());
+        assert_eq!(world.active_resident_chunk_count(), 0);
+    }
+    assert_eq!(mock.load_count(bad_coord), 4);
+}
+
+#[test]
+fn unanchored_burst_window_reuses_chunks_and_stays_bounded() {
+    let world = VoxelWorld::new(flat_generator(), empty_emissive());
+    let first = ChunkCoord::new(0, 0, 0);
+    let a = world.sample_chunk(first).unwrap();
+    let b = world.sample_chunk(first).unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(world.active_resident_chunk_count(), 1);
+
+    for i in 1..=(UNANCHORED_BURST_CAP as i64 + 16) {
+        let _ = world.sample_chunk(ChunkCoord::new(i, 0, 0)).unwrap();
+        assert!(world.active_resident_chunk_count() <= UNANCHORED_BURST_CAP);
+    }
+    assert_eq!(world.active_resident_chunk_count(), UNANCHORED_BURST_CAP);
+    // 最早插入的块已被 FIFO 淘汰，重新采样应触发重新生成而非命中旧 Arc。
+    let a_reloaded = world.sample_chunk(first).unwrap();
+    assert!(!Arc::ptr_eq(&a, &a_reloaded));
+    assert_eq!(world.active_resident_chunk_count(), UNANCHORED_BURST_CAP);
 }
