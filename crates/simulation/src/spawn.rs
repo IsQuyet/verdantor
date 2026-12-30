@@ -9,6 +9,12 @@ use worldgen::TerrainGenerator;
 
 const DEFAULT_ORIGIN_XZ_M: [f32; 2] = [8.0, 8.0];
 const DEFAULT_MAX_SEARCH_RADIUS_M: f32 = 512.0;
+/// 允许查询的参考原点水平坐标硬上界（米）：保证 `f32` 与 `i64` 体素运算全程具备充足防溢出裕量。
+const MAX_ORIGIN_COORD_M: f32 = 16_777_216.0;
+/// 允许单次螺旋搜索的最大半径硬上界（米）：配合远圈分级步长保证最坏情况（全海/全空）耗时严格有界。
+const MAX_SEARCH_RADIUS_M: f32 = 2_048.0;
+/// 竖向体素扫描安全钳制范围（避免极端 `base_height` 导致 `i64` 边界溢出）。
+const SAFE_Y_VOXEL_LIMIT: i64 = 1_000_000_000;
 
 /// 角色脚底安全抬头余量（米），避免精确落在 MC/体素表面上产生初始穿透。
 const FEET_SURFACE_CLEARANCE_M: f32 = 0.05;
@@ -61,25 +67,25 @@ pub struct SafeSpawnResult {
 #[must_use]
 pub fn find_safe_spawn(generator: &TerrainGenerator, query: SafeSpawnQuery) -> SafeSpawnResult {
     let origin_x = if query.origin_xz_m[0].is_finite() {
-        query.origin_xz_m[0]
+        query.origin_xz_m[0].clamp(-MAX_ORIGIN_COORD_M, MAX_ORIGIN_COORD_M)
     } else {
         DEFAULT_ORIGIN_XZ_M[0]
     };
     let origin_z = if query.origin_xz_m[1].is_finite() {
-        query.origin_xz_m[1]
+        query.origin_xz_m[1].clamp(-MAX_ORIGIN_COORD_M, MAX_ORIGIN_COORD_M)
     } else {
         DEFAULT_ORIGIN_XZ_M[1]
     };
     let max_radius_m = if query.max_search_radius_m.is_finite() && query.max_search_radius_m >= 0.0
     {
-        query.max_search_radius_m
+        query.max_search_radius_m.min(MAX_SEARCH_RADIUS_M)
     } else {
         0.0
     };
 
-    let ox = (origin_x / VOXEL_SIZE_METERS).floor() as i64;
-    let oz = (origin_z / VOXEL_SIZE_METERS).floor() as i64;
-    let max_r_vox = (max_radius_m / VOXEL_SIZE_METERS).floor() as i64;
+    let ox = (f64::from(origin_x) / f64::from(VOXEL_SIZE_METERS)).floor() as i64;
+    let oz = (f64::from(origin_z) / f64::from(VOXEL_SIZE_METERS)).floor() as i64;
+    let max_r_vox = (f64::from(max_radius_m) / f64::from(VOXEL_SIZE_METERS)).floor() as i64;
     let max_r_vox_sq = i128::from(max_r_vox) * i128::from(max_r_vox);
 
     let (y_min_v, y_max_v) = search_y_voxel_bounds(generator);
@@ -160,19 +166,23 @@ fn radius_footprint_voxels() -> i64 {
 fn search_y_voxel_bounds(generator: &TerrainGenerator) -> (i64, i64) {
     let (min_m, max_m) = generator.non_uniform_y_bounds_m();
     let y_min = if min_m.is_finite() {
-        (f64::from(min_m) / f64::from(VOXEL_SIZE_METERS)).floor() as i64 - 2
+        ((f64::from(min_m) / f64::from(VOXEL_SIZE_METERS)).floor() as i64)
+            .clamp(-SAFE_Y_VOXEL_LIMIT, SAFE_Y_VOXEL_LIMIT)
+            .saturating_sub(2)
     } else {
         -512
     };
     let y_max = if max_m.is_finite() {
-        (f64::from(max_m) / f64::from(VOXEL_SIZE_METERS)).ceil() as i64 + 6
+        ((f64::from(max_m) / f64::from(VOXEL_SIZE_METERS)).ceil() as i64)
+            .clamp(-SAFE_Y_VOXEL_LIMIT, SAFE_Y_VOXEL_LIMIT)
+            .saturating_add(6)
     } else {
         1024
     };
     if y_min < y_max {
         (y_min, y_max)
     } else {
-        (y_min, y_min + 32)
+        (y_min, y_min.saturating_add(32))
     }
 }
 
@@ -236,8 +246,10 @@ fn for_each_spiral_column<T>(
             4
         } else if r <= 256 {
             8
+        } else if r <= 1024 {
+            32
         } else {
-            16
+            128
         };
 
         // 从轴向正中点向四角推进，优先命中欧氏距离更近的候选列。
@@ -247,7 +259,9 @@ fn for_each_spiral_column<T>(
             if r_sq <= max_r_vox_sq {
                 if t == 0 {
                     for (dx, dz) in [(0, r), (r, 0), (0, -r), (-r, 0)] {
-                        if let ControlFlow::Break(hit) = visit(ox + dx, oz + dz) {
+                        if let ControlFlow::Break(hit) =
+                            visit(ox.saturating_add(dx), oz.saturating_add(dz))
+                        {
                             return Some(hit);
                         }
                     }
@@ -262,19 +276,26 @@ fn for_each_spiral_column<T>(
                         (-r, t),
                         (-r, -t),
                     ] {
-                        if let ControlFlow::Break(hit) = visit(ox + dx, oz + dz) {
+                        if let ControlFlow::Break(hit) =
+                            visit(ox.saturating_add(dx), oz.saturating_add(dz))
+                        {
                             return Some(hit);
                         }
                     }
                 } else {
                     for (dx, dz) in [(r, r), (-r, r), (r, -r), (-r, -r)] {
-                        if let ControlFlow::Break(hit) = visit(ox + dx, oz + dz) {
+                        if let ControlFlow::Break(hit) =
+                            visit(ox.saturating_add(dx), oz.saturating_add(dz))
+                        {
                             return Some(hit);
                         }
                     }
                 }
             }
-            t += step;
+            match t.checked_add(step) {
+                Some(next_t) => t = next_t,
+                None => break,
+            }
         }
 
         let next_step = if r < 16 {
@@ -283,10 +304,15 @@ fn for_each_spiral_column<T>(
             4
         } else if r < 256 {
             8
+        } else if r < 1024 {
+            32
         } else {
-            16
+            128
         };
-        r += next_step;
+        match r.checked_add(next_step) {
+            Some(next_r) => r = next_r,
+            None => break,
+        }
     }
 
     None
@@ -557,9 +583,10 @@ fn fallback_hover_pose(
     };
 
     // 确保兜底悬停高度之上整个胶囊包络均为纯空气无液体。
+    let max_hover_y = y_max_v.saturating_add(64);
     while !is_footprint_clear_dry(generator, ox, base_y_v, oz, rad, headroom_layers) {
-        base_y_v += 4;
-        if base_y_v > y_max_v + 64 {
+        base_y_v = base_y_v.saturating_add(4);
+        if base_y_v > max_hover_y {
             break;
         }
     }
@@ -840,7 +867,7 @@ mod tests {
             assert_spawn_geometrically_safe(&cavern, res, "cavern");
         }
 
-        // 4. 非有限输入防御：NaN / 负半径不 panic 且返回有效安全结果。
+        // 4. 非有限输入与极端大有限输入防御：NaN / 负半径 / f32::MAX / 1e20 / 全海极大半径均不溢出、快速返回安全结果。
         let classic = TerrainGenerator::new(TerrainConfig::default());
         let bad_query_res = find_safe_spawn(
             &classic,
@@ -850,5 +877,28 @@ mod tests {
             },
         );
         assert_spawn_geometrically_safe(&classic, bad_query_res, "nan_query");
+
+        for (label, origin, radius) in [
+            ("f32_max_origin", [f32::MAX, -f32::MAX], 128.0_f32),
+            ("huge_origin", [1e20_f32, -1e20_f32], 128.0_f32),
+            ("f32_max_radius", [8.0_f32, 8.0_f32], f32::MAX),
+            ("huge_radius_1e9", [8.0_f32, 8.0_f32], 1e9_f32),
+        ] {
+            let t0 = Instant::now();
+            let res = find_safe_spawn(
+                &all_ocean,
+                SafeSpawnQuery {
+                    origin_xz_m: origin,
+                    max_search_radius_m: radius,
+                },
+            );
+            assert!(
+                t0.elapsed().as_secs() < 5,
+                "{label}: 极端参数下全海最坏搜索必须在有界时间内完成，实得 {:?}",
+                t0.elapsed()
+            );
+            assert!(res.fallback, "{label}: 全海世界应走兜底，实得 {res:?}");
+            assert_spawn_geometrically_safe(&all_ocean, res, label);
+        }
     }
 }

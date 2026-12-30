@@ -355,6 +355,11 @@ where
     F: FnOnce(&Path, WorldMeta, Option<&PersistedPlayerState>) -> io::Result<()>,
 {
     let display_name = normalize_world_display_name(name)?;
+    if let Some(pos) = spec.initial_player_pos
+        && !pos.iter().all(|v| v.is_finite())
+    {
+        return Err("initial_player_pos must contain only finite coordinates".to_owned());
+    }
     fs::create_dir_all(saves_root).map_err(|e| {
         format!(
             "Failed to create saves root '{}': {e}",
