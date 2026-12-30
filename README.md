@@ -4,9 +4,9 @@
 
 | 有效视距 | 原生 2K 稳态 (`Borderless`) | 主 / 阴影批次 | 几何显存 / 体素内存 | 工作区体量 |
 | --- | --- | --- | --- | --- |
-| **`2,048 m`** (`L0–L4`，360° 真实视口 SSE) | **`183.5 FPS`** *(P50 `5.45 ms` · P99 `6.76 ms` · GPU `4.70 ms`)* | **`6` / `12`** 间接提交 | **`305.9 MiB` / `56.3 MiB`** (`0.179 B/v`) | **9 库 + `apps/client` + `benchmarks/`** |
+| **`2,048 m`** (`L0–L4`，归一化 SSE `0.007`) | **`223.9 FPS`** *(P50 `4.47 ms` · P99 `6.82 ms` · GPU `3.63 ms`)* | **`2` / `4`** 间接提交 | **`86.6 MiB` / `14.95 MiB`** (`0.295 B/v`) | **9 库 + `apps/client` + `benchmarks/`** |
 
-> 以上为 **`dde4301e`**（九库架构重整 + 表面驱动惰性体积生成 + 对角合桶 + Tipsify/粗层锁边界 QEM + 3D 误差 LOD + 两阶段 POT Hi-Z 2-bit 异步反馈）在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m`（1,916 万驻留三角形，`valid=true accept=true`）下的真机实测；历史里程碑（`v0 → M8 封版 → 架构重整 → 性能优化 → 惰性体积`）完整对比见 [LEDGER.md](LEDGER.md)。
+> 以上为 **`df3f916c`**（九库架构重整 + 表面驱动惰性体积生成 + 真 3D 地形预设 + 分辨率无关归一化 SSE + 对角合桶 + Tipsify/粗层锁边界 QEM + 3D 误差 LOD + 两阶段 POT Hi-Z 2-bit 异步反馈）在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m`（`L0–L4` 3,058 网格 / 531 万驻留三角形，冷加载 `5.16 s`，`valid=true accept=true`）下的真机实测；历史里程碑（`v0 → M8 封版 → 架构重整 → 性能优化 → 惰性体积 → 归一化 SSE`）完整对比见 [LEDGER.md](LEDGER.md)。
 
 ---
 
