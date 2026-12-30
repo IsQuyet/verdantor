@@ -1993,8 +1993,39 @@ fn epic_overworld_biomes_alpine_lakes_arches_caverns_and_sky_mask() {
         }
     }
 
-    // 3. 真 3D 悬垂/拱门存在且 3D 天光列遮挡与逐块 8/8 参考逐位一致。
-    let (oh_cx, oh_cz) = overhang_col.expect("EpicOverworld 应存在真实 3D 挑檐/拱门悬空结构");
+    // 3. 真 3D 宏观悬垂/拱门存在（关闭洞穴仍存在真实多段空气-岩石交替），且 3D 天光列遮挡与逐块 8/8 参考逐位一致。
+    let mut macro_cfg =
+        TerrainConfig::with_preset(0x5645_5244_414E_5431, TerrainPreset::EpicOverworld);
+    macro_cfg.caves = false;
+    let macro_gen = TerrainGenerator::new(macro_cfg);
+    let mut macro_overhang_col: Option<(i64, i64)> = None;
+    'macro_oh: for wz in (-3072..=3072_i128).step_by(64) {
+        for wx in (-3072..=3072_i128).step_by(64) {
+            let mut prev_in = true;
+            let mut trans = 0_u32;
+            for wy in (16..=400_i128).step_by(4) {
+                let inside = macro_gen
+                    .sample_l0_voxel_i128(wx, wy, wz)
+                    .natural
+                    .is_inside();
+                if prev_in != inside {
+                    trans += 1;
+                }
+                prev_in = inside;
+            }
+            if trans >= 3 {
+                macro_overhang_col = Some((wx.div_euclid(32) as i64, wz.div_euclid(32) as i64));
+                break 'macro_oh;
+            }
+        }
+    }
+    let (oh_cx, oh_cz) = macro_overhang_col
+        .or(overhang_col)
+        .expect("EpicOverworld 关闭洞穴后仍应存在真实宏观 3D 挑檐/拱门悬空结构");
+    assert!(
+        macro_overhang_col.is_some(),
+        "EpicOverworld 宏观场（caves=false）必须存在真实 3D 挑檐/拱门"
+    );
     let blocked =
         generator.column_procedural_sky_blocked_mask(oh_cx, oh_cz, 0, Some(12), &[], [u64::MAX; 4]);
     let reference = reference_col_blocked(&generator, oh_cx, oh_cz, 0, 12, &[]);
@@ -2002,6 +2033,24 @@ fn epic_overworld_biomes_alpine_lakes_arches_caverns_and_sky_mask() {
         blocked, reference,
         "EpicOverworld 悬挑列 3D 天光遮挡必须与 8/8 参考逐位一致"
     );
+    // 额外校验含陡崖法向的 L0 区块缓存生成与逐点采样逐位一致。
+    let cliff_chunk = ChunkCoord::new(oh_cx, 4, oh_cz);
+    let cliff_data = generator.generate_chunk(cliff_chunk);
+    for lz in (0..32_u8).step_by(4) {
+        for ly in (0..32_u8).step_by(4) {
+            for lx in (0..32_u8).step_by(4) {
+                let idx = ChunkIndex::from_coords(lx, ly, lz).unwrap();
+                let wx = i128::from(cliff_chunk.x) * 32 + i128::from(lx);
+                let wy = i128::from(cliff_chunk.y) * 32 + i128::from(ly);
+                let wz = i128::from(cliff_chunk.z) * 32 + i128::from(lz);
+                assert_eq!(
+                    cliff_data.get(idx),
+                    generator.sample_l0_voxel_i128(wx, wy, wz),
+                    "EpicOverworld 34x34 邻列法向缓存生成必须与逐点采样逐位一致"
+                );
+            }
+        }
+    }
 
     // 4. 多层地下洞穴存在且服从惰性体积宏观 AlwaysSolid / 全量 MaybeSurface 单调契约。
     let mut found_deep_cave = false;

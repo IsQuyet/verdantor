@@ -700,3 +700,99 @@ pub(super) fn noise3_shifted(
         wz + offset[2],
     )
 }
+
+/// 连续浮点坐标 2D 五次平滑梯度噪声（支持任意旋转与域扭曲且无整数阶梯伪影；`|n| <= 0.75`，每轴 Lipschitz `<= 3.8 * inv_cell`）。
+#[inline]
+pub(super) fn noise2_f64(seed: u64, domain: u64, inv_cell: f64, x: f64, z: f64) -> f32 {
+    let sx = x * inv_cell;
+    let sz = z * inv_cell;
+    let fx_floor = sx.floor();
+    let fz_floor = sz.floor();
+    let ix = fx_floor as i64;
+    let iz = fz_floor as i64;
+    let ix1 = ix.wrapping_add(1);
+    let iz1 = iz.wrapping_add(1);
+
+    let tx = (sx - fx_floor) as f32;
+    let tz = (sz - fz_floor) as f32;
+    let fx = fade(tx);
+    let fz = fade(tz);
+
+    let g00 = grad2(seed, domain, ix, iz);
+    let g10 = grad2(seed, domain, ix1, iz);
+    let g01 = grad2(seed, domain, ix, iz1);
+    let g11 = grad2(seed, domain, ix1, iz1);
+
+    let d00 = g00[0] * tx + g00[1] * tz;
+    let d10 = g10[0] * (tx - 1.0) + g10[1] * tz;
+    let d01 = g01[0] * tx + g01[1] * (tz - 1.0);
+    let d11 = g11[0] * (tx - 1.0) + g11[1] * (tz - 1.0);
+
+    let nx0 = d00 + fx * (d10 - d00);
+    let nx1 = d01 + fx * (d11 - d01);
+    nx0 + fz * (nx1 - nx0)
+}
+
+/// 各向异性 3D 五次平滑梯度噪声（水平与垂直分别使用 `shift_xz` / `shift_y`，用于陡崖挑檐与岩层结构；`|n| <= 0.90`）。
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "三维坐标与水平/垂直双尺度底层噪声核函数，零堆分配内联调用"
+)]
+pub(super) fn noise3_aniso(
+    seed: u64,
+    domain: u64,
+    shift_xz: u8,
+    shift_y: u8,
+    offset: [i128; 3],
+    wx: i128,
+    wy: i128,
+    wz: i128,
+) -> f32 {
+    let sx = wx + offset[0];
+    let sy = wy + offset[1];
+    let sz = wz + offset[2];
+
+    let cell_xz = 1_i128 << shift_xz;
+    let mask_xz = cell_xz - 1;
+    let inv_xz = 1.0_f32 / cell_xz as f32;
+
+    let cell_y = 1_i128 << shift_y;
+    let mask_y = cell_y - 1;
+    let inv_y = 1.0_f32 / cell_y as f32;
+
+    let ix = (sx >> shift_xz) as i64;
+    let iy = (sy >> shift_y) as i64;
+    let iz = (sz >> shift_xz) as i64;
+    let ix1 = ix.wrapping_add(1);
+    let iy1 = iy.wrapping_add(1);
+    let iz1 = iz.wrapping_add(1);
+
+    let tx = ((sx & mask_xz) as f32 + 0.5) * inv_xz;
+    let ty = ((sy & mask_y) as f32 + 0.5) * inv_y;
+    let tz = ((sz & mask_xz) as f32 + 0.5) * inv_xz;
+
+    let fx = fade(tx);
+    let fy = fade(ty);
+    let fz = fade(tz);
+
+    let sd = seed ^ domain;
+    let c000 = grad3_dot(sd, [ix, iy, iz], [tx, ty, tz]);
+    let c100 = grad3_dot(sd, [ix1, iy, iz], [tx - 1.0, ty, tz]);
+    let c010 = grad3_dot(sd, [ix, iy1, iz], [tx, ty - 1.0, tz]);
+    let c110 = grad3_dot(sd, [ix1, iy1, iz], [tx - 1.0, ty - 1.0, tz]);
+    let c001 = grad3_dot(sd, [ix, iy, iz1], [tx, ty, tz - 1.0]);
+    let c101 = grad3_dot(sd, [ix1, iy, iz1], [tx - 1.0, ty, tz - 1.0]);
+    let c011 = grad3_dot(sd, [ix, iy1, iz1], [tx, ty - 1.0, tz - 1.0]);
+    let c111 = grad3_dot(sd, [ix1, iy1, iz1], [tx - 1.0, ty - 1.0, tz - 1.0]);
+
+    let x00 = c000 + fx * (c100 - c000);
+    let x10 = c010 + fx * (c110 - c010);
+    let x01 = c001 + fx * (c101 - c001);
+    let x11 = c011 + fx * (c111 - c011);
+
+    let y0 = x00 + fy * (x10 - x00);
+    let y1 = x01 + fy * (x11 - x01);
+
+    (y0 + fz * (y1 - y0)) * 0.85
+}
