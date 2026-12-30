@@ -12,14 +12,14 @@ use bevy::text::FontSize;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::{Ime, PrimaryWindow};
 use content::ContentRegistry;
-use simulation::{PlayMode, PlayerProfile};
+use simulation::{PlayMode, PlayerProfile, SafeSpawnQuery, find_safe_spawn};
 use storage::{
     MAX_WORLD_DISPLAY_NAME_CHARS, WorldHealth, WorldStorage, WorldSummary,
-    create_world_dir_with_generator, delete_world_dir, inspect_world_health, list_worlds,
+    create_world_dir_with_spawn, delete_world_dir, inspect_world_health, list_worlds,
     next_default_world_name, normalize_world_display_name, parse_seed_input,
 };
 use voxel::ChunkCoord;
-use worldgen::{GENERATOR_VERSION, TerrainPreset};
+use worldgen::{GENERATOR_VERSION, TerrainConfig, TerrainGenerator, TerrainPreset};
 
 use crate::app::data_paths::LocalDataPaths;
 use crate::app::persist::{
@@ -1303,6 +1303,29 @@ fn apply_title_action(
     }
 }
 
+fn create_new_world_with_safe_spawn(
+    saves_dir: &Path,
+    display_name: &str,
+    seed: u64,
+    preset: TerrainPreset,
+    base_registry: &ContentRegistry,
+) -> Result<PathBuf, String> {
+    let generator = TerrainGenerator::new(TerrainConfig::with_preset(seed, preset));
+    let spawn = find_safe_spawn(&generator, SafeSpawnQuery::default());
+    let default_player = crate::app::persist::profile_to_persisted(&PlayerProfile::default());
+    create_world_dir_with_spawn(
+        saves_dir,
+        display_name,
+        seed,
+        preset.as_str(),
+        GENERATOR_VERSION,
+        base_registry.natural_palette(),
+        base_registry.block_palette(),
+        Some(&default_player),
+        Some(spawn.eye_pos),
+    )
+}
+
 fn submit_new_world(
     title: &mut TitleState,
     menu: &mut PauseMenuState,
@@ -1317,16 +1340,12 @@ fn submit_new_world(
         }
     };
     let seed = parse_seed_input(&title.seed_input);
-    let default_player = crate::app::persist::profile_to_persisted(&PlayerProfile::default());
-    let world_dir = match create_world_dir_with_generator(
+    let world_dir = match create_new_world_with_safe_spawn(
         &lifecycle.data_paths.saves_dir(),
         &valid_name,
         seed,
-        title.preset.as_str(),
-        GENERATOR_VERSION,
-        lifecycle.base_registry.0.natural_palette(),
-        lifecycle.base_registry.0.block_palette(),
-        Some(&default_player),
+        title.preset,
+        &lifecycle.base_registry.0,
     ) {
         Ok(dir) => dir,
         Err(err) => {
@@ -1940,5 +1959,46 @@ mod tests {
         title.preset = TerrainPreset::SkyIslands;
         title.prepare_new_world(dir.path());
         assert_eq!(title.preset, TerrainPreset::EpicOverworld);
+    }
+
+    #[test]
+    fn create_new_world_persists_safe_spawn_and_reopen_preserves_saved_player_pos() {
+        let dir = TempWorldDir::prepare().expect("temp dir");
+        let base_registry = ContentRegistry::builtin_core();
+        let seed = 0x2026_1230_u64;
+
+        for preset in [TerrainPreset::EpicOverworld, TerrainPreset::SkyIslands] {
+            let expected_spawn = find_safe_spawn(
+                &TerrainGenerator::new(TerrainConfig::with_preset(seed, preset)),
+                SafeSpawnQuery::default(),
+            );
+            let world_dir = create_new_world_with_safe_spawn(
+                dir.path(),
+                preset.as_str(),
+                seed,
+                preset,
+                base_registry,
+            )
+            .expect("create new world with safe spawn");
+
+            let (storage, meta, _) =
+                open_world_storage(&world_dir, base_registry).expect("open created world");
+            assert_eq!(meta.player_pos, expected_spawn.eye_pos);
+            assert_ne!(meta.player_pos, CameraState::DEFAULT_SPAWN_POS);
+
+            // 模拟玩家移动后保存自定义坐标，再次重开不得被安全出生点覆盖。
+            let moved_pos = [123.5_f32, 77.25, -45.75];
+            let mut moved_meta = meta;
+            moved_meta.player_pos = moved_pos;
+            storage
+                .save_meta(moved_meta)
+                .expect("save moved player_pos");
+            storage.flush_and_shutdown().expect("shutdown");
+
+            let (reopened, reopened_meta, _) =
+                open_world_storage(&world_dir, base_registry).expect("reopen saved world");
+            assert_eq!(reopened_meta.player_pos, moved_pos);
+            reopened.flush_and_shutdown().expect("shutdown reopened");
+        }
     }
 }

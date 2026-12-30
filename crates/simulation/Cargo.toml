@@ -12,8 +12,6 @@ content = { path = "../content" }
 physics = { path = "../physics" }
 voxel = { path = "../voxel" }
 world = { path = "../world" }
-
-[dev-dependencies]
 worldgen = { path = "../worldgen" }
 
 [lints]

@@ -242,6 +242,7 @@ struct WorldCreateSpec<'a> {
     natural_palette: &'a [(u16, String)],
     block_palette: &'a [(u16, String)],
     initial_player_state: Option<&'a PersistedPlayerState>,
+    initial_player_pos: Option<[f32; 3]>,
 }
 
 /// 安全创建世界目录（使用默认地形预设与版本）。
@@ -283,6 +284,38 @@ pub fn create_world_dir_with_generator(
     block_palette: &[(u16, String)],
     initial_player_state: Option<&PersistedPlayerState>,
 ) -> Result<PathBuf, String> {
+    create_world_dir_with_spawn(
+        saves_root,
+        name,
+        seed,
+        generator_preset,
+        generator_version,
+        natural_palette,
+        block_palette,
+        initial_player_state,
+        None,
+    )
+}
+
+/// 安全创建世界目录并显式持久化地形预设、生成器版本号与初始玩家出生眼位（`Some(pos)` 覆盖 `WorldMeta.player_pos`）：
+/// 先对 `saves_root` 下单一持久锁文件 `.creating.lock` 获取 OS 内核阻塞排他锁，
+/// 再在同卷暂存目录（`.creating-...`）内初始化并刷盘关闭 `world.redb` 与 `world.meta`，最后以不覆盖目标
+/// 的方式原子重命名发布到最终目录；任一步失败均清理暂存目录并将清理错误一并上报。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "世界创建原语需显式传入目录、显示名、种子、预设、版本、调色板、初始玩家状态与出生眼位"
+)]
+pub fn create_world_dir_with_spawn(
+    saves_root: &Path,
+    name: &str,
+    seed: u64,
+    generator_preset: &str,
+    generator_version: u32,
+    natural_palette: &[(u16, String)],
+    block_palette: &[(u16, String)],
+    initial_player_state: Option<&PersistedPlayerState>,
+    initial_player_pos: Option<[f32; 3]>,
+) -> Result<PathBuf, String> {
     let spec = WorldCreateSpec {
         seed,
         generator_preset,
@@ -290,6 +323,7 @@ pub fn create_world_dir_with_generator(
         natural_palette,
         block_palette,
         initial_player_state,
+        initial_player_pos,
     };
     let date_prefix = utc_date_prefix(SystemTime::now());
     let (start_code, step) = random_dir_suffix_params();
@@ -343,6 +377,9 @@ where
     meta.display_name = display_name;
     meta.natural_palette = spec.natural_palette.to_vec();
     meta.block_palette = spec.block_palette.to_vec();
+    if let Some(pos) = spec.initial_player_pos {
+        meta.player_pos = pos;
+    }
     if let Err(err) = init_staging(&staging, meta, spec.initial_player_state) {
         return Err(format_with_staging_cleanup(
             format!("Failed to initialize world storage for '{dir_name}': {err}"),
@@ -1437,6 +1474,7 @@ mod tests {
             natural_palette: &nat,
             block_palette: &blk,
             initial_player_state: None,
+            initial_player_pos: None,
         };
 
         let fixed_alloc = DateCrockfordAllocation {
@@ -1551,6 +1589,7 @@ mod tests {
             natural_palette: &nat,
             block_palette: &blk,
             initial_player_state: None,
+            initial_player_pos: None,
         };
         let next_dir = create_world_dir_with_options(
             &root.0,
@@ -1584,6 +1623,7 @@ mod tests {
             natural_palette: &nat,
             block_palette: &blk,
             initial_player_state: None,
+            initial_player_pos: None,
         };
         let race_err = create_world_dir_with_options(
             &root.0,
@@ -1657,6 +1697,7 @@ mod tests {
             natural_palette: &nat,
             block_palette: &blk,
             initial_player_state: None,
+            initial_player_pos: None,
         };
         let published = create_world_dir_with_options(
             &inflight_root.0,
@@ -1690,6 +1731,7 @@ mod tests {
                         natural_palette: &nat_c,
                         block_palette: &blk_c,
                         initial_player_state: None,
+                        initial_player_pos: None,
                     };
                     create_world_dir_with_options(
                         &contender_root,
@@ -1949,6 +1991,7 @@ mod tests {
             natural_palette: &nat,
             block_palette: &blk,
             initial_player_state: None,
+            initial_player_pos: None,
         };
         let created = create_world_dir_with_options(
             &root.0,
@@ -1973,6 +2016,7 @@ mod tests {
             natural_palette: &nat,
             block_palette: &blk,
             initial_player_state: None,
+            initial_player_pos: None,
         };
         let exhausted = create_world_dir_with_options(
             &root.0,
@@ -2313,5 +2357,67 @@ mod tests {
             .expect("9-byte truncated redb must fail open_existing");
         assert!(WorldStorage::is_confirmed_db_fault_error(&trunc_err));
         assert_eq!(fs::read(&redb_path).unwrap(), truncated_magic);
+    }
+
+    #[test]
+    fn create_world_dir_with_spawn_persists_initial_player_pos_and_rejects_non_finite() {
+        let root = TempSavesDir::new("spawn_pos");
+        let nat = test_nat_palette();
+        let blk = test_blk_palette();
+        let custom_spawn = [124.25_f32, 68.8, -312.75];
+
+        let spawned_dir = create_world_dir_with_spawn(
+            &root.0,
+            "spawn-world",
+            0x9988_7766,
+            DEFAULT_GENERATOR_PRESET,
+            DEFAULT_GENERATOR_VERSION,
+            &nat,
+            &blk,
+            None,
+            Some(custom_spawn),
+        )
+        .expect("create world with explicit spawn");
+        let storage = WorldStorage::open_existing(&spawned_dir).expect("open spawned world");
+        assert_eq!(storage.meta().player_pos, custom_spawn);
+        storage.flush_and_shutdown().unwrap();
+
+        let default_dir = create_world_dir_with_spawn(
+            &root.0,
+            "default-spawn-world",
+            0x1122_3344,
+            DEFAULT_GENERATOR_PRESET,
+            DEFAULT_GENERATOR_VERSION,
+            &nat,
+            &blk,
+            None,
+            None,
+        )
+        .expect("create world without explicit spawn");
+        let default_storage =
+            WorldStorage::open_existing(&default_dir).expect("open default spawn world");
+        assert_eq!(
+            default_storage.meta().player_pos,
+            WorldMeta::default().player_pos
+        );
+        default_storage.flush_and_shutdown().unwrap();
+
+        let bad_err = create_world_dir_with_spawn(
+            &root.0,
+            "bad-spawn-world",
+            1,
+            DEFAULT_GENERATOR_PRESET,
+            DEFAULT_GENERATOR_VERSION,
+            &nat,
+            &blk,
+            None,
+            Some([0.0, f32::NAN, 0.0]),
+        )
+        .expect_err("non-finite spawn pos must fail cleanly");
+        assert!(!bad_err.is_empty());
+        for entry in fs::read_dir(&root.0).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(STAGING_DIR_PREFIX), "leftover={name}");
+        }
     }
 }

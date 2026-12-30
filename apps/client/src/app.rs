@@ -21,14 +21,18 @@ use renderer::material::TerrainPlugin;
 use renderer::pbr_atlas::DEFAULT_MAX_TEXTURE_SIZE;
 use renderer::world_sync::{ActiveVoxelWorld, VisualHost, WorldSyncPlugin, WorldSyncState};
 use renderer::{ThreadBudget, active_thread_budget};
+use simulation::{SafeSpawnQuery, find_safe_spawn};
 use voxel::MAX_LOD_LEVEL;
+use worldgen::{TerrainConfig, TerrainGenerator, TerrainPreset};
 
 use crate::CliOptions;
 use crate::app::data_paths::LocalDataPaths;
 use crate::app::persist::PersistExitPlugin;
 use crate::app::runtime::WorldRuntime;
 use crate::camera::{ClientCameraPlugin, DEFAULT_LOOK_SENSITIVITY};
-use crate::diagnostics::{DiagnosticsPlugin, default_world_seed, install_panic_diagnostic_hook};
+use crate::diagnostics::{
+    DiagnosticsPlugin, ReproPose, default_world_seed, install_panic_diagnostic_hook,
+};
 use crate::interaction::editing::{EditState, EditingPlugin};
 use crate::interaction::player::{PlayerPlugin, PlayerState};
 use crate::settings::{
@@ -148,6 +152,32 @@ pub(crate) fn resolve_interactive_startup(
     }
 }
 
+fn resolve_initial_spawn_pose(
+    repro_pose: Option<ReproPose>,
+    is_repro: bool,
+    initial_seed: u64,
+    initial_preset: TerrainPreset,
+) -> ([f32; 3], f32, f32) {
+    if let Some(pose) = repro_pose {
+        return (pose.pos, pose.yaw, pose.pitch);
+    }
+    if is_repro {
+        let generator =
+            TerrainGenerator::new(TerrainConfig::with_preset(initial_seed, initial_preset));
+        let spawn = find_safe_spawn(&generator, SafeSpawnQuery::default());
+        return (
+            spawn.eye_pos,
+            CameraState::DEFAULT_YAW,
+            CameraState::DEFAULT_PITCH,
+        );
+    }
+    (
+        CameraState::DEFAULT_SPAWN_POS,
+        CameraState::DEFAULT_YAW,
+        CameraState::DEFAULT_PITCH,
+    )
+}
+
 /// 装配并运行客户端交互游玩主循环。
 pub(crate) fn run(opts: CliOptions) -> ExitCode {
     let (base_registry, content_warning) = match load_base_content(opts.pack_dir.as_deref()) {
@@ -189,11 +219,11 @@ pub(crate) fn run(opts: CliOptions) -> ExitCode {
     }
     startup_warnings.extend(loaded_settings.warnings);
     let resolved = resolve_interactive_startup(&opts, &loaded_settings.settings);
-    let mut cam_state = if let Some(pose) = opts.repro_pose {
-        CameraState::from_pose(true, pose.pos, pose.yaw, pose.pitch)
-    } else {
-        CameraState::new(true)
-    };
+    let initial_seed = opts.seed.unwrap_or_else(default_world_seed);
+    let initial_preset = opts.world_preset.unwrap_or_default();
+    let (spawn_pos, spawn_yaw, spawn_pitch) =
+        resolve_initial_spawn_pose(opts.repro_pose, is_repro, initial_seed, initial_preset);
+    let mut cam_state = CameraState::from_pose(true, spawn_pos, spawn_yaw, spawn_pitch);
     cam_state.look_sensitivity = DEFAULT_LOOK_SENSITIVITY * resolved.effective.sensitivity_scale;
     let initial_game_mode = if is_repro {
         GameMode::Paused
@@ -257,13 +287,11 @@ pub(crate) fn run(opts: CliOptions) -> ExitCode {
     for msg in &startup_warnings {
         warn!("{msg}");
     }
-    let initial_player = if let Some(pose) = opts.repro_pose {
-        PlayerState::from_meta(pose.pos, false)
+    let initial_player = if is_repro {
+        PlayerState::from_meta(spawn_pos, false)
     } else {
         PlayerState::default()
     };
-    let initial_seed = opts.seed.unwrap_or_else(default_world_seed);
-    let initial_preset = opts.world_preset.unwrap_or_default();
     let mut world_runtime = WorldRuntime::new_with_preset(initial_seed, initial_preset);
 
     let mut menu_state = PauseMenuState::for_mode(initial_game_mode);
@@ -346,5 +374,42 @@ pub(crate) fn run(opts: CliOptions) -> ExitCode {
     match app.run() {
         AppExit::Success => ExitCode::SUCCESS,
         AppExit::Error(_) => ExitCode::FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_initial_spawn_pose_respects_repro_pose_and_safe_spawn() {
+        let seed = 0xCAFE_1234_u64;
+        let preset = TerrainPreset::EpicOverworld;
+        let expected_safe = find_safe_spawn(
+            &TerrainGenerator::new(TerrainConfig::with_preset(seed, preset)),
+            SafeSpawnQuery::default(),
+        );
+
+        let (pos_cli, yaw_cli, pitch_cli) = resolve_initial_spawn_pose(None, true, seed, preset);
+        assert_eq!(pos_cli, expected_safe.eye_pos);
+        assert_eq!(yaw_cli, CameraState::DEFAULT_YAW);
+        assert_eq!(pitch_cli, CameraState::DEFAULT_PITCH);
+
+        let explicit = ReproPose {
+            pos: [10.0, 250.0, -30.0],
+            yaw: 1.25,
+            pitch: -0.5,
+        };
+        let (pos_repro, yaw_repro, pitch_repro) =
+            resolve_initial_spawn_pose(Some(explicit), true, seed, preset);
+        assert_eq!(pos_repro, explicit.pos);
+        assert_eq!(yaw_repro, explicit.yaw);
+        assert_eq!(pitch_repro, explicit.pitch);
+
+        let (pos_title, yaw_title, pitch_title) =
+            resolve_initial_spawn_pose(None, false, seed, preset);
+        assert_eq!(pos_title, CameraState::DEFAULT_SPAWN_POS);
+        assert_eq!(yaw_title, CameraState::DEFAULT_YAW);
+        assert_eq!(pitch_title, CameraState::DEFAULT_PITCH);
     }
 }
