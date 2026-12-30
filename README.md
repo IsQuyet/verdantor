@@ -4,9 +4,9 @@
 
 | 有效视距 | 原生 2K 稳态 (`Borderless`) | 主 / 阴影批次 | 几何显存 / 体素内存 | 工作区体量 |
 | --- | --- | --- | --- | --- |
-| **`2,048 m`** (`L0–L4`，归一化 SSE `0.007`) | **`223.9 FPS`** *(P50 `4.47 ms` · P99 `6.82 ms` · GPU `3.63 ms`)* | **`2` / `4`** 间接提交 | **`86.6 MiB` / `14.95 MiB`** (`0.295 B/v`) | **9 库 + `apps/client` + `benchmarks/`** |
+| **`2,048 m`** (`L0–L4`，归一化 SSE `0.007`) | **`227.8 FPS`** *(P50 `4.39 ms` · P99 `6.19 ms` · GPU `3.72 ms`)* | **`2` / `4`** 间接提交 | **`86.6 MiB` / `14.95 MiB`** (`0.295 B/v`) | **9 库 + `apps/client` + `benchmarks/`** |
 
-> 以上为 **`df3f916c`**（九库架构重整 + 表面驱动惰性体积生成 + 真 3D 地形预设 + 分辨率无关归一化 SSE + 对角合桶 + Tipsify/粗层锁边界 QEM + 3D 误差 LOD + 两阶段 POT Hi-Z 2-bit 异步反馈）在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m`（`L0–L4` 3,058 网格 / 531 万驻留三角形，冷加载 `5.16 s`，`valid=true accept=true`）下的真机实测；历史里程碑（`v0 → M8 封版 → 架构重整 → 性能优化 → 惰性体积 → 归一化 SSE`）完整对比见 [LEDGER.md](LEDGER.md)。
+> 以上为 **M9 封版（`b87f9be2`）**（九库架构重整 + 表面驱动惰性体积生成 + 6 套真 3D 地形预设与 `EpicOverworld` + 分辨率无关归一化 SSE + 权威近身活跃区驻留 + 确定性安全出生点 + 两阶段 POT Hi-Z 2-bit 异步反馈）在 RTX 4060 Laptop / Vulkan / `2560×1440 Borderless` / `2048m`（`L0–L4` 3,058 网格 / 531 万驻留三角形，冷加载 `4.70 s`，全 7 阶段 `valid=true accept=true`、`severe=0`）下的真机实测；历史里程碑（`v0 → M8 封版 → M9 封版`）完整对比见 [LEDGER.md](LEDGER.md)。
 
 ---
 
@@ -57,21 +57,21 @@ cargo run --release -p client
 
 ---
 
-## 实测性能基准（M8 封版 @ `4a79af5`）
+## 实测性能基准（M9 封版 @ `b87f9be2`）
 
-测试环境：`NVIDIA GeForce RTX 4060 Laptop GPU`（Vulkan，Driver `621.47`）/ `Intel Core i7-12650H` / Windows 11 / `--release` / `2560×1440 Borderless` / `2,048m (L0–L4)` / `lod-quality=med` + `100%` 渲染比例 + `SMAA` + `DepthPrepass` + `HDR Bloom` + 15 套 1K PBR（`54/54` 贴图，VSync/帧率上限全关）。
+测试环境：`NVIDIA GeForce RTX 4060 Laptop GPU`（Vulkan，Driver `621.47`）/ `Intel Core i7-12650H` / Windows 11 / `--release` / `2560×1440 Borderless` / `2,048m (L0–L4)` / 归一化 SSE `0.007` + `100%` 渲染比例 + `SMAA High` + `DepthPrepass` + `HDR Bloom` + 15 套 1K PBR（`54/54` 贴图，VSync/帧率上限全关）。
 
-| 基准阶段（`scripts/bench_runner.ps1 -Suite full`） | P50 / P99 | 主 / 阴影批 | 备注 |
+| 基准阶段（7 阶段全量，`valid=true accept=true`） | P50 / P99 | 主 / 阴影批 | 备注 |
 | --- | --- | --- | --- |
-| `steady`（10s 稳态，1,759 帧） | **`5.61 ms` (`178.4 FPS`)** / **`7.13 ms`** | `1 / 4` | 0 严重掉帧；体素 `27.83 MiB`，几何显存 `317.69 MiB` |
-| `straight`（128m @ `48 m/s`） | `6.18 ms` / `15.68 ms` | `1 / 4` | 0 严重掉帧；`gpu_peak = 335.58 MiB` |
-| `turnaround`（768m 往返 @ `48 m/s`） | `7.42 ms` / `22.39 ms` | `1 / 4` | 0 严重掉帧；`cov_recovery = 259 ms` |
-| `root_jitter`（16 次跨界） | `5.61 ms` / `7.18 ms` | `1 / 4` | `cov_recovery = 0 ms`，零滞回抖动 |
-| `ex_moving`（1,500m 探索 @ `48 m/s`） | `7.55 ms` / `20.85 ms` | `1 / 4` | 0 严重掉帧；`p99_slope = -0.835 ms/km` |
-| `edit`（12 硬砖 + 6 雕刻） | 硬砖 **`13.23 ms`** / 雕刻 **`13.29 ms`** | `1 / 4` | CPU `0.79 / 2.64 ms`，`integrity_passed = true` |
-| `persist`（落盘 + 热重开 + 384m 淘汰） | `flush 109.6 ms` · `reopen 3.46 ms` | `1 / 4` | `redb = 86 KiB`，`l1 = true`，`integrity_passed = true` |
+| `warmup_cold`（2048m 冷加载） | **`4.70 s`** | `2 / 4` | 3,058 网格 / 531 万三角；体素 `14.95 MiB`（`0.295 B/v`），几何显存 `86.60 MiB` |
+| `steady`（10s 稳态，2,238 帧） | **`4.39 ms` (`227.8 FPS`)** / **`6.19 ms`** | `2 / 4` | 0 严重掉帧；GPU 总计 `3.72 ms`（`opaque 1.50` + `depth 0.16` + `shadow 0.64`） |
+| `straight`（128m @ `48 m/s`） | **`4.84 ms` (`206.7 FPS`)** / `18.92 ms` | `2 / 4` | 0 严重掉帧；`gpu_peak = 87.00 MiB` |
+| `turnaround`（768m 往返 @ `48 m/s`） | **`5.33 ms` (`187.8 FPS`)** / `22.49 ms` | `2 / 4` | 0 严重掉帧；`cov_recovery = 0.84 s`，`global_settle = 1.19 s` |
+| `root_jitter`（16 次跨界） | **`5.17 ms` (`193.3 FPS`)** / `16.58 ms` | `2 / 4` | 0 严重掉帧；`cov_recovery = 0.00 ms`，零滞回抖动 |
+| `edit`（12 硬砖 + 6 雕刻） | 硬砖 **`9.74 ms`** / 雕刻 **`15.63 ms`** | `2 / 4` | CPU `0.027 / 0.127 ms`，`integrity_passed = true` |
+| `persist`（落盘 + 热重开 + 384m 淘汰） | `flush 50.04 ms` · `reopen 6.05 ms` | `2 / 4` | `redb = 72 KiB`，`l1 = true`，`integrity_passed = true` |
 
-> 完整纵向演进（`v0 → M8.3 → M8 封版`）见 [LEDGER.md](LEDGER.md)。注：本次 8 阶段 `full` 实测 `correctness_passed = true` 且稳态/常规移动/编辑/持久化均 0 严重掉帧，但 `ex_catch_up` 阶段出现 5 帧 `>= 50ms` 尖峰，按基准门禁口径该轮记为 `is_valid = false / acceptance_eligible = false`（仅作封版性能观测，不以正确性通过代替整轮通过）。
+> 同机 `EpicOverworld`（`e9313f38`）2K 2048m 实测稳态 **`292.3 FPS`**（`3.42 / 4.80 ms`，GPU `2.17 ms`，几何显存 `40.44 MiB`，冷加载 `7.50 s`）；完整纵向演进（`v0 → M8 封版 → M9 封版`）见 [LEDGER.md](LEDGER.md)。
 
 ```sh
 # 静态检查与全仓测试
@@ -92,13 +92,13 @@ cargo build --release -p bench --bin verdantor-bench --features gpu-timing
 ```mermaid
 flowchart LR
     voxel["crates/voxel\n32³ Chunk / 8³ Brick · VDB · 米制与 LOD 值类型"]
-    worldgen["crates/worldgen\n程序化噪声 · 地形生成 · 安全出生查询"]
+    worldgen["crates/worldgen\n程序化噪声 · 真 3D 地形预设 · 区间分类"]
     mesher["crates/mesher\nMarching Cubes + Transvoxel + BlockMesh + ContactSurface"]
     content["crates/content\n内容注册表 · packs/core 加载"]
     physics["crates/physics\n近身 L0 碰撞体 · 射线 · 角色胶囊"]
     storage["crates/storage\nredb ACID 持久化 · 存档元数据与玩家状态"]
-    world["crates/world\n权威 VoxelWorld · 多尺度编辑覆盖 · 脏集与撤销"]
-    simulation["crates/simulation\n无头模拟规则 · 背包 · 建造事务 · SDF 塑形"]
+    world["crates/world\n权威 VoxelWorld · 近身活跃驻留 · 脏集与撤销"]
+    simulation["crates/simulation\n无头模拟规则 · 安全出生 · 背包 · 建造与 SDF 塑形"]
     renderer["crates/renderer\n视觉流式 LOD · 光照体 · 页式 GPU Arena · Hi-Z 间接绘制"]
     client["apps/client\n玩家端 verdantor · 输入 · 交互 · UI · 诊断"]
     bench["benchmarks/\n独立基准 verdantor-bench · 多阶段报告与校验"]
