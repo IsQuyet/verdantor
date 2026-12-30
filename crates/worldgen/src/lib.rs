@@ -50,8 +50,6 @@ pub struct TerrainPalette {
     pub rock: NaturalId,
     pub sand: NaturalId,
     pub snow: NaturalId,
-    pub glow_crystal: NaturalId,
-    pub magma: NaturalId,
 }
 
 impl TerrainPalette {
@@ -62,8 +60,6 @@ impl TerrainPalette {
         rock: NaturalId(3),
         sand: NaturalId(4),
         snow: NaturalId(8),
-        glow_crystal: NaturalId(6),
-        magma: NaturalId(7),
     };
 }
 
@@ -80,8 +76,6 @@ struct TerrainNz {
     rock: NonZeroU16,
     sand: NonZeroU16,
     snow: NonZeroU16,
-    glow_crystal: NonZeroU16,
-    magma: NonZeroU16,
 }
 
 impl TerrainNz {
@@ -95,8 +89,6 @@ impl TerrainNz {
             rock: nz("rock", palette.rock)?,
             sand: nz("sand", palette.sand)?,
             snow: nz("snow", palette.snow)?,
-            glow_crystal: nz("glow_crystal", palette.glow_crystal)?,
-            magma: nz("magma", palette.magma)?,
         })
     }
 }

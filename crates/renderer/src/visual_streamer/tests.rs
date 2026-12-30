@@ -2609,6 +2609,51 @@ fn all_3d_presets_generate_valid_l0_to_l2_meshes_via_streamer() {
         Ok(TerrainPalette::CORE_DEFAULT),
         "TerrainPalette::CORE_DEFAULT 必须与内置 core 内容包自然材质槽位逐项对齐"
     );
+    // 最小自定义内容包缺失 core:snow 时，terrain_palette_from_registry 必须安全回退至 rock。
+    let minimal_pack = r#"
+id = "test"
+name = "Minimal Test Pack"
+version = "0.1.0"
+"#;
+    let minimal_materials = r#"
+[[materials]]
+id = "core:grass"
+display_name = "Grass"
+forms = ["natural"]
+base_color = [0.2, 0.4, 0.1]
+roughness = 0.8
+uv_scale = 0.5
+hardness = 0.5
+[[materials]]
+id = "core:soil"
+display_name = "Soil"
+forms = ["natural"]
+base_color = [0.3, 0.2, 0.1]
+roughness = 0.9
+uv_scale = 0.5
+hardness = 0.6
+[[materials]]
+id = "core:rock"
+display_name = "Rock"
+forms = ["natural"]
+base_color = [0.3, 0.3, 0.3]
+roughness = 0.8
+uv_scale = 0.5
+hardness = 2.0
+[[materials]]
+id = "core:sand"
+display_name = "Sand"
+forms = ["natural"]
+base_color = [0.7, 0.6, 0.4]
+roughness = 0.9
+uv_scale = 0.5
+hardness = 0.5
+"#;
+    let minimal_reg = ContentRegistry::from_toml_strs(minimal_pack, minimal_materials)
+        .expect("minimal 4-material pack should parse");
+    let min_pal = crate::terrain_palette_from_registry(&minimal_reg)
+        .expect("minimal pack should resolve palette with snow fallback");
+    assert_eq!(min_pal.snow, min_pal.rock);
 
     let presets = [
         TerrainPreset::EpicOverworld,

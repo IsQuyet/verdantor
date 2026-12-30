@@ -28,14 +28,6 @@ fn terrain_generator(config: TerrainConfig, content: &ContentRegistry) -> Terrai
             .natural_id_by_name("core:snow")
             .filter(|id| id.0 != 0)
             .unwrap_or(rock),
-        glow_crystal: content
-            .natural_id_by_name("core:glow_crystal")
-            .filter(|id| id.0 != 0)
-            .unwrap_or(rock),
-        magma: content
-            .natural_id_by_name("core:magma")
-            .filter(|id| id.0 != 0)
-            .unwrap_or(rock),
     };
     TerrainGenerator::with_palette(config, palette).expect("构造平坦测试地形生成器")
 }

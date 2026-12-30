@@ -19,6 +19,8 @@ pub(super) const ALPINE_LAKE_WATER_Y: i64 = 76;
 const ALPINE_LAKE_RIM_Y: f32 = 88.0;
 /// 高山湖盆地掩码起始阈值（高于此值时外沿坝体已完成 100% 抬升，开始向内凹陷蓄水）。
 const LAKE_BOWL_START: f32 = 0.50;
+/// 高山湖及外沿坝体下方允许洞穴到达的最高安全高度（体素，严格低于最深湖底 60.0 共 12 格 = 6m）。
+const ALPINE_LAKE_SAFE_CAVE_Y: f32 = 48.0;
 
 // EpicOverworld 独立域标签（各通道素数错相，杜绝晶格共振与角点气泡）。
 const EPIC_CONT_A: u64 = 0xE91C_1001_C0A7_0001;
@@ -38,13 +40,25 @@ const EPIC_ARCH: u64 = 0xE91C_2002_A8C4_0002;
 const EPIC_CAVE_S1: u64 = 0xE91C_3001_CA7E_0001;
 const EPIC_CAVE_S2: u64 = 0xE91C_3002_CA7E_0002;
 const EPIC_CAVE_CH: u64 = 0xE91C_3003_CA7E_0003;
-const EPIC_VEIN: u64 = 0xE91C_3004_7E1A_0004;
+
+/// 7 通道原始 2D 噪声采样（`eval_epic_column` 与区间算术局部分类器共用同一单一事实来源）。
+#[derive(Debug, Clone, Copy)]
+struct EpicRaw2D {
+    c_raw: f32,
+    e_raw: f32,
+    r0_n: f32,
+    r1_n: f32,
+    hill_n: f32,
+    river_n: f32,
+    basin_n: f32,
+}
 
 /// 预计算的 2D 列宏观气候、地貌高度、高山湖掩码与悬挑权重（每 `(wx, wz)` 仅求值一次）。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EpicColumn {
     pub(super) h_final: f32,
     pub(super) arch_weight: f32,
+    pub(super) arch_ramp: f32,
     pub(super) lake_mask: f32,
     pub(super) local_water_y: i128,
     pub(super) temp: f32,
@@ -58,9 +72,26 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 #[inline]
+fn continental_height_from_c(c: f32) -> f32 {
+    let land = smoothstep(-0.35, 0.25, c);
+    -44.0 * (1.0 - land) + land * (14.0 + c.max(0.0) * 86.0)
+}
+
+#[inline]
+fn abs_interval(lo: f32, hi: f32) -> (f32, f32) {
+    if lo <= 0.0 && hi >= 0.0 {
+        (0.0, lo.abs().max(hi.abs()))
+    } else {
+        let a = lo.abs();
+        let b = hi.abs();
+        (a.min(b), a.max(b))
+    }
+}
+
+#[inline]
 pub(super) const fn epic_overworld_bounds(caves: bool) -> Preset3DBounds {
     Preset3DBounds {
-        // h_final ∈ [-64, +456]，3D 挑檐/石拱包络 ±56 格 => 宏观非均匀带 [-140, +528]（[-70m, +264m]）
+        // h_final ∈ [-59, +394]，3D 挑檐/石拱包络 ±56 格 => 宏观非均匀带 [-140, +528]（[-70m, +264m]）
         // 多层地下洞系 [-256, +160] => 全量下界 -272（-136m）
         full_min_y: if caves { -272 } else { -140 },
         full_max_y: 528,
@@ -69,41 +100,52 @@ pub(super) const fn epic_overworld_bounds(caves: bool) -> Preset3DBounds {
         below_min_is_solid: true,
         sea_level: Some(EPIC_SEA_LEVEL),
         detail_y_range: if caves { Some((-256.0, 160.0)) } else { None },
-        // 保守 3D Lipschitz 上界（供局部 3×3×3 求界兜底使用）。
-        macro_lipschitz: [8.5, 1.6, 8.5],
+        // 采用精确 2D 原始通道单调区间算术局部分类器，不走通用 3×3×3 常量 Lipschitz 分支。
+        macro_lipschitz: None,
+    }
+}
+
+#[inline]
+fn eval_epic_raw_2d(seed: u64, wx: i128, wz: i128) -> EpicRaw2D {
+    let c_raw = noise2_shifted(seed, EPIC_CONT_A, 11, 131, 257, wx, wz) * 0.95
+        + noise2_shifted(seed, EPIC_CONT_B, 9, 59, 173, wx, wz) * 0.35;
+    let e_raw = noise2_shifted(seed, EPIC_EROS_A, 10, 311, 89, wx, wz) * 0.80
+        + noise2_shifted(seed, EPIC_EROS_B, 9, 19, 149, wx, wz) * 0.25;
+    let r0_n = noise2_shifted(seed, EPIC_RIDGE_A, 9, 41, 197, wx, wz);
+    let r1_n = noise2_shifted(seed, EPIC_RIDGE_B, 8, 83, 29, wx, wz);
+    let hill_n = noise2_shifted(seed, EPIC_HILL, 8, 17, 103, wx, wz);
+    let river_n = noise2_shifted(seed, EPIC_RIVER_A, 10, 223, 67, wx, wz)
+        + noise2_shifted(seed, EPIC_RIVER_B, 8, 37, 139, wx, wz) * 0.20;
+    let basin_n = noise2_shifted(seed, EPIC_LAKE, 9, 157, 271, wx, wz);
+    EpicRaw2D {
+        c_raw,
+        e_raw,
+        r0_n,
+        r1_n,
+        hill_n,
+        river_n,
+        basin_n,
     }
 }
 
 /// 统一求值 `(wx, wz)` 处的 2D 大尺度地貌、气候与局部水面信息（所有采样路径单一事实来源）。
 #[inline]
 pub(super) fn eval_epic_column(seed: u64, wx: i128, wz: i128) -> EpicColumn {
-    let c_raw = noise2_shifted(seed, EPIC_CONT_A, 11, 131, 257, wx, wz) * 0.95
-        + noise2_shifted(seed, EPIC_CONT_B, 9, 59, 173, wx, wz) * 0.35;
-    let c = c_raw.clamp(-1.0, 1.0);
+    let raw = eval_epic_raw_2d(seed, wx, wz);
+    let c = raw.c_raw.clamp(-1.0, 1.0);
     let land = smoothstep(-0.35, 0.25, c);
+    let e = (raw.e_raw * 0.65 + 0.5).clamp(0.0, 1.0);
 
-    let e_raw = noise2_shifted(seed, EPIC_EROS_A, 10, 311, 89, wx, wz) * 0.80
-        + noise2_shifted(seed, EPIC_EROS_B, 9, 19, 149, wx, wz) * 0.25;
-    let e = (e_raw * 0.65 + 0.5).clamp(0.0, 1.0);
-
-    let r0_n = noise2_shifted(seed, EPIC_RIDGE_A, 9, 41, 197, wx, wz);
-    let ridge0 = (1.0 - (r0_n * (4.0 / 3.0)).abs()).clamp(0.0, 1.0);
+    let ridge0 = (1.0 - (raw.r0_n * (4.0 / 3.0)).abs()).clamp(0.0, 1.0);
     let ridge0_sq = ridge0 * ridge0;
-
-    let r1_n = noise2_shifted(seed, EPIC_RIDGE_B, 8, 83, 29, wx, wz);
-    let ridge1 = (1.0 - (r1_n * (4.0 / 3.0)).abs()).clamp(0.0, 1.0);
-
-    let hill_n = noise2_shifted(seed, EPIC_HILL, 8, 17, 103, wx, wz);
-
-    let river_n = noise2_shifted(seed, EPIC_RIVER_A, 10, 223, 67, wx, wz)
-        + noise2_shifted(seed, EPIC_RIVER_B, 8, 37, 139, wx, wz) * 0.20;
-    let gorge_w = smoothstep(0.16, 0.0, river_n.abs());
+    let ridge1 = (1.0 - (raw.r1_n * (4.0 / 3.0)).abs()).clamp(0.0, 1.0);
+    let gorge_w = smoothstep(0.16, 0.0, raw.river_n.abs());
 
     // 1. 大陆基底 + 山脊山脉 + 缓坡丘陵
-    let continental_h = -44.0 * (1.0 - land) + land * (14.0 + c.max(0.0) * 86.0);
+    let continental_h = continental_height_from_c(c);
     let mtn_strength = land * (1.0 - e) * (1.0 - e);
     let mountain_h = mtn_strength * (ridge0_sq * 240.0 + ridge1 * 40.0);
-    let rolling_h = (1.0 - 0.5 * mtn_strength) * (hill_n * 20.0 + ridge1 * 12.0);
+    let rolling_h = (1.0 - 0.5 * mtn_strength) * (raw.hill_n * 20.0 + ridge1 * 12.0);
     let h_pre_canyon = continental_h + mountain_h + rolling_h;
 
     // 2. 蜿蜒河谷与深峡谷切槽（贴海口自动汇入海平面）
@@ -113,10 +155,9 @@ pub(super) fn eval_epic_column(seed: u64, wx: i128, wz: i128) -> EpicColumn {
 
     // 3. 高原封闭盆地与高山湖：先将外沿环带（lake_mask ∈ [0, 0.45]）抬升至 >= RIM_Y，
     //    仅在完全被实心坝体包裹的核心区（lake_mask > 0.50）下挖湖盆并启用高山湖水面。
-    let basin_n = noise2_shifted(seed, EPIC_LAKE, 9, 157, 271, wx, wz);
     let plateau_core =
         smoothstep(0.28, 0.56, c) * smoothstep(0.38, 0.66, e) * (1.0 - gorge_w).max(0.0);
-    let lake_mask = smoothstep(0.08, 0.36, basin_n) * plateau_core;
+    let lake_mask = smoothstep(0.08, 0.36, raw.basin_n) * plateau_core;
     let rim_lift_w = smoothstep(0.0, 0.45, lake_mask);
     let h_with_rim = h_pre_lake + rim_lift_w * (ALPINE_LAKE_RIM_Y - h_pre_lake).max(0.0);
     let bowl = smoothstep(LAKE_BOWL_START, 0.92, lake_mask);
@@ -128,9 +169,10 @@ pub(super) fn eval_epic_column(seed: u64, wx: i128, wz: i128) -> EpicColumn {
         i128::from(EPIC_SEA_LEVEL)
     };
 
-    // 4. 真 3D 陡崖挑檐与天然石拱权重（严格远离水面与高山湖坝体，确保湖盆 100% 水密）
+    // 4. 真 3D 陡崖挑檐与天然石拱权重（连续平滑斜坡，严格远离水面与高山湖坝体，确保湖盆 100% 水密）
     let arch_weight =
         land * (1.0 - e).max(gorge_w * 0.85) * smoothstep(18.0, 68.0, h_final) * (1.0 - rim_lift_w);
+    let arch_ramp = smoothstep(0.18, 0.36, arch_weight);
 
     // 5. 生态气候场（温度 / 湿度，[-0.75, +0.75]）
     let temp = noise2_shifted(seed, EPIC_TEMP, 10, 193, 47, wx, wz);
@@ -139,6 +181,7 @@ pub(super) fn eval_epic_column(seed: u64, wx: i128, wz: i128) -> EpicColumn {
     EpicColumn {
         h_final,
         arch_weight,
+        arch_ramp,
         lake_mask,
         local_water_y,
         temp,
@@ -164,11 +207,11 @@ pub(super) fn eval_epic_macro_from_col(
     let ov_n = noise3_shifted(seed, EPIC_OVERHANG, 7, [29, 61, 97], wx, wy, wz);
     let overhang = ov_n * 38.0 * col.arch_weight * att;
 
-    // 陡崖中下部镂空天然石拱/穿山洞口（归入宏观场，2km 远景全可见）
-    let arch_carve = if col.arch_weight > 0.22 && (-46.0..=-6.0).contains(&dy) {
+    // 陡崖中下部连续镂空天然石拱/穿山洞口（归入宏观场，2km 远景全可见，C¹ 连续零刀切阶跃）
+    let arch_carve = if col.arch_ramp > 0.0 && (-46.0..=-6.0).contains(&dy) {
         let arch_att = (1.0 - ((dy + 26.0) / 20.0).abs()).clamp(0.0, 1.0);
         let arch_n = noise3_shifted(seed, EPIC_ARCH, 6, [71, 13, 43], wx, wy, wz);
-        (arch_n - 0.34).max(0.0) * 44.0 * col.arch_weight * arch_att
+        (arch_n - 0.34).max(0.0) * 44.0 * col.arch_ramp * arch_att
     } else {
         0.0
     };
@@ -201,7 +244,7 @@ fn eval_epic_detail(seed: u64, wx: i128, wy: i128, wz: i128) -> f32 {
     }
 }
 
-/// 基于预计算 2D 列求值 `EpicOverworld` 单点完整标量场（含惰性体积连续封口与水底护层）。
+/// 基于预计算 2D 列求值 `EpicOverworld` 单点完整标量场（含惰性体积连续封口与高山湖/海岸水密洞穴护层）。
 #[inline]
 pub(super) fn eval_epic_point_from_col(
     seed: u64,
@@ -219,11 +262,24 @@ pub(super) fn eval_epic_point_from_col(
         let wy_f = wy as f32 + 0.5;
         if (-256.0..=160.0).contains(&wy_f) && macro_dist < 2.0 {
             let mut roof_cap = (160.0 - wy_f).min(wy_f - (-256.0));
-            // 海洋与高山湖底部保留至少 10 格（5m）实心湖底/海底岩层，杜绝地下洞穴击穿水底漏水。
-            let water_top_f = col.local_water_y as f32;
-            if col.h_final < water_top_f + 6.0 || col.lake_mask > 0.10 {
-                roof_cap = roof_cap.min(col.h_final - 10.0 - wy_f);
+            // 1. 高山湖及周边实心湖坝环带（lake_mask >= 0.20 宽于湖岸 > 3 格实心岩）：
+            //    将洞穴顶盖平滑压至 ALPINE_LAKE_SAFE_CAVE_Y (48.0，低于最深湖底 60.0 共 12 格)，
+            //    杜绝地下洞穴从湖底或湖坝侧壁横向击穿蓄水盆地。
+            if col.lake_mask > 0.0 {
+                let lake_w = smoothstep(0.0, 0.20, col.lake_mask);
+                let lake_ceil = 160.0 + (ALPINE_LAKE_SAFE_CAVE_Y - 160.0) * lake_w;
+                roof_cap = roof_cap.min(lake_ceil - wy_f);
             }
+            // 2. 海洋与陡峭海岸带（非湖区最大水平坡度 <= 18 格/格）：
+            //    凡地表高度 <= 22.0 格的陆侧/海床列将洞穴顶盖平滑压至 h_final - 22.0 以下，
+            //    严格低于相邻列海床，杜绝洞穴从海岸崖壁横向穿透至海平面以下海水。
+            if col.h_final < 40.0 {
+                let coast_w = smoothstep(40.0, 22.0, col.h_final);
+                let target_ceil = col.h_final - 22.0;
+                let coast_ceil = 160.0 + (target_ceil - 160.0) * coast_w;
+                roof_cap = roof_cap.min(coast_ceil - wy_f);
+            }
+
             let eff_roof_cap = match lazy_volume {
                 Some(lazy) => {
                     let band_cap = macro_dist + lazy.surface_band_voxels;
@@ -256,7 +312,7 @@ pub(super) fn eval_epic_point_from_col(
     }
 }
 
-/// 基于预计算 2D 列分类多生态自然材质（雪峰/草原/旱漠/海岸沙滩/陡崖裸岩/深洞稀疏晶簇与岩浆）。
+/// 基于预计算 2D 列分类多生态地表自然材质（雪峰/草原/旱漠/海岸沙滩/陡崖裸岩，深洞统一纯岩石）。
 #[inline]
 pub(super) fn sample_epic_natural_from_col(
     seed: u64,
@@ -273,21 +329,7 @@ pub(super) fn sample_epic_natural_from_col(
         return (NaturalSample::from_density(density, nz.rock), s);
     }
 
-    let mat = if s.detail_carved {
-        // 深层洞穴内壁极稀疏自然发光矿脉（深渊岩浆 / 中深层荧光晶簇），仅在洞壁表面触发。
-        if wy < -64 && s.final_dist > -1.8 {
-            let vein = noise3_shifted(seed, EPIC_VEIN, 4, [23, 59, 89], wx, wy, wz);
-            if wy < -160 && vein > 0.62 {
-                nz.magma
-            } else if vein < -0.62 {
-                nz.glow_crystal
-            } else {
-                nz.rock
-            }
-        } else {
-            nz.rock
-        }
-    } else if s.macro_dist <= -3.5 {
+    let mat = if s.detail_carved || s.macro_dist <= -3.5 {
         nz.rock
     } else {
         let up_dist = eval_epic_macro_from_col(seed, col, wx, wy + 2, wz);
@@ -368,7 +410,9 @@ fn sample_epic_voxel_from_col(
     }
 }
 
-/// `EpicOverworld` 专用保守局部区间分类（2D 5×5 列高快速剪枝 + 3×3×3 宏观 Lipschitz 兜底，严格零漏判）。
+/// `EpicOverworld` 专用保守局部区间分类：
+/// 基于 5×5 XZ 格点上的 7 通道原始 2D 噪声与精确每通道 Lipschitz 扩张，经单调区间算术推导
+/// `[h_final_lo, h_final_hi]`、`[lake_lo, lake_hi]` 与 `[0, arch_weight_hi]`，严格零漏判且在 `L0..=L4` 均有效剪枝。
 pub(super) fn classify_epic_overworld_local(
     seed: u64,
     caves: bool,
@@ -378,7 +422,6 @@ pub(super) fn classify_epic_overworld_local(
     band_voxels: f32,
 ) -> RegionClass {
     let span_x = (box_max_incl[0] - box_min[0]).max(0);
-    let span_y = (box_max_incl[1] - box_min[1]).max(0);
     let span_z = (box_max_incl[2] - box_min[2]).max(0);
 
     let burial_threshold = if include_detail || !caves {
@@ -391,43 +434,163 @@ pub(super) fn classify_epic_overworld_local(
         && (box_max_incl[1] as f32 + 0.5) >= -260.0
         && (box_min[1] as f32 + 0.5) <= 164.0;
 
-    // 1. 5×5 2D 列高与高山湖掩码快速剪枝（大范围天空与深岩零 3D 噪声早退）。
+    // 1. 5×5 XZ 采样 7 条原始 2D 噪声通道的最小/最大值。
     const STEPS_XZ: i128 = 4;
-    let hx2 = span_x as f32 / (2.0 * STEPS_XZ as f32) + 0.5;
-    let hz2 = span_z as f32 / (2.0 * STEPS_XZ as f32) + 0.5;
-    let mut min_h = f32::INFINITY;
-    let mut max_h = f32::NEG_INFINITY;
-    let mut min_lake = f32::INFINITY;
-    let mut max_lake = f32::NEG_INFINITY;
+    let hx = span_x as f32 / (2.0 * STEPS_XZ as f32) + 0.5;
+    let hz = span_z as f32 / (2.0 * STEPS_XZ as f32) + 0.5;
+    let r_xz = hx + hz;
+
+    let mut c_min = f32::INFINITY;
+    let mut c_max = f32::NEG_INFINITY;
+    let mut e_min = f32::INFINITY;
+    let mut e_max = f32::NEG_INFINITY;
+    let mut r0_min = f32::INFINITY;
+    let mut r0_max = f32::NEG_INFINITY;
+    let mut r1_min = f32::INFINITY;
+    let mut r1_max = f32::NEG_INFINITY;
+    let mut hill_min = f32::INFINITY;
+    let mut hill_max = f32::NEG_INFINITY;
+    let mut river_min = f32::INFINITY;
+    let mut river_max = f32::NEG_INFINITY;
+    let mut basin_min = f32::INFINITY;
+    let mut basin_max = f32::NEG_INFINITY;
+
     for iz in 0..=STEPS_XZ {
         let wz = box_min[2] + (span_z * iz) / STEPS_XZ;
         for ix in 0..=STEPS_XZ {
             let wx = box_min[0] + (span_x * ix) / STEPS_XZ;
-            let col = eval_epic_column(seed, wx, wz);
-            min_h = min_h.min(col.h_final);
-            max_h = max_h.max(col.h_final);
-            min_lake = min_lake.min(col.lake_mask);
-            max_lake = max_lake.max(col.lake_mask);
+            let raw = eval_epic_raw_2d(seed, wx, wz);
+            c_min = c_min.min(raw.c_raw);
+            c_max = c_max.max(raw.c_raw);
+            e_min = e_min.min(raw.e_raw);
+            e_max = e_max.max(raw.e_raw);
+            r0_min = r0_min.min(raw.r0_n);
+            r0_max = r0_max.max(raw.r0_n);
+            r1_min = r1_min.min(raw.r1_n);
+            r1_max = r1_max.max(raw.r1_n);
+            hill_min = hill_min.min(raw.hill_n);
+            hill_max = hill_max.max(raw.hill_n);
+            river_min = river_min.min(raw.river_n);
+            river_max = river_max.max(raw.river_n);
+            basin_min = basin_min.min(raw.basin_n);
+            basin_max = basin_max.max(raw.basin_n);
         }
     }
 
-    // lake_mask 每轴保守 Lipschitz <= 0.16；非湖盆区 h_final Lipschitz <= 19.0，含湖坝抬升区 <= 66.0。
-    let lake_lip = 0.16 * (hx2 + hz2);
-    let lake_any = max_lake + lake_lip > 0.0;
-    let lake_water_possible = max_lake + lake_lip > LAKE_BOWL_START;
-    let lake_water_guaranteed = min_lake - lake_lip > LAKE_BOWL_START;
-    let h_lip = (if lake_any { 66.0 } else { 19.0 }) * (hx2 + hz2);
+    // 2. 按各通道解析 L1 Lipschitz 上界外扩并钳制至理论幅值范围（严格包容盒子内每一点）。
+    //    `noise2_shifted(shift)` 严格满足 |n| <= 0.75 且每轴 Lipschitz <= 3.8 / 2^shift。
+    let expand = |lo: f32, hi: f32, lip: f32, abs_cap: f32| -> (f32, f32) {
+        let pad = lip * r_xz + 1e-4;
+        ((lo - pad).max(-abs_cap), (hi + pad).min(abs_cap))
+    };
+    let (c_raw_lo, c_raw_hi) = expand(c_min, c_max, 0.0045, 0.975);
+    let (e_raw_lo, e_raw_hi) = expand(e_min, e_max, 0.0050, 0.7875);
+    let (r0_lo, r0_hi) = expand(r0_min, r0_max, 0.0076, 0.75);
+    let (r1_lo, r1_hi) = expand(r1_min, r1_max, 0.0152, 0.75);
+    let (hill_lo, hill_hi) = expand(hill_min, hill_max, 0.0152, 0.75);
+    let (river_lo, river_hi) = expand(river_min, river_max, 0.0069, 0.90);
+    let (basin_lo, basin_hi) = expand(basin_min, basin_max, 0.0076, 0.75);
 
-    let min_y_f = box_min[1] as f32 + 0.5;
-    let max_y_f = box_max_incl[1] as f32 + 0.5;
-    let max_water_y = if lake_water_possible {
-        i128::from(ALPINE_LAKE_WATER_Y)
+    // 3. 单调区间算术传播（与 eval_epic_column 逐项代数同构）。
+    let c_lo = c_raw_lo.clamp(-1.0, 1.0);
+    let c_hi = c_raw_hi.clamp(-1.0, 1.0);
+    let land_lo = smoothstep(-0.35, 0.25, c_lo);
+    let land_hi = smoothstep(-0.35, 0.25, c_hi);
+
+    let e_lo = (e_raw_lo * 0.65 + 0.5).clamp(0.0, 1.0);
+    let e_hi = (e_raw_hi * 0.65 + 0.5).clamp(0.0, 1.0);
+    let one_m_e_lo = 1.0 - e_hi;
+    let one_m_e_hi = 1.0 - e_lo;
+
+    let (abs_r0_lo, abs_r0_hi) = abs_interval(r0_lo, r0_hi);
+    let ridge0_lo = (1.0 - abs_r0_hi * (4.0 / 3.0)).clamp(0.0, 1.0);
+    let ridge0_hi = (1.0 - abs_r0_lo * (4.0 / 3.0)).clamp(0.0, 1.0);
+
+    let (abs_r1_lo, abs_r1_hi) = abs_interval(r1_lo, r1_hi);
+    let ridge1_lo = (1.0 - abs_r1_hi * (4.0 / 3.0)).clamp(0.0, 1.0);
+    let ridge1_hi = (1.0 - abs_r1_lo * (4.0 / 3.0)).clamp(0.0, 1.0);
+
+    let (abs_riv_lo, abs_riv_hi) = abs_interval(river_lo, river_hi);
+    let gorge_lo = smoothstep(0.16, 0.0, abs_riv_hi);
+    let gorge_hi = smoothstep(0.16, 0.0, abs_riv_lo);
+
+    // continental_height_from_c 严格单调递增于 c
+    let cont_lo = continental_height_from_c(c_lo);
+    let cont_hi = continental_height_from_c(c_hi);
+
+    let mtn_lo = land_lo * one_m_e_lo * one_m_e_lo;
+    let mtn_hi = land_hi * one_m_e_hi * one_m_e_hi;
+    let mountain_lo = mtn_lo * (ridge0_lo * ridge0_lo * 240.0 + ridge1_lo * 40.0);
+    let mountain_hi = mtn_hi * (ridge0_hi * ridge0_hi * 240.0 + ridge1_hi * 40.0);
+
+    let roll_base_lo = hill_lo * 20.0 + ridge1_lo * 12.0;
+    let roll_base_hi = hill_hi * 20.0 + ridge1_hi * 12.0;
+    let roll_fac_lo = 1.0 - 0.5 * mtn_hi;
+    let roll_fac_hi = 1.0 - 0.5 * mtn_lo;
+    let rolling_lo = if roll_base_lo >= 0.0 {
+        roll_fac_lo * roll_base_lo
     } else {
-        i128::from(EPIC_SEA_LEVEL)
+        roll_fac_hi * roll_base_lo
+    };
+    let rolling_hi = if roll_base_hi >= 0.0 {
+        roll_fac_hi * roll_base_hi
+    } else {
+        roll_fac_lo * roll_base_hi
     };
 
-    // 严格高于最高可能地表 + 挑檐包络 + 空气余量（10 格对应 macro_dist >= 2.5）
-    if min_y_f >= max_h + h_lip + 68.0 {
+    let h_pre_canyon_lo = cont_lo + mountain_lo + rolling_lo;
+    let h_pre_canyon_hi = cont_hi + mountain_hi + rolling_hi;
+
+    // h - m * clamp(h + 8, 0, 88) * 0.72 对 h 单调增（斜率 >= 0.28）、对 m 单调减
+    let canyon_lo = land_lo * gorge_lo;
+    let canyon_hi = land_hi * gorge_hi;
+    let h_pre_lake_lo =
+        h_pre_canyon_lo - canyon_hi * (h_pre_canyon_lo + 8.0).clamp(0.0, 88.0) * 0.72;
+    let h_pre_lake_hi =
+        h_pre_canyon_hi - canyon_lo * (h_pre_canyon_hi + 8.0).clamp(0.0, 88.0) * 0.72;
+
+    let pcore_lo =
+        smoothstep(0.28, 0.56, c_lo) * smoothstep(0.38, 0.66, e_lo) * (1.0 - gorge_hi).max(0.0);
+    let pcore_hi =
+        smoothstep(0.28, 0.56, c_hi) * smoothstep(0.38, 0.66, e_hi) * (1.0 - gorge_lo).max(0.0);
+    let lake_lo = smoothstep(0.08, 0.36, basin_lo) * pcore_lo;
+    let lake_hi = smoothstep(0.08, 0.36, basin_hi) * pcore_hi;
+
+    let rim_lo = smoothstep(0.0, 0.45, lake_lo);
+    let rim_hi = smoothstep(0.0, 0.45, lake_hi);
+    // h + r * max(RIM - h, 0) 对 h 与 r 均单调非减
+    let h_rim_lo = h_pre_lake_lo + rim_lo * (ALPINE_LAKE_RIM_Y - h_pre_lake_lo).max(0.0);
+    let h_rim_hi = h_pre_lake_hi + rim_hi * (ALPINE_LAKE_RIM_Y - h_pre_lake_hi).max(0.0);
+
+    let bowl_lo = smoothstep(LAKE_BOWL_START, 0.92, lake_lo);
+    let bowl_hi = smoothstep(LAKE_BOWL_START, 0.92, lake_hi);
+    let h_final_lo = h_rim_lo - bowl_hi * 28.0;
+    let h_final_hi = h_rim_hi - bowl_lo * 28.0;
+
+    let arch_w_hi = land_hi
+        * one_m_e_hi.max(gorge_hi * 0.85)
+        * smoothstep(18.0, 68.0, h_final_hi)
+        * (1.0 - rim_lo);
+    let arch_ramp_hi = smoothstep(0.18, 0.36, arch_w_hi);
+
+    // 4. 由精确高度区间与 3D 挑檐/石拱上界直接判定天空、水体或深岩。
+    let min_y_f = box_min[1] as f32 + 0.5;
+    let max_y_f = box_max_incl[1] as f32 + 0.5;
+
+    let min_dy = min_y_f - h_final_hi;
+    let overhang_up_pad = if min_dy >= 56.0 {
+        0.0
+    } else {
+        34.5 * arch_w_hi
+    };
+    if min_dy - overhang_up_pad >= 10.5 {
+        let lake_water_possible = lake_hi > LAKE_BOWL_START;
+        let lake_water_guaranteed = lake_lo > LAKE_BOWL_START;
+        let max_water_y = if lake_water_possible {
+            i128::from(ALPINE_LAKE_WATER_Y)
+        } else {
+            i128::from(EPIC_SEA_LEVEL)
+        };
         if box_min[1] >= max_water_y {
             return RegionClass::AlwaysAir;
         }
@@ -439,51 +602,13 @@ pub(super) fn classify_epic_overworld_local(
         return RegionClass::MaybeSurface;
     }
 
-    // 严格低于最低可能地表 - 挑檐包络 - 埋深余量且不在洞穴带内
-    if !in_detail_band && max_y_f <= min_h - h_lip - 56.0 - burial_threshold * 4.0 - 2.0 {
-        return RegionClass::AlwaysSolid;
-    }
-
-    // 2. 近地表中小尺度块执行 3×3×3 宏观 3D Lipschitz 求界兜底（复用 3×3 预计算列）。
-    const STEPS_3D: i128 = 2;
-    let hx = span_x as f32 / (2.0 * STEPS_3D as f32) + 0.5;
-    let hy = span_y as f32 / (2.0 * STEPS_3D as f32) + 0.5;
-    let hz = span_z as f32 / (2.0 * STEPS_3D as f32) + 0.5;
-    let l_xz = if lake_any { 18.5 } else { 6.5 };
-    let lip = l_xz * (hx + hz) + 1.6 * hy;
-    if lip > 180.0 {
-        return RegionClass::MaybeSurface;
-    }
-
-    let mut s_min = f32::INFINITY;
-    let mut s_max = f32::NEG_INFINITY;
-    for iz in 0..=STEPS_3D {
-        let wz = box_min[2] + (span_z * iz) / STEPS_3D;
-        for ix in 0..=STEPS_3D {
-            let wx = box_min[0] + (span_x * ix) / STEPS_3D;
-            let col = eval_epic_column(seed, wx, wz);
-            for iy in 0..=STEPS_3D {
-                let wy = box_min[1] + (span_y * iy) / STEPS_3D;
-                let d = eval_epic_macro_from_col(seed, &col, wx, wy, wz);
-                s_min = s_min.min(d);
-                s_max = s_max.max(d);
-            }
-        }
-    }
-
-    if s_min - lip >= 2.5 {
-        if box_min[1] >= max_water_y {
-            return RegionClass::AlwaysAir;
-        }
-        if box_max_incl[1] < i128::from(EPIC_SEA_LEVEL)
-            || (lake_water_guaranteed && box_max_incl[1] < i128::from(ALPINE_LAKE_WATER_Y))
-        {
-            return RegionClass::AlwaysWater;
-        }
-        return RegionClass::MaybeSurface;
-    }
-
-    if !in_detail_band && s_max + lip <= -burial_threshold {
+    let max_dy = max_y_f - h_final_lo;
+    let carve_down_pad = if max_dy <= -56.0 {
+        0.0
+    } else {
+        34.5 * arch_w_hi + 25.0 * arch_ramp_hi
+    };
+    if !in_detail_band && max_dy + carve_down_pad <= -burial_threshold * 4.0 - 0.5 {
         return RegionClass::AlwaysSolid;
     }
 
@@ -501,6 +626,7 @@ pub(crate) fn generate_epic_overworld_chunk(
     let mut cols = [EpicColumn {
         h_final: 0.0,
         arch_weight: 0.0,
+        arch_ramp: 0.0,
         lake_mask: 0.0,
         local_water_y: 0,
         temp: 0.0,
@@ -550,6 +676,7 @@ pub(crate) fn fill_epic_overworld_lod_halo(
     let mut cols = [EpicColumn {
         h_final: 0.0,
         arch_weight: 0.0,
+        arch_ramp: 0.0,
         lake_mask: 0.0,
         local_water_y: 0,
         temp: 0.0,

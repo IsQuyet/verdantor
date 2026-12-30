@@ -100,7 +100,7 @@ impl TerrainPreset {
         let norm = s.trim().to_ascii_lowercase().replace('-', "_");
         match norm.as_str() {
             "classic_hills" | "classic" => Some(Self::ClassicHills),
-            "epic_overworld" | "epic" | "overworld" => Some(Self::EpicOverworld),
+            "epic_overworld" | "epic" => Some(Self::EpicOverworld),
             "alpine_canyons" | "alpine" => Some(Self::AlpineCanyons),
             "sky_islands" | "sky" => Some(Self::SkyIslands),
             "cavern_labyrinth" | "cavern" | "caverns" => Some(Self::CavernLabyrinth),
@@ -160,8 +160,8 @@ pub(super) struct Preset3DBounds {
     pub(super) below_min_is_solid: bool,
     pub(super) sea_level: Option<i64>,
     pub(super) detail_y_range: Option<(f32, f32)>,
-    /// 宏观标量场三轴保守 L1 Lipschitz 上界 `(Lx, Ly, Lz)`（体素距离 / 体素步长）。
-    pub(super) macro_lipschitz: [f32; 3],
+    /// 宏观标量场三轴保守 L1 Lipschitz 上界 `(Lx, Ly, Lz)`（`None` 表示该预设采用专用区间算术局部分类器）。
+    pub(super) macro_lipschitz: Option<[f32; 3]>,
 }
 
 // 各 3D 预设独立域标签（避免不同预设/通道间哈希碰撞）。
@@ -202,7 +202,7 @@ pub(super) const fn preset_3d_bounds(preset: TerrainPreset, caves: bool) -> Pres
             sea_level: Some(0),
             detail_y_range: None,
             // raw * 0.25: Lx = Lz <= 5.23, Ly <= 0.92
-            macro_lipschitz: [5.5, 1.0, 5.5],
+            macro_lipschitz: Some([5.5, 1.0, 5.5]),
         },
         TerrainPreset::SkyIslands => Preset3DBounds {
             // 下层岛 [-55, +64]，上层岛 [+152, +284]，上下均为纯空天
@@ -214,7 +214,7 @@ pub(super) const fn preset_3d_bounds(preset: TerrainPreset, caves: bool) -> Pres
             sea_level: None,
             detail_y_range: None,
             // Lx = Lz <= 1.89, Ly <= 4.72
-            macro_lipschitz: [2.0, 4.8, 2.0],
+            macro_lipschitz: Some([2.0, 4.8, 2.0]),
         },
         TerrainPreset::CavernLabyrinth => Preset3DBounds {
             // 宏观台地 + 天坑 [-116, +88]，多层深洞 [-336, +24]
@@ -226,7 +226,7 @@ pub(super) const fn preset_3d_bounds(preset: TerrainPreset, caves: bool) -> Pres
             sea_level: None,
             detail_y_range: if caves { Some((-336.0, 24.0)) } else { None },
             // max(d_surface, pit_dist): Lx = Lz <= 1.45, Ly <= 1.05
-            macro_lipschitz: [1.5, 1.05, 1.5],
+            macro_lipschitz: Some([1.5, 1.05, 1.5]),
         },
         TerrainPreset::CanopyPillars => Preset3DBounds {
             // 地面 [-4, +28]，柱群最高 +276，冠层连廊 [+172, +260]
@@ -238,7 +238,7 @@ pub(super) const fn preset_3d_bounds(preset: TerrainPreset, caves: bool) -> Pres
             sea_level: None,
             detail_y_range: None,
             // min(d_floor, d_pillar, d_canopy): Lx = Lz <= 2.85, Ly <= 5.03
-            macro_lipschitz: [3.0, 5.2, 3.0],
+            macro_lipschitz: Some([3.0, 5.2, 3.0]),
         },
     }
 }
@@ -615,7 +615,9 @@ pub(super) fn classify_preset_3d_local(
     let hx = span_x as f32 / (2.0 * STEPS as f32) + 0.5;
     let hy = span_y as f32 / (2.0 * STEPS as f32) + 0.5;
     let hz = span_z as f32 / (2.0 * STEPS as f32) + 0.5;
-    let [lx, ly, lz] = bounds.macro_lipschitz;
+    let Some([lx, ly, lz]) = bounds.macro_lipschitz else {
+        return RegionClass::MaybeSurface;
+    };
     let lip = lx * hx + ly * hy + lz * hz;
 
     let burial_threshold = if include_detail || bounds.detail_y_range.is_none() {
